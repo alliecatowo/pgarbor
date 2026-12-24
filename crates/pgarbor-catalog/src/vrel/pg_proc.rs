@@ -393,7 +393,12 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
     let modes: Vec<u8> = f.args.iter().map(|a| a.mode.as_char()).collect();
     let names: Vec<String> = f.args.iter().map(|a| a.name.clone()).collect();
-    let defaults = expr_list(env, TextOwner::Constant, f.args.iter().filter_map(|a| a.default.as_ref()));
+    let shown: Vec<_> = f
+        .args
+        .iter()
+        .filter_map(|a| Some(env.list_stored(TextOwner::Argument(a.type_oid), a.default.as_ref()?)))
+        .collect();
+    let defaults = if shown.is_empty() { Datum::Null } else { d::text(&shown.join(", ")) };
     // PG fills proallargtypes/proargmodes only when some argument is not IN; proargnames whenever
     // any argument is named.
     let (allargtypes, argmodes) = if f.all_in() {

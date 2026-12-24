@@ -640,7 +640,12 @@ pub fn build_call(
         if p < first_default {
             return Err(PgError::internal(format!("binder: no value for argument {} of {name}", p + 1)));
         }
-        let bound = bind_default(b, &info.arg_defaults[p - first_default])?;
+        let stored = &info.arg_defaults[p - first_default];
+        // What the text was written with applies to its conversion too: the fields of a `ROW(...)` go by
+        // the attributes the type had then.
+        let env = b.env;
+        let _casts = env.enter_stored_casts(stored);
+        let bound = bind_default(b, stored)?;
         // A polymorphic parameter keeps its default as it is, but an untyped one gets the type the
         // call resolved for the parameter, and so does one of the `anycompatible` family, whose
         // arguments are all converted to the common type.
@@ -1641,6 +1646,7 @@ fn take_arg(v: &mut [Option<BoundExpr>], i: usize) -> Result<BoundExpr> {
 fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
     let expr = crate::parser::parse_expr_text(&stored.sql)?;
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
+    let _casts = b.env.enter_stored_casts(stored);
     b.in_stored_text(|b| bind_expr(b, &expr, ExprCtx::column_default()))
 }
 

@@ -560,15 +560,20 @@ pub fn bind_cast(
     // `ARRAY[..]::T[]` (PG transformTypeCast): each element is coerced to `T` on its own, with no common
     // type of the elements first; the cast to the named type (a domain, a typmod) follows. Not through
     // parentheses: stored text prints a cast of a whole array value as `(ARRAY[..])::T[]`, and reading
-    // it back must not move the cast into the elements.
+    // it back must not move the cast into the elements. Elements of a composite type are the exception:
+    // `record[]` has no cast to an array of them, so only the elements can be converted.
     let mut array_operand = None;
-    if let Expr::Array(arr) = operand {
+    if let Expr::Array(arr) = bare {
         if arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let (base, typmod) = pgarbor_types::registry::base_type_and_typmod(env, target.oid, target.typmod);
-            if let Some(element) = pgarbor_types::registry::element_type_of(env, base) {
+            let element = pgarbor_types::registry::element_type_of(env, base).filter(|element| {
+                let under = pgarbor_types::registry::base_type_and_typmod(env, *element, -1).0;
+                matches!(operand, Expr::Array(_)) || env.type_info(under).is_some_and(|t| t.typtype == b'c')
+            });
+            if let Some(element) = element {
                 let element = pgarbor_types::TypeId::new(element, typmod);
                 let base = pgarbor_types::TypeId::new(base, typmod);
                 array_operand = Some(expr_misc::bind_array_as(b, &arr.elem, base, element, arg_pos(b, operand), ec)?);

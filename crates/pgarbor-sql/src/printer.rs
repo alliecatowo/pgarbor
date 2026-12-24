@@ -4,8 +4,12 @@ use pgarbor_catalog::model::{Relation, Rule, TypeDef};
 use pgarbor_catalog::printer::{DefinitionPrinter, PrintStyle, TextOwner};
 use pgarbor_catalog::{CatalogEnv, SearchPath, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_types::{oids, TypeEnv, TypeId};
+use pgarbor_types::catalog_data::CastContext;
 
-use crate::binder::context::{Binder, ExprCtx};
+use crate::binder::coerce::coerce_strict;
+use crate::binder::context::{Binder, BoundArg, ExprCtx};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
@@ -57,6 +61,17 @@ impl DefinitionPrinter for SqlPrinter {
         let reader = reader.with_current_user(reader.current_user(), &SearchPath { items: Vec::new() })?;
         reprint_rule(&reader, env, table, rule, options(style)).map_err(unplaced)
     }
+}
+
+/// A `ROW(...)` is written for the attributes its composite type had. Converting it to `ty` again puts
+/// them where the type has them now.
+fn placed_row(b: &mut Binder, bound: BoundExpr, ty: Oid) -> Result<BoundExpr> {
+    let composite = b.env.type_info(ty).is_some_and(|t| matches!(t.typtype, b'c' | b'd'));
+    if !(composite && bound.ty.oid == oids::RECORD && matches!(bound.kind, ExprKind::Row(_))) {
+        return Ok(bound);
+    }
+    let arg = BoundArg::new(bound, None);
+    coerce_strict(b, &arg, TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
 }
 
 /// Whether `text` reads a column of the `new` row of a trigger condition. PG gives that row its own range
@@ -111,8 +126,13 @@ fn print_as(
         b.storing_definition = true;
         match owner {
             TextOwner::Relation(oid) => {
-                let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                let mut bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
                 let rel = relation(env, oid)?;
+                // A column default that is a `ROW(...)` is printed for the column's type as it is now.
+                let column = rel.columns.iter().find(|c| c.default.as_ref().is_some_and(|d| d.expr == *stored));
+                if let Some(column) = column {
+                    bound = placed_row(b, bound, column.type_id.oid)?;
+                }
                 // `pg_get_expr` gets the text alone: a default is one that a column lists this way.
                 let converted = opts.pretty_paren
                     && rel.columns.iter().any(|c| {
@@ -126,6 +146,11 @@ fn print_as(
             }
             TextOwner::Constant => {
                 let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                print_relation_expr(env, &bound, None, opts)
+            }
+            TextOwner::Argument(ty) => {
+                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let bound = placed_row(b, bound, ty)?;
                 print_relation_expr(env, &bound, None, opts)
             }
             TextOwner::Domain(oid) => {

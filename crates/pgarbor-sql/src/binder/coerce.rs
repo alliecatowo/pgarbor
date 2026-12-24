@@ -114,6 +114,11 @@ pub fn try_coerce(
                                 None => source.next(),
                             };
                             let value = value.ok_or_else(|| PgError::internal("record arity changed after validation"))?;
+                            // Printed again since the type gained this attribute: still a bare NULL.
+                            if stored.is_some() && value.ty == TypeId::UNKNOWN && matches!(value.kind, ExprKind::Const(Datum::Null)) {
+                                args.push(value.clone());
+                                continue;
+                            }
                             let field_arg = BoundArg::new(value.clone(), arg.pos);
                             args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
                         }
@@ -471,10 +476,19 @@ fn stored_row_fields(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<Vec<O
     let relid = env.type_info(composite.oid).filter(|t| t.typtype == b'c')?.relid;
     let shape = b.env.stored_shape(relid)?;
     let written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
+    let fields = env.composite_fields(composite.oid)?;
+    // A text printed again writes a field for each attribute there was then, although a composite type's
+    // recorded width stays: those past it are bare NULLs.
+    let extra = row.args.get(written.len()..)?;
+    let bare_null = |e: &BoundExpr| e.ty == TypeId::UNKNOWN && matches!(e.kind, ExprKind::Const(Datum::Null));
+    if !extra.iter().all(bare_null) {
+        return None;
+    }
+    let later = (1i16..).zip(fields.iter()).map(|(attnum, _)| attnum).filter(|a| *a > shape.natts && !shape.dropped.contains(a));
+    let written: Vec<i16> = written.into_iter().chain(later.take(extra.len())).collect();
     if written.len() != row.args.len() {
         return None;
     }
-    let fields = env.composite_fields(composite.oid)?;
     Some((1..=fields.len()).map(|attnum| written.iter().position(|a| usize::try_from(*a) == Ok(attnum))).collect())
 }
 

@@ -41,6 +41,30 @@ fn composite_type_is_not_altered_under_a_stored_expression() {
     check(&mut s, &[("ALTER TYPE e ALTER ATTRIBUTE x TYPE bigint", ""), ("ALTER TABLE tt ALTER COLUMN x TYPE bigint", "")]);
 }
 
+/// A variable or a function's result gives a view no dependency on the row type, as in 18.7.
+#[test]
+fn a_view_of_whole_rows_does_not_block_its_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a(i int, j varchar(10)); INSERT INTO a VALUES (1, 'x')");
+    execute(&mut s, "CREATE VIEW va AS SELECT count(a.*) AS n FROM a; CREATE VIEW vj AS SELECT to_jsonb(a) AS d FROM a");
+    execute(&mut s, "CREATE VIEW vr AS SELECT a AS r FROM a; CREATE MATERIALIZED VIEW m AS SELECT a::text AS d FROM a");
+    check(
+        &mut s,
+        &[
+            ("ALTER TABLE a ADD COLUMN k int DEFAULT 1", ""),
+            ("ALTER TABLE a ALTER COLUMN j TYPE varchar(20)", ""),
+            ("ALTER TABLE a RENAME TO b", ""),
+        ],
+    );
+    check(&mut s, &[("SELECT n FROM va", "1"), ("SELECT r::text FROM vr", "(1,x,1)")]);
+    // Columns of a function that returns a composite type are attributes of it.
+    execute(&mut s, "CREATE TYPE t AS (i int, j int); CREATE FUNCTION f() RETURNS t LANGUAGE sql AS 'SELECT 1, 2'");
+    execute(&mut s, "CREATE VIEW w AS SELECT * FROM f(); CREATE VIEW w1 AS SELECT (f()).i AS i");
+    let used = "0A000 cannot alter type of a column used by a view or rule";
+    check(&mut s, &[("ALTER TYPE t ALTER ATTRIBUTE j TYPE bigint", used)]);
+}
+
 /// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
 #[test]
 fn on_conflict_through_a_view_needs_a_visible_row() {
@@ -121,6 +145,32 @@ fn foreign_key_checks_need_execute_on_the_cast_function() {
     );
 }
 
+/// One query over both tables checks existing rows as the current user. Without the privilege to read
+/// them, each row is checked as its trigger would, as the owner of the referenced table.
+#[test]
+fn validating_a_foreign_key_calls_casts_as_the_current_user() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE o; CREATE ROLE w; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
+    execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
+    execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
+    execute(&mut s, "CREATE TABLE pk(i int PRIMARY KEY); INSERT INTO pk VALUES (1); ALTER TABLE pk OWNER TO o");
+    execute(&mut s, "CREATE TABLE fk(v f); INSERT INTO fk VALUES ('1'); ALTER TABLE fk OWNER TO w");
+    check(
+        &mut s,
+        &[
+            ("ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk", ""),
+            ("ALTER TABLE fk DROP CONSTRAINT c", ""),
+            ("GRANT EXECUTE ON FUNCTION f_int(f) TO w; GRANT REFERENCES, SELECT ON pk TO w", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk; RESET ROLE", ""),
+            ("ALTER TABLE fk DROP CONSTRAINT c; REVOKE SELECT ON pk FROM w", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk", "42501 permission denied for function f_int"),
+            ("RESET ROLE; GRANT EXECUTE ON FUNCTION f_int(f) TO o", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk; RESET ROLE", ""),
+        ],
+    );
+}
+
 /// CVE-2026-116316: a security-restricted operation creates no temporary types either.
 #[test]
 fn security_restricted_operations_create_no_temporary_types() {
@@ -132,12 +182,18 @@ fn security_restricted_operations_create_no_temporary_types() {
         ("create domain pg_temp.b as int", "cannot create a type in a temporary schema"),
         ("create type pg_temp.c as range (subtype = int)", "cannot create a type in a temporary schema"),
         ("create type pg_temp.d as (x int)", "cannot create temporary table"),
+        ("create view pg_temp.v as select 1 as x", "cannot create temporary table"),
+        ("create sequence pg_temp.s", "cannot create temporary table"),
+        ("alter table pg_temp.keep add column n serial", "cannot create temporary table"),
     ];
     for (i, (ddl, message)) in cases.iter().enumerate() {
         execute(&mut s, &format!("CREATE FUNCTION f{i}(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{ddl}'; RETURN $1; END $$"));
         let refused = format!("42501 {message} within security-restricted operation");
         check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
     }
+    // An index brings no type, and a shell type is allowed.
+    execute(&mut s, "CREATE FUNCTION g(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE INDEX ON pg_temp.keep(i); CREATE TYPE pg_temp.shell; RETURN $1; END $$");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT g(i) FROM t");
 }
 
 /// CVE-2026-120148: no extended statistics on anonymous records.
@@ -240,29 +296,12 @@ fn built_strings_stop_at_the_limit() {
         "SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)",
         "SELECT length(regexp_replace(repeat('a', 20000), 'a', repeat('b', 100000), 'g'))",
         "SELECT length(format(repeat('%1$s', 20000), repeat('b', 100000)))",
+        "SELECT length(replace(repeat('a', 2000000), 'a', repeat('b', 600)))",
+        "SELECT length(regexp_replace(repeat('a', 2000000), '^.*$', repeat('\\&', 600)))",
     ] {
         let shown = seen(&mut s, sql);
         assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");
     }
-}
-
-/// Release note item 37 (the padding and quoting functions): the worst-case result of
-/// `lpad`/`repeat`/`translate` plus its header must be a valid allocation, `4 * len + 4` for a
-/// UTF-8 target. The 18.7 server says `54000 requested length too large` for each of these.
-#[test]
-fn padding_and_repeat_stop_at_the_limit() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
-    check(
-        &mut s,
-        &[
-            ("SELECT length(lpad('x', 268435455, 'yz'))", "54000 requested length too large"),
-            ("SELECT length(rpad('x', 268435455, 'yz'))", "54000 requested length too large"),
-            ("SELECT length(repeat('ab', 536870912))", "54000 requested length too large"),
-            ("SELECT length(repeat('ab', 536870910))", "54000 requested length too large"),
-            ("SELECT length(translate(repeat('x', 268435455), 'x', 'y'))", "54000 requested length too large"),
-        ],
-    );
 }
 
 /// CVE-2026-6467: no extension goes into a temporary schema.
@@ -500,6 +539,217 @@ fn a_stored_row_follows_the_attributes_of_its_type() {
             ("SELECT g1()::text, g2()::text", "(2,)|(2,)"),
             ("SELECT pg_get_viewdef('v6')", " SELECT (ROW(1)::c6).a AS a;"),
             ("SELECT pg_get_viewdef('v3')", " SELECT (ROW(1, 2, NULL)::c3).a AS a;"),
+        ],
+    );
+}
+
+/// Renaming the type prints each stored text again, which must not lose what its `ROW(...)` meant.
+#[test]
+fn a_stored_row_printed_again_still_follows_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a int, b int); CREATE VIEW v AS SELECT ROW(1,2)::c AS x");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS c LANGUAGE sql RETURN ROW(1,2)::c");
+    execute(&mut s, "ALTER TYPE c ADD ATTRIBUTE d int; ALTER TYPE c RENAME TO c2; ALTER TYPE c2 ADD ATTRIBUTE e int");
+    check(&mut s, &[("SELECT x::text, f()::text FROM v", "(1,2,,)|(1,2,,)")]);
+    execute(&mut s, "ALTER TYPE c2 DROP ATTRIBUTE a; ALTER TYPE c2 RENAME TO c3; ALTER TYPE c3 ADD ATTRIBUTE g int");
+    check(
+        &mut s,
+        &[("SELECT x::text, f()::text FROM v", "(2,,,)|(2,,,)"), ("SELECT pg_get_viewdef('v')", " SELECT ROW(2, NULL, NULL, NULL)::c3 AS x;")],
+    );
+}
+
+/// The same for a default of an argument, a domain or a column.
+#[test]
+fn a_stored_row_default_follows_the_attributes_of_the_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE ct AS (a int, b text)");
+    execute(&mut s, "CREATE FUNCTION g(x ct DEFAULT ROW(3,'z')::ct) RETURNS text LANGUAGE sql RETURN x::text");
+    execute(&mut s, "CREATE DOMAIN dm AS ct DEFAULT ROW(5,'m')::ct; CREATE TABLE td(i int, c dm, j text DEFAULT (ROW(6,'n')::ct)::text)");
+    execute(&mut s, "ALTER TYPE ct ADD ATTRIBUTE z int");
+    check(&mut s, &[("SELECT g()", "(3,z,)"), ("INSERT INTO td(i) VALUES (1)", ""), ("SELECT c::text, j FROM td", "(5,m,)|(6,n,)")]);
+    execute(&mut s, "ALTER TYPE ct DROP ATTRIBUTE b; ALTER TYPE ct RENAME TO ct2");
+    check(&mut s, &[("SELECT g()", "(3,)"), ("INSERT INTO td(i) VALUES (2)", ""), ("SELECT c::text, j FROM td WHERE i = 2", "(5,)|(6,)")]);
+}
+
+/// A conflicting row is stored: its `ctid` is read from the row, not taken for that of a new one.
+#[test]
+fn on_conflict_reads_the_ctid_of_the_conflicting_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(
+        &mut s,
+        &[
+            ("CREATE TABLE t(k int PRIMARY KEY, n int)", ""),
+            ("INSERT INTO t VALUES (1,0)", ""),
+            ("CREATE VIEW v_eq AS SELECT * FROM t WHERE ctid = '(0,1)'", ""),
+            ("CREATE VIEW v_hide AS SELECT * FROM t WHERE ctid <> '(0,1)'", ""),
+            ("CREATE VIEW v_gt AS SELECT * FROM t WHERE ctid > '(0,0)' AND ctid < '(100,0)'", ""),
+            ("CREATE VIEW v_sub AS SELECT * FROM t WHERE EXISTS (SELECT 1 WHERE t.ctid < '(100,0)')", ""),
+            ("CREATE VIEW v_chk AS SELECT * FROM t WHERE ctid < '(100,0)' WITH CHECK OPTION", ""),
+            ("CREATE VIEW v_chku AS SELECT * FROM t WHERE ctid > '(100,0)' WITH CHECK OPTION", ""),
+            ("INSERT INTO v_gt VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=1 RETURNING n", "1"),
+            ("INSERT INTO v_sub VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=2 RETURNING n", "2"),
+            ("INSERT INTO v_hide VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=3 RETURNING n", "3"),
+            ("INSERT INTO v_chk VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=4 RETURNING n", "4"),
+            ("INSERT INTO v_chk VALUES (2,1) ON CONFLICT (k) DO UPDATE SET n=5 RETURNING n", "1"),
+            ("INSERT INTO v_chku VALUES (3,1) ON CONFLICT (k) DO UPDATE SET n=6 RETURNING n", "44000 new row violates check option for view \"v_chku\""),
+            ("INSERT INTO v_chku VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=7 RETURNING n", "55000 conflicting row is not visible through view \"v_chku\""),
+            ("TRUNCATE t; INSERT INTO t VALUES (1,0)", ""),
+            ("INSERT INTO v_eq VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=8 RETURNING n", "8"),
+            ("INSERT INTO v_eq VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=9 RETURNING n", "55000 conflicting row is not visible through view \"v_eq\""),
+            ("INSERT INTO v_eq VALUES (4,1) RETURNING n", "1"),
+            ("UPDATE v_chk SET n=10 WHERE k=1 RETURNING n", "10"),
+            ("CREATE VIEW v_x AS SELECT * FROM t WHERE xmin::text <> '0' AND cmin::text <> '99' AND xmax::text <> '1' AND tableoid='t'::regclass WITH CHECK OPTION", ""),
+            ("INSERT INTO v_x VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=11 RETURNING n", "11"),
+            ("INSERT INTO v_x VALUES (6,1) RETURNING n", "1"),
+            ("CREATE TABLE p(k int PRIMARY KEY, n int) PARTITION BY RANGE(k)", ""),
+            ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)", ""),
+            ("INSERT INTO p VALUES (1,0)", ""),
+            ("CREATE VIEW vp AS SELECT * FROM p WHERE ctid < '(100,0)' AND tableoid='p1'::regclass", ""),
+            ("CREATE VIEW vpc AS SELECT * FROM p WHERE ctid < '(100,0)' WITH CHECK OPTION", ""),
+            ("INSERT INTO vp VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=12 RETURNING n", "12"),
+            ("INSERT INTO vpc VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=13 RETURNING n", "13"),
+            ("INSERT INTO vpc VALUES (2,1) ON CONFLICT (k) DO UPDATE SET n=14 RETURNING n", "1"),
+            ("CREATE ROLE pr220_u", ""),
+            ("CREATE TABLE r(k int PRIMARY KEY, n int)", ""),
+            ("INSERT INTO r VALUES (1,0)", ""),
+            ("ALTER TABLE r ENABLE ROW LEVEL SECURITY", ""),
+            ("CREATE POLICY a ON r USING (ctid < '(100,0)' AND tableoid='r'::regclass) WITH CHECK (true)", ""),
+            ("GRANT ALL ON r TO pr220_u", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=15 RETURNING n", "42501 new row violates row-level security policy for table \"r\""),
+            ("RESET ROLE", ""),
+            ("ALTER POLICY a ON r USING (ctid > '(100,0)')", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=16 RETURNING n", "42501 new row violates row-level security policy (USING expression) for table \"r\""),
+            ("RESET ROLE", ""),
+            ("ALTER POLICY a ON r USING (true) WITH CHECK (ctid > '(100,0)')", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (7,1) ON CONFLICT (k) DO UPDATE SET n=17 RETURNING n", "1"),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=18 RETURNING n", "18"),
+            ("RESET ROLE", ""),
+        ],
+    );
+}
+
+/// Release note item 37 (the padding and quoting functions): the worst-case result of
+/// `lpad`/`repeat`/`translate` plus its header must be a valid allocation, `4 * len + 4` for a
+/// UTF-8 target. The 18.7 server says `54000 requested length too large` for each of these.
+#[test]
+fn padding_and_repeat_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(
+        &mut s,
+        &[
+            ("SELECT length(lpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(rpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870912))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870910))", "54000 requested length too large"),
+            ("SELECT length(translate(repeat('x', 268435455), 'x', 'y'))", "54000 requested length too large"),
+        ],
+    );
+}
+
+/// An argument default written as an uncast `ROW(...)` has a field for each attribute its type has now.
+#[test]
+fn a_row_argument_default_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TYPE u AS (a int, b int); CREATE DOMAIN du AS u");
+    execute(&mut s, "CREATE FUNCTION f(x t DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE FUNCTION g(x du DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE TABLE tu(k int, x u DEFAULT row(4,5))");
+    execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int; ALTER TYPE u DROP ATTRIBUTE a, ADD ATTRIBUTE c text");
+    check(
+        &mut s,
+        &[
+            ("SELECT f()", "(4,5,)"),
+            ("SELECT g()", "(5,)"),
+            ("SELECT pg_get_function_arguments('f'::regproc)", "x t DEFAULT ROW(4, 5, NULL)"),
+            ("SELECT pg_get_function_arguments('g'::regproc)", "x du DEFAULT ROW(5, NULL)"),
+            ("SELECT proargdefaults FROM pg_proc WHERE proname = 'f'", "ROW(4, 5, NULL)"),
+            ("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'tu'::regclass", "ROW(5, NULL)"),
+        ],
+    );
+}
+
+/// A range or shell type may be the first temporary object of a session, and the range type is refused to a
+/// security-restricted operation like any other temporary type.
+#[test]
+fn a_range_or_shell_type_creates_the_temporary_schema() {
+    let db = Database::in_memory().expect("create");
+    for create in [
+        "CREATE TYPE pg_temp.r AS RANGE (subtype = int4)",
+        "CREATE TYPE pg_temp.sh",
+        "CREATE TYPE public.r2 AS RANGE (subtype = int4, multirange_type_name = pg_temp.m2)",
+    ] {
+        check(&mut session(&db, "main"), &[(create, "")]);
+    }
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE FUNCTION mk() RETURNS int LANGUAGE plpgsql AS 'begin execute ''CREATE TYPE pg_temp.r5 AS RANGE (subtype = int4)''; return 1; end'");
+    execute(&mut s, "ALTER FUNCTION mk() OWNER TO u");
+    check(
+        &mut s,
+        &[("CREATE MATERIALIZED VIEW mv AS SELECT mk()", "42501 cannot create a type in a temporary schema within security-restricted operation")],
+    );
+}
+
+/// DROP OWNED revokes what the current user can revoke (PG runs REVOKE ALL for the role): a role does not
+/// take away what others granted to it.
+#[test]
+fn drop_owned_revokes_as_the_current_user() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE ROLE v; CREATE TABLE p(k int); CREATE SCHEMA sc");
+    execute(&mut s, "GRANT SELECT ON p TO u WITH GRANT OPTION; GRANT USAGE ON SCHEMA sc TO u");
+    execute(&mut s, "SET ROLE u; GRANT SELECT ON p TO v; DROP OWNED BY u; RESET ROLE");
+    let held = "SELECT has_table_privilege('u', 'p', 'select'), has_table_privilege('v', 'p', 'select'), has_schema_privilege('u', 'sc', 'usage')";
+    check(&mut s, &[(held, "t|t|t")]);
+    // The superuser acts as the owner, and what rested on the grant option goes too.
+    execute(&mut s, "DROP OWNED BY u");
+    check(&mut s, &[(held, "f|f|f")]);
+}
+
+/// The byte counts in the DETAIL are PostgreSQL's: a delimiter and its value are asked for in one piece
+/// with a terminator, and `string_agg` counts the delimiter of its first row.
+#[test]
+fn joined_strings_report_the_sizes_postgresql_reports() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (sql, len, more) in [
+        ("SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))", 1073710738, 100002),
+        ("SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))", 1073710738, 100002),
+        ("SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)", 1073710737, 100000),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        let detail = format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{sql}");
+    }
+}
+
+/// `record[]` does not become an array of a composite type: only an `ARRAY[..]` cast to one is taken apart.
+#[test]
+fn anonymous_record_arrays_are_not_converted_to_composite_arrays() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE n AS (p int, q int); CREATE TABLE t(x n[])");
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE FUNCTION a(x n[] DEFAULT array[row(1,2)]) RETURNS text LANGUAGE sql AS 'select 1'",
+                "42804 argument of DEFAULT must be type n[], not type record[]",
+            ),
+            (
+                "CREATE TABLE d(x n[] DEFAULT array[row(1,2)])",
+                "42804 column \"x\" is of type n[] but default expression is of type record[]",
+            ),
+            ("INSERT INTO t VALUES (array[row(1,2)])", "42804 column \"x\" is of type n[] but expression is of type record[]"),
+            ("SELECT ('{}'::record[])::n[]", "42846 cannot cast type record[] to n[]"),
+            ("SELECT ((array[row(1,2)])::n[])::text", "{\"(1,2)\"}"),
         ],
     );
 }
