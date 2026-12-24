@@ -286,6 +286,7 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
         }
         Item::Json(j) => match j.as_ref() {
             Jsonb::String(s) if e.op == SqlJsonOp::Value || e.omit_quotes => s.clone(),
+            Jsonb::Bool(b) if e.op == SqlJsonOp::Value && e.json_coercion => String::from(if *b { "true" } else { "false" }),
             Jsonb::Bool(b) if e.op == SqlJsonOp::Value => String::from(if *b { "t" } else { "f" }),
             other => {
                 let structured = matches!(other, Jsonb::Array(_) | Jsonb::Object(_) | Jsonb::String(_));
@@ -408,6 +409,25 @@ fn eval_soft_default(ex: &mut Executor, d: &BoundExpr, row: &[Datum]) -> std::re
     let arg = match &d.kind {
         ExprKind::Cast(c) => &c.arg,
         ExprKind::CoerceToDomain(c) => &c.arg,
+        // PG compiles the arguments of a function under the same error-save context, so a soft error in an
+        // argument is saved while the function's own errors stay hard. Every argument is evaluated, as PG does.
+        ExprKind::FuncCall(_) | ExprKind::Op(_) => {
+            let mut node = d.clone();
+            let mut failure = None;
+            node.for_each_child_mut(&mut |child| {
+                if failure.is_some() {
+                    return;
+                }
+                match eval_soft_default(ex, child, row) {
+                    Ok(value) => child.kind = ExprKind::Const(value),
+                    Err(err) => failure = Some(err),
+                }
+            });
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            return eval(ex, &node, row).map_err(|err| (err, false));
+        }
         _ => return eval(ex, d, row).map_err(|err| (err, false)),
     };
     let value = eval_soft_default(ex, arg, row)?;

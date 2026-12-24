@@ -10,7 +10,7 @@ All PostgreSQL 18 value semantics that need no catalog storage and no transactio
 
 - the runtime value (`Datum`)
 - type identity (`TypeId`, OIDs) and the compiled-in PG18 catalog rows (`catalog_data`)
-- text and binary I/O, byte-exact with PG 18.6 under the pinned GUCs
+- text and binary I/O, byte-exact with PG 18.7 under the pinned GUCs
 - typmods
 - casts and coercion
 - function, operator and polymorphic resolution
@@ -52,7 +52,7 @@ Those reach it through two traits, `TypeEnv` and `SessionContext`.
 | `resolve::{mod,coerce,func,oper,polymorphic}` (`ops` re-exports `resolve::oper`) | `can_coerce_type`, `select_common_type`, function/operator/polymorphic resolution | TYP-54..57 |
 
 The doc comments in each file are the detailed spec. They include PG source references, exact error texts
-and fixtures checked against the PG 18.6 oracle. This document gives the cross-cutting rules.
+and fixtures checked against the PG 18.7 oracle. This document gives the cross-cutting rules.
 
 ## Public API overview (what downstream crates use)
 
@@ -158,13 +158,13 @@ Two on-disk encodings, both **frozen at v1**. The authoritative byte layouts are
   - SQL-equal values MUST encode identically. Unorderable types (json, point...) give 42883.
   - Index entry layout `[index relid u32 BE][key][rowid u64 BE if non-unique]` is ARCHITECTURE §4.
 - **Binary wire format (`io::send/recv`).** PG's `*send`/`*recv`, big-endian, byte-identical to
-  PG 18.6. Examples:
+  PG 18.7. Examples:
   - numeric: NBASE-10000 header and digits
   - timestamp: i64 µs since 2000-01-01
   - interval: µs, days, months
   - jsonb: version byte 1 followed by the text
   - arrays: ndim, hasnull, elemtype, (dim, lbound)*, then length-prefixed elements
-- **Text I/O** is byte-exact with PG 18.6 under `IoConfig`. Every family's module doc lists oracle fixtures.
+- **Text I/O** is byte-exact with PG 18.7 under `IoConfig`. Every family's module doc lists oracle fixtures.
 
 Changing either on-disk format needs a new format version byte or an index rebuild, plus an amendment.
 
@@ -172,7 +172,7 @@ Changing either on-disk format needs a new format version byte or an index rebui
 
 - Every fallible API returns `pgarbor_common::Result<T>` = `Result<T, PgError>`. Never panic on user input.
   No `unwrap` on data paths, and no `todo!`/`unimplemented!`/`panic!`.
-- Messages, SQLSTATEs, DETAILs and HINTs are PG 18.6's, verbatim. The module docs quote the
+- Messages, SQLSTATEs, DETAILs and HINTs are PG 18.7's, verbatim. The module docs quote the
   oracle-verified texts. Examples:
   - 22P02 `invalid input syntax for type integer: "x"`
   - 22003 `value "99999999999" is out of range for type integer`
@@ -251,7 +251,7 @@ architect change, not a worker change.
 - **Anonymous record types** for `json_to_record` and friends: the column definition list must come from
   the binder through `FuncCtx.result_type` + `TypeEnv::composite_fields`. Input of anonymous `record`
   gives 0A000.
-- **`version()`** reports `PostgreSQL 18.6 (PGArbor …)`, which differs from the oracle string by design.
+- **`version()`** reports `PostgreSQL 18.7 (PGArbor …)`, which differs from the oracle string by design.
 - **Float transcendental functions** use Rust `f64` methods (the platform libm). Last-ulp differences from glibc (e.g. `cbrt`, `exp`
   at extremes) are accepted and documented in tests.
 - **`keycodec`** lives here, not in pgarbor-common as ARCHITECTURE §1 suggests, because it needs

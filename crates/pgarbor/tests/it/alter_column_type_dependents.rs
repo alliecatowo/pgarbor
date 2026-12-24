@@ -19,6 +19,23 @@ fn partition_key_reading_a_field_of_the_column_is_an_internal_error() {
     );
 }
 
+/// Where the column or the table stores nothing, the users of the row type are found first.
+#[test]
+fn users_of_the_row_type_are_named_first_where_nothing_is_stored() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (table, row, error) in [
+        ("a int generated always as (123)", "(1)", "0A000 cannot alter table \"attbl\" because table atref uses its row type"),
+        ("a int generated always as (123) stored", "(1)", "XX000 unexpected object depending on column: table atref"),
+        ("a int, k int) partition by list (k", "(1,1)", "0A000 cannot alter table \"attbl\" because table atref uses its row type"),
+    ] {
+        execute(&mut s, &format!("create table attbl({table})"));
+        execute(&mut s, &format!("create table atref(b text) partition by range ((('{row}'::attbl).a + length(b)))"));
+        assert_eq!(seen(&mut s, "alter table attbl alter column a type bigint"), error, "{table}");
+        execute(&mut s, "drop table atref, attbl");
+    }
+}
+
 #[test]
 fn partition_key_yielding_the_composite_type_blocks_alter_attribute_cascade() {
     let db = Database::in_memory().expect("create");

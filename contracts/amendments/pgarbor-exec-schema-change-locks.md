@@ -2,7 +2,7 @@
 
 A schema change that reads stored rows, or changes what a write must obey, holds on every table concerned a
 lock at least as strong as PostgreSQL 18.7's, to the end of its transaction. Tables are locked before the
-catalog is changed (drops by dependency excepted), so a writer that is waited for may still change the catalog.
+catalog is changed, drops by dependency included (`exec-table-locks-before-catalog-lock.md`), so a writer that is waited for may still change the catalog.
 
 `ALTER DOMAIN ... ADD CONSTRAINT` (not `NOT VALID`), `SET NOT NULL` and `VALIDATE CONSTRAINT` lock as PG
 `get_rels_with_domain` does (`domain_check_locks`) and read the latest committed rows at every isolation level.
@@ -34,7 +34,7 @@ draws from a sequence it wrote is not handed to the next attempt.
 | ALTER TYPE ... ADD VALUE | none | same |
 | ALTER TYPE ... RENAME VALUE | none | SHARE ROW EXCLUSIVE (labels are stored in rows) |
 | CREATE OR REPLACE FUNCTION | none | same |
-| COMMENT (changes nothing a write obeys) | SHARE UPDATE EXCLUSIVE | none |
+| COMMENT | SHARE UPDATE EXCLUSIVE | same |
 | ALTER INDEX ... ATTACH PARTITION | ACCESS EXCLUSIVE on the child index | none on the child index |
 
 Known difference: PGArbor lets one transaction at a time change the catalog, so a schema change also waits for

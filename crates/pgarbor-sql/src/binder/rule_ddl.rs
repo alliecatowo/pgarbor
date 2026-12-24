@@ -285,6 +285,7 @@ fn dependencies(
         limit: None,
         offset: None,
         limit_with_ties: false,
+        limit_all: false,
         locking: Vec::new(),
     };
     let target = |expr: &BoundExpr| TargetEntry { expr: expr.clone(), name: String::new(), junk: false, origin: None };

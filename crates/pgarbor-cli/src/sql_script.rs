@@ -110,7 +110,7 @@ enum LexState {
 }
 
 /// Backslash commands that end a statement and send it (psql's query-sending commands).
-const SEND_COMMANDS: [&str; 6] = ["g", "gx", "gset", "gexec", "gdesc", "crosstabview"];
+const SEND_COMMANDS: [&str; 7] = ["g", "gx", "gset", "gexec", "gdesc", "crosstabview", "watch"];
 
 /// The name of the send command that `text` starts with (`\g`, `\gset`, ...), if it starts with one.
 fn send_command_word(text: &str) -> Option<&'static str> {

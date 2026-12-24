@@ -1,19 +1,31 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
 mod group_key_unique_index;
+mod pushdown_below_windows;
+mod set_operation_column_names;
 mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
+mod review_215_queries;
 
+mod dml_dummy_relation;
+mod merge_on_pushdown;
+mod view_over_trigger_view;
 mod after_trigger_role;
+mod review_215_catalog;
 mod plpgsql_raise_legacy_strings;
 mod plpgsql_body_escape_warnings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
+mod catalog_lock_waits;
+mod view_limit_all;
+mod update_waits_members;
 mod currtid_relation_kinds;
+mod gist_nan_points;
 mod json_table_name_position;
+mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
 mod subscription_conninfo;
@@ -199,6 +211,7 @@ mod record_shape_reassign;
 mod rename_stored_text;
 mod view_stored_columns;
 mod server_files;
+mod server_version;
 mod database_locale;
 mod shared_catalog_ddl;
 mod shared_catalog_read;

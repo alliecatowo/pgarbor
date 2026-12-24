@@ -297,7 +297,14 @@ impl<'a> CatalogTxn<'a> {
                     continue;
                 }
                 let old = env.operator_info(*op).ok_or_else(|| errors::cache_lookup_failed("operator", *op))?;
-                let candidates = env.operator_candidates(None, &old.name)?;
+                // PostgreSQL rebuilds the constraint from deparsed text, which names an operator by
+                // search path when it is visible and by `OPERATOR(schema.op)` otherwise.
+                let candidates = if env.operator_is_visible(*op) {
+                    env.operator_candidates(None, &old.name)?
+                } else {
+                    let schema = snap.namespace(old.namespace).ok_or_else(|| errors::cache_lookup_failed("schema", old.namespace))?;
+                    env.operator_candidates(Some(&schema.name), &old.name)?
+                };
                 *op = pgarbor_types::ops::resolve_operator(&env, &old.name, Some(type_oid), type_oid, &candidates)?.oid;
                 check_exclusion_operator(&env, key.opclass, *op)?;
             }
@@ -1861,6 +1868,13 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             })?;
+            // PG leaves `relhastriggers` set when it drops the triggers, on both tables.
+            if con.enforced && !new_enforced {
+                let tables = [Some(as_enforced.table), as_enforced.fk.as_ref().map(|fk| fk.ref_table)];
+                for table in tables.into_iter().flatten() {
+                    self.set_sticky_flags(table, |r| r.had_trigger = true)?;
+                }
+            }
         }
         if queue_validation {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });

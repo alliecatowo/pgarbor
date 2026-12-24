@@ -25,6 +25,10 @@ Planner statistics are written without the schema-change lock and are no change 
 more, and VACUUM to move `datfrozenxid`. Both come last, and neither waits (`ExecTxn::try_lock_ddl`): when
 another transaction holds the lock or has changed the catalog since the snapshot, the next run does it.
 
+**The row updated in place.** Before it, VACUUM and ANALYZE do wait for a transaction that is writing the table's
+`pg_class` row, and VACUUM the database's `pg_database` row, as PG `heap_inplace_lock` does
+(`ExecTxn::wait_for_inplace_update`, which keeps no lock). Autovacuum does not wait and leaves the row alone.
+
 Differences from PostgreSQL that remain:
 - The sizes in `pg_class` roll back with the transaction; PostgreSQL updates them in place. Here they are fields
   of the statistics row, which is an ordinary row. To keep them past a rollback they would need storage that is

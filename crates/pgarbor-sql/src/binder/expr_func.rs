@@ -1081,13 +1081,16 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
     }
     if q.catalog.is_none() {
         // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
-        if let Some(routine) = q.schema.clone() {
-            if let Some(param) = super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || Ok(None))? {
-                return Ok(BoundArg::new(param, q.pos));
-            }
-        }
-        if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
-            return Ok(BoundArg::new(row.expr, q.pos));
+        // That hook runs only when the FROM lookup of `schema.name.*` finds nothing, so the FROM whole row is
+        // the hook's column side and wins.
+        let whole = match q.schema.clone() {
+            Some(routine) => super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || {
+                Ok(scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)?.map(|row| row.expr))
+            })?,
+            None => scope::whole_row_qualified(b, None, &q.name, q.pos)?.map(|row| row.expr),
+        };
+        if let Some(e) = whole {
+            return Ok(BoundArg::new(e, q.pos));
         }
     }
     scope::expand_star(b, Some(&q), q.pos)?;

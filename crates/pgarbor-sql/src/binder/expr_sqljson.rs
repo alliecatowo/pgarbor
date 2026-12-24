@@ -221,6 +221,23 @@ fn coercion(b: &mut Binder, returning: TypeId) -> Result<(TypeId, Option<BoundEx
     Ok((from, Some(converted)))
 }
 
+/// PG `use_json_coercion` for a `JSON_VALUE` result: a domain with checks is coerced from the item's JSON value.
+fn json_coercion(b: &Binder, op: SqlJsonOp, returning: TypeId) -> bool {
+    op == SqlJsonOp::Value
+        && pgarbor_types::registry::type_info(b.env, returning.oid).is_ok_and(|t| t.is_domain())
+        && super::ddl_alter::domain_has_constraints(b, returning.oid)
+}
+
+/// The location PG reports for a DEFAULT expression: a sub-select is at its opening parenthesis (its SubLink
+/// location), and a cast, collation or parenthesized expression is located where its operand is.
+fn default_location(b: &Binder, src: &Expr) -> Option<u32> {
+    match src {
+        Expr::Subquery(q) => super::expr_sublink::open_paren_pos(b, b.pos(&**q)),
+        Expr::Cast { expr, .. } | Expr::Collate { expr, .. } | Expr::Nested(expr) => default_location(b, expr),
+        _ => None,
+    }
+}
+
 /// Read `empty` / `error` and check that the function (or column kind) allows them.
 fn behavior(
     b: &mut Binder,
@@ -246,11 +263,7 @@ fn behavior(
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
             let src = call.expr(number(item, "arg"))?;
             let arg = bind_arg(b, src, ec)?;
-            // PG reports a sub-select DEFAULT at its opening parenthesis (the SubLink location).
-            let pos = match src {
-                Expr::Subquery(q) => super::expr_sublink::open_paren_pos(b, b.pos(&**q)),
-                _ => arg.pos,
-            };
+            let pos = default_location(b, src).or(arg.pos);
             check_default_expr(&arg.expr, pos)?;
             // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
             let env: &dyn TypeEnv = b.env;
@@ -391,6 +404,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Opt
         passing,
         coercion,
         coerce_from,
+        json_coercion: json_coercion(b, op, returning),
         wrapper: wrapper(spec),
         omit_quotes: text(spec, "quotes") == Some("omit"),
         on_empty,
@@ -548,6 +562,7 @@ fn level(
             passing: Vec::new(),
             coercion,
             coerce_from,
+            json_coercion: json_coercion(b, op, ty),
             wrapper: wrapper(column),
             omit_quotes: text(column, "quotes") == Some("omit"),
             on_empty,

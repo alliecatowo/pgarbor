@@ -293,7 +293,7 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Apply `f` to a stored relation, writing it back only when that changes it.
-    fn set_sticky_flags(&mut self, oid: Oid, f: impl FnOnce(&mut Relation)) -> Result<()> {
+    pub(crate) fn set_sticky_flags(&mut self, oid: Oid, f: impl FnOnce(&mut Relation)) -> Result<()> {
         let Some(old) = self.data.relations.get(&oid) else { return Ok(()) };
         let mut new = Relation::clone(old);
         f(&mut new);

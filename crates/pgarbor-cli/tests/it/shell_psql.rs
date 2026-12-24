@@ -434,3 +434,65 @@ fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("reached EOF without finding closing"), "{err}");
 }
+
+/// psql reads a condition that is not a boolean as false with a complaint. The complaint does not stop
+/// a script under `ON_ERROR_STOP`, and the `\else` branch of that `\if` runs.
+#[test]
+fn a_bad_if_value_is_a_complaint_and_the_else_branch_runs_under_on_error_stop() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    std::fs::write(&script, "\\set ON_ERROR_STOP on\n\\if maybe\n\\echo in\n\\else\n\\echo else\n\\endif\n\\echo after\n\\if\n\\echo empty\n\\else\n\\echo empty-else\n\\endif\n").unwrap();
+    let out = ok(c.run(&["shell", path(&c.db), "-f", path(&script)]));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "else\nafter\nempty-else\n");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("error: unrecognized value \"maybe\" for \"\\if expression\": Boolean expected\n"), "{err}");
+    assert!(err.contains("error: unrecognized value \"\" for \"\\if expression\": Boolean expected\n"), "{err}");
+}
+
+/// `\watch` ends an unterminated statement, as `\g` does: the statement runs again every second until
+/// the process is stopped, and the title names the interval as psql's does.
+#[test]
+fn a_watch_ends_an_unterminated_statement_and_runs_it_again() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("w.sql");
+    std::fs::write(&script, "select 7 as seven\\watch 1\n").unwrap();
+    let mut child = c.command().args(["shell", path(&c.db), "-f", path(&script)]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    child.kill().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned());
+    assert!(stdout.matches("(every 1s)").count() >= 1 && stdout.contains("seven"), "{stdout}");
+    assert!(!stderr.contains("syntax error"), "{stderr}");
+}
+
+/// psql refuses `\watch` with no query before it, and `-c` starts with an empty buffer: the command
+/// fails at once instead of running an empty statement again and again.
+#[test]
+fn a_watch_with_no_query_before_it_fails_at_once() {
+    let c = Cli::new();
+    c.init();
+    let out = c.run(&["shell", path(&c.db), "-c", "\\watch 1"]);
+    assert_ne!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("\\watch cannot be used with an empty query"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A watched statement that fails ends the watch, as psql's does, and the shell goes on.
+#[test]
+fn a_watch_ends_when_its_statement_fails() {
+    let (code, out, err) = shell("select 1/0\\watch 1\n\\echo still-here\n");
+    assert_eq!(code, 0);
+    assert!(err.contains("division by zero"), "{err}");
+    assert!(out.ends_with("still-here\n"), "{out}");
+    assert_eq!(out.matches("(every 1s)").count(), 1, "{out}");
+}
+
+/// `\echo` reads the escapes of a single-quoted word as psql does: `\n`, octal and hex codes, and a
+/// backslash before any other character stands for that character.
+#[test]
+fn echo_reads_backslash_escapes_inside_single_quotes_as_psql_does() {
+    let (code, out, _) = shell("\\echo 'a\\nb' 'x\\\\y' 'q\\'r' 'c\\101d' '\\x41'\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "a\nb x\\y q'r cAd A\n");
+}

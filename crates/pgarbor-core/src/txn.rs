@@ -1370,6 +1370,14 @@ impl Txn {
         Ok(true)
     }
 
+    /// Before an in-place update of the catalog row stored under `key` (PG `heap_inplace_lock`): wait
+    /// for a transaction that is updating or locking that row, so that its version is the one
+    /// updated. An autovacuum worker does not wait; false tells it to leave the row alone.
+    pub fn wait_for_inplace_update(&mut self, key: &[u8]) -> Result<bool> {
+        let policy = if self.session.autovacuum { WaitPolicy::SkipLocked } else { WaitPolicy::Block };
+        self.wait_for_key(key, policy)
+    }
+
     /// Show `value` to other transactions under `key` as this one's uncommitted `item`, until the
     /// transaction ends or the current subtransaction is rolled back.
     pub fn announce(&mut self, key: &[u8], item: u64, value: Vec<u8>) {

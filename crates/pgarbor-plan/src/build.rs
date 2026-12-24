@@ -118,7 +118,10 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     let result = match &q.body {
         QueryBody::Select(sel) => build_select_block(st, sel, q),
         QueryBody::Values(bv) => build_values_block(st, bv, q),
-        QueryBody::SetOp(body) => build_setop_block(st, body, q),
+        QueryBody::SetOp(body) => {
+            st.scratch.insert(crate::explain::SET_OPERATION, 1);
+            build_setop_block(st, body, q)
+        }
     };
     if has_with {
         let binds = cte::unregister_ctes(st);
@@ -1619,6 +1622,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         let plan = build_query(&mut st, &q)?;

@@ -526,7 +526,7 @@ pub fn branch_delete(db: Handle, name: &str) -> std::result::Result<(), FfiError
 
 /// Server version string reported by the engine (`SHOW server_version`).
 pub fn version() -> &'static str {
-    "18.7"
+    pgarbor_common::PG_VERSION
 }
 
 #[allow(dead_code)]

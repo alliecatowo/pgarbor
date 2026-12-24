@@ -38,7 +38,7 @@ const CONFIG: &[&str] = &[
 /// The value of a setting; what PostgreSQL shows for one its build did not record otherwise.
 fn config_value(name: &str) -> String {
     match name {
-        "VERSION" => "PostgreSQL 18.6".to_string(),
+        "VERSION" => format!("PostgreSQL {}", pgarbor_common::PG_VERSION),
         "BINDIR" => std::env::current_exe()
             .ok()
             .and_then(|exe| exe.parent().map(|dir| dir.display().to_string()))

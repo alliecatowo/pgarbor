@@ -14,6 +14,7 @@
 //!   "cannot insert into view", 0A000 "cannot insert into column"), map view attnums to base attnums,
 //!   add the view quals to UPDATE/DELETE, build the WITH CHECK OPTIONs and replace the target by the base
 //!   table (view column defaults override the base defaults).
+use crate::source::SourceMap;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, RelKind, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::{CatalogEnv, Relation};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -125,10 +126,18 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
     let bound = b.with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, &query, &names)));
     b.expanding_views.pop();
-    bound.map_err(|mut e| {
-        e.position = None;
-        e
-    })
+    // A bare `LIMIT ALL` is not in the parse tree: the binder looks for it in the running statement's
+    // text, which here is not the view's.
+    let written = select::limit_all_written(&SourceMap::new(&view.query.sql), &query);
+    bound
+        .map(|mut q| {
+            q.limit_all = q.limit.is_none() && (q.limit_all || written);
+            q
+        })
+        .map_err(|mut e| {
+            e.position = None;
+            e
+        })
 }
 
 /// PG `view_query_is_auto_updatable` (check_cols = false).
@@ -152,7 +161,7 @@ fn query_detail(q: &BoundQuery) -> Option<&'static str> {
     if !q.ctes.is_empty() {
         return Some("Views containing WITH are not automatically updatable.");
     }
-    if q.limit.is_some() || q.offset.is_some() {
+    if q.limit.is_some() || q.limit_all || q.offset.is_some() {
         return Some("Views containing LIMIT or OFFSET are not automatically updatable.");
     }
     if sel.has_aggs {

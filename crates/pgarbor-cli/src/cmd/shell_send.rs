@@ -19,7 +19,7 @@ use crate::sql_script::{self, ScriptItem};
 use crate::table::Expanded;
 
 /// Runs the statement that a send command ended. `command` is that command with its argument.
-pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, command: &str) -> CliResult<()> {
+pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, item: &ScriptItem, command: &str) -> CliResult<()> {
     let (name, _plus, arg) = crate::meta::parse(command);
     let arg = shell_meta::interpolate(arg.trim(), &settings.variables);
     // As in psql, a send command with nothing typed before it sends the previous query again.
@@ -34,6 +34,7 @@ pub(crate) fn run_sent(ctx: &mut Ctx, session: &mut Session, settings: &mut Shel
         "gset" => gset(ctx, session, settings, item, &sql, &arg),
         "gexec" => gexec(ctx, session, settings, item, &sql),
         "gdesc" => gdesc(ctx, session, settings, item, &sql),
+        "watch" => shell_tools::watch_sql(ctx, session, settings, branch, &sql, &arg).map(drop),
         _ => Err(CliError::from(PgError::unimplemented("CLI-09", &format!("\\{name}")))),
     }
 }

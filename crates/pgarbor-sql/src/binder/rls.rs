@@ -407,6 +407,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         limit: None,
         offset: None,
         limit_with_ties: false,
+        limit_all: false,
         locking: Vec::new(),
     };
     Ok(RangeEntry {

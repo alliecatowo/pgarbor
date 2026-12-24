@@ -100,6 +100,7 @@ pub(crate) fn changed_input(
 
 /// Lock and read a member row; `None` when it is gone or, changed meanwhile, no longer meets the statement's
 /// conditions. The second value is the input row over again for a changed row ([`changed_input`]).
+/// `before_wait` runs first when another transaction is in the way, waiting or committed.
 #[allow(clippy::type_complexity)]
 fn lock_member(
     ex: &mut Executor,
@@ -109,11 +110,19 @@ fn lock_member(
     input: &[Datum],
     rowid: u64,
     mode: LockMode,
+    before_wait: impl FnOnce(&mut Executor) -> Result<()>,
 ) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
     ex.txn().write_xid();
-    match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)
-        .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?
-    {
+    let mut lock = rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::SkipLocked)
+        .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?;
+    if matches!(lock, RowLock::NotAvailable | RowLock::Changed(_)) {
+        before_wait(ex)?;
+    }
+    if matches!(lock, RowLock::NotAvailable) {
+        lock = rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?;
+    }
+    match lock {
         RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
         RowLock::Current(img) => Ok(Some((img, None))),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
@@ -140,8 +149,20 @@ pub fn update_member(
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
     let mode = dml_update::member_lock_mode(ex, td, &mtd, target, spec, Some(input))?;
-    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid, mode)? else { return Ok(None) };
-    update_locked_member(ex, td, target, spec, changed.as_deref().unwrap_or(input), &mtd, rowid, old_member, None)
+    // As in `dml_update::update_one`: PG computes the new row before it tries to write it, so a statement
+    // that meets another transaction runs the assignments over the version it read, too.
+    let mut first: Option<Vec<Datum>> = None;
+    let locked = lock_member(ex, td, &mtd, policy, input, rowid, mode, |ex| {
+        if let Some(read) = input.get(..td.ncols()) {
+            first = Some(dml_update::build_new_row(ex, td, target, spec, read, input)?);
+        }
+        Ok(())
+    })?;
+    let Some((old_member, changed)) = locked else { return Ok(None) };
+    // The row did not change after all: what was computed then is its new version.
+    let computed = first.filter(|_| changed.is_none());
+    let input = changed.as_deref().unwrap_or(input);
+    write_member(ex, td, target, spec, input, &mtd, rowid, old_member, None, computed)
 }
 
 /// [`update_member`] for a row of `mtd` that is locked: `old_member` is its latest version, and `input` the
@@ -158,8 +179,37 @@ pub fn update_locked_member(
     old_member: Vec<Datum>,
     old_policy: Option<WcoKind>,
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
+    write_member(ex, td, target, spec, input, mtd, rowid, old_member, old_policy, None)
+}
+
+/// [`update_locked_member`]; `computed` is a new row the assignments have already made of this version.
+#[allow(clippy::too_many_arguments)]
+fn write_member(
+    ex: &mut Executor,
+    td: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    input: &[Datum],
+    mtd: &TableDesc,
+    rowid: u64,
+    old_member: Vec<Datum>,
+    old_policy: Option<WcoKind>,
+    computed: Option<Vec<Datum>>,
+) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let old_parent = partition::convert_row(mtd, td, &old_member);
-    let new_parent = dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?;
+    let new_parent = match computed {
+        Some(first) => {
+            let mut row = old_parent.clone();
+            for (attnum, _) in &spec.assignments {
+                let idx = dml_update::slot(*attnum, td.ncols())?;
+                if let (Some(to), Some(from)) = (row.get_mut(idx), first.get(idx)) {
+                    *to = from.clone();
+                }
+            }
+            row
+        }
+        None => dml_update::build_new_row(ex, td, target, spec, &old_parent, input)?,
+    };
     // As in PostgreSQL, before the row triggers: one that skips the row must not hide a denial.
     if let Some(kind) = old_policy {
         crate::constraints::check_rls_wco(ex, td, &old_parent, kind)?;
@@ -255,7 +305,7 @@ pub fn delete_member(
 ) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-    let lock = lock_member(ex, td, &mtd, policy, input, rowid, LockMode::ForUpdate)?;
+    let lock = lock_member(ex, td, &mtd, policy, input, rowid, LockMode::ForUpdate, |_| Ok(()))?;
     let Some((old_member, _)) = lock else { return Ok(None) };
     delete_locked_member(ex, td, &mtd, rowid, &old_member, None)
 }

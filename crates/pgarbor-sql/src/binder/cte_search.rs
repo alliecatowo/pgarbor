@@ -126,6 +126,14 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
     }
 }
 
+/// Whether a FROM item is one relation, maybe in parentheses, and no join.
+fn no_join(factor: &TableFactor) -> bool {
+    match factor {
+        TableFactor::NestedJoin { table_with_joins: t, .. } => t.joins.is_empty() && no_join(&t.relation),
+        _ => true,
+    }
+}
+
 /// A name for a column of the rewrite's own, `*kind n*`, lengthened until no column in `taken` has it.
 /// Short, so that truncation to `NAMEDATALEN` cannot make two of them equal.
 fn own_name(kind: &str, n: usize, taken: &[String]) -> String {
@@ -329,7 +337,7 @@ impl Clauses {
             let mut q = parse_query(&format!("SELECT {}", list.join(", ")))?;
             Ok(std::mem::take(&mut select_of(&mut q)?.projection))
         };
-        let single_self = select.from.len() == 1 && select.from.iter().all(|t| t.joins.is_empty());
+        let single_self = matches!(select.from.as_slice(), [t] if t.joins.is_empty() && no_join(&t.relation));
         let mut projection = Vec::with_capacity(select.projection.len());
         for item in std::mem::take(&mut select.projection) {
             match &item {
