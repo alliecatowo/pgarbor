@@ -47,6 +47,7 @@ pub mod describe;
 pub mod diff;
 pub mod drop;
 pub mod env;
+mod frozen_xid;
 pub mod errors;
 pub mod ext;
 pub mod index_am;

@@ -542,6 +542,14 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                     format!("transaction ID {id} is in the future"),
                 ));
             }
+            // Bootstrap and frozen ids are always committed; of the others below the oldest id
+            // the commit log says nothing (PG `TransactionIdInRecentPast`).
+            if id < FIRST_NORMAL_XID.into() {
+                return Ok(Datum::text("committed".to_string()));
+            }
+            if id < ex.txn().oldest_xid() {
+                return Ok(Datum::Null);
+            }
             let current = ex.txn().xid().unwrap_or_else(|| ex.txn().txn_id());
             let status = if id != current && ex.txn().is_running_xid(id) {
                 "in progress"

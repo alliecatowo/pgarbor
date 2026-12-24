@@ -39,7 +39,7 @@
 //! | relispopulated | `ViewDef::populated` for matviews, true otherwise |
 //! | relreplident | `ReplicaIdentity::as_char` for tables/matviews ('d' default); 'n' for views, indexes, sequences, composite types (oracle) |
 //! | relispartition / relrewrite | true for partitions (tables and indexes) / 0 |
-//! | relfrozenxid | `Oid(3)` for tables and matviews (FirstNormalTransactionId; PG shows the real xid), `Oid(0)` otherwise |
+//! | relfrozenxid | tables, matviews and TOAST tables: `crate::frozen_xid`; `Oid(0)` otherwise |
 //! | relminmxid | `Oid(1)` for tables and matviews, `Oid(0)` otherwise |
 //! | relacl | `d::acl_array(acl)` |
 //! | reloptions | `d::text_array` of `options`, NULL when empty |
@@ -187,7 +187,12 @@ impl VirtualRelation for PgRewrite {
 
 /// `pg_am` OID of the heap access method (tables and matviews).
 const HEAP_AM: Oid = 2;
-/// `FirstNormalTransactionId`: the constant `relfrozenxid` of tables and matviews.
+/// A transaction id as the 32-bit `xid` of a catalog column.
+fn oid_of(xid: u64) -> Oid {
+    xid as Oid
+}
+
+/// Marks the relations that have a `relfrozenxid`; [`class_row`] fills in the id.
 const FIRST_NORMAL_XID: Oid = 3;
 /// `FirstMultiXactId`: the constant `relminmxid` of tables and matviews.
 const FIRST_MULTIXACT_ID: Oid = 1;
@@ -571,6 +576,9 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
     let cols = match *entry {
         ClassEntry::System(r) => {
             let mut c = system_class_cols(r);
+            if c.relfrozenxid != 0 {
+                c.relfrozenxid = oid_of(snap.catalog_relfrozenxid(ctx.env.database(), ctx.session.oldest_xid()));
+            }
             if let Some(rel) = snap.relation(r.oid) {
                 c.relacl = d::acl_array(rel.acl.as_ref());
                 // A built-in table that ALTER ... SET TABLESPACE moved (shared catalogs stay in pg_global).
@@ -582,6 +590,9 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
         }
         ClassEntry::Relation(rel) => {
             let mut c = relation_class_cols(snap, rel);
+            if c.relfrozenxid != 0 {
+                c.relfrozenxid = oid_of(snap.relfrozenxid(rel, ctx.session.oldest_xid()));
+            }
             c.relpartbound = partition_bound_datum(snap, ctx.env, ctx.io_config, rel)?;
             c
         }
