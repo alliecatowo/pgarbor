@@ -72,7 +72,8 @@ fn upsert_checks_the_existing_and_updated_rows() {
     for sql in [upsert(3, 5, "v = 70"), upsert(3, 200, "v = 1")] {
         assert_eq!(error(&mut s, &sql), ("42501".into(), NEW_ROW.into()), "{sql}");
     }
-    execute(&mut s, &upsert(2, 5, "v = 1 WHERE false"));
+    // The policies see the conflicting row before WHERE does (18.7).
+    assert_eq!(error(&mut s, &upsert(2, 5, "v = 1 WHERE false")), ("42501".into(), existing.into()));
     execute(&mut s, &upsert(3, 5, "v = excluded.v"));
     execute(&mut s, &upsert(8, 8, "v = 1"));
     assert_eq!(count(&mut s, "SELECT v FROM t WHERE id = 3"), Datum::Int4(5));

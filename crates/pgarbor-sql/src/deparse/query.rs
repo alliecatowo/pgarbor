@@ -144,7 +144,7 @@ use pgarbor_types::{IoConfig, TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp, GroupingItem,
+use crate::ir::{RangeFunction, XmlOp, GroupingItem,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -2558,7 +2558,9 @@ fn collect_expr<'q>(
         if failure.is_some() {
             return false;
         }
-        d.add_type(node.ty.oid);
+        if !d.stored || records_result_type(&node.kind) {
+            d.add_type(node.ty.oid);
+        }
         // XMLTABLE's columns are not expressions of their own.
         if let ExprKind::Xml(x) = &node.kind {
             if let XmlOp::Table { columns, .. } = &x.op {
@@ -2570,6 +2572,12 @@ fn collect_expr<'q>(
             d.add_operator(op);
         }
         match &node.kind {
+            // Reading a field of a composite value uses that column (18.6 `find_expr_references_walker`).
+            ExprKind::FieldSelect(f) => {
+                if let Some(dep) = crate::binder::expr_misc::field_dependency(d.env, f.arg.ty.oid, f.field) {
+                    d.add(dep);
+                }
+            }
             ExprKind::Column(c) => {
                 if let Err(err) = add_column_dep(c, stack, d) {
                     failure = Some(err);
@@ -2634,6 +2642,17 @@ fn collect_expr<'q>(
     }
 }
 
+/// Whether a stored expression depends on the result type of such a node. PostgreSQL records none for a
+/// variable (a whole row depends on its relation) or for what calls a function or an operator
+/// (`find_expr_references_walker`); a cast is kept, since its text names the type.
+pub(crate) fn records_result_type(kind: &ExprKind) -> bool {
+    match kind {
+        ExprKind::Column(_) | ExprKind::Op(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) => false,
+        ExprKind::FuncCall(f) => f.is_cast_call,
+        _ => true,
+    }
+}
+
 /// Records the relation column behind a `Column` reference (system and whole-row references add nothing;
 /// the relation itself is recorded from the range table).
 fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) -> Result<()> {
@@ -2653,6 +2672,11 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
         }
     }
     if let Some(entry) = stack[level].get(idx) {
+        if let RangeKind::Function { funcs, .. } = &entry.kind {
+            if let Some(dep) = function_attribute(d.env, funcs, c.attnum) {
+                d.add(dep);
+            }
+        }
         // A view is bound as the sub-select it expands to; the columns read are still its own.
         let oid = match &entry.kind {
             RangeKind::Relation { oid, .. } => Some(*oid),
@@ -2664,6 +2688,24 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
         }
     }
     Ok(())
+}
+
+/// The attribute behind column `attnum` of a `FROM` function that returns a composite type: reading it
+/// uses that attribute (18.6 `process_function_rte_ref`).
+fn function_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction], attnum: i16) -> Option<ObjAddr> {
+    let mut position = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    let func = funcs.iter().find(|f| match position.checked_sub(f.columns.len()) {
+        Some(rest) => {
+            position = rest;
+            false
+        }
+        None => true,
+    })?;
+    let composite = crate::binder::expr_misc::field_dependency(env, func.expr.ty.oid, 1)?;
+    let snapshot = env.snapshot();
+    let mut attributes = snapshot.relation(composite.oid)?.columns.iter().enumerate().filter(|(_, c)| !c.dropped);
+    let (index, _) = attributes.nth(position)?;
+    Some(ObjAddr::column(composite.oid, i16::try_from(index + 1).ok()?))
 }
 
 #[cfg(test)]

@@ -94,6 +94,9 @@ pub fn run_ddl<T>(
         let res = ddl.finish_statement(stamp)?;
         (value, res)
     };
+    if cx.stmt.security_restricted {
+        crate::temp::check_restricted_types(&res.snapshot, &res.outcome.created)?;
+    }
     cx.set_catalog_snapshot(res.snapshot.clone());
     if !res.outcome.dropped.is_empty() {
         crate::event_trigger::note_drop();
