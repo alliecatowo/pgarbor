@@ -22,6 +22,8 @@ pub const META_ORIGIN: &str = "origin";
 /// The first transaction id no committed row version can carry (u64 LE). Written with every commit
 /// that writes rows, so ids stay unique across restarts.
 pub const META_NEXT_XID: &str = "next_xid";
+/// Settings written by `ALTER SYSTEM`, for the whole file (JSON array of `[name, value]`).
+pub const META_AUTO_CONF: &str = "auto_conf";
 
 pub fn encode_format(version: u32) -> Vec<u8> {
     version.to_le_bytes().to_vec()

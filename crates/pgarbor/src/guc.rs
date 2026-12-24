@@ -276,6 +276,61 @@ impl GucTable {
         Ok(())
     }
 
+    /// The value `ALTER SYSTEM SET name = values` stores: the list joined and checked.
+    pub(crate) fn file_value(&self, name: &str, values: &[String]) -> Result<String> {
+        if is_placeholder_name(name) {
+            check_custom_name(name)?;
+            return Ok(values.join(", "));
+        }
+        let inner = self.inner.borrow();
+        let idx = lookup(&inner, name)?;
+        let text = guc_value::join_set_values(inner.slots[idx].def, values)?;
+        validate_value(&inner, idx, &text)
+    }
+
+    /// 42704 unless `name` is a parameter or a well-formed custom one.
+    pub(crate) fn show_known(&self, name: &str) -> Result<()> {
+        if is_placeholder_name(name) {
+            return check_custom_name(name);
+        }
+        lookup(&self.inner.borrow(), name).map(|_| ())
+    }
+
+    /// The stored server settings went from `old` to `new` (both empty at session start: then `new` is all).
+    /// A parameter whose reset value comes from a stronger source keeps it, and what the session SET stays.
+    pub(crate) fn reload_file_settings(&self, old: &[(String, String)], new: &[(String, String)]) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        for (name, _) in old.iter().chain(new) {
+            let value = new.iter().find(|(n, _)| n == name).map(|(_, v)| v);
+            if is_placeholder_name(name) {
+                if let Some(value) = value {
+                    let placeholder = Placeholder { value: value.clone(), reset: value.clone() };
+                    inner.placeholders.entry(name.to_ascii_lowercase()).or_insert(placeholder);
+                }
+                continue;
+            }
+            let idx = lookup(inner, name)?;
+            let slot = &inner.slots[idx];
+            if !matches!(slot.reset_source, GucSource::Default | GucSource::ConfigurationFile) {
+                continue;
+            }
+            let (text, source) = match value {
+                Some(value) => (validate_value(inner, idx, value)?, GucSource::ConfigurationFile),
+                None => (GucTable::new(true).show(name)?, GucSource::Default),
+            };
+            let follows = inner.slots[idx].source == inner.slots[idx].reset_source;
+            let slot = &mut inner.slots[idx];
+            slot.reset_val = text.clone();
+            slot.reset_source = source;
+            if follows {
+                slot.value = text;
+                set_source(inner, idx, source);
+            }
+        }
+        Ok(())
+    }
+
     /// Apply one stored `ALTER DATABASE/ROLE ... SET` entry at connection start. PostgreSQL applies
     /// these as superuser with WARNING elevel (`ProcessGUCArray`). For PGArbor this requires
     /// persisted proof of a setter with the right to set it (legacy entries are treated as unprivileged). An entry that

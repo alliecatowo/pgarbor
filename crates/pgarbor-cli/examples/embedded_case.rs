@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::rc::Rc;
-use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, Session, SessionOptions, StatementResult};
+use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, OpenOptions, Session, SessionOptions, StatementResult};
 use pgarbor_common::{PgError, Result, SqlState};
 use serde_json::{json, Value};
 
@@ -105,7 +105,9 @@ fn observation(client: &mut Client, index: usize, name: &str, kind: &str, sql: &
     Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":start.elapsed().as_millis()}))
 }
 fn run(req: Value) -> Result<Value> {
-    let db=Database::in_memory()?;
+    // The recorded cases come from a PostgreSQL that runs with autovacuum off (the harness's server
+    // settings), where CREATE INDEX and the like leave the table's estimates alone.
+    let db=Database::create("memory.pga",OpenOptions{settings:vec![("autovacuum".into(),"off".into())],..OpenOptions::in_memory()})?;
     let mut options=SessionOptions::default();
     if let Some(gucs)=req["gucs"].as_object() {for (k,v) in gucs {if let Some(v)=v.as_str(){options.startup_gucs.push((k.clone(),v.into()));}}}
     let mut setup=Vec::new();

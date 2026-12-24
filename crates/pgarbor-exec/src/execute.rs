@@ -185,6 +185,7 @@ fn dispatch(
         S::Copy(c) => crate::copy::execute_copy(cx, c, plan, chan),
         S::Transaction(_)
         | S::Set(_)
+        | S::AlterSystem { .. }
         | S::SetRole { .. }
         | S::SetSessionAuthorization { .. }
         | S::Reset(_)

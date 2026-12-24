@@ -260,6 +260,7 @@ impl Session {
 
     /// Everything of `run_statement` between the activity bookkeeping (module docs, steps 1-8).
     fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+        self.follow_server_settings()?;
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         if let Some(txn) = self.txn.as_mut() {

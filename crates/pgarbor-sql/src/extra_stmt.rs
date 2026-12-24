@@ -510,6 +510,8 @@ pub enum ExtraStatement {
     /// `<feature> is not supported by PGArbor yet`. Examples of `feature`: `CREATE RULE`,
     /// `CREATE CAST`, `ALTER SYSTEM`, `SECURITY LABEL`.
     Unsupported { feature: String },
+    /// `ALTER SYSTEM`, followed by a `SET` or `RESET` statement.
+    AlterSystem(Box<sqlparser::ast::Statement>),
 }
 
 /// Supported `ALTER MATERIALIZED VIEW` actions.

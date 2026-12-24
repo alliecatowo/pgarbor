@@ -1344,6 +1344,8 @@ pub enum BoundStatement {
     // --- session / transaction / utility ---
     Transaction(TransactionStmt),
     Set(SetStmt),
+    /// `ALTER SYSTEM SET name = values`; `values` None is `RESET name`, `name` None `RESET ALL`.
+    AlterSystem { name: Option<String>, values: Option<Vec<String>> },
     /// `SET [LOCAL] ROLE name` (`None` = `ROLE NONE` / RESET ROLE).
     SetRole { role: Option<String>, local: bool },
     /// `SET [LOCAL] SESSION AUTHORIZATION name` (`None` = DEFAULT).
@@ -1489,6 +1491,7 @@ impl BoundStatement {
             },
             BoundStatement::Lock(_) => "LOCK TABLE".into(),
             BoundStatement::SetConstraints(_) => "SET CONSTRAINTS".into(),
+            BoundStatement::AlterSystem { .. } => "ALTER SYSTEM".into(),
             BoundStatement::Do(_) => "DO".into(),
             BoundStatement::Call(_) => "CALL".into(),
         }

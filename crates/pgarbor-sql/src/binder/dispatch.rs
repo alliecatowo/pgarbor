@@ -379,6 +379,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_drop::bind_comment_constraint(b, name, table, *domain, comment.as_deref())
         }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
+        ExtraStatement::AlterSystem(statement) => utility_session::bind_alter_system(b, statement),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
     }
 }

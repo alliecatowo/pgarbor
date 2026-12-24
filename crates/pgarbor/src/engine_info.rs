@@ -437,6 +437,7 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
     }
     fn reload_config(&self) -> Result<()> {
+        self.db.inner.server.load(&self.db.inner.engine)?;
         self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
         Ok(())
     }
