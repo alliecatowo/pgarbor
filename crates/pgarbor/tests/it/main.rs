@@ -5,7 +5,6 @@ mod support;
 
 mod after_trigger_role;
 mod concurrent_index_build;
-mod constraints_beside_writers;
 mod key_share_locks;
 mod restarted_statements;
 mod enum_new_value;
@@ -112,6 +111,7 @@ mod database_locale;
 mod shared_catalog_ddl;
 mod shared_catalog_read;
 mod correlated_queries;
+mod constraints_beside_writers;
 mod sql_analyze_statistics;
 mod window_user_aggregate;
 mod p16_types_c;
