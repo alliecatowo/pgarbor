@@ -27,13 +27,13 @@ impl CatalogSnapshot {
         self.database(database).map_or(0, |d| d.frozen_xid).max(oldest)
     }
 
-    /// What `datfrozenxid` of the connected database `database` is now: the oldest `relfrozenxid`
-    /// of its catalogs and its tables.
-    pub fn oldest_relfrozenxid(&self, database: Oid, oldest: u64) -> u64 {
+    /// What `datfrozenxid` of the connected database is now: the oldest `relfrozenxid` of its
+    /// catalogs (`catalogs`) and its tables.
+    pub fn oldest_relfrozenxid(&self, catalogs: u64, oldest: u64) -> u64 {
         self.user_relations()
             .filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))
             .map(|r| self.relfrozenxid(r, oldest))
-            .fold(self.catalog_relfrozenxid(database, oldest), u64::min)
+            .fold(catalogs, u64::min)
     }
 }
 

@@ -1218,6 +1218,10 @@ pub struct BoundVacuum {
     pub skip_locked: bool,
     /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
     pub only_database_stats: bool,
+    /// `VACUUM (FREEZE)`: freeze the rows of every finished transaction.
+    pub freeze: bool,
+    /// `VACUUM (SKIP_DATABASE_STATS)`: `datfrozenxid` stays as it is.
+    pub skip_database_stats: bool,
     /// `PROCESS_MAIN` and `PROCESS_TOAST`: clean the table itself, its TOAST table.
     pub process_main: bool,
     pub process_toast: bool,

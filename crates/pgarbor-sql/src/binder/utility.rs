@@ -993,6 +993,8 @@ pub fn bind_vacuum(
         full,
         skip_locked,
         only_database_stats,
+        freeze,
+        skip_database_stats,
         process_main,
         process_toast,
         truncate,
