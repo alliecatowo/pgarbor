@@ -25,9 +25,9 @@ use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
 use pgarbor_common::page;
 use pgarbor_common::page::PageFill;
-use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID, TxnId};
 use std::collections::hash_map::Entry;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -64,7 +64,13 @@ pub(crate) struct RowCounters {
     gaps: Vec<Range<u64>>,
     /// Fill of the page of the last slot.
     fill: PageFill,
+    /// The slots versions of running transactions got, and their bytes: nobody else reads these versions, so
+    /// VACUUM learns from here that the slots are taken. Those of ended transactions go now and then.
+    taken: HashMap<TxnId, Vec<Taken>>,
 }
+
+/// Neighbouring slots on one page, and the bytes of the versions in them.
+pub(crate) type Taken = (Range<u64>, u32);
 
 /// Where the next insert looks first (PostgreSQL's `rd_targblock`).
 #[derive(Clone, Copy, Debug, Default)]
@@ -109,16 +115,31 @@ impl IdAllocator {
         self.tables().get(table).filter(|c| c.saved.is_none_or(|s| s < c.slot)).map(|c| c.slot)
     }
 
-    /// Replace the table's free slots, if its counters are in use. Returns the old ones.
-    pub(crate) fn set_page_space(&self, table: &TableKey, space: PageSpace) -> PageSpace {
+    /// [`RowCounters::vacuum_begins`] and the slot the next version gets, at least `next`.
+    pub(crate) fn vacuum_begins(
+        &self,
+        table: &TableKey,
+        next: u64,
+        running: impl FnOnce() -> HashSet<TxnId>,
+    ) -> (u64, PageSpace, Vec<Taken>) {
         match self.tables().get_mut(table) {
             Some(c) => {
-                // The page at the end is filled by the counter, which takes over what VACUUM found there.
-                c.fill = PageFill::default();
-                c.target = Target::default();
-                std::mem::replace(&mut c.space, space)
+                let (space, taken) = c.vacuum_begins(&running());
+                (next.max(c.slot), space, taken)
             }
-            None => PageSpace::default(),
+            None => (next, PageSpace::default(), Vec::new()),
+        }
+    }
+
+    /// Replace the table's free slots with those VACUUM found below slot `end`, if its counters are in use.
+    pub(crate) fn set_page_space(&self, table: &TableKey, mut space: PageSpace, end: u64) {
+        if let Some(c) = self.tables().get_mut(table) {
+            // Versions written since VACUUM looked have slots from `end` on.
+            space.appended_since(end, c.slot);
+            // The page at the end is filled by the counter, which takes over what VACUUM found there.
+            c.fill = PageFill::default();
+            c.target = Target::default();
+            c.space = space;
         }
     }
 
@@ -181,7 +202,7 @@ impl IdAllocator {
                     Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
                 };
                 let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
+                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
             }
         };
         c.rowid = c.rowid.max(rowid);
@@ -256,6 +277,26 @@ impl RowCounters {
         if self.last_page() == Some(block) {
             self.fill = PageFill::of(self.space.free(block));
         }
+    }
+
+    fn note(&mut self, txn: TxnId, slot: u64, size: u32) {
+        let len = size.next_multiple_of(8);
+        let runs = self.taken.entry(txn).or_default();
+        match runs.last_mut() {
+            Some((run, bytes)) if run.end == slot && page::block_of(run.start) == page::block_of(slot) => {
+                run.end += 1;
+                *bytes = bytes.saturating_add(len);
+            }
+            _ => runs.push((slot..slot.saturating_add(1), len)),
+        }
+    }
+
+    /// Before VACUUM looks for empty slots: hand over the space, and tell which slots the transactions in
+    /// `running` got. Both at once, so that every later version gets `next` or a later slot.
+    pub(crate) fn vacuum_begins(&mut self, running: &HashSet<TxnId>) -> (PageSpace, Vec<Taken>) {
+        self.taken.retain(|txn, _| running.contains(txn));
+        let taken = self.taken.values().flatten().cloned().collect();
+        (std::mem::take(&mut self.space), taken)
     }
 
     /// A slot the counter has not handed out, as PG `RelationGetBufferForTuple` picks its page: the one the
@@ -352,6 +393,7 @@ pub(crate) fn place_rows(
                     // A slot VACUUM freed places the row before rows with lower row ids. Every slot of a
                     // listed page is recorded: a restart learns from the records what has been filled.
                     let rowid = if slot < end { c.rowid } else { c.rowid.max(slot) };
+                    c.note(txn.id, slot, *size);
                     (slot, rowid, listed || slot < end)
                 }
             };
@@ -363,7 +405,11 @@ pub(crate) fn place_rows(
 }
 
 pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
-    with_counters(txn, relid, |c| Ok(c.place(relid, size, reserve)?.0))
+    with_counters(txn, relid, |c| {
+        let slot = c.place(relid, size, reserve)?.0;
+        c.note(txn.id, slot, size);
+        Ok(slot)
+    })
 }
 
 /// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
@@ -379,6 +425,9 @@ pub(crate) fn place_on_page(
     with_counters(txn, relid, |c| {
         let mut freed = Vec::new();
         let (slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
+        if let Some(slot) = slot {
+            c.note(txn.id, slot, size);
+        }
         Ok((slot, freed, due))
     })
 }
@@ -398,10 +447,17 @@ fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters)
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
             let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
         }
     };
-    take(c)
+    let before = c.taken.len();
+    let taken = take(c);
+    // Tables that are not vacuumed forget ended transactions here.
+    if c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two() {
+        let running = engine.running_transactions();
+        c.taken.retain(|txn, _| running.contains(txn));
+    }
+    taken
 }
 
 /// Up to `n` free slots of the table in `within`, the first ones.
@@ -584,7 +640,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), taken: HashMap::new(), fill: PageFill::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);
