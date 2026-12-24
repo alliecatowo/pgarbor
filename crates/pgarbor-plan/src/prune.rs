@@ -414,6 +414,10 @@ impl Builder<'_, '_> {
                 let values: Vec<BoundExpr> = match &strip(&s.right).kind {
                     ExprKind::Const(Datum::Null) => return Ok(Match::Contradiction),
                     ExprKind::Const(Datum::Array(a)) => {
+                        // No value passes ANY of no values. (ALL of none says nothing.)
+                        if s.use_or && a.items.is_empty() {
+                            return Ok(Match::Contradiction);
+                        }
                         // The operator is strict: a NULL adds nothing to ANY, and no value passes ALL with one.
                         if !s.use_or && a.items.iter().any(Datum::is_null) {
                             return Ok(Match::Contradiction);
