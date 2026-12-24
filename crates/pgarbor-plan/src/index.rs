@@ -1774,9 +1774,9 @@ pub(crate) fn choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRe
 }
 
 /// The ways to read a system catalog that is alone in its query. In a join it is read in one way.
-pub(crate) fn catalog_choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRef, names: &[SortKeySpec]) -> Result<Vec<Choice>> {
+pub(crate) fn catalog_choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRef, names: &[SortKeySpec], loops: Option<f64>) -> Result<Vec<Choice>> {
     let rel = crate::system_index::estimate(st, table.oid);
-    choices_of(st, scan, table, names, None, rel)
+    choices_of(st, scan, table, names, loops, rel)
 }
 
 fn choices_of<'c>(
@@ -1983,10 +1983,13 @@ fn catalog_index_scan(
     wanted: &Wanted,
 ) -> Result<Option<PlanNode>> {
     // Row ids and system columns are numbered over the whole catalog.
-    if !crate::system_index::scans_by_index(scan, table) || wanted.loops.is_some() {
+    if !crate::system_index::scans_by_index(scan, table) {
         return Ok(None);
     }
-    let Some(rel) = crate::system_index::estimate(st, table.oid) else { return Ok(None) };
+    let Some(mut rel) = crate::system_index::estimate(st, table.oid) else { return Ok(None) };
+    if let Some(loops) = wanted.loops {
+        rel.loops = loops.max(1.0);
+    }
     let mut all = candidates(st, scan, table, wanted)?;
     let i = match &wanted.pick {
         // The search over paths has chosen.

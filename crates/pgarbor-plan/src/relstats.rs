@@ -102,6 +102,9 @@ impl<'a> RelEstimate<'a> {
     /// `None` for a relation without stored rows (or, in tests, without a catalog entry).
     pub fn of(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
         let env = st.ctx.env;
+        if let Some(catalog) = crate::system_index::estimate(st, table) {
+            return Ok(Some(catalog));
+        }
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;

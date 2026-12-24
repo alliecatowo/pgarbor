@@ -47,7 +47,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub(crate) stores: NodeStores,
     cte_stores: Vec<(u32, SharedStore)>,
     /// The relations of the nodes built so far.
-    relations: Vec<pgarbor_common::Oid>,
+    pub(crate) relations: Vec<pgarbor_common::Oid>,
     /// A `LockRows` node was built.
     pub locks_rows: bool,
     /// A recheck runs a side of a semijoin again to find the partner a row had.
@@ -122,14 +122,20 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
         Some(store)
     }
 
-    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
-    /// collecting statistics.
-    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+    /// The number of the next node in plan order, whose measurements it is.
+    pub(crate) fn number(&mut self) -> usize {
         let idx = self.counter;
         self.counter += 1;
         if let Some(s) = &self.stats {
             s.borrow_mut().push(NodeActual::default());
         }
+        idx
+    }
+
+    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
+    /// collecting statistics.
+    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+        let idx = self.number();
         if !matches!(node.kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Limit(_) | NodeKind::Sort(_)) {
             self.rewinds = false;
         }
