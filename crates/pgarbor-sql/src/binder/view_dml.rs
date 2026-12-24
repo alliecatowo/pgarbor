@@ -852,7 +852,7 @@ fn expand_whole_rows(info: &ViewInfo, names: &[String], expr: &mut BoundExpr, rt
             };
             args.push(BoundExpr::column(depth, rt, attnum, column.ty));
         }
-        let row = RowExpr { args, names: names.to_vec(), explicit_cast: false, join_alias: None };
+        let row = RowExpr { args, names: names.to_vec(), explicit_cast: false, join_alias: None, version: None };
         *e = BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty);
         // The new references are still to be substituted, by the caller's next pass.
         Ok(true)

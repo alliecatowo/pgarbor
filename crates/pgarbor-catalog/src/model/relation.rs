@@ -232,6 +232,9 @@ pub struct ColumnDefault {
     pub expr: StoredExpr,
 }
 
+/// The name in `attoptions` that is reserved for the attribute version (PG `ATTRIBUTE_VERSION_ATTOPTION`).
+pub const ATTRIBUTE_VERSION_OPTION: &str = "pg_attver";
+
 /// One column (`pg_attribute` row with attnum > 0).
 ///
 /// Invariants:
@@ -294,6 +297,10 @@ pub struct Column {
     /// What a dropped column keeps of its type: `attlen`, `attbyval`, `attalign`, `attstorage`.
     #[serde(default)]
     pub dropped_layout: Option<(i16, bool, u8, u8)>,
+    /// The attribute version (PG `pg_attver` in `attoptions`): when the type of this attribute, or of one
+    /// before it, last changed. 0 for attributes older than attribute versions.
+    #[serde(default)]
+    pub version: u64,
 }
 
 fn default_true() -> bool {
@@ -324,6 +331,7 @@ impl Column {
             storage: None,
             compression: None,
             dropped_layout: None,
+            version: 0,
         }
     }
     /// PG's name for a dropped column: `........pg.dropped.<attnum>........`.
@@ -412,6 +420,10 @@ fn is_zero(oid: &Oid) -> bool {
 pub const TOAST_OPTION: &str = "toast.";
 
 impl Relation {
+    /// The version of the last attribute, the highest one (PG `TupleDescGetVersion`).
+    pub fn last_version(&self) -> u64 {
+        self.columns.last().map_or(0, |c| c.version)
+    }
     /// The TOAST table and its index as catalog objects (PG `create_toast_table`).
     pub fn toast_objects(&self) -> Option<(Relation, Index)> {
         const OID: Oid = 26;

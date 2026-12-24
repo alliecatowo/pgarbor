@@ -5742,6 +5742,27 @@ fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
     Ok(out)
 }
 
+/// The name in `schema.substring(...)` is that of an ordinary function (gram.y `func_name`): only without a schema
+/// do these words open a call with a syntax of its own.
+fn qualified_function_names(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+    let mut out = toks.to_vec();
+    for i in 1..out.len() {
+        let called = next_significant(toks, i + 1).is_some_and(|open| matches!(toks[open].token, Token::LParen));
+        if !matches!(toks[i - 1].token, Token::Period) || !called {
+            continue;
+        }
+        if let Token::Word(w) = &mut out[i].token {
+            if matches!(
+                w.keyword,
+                Keyword::SUBSTRING | Keyword::SUBSTR | Keyword::POSITION | Keyword::OVERLAY | Keyword::TRIM | Keyword::EXTRACT | Keyword::CEIL | Keyword::FLOOR
+            ) {
+                w.keyword = Keyword::NoKeyword;
+            }
+        }
+    }
+    out
+}
+
 /// `substring(string SIMILAR pattern ESCAPE escape)` (gram.y `substr_list`) is the three-argument call
 /// `substring(string, pattern, escape)`: inside a `substring(..)` call, a depth-1 `SIMILAR` (not
 /// `SIMILAR TO`) and the `ESCAPE` after it become `FROM` and `FOR`, the same call to PostgreSQL, which
@@ -9387,7 +9408,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = mark_conflict_target_positions(&toks);
     let toks = mark_conflict_without_target(&toks);
     let toks = mark_conflict_where(&toks, src)?;
-    let toks = substring_similar_args(&toks);
+    let toks = qualified_function_names(&substring_similar_args(&toks));
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
     let toks = grant_signature_types(&toks, src)?;

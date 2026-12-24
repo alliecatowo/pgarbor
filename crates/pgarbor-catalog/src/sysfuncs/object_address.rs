@@ -32,7 +32,7 @@ fn undefined(message: impl Into<String>) -> PgError {
 }
 
 fn record(classid: Oid, oid: Oid, sub_id: i32) -> Datum {
-    Datum::Record(vec![Datum::Oid(classid), Datum::Oid(oid), Datum::Int4(sub_id)])
+    Datum::record(vec![Datum::Oid(classid), Datum::Oid(oid), Datum::Int4(sub_id)])
 }
 
 fn address(class: ObjClass, oid: Oid) -> Datum {

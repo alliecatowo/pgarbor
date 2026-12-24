@@ -330,7 +330,7 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place) -> Result<()> {
         let (mut output, stays) = match usize::try_from(attnum).ok().map(|n| n.checked_sub(1)) {
             // All columns: what an outer join adds is no row at all, not one of NULLs.
             Some(None) => {
-                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None };
+                let row = RowExpr { args: outputs.clone(), names: names.clone(), explicit_cast: false, join_alias: None, version: None };
                 (BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty), at != Seen::Plain || by_name.always.contains(&true))
             }
             Some(Some(i)) => {

@@ -92,6 +92,9 @@ pub(super) fn entry(ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], k
 
 fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
     let (key, value) = entry(ex, idx, rowid, row, keys)?;
+    if value.get(8..).is_some_and(|encoded| tuple::has_stamps(keys, encoded)) {
+        ex.txn().note_composite_versions();
+    }
     if fresh {
         ex.txn().put_fresh(&key, &value)
     } else {
