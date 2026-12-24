@@ -102,7 +102,18 @@ pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
 /// Drop every object in this session's temporary namespace (`DISCARD TEMP`, session end).
 pub fn drop_temp_objects(cx: &mut ExecContext) -> Result<()> {
     let Some(temp) = cx.se.env.existing_temp_namespace() else { return Ok(()) };
-    let target = [ObjectAddress::new(ObjClass::Namespace, temp)];
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_quietly(&target))?;
+    let mut targets = vec![ObjectAddress::new(ObjClass::Namespace, temp)];
+    let toast = pgarbor_catalog::temp_schema::toast_namespace_of_temp(temp);
+    if cx.se.env.snapshot().namespace(toast).is_some() {
+        targets.push(ObjectAddress::new(ObjClass::Namespace, toast));
+    }
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_quietly(&targets))?;
+    run_followups(cx, &outcome.follow_ups, None, &[])
+}
+
+/// `DISCARD TEMP`: everything temporary goes, the session's temporary schemas stay.
+pub fn discard_temp_objects(cx: &mut ExecContext) -> Result<()> {
+    let Some(temp) = cx.se.env.existing_temp_namespace() else { return Ok(()) };
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_schema_contents_quietly(temp))?;
     run_followups(cx, &outcome.follow_ups, None, &[])
 }

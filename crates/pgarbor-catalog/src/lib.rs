@@ -34,6 +34,7 @@
 
 mod open_collations;
 pub mod pending;
+pub mod temp_schema;
 pub mod acl;
 pub mod branch_read;
 pub mod builtin;

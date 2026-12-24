@@ -267,8 +267,7 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.env()?.check_temp_create(self.current_user(), ns)?;
-        let name = format!("pg_temp_{}", ns.wrapping_sub(crate::search_path::TEMP_NAMESPACE_BASE));
-        self.put(CatalogObject::Namespace(Namespace { oid: ns, name, owner: BOOTSTRAP_SUPERUSER, acl: None }))
+        self.create_temp_schemas(ns)
     }
 
     /// Reject creating/moving objects into `pg_catalog`, `pg_toast`, or temp schemas of other
@@ -278,6 +277,12 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn check_creatable_namespace(&mut self, ns: Oid, name: &str) -> Result<()> {
         self.ensure_temp_namespace(ns)?;
+        if let Some(toast) = self.env()?.path().temp_namespace.map(crate::temp_schema::toast_namespace_of_temp) {
+            if ns == toast {
+                let schema = self.env()?.snapshot().namespace(ns).map_or_else(String::new, |n| n.name.clone());
+                return Err(errors::system_catalog_create_denied(&schema, name));
+            }
+        }
         match ns {
             PG_CATALOG_NAMESPACE => Err(errors::system_catalog_create_denied("pg_catalog", name)),
             PG_TOAST_NAMESPACE => Err(errors::system_catalog_create_denied("pg_toast", name)),
