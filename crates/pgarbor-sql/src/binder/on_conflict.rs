@@ -358,26 +358,37 @@ fn form_free(e: &BoundExpr) -> Result<BoundExpr> {
     })
 }
 
-/// The inference predicate with its constant arms settled, as PG's planner simplifies it before the proof: an OR
-/// drops the arms that are never true, and an AND with such an arm is false.
+/// The inference predicate with its constant arms settled, as PG's planner simplifies it before the proof
+/// (`eval_const_expressions`, then `canonicalize_qual`): an OR drops the arms that are never true, an AND with such an
+/// arm is false, and arms that are all NULL leave NULL.
 fn settled(mut e: BoundExpr) -> BoundExpr {
     let ExprKind::Bool(b) = &mut e.kind else { return e };
     if !matches!(b.op, BoolOp::And | BoolOp::Or) {
         return e;
     }
     let and = b.op == BoolOp::And;
-    let never = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Null | Datum::Bool(false)));
+    let null = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Null));
+    let fals = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Bool(false)));
     let always = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Bool(true)));
     b.args = std::mem::take(&mut b.args).into_iter().map(settled).collect();
-    let false_of = |ty| BoundExpr::constant(Datum::Bool(false), ty);
-    if and && b.args.iter().any(never) {
-        return false_of(e.ty);
+    if and && b.args.iter().any(fals) {
+        return BoundExpr::constant(Datum::Bool(false), e.ty);
     }
-    b.args.retain(|a| if and { !always(a) } else { !never(a) });
-    match b.args.len() {
-        0 => BoundExpr::constant(Datum::Bool(and), e.ty),
-        1 => b.args.pop().unwrap_or_else(|| false_of(e.ty)),
-        _ => e,
+    b.args.retain(|a| if and { !always(a) } else { !fals(a) });
+    if !b.args.is_empty() && b.args.iter().all(null) {
+        return BoundExpr::constant(Datum::Null, e.ty);
+    }
+    if and && b.args.iter().any(null) {
+        return BoundExpr::constant(Datum::Bool(false), e.ty);
+    }
+    b.args.retain(|a| !null(a));
+    match b.args.pop() {
+        None => BoundExpr::constant(Datum::Bool(and), e.ty),
+        Some(only) if b.args.is_empty() => only,
+        Some(last) => {
+            b.args.push(last);
+            e
+        }
     }
 }
 

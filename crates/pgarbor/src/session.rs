@@ -158,11 +158,9 @@ impl Session {
         params.iter().map(own).collect()
     }
 
-    /// Fail the current transaction for a message the caller could not decode. Returns its error and the reported
-    /// parameters that the rollback set back.
-    pub fn reject_message(&mut self, error: PgError) -> (PgError, Vec<(String, String)>) {
-        let error = self.message(|_| Err::<(), _>(error.clone())).err().unwrap_or(error);
-        (error, self.take_reported_changes())
+    /// Fail the current transaction for a message the caller could not decode, and return its error.
+    pub fn reject_message(&mut self, error: PgError) -> PgError {
+        self.message(|_| Err::<(), _>(error.clone())).err().unwrap_or(error)
     }
 
     /// Status byte for ReadyForQuery.
