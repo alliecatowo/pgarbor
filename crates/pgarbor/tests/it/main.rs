@@ -12,6 +12,7 @@ mod currtid_relation_kinds;
 mod json_table_name_position;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
+mod subscription_conninfo;
 mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
