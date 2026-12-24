@@ -162,3 +162,63 @@ fn a_transaction_snapshot_does_not_hide_rows_from_a_domain_constraint() {
         assert!(error.as_deref().is_some_and(|m| m.contains("violate the new constraint")), "{level}: {error:?}");
     }
 }
+
+#[test]
+fn an_index_of_a_partitioned_table_waits_for_writers_of_a_partition() {
+    let (db, mut s) = database(DOMAIN_TABLES);
+    execute(&mut s, "INSERT INTO parts VALUES (1, 1)");
+    let held = ["INSERT INTO part VALUES (1, 2)"];
+    let (waited, error) = beside(&db, &mut s, &held, &[], "CREATE UNIQUE INDEX ON parts (k)");
+    assert!(waited);
+    assert!(error.as_deref().is_some_and(|m| m.contains("could not create unique index")), "{error:?}");
+}
+
+/// The table locks that each statement holds, as `pg_locks` of PostgreSQL 18.7 shows them.
+#[test]
+fn schema_changes_hold_the_locks_of_postgresql() {
+    let (_db, mut s) = database(DOMAIN_TABLES);
+    for sql in [
+        "CREATE TABLE a (x int)",
+        "CREATE TABLE q (k int) PARTITION BY RANGE (k)",
+        "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)",
+        "CREATE VIEW w AS SELECT x FROM a",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN new; END'",
+        "CREATE TRIGGER t BEFORE INSERT ON q FOR EACH ROW EXECUTE FUNCTION f()",
+        "CREATE POLICY p ON a USING (true)",
+        "CREATE STATISTICS st ON k, v FROM parts",
+        "CREATE PUBLICATION pub",
+    ] {
+        execute(&mut s, sql);
+    }
+    let cases = [
+        ("ALTER DOMAIN d SET NOT NULL", "deeper ShareLock,part ShareLock,plain ShareLock"),
+        ("CREATE POLICY p2 ON a USING (true)", "a AccessExclusiveLock"),
+        ("ALTER POLICY p ON a USING (false)", "a AccessExclusiveLock"),
+        ("ALTER POLICY p ON a RENAME TO p9", "a AccessExclusiveLock"),
+        ("DROP POLICY p ON a", "a AccessExclusiveLock"),
+        ("CREATE TRIGGER t2 BEFORE UPDATE ON q FOR EACH ROW EXECUTE FUNCTION f()", "q ShareRowExclusiveLock,q1 ShareRowExclusiveLock"),
+        ("ALTER TRIGGER t ON q RENAME TO t9", "q AccessExclusiveLock,q1 AccessExclusiveLock"),
+        ("DROP TRIGGER t ON q", "q AccessExclusiveLock,q1 AccessExclusiveLock"),
+        ("DROP FUNCTION f() CASCADE", "q AccessExclusiveLock,q1 AccessExclusiveLock"),
+        ("CREATE INDEX ON q (k)", "q ShareLock,q1 ShareLock"),
+        ("CREATE INDEX ON ONLY q (k)", "q ShareLock"),
+        ("CREATE OR REPLACE VIEW w AS SELECT x FROM a WHERE x > 0", "w AccessExclusiveLock"),
+        ("CREATE STATISTICS st2 ON x, (x + 1) FROM a", "a ShareUpdateExclusiveLock"),
+        ("DROP STATISTICS st", "parts ShareUpdateExclusiveLock"),
+        ("ALTER PUBLICATION pub ADD TABLE a", "a ShareUpdateExclusiveLock"),
+        ("DROP DOMAIN d CASCADE", "deeper AccessExclusiveLock,part AccessExclusiveLock,parts AccessExclusiveLock,plain AccessExclusiveLock"),
+    ];
+    for (statement, expected) in cases {
+        execute(&mut s, "BEGIN");
+        execute(&mut s, statement);
+        let held = seen(
+            &mut s,
+            "SELECT string_agg(relation::regclass::text || ' ' || mode, ',' ORDER BY relation::regclass::text, mode)
+             FROM pg_locks JOIN pg_class c ON c.oid = relation
+             WHERE pid = pg_backend_pid() AND c.relkind IN ('r', 'p', 'v') AND mode <> 'AccessShareLock'
+             AND c.relnamespace = 'public'::regnamespace",
+        );
+        execute(&mut s, "ROLLBACK");
+        assert_eq!(held, expected, "{statement}");
+    }
+}
