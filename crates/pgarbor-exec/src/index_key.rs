@@ -354,6 +354,23 @@ pub fn interval_for_bounds(
     lower: SqlBound,
     upper: SqlBound,
 ) -> Result<Option<KeyInterval>> {
+    interval(env, oid, cols, eq, lower, upper, false)
+}
+
+/// [`interval_for_bounds`] for `IS NOT NULL` on key column `eq.len()`.
+pub fn non_null_interval(env: &dyn TypeEnv, oid: Oid, cols: &[KeyColumn], eq: &[Datum]) -> Result<Option<KeyInterval>> {
+    interval(env, oid, cols, eq, None, None, true)
+}
+
+fn interval(
+    env: &dyn TypeEnv,
+    oid: Oid,
+    cols: &[KeyColumn],
+    eq: &[Datum],
+    lower: SqlBound,
+    upper: SqlBound,
+    not_null: bool,
+) -> Result<Option<KeyInterval>> {
     if eq.len() > cols.len() {
         return Err(PgError::internal(format!(
             "index scan has {} equality values but {} key columns",
@@ -368,7 +385,7 @@ pub fn interval_for_bounds(
     prefix.extend_from_slice(&index_prefix(oid));
     keycodec::encode_key(env, &cols[..eq.len()], eq, &mut prefix)?;
 
-    if lower.is_none() && upper.is_none() {
+    if lower.is_none() && upper.is_none() && !not_null {
         let end = match prefix_upper_bound(&prefix) {
             Some(e) => Bound::Excluded(e),
             None => Bound::Unbounded,

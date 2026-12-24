@@ -20,6 +20,7 @@ use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
 use pgarbor_sql::ir::{TransactionStmt, BoundStatement, CopyTarget, SetValue};
@@ -60,6 +61,7 @@ pub fn lexing(cx: &ExecContext) -> pgarbor_sql::Lexing {
         standard_conforming_strings: on("standard_conforming_strings"),
         escape_string_warning: on("escape_string_warning"),
         backslash_quote: on("backslash_quote"),
+        encoding: cx.se.env.database_encoding(),
     }
 }
 
@@ -172,6 +174,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_indexscan: on("enable_indexscan"),
         enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
+        enable_tidscan: on("enable_tidscan"),
         enable_hashjoin: on("enable_hashjoin"),
         enable_mergejoin: on("enable_mergejoin"),
         enable_nestloop: on("enable_nestloop"),
@@ -213,7 +216,8 @@ pub fn plan_custom(
         param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
         rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
-        notices: Default::default()
+        notices: Default::default(),
+        functions: FunctionInlining::new(|| Ok(bind_context(cx, &env, &[], transform_null_equals(cx)).into())),
     };
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;
     ctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
@@ -363,6 +367,9 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
         let value = cx.se.env.ts_config_setting(value)?;
         cx.se.guc.set_resolved(name, &value, local)?;
         return Ok(value);
+    }
+    if name.eq_ignore_ascii_case("default_table_access_method") {
+        cx.se.env.check_default_table_access_method(value)?;
     }
     if !name.eq_ignore_ascii_case("role") {
         let rights = ParameterRights::of(&cx.se.env)?;

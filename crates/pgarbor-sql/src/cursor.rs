@@ -36,7 +36,7 @@ pub fn parse_simple(sql: &str) -> Result<Vec<SimpleStatement>> {
 
 /// [`parse_simple`] under the session's lexing settings; lexer warnings are appended to `warnings`.
 pub fn parse_simple_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError>) -> Result<Vec<SimpleStatement>> {
-    let src = Arc::new(SourceMap::new(sql));
+    let src = Arc::new(SourceMap::new(sql).with_encoding(lexing.encoding));
     let tokens = tokenize_client(sql, &src, lexing, warnings)?;
     let mut staged = Vec::new();
     for (start, end) in split_statements(&tokens) {

@@ -192,7 +192,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         return Ok(out);
     }
     let found = match symbol.split_once('_') {
-        Some(("hstore", _)) => hstore::call(symbol, args)?,
+        Some(("hstore", _)) => hstore::call(session.env.database_text().encoding, symbol, args)?,
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
         Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,

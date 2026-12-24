@@ -109,7 +109,7 @@ impl Session {
     /// Run one extended-protocol message body: `ensure_txn()` first, and on any error roll back per the
     /// transaction state (`abort_after_error`) and mark `error_since_sync` (module docs). A failure of the
     /// cleanup itself does not replace the original error, as in PG where the first error is reported.
-    fn message<T>(&mut self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    pub(crate) fn message<T>(&mut self, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
         let outcome = match self.ensure_txn() {
             Ok(()) => f(self),
             Err(e) => Err(e),
@@ -192,7 +192,7 @@ impl Session {
     fn parameter_context(&self, error: PgError, portal: &str, index: usize, text: Option<&[u8]>) -> PgError {
         let subject = if portal.is_empty() { "unnamed portal".to_string() } else { format!("portal \"{portal}\"") };
         let number = index + 1;
-        let line = match text.and_then(|bytes| std::str::from_utf8(bytes).ok()) {
+        let line = match text.and_then(|bytes| self.text_codec().ok()?.decode(bytes).ok()).as_deref() {
             Some(value) => {
                 // SHOW prints the setting with a unit (`1kB`). If it cannot be read, show nothing
                 // of the value rather than all of it.
@@ -218,7 +218,8 @@ impl Session {
                 ));
             }
             let declared: Vec<TypeId> = param_oids.iter().map(|&oid| TypeId::of(oid)).collect();
-            s.prepare_statement(name, query, &declared, false)
+            let (name, query) = (s.database_text(name)?, s.database_text(query)?);
+            s.prepare_statement(&name, &query, &declared, false)
         })
     }
 

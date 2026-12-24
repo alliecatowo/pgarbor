@@ -364,6 +364,8 @@ pub struct WindowDef {
     /// The frame was not written: default `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`
     /// (with ORDER BY) or the whole partition (without). EXPLAIN / deparse omit default frames.
     pub frame_is_default: bool,
+    /// The frame was written with `BETWEEN`; `ROWS UNBOUNDED PRECEDING` is deparsed as it was written.
+    pub between: bool,
 }
 
 /// One ORDER BY key of a query. `target_idx` indexes the body's target list (SELECT) or output

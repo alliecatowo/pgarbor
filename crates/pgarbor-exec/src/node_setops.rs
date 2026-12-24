@@ -23,11 +23,13 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
 use pgarbor_types::compare::cmp_sort;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
+use crate::hash_memory::HashMemory;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::row_key_bytes;
 use pgarbor_types::compare::{has_equality_key, not_distinct};
@@ -92,6 +94,8 @@ struct DistinctOp {
     /// Sorted mode over anonymous records: the previous input row, compared value by value.
     last_row: Option<Row>,
     counter: u32,
+    /// Memory of the hash table, when statistics are collected.
+    memory: Option<HashMemory>,
 }
 
 impl DistinctOp {
@@ -139,6 +143,10 @@ impl RowSource for DistinctOp {
             let key = self.key.key(ex, &row)?;
             if self.hashed {
                 if self.seen.insert(key) {
+                    if let Some(memory) = &mut self.memory {
+                        let keys: Vec<Datum> = self.key.slots.iter().filter_map(|s| row.get(*s).cloned()).collect();
+                        memory.add_group(ex.cx, &self.key.types, &keys)?;
+                    }
                     return Ok(Some(row));
                 }
             } else {
@@ -158,7 +166,14 @@ impl RowSource for DistinctOp {
         self.last = None;
         self.emitted = None;
         self.last_row = None;
+        if let Some(memory) = &mut self.memory {
+            memory.clear();
+        }
         Ok(())
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters { hash_kilobytes: self.memory.as_ref().map(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
 
@@ -262,9 +277,13 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         slots.push(i);
         types.push(col.ty);
     }
+    let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
+    // The table is sized for the groups expected, not for the input rows the node shows.
+    let expected = pgarbor_plan::cost::estimate_distinct(node.est.rows, types.len())?;
+    let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, expected, &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
-        hashed: matches!(n.strategy, DistinctStrategy::Hashed),
+        hashed,
         input,
         key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
@@ -273,6 +292,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         by_comparison: None,
         last_row: None,
         counter: 0,
+        memory,
     }))
 }
 
@@ -371,6 +391,7 @@ mod tests {
             by_comparison: None,
             last_row: None,
             counter: 0,
+            memory: None,
         }
     }
 

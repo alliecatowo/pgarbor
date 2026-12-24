@@ -297,6 +297,7 @@ fn same_window(a: &WindowDef, b: &WindowDef) -> bool {
         && a.end == b.end
         && a.exclusion == b.exclusion
         && a.frame_is_default == b.frame_is_default
+        && a.between == b.between
 }
 
 fn is_offset_bound(bound: &WindowFrameBound) -> bool {
@@ -470,6 +471,7 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         end,
         exclusion,
         frame_is_default,
+        between: frame.is_some_and(|f| f.end_bound.is_some()),
     })
 }
 

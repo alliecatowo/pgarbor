@@ -75,6 +75,6 @@ pub fn builtin_dictionary(oid: Oid) -> Result<Option<Arc<Dictionary>>> {
         (Template::Snowball, options)
     };
     let dictionary =
-        Dictionary::build(template, &options, &|_| Err(PgError::internal("unexpected subdictionary")))?;
+        Dictionary::build(Default::default(), template, &options, &|_| Err(PgError::internal("unexpected subdictionary")))?;
     Ok(Some(Arc::new(dictionary)))
 }

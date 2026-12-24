@@ -1669,7 +1669,7 @@ impl<'e> Printer<'e> {
         Ok(out)
     }
 
-    /// `get_window_frame_options` for an explicit frame (always in BETWEEN form).
+    /// `get_window_frame_options` for an explicit frame, in the form it was written in.
     fn frame_text(&self, w: &WindowDef, scope: &ScopeNamer<'_>) -> Result<String> {
         let mut s = String::new();
         s.push_str(match w.units {
@@ -1677,10 +1677,14 @@ impl<'e> Printer<'e> {
             FrameUnits::Range => "RANGE ",
             FrameUnits::Groups => "GROUPS ",
         });
-        s.push_str("BETWEEN ");
+        if w.between {
+            s.push_str("BETWEEN ");
+        }
         s.push_str(&self.frame_bound(&w.start, scope)?);
-        s.push_str("AND ");
-        s.push_str(&self.frame_bound(&w.end, scope)?);
+        if w.between {
+            s.push_str("AND ");
+            s.push_str(&self.frame_bound(&w.end, scope)?);
+        }
         match w.exclusion {
             FrameExclusion::NoOthers => {}
             FrameExclusion::CurrentRow => s.push_str("EXCLUDE CURRENT ROW "),
@@ -2060,6 +2064,7 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
         let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
         let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
         let (Some(arm), Some(default)) = (case.arms.first(), &case.default) else { return Err(shape()) };
+        // The binder puts each value in a CASE that gives both their common type.
         let (ExprKind::Case(to), ExprKind::Case(default)) = (&arm.result.kind, &default.kind) else { return Err(shape()) };
         let (Some(to), Some(default)) = (&to.default, default.arms.first()) else { return Err(shape()) };
         mark_values = Some(((**to).clone(), default.result.clone()));

@@ -210,7 +210,8 @@ fn exclusion_parts(
             let names = |attnum: i16| -> Option<String> { column_name_of(tctx, attnum) };
             let mut attnums: Vec<i16> = Vec::new();
             let ec = ExprCtx { clause: ExprClause::IndexPredicate, ..ExprCtx::index_expr() };
-            let (_, stored_expr) = stored::bind_ddl_expr(b, e, ec, None, tctx.table_oid, &mut attnums, &names)?;
+            let table = Some(tctx.table_oid.unwrap_or(SELF_REL));
+            let (_, stored_expr) = stored::bind_ddl_expr(b, e, ec, None, table, &mut attnums, &names)?;
             Some(stored_expr)
         }
         None => None,

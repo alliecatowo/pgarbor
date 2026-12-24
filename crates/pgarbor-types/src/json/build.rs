@@ -32,7 +32,7 @@
 //! wrong kind → 22023 `cannot cast jsonb string to type integer` (kinds: string/numeric/boolean/object/array/null).
 use super::io as jio;
 use super::parse::{self, JsonValue};
-use super::{jsonb_key_cmp, Jsonb};
+use super::{jsonb_key_cmp_in, key_position, Jsonb};
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TypeEnv};
@@ -504,7 +504,7 @@ fn write_dim(out: &mut String, a: &Array, elem: TypeId, dim: usize, idx: &mut us
 fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
     Ok(match d {
         Datum::Null => Jsonb::Null,
-        Datum::Json(s) => parse::parse_jsonb(s)?,
+        Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, s)?,
         Datum::Jsonb(j) => j.clone(),
         Datum::Array(a) => array_to_jsonb(a, ty, ctx)?,
         Datum::Record(vals) => {
@@ -513,7 +513,7 @@ fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
             for (name, t, v) in members {
                 pairs.push((name, to_jsonb_value(v, t, ctx)?));
             }
-            Jsonb::object_from_pairs(pairs)
+            Jsonb::object_from_pairs_in(ctx.env.database_text().encoding, pairs)
         }
         _ => scalar_to_jsonb(d, ty, ctx)?,
     })
@@ -759,7 +759,7 @@ fn jsonb_build_object_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
             pairs.push((key, val));
         }
     }
-    Ok(Datum::Jsonb(Jsonb::object_from_pairs(pairs)))
+    Ok(Datum::Jsonb(Jsonb::object_from_pairs_in(ctx.env.database_text().encoding, pairs)))
 }
 
 fn jsonb_build_object_noargs_fn(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -831,7 +831,7 @@ fn kv_json_text(pairs: &[(Option<&str>, Option<&str>)]) -> Result<String> {
     Ok(out)
 }
 
-fn kv_jsonb(pairs: &[(Option<&str>, Option<&str>)]) -> Result<Jsonb> {
+fn kv_jsonb(encoding: i32, pairs: &[(Option<&str>, Option<&str>)]) -> Result<Jsonb> {
     let mut out = Vec::with_capacity(pairs.len());
     for &(k, v) in pairs {
         let key = k.ok_or_else(null_key_error)?;
@@ -841,7 +841,7 @@ fn kv_jsonb(pairs: &[(Option<&str>, Option<&str>)]) -> Result<Jsonb> {
         };
         out.push((key.to_string(), val));
     }
-    Ok(Jsonb::object_from_pairs(out))
+    Ok(Jsonb::object_from_pairs_in(encoding, out))
 }
 
 fn json_object_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
@@ -857,16 +857,16 @@ fn json_object_two_arg_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
 }
 
-fn jsonb_object_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn jsonb_object_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let a = array_arg(arg(args, 0)?)?;
     let pairs = kv_pairs(a)?;
-    Ok(Datum::Jsonb(kv_jsonb(&pairs)?))
+    Ok(Datum::Jsonb(kv_jsonb(ctx.env.database_text().encoding, &pairs)?))
 }
 
-fn jsonb_object_two_arg_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn jsonb_object_two_arg_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     match two_arg_pairs(args)? {
         None => Ok(Datum::Jsonb(Jsonb::Object(Vec::new()))),
-        Some(pairs) => Ok(Datum::Jsonb(kv_jsonb(&pairs)?)),
+        Some(pairs) => Ok(Datum::Jsonb(kv_jsonb(ctx.env.database_text().encoding, &pairs)?)),
     }
 }
 
@@ -1062,7 +1062,7 @@ fn container_len(j: &Jsonb) -> usize {
 
 /// PG `setPath`: applies `op` at `level` of `path` below `node`. Scalars are returned unchanged;
 /// a missing object key or out-of-range index is a no-op unless the operation creates it.
-fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op: PathOp) -> Result<Jsonb> {
+fn set_path(encoding: i32, node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op: PathOp) -> Result<Jsonb> {
     let elem = match path.get(level) {
         Some(Some(s)) => *s,
         Some(None) => return Err(null_path_error(level)),
@@ -1071,8 +1071,8 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
     let last = level + 1 == path.len();
     match node {
         Jsonb::Object(mut pairs) => {
-            match pairs.binary_search_by(|(k, _)| jsonb_key_cmp(k, elem)) {
-                Ok(i) => {
+            match key_position(encoding, &pairs, elem) {
+                Some(i) => {
                     if last {
                         match op {
                             PathOp::Create | PathOp::Replace | PathOp::Assign => pairs[i].1 = newval.clone(),
@@ -1089,10 +1089,11 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                         }
                     } else {
                         let child = std::mem::replace(&mut pairs[i].1, Jsonb::Null);
-                        pairs[i].1 = set_path(child, path, level + 1, newval, op)?;
+                        pairs[i].1 = set_path(encoding, child, path, level + 1, newval, op)?;
                     }
                 }
-                Err(i) => {
+                None => {
+                    let i = pairs.partition_point(|(k, _)| jsonb_key_cmp_in(encoding, k, elem).is_lt());
                     if last && op.creates() {
                         pairs.insert(i, (elem.to_string(), newval.clone()));
                     } else if op == PathOp::Assign {
@@ -1146,7 +1147,7 @@ fn set_path(node: Jsonb, path: &[Option<&str>], level: usize, newval: &Jsonb, op
                             PathOp::Delete => {}
                         }
                     } else {
-                        out.push(set_path(item, path, level + 1, newval, op)?);
+                        out.push(set_path(encoding, item, path, level + 1, newval, op)?);
                     }
                 } else {
                     out.push(item);
@@ -1203,17 +1204,17 @@ fn build_path(path: &[Option<&str>], level: usize, newval: &Jsonb) -> Result<Jso
 
 /// `container[k1][k2].. = newval` (PG `jsonb_set_element`). A SQL NULL container starts as an empty
 /// array when the first subscript is an integer, else as an empty object.
-pub fn jsonb_set_element(container: Option<&Jsonb>, path: &[String], first_is_integer: bool, newval: &Jsonb) -> Result<Jsonb> {
+pub fn jsonb_set_element(encoding: i32, container: Option<&Jsonb>, path: &[String], first_is_integer: bool, newval: &Jsonb) -> Result<Jsonb> {
     let start = match container {
         Some(j) => j.clone(),
         None if first_is_integer => Jsonb::Array(Vec::new()),
         None => Jsonb::Object(Vec::new()),
     };
     let elems: Vec<Option<&str>> = path.iter().map(|s| Some(s.as_str())).collect();
-    set_path(start, &elems, 0, newval, PathOp::Assign)
+    set_path(encoding, start, &elems, 0, newval, PathOp::Assign)
 }
 
-fn jsonb_set_core(target: &Jsonb, path: &Array, newval: &Jsonb, create: bool) -> Result<Jsonb> {
+fn jsonb_set_core(encoding: i32, target: &Jsonb, path: &Array, newval: &Jsonb, create: bool) -> Result<Jsonb> {
     if path.dims.len() > 1 {
         return Err(wrong_subscripts());
     }
@@ -1228,10 +1229,10 @@ fn jsonb_set_core(target: &Jsonb, path: &Array, newval: &Jsonb, create: bool) ->
         return Ok(target.clone());
     }
     let op = if create { PathOp::Create } else { PathOp::Replace };
-    set_path(target.clone(), &elems, 0, newval, op)
+    set_path(encoding, target.clone(), &elems, 0, newval, op)
 }
 
-fn jsonb_delete_core(target: &Jsonb, path: &Array) -> Result<Jsonb> {
+fn jsonb_delete_core(encoding: i32, target: &Jsonb, path: &Array) -> Result<Jsonb> {
     if path.dims.len() > 1 {
         return Err(wrong_subscripts());
     }
@@ -1245,10 +1246,10 @@ fn jsonb_delete_core(target: &Jsonb, path: &Array) -> Result<Jsonb> {
     if elems.is_empty() {
         return Ok(target.clone());
     }
-    set_path(target.clone(), &elems, 0, &Jsonb::Null, PathOp::Delete)
+    set_path(encoding, target.clone(), &elems, 0, &Jsonb::Null, PathOp::Delete)
 }
 
-fn jsonb_insert_core(target: &Jsonb, path: &Array, newval: &Jsonb, after: bool) -> Result<Jsonb> {
+fn jsonb_insert_core(encoding: i32, target: &Jsonb, path: &Array, newval: &Jsonb, after: bool) -> Result<Jsonb> {
     if path.dims.len() > 1 {
         return Err(wrong_subscripts());
     }
@@ -1260,15 +1261,15 @@ fn jsonb_insert_core(target: &Jsonb, path: &Array, newval: &Jsonb, after: bool) 
         return Ok(target.clone());
     }
     let op = if after { PathOp::InsertAfter } else { PathOp::InsertBefore };
-    set_path(target.clone(), &elems, 0, newval, op)
+    set_path(encoding, target.clone(), &elems, 0, newval, op)
 }
 
-fn jsonb_set_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn jsonb_set_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let target = jsonb_arg(arg(args, 0)?)?;
     let path = array_arg(arg(args, 1)?)?;
     let newval = jsonb_arg(arg(args, 2)?)?;
     let create = bool_of(arg(args, 3)?)?;
-    Ok(Datum::Jsonb(jsonb_set_core(target, path, newval, create)?))
+    Ok(Datum::Jsonb(jsonb_set_core(ctx.env.database_text().encoding, target, path, newval, create)?))
 }
 
 fn jsonb_set_lax_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -1297,19 +1298,19 @@ fn jsonb_set_lax_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         "raise_exception" => Err(PgError::new(SqlState::NULL_VALUE_NOT_ALLOWED, "JSON value must not be null")
             .with_detail("Exception was raised because null_value_treatment is \"raise_exception\".")
             .with_hint("To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.")),
-        "use_json_null" => Ok(Datum::Jsonb(jsonb_set_core(target, path, &Jsonb::Null, create)?)),
-        "delete_key" => Ok(Datum::Jsonb(jsonb_delete_core(target, path)?)),
+        "use_json_null" => Ok(Datum::Jsonb(jsonb_set_core(ctx.env.database_text().encoding, target, path, &Jsonb::Null, create)?)),
+        "delete_key" => Ok(Datum::Jsonb(jsonb_delete_core(ctx.env.database_text().encoding, target, path)?)),
         "return_target" => Ok(Datum::Jsonb(target.clone())),
         _ => Err(bad_treatment()),
     }
 }
 
-fn jsonb_insert_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn jsonb_insert_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let target = jsonb_arg(arg(args, 0)?)?;
     let path = array_arg(arg(args, 1)?)?;
     let newval = jsonb_arg(arg(args, 2)?)?;
     let after = bool_of(arg(args, 3)?)?;
-    Ok(Datum::Jsonb(jsonb_insert_core(target, path, newval, after)?))
+    Ok(Datum::Jsonb(jsonb_insert_core(ctx.env.database_text().encoding, target, path, newval, after)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1540,12 +1541,12 @@ mod tests {
     fn jsonb_set_element_builds_and_pads_containers() {
         let one = Jsonb::String("x".into());
         let empty_object = Jsonb::Object(Vec::new());
-        let got = jsonb_set_element(None, &["2".into()], true, &one).unwrap();
+        let got = jsonb_set_element(crate::text::encoding::UTF8, None, &["2".into()], true, &one).unwrap();
         assert_eq!(got, Jsonb::Array(vec![Jsonb::Null, Jsonb::Null, one.clone()]));
-        let got = jsonb_set_element(Some(&empty_object), &["a".into(), "1".into()], false, &one).unwrap();
+        let got = jsonb_set_element(crate::text::encoding::UTF8, Some(&empty_object), &["a".into(), "1".into()], false, &one).unwrap();
         let inner = Jsonb::Array(vec![Jsonb::Null, one.clone()]);
         assert_eq!(got, Jsonb::Object(vec![("a".to_string(), inner)]));
-        let err = jsonb_set_element(Some(&one), &["a".into()], false, &one).unwrap_err();
+        let err = jsonb_set_element(crate::text::encoding::UTF8, Some(&one), &["a".into()], false, &one).unwrap_err();
         assert_eq!(err.message, "cannot replace existing key");
     }
 
@@ -1554,7 +1555,7 @@ mod tests {
         let target = Jsonb::Object(vec![("a".to_string(), Jsonb::Number(parse_numeric("1").expect("n")))]);
         let path = Array::from_vec(oids::TEXT, vec![text("b")]);
         let newval = Jsonb::Number(parse_numeric("2").expect("n"));
-        let got = jsonb_set_core(&target, &path, &newval, true).expect("jsonb_set");
+        let got = jsonb_set_core(crate::text::encoding::UTF8, &target, &path, &newval, true).expect("jsonb_set");
         assert_eq!(
             got,
             Jsonb::Object(vec![
@@ -1572,7 +1573,7 @@ mod tests {
         ]);
         let path = Array::from_vec(oids::TEXT, vec![text("0")]);
         let newval = Jsonb::Number(parse_numeric("0").expect("n"));
-        let got = jsonb_insert_core(&target, &path, &newval, false).expect("jsonb_insert");
+        let got = jsonb_insert_core(crate::text::encoding::UTF8, &target, &path, &newval, false).expect("jsonb_insert");
         assert_eq!(
             got,
             Jsonb::Array(vec![

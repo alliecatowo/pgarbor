@@ -27,6 +27,7 @@ use crate::context::IoCtx;
 use crate::datum::{Datum, TypeId};
 use crate::io::invalid_binary;
 use crate::oids;
+use crate::text::encoding::{from_client, server_length, to_client};
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// `NAMEDATALEN - 1`: the longest `name` in bytes.
@@ -112,10 +113,10 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             _ => Err(invalid_binary("")),
         };
     }
-    let s = verify_utf8(buf)?;
+    let s = &*from_client(buf, ctx.config.client_encoding, ctx.env.database_text().encoding)?;
     match ty.oid {
         oids::NAME => {
-            if s.len() >= NAMEDATALEN {
+            if server_length(ctx.env.database_text().encoding, s) >= NAMEDATALEN {
                 return Err(PgError::new(SqlState::NAME_TOO_LONG, "identifier too long").with_detail(format!(
                     "Identifier must be less than {NAMEDATALEN} characters."
                 )));
@@ -133,7 +134,9 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
     match (ty.oid, d) {
         (oids::CHAR, Datum::Char(b)) => Ok(vec![*b]),
-        (_, Datum::Text(s)) if ty.oid != oids::CHAR => Ok(s.as_bytes().to_vec()),
+        (_, Datum::Text(s)) if ty.oid != oids::CHAR => {
+            Ok(to_client(s, ctx.env.database_text().encoding, ctx.config.client_encoding)?.into_owned())
+        }
         _ => Err(unexpected_datum("character binary output", ty)),
     }
 }

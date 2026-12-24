@@ -65,6 +65,7 @@ use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
 use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
+use pgarbor_types::text::encoding::UTF8;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::guc_derive;
@@ -159,6 +160,7 @@ impl Session {
             standard_conforming_strings: on("standard_conforming_strings"),
             escape_string_warning: on("escape_string_warning"),
             backslash_quote: on("backslash_quote"),
+            encoding: self.guc.text_codec().map_or(UTF8, |codec| codec.server),
         }
     }
 

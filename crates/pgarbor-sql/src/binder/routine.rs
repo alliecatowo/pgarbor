@@ -23,9 +23,10 @@ use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::PLPGSQL_VALIDATOR;
 use pgarbor_catalog::ext::LanguageEngine;
 use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function, Language};
-use pgarbor_catalog::{CatalogEnv, StoredExpr};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::CastContext;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::oids;
 use pgarbor_types::registry::{is_array_type, is_polymorphic};
 use pgarbor_types::resolve::coerce::can_coerce_type;
@@ -48,7 +49,7 @@ use crate::extra_stmt::{
 };
 use crate::ir::{BoundCreateFunction, BoundExpr, BoundStatement, ConfigChange, ExprKind, QueryBody, TargetEntry};
 use crate::nesting;
-use crate::parser::{parse, parse_routine_body, RawStatement};
+use crate::parser::{parse_in, parse_routine_body_in, RawStatement};
 use crate::source::SourceMap;
 
 /// `pg_language` OIDs (builtin::LANGUAGES).
@@ -856,21 +857,58 @@ fn validate_sql(
         (None, None) => return Ok(()),
         (None, Some(_)) if !b.env.check_function_bodies() => return Ok(()),
         (None, Some(source)) => {
-            let raw = parse(&source.text).map_err(|e| source.transpose(e, &context))?;
+            let raw = parse_in(TypeEnv::database_text(b.env).encoding, &source.text).map_err(|e| source.transpose(e, &context))?;
             // With a polymorphic argument the body can be analyzed only for actual argument types.
             if in_types.iter().any(|t| is_polymorphic(*t)) {
                 return Ok(());
             }
-            let mut stmts = Vec::with_capacity(raw.len());
-            for r in &raw {
-                stmts.push(bind_body_statement(b, f, r, false).map_err(|e| source.transpose(e, &context))?);
-            }
-            stmts
+            // `ProcedureCreate` validates after it has inserted the row, so a body can call its own function.
+            let with_self = if names_itself(&source.text, &f.name) { catalog_with(b.env, f)? } else { None };
+            let bound = match &with_self {
+                Some(env) => {
+                    let ctx = BindContext {
+                        env,
+                        session: b.ctx.session.clone(),
+                        io_config: b.ctx.io_config.clone(),
+                        statement_timestamp: b.ctx.statement_timestamp,
+                        declared_params: Vec::new(),
+                        transform_null_equals: b.ctx.transform_null_equals,
+                    };
+                    let mut own = Binder::new(&ctx, b.src);
+                    let bound = bind_body(&mut own, f, &raw);
+                    b.notices.append(&mut own.notices);
+                    bound
+                }
+                None => bind_body(b, f, &raw),
+            };
+            bound.map_err(|e| source.transpose(e, &context))?
         }
     };
     check_body_calls(b.env, &stmts)
         .and_then(|()| check_sql_result(b, f, stmts.last()))
         .map_err(|e| e.with_context_line(context))
+}
+
+fn bind_body(b: &mut Binder<'_>, f: &Function, raw: &[RawStatement]) -> Result<Vec<BoundStatement>> {
+    raw.iter().map(|r| bind_body_statement(b, f, r, false)).collect()
+}
+
+fn names_itself(body: &str, name: &str) -> bool {
+    body.to_lowercase().contains(&name.to_lowercase())
+}
+
+/// `env` with the row of the function being created. `None` if a function with its argument types is there already.
+fn catalog_with(env: &CatalogEnv, f: &Function) -> Result<Option<CatalogEnv>> {
+    let snapshot = env.snapshot();
+    let in_types = f.in_arg_types();
+    if snapshot.functions_in_namespace(f.namespace, &f.name).iter().any(|old| old.in_arg_types() == in_types) {
+        return Ok(None);
+    }
+    let mut data = snapshot.data().clone();
+    // The OID is assigned when the row is written; no object has this one.
+    let oid = Oid::MAX;
+    data.functions.insert(oid, Function { oid, owner: env.current_user(), ..f.clone() });
+    Ok(Some(env.with_snapshot(CatalogSnapshot::build(snapshot.version(), data)?)))
 }
 
 /// Bind one statement of the body of `f`. Its notices are passed on; the parameters are those of `f`.
@@ -898,7 +936,7 @@ pub(super) fn bind_body_statement(b: &mut Binder<'_>, f: &Function, raw: &RawSta
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
 pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
-    let (form, source) = crate::parser::parse_routine_body_form(&body.sql)?;
+    let (form, source) = crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &body.sql)?;
     let (atomic, written) = match &form {
         RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
         RoutineBody::Atomic(stmts) => (true, stmts.as_slice()),
@@ -961,7 +999,9 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
         stmts.push((bound, w.is_return));
     }
-    let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
+    let encoding = TypeEnv::database_text(b.env).encoding;
+    let body = deparse_routine_body(b.env, atomic, &stmts)?;
+    let sql = nesting::readable(body, |sql| parse_routine_body_in(encoding, sql))?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
     let mut xml = Vec::new();

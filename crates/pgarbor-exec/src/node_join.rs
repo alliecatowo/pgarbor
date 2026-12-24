@@ -244,10 +244,8 @@ impl RowSource for NestLoop {
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
-        let frame = Rc::new(params.to_vec());
-        let outer = &mut self.outer;
-        let arg = Rc::clone(&frame);
-        ex.with_outer(frame, |ex| outer.rescan(ex, arg.as_slice()))?;
+        // The caller has pushed the frame of `params`; a second copy would shift references past it.
+        self.outer.rescan(ex, params)?;
         self.outer_row = None;
         self.matched = false;
         self.done = false;

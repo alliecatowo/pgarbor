@@ -36,8 +36,9 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
     let out = session.simple_query_streaming_checked_output(sql, |session, output| {
         *prepared.borrow_mut() = Some(crate::result_encode::prepare_statement_rows(session, output)?);
         Ok(())
-    }, |_, statement| {
+    }, |session, statement| {
         let sent = (|| {
+            io.borrow_mut().codec = session.text_codec()?;
             if let Some(copy) = &copy {
                 copy.finish_statement(true, &io)?;
             }
@@ -62,6 +63,7 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, sql: &str) -> Wir
         copy.finish_statement(false, &io)?;
     }
 
+    ctx.io.borrow_mut().codec = session.text_codec()?;
     if let Some(err) = &out.error {
         let mut io = ctx.io.borrow_mut();
         if matches!(err.severity, Severity::Fatal | Severity::Panic) {

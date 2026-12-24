@@ -58,6 +58,8 @@ pub(crate) struct Bounds<'a> {
     pub eq: &'a [Vec<Datum>],
     pub lower: Option<&'a (Datum, bool)>,
     pub upper: Option<&'a (Datum, bool)>,
+    /// The next column must not be NULL.
+    pub not_null: bool,
 }
 
 fn entry_key(idx: &IndexDesc, rowid: u64) -> Vec<u8> {
@@ -301,6 +303,9 @@ fn within(ex: &mut Executor, idx: &IndexDesc, keys: &[Datum], bounds: &Bounds<'_
         }
     }
     let column = bounds.eq.len();
+    if bounds.not_null && keys.get(column).is_none_or(Datum::is_null) {
+        return Ok(false);
+    }
     for (bound, side) in [(bounds.lower, Ordering::Greater), (bounds.upper, Ordering::Less)] {
         let Some((value, inclusive)) = bound else { continue };
         let Some(key) = keys.get(column).filter(|k| !k.is_null()) else { return Ok(false) };

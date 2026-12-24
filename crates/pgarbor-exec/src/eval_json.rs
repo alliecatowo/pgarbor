@@ -5,6 +5,7 @@ use pgarbor_sql::ir::{
     BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
+use pgarbor_types::text::encoding::{TextCodec, UTF8};
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
 use pgarbor_types::jsonpath::datetime::{Dt, Zone};
@@ -37,7 +38,7 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
             Datum::Jsonb(j) => Item::owned(j.clone()),
-            Datum::Json(s) => Item::owned(parse::parse_jsonb(s)?),
+            Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
             other => match Dt::from_datum(other, &zone)? {
                 Some(dt) => Item::Datetime(dt),
@@ -130,7 +131,8 @@ fn apply(
         let vars = Vars { named: vars.clone() };
         let zone = Zone { io: &ex.cx.se.io, use_tz: false };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
-        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|found| select(e, path.strict, found))
+        let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|found| select(e, path.strict, found))
     };
     let result = match selected {
         Ok(Selected::Value(item)) => coerce_item(ex, e, item, row),
@@ -332,7 +334,8 @@ fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: 
     let path = jsonpath::parse(&level.path)?;
     let vars = Vars { named: vars.clone() };
     let zone = Zone { io: &ex.cx.se.io, use_tz: false };
-    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise)?;
+    let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
     if found.suppressed {
         return Ok(Vec::new());
     }
@@ -402,13 +405,15 @@ fn level_rows(
     Ok(())
 }
 
-fn utf8(bytes: Vec<u8>) -> Result<String> {
-    String::from_utf8(bytes).map_err(|_| PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\""))
+/// `FORMAT JSON ENCODING UTF8`: UTF-8 bytes as text of the database.
+fn utf8(ex: &Executor, bytes: &[u8]) -> Result<String> {
+    let server = ex.se().io_ctx().env.database_text().encoding;
+    TextCodec { client: UTF8, server }.decode(bytes).map(|text| text.into_owned())
 }
 
 pub fn eval_is_json(ex: &mut Executor, e: &IsJsonExpr, row: &[Datum]) -> Result<Datum> {
     let value = match eval(ex, &e.arg, row)? {
-        Datum::Bytea(bytes) => Datum::Text(utf8(bytes)?),
+        Datum::Bytea(bytes) => Datum::Text(utf8(ex, &bytes)?),
         other => other,
     };
     let parsed = match &value {
@@ -484,7 +489,7 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
         JsonCtorKind::Decode => {
             return match args.pop() {
                 Some(Datum::Bytea(bytes)) => {
-                    let text = utf8(bytes)?;
+                    let text = utf8(ex, &bytes)?;
                     parse::validate_json(&text)?;
                     Ok(Datum::Json(text))
                 }

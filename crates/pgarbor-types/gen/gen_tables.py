@@ -220,7 +220,7 @@ EXTERNAL = [
     r'^pg_sequence_last_value$', r'^pg_sequence_parameters$', r'^pg_cursor$', r'^pg_prepared_statement$',
     r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$',
     r'^pg_relation_is_updatable$', r'^pg_relation_is_publishable$', r'^pg_column_is_updatable$',r'^pg_partition_', r'^pg_describe_object$',
-    r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_index_column_has_property$',
+    r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_database_collation_actual_version$', r'^pg_index_column_has_property$',
     r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_get_keywords$', r'^pg_timezone_',
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',

@@ -14,6 +14,7 @@
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{CatalogEnv, RelKind, Relation};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::text::encoding::{encoding_id, name_of};
 use sqlparser::ast::{Expr, Ident, ObjectName, Statement};
 
 use super::context::{Binder, ExprCtx};
@@ -430,30 +431,10 @@ fn not_supported(msg: impl Into<String>) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg)
 }
 
-/// Encoding names PG knows. Only UTF8 is accepted; the others are valid names PGArbor cannot convert.
-const PG_ENCODING_NAMES: &[&str] = &[
-    "SQLASCII", "EUCJP", "EUCCN", "EUCKR", "EUCTW", "EUCJIS2004", "MULEINTERNAL", "LATIN1", "LATIN2", "LATIN3",
-    "LATIN4", "LATIN5", "LATIN6", "LATIN7", "LATIN8", "LATIN9", "LATIN10", "ISO88595", "ISO88596", "ISO88597",
-    "ISO88598", "KOI8R", "KOI8U", "WIN866", "WIN874", "WIN1250", "WIN1251", "WIN1252", "WIN1253", "WIN1254",
-    "WIN1255", "WIN1256", "WIN1257", "WIN1258", "SJIS", "BIG5", "GBK", "UHC", "GB18030", "JOHAB",
-    "SHIFTJIS2004",
-];
-
-/// Name folding used for encoding names: case-insensitive, `-` and `_` ignored.
-fn norm_encoding(s: &str) -> String {
-    s.chars().filter(|c| *c != '-' && *c != '_').map(|c| c.to_ascii_uppercase()).collect()
-}
-
-/// `ENCODING` value: UTF8 is the only encoding PGArbor converts; other PG encodings are 0A000.
+/// `ENCODING` value: the canonical name of an encoding.
 fn canonical_encoding(name: &str) -> Result<String> {
-    let norm = norm_encoding(name);
-    if norm == "UTF8" || norm == "UNICODE" {
-        return Ok("UTF8".to_string());
-    }
-    if PG_ENCODING_NAMES.contains(&norm.as_str()) {
-        return Err(not_supported(format!("COPY encoding \"{name}\" is not supported by PGArbor yet")));
-    }
-    Err(invalid_value("argument to option \"encoding\" must be a valid encoding name"))
+    let encoding = encoding_id(name).ok_or_else(|| invalid_value("argument to option \"encoding\" must be a valid encoding name"))?;
+    Ok(name_of(encoding).to_string())
 }
 
 impl CopyOptionAst {
@@ -911,8 +892,8 @@ mod tests {
     fn encodings() {
         let r = ok(resolve_options(&[text("encoding", "utf-8")], true));
         assert_eq!(r.encoding.as_deref(), Some("UTF8"));
-        let e = err(resolve_options(&[text("encoding", "LATIN1")], true));
-        assert_eq!(e.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
+        let r = ok(resolve_options(&[text("encoding", "iso-8859-1")], true));
+        assert_eq!(r.encoding.as_deref(), Some("LATIN1"));
         let e = err(resolve_options(&[text("encoding", "nonsense")], true));
         assert_eq!(e.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
     }

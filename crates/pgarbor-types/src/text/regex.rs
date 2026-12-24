@@ -43,10 +43,12 @@
 //!   (a combination that is otherwise meaningless). See `contract_breaks` in the lease report.
 //! - Backtracking is bounded by a step budget; exhaustion raises 2201B
 //!   `regular expression failed: regular expression is too complex`.
+use crate::text::encoding::{server_bytes, SQL_ASCII, UTF8};
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
 use crate::text::collate::refuse_nondeterministic;
+use crate::text::locale::Ctype;
 use crate::datum::Datum;
 use crate::func::{FuncImpl, SetIter};
 use crate::oids;
@@ -66,6 +68,10 @@ pub struct RegexFlags {
     pub expanded: bool,
     pub literal: bool,
     pub basic: bool,
+    /// Character classes and case of the collation the expression runs under.
+    pub ctype: Ctype,
+    /// The single-byte encoding of the database, whose bytes order the ranges of a bracket expression.
+    pub byte_order: Option<i32>,
 }
 
 /// A compiled regular expression. Opaque: the private fields belong to lease TYP-17.
@@ -207,6 +213,9 @@ fn flag_bits(f: &RegexFlags) -> u16 {
         | (f.expanded as u16) << 5
         | (f.literal as u16) << 6
         | (f.basic as u16) << 7
+        | (f.ctype as u16) << 8
+        // Encodings are numbered below 64.
+        | (f.byte_order.map_or(0, |e| e as u16 + 1)) << 10
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -250,50 +259,24 @@ fn class_by_name(name: &str) -> Option<Class> {
     })
 }
 
-fn class_has(cl: Class, c: char) -> bool {
+fn class_has(cl: Class, c: char, ctype: Ctype) -> bool {
     match cl {
-        Class::Alnum => c.is_alphanumeric(),
-        Class::Alpha => c.is_alphabetic(),
+        Class::Alnum => ctype.is_alnum(c),
+        Class::Alpha => ctype.is_alpha(c),
         Class::Ascii => c.is_ascii(),
         Class::Blank => c == ' ' || c == '\t',
-        Class::Cntrl => c.is_control(),
-        Class::Digit => c.is_ascii_digit(),
+        Class::Cntrl => ctype.is_control(c),
+        Class::Digit => ctype.is_digit(c),
+        Class::Graph if ctype == Ctype::Ascii => c.is_ascii_graphic(),
         Class::Graph => !c.is_whitespace() && !c.is_control(),
-        Class::Lower => c.is_lowercase(),
+        Class::Lower => ctype.is_lower(c),
+        Class::Print if ctype == Ctype::Ascii => c == ' ' || c.is_ascii_graphic(),
         Class::Print => !c.is_control(),
-        Class::Punct => {
-            if c.is_ascii() {
-                c.is_ascii_punctuation()
-            } else {
-                !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control()
-            }
-        }
-        Class::Space => c.is_whitespace(),
-        Class::Upper => c.is_uppercase(),
+        Class::Punct => ctype.is_punct(c),
+        Class::Space => ctype.is_space(c),
+        Class::Upper => ctype.is_upper(c),
         Class::Xdigit => c.is_ascii_hexdigit(),
-        Class::Word => c.is_alphanumeric() || c == '_',
-    }
-}
-
-fn fold(c: char) -> char {
-    if c.is_ascii() {
-        return c.to_ascii_lowercase();
-    }
-    let mut l = c.to_lowercase();
-    match (l.next(), l.next()) {
-        (Some(x), None) => x,
-        _ => c,
-    }
-}
-
-fn upper(c: char) -> char {
-    if c.is_ascii() {
-        return c.to_ascii_uppercase();
-    }
-    let mut u = c.to_uppercase();
-    match (u.next(), u.next()) {
-        (Some(x), None) => x,
-        _ => c,
+        Class::Word => ctype.is_alnum(c) || c == '_',
     }
 }
 
@@ -302,23 +285,34 @@ struct CharSet {
     neg: bool,
     ranges: Vec<(char, char)>,
     classes: Vec<(Class, bool)>,
+    byte_order: Option<i32>,
+}
+
+/// The number PostgreSQL orders `c` by (`pg_wchar`): its byte in a single-byte database, else its code point.
+fn range_rank(c: char, byte_order: Option<i32>) -> u32 {
+    let byte = byte_order.filter(|_| !c.is_ascii()).and_then(|encoding| {
+        server_bytes(encoding, c.encode_utf8(&mut [0; 4])).first().copied()
+    });
+    byte.map_or(u32::from(c), u32::from)
 }
 
 impl CharSet {
-    fn has(&self, c: char) -> bool {
-        self.ranges.iter().any(|&(a, b)| a <= c && c <= b) || self.classes.iter().any(|&(cl, neg)| class_has(cl, c) != neg)
+    fn has(&self, c: char, ctype: Ctype) -> bool {
+        let rank = |c| range_rank(c, self.byte_order);
+        self.ranges.iter().any(|&(a, b)| (rank(a)..=rank(b)).contains(&rank(c)))
+            || self.classes.iter().any(|&(cl, neg)| class_has(cl, c, ctype) != neg)
     }
-    fn matches(&self, c: char, icase: bool, nlstop: bool) -> bool {
-        let mut m = self.has(c);
+    fn matches(&self, c: char, ctype: Ctype, icase: bool, nlstop: bool) -> bool {
+        let mut m = self.has(c, ctype);
         if !m && icase {
-            let l = fold(c);
+            let l = ctype.lower_char(c);
             if l != c {
-                m = self.has(l);
+                m = self.has(l, ctype);
             }
             if !m {
-                let u = upper(c);
+                let u = ctype.upper_char(c);
                 if u != c {
-                    m = self.has(u);
+                    m = self.has(u, ctype);
                 }
             }
         }
@@ -386,6 +380,7 @@ struct Parser {
     defined: Vec<bool>,
     /// Groups the parser is inside of.
     depth: usize,
+    byte_order: Option<i32>,
 }
 
 /// PG 18.6 stops at this many nested groups, when its regex compiler has used `max_stack_depth`.
@@ -610,7 +605,7 @@ impl Parser {
                         match self.lexescape(false)? {
                             Esc::Ch(c) => atom = Node::Char(c),
                             Esc::Cls(cl, neg) => {
-                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)] }))
+                                atom = Node::Set(Arc::new(CharSet { neg: false, ranges: Vec::new(), classes: vec![(cl, neg)], byte_order: None }))
                             }
                             Esc::Assert(k) => return Ok(Some(Node::Assert(k))),
                             Esc::Backref(k) => atom = self.check_backref(k, look)?,
@@ -1005,7 +1000,7 @@ impl Parser {
         } else {
             false
         };
-        let mut set = CharSet { neg, ranges: Vec::new(), classes: Vec::new() };
+        let mut set = CharSet { neg, ranges: Vec::new(), classes: Vec::new(), byte_order: self.byte_order };
         let mut first = true;
         loop {
             let c = self.peek().ok_or(E_BRACK)?;
@@ -1103,7 +1098,7 @@ impl Parser {
                     }
                     other => other,
                 };
-                if start > end {
+                if range_rank(start, self.byte_order) > range_rank(end, self.byte_order) {
                     return Err(E_ERANGE);
                 }
                 set.ranges.push((start, end));
@@ -1168,6 +1163,7 @@ fn preference(n: &Node) -> Option<bool> {
 
 #[derive(Debug)]
 struct Program {
+    ctype: Ctype,
     insts: Vec<Inst>,
     nslots: usize,
     ngroups: usize,
@@ -1487,7 +1483,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
             }
         }
     }
-    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0 };
+    let mut p = Parser { c, i, flavor, expanded, nopen: 0, defined: vec![true], depth: 0, byte_order: flags.byte_order };
     let node = p.parse_alt(false, false)?;
     if !p.eof() {
         // Only reachable through an unmatched close in BRE/ARE contexts already reported above.
@@ -1505,6 +1501,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
         insts: em.insts,
         nslots: 2 * (ngroups + 1) + em.nregs,
         ngroups,
+        ctype: flags.ctype,
         icase,
         nlstop,
         nlanch,
@@ -1540,22 +1537,19 @@ struct Vm<'a> {
     longest: bool,
 }
 
-fn is_word(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
 impl<'a> Vm<'a> {
     fn single(&self, one: &Single, c: char) -> bool {
         match one {
-            Single::Char(x) => *x == c || (self.p.icase && fold(*x) == fold(c)),
+            Single::Char(x) => *x == c || (self.p.icase && self.p.ctype.lower_char(*x) == self.p.ctype.lower_char(c)),
             Single::Any => !(self.p.nlstop && c == '\n'),
-            Single::Set(set) => set.matches(c, self.p.icase, self.p.nlstop),
+            Single::Set(set) => set.matches(c, self.p.ctype, self.p.icase, self.p.nlstop),
         }
     }
 
     fn check_assert(&self, k: AssertKind, pos: usize) -> bool {
         let s = self.s;
         let n = s.len();
+        let is_word = |c| class_has(Class::Word, c, self.p.ctype);
         let before = pos > 0 && is_word(s[pos - 1]);
         let after = pos < n && is_word(s[pos]);
         match k {
@@ -1677,7 +1671,7 @@ impl<'a> Vm<'a> {
                             for t in 0..len {
                                 let x = s[a + t];
                                 let y = s[pos + t];
-                                if x != y && !(prog.icase && fold(x) == fold(y)) {
+                                if x != y && !(prog.icase && prog.ctype.lower_char(x) == prog.ctype.lower_char(y)) {
                                     good = false;
                                     break;
                                 }
@@ -1961,11 +1955,16 @@ fn int(d: &Datum) -> Result<i32> {
     }
 }
 
-fn opt_flags(d: Option<&Datum>) -> Result<RegexFlags> {
-    match d {
-        Some(x) => parse_flags(txt(x)?),
-        None => parse_flags(""),
-    }
+fn byte_order(ctx: &FuncCtx) -> Option<i32> {
+    Some(ctx.env.database_text().encoding).filter(|e| !matches!(*e, UTF8 | SQL_ASCII))
+}
+
+fn opt_flags(d: Option<&Datum>, ctx: &FuncCtx) -> Result<RegexFlags> {
+    let flags = match d {
+        Some(x) => parse_flags(txt(x)?)?,
+        None => parse_flags("")?,
+    };
+    Ok(RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..flags })
 }
 
 fn no_global(f: &RegexFlags, fname: &str, hint: bool) -> Result<()> {
@@ -1989,14 +1988,14 @@ fn positive(name: &str, v: i32) -> Result<()> {
     Ok(())
 }
 
-fn plain_flags(icase: bool) -> RegexFlags {
-    RegexFlags { case_insensitive: icase, ..RegexFlags::default() }
+fn plain_flags(icase: bool, ctx: &FuncCtx) -> RegexFlags {
+    RegexFlags { case_insensitive: icase, ctype: ctx.ctype(), byte_order: byte_order(ctx), ..RegexFlags::default() }
 }
 
-fn regex_op(args: &[Datum], icase: bool, negate: bool) -> Result<Datum> {
+fn regex_op(args: &[Datum], ctx: &FuncCtx, icase: bool, negate: bool) -> Result<Datum> {
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    let re = compile(p, plain_flags(icase))?;
+    let re = compile(p, plain_flags(icase, ctx))?;
     Ok(Datum::Bool(is_match(&re, s)? != negate))
 }
 
@@ -2011,30 +2010,30 @@ fn check_collation(ctx: &FuncCtx) -> Result<()> {
 
 fn textregexeq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
-    regex_op(args, false, false)
+    regex_op(args, ctx, false, false)
 }
 fn textregexne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
-    regex_op(args, false, true)
+    regex_op(args, ctx, false, true)
 }
 fn texticregexeq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
-    regex_op(args, true, false)
+    regex_op(args, ctx, true, false)
 }
 fn texticregexne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
-    regex_op(args, true, true)
+    regex_op(args, ctx, true, true)
 }
 
 fn textregexsubstr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    regex_substring(s, p)
+    regex_substring(s, p, ctx)
 }
 
-fn regex_substring(s: &str, p: &str) -> Result<Datum> {
-    let re = compile(p, plain_flags(false))?;
+fn regex_substring(s: &str, p: &str, ctx: &FuncCtx) -> Result<Datum> {
+    let re = compile(p, plain_flags(false, ctx))?;
     let subj = Subj::new(s);
     let slots = match exec_slots(&re.prog, &subj.chars, 0, false)? {
         Some(x) => x,
@@ -2053,7 +2052,7 @@ fn substring_similar(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let result = crate::func::call(1986, &[args[1].clone(), args[2].clone()], ctx)
         .and_then(|conv| match conv {
             Datum::Null => Ok(Datum::Null),
-            Datum::Text(p) => regex_substring(txt(&args[0])?, &p),
+            Datum::Text(p) => regex_substring(txt(&args[0])?, &p, ctx),
             other => Err(PgError::internal(format!("similar_to_escape returned {other:?}"))),
         });
     result.map_err(|e| e.with_context_line("SQL function \"substring\" statement 1"))
@@ -2122,7 +2121,7 @@ fn regexp_match(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    let flags = opt_flags(args.get(2))?;
+    let flags = opt_flags(args.get(2), ctx)?;
     no_global(&flags, "regexp_match()", true)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
@@ -2137,7 +2136,7 @@ fn regexp_matches(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    let flags = opt_flags(args.get(2))?;
+    let flags = opt_flags(args.get(2), ctx)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
     let ms = collect_matches(&re, &subj, 0, flags.global, false)?;
@@ -2145,10 +2144,10 @@ fn regexp_matches(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     Ok(Box::new(rows.into_iter()))
 }
 
-fn split_pieces(args: &[Datum], fname: &str) -> Result<Vec<String>> {
+fn split_pieces(args: &[Datum], ctx: &FuncCtx, fname: &str) -> Result<Vec<String>> {
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    let flags = opt_flags(args.get(2))?;
+    let flags = opt_flags(args.get(2), ctx)?;
     no_global(&flags, fname, false)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
@@ -2165,13 +2164,13 @@ fn split_pieces(args: &[Datum], fname: &str) -> Result<Vec<String>> {
 
 fn regexp_split_to_array(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
-    let pieces = split_pieces(args, "regexp_split_to_array()")?;
+    let pieces = split_pieces(args, ctx, "regexp_split_to_array()")?;
     Ok(text_array(pieces.into_iter().map(Datum::Text).collect()))
 }
 
 fn regexp_split_to_table(args: &[Datum], ctx: &FuncCtx) -> Result<SetIter> {
     check_collation(ctx)?;
-    let pieces = split_pieces(args, "regexp_split_to_table()")?;
+    let pieces = split_pieces(args, ctx, "regexp_split_to_table()")?;
     let rows: Vec<Result<Datum>> = pieces.into_iter().map(|p| Ok(Datum::Text(p))).collect();
     Ok(Box::new(rows.into_iter()))
 }
@@ -2180,7 +2179,7 @@ fn regexp_like(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     check_collation(ctx)?;
     let s = txt(&args[0])?;
     let p = txt(&args[1])?;
-    let flags = opt_flags(args.get(2))?;
+    let flags = opt_flags(args.get(2), ctx)?;
     no_global(&flags, "regexp_like()", false)?;
     let re = compile(p, flags)?;
     Ok(Datum::Bool(is_match(&re, s)?))
@@ -2195,7 +2194,7 @@ fn regexp_count(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         start = int(&args[2])?;
         positive("start", start)?;
     }
-    let flags = opt_flags(args.get(3))?;
+    let flags = opt_flags(args.get(3), ctx)?;
     no_global(&flags, "regexp_count()", false)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
@@ -2231,7 +2230,7 @@ fn regexp_instr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
             return Err(bad_param("subexpr", subexpr));
         }
     }
-    let flags = opt_flags(args.get(5))?;
+    let flags = opt_flags(args.get(5), ctx)?;
     no_global(&flags, "regexp_instr()", false)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
@@ -2274,7 +2273,7 @@ fn regexp_substr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
             return Err(bad_param("subexpr", subexpr));
         }
     }
-    let flags = opt_flags(args.get(4))?;
+    let flags = opt_flags(args.get(4), ctx)?;
     no_global(&flags, "regexp_substr()", false)?;
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
@@ -2396,7 +2395,7 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let p = txt(&args[1])?;
     let r = txt(&args[2])?;
     match args.len() {
-        3 => Ok(Datum::Text(replace_core(s, p, r, plain_flags(false), 0, 1)?)),
+        3 => Ok(Datum::Text(replace_core(s, p, r, plain_flags(false, ctx), 0, 1)?)),
         4 if matches!(args[3], Datum::Text(_)) => {
             let opt = txt(&args[3])?;
             if let Some(first) = opt.chars().next() {
@@ -2410,7 +2409,7 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
                     ));
                 }
             }
-            let flags = parse_flags(opt)?;
+            let flags = RegexFlags { ctype: ctx.ctype(), byte_order: byte_order(ctx), ..parse_flags(opt)? };
             Ok(Datum::Text(replace_core(s, p, r, flags, 0, if flags.global { 0 } else { 1 })?))
         }
         _ => {
@@ -2423,7 +2422,7 @@ fn regexp_replace(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
                     return Err(bad_param("n", n));
                 }
             }
-            let flags = opt_flags(args.get(5))?;
+            let flags = opt_flags(args.get(5), ctx)?;
             if args.len() <= 4 {
                 n = if flags.global { 0 } else { 1 };
             }

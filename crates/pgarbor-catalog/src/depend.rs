@@ -415,9 +415,9 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     }
     if let Some(c) = i.constraint {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
-        return;
     }
-    let mut has_column_ref = false;
+    // The constraint holds the columns of its index (PG `index_create`).
+    let mut has_column_ref = i.constraint.is_some();
     // Expression dependency: anything on the index's own table is Auto, the rest Normal.
     let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress, has: &mut bool| {
         if d.class == ObjClass::Relation && d.oid == i.table {
@@ -438,7 +438,7 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
         if k.opclass != 0 {
             push(out, me, ObjectAddress::new(ObjClass::OpClass, k.opclass), DepType::Normal);
         }
-        if let Some(att) = k.column {
+        if let Some(att) = k.column.filter(|_| i.constraint.is_none()) {
             has_column_ref = true;
             push(out, me, ObjectAddress::column(i.table, att), DepType::Auto);
         }

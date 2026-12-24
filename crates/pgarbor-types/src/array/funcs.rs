@@ -629,8 +629,8 @@ fn hash32(env: &dyn TypeEnv, kind: HashKind, d: &Datum) -> Result<u32> {
         (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32(*v),
         (HashKind::Float4, Datum::Float4(f)) => hash_float(*f as f64),
         (HashKind::Float8, Datum::Float8(f)) => hash_float(*f),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes(s.as_bytes()),
-        (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(s.trim_end_matches(' ').as_bytes()),
+        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::encoding::server_bytes(env.database_text().encoding, s)),
+        (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::encoding::server_bytes(env.database_text().encoding, s.trim_end_matches(' '))),
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes(b),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes(u),
         (HashKind::Numeric, Datum::Numeric(n)) => Ok(numeric::funcs::hash_value(n, None)? as u32),
@@ -658,9 +658,9 @@ fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64
         (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32_extended(*v, seed),
         (HashKind::Float4, Datum::Float4(f)) => hash_float_extended(*f as f64, seed),
         (HashKind::Float8, Datum::Float8(f)) => hash_float_extended(*f, seed),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes_extended(s.as_bytes(), seed),
+        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes_extended(&crate::text::encoding::server_bytes(env.database_text().encoding, s), seed),
         (HashKind::Bpchar, Datum::Text(s)) => {
-            compare::pg_hash_bytes_extended(s.trim_end_matches(' ').as_bytes(), seed)
+            compare::pg_hash_bytes_extended(&crate::text::encoding::server_bytes(env.database_text().encoding, s.trim_end_matches(' ')), seed)
         }
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes_extended(b, seed),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes_extended(u, seed),

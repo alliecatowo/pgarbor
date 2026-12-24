@@ -11,6 +11,8 @@ pub use funcs::{table, TableValue};
 
 use crate::context::{DateStyle, IoConfig, IoCtx};
 use crate::datum::{DATE_INFINITY, DATE_NEG_INFINITY, TIMESTAMP_INFINITY, TIMESTAMP_NEG_INFINITY};
+use crate::system_funcs::encoding_id;
+use crate::text::encoding::{from_client, name_of, SQL_ASCII, UTF8};
 use crate::{oids, registry};
 use crate::datum::{Datum, TypeId};
 use parser::{Doc, Kind, Options};
@@ -25,6 +27,8 @@ pub struct Decl {
     pub version: Option<String>,
     /// `standalone` when written.
     pub standalone: Option<bool>,
+    /// `encoding` as written (its name, not yet an encoding id).
+    pub encoding: Option<String>,
     /// Bytes the declaration occupies (0 when there is none).
     pub len: usize,
 }
@@ -67,7 +71,7 @@ pub fn parse_decl(s: &str) -> std::result::Result<Decl, &'static str> {
             return Err(SPACE);
         }
         rest = after;
-        value(&mut rest)?;
+        decl.encoding = Some(value(&mut rest)?.to_string());
         blank = blanks(&mut rest);
     }
     if let Some(after) = rest.strip_prefix("standalone") {
@@ -87,14 +91,20 @@ pub fn parse_decl(s: &str) -> std::result::Result<Decl, &'static str> {
     Ok(decl)
 }
 
-/// PG `print_xml_decl`: writes a declaration unless every part of it is the default.
-fn print_decl(out: &mut String, version: Option<&str>, standalone: Option<bool>) -> bool {
-    if version.is_none_or(|v| v == "1.0") && standalone.is_none() {
+/// PG `print_xml_decl`: writes a declaration unless every part of it is the default. `encoding` names one other than
+/// UTF8 that the value is sent in.
+fn print_decl(out: &mut String, version: Option<&str>, encoding: Option<&str>, standalone: Option<bool>) -> bool {
+    if version.is_none_or(|v| v == "1.0") && encoding.is_none() && standalone.is_none() {
         return false;
     }
     out.push_str("<?xml version=\"");
     out.push_str(version.unwrap_or("1.0"));
     out.push('"');
+    if let Some(encoding) = encoding {
+        out.push_str(" encoding=\"");
+        out.push_str(encoding);
+        out.push('"');
+    }
     match standalone {
         Some(true) => out.push_str(" standalone=\"yes\""),
         Some(false) => out.push_str(" standalone=\"no\""),
@@ -107,7 +117,7 @@ fn print_decl(out: &mut String, version: Option<&str>, standalone: Option<bool>)
 /// A declaration followed by `body`; with no declaration a leading newline of the body is dropped.
 fn with_decl(version: Option<&str>, standalone: Option<bool>, body: &str) -> String {
     let mut out = String::new();
-    if print_decl(&mut out, version, standalone) {
+    if print_decl(&mut out, version, None, standalone) {
         out.push_str(body);
     } else {
         out.push_str(body.strip_prefix('\n').unwrap_or(body));
@@ -121,6 +131,20 @@ pub fn output(value: &str) -> String {
         Ok(decl) if decl.len > 0 => with_decl(decl.version.as_deref(), decl.standalone, &value[decl.len..]),
         _ => value.to_string(),
     }
+}
+
+/// PG `xml_send`: [`output`] with a declaration that names the encoding of the client, so that a reader of the bytes
+/// does not take them for UTF8.
+fn output_in(value: &str, encoding: i32) -> String {
+    if encoding != UTF8 && encoding != SQL_ASCII {
+        if let Ok(decl) = parse_decl(value) {
+            let mut out = String::new();
+            print_decl(&mut out, decl.version.as_deref(), Some(name_of(encoding)), decl.standalone);
+            out.push_str(&value[decl.len..]);
+            return out;
+        }
+    }
+    output(value)
 }
 
 /// PG `xml_doctype_in_content`: a doctype after only blanks, comments and PIs.
@@ -343,7 +367,7 @@ pub fn concat<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<String> {
     let version = if no_version { None } else { version };
     let mut out = String::new();
     if !no_version || standalone.is_some() {
-        print_decl(&mut out, version.as_deref(), standalone);
+        print_decl(&mut out, version.as_deref(), None, standalone);
     }
     out.push_str(&body);
     Ok(out)
@@ -368,7 +392,7 @@ pub fn root(value: &str, version: Option<&str>, standalone: Standalone) -> Strin
         Standalone::Omitted => decl.standalone,
     };
     let mut out = String::new();
-    print_decl(&mut out, version, standalone);
+    print_decl(&mut out, version, None, standalone);
     out.push_str(&value[decl.len..]);
     out
 }
@@ -442,13 +466,26 @@ pub fn text_output(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<String> {
     Ok(output(value_of(d)?))
 }
 
+/// PG `xml_recv`: the bytes are in the encoding the declaration names, UTF-8 when it names none; they are
+/// converted from that encoding to the database's, not from the client's.
 pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
-    let s = std::str::from_utf8(buf).map_err(|_| {
-        PgError::new(SqlState(*b"22021"), "invalid byte sequence for encoding \"UTF8\"")
-    })?;
-    input(ctx, ty, s)
+    // The declaration is ASCII, so it is read from the bytes up to its end without decoding the rest.
+    let head = match buf.windows(2).position(|w| w == b"?>") {
+        Some(end) => &buf[..end + 2],
+        None => buf,
+    };
+    // PG ignores a declaration that does not parse here: the value then has no encoding, and the parse reports it.
+    let decl = parse_decl(&String::from_utf8_lossy(head)).unwrap_or_default();
+    let encoding = match decl.encoding.as_deref() {
+        None => UTF8,
+        Some(name) => encoding_id(name).ok_or_else(|| {
+            PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid encoding name \"{name}\""))
+        })?,
+    };
+    let text = from_client(buf, encoding, ctx.codec().server)?;
+    input(ctx, ty, &text)
 }
 
-pub fn send(_ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
-    Ok(output(value_of(d)?).into_bytes())
+pub fn send(ctx: &IoCtx, _ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
+    Ok(ctx.codec().encode(&output_in(value_of(d)?, ctx.config.client_encoding))?.into_owned())
 }

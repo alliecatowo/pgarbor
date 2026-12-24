@@ -77,8 +77,8 @@ pub(crate) fn unsupported(proc: &BuiltinProc) -> PgError {
 // Scalar entry points (SQL-visible functions)
 // ---------------------------------------------------------------------------------------------
 
-fn md5_text_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    let digest = md5(arg_text(args)?.as_bytes())?;
+fn md5_text_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let digest = md5(&ctx.server_bytes(arg_text(args)?))?;
     Ok(Datum::Text(hex_lower(&digest)))
 }
 

@@ -51,6 +51,7 @@ use pgarbor_sql::RawStatement;
 use pgarbor_types::io;
 use pgarbor_types::context::RegKind;
 use pgarbor_types::registry;
+use pgarbor_types::text::encoding::TextCodec;
 use pgarbor_types::{Datum, IoConfig, IoCtx, TypeEnv, TypeId};
 
 use crate::guc_derive;
@@ -176,23 +177,8 @@ fn column_formats(ncols: usize, formats: &[FormatCode]) -> Result<Vec<FormatCode
     }
 }
 
-/// Invalid UTF-8 in a text-format parameter (22021, PG `report_invalid_encoding`). Prints the offending
-/// bytes as `0xNN`.
-fn invalid_utf8(bytes: &[u8], valid_up_to: usize, error_len: Option<usize>) -> PgError {
-    let end = match error_len {
-        Some(n) => valid_up_to.saturating_add(n),
-        None => bytes.len(),
-    };
-    let shown: Vec<String> = bytes
-        .get(valid_up_to..end.min(bytes.len()))
-        .unwrap_or(&[])
-        .iter()
-        .map(|b| format!("0x{b:02x}"))
-        .collect();
-    PgError::new(
-        SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-        format!("invalid byte sequence for encoding \"UTF8\": {}", shown.join(" ")),
-    )
+fn codec(ctx: &IoCtx) -> TextCodec {
+    TextCodec { client: ctx.config.client_encoding, server: ctx.env.database_text().encoding }
 }
 
 /// One datum in the given format; NULL -> `None`.
@@ -201,7 +187,10 @@ fn encode_datum(ctx: &IoCtx, ty: TypeId, value: &Datum, format: FormatCode) -> R
         return Ok(None);
     }
     match format {
-        FormatCode::Text => Ok(Some(io::output(ctx, ty, value)?.into_bytes())),
+        FormatCode::Text => {
+            let text = io::output(ctx, ty, value)?;
+            Ok(Some(codec(ctx).encode(&text)?.into_owned()))
+        },
         FormatCode::Binary => Ok(Some(io::send(ctx, ty, value)?)),
     }
 }
@@ -239,17 +228,8 @@ fn decode_with(ctx: &IoCtx, ty: TypeId, bytes: Option<&[u8]>, format: FormatCode
     match format {
         FormatCode::Binary => io::recv(ctx, ty, bytes),
         FormatCode::Text => {
-            let text = match std::str::from_utf8(bytes) {
-                Ok(s) => s,
-                Err(e) => return Err(invalid_utf8(bytes, e.valid_up_to(), e.error_len())),
-            };
-            if bytes.contains(&0) {
-                return Err(PgError::new(
-                    SqlState::CHARACTER_NOT_IN_REPERTOIRE,
-                    "invalid byte sequence for encoding \"UTF8\": 0x00",
-                ));
-            }
-            io::input(ctx, ty, text)
+            let text = codec(ctx).decode(bytes)?;
+            io::input(ctx, ty, &text)
         }
     }
 }

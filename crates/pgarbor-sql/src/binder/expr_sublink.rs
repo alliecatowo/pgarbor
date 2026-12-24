@@ -377,19 +377,16 @@ fn compare_to_subquery(
 }
 
 /// Coerce output column `index` of a sub-select to `target` by casting its target-list entry, and
-/// update the output type. Only SELECT bodies have a target list to rewrite; other bodies are 0A000.
+/// update the output type. VALUES and set operations get a SELECT around them to hold the cast.
 fn coerce_output_column(b: &mut Binder, sub: &mut BoundQuery, index: usize, target: TypeId, pos: Option<u32>) -> Result<()> {
     if sub.output[index].ty.oid == target.oid {
         return Ok(());
     }
-    let sel = match &mut sub.body {
-        QueryBody::Select(sel) => sel,
-        _ => {
-            return Err(diag::unsupported_construct(
-                "a sub-select of VALUES or a set operation whose column needs a cast",
-                pos,
-            ))
-        }
+    if !matches!(sub.body, QueryBody::Select(_)) {
+        super::setop::wrap_in_select(sub)?;
+    }
+    let QueryBody::Select(sel) = &mut sub.body else {
+        return Err(PgError::internal("sub-link: sub-select without a target list"));
     };
     let entry = sel
         .target_list

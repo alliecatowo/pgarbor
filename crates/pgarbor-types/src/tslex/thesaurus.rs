@@ -1,6 +1,7 @@
 //! The thesaurus template (`dict_thesaurus.c`): phrases, compared word by word after the
 //! subdictionary has normalized them, are replaced by other phrases.
 
+use crate::text::locale::Ctype;
 use pgarbor_common::{PgError, Result, SqlState};
 
 use super::dict::{Dictionary, Lexeme};
@@ -39,7 +40,7 @@ fn config_error(message: String) -> PgError {
 }
 
 impl Thesaurus {
-    pub(super) fn load(text: &str, sub: Dictionary) -> Result<Thesaurus> {
+    pub(super) fn load(ctype: Ctype, text: &str, sub: Dictionary) -> Result<Thesaurus> {
         let mut rules = Vec::new();
         let lines = text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#'));
         for (number, line) in lines.enumerate() {
@@ -53,7 +54,7 @@ impl Thesaurus {
                     if word == "?" {
                         return Ok(Sample::Stop);
                     }
-                    match sub.lexize(word) {
+                    match sub.lexize(ctype, word) {
                         None => Err(config_error(format!(
                             "thesaurus sample word \"{word}\" isn't recognized by subdictionary (rule {number})"
                         ))),
@@ -72,7 +73,7 @@ impl Thesaurus {
             for word in substitute.split_whitespace() {
                 let found = match word.strip_prefix('*') {
                     Some(literal) => vec![Lexeme::new(literal)],
-                    None => match sub.lexize(word) {
+                    None => match sub.lexize(ctype, word) {
                         None => {
                             return Err(config_error(format!(
                                 "thesaurus substitute word \"{word}\" isn't recognized by subdictionary (rule {number})"
@@ -102,11 +103,15 @@ impl Thesaurus {
 
     /// The longest rule matching the start of `words`: how many words it covers and what
     /// replaces them. `words` is consumed lazily and ends where the dictionary stops applying.
-    pub(super) fn longest<'a>(&self, words: impl Iterator<Item = &'a str>) -> Option<(usize, Vec<Lexeme>)> {
+    pub(super) fn longest<'a>(
+        &self,
+        ctype: Ctype,
+        words: impl Iterator<Item = &'a str>,
+    ) -> Option<(usize, Vec<Lexeme>)> {
         let mut live: Vec<&Rule> = self.rules.iter().collect();
         let mut best: Option<(usize, Vec<Lexeme>)> = None;
         for (index, word) in words.enumerate() {
-            let Some(lexemes) = self.sub.lexize(word) else {
+            let Some(lexemes) = self.sub.lexize(ctype, word) else {
                 break;
             };
             live.retain(|rule| rule.sample.get(index).is_some_and(|s| s.accepts(&lexemes)));
@@ -130,7 +135,7 @@ impl Thesaurus {
         best
     }
 
-    pub(super) fn lexize(&self, token: &str) -> Option<Vec<Lexeme>> {
-        self.longest(std::iter::once(token)).map(|(_, lexemes)| lexemes)
+    pub(super) fn lexize(&self, ctype: Ctype, token: &str) -> Option<Vec<Lexeme>> {
+        self.longest(ctype, std::iter::once(token)).map(|(_, lexemes)| lexemes)
     }
 }

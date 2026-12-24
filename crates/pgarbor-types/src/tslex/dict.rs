@@ -8,6 +8,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use super::files;
 use super::ispell::Ispell;
 use super::thesaurus::Thesaurus;
+use crate::text::locale::Ctype;
 
 /// Longest token a Snowball stemmer is applied to, in bytes.
 const MAX_STEMMED_BYTES: usize = 1000;
@@ -295,8 +296,9 @@ pub enum Dictionary {
 
 impl Dictionary {
     /// The template's init function. `subdictionary` resolves the `Dictionary` option of a
-    /// thesaurus.
+    /// thesaurus. `ctype` is that of the database, with which a thesaurus reads its rules.
     pub fn build(
+        ctype: Ctype,
         template: Template,
         options: &[DictOption],
         subdictionary: &dyn Fn(&str) -> Result<Dictionary>,
@@ -392,17 +394,17 @@ impl Dictionary {
                 }
                 let file = file.ok_or_else(|| invalid("missing DictFile parameter"))?;
                 let sub = sub.ok_or_else(|| invalid("missing Dictionary parameter"))?;
-                Ok(Dictionary::Thesaurus(Box::new(Thesaurus::load(file, subdictionary(sub)?)?)))
+                Ok(Dictionary::Thesaurus(Box::new(Thesaurus::load(ctype, file, subdictionary(sub)?)?)))
             }
         }
     }
 
     /// What `ts_lexize` reports for one token: `None` when the token is not recognized, an empty
-    /// list for a stop word.
-    pub fn lexize(&self, token: &str) -> Option<Vec<Lexeme>> {
+    /// list for a stop word. `ctype` is that of the default collation.
+    pub fn lexize(&self, ctype: Ctype, token: &str) -> Option<Vec<Lexeme>> {
         match self {
             Dictionary::Simple { stop, accept } => {
-                let word = lower(token);
+                let word = ctype.lower(token);
                 if word.is_empty() || stop.contains(&word) {
                     Some(Vec::new())
                 } else {
@@ -410,7 +412,7 @@ impl Dictionary {
                 }
             }
             Dictionary::Snowball { algorithm, stop } => {
-                let word = lower(token);
+                let word = ctype.lower(token);
                 if token.len() > MAX_STEMMED_BYTES {
                     Some(vec![Lexeme::new(word)])
                 } else if word.is_empty() || stop.contains(&word) {
@@ -420,21 +422,21 @@ impl Dictionary {
                 }
             }
             Dictionary::Synonym { words, case_sensitive } => {
-                let found = if *case_sensitive { words.get(token) } else { words.get(&lower(token)) };
+                let found = if *case_sensitive { words.get(token) } else { words.get(&ctype.lower(token)) };
                 found.map(|(text, prefix)| vec![Lexeme { prefix: *prefix, ..Lexeme::new(text.clone()) }])
             }
             Dictionary::Ispell { ispell, stop } => {
                 if token.is_empty() {
                     return None;
                 }
-                let mut found = ispell.normalize(&lower(token));
+                let mut found = ispell.normalize(&ctype.lower(token));
                 if found.is_empty() {
                     return None;
                 }
                 found.retain(|lexeme| !stop.contains(&lexeme.text));
                 Some(found)
             }
-            Dictionary::Thesaurus(thesaurus) => thesaurus.lexize(token),
+            Dictionary::Thesaurus(thesaurus) => thesaurus.lexize(ctype, token),
         }
     }
 }
