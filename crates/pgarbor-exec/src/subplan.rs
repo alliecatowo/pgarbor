@@ -10,9 +10,8 @@
 //!   `Executor::with_outer` around the whole probe; then `op.rescan(ex, &args)` and `next()` calls.
 //! * Uncorrelated sub-plans (`SubPlanRt::is_initplan`): run once, store the result in
 //!   `SubPlanRt::cache` (`SubPlanCache`) and reuse it for later probes of the same execution.
-//!   Volatile uncorrelated sub-plans (`volatility == Volatile`) are re-run for every probe, except
-//!   `Row`: all columns of `SET (a, b) = (SELECT ..)` come from one run.
-//! * A correlated `Row` sub-plan runs once for each row an UPDATE builds (`Runtime::row_memo`).
+//!   Volatile uncorrelated `ANY` and `ALL` sub-plans are re-run for every probe.
+//! * A `Row` sub-plan runs once for each row that reads its columns (`Executor::per_row`).
 //!
 //! ## Result per kind (PG semantics)
 //! * `Exists`: TRUE iff the sub-plan yields at least one row (stop after the first row); never NULL.
@@ -58,11 +57,19 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         Some(s) => (matches!(s.volatility, Volatility::Volatile), s.is_initplan),
         None => return Err(PgError::internal(format!("sub-plan {} is not in the runtime", sp.plan_id))),
     };
-    // Uncorrelated, non-volatile sub-plans (PG InitPlan) are executed once per execution.
-    let cacheable = is_initplan && (!volatile || sp.kind == SubLinkKind::Row);
-    let memoized = !is_initplan && sp.kind == SubLinkKind::Row;
-    if let Some((_, v)) = ex.rt.row_memo.iter().flatten().find(|(id, _)| memoized && *id == sp.plan_id) {
-        return Ok(v.clone());
+    // Uncorrelated sub-plans (PG InitPlan) are executed once per execution. `ANY` and `ALL` are never
+    // InitPlans in PostgreSQL: what is volatile runs again for every test.
+    let quantified = matches!(sp.kind, SubLinkKind::Any | SubLinkKind::All);
+    let cacheable = is_initplan && !(quantified && volatile);
+
+    if sp.kind == SubLinkKind::Row {
+        if let Some(compared) = &sp.test {
+            return ex.per_row(|ex| eval::eval(ex, compared, row));
+        }
+        let read = ex.rt.row_reads.as_ref().and_then(|reads| reads.iter().find(|(id, _)| *id == idx));
+        if let Some((_, value)) = read {
+            return Ok(value.clone());
+        }
     }
 
     let mut args: Vec<Datum> = Vec::with_capacity(sp.args.len());
@@ -70,16 +77,17 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         args.push(eval::eval(ex, a, row)?);
     }
 
+    if sp.kind == SubLinkKind::Row {
+        let value = eval_row(ex, idx, args, cacheable)?;
+        if let Some(reads) = &mut ex.rt.row_reads {
+            reads.push((idx, value.clone()));
+        }
+        return Ok(value);
+    }
     match sp.kind {
         SubLinkKind::Exists => eval_exists(ex, idx, args, cacheable),
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
-        SubLinkKind::Row => {
-            let value = eval_row(ex, idx, args, cacheable)?;
-            if let Some(memo) = ex.rt.row_memo.as_mut().filter(|_| memoized) {
-                memo.push((sp.plan_id, value.clone()));
-            }
-            Ok(value)
-        }
+        SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, true),
@@ -124,6 +132,8 @@ where
         None => return Err(PgError::internal("sub-plan operator is unavailable (re-entrant probe?)")),
     };
     let frame = Rc::new(args);
+    // The rows of the sub-plan are not the row around it: what was read for that one stays outside.
+    let reads = ex.rt.row_reads.take();
     let r = ex.with_outer(Rc::clone(&frame), |ex| {
         op.rescan(ex, frame.as_slice())?;
         while let Some(row) = op.next(ex)? {
@@ -133,6 +143,7 @@ where
         }
         Ok(())
     });
+    ex.rt.row_reads = reads;
     if let Some(slot) = ex.rt.subplans.get_mut(idx) {
         slot.op = Some(op);
     }
@@ -667,7 +678,7 @@ mod tests {
     }
 
     #[test]
-    fn volatile_uncorrelated_subplan_reruns_per_probe() {
+    fn volatile_uncorrelated_initplan_runs_once() {
         let pulled = Rc::new(Cell::new(0));
         let rescans = Rc::new(Cell::new(0));
         let op = RowsOp::boxed(vec![vec![int(5)]], &pulled, &rescans);
@@ -678,7 +689,7 @@ mod tests {
                 let _ = eval_subplan(ex, &sp, &[]);
             }
         });
-        assert_eq!(rescans.get(), 3);
+        assert_eq!(rescans.get(), 1);
     }
 
     #[test]

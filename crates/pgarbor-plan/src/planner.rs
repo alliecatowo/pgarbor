@@ -232,7 +232,7 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
         for part in &path.parts {
             parts.push(Rc::new(project(st, part, &target)));
         }
-        Ok(Path { width, order: map_ordering(&path.order, &p.exprs, &p.exprs), parts, ..project(st, path, &target) })
+        Ok(Path { width, order: map_ordering(&path.order, &p.exprs, &p.exprs), parts, prune: path.prune.clone(), ..project(st, path, &target) })
     })
 }
 
@@ -684,8 +684,9 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         let order = if goal.every_order { order } else { rel.equal.useful(&order, goal) };
         // Conditions that cannot go into the inputs of an `Append` stay above it.
         let given: &[Rc<Path>] = if shown.quals.is_empty() { &path.parts } else { &[] };
-        let parts = given.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
-        rel.add(Path { order, width, rows: path.rows * share, parts, ..scan_of_subquery(st, path, cost, &shown) });
+        let parts: Vec<Rc<Path>> = given.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
+        let prune = path.prune.clone().filter(|_| !parts.is_empty());
+        rel.add(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, cost, &shown) });
     }
     Ok(rel)
 }
@@ -705,9 +706,15 @@ struct SubqueryShown {
 }
 
 /// The scan of the sub-query `child`.
-fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) -> Result<PlanNode> {
+fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubqueryShown) -> Result<PlanNode> {
     if child.vars.len() != child.width() || child.vars.len() != shown.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
+    }
+    // The `Append` of a `UNION ALL` stands for the sub-query (PG `apprelids`), which takes a name among the tables.
+    if let NodeKind::Append(append) = &mut child.kind {
+        if append.rels.is_empty() {
+            append.rels.push(shown.rt_index);
+        }
     }
     let level = st.cur_level;
     let child_exprs = child.vars.clone();
@@ -744,7 +751,7 @@ fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) 
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: false })), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -1049,20 +1056,22 @@ pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel)
         share *= cost::selectivity(q)?;
     }
     let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
+    // The conditions belong to the block of their input, which is not the current one here.
+    let level = f.input.level;
     input.map(|path| {
         let cost = Cost { total: path.cost.total + per_row * path.rows, ..path.cost };
         let quals = Rc::clone(&shown);
-        let made = path.above(st, cost, move |st, child| filter_node(st, child, &quals));
+        let made = path.above(st, cost, move |st, child| filter_node(st, child, &quals, level));
         Ok(Path { rows: path.rows * share, ..made })
     })
 }
 
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    filter_node(st, child, &f.quals)
+    filter_node(st, child, &f.quals, f.input.level)
 }
 
-fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) -> Result<PlanNode> {
+fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], level: u32) -> Result<PlanNode> {
     let mut quals = Vec::with_capacity(f_quals.len());
     for q in f_quals {
         quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
@@ -1078,12 +1087,29 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) ->
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
     }
+    // A condition pushed into a member of an appendrel reads the lateral row as any other of its conditions does.
+    let lateral = st.setop_inputs.get(&level) == Some(&true)
+        && predicate.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let gate = !lateral && crate::gating::is_gate(&predicate);
     let rows = child.est.rows * cost::selectivity(&predicate)?;
-    let est = cost::cost_node("filter", rows, child.est.width, &[child.est])?;
+    // PG `create_gating_plan`: a condition asked once costs no more than the plan below it.
+    let est = match gate {
+        true => Estimate { rows: rows.round_ties_even().max(1.0), ..child.est },
+        false => cost::cost_node("filter", rows, child.est.width, &[child.est])?,
+    };
+    // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
+    let mut child = child;
+    if let NodeKind::Result(r) = &mut child.kind {
+        if gate && r.one_time_filter.is_none() {
+            r.one_time_filter = Some(predicate);
+            child.est = est;
+            return Ok(child);
+        }
+    }
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
-    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate})), out);
+    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate, gate })), out);
     node.vars = vars;
     node.ordering = ordering;
     node.est = est;

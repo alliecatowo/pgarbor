@@ -30,6 +30,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
 
@@ -126,10 +127,10 @@ impl HashJoinOp {
         }
         let mut key_cols = Vec::with_capacity(outer_keys.len());
         for (o, i) in outer_keys.iter().zip(inner_keys.iter()) {
-            if o.ty.oid != i.ty.oid {
+            let Some(ty) = join_key_type(o.ty, i.ty) else {
                 return Err(PgError::internal("hash join key types differ"));
-            }
-            key_cols.push(KeyColumn::asc(o.ty));
+            };
+            key_cols.push(KeyColumn::asc(ty));
         }
         Ok(HashJoinOp {
             join_type,
@@ -184,10 +185,11 @@ impl HashJoinOp {
             self.report = None;
             return Ok(());
         };
-        let key_types: Vec<TypeId> = self.inner_keys.iter().map(|k| k.ty).collect();
+        let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
         let built = hash_join_space::report(*size, &rows, || {
             let hash = |e: &InnerEntry| {
                 let keys = eval_exprs(ex, &self.inner_keys, &e.row)?;
+                let keys: Vec<Datum> = keys.into_iter().zip(&key_types).map(|(v, ty)| widen_join_key(v, *ty)).collect();
                 hash_join_space::hash_keys(ex, &key_types, &keys)
             };
             self.entries.iter().map(hash).collect()
@@ -363,8 +365,8 @@ impl RowSource for HashJoinOp {
 fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[Datum]) -> Result<Option<Vec<u8>>> {
     let mut values: Vec<Datum> = Vec::with_capacity(exprs.len());
     let mut has_null = false;
-    for e in exprs {
-        let v = eval(ex, e, row)?;
+    for (e, col) in exprs.iter().zip(cols) {
+        let v = widen_join_key(eval(ex, e, row)?, col.ty);
         has_null |= v.is_null();
         values.push(v);
     }
@@ -507,7 +509,7 @@ mod tests {
             src(Vec::new()),
             src(Vec::new()),
             vec![BoundExpr::input_ref(0, TypeId::INT4)],
-            vec![BoundExpr::input_ref(0, TypeId::INT8)],
+            vec![BoundExpr::input_ref(0, TypeId::TEXT)],
             None,
             2,
             2,

@@ -185,7 +185,7 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
     }
     let rows = ests.iter().map(|e| e.rows).sum();
     node.est = cost::cost_node("append", rows, node.est.width, &ests)?;
-    node.kind = NodeKind::Append(append);
+    node.kind = NodeKind::Append(AppendNode { partitionwise: true, ..append });
     node.ordering = Vec::new();
     Ok(node)
 }
