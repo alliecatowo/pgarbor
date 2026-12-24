@@ -83,7 +83,7 @@ use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Maximum enum label length in bytes (`NAMEDATALEN - 1`).
 const MAX_ENUM_LABEL_BYTES: usize = 63;
@@ -1203,31 +1203,32 @@ impl<'a> CatalogTxn<'a> {
         }
         // Arrays, composite types (the row types of tables and views too) and ranges that hold a value of
         // the domain, however deeply: PG cannot check values there (`find_composite_type_dependencies`).
+        // Each is kept with the domain it holds, which the error names.
         let snap = self.snapshot()?;
-        let array_of = |oid: &Oid| self.data.types.get(oid).map(|t| t.array_type).filter(|a| *a != 0);
-        let mut wrapped: BTreeSet<Oid> = tys.iter().filter_map(array_of).collect();
+        let arrays = tys.iter().filter_map(|oid| self.data.types.get(oid).map(|t| (t.array_type, *oid)));
+        let mut wrapped: BTreeMap<Oid, Oid> = arrays.filter(|(array, _)| *array != 0).collect();
         loop {
             let before = wrapped.len();
-            let holds = |wrapped: &BTreeSet<Oid>, oid: Oid| tys.contains(&oid) || wrapped.contains(&oid);
+            let held = |wrapped: &BTreeMap<Oid, Oid>, oid: Oid| tys.get(&oid).or_else(|| wrapped.get(&oid)).copied();
             for ty in self.data.types.values() {
                 let found = match &ty.def {
-                    TypeDef::Domain { base, .. } => wrapped.contains(&base.oid),
-                    TypeDef::Range(range) => holds(&wrapped, range.subtype),
-                    TypeDef::Multirange { range, .. } => wrapped.contains(range),
-                    _ => false,
+                    TypeDef::Domain { base, .. } => wrapped.get(&base.oid).copied(),
+                    TypeDef::Range(range) => held(&wrapped, range.subtype),
+                    TypeDef::Multirange { range, .. } => wrapped.get(range).copied(),
+                    _ => None,
                 };
-                if found {
-                    wrapped.insert(ty.oid);
+                if let Some(of) = found {
+                    wrapped.entry(ty.oid).or_insert(of);
                     if ty.array_type != 0 {
-                        wrapped.insert(ty.array_type);
+                        wrapped.entry(ty.array_type).or_insert(of);
                     }
                 }
             }
             for r in snap.user_relations().filter(|r| r.rowtype != 0) {
-                if r.visible_columns().any(|c| holds(&wrapped, c.type_id.oid)) {
-                    wrapped.insert(r.rowtype);
+                if let Some(of) = r.visible_columns().find_map(|c| held(&wrapped, c.type_id.oid)) {
+                    wrapped.entry(r.rowtype).or_insert(of);
                     if r.array_type != 0 {
-                        wrapped.insert(r.array_type);
+                        wrapped.entry(r.array_type).or_insert(of);
                     }
                 }
             }
@@ -1235,14 +1236,14 @@ impl<'a> CatalogTxn<'a> {
                 break;
             }
         }
-        let name = self.data.types.get(&domain).map(|t| t.name.clone()).unwrap_or_default();
         let mut out = Vec::new();
         for r in self.data.relations.values() {
             if !matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
                 continue;
             }
             for c in &r.columns {
-                if !c.dropped && wrapped.contains(&c.type_id.oid) {
+                if let Some(of) = wrapped.get(&c.type_id.oid).filter(|_| !c.dropped) {
+                    let name = self.data.types.get(of).map(|t| t.name.as_str()).unwrap_or_default();
                     let msg = format!("cannot alter type \"{name}\" because column \"{}.{}\" uses it", r.name, c.name);
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, msg));
                 }
