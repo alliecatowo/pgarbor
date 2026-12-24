@@ -60,7 +60,8 @@ pub(crate) fn long_values(
         }
     }
     let stay = kept.len();
-    let values = with_kept_values(ex, td, row, kept, &outside)?;
+    let mut values = with_kept_values(ex, td, row, kept, &outside)?;
+    crate::carried::apply(&ex.rt.carried, td, row, &mut values);
     if let Some(key) = replaces {
         lock_for_dropped(ex, td.oid, key, stay)?;
     }

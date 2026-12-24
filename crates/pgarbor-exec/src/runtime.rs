@@ -310,6 +310,8 @@ pub struct RecStream {
 /// Mutable per-execution state that is not part of any single operator.
 #[derive(Default)]
 pub struct Runtime {
+    /// Compression methods of values of the row being written.
+    pub(crate) carried: Vec<crate::carried::Carried>,
     /// Parameter frames for `OuterRef` (module docs), innermost last.
     pub outer: Vec<Rc<Vec<Datum>>>,
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering

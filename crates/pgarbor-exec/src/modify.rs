@@ -77,6 +77,8 @@ struct ModifyTableOp {
     input: Box<dyn RowSource>,
     rowid_slot: Option<u32>,
     insert: Option<InsertSpec>,
+    /// `(input slot, target attnum)` of the input columns that tell a compression method.
+    carried: Vec<(usize, i16)>,
     update: Option<UpdateSpec>,
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<u32>,
@@ -330,6 +332,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         input,
         rowid_slot: n.rowid_slot,
         insert: n.insert.clone(),
+        carried: crate::carried::slots(&n.input.out),
         update: n.update.clone(),
         returning: n.returning.clone(),
         returning_extra_from: n.returning_extra_from,
@@ -487,8 +490,16 @@ impl ModifyTableOp {
                     .insert
                     .as_ref()
                     .ok_or_else(|| PgError::internal("INSERT ModifyTable without an insert spec"))?;
+                    ex.rt.carried.clear();
+                    for &(slot, attnum) in &self.carried {
+                        let value = spec.columns.iter().position(|c| *c == attnum).and_then(|i| input_row.get(i));
+                        if let Some(method) = input_row.get(slot) {
+                            crate::carried::note(&mut ex.rt.carried, &p.td, attnum, value, method);
+                        }
+                    }
+                    let supplied = self.carried.first().and_then(|(first, _)| input_row.get(..*first)).unwrap_or(input_row);
                     if let Some(inserted) =
-                        dml_insert::insert_input_row(ex, &p.td, spec, input_row, &mut p.conflict)?
+                        dml_insert::insert_input_row(ex, &p.td, spec, supplied, &mut p.conflict)?
                     {
                         p.count += 1;
                         let event = if inserted.old.is_some() { TriggerEvent::Update } else { TriggerEvent::Insert };

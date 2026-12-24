@@ -1391,6 +1391,9 @@ pub enum ConflictPlanAction {
 pub struct UpdateSpec {
     pub assignments: Vec<(i16, BoundExpr)>,
     pub generated: Vec<(i16, BoundExpr)>,
+    /// `(target attnum, method)` over the input row, for a value taken unchanged from a column declared with
+    /// another compression method (amendment plan-carried-compression).
+    pub carried: Vec<(i16, BoundExpr)>,
 }
 
 /// A member of an inheritance tree that a statement on its parent changes.
