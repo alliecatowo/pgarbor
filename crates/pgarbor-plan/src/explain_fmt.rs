@@ -859,6 +859,16 @@ impl<'a> Builder<'a> {
         if let NodeKind::Gather(g) = &node.kind {
             if !g.single_copy {
                 parallel_aware(&g.input, &mut self.aware);
+                if !g.append_aware {
+                    let mut appends = Vec::new();
+                    appends_below(&g.input, &mut appends);
+                    self.aware.retain(|found| !appends.contains(found));
+                }
+                let mut scans = Vec::new();
+                g.input.driving_scans(&mut scans);
+                for scan in g.serial.iter().filter_map(|&at| scans.get(at)) {
+                    self.aware.retain(|found| !std::ptr::eq(*found, *scan));
+                }
             }
         }
         let actual = match (own, above) {
@@ -1180,6 +1190,13 @@ fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
         NodeKind::MergeJoin(n) => parallel_aware(&n.left, found),
         _ => node.children().into_iter().for_each(|c| parallel_aware(c, found)),
     }
+}
+
+fn appends_below(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    if matches!(node.kind, NodeKind::Append(_)) {
+        found.push(node);
+    }
+    node.children().into_iter().for_each(|child| appends_below(child, found));
 }
 
 fn hidden_node() -> PgError {

@@ -158,6 +158,11 @@ pub struct GatherNode {
     pub merge: Vec<SortKeySpec>,
     /// `debug_parallel_query = regress`: EXPLAIN leaves the node out.
     pub hidden: bool,
+    /// Places among the input's [`PlanNode::driving_scans`] of the members of a parallel Append that have no partial
+    /// path (`parallel_workers = 0`): EXPLAIN does not call them parallel.
+    pub serial: Vec<usize>,
+    /// Whether an Append below is a parallel one (`enable_parallel_append`).
+    pub append_aware: bool,
 }
 
 impl PlanNode {
