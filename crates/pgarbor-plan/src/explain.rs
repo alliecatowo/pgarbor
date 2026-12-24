@@ -1586,6 +1586,29 @@ fn read_by(exprs: &[BoundExpr], scan: &PlanNode) -> Vec<BoundExpr> {
     scan.vars.iter().filter(read).cloned().collect()
 }
 
+/// What a scan under `ProjectSet` lists. PG gives it the whole table row (`use_physical_tlist`), whatever is read of
+/// it above, unless the table has a dropped column (`build_physical_tlist`) or a system column is read: then only
+/// the columns read.
+fn under_project_set(exprs: &[BoundExpr], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    let mut node = child;
+    loop {
+        match &node.kind {
+            NodeKind::Filter(f) => node = &f.input,
+            NodeKind::Project(p) if p.scan.is_none() => node = &p.input,
+            _ => break,
+        }
+    }
+    let table = match &node.kind {
+        NodeKind::SeqScan(s) => &s.table,
+        NodeKind::IndexScan(s) if s.index_only.is_none() => &s.table,
+        NodeKind::BitmapHeapScan(s) => &s.table,
+        _ => return None,
+    };
+    let narrow = table.col_types.contains(&TypeId::of(0)) || node.vars.len() > table.col_types.len();
+    let vars = if narrow { read_by(exprs, node) } else { node.vars.clone() };
+    Some((vars, terms_level(node)))
+}
+
 /// A table scan, possibly under filters: its output is the table row.
 fn is_plain_scan(node: &PlanNode) -> bool {
     match &node.kind {
@@ -1620,6 +1643,10 @@ fn ann_shown(
         _ => None,
     };
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
+    let set_exprs: Option<Vec<BoundExpr>> = match &node.kind {
+        NodeKind::ProjectSet(p) => Some(p.exprs.iter().map(|e| over_input(e, &p.input)).collect()),
+        _ => None,
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1633,6 +1660,9 @@ fn ann_shown(
         if i == 0 {
             child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
             child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            if let Some(exprs) = &set_exprs {
+                child_pend.output = under_project_set(exprs, child);
+            }
             // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
             if gate && pend.row_change && is_plain_scan(child) {
                 child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));

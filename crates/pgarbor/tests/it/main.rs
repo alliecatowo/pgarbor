@@ -171,6 +171,7 @@ mod event_trigger_commands;
 mod group_by_row;
 mod group_key_sequence;
 mod grouped_set_returning;
+mod project_set_scan_output;
 mod having_over_group_keys;
 mod hash_record_array;
 mod inheritance_not_null;
