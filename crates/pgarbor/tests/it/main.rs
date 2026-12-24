@@ -4,6 +4,7 @@
 mod support;
 
 mod after_trigger_role;
+mod plpgsql_raise_legacy_strings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod with_statement_rules;

@@ -62,8 +62,14 @@ pub fn lex_error(msg: &str, at: usize) -> PgError {
 /// Tokenize `src` (comments and whitespace dropped): the tokens before the first bad one, and the error of
 /// that one with its byte offset.
 pub fn tokenize(src: &str) -> (Vec<Tok>, Option<(PgError, usize)>) {
+    tokenize_with(src, true)
+}
+
+/// [`tokenize`] under `standard_conforming_strings` as given: when it is off, a plain `'...'` string
+/// decodes backslash escapes, as PG's lexer does for the body of a routine.
+pub fn tokenize_with(src: &str, standard_strings: bool) -> (Vec<Tok>, Option<(PgError, usize)>) {
     let mut out = Vec::new();
-    let error = scan(src, &mut out).err().map(|mut e| {
+    let error = scan(src, &mut out, standard_strings).err().map(|mut e| {
         let at = e.internal_position.take().map_or(0, |p| p as usize);
         e.message = format!("{} at or near \"{}\"", e.message, src.get(at..).unwrap_or(""));
         (e, at)
@@ -71,7 +77,7 @@ pub fn tokenize(src: &str) -> (Vec<Tok>, Option<(PgError, usize)>) {
     (out, error)
 }
 
-fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
+fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line: u32 = 1;
@@ -151,7 +157,8 @@ fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
             continue;
         }
         if c == b'\'' {
-            let (val, end) = read_quoted(src, i, false).map_err(|e| lex_error(&e.message, start))?;
+            let read = if standard_strings { read_quoted(src, i, false) } else { read_escape_quoted(src, i) };
+            let (val, end) = read.map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
