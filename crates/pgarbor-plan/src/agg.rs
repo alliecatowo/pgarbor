@@ -318,8 +318,8 @@ pub fn build_aggregate(
         let tells_apart = crate::same_value::tells_apart(st, &c, &|col| group_exprs.iter().any(|g| is_same_column(g, col)));
         if tells_apart || !can_push_below(&c, &group_exprs, grouping_sets.as_deref()) {
             having.push(c);
-        } else if grouping_sets.iter().flatten().any(Vec::is_empty) {
-            // The empty set has a group even without rows, so the condition is tested on the groups as well.
+        } else if group_exprs.is_empty() || grouping_sets.iter().flatten().any(Vec::is_empty) {
+            // The group of all rows is there even without rows, so the condition is tested on the groups as well.
             below.push(c.clone());
             having.push(c);
         } else if plain_group || !below.contains(&c) {
@@ -410,6 +410,15 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         _ => false,
     });
     if a.grouping_sets.is_some() {
+        // A set with a key that cannot be sorted needs a hash table (PG `consider_groupingsets_paths`).
+        if ordered_aggregates {
+            for set in a.grouping_sets.iter().flatten() {
+                if set.iter().filter_map(|&i| a.group_exprs.get(i)).any(|g| compare::is_hash_only(env, g.ty).unwrap_or(false)) {
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "could not implement GROUP BY")
+                        .with_detail("Some of the datatypes only support hashing, while others only support sorting."));
+                }
+            }
+        }
         return grouping_set_paths(st, lp, a, goal, shaped_record, ordered_aggregates);
     }
 
@@ -455,7 +464,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             }
         }
     }
-    if hashable && (!ordered_aggregates || !a.group_exprs.iter().any(|g| compare::is_orderable(st.ctx.env, g.ty).unwrap_or(false))) || only_hashed {
+    if hashable && !ordered_aggregates || only_hashed {
         let path = input.cheapest()?;
         let cost = path.cost.hashed(input_rows, groups, keys.len(), work).spilled(input_rows, path.width, groups, a.aggrefs.len(), st.ctx.options.hash_mem);
         let mut hashed = grouped(st, path, AggStrategy::Hashed, cost, Vec::new());
@@ -728,9 +737,6 @@ fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
 /// level, no window function, grouping call, sub-link or volatile call, and every local column must be
 /// a plain grouping column. Only plain GROUP BY (no grouping sets, at least one key) qualifies.
 fn can_push_below(c: &BoundExpr, group_exprs: &[BoundExpr], sets: Option<&[Vec<usize>]>) -> bool {
-    if group_exprs.is_empty() {
-        return false;
-    }
     let barrier = c.any(&mut |e: &BoundExpr| match &e.kind {
         ExprKind::Aggref(a) => a.levels_up == 0,
         ExprKind::WindowFunc(_) | ExprKind::Grouping(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => true,
