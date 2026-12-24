@@ -163,6 +163,8 @@ impl KvRead for LatestKv<'_> {
 /// `DO` (PG `ExecuteDoStmt`): run the block with the PL/pgSQL interpreter. Transaction control is
 /// allowed when the session marked the statement non-atomic (`cx.stmt.nonatomic`).
 pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
+    // PG ExecuteDoStmt: the right to use the language is checked before its handler is called.
+    perm::require_language_use(&cx.se, &d.language)?;
     // PG ExecuteDoStmt calls the language's inline handler; PL/pgSQL's is the only one with an engine.
     let runs_plpgsql = cx.se.env.snapshot().language_by_name(&d.language).is_some_and(|l| {
         l.engine() == pgarbor_catalog::ext::LanguageEngine::PlPgSql

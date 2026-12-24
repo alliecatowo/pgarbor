@@ -47,6 +47,25 @@ fn relation_word(kind: RelKind) -> &'static str {
     }
 }
 
+/// The right to run code in `language` (PG `ExecuteDoStmt`): USAGE of a trusted one, superuser for an
+/// untrusted one, which no grant can stand in for.
+pub(crate) fn require_language_use(se: &SessionEnv, language: &str) -> Result<()> {
+    let snap = se.env.snapshot();
+    let Some(lang) = snap.language_by_name(language) else { return Ok(()) };
+    let user = se.env.current_user();
+    let graph = RoleGraph::build(snap, se.env.database())?;
+    let allowed = graph.is_superuser(user)
+        || lang.trusted && {
+            let acl = effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
+            privilege_mask(&graph, user, lang.owner, &acl, acl_mode::USAGE, false)? != 0
+        };
+    if allowed {
+        Ok(())
+    } else {
+        Err(permission_denied_for("language", &lang.name))
+    }
+}
+
 /// 42P01 for an OID that names no relation or sequence (should not happen after binding).
 fn missing_relation(oid: Oid) -> PgError {
     PgError::new(SqlState::UNDEFINED_TABLE, format!("relation with OID {oid} does not exist"))
