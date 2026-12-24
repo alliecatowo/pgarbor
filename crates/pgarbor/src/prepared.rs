@@ -858,29 +858,43 @@ impl Session {
 
     fn prepare_deep(&mut self, name: &str, sql: &str, param_types: &[Oid]) -> Result<StatementDescription> {
         let declared: Vec<TypeId> = param_types.iter().map(|oid| TypeId::of(*oid)).collect();
-        self.run_in_implicit_txn(|s| {
-            let sql = s.database_text(sql)?;
-            s.prepare_statement(name, &sql, &declared, false)?;
-            let ps = s.prepared.get(name).ok_or_else(|| missing_statement(name))?;
-            Ok(StatementDescription {
-                param_oids: ps.param_types.iter().map(|t| t.oid).collect(),
-                columns: ps.columns.clone(),
+        self.run_in_implicit_txn(|s| s.prepare_in_txn(name, sql, &declared))
+    }
+
+    /// Parse and bind `sql` as the named statement, inside the transaction the caller already started.
+    /// The statement's own snapshot is taken by `prepare_statement` before anything reads the catalog.
+    pub(crate) fn prepare_in_txn(&mut self, name: &str, sql: &str, declared: &[TypeId]) -> Result<StatementDescription> {
+        let sql = self.database_text(sql)?;
+        self.prepare_statement(name, &sql, declared, false)?;
+        let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
+        Ok(StatementDescription {
+            param_oids: ps.param_types.iter().map(|t| t.oid).collect(),
+            columns: ps.columns.clone(),
+        })
+    }
+
+    /// Embedded convenience: execute a prepared statement with typed values. Each execution is its own
+    /// statement and takes a fresh snapshot before the catalog or any table is read (as an extended
+    /// Execute does).
+    pub fn execute_prepared(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
+        stack::deep(|| {
+            self.run_in_implicit_txn(|s| {
+                s.live_txn()?.begin_statement()?;
+                s.execute_in_txn(name, params)
             })
         })
     }
 
-    /// Embedded convenience: execute a prepared statement with typed values.
-    pub fn execute_prepared(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
-        stack::deep(|| {
-            self.run_in_implicit_txn(|s| {
-                let values = s.database_values(params)?;
-                let types = s.ensure_current(name)?.param_types;
-                for (ty, value) in types.iter().zip(&values) {
-                    s.check_param_domains(*ty, value)?;
-                }
-                s.run_prepared(name, ParamValues { types: Vec::new(), values })
-            })
-        })
+    /// Run a prepared statement with typed values inside the current transaction, using the snapshot it
+    /// already has. The caller takes the statement's snapshot first (`begin_statement`), or is the
+    /// statement that just bound `name` under its own snapshot.
+    pub(crate) fn execute_in_txn(&mut self, name: &str, params: &[Datum]) -> Result<StatementResult> {
+        let values = self.database_values(params)?;
+        let types = self.ensure_current(name)?.param_types;
+        for (ty, value) in types.iter().zip(&values) {
+            self.check_param_domains(*ty, value)?;
+        }
+        self.run_prepared(name, ParamValues { types: Vec::new(), values })
     }
 }
 

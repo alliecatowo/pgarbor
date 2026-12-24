@@ -7,7 +7,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::context::{PlanOptions, PlannerState};
 use crate::index;
 use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, LogicalScan, ScanReads, ScanSource};
-use crate::plan::{Estimate, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
+use crate::plan::{Estimate, FilterNode, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
 use crate::scan_cost::{Cost, FUZZ};
 use crate::sort_limit::columns_of;
 use crate::subplan::Correlation;
@@ -150,6 +150,19 @@ fn first_row(st: &mut PlannerState, input: &LogicalPlan, scan: &LogicalScan, arg
     let reads = scan.reads.as_ref().map(|_| ScanReads { columns: columns_of(std::slice::from_ref(arg)), ..ScanReads::default() });
     let scan = LogicalScan { quals, reads, ..scan.clone() };
     let expr = arg.clone();
+    // Every row is first in the order of a constant, so any scan of them gives it. The test of the constant is made
+    // once, above the scan (PG `build_minmax_path`, a pseudoconstant qual).
+    if matches!(expr.kind, ExprKind::Const(ref value) if !matches!(value, Datum::Null)) {
+        let test = scan.quals.iter().position(|q| matches!(&q.kind, ExprKind::NullTest(t) if t.arg == expr && !t.is_null));
+        let mut rest = scan.clone();
+        let Some(test) = test.map(|at| rest.quals.remove(at)) else { return Ok(None) };
+        let lp = LogicalPlan { node: LogicalNode::Scan(Box::new(rest)), ..input.clone() };
+        let below = crate::planner::plan_rows(st, &lp, 0.0)?;
+        let (vars, out, est, level) = (below.vars.clone(), below.out.clone(), below.est, below.level);
+        let mut gate = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: below, predicate: test, gate: true })), out);
+        (gate.vars, gate.est, gate.level) = (vars, est, level);
+        return Ok(Some(gate));
+    }
     for nulls_first in [descending, !descending] {
         let key = SortKeySpec { expr: expr.clone(), descending, nulls_first, collation: 0, using_op: None };
         let plan = match &scan.source {

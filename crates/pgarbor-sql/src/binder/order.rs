@@ -921,6 +921,16 @@ pub(super) fn sort_group_type(env: &dyn TypeEnv, ty: TypeId) -> TypeId {
     }
 }
 
+/// The type whose `<`, `>` and `=` sort and group `ty`. A composite type is compared as `record` whatever casts it
+/// has: PG takes the operators of its default operator class and does not look them up by name.
+fn comparison_type(env: &dyn TypeEnv, ty: TypeId) -> TypeId {
+    let base = sort_group_type(env, ty);
+    match env.type_info(base.oid) {
+        Some(info) if info.typtype == b'c' => TypeId::of(pgarbor_types::oids::RECORD),
+        _ => base,
+    }
+}
+
 /// The operator an ASC or DESC sort of `ty` uses when that is not the builtin one: the `<` or `>` of
 /// the user operator class that is the default for the type.
 pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<Option<OpRef>> {
@@ -934,8 +944,8 @@ pub(super) fn default_sort_op(b: &mut Binder, ty: TypeId, descending: bool, pos:
 /// Default ASC/DESC sorting needs `<` (or `>`) and `=` for the type (PG `get_sort_group_operators`).
 fn check_default_sort_ops(b: &mut Binder, ty: TypeId, descending: bool, pos: Option<u32>) -> Result<()> {
     let lt = if descending { ">" } else { "<" };
-    let op_ty = sort_group_type(b.env, ty);
-    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, op_ty.oid) {
+    let op_ty = comparison_type(b.env, ty);
+    if lookup_op(b, lt, op_ty, pos)?.is_none() || !compare::has_default_comparison(b.env, sort_group_type(b.env, ty).oid) {
         return Err(no_ordering_op(b.type_name(ty), pos));
     }
     check_equality_op(b, ty, pos)
@@ -947,9 +957,9 @@ pub(super) fn require_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) 
 }
 
 fn check_equality_op(b: &mut Binder, ty: TypeId, pos: Option<u32>) -> Result<()> {
-    let op_ty = sort_group_type(b.env, ty);
+    let op_ty = comparison_type(b.env, ty);
     // `=` on an array or composite resolves whatever it holds; the type has equality only if that does.
-    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, op_ty.oid) {
+    if lookup_op(b, "=", op_ty, pos)?.is_none() || !compare::has_equality(b.env, sort_group_type(b.env, ty).oid) {
         return Err(no_equality_op(b.type_name(ty), pos));
     }
     Ok(())
