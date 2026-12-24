@@ -30,3 +30,17 @@ fn a_constant_function_in_from_becomes_its_value() {
     let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
     assert_eq!(plan, ["Seq Scan on t", "  Filter: (2 = a)"].map(Datum::text));
 }
+
+/// A table joined to itself inside `IN (SELECT ...)` is read once there too (PostgreSQL 18.6 removes `t2`).
+#[test]
+fn a_self_join_inside_a_semi_join_is_removed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE sj (a int UNIQUE, b int, c int UNIQUE);
+        INSERT INTO sj VALUES (1, NULL, 2), (NULL, 2, NULL), (2, 1, 1)");
+    let query = "SELECT t1.a FROM sj t1 WHERE t1.b IN (SELECT t2.b FROM sj t2 JOIN sj t3 ON t2.c = t3.c)";
+    assert_eq!(rows(&mut s, query), vec![vec![Datum::Int4(2)]]);
+    let plan = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}"));
+    let scans = plan.iter().flatten().filter(|line| matches!(line, Datum::Text(t) if t.contains("Scan on sj"))).count();
+    assert_eq!(scans, 2);
+}
