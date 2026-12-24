@@ -24,11 +24,9 @@
 //!   (`subplan::process_sublinks_in` over cells); `Cte` -> `CteScan`; `WorkTable` -> `WorkTableScan`;
 //!   `OneRow` -> `Result` with no exprs. Scan quals: sub-links processed first
 //!   (`subplan::process_sublinks_in`), then given to the path chooser.
-//! * `Join` -> `join::plan_join`; `Filter` -> `Filter` node (sub-links processed); `Aggregate` ->
-//!   `agg::plan_aggregate`; `Window` -> `window::plan_window`; `Project` -> [`plan_project`]; `Sort` ->
-//!   `sort_limit::plan_sort` (the parent `Limit` passes top-N); `Limit` -> `sort_limit::plan_limit`;
-//!   `Distinct` -> `sort_limit::plan_distinct`; `SetOp` -> `setop::plan_setop`; `LockRows` ->
-//!   `LockRows` node.
+//! * The steps above FROM (`Aggregate`, `Window`, `Project`, `Sort`, `Limit`, `Distinct`, `SetOp`, `LockRows`) offer paths
+//!   in `upper::paths`, and the cheapest one is built here ([`plan_logical`]); joins and tables do the same in `joins`. See
+//!   `contracts/amendments/pgarbor-plan-paths.md`.
 //! * Every node gets `out` (names/types), `vars`, `est` (via `cost::cost_node`), `ordering`, and
 //!   `level`: `plan_logical` sets `st.cur_level = lp.level` on entry (restoring the previous value on exit)
 //!   and every module creates nodes with `PlannerState::new_node`, so EXPLAIN can find the range table names
@@ -44,14 +42,14 @@
 //! ## `output_columns(q)`
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
-use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_common::{PgError, Result};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
-use pgarbor_types::resolve::oper::resolve_builtin_operator;
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 
+use std::rc::Rc;
+
 use crate::prune;
-use crate::agg;
 use crate::build;
 use crate::build_dml;
 use crate::context::{PlanContext, PlannerState};
@@ -59,14 +57,16 @@ use crate::cost;
 use crate::explain;
 use crate::explain_scan;
 use crate::index;
-use crate::join;
-use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalWindow, Policy, ScanSource};
+use crate::join::{self, MARK_LEVEL};
+use crate::logical::{LockedTable, LogicalFilter, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalSetKind, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
-    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
+    Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SetOpCmd, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
 };
-use crate::wanted::{Share, Then, Wanted};
-use crate::{narrow, qual_order, setop, setrefs, simplify, sort_limit, subplan, window};
+use crate::paths::{Goal, Path, Rel};
+use crate::scan_cost::Cost;
+use crate::wanted::Equal;
+use crate::{narrow, qual_order, setrefs, simplify, subplan, window};
 
 /// `ColumnRef::attnum` of the system column `ctid`.
 pub(crate) const CTID_ATTNUM: i16 = -1;
@@ -171,23 +171,32 @@ pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode
 pub(crate) fn plan_query_share(st: &mut PlannerState, q: &BoundQuery, fraction: f64) -> Result<PlanNode> {
     // An expression of a node that has not planned its input yet may hold the query.
     let outer = st.wanted.take();
-    let planned = build::build_query(st, q).and_then(|lp| {
-        st.wanted = Some(Wanted::some(Share { fraction, ..Share::default() }));
-        plan_logical(st, &lp)
-    });
+    let planned = build::build_query(st, q).and_then(|lp| plan_goal(st, &lp, Goal::part(fraction)));
     st.wanted = outer;
     planned
 }
 
-/// Physical conversion of a logical plan (module docs).
+/// Physical conversion of a logical plan whose rows are all read, in any order (module docs).
 pub fn plan_logical(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
-    pgarbor_common::stack::check()?;
+    plan_goal(st, lp, Goal::default())
+}
+
+/// The best plan of `lp` for what is above it.
+pub(crate) fn plan_goal(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<PlanNode> {
+    let fraction = goal.fraction;
+    let rel = crate::upper::paths(st, lp, goal)?;
+    let best = Rc::clone(rel.cheapest_part(fraction)?);
+    best.build(st)
+}
+
+/// Do something in the scope of query level `level`.
+pub(crate) fn at_level<T>(st: &mut PlannerState, level: u32, step: impl FnOnce(&mut PlannerState) -> Result<T>) -> Result<T> {
     let saved_level = st.cur_level;
-    st.cur_level = lp.level;
+    st.cur_level = level;
     // Re-install the WITH scopes that were visible when this level was built.
-    let snapshot = st.level_cte_scopes.get(lp.level as usize).cloned();
+    let snapshot = st.level_cte_scopes.get(level as usize).cloned();
     let saved_scopes = snapshot.map(|s| std::mem::replace(&mut st.cte_scopes, s));
-    let result = plan_logical_node(st, lp);
+    let result = step(st);
     if let Some(saved) = saved_scopes {
         st.cte_scopes = saved;
     }
@@ -195,11 +204,73 @@ pub fn plan_logical(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode>
     result
 }
 
-/// Target-list projection (module docs).
-pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNode> {
-    let child = plan_logical(st, &p.input)?;
-    let mut simplified = Vec::with_capacity(p.exprs.len());
+/// Each path of the input with the target list `p` of `lp` above it.
+pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &LogicalProject, input: Rel) -> Result<Rel> {
+    // Sub-plans are numbered in the order they are planned: those of a step below, planned as it is made, come first.
+    let ahead = !sublinks_below(&p.input);
+    let mut costed = Vec::with_capacity(p.exprs.len());
     for e in &p.exprs {
+        if ahead && subplan::has_sublink(e) {
+            let e = simplify::simplify_expr(st, e.clone())?;
+            costed.push(subplan::plan_ahead(st, &p.input.vars, e)?);
+        } else {
+            costed.push(e.clone());
+        }
+    }
+    let target = Rc::new(Target { costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
+    let width = f64::from(cost::output_width(&lp.out));
+    input.map(|path| {
+        let mut parts = Vec::with_capacity(path.parts.len());
+        for part in &path.parts {
+            parts.push(Rc::new(project(st, part, &target)));
+        }
+        Ok(Path { width, order: map_ordering(&path.order, &p.exprs, &p.exprs), parts, ..project(st, path, &target) })
+    })
+}
+
+/// Whether grouping or a window below a target list has sub-links of its own still to plan.
+fn sublinks_below(lp: &LogicalPlan) -> bool {
+    let any = |exprs: &[BoundExpr]| exprs.iter().any(subplan::has_sublink);
+    match &lp.node {
+        LogicalNode::Aggregate(a) => any(&a.group_exprs) || any(&a.aggrefs) || sublinks_below(&a.input),
+        LogicalNode::Window(w) => any(&w.partition_by) || w.order_by.iter().any(|k| subplan::has_sublink(&k.expr)) || any(&lp.vars) || sublinks_below(&w.input),
+        LogicalNode::Filter(f) => sublinks_below(&f.input),
+        LogicalNode::Sort(s) => sublinks_below(&s.input),
+        _ => false,
+    }
+}
+
+/// `path` with the target list `target`.
+fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
+    let cost = Cost { total: path.cost.total + cost::projection_cost(st, &target.costed, path.rows), ..path.cost };
+    let target = Rc::clone(target);
+    path.above(st, cost, move |st, child| {
+        let mut node = project_node(st, child, &target.exprs, target.has_srf)?;
+        if node.out.len() != target.out.len() {
+            return Err(PgError::internal("projection width does not match its output columns"));
+        }
+        node.out.clone_from(&target.out);
+        // A presence marker is known upwards by its identity column, not by its constant.
+        if matches!(target.vars.last().map(|v| &v.kind), Some(ExprKind::Column(c)) if c.attnum == -6) {
+            node.vars.clone_from(&target.vars);
+        }
+        Ok(node)
+    })
+}
+
+struct Target {
+    exprs: Vec<BoundExpr>,
+    /// The expressions with their sub-links planned, which is what a row of them costs.
+    costed: Vec<BoundExpr>,
+    has_srf: bool,
+    vars: Vec<BoundExpr>,
+    out: Vec<OutCol>,
+}
+
+/// Target-list projection (module docs).
+fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], has_srf: bool) -> Result<PlanNode> {
+    let mut simplified = Vec::with_capacity(p_exprs.len());
+    for e in p_exprs {
         // Junk-column removal and other upper projections reuse computed expressions. In
         // particular, do not plan a second SubLink above a projection that consumed its inputs.
         if let Some(slot) = child.vars.iter().position(|v| v == e) {
@@ -214,12 +285,12 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
     let outs: Vec<OutCol> = exprs.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
     let width = cost::output_width(&outs);
     // Ordering of the input that survives the projection (keys that are output expressions).
-    let ordering = map_ordering(&child.ordering, &p.exprs, &p.exprs);
+    let ordering = map_ordering(&child.ordering, p_exprs, p_exprs);
     let child_est = child.est;
     // A projection over the one-row `Result` (no input columns) is the `Result` node itself
     // (`SELECT 1`): PG folds the target list into the Result as well.
     let fold = match &child.kind {
-        NodeKind::Result(r) if child.out.is_empty() && !p.has_srf => Some(r.one_time_filter.clone()),
+        NodeKind::Result(r) if child.out.is_empty() && !has_srf => Some(r.one_time_filter.clone()),
         _ => None,
     };
     let mut node = if let Some(one_time_filter) = fold {
@@ -227,7 +298,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         let mut n = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter, unscanned: Vec::new() }), outs);
         n.est = est;
         n
-    } else if p.has_srf {
+    } else if has_srf {
         let child = project_inner_srfs(st, child, &exprs);
         let child_est = child.est;
         let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
@@ -248,7 +319,7 @@ pub fn plan_project(st: &mut PlannerState, p: &LogicalProject) -> Result<PlanNod
         n.est = est;
         n
     };
-    node.vars = p.exprs.clone();
+    node.vars = p_exprs.to_vec();
     node.ordering = ordering;
     Ok(node)
 }
@@ -373,82 +444,16 @@ fn returning_columns(entries: &[TargetEntry]) -> Vec<ColumnDesc> {
 // Logical -> physical
 // ---------------------------------------------------------------------------------------------
 
-fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode> {
-    let wanted = st.wanted.take();
-    // The first rows of a join with nothing left to sort come sooner from some joins than from others.
-    let share = wanted.as_ref().filter(|w| w.keys.is_empty() && matches!(w.then, Then::Read(_))).map(Wanted::share).unwrap_or_default();
-    let passes_on = match &lp.node {
-        LogicalNode::Project(p) => !p.has_srf,
-        LogicalNode::Scan(_) | LogicalNode::Aggregate(_) | LogicalNode::Sort(_) => true,
-        LogicalNode::Limit(_) | LogicalNode::Distinct(_) | LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
-        LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
+/// A part of the FROM clause that is planned in one way only. `fraction` of its rows is read (`Goal::fraction`).
+pub(crate) fn plan_rows(st: &mut PlannerState, lp: &LogicalPlan, fraction: f64) -> Result<PlanNode> {
+    let mut node = match &lp.node {
+        LogicalNode::Scan(scan) => return plan_scan(st, lp, scan),
+        LogicalNode::Filter(f) => return plan_filter(st, f),
+        LogicalNode::Join(j) => join::plan_join(st, j, fraction)?,
+        _ => return Err(PgError::internal("not a part of a FROM clause")),
     };
-    if matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
-        if let Some(node) = crate::partitionwise::plan(st, lp, wanted.as_ref())? {
-            return Ok(node);
-        }
-        if let Some(mut node) = crate::joins::plan(st, lp, wanted.as_ref().unwrap_or(&Wanted::default()))? {
-            fill_layout(&mut node, lp);
-            return Ok(node);
-        }
-    }
-    if passes_on {
-        st.wanted = wanted;
-    } else if let Some(Wanted { keys, .. }) = wanted.filter(|_| matches!(lp.node, LogicalNode::Project(_))) {
-        // How many rows a set-returning function makes of one is not known.
-        st.wanted = Some(Wanted { keys, ..Wanted::default() });
-    }
-    match &lp.node {
-        LogicalNode::Scan(scan) => plan_scan(st, lp, scan),
-        LogicalNode::Join(j) => {
-            let mut node = join::plan_join(st, j, share)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::Filter(f) => plan_filter(st, f),
-        LogicalNode::Aggregate(a) => {
-            let mut node = agg::plan_aggregate(st, a)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::Window(w) => {
-            let mut node = window::plan_window(st, w)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::Project(p) => {
-            let mut node = plan_project(st, p)?;
-            set_names(&mut node, lp)?;
-            // A presence marker is known upwards by its identity column, not by its constant.
-            if matches!(lp.vars.last().map(|v| &v.kind), Some(ExprKind::Column(c)) if c.attnum == -6) {
-                node.vars = lp.vars.clone();
-            }
-            Ok(node)
-        }
-        LogicalNode::Sort(s) => {
-            let share = st.wanted.take().map_or_else(Share::default, |w| w.share());
-            let mut node = sort_limit::plan_sort(st, s, share, None)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::Limit(l) => {
-            let mut node = sort_limit::plan_limit(st, l)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::Distinct(d) => {
-            let mut node = sort_limit::plan_distinct(st, d)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::SetOp(s) => {
-            let mut node = setop::plan_setop(st, s)?;
-            fill_layout(&mut node, lp);
-            Ok(node)
-        }
-        LogicalNode::LockRows(l) => plan_lock_rows(st, l),
-        LogicalNode::BindCtes(b) => crate::cte::plan_bind_ctes(st, b),
-    }
+    fill_layout(&mut node, lp);
+    Ok(node)
 }
 
 /// Leaf scans (module docs, `Scan`).
@@ -477,7 +482,10 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             if !is_virtual && st.is_inherit_scan(lp.level, scan.rt_index) {
                 let mut inherited = scan.clone();
                 inherited.source = source.clone();
-                return crate::inherit::plan_inherited_scan(st, lp, &inherited, table, wanted.loops);
+                let goal = Goal { loops: wanted.loops, ..Goal::default() };
+                let rel = crate::inherit::scan_paths(st, lp, &inherited, table, &goal, Rc::default())?;
+                let best = Rc::clone(rel.cheapest()?);
+                return best.build(st);
             }
             if !is_virtual {
                 st.note_relation(table.oid)?;
@@ -535,7 +543,11 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             Ok(node)
         }
-        ScanSource::Subquery(child_lp) => plan_subquery_scan(st, lp, scan, child_lp),
+        ScanSource::Subquery(child_lp) => {
+            let rel = subquery_paths(st, lp, scan, child_lp, &Goal::default(), Rc::default())?;
+            let best = Rc::clone(rel.cheapest()?);
+            best.build(st)
+        }
         ScanSource::Function { funcs, with_ordinality } => {
             let mut items = Vec::with_capacity(funcs.len());
             for f in funcs {
@@ -568,7 +580,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
-            let kind = NodeKind::ValuesScan(ValuesScan { rows: cells, filter: qual_order::filter(st, quals) });
+            let kind = NodeKind::ValuesScan(ValuesScan::new(cells, qual_order::filter(st, quals)));
             scan_node(st, lp, kind, "values", est_rows)
         }
         ScanSource::Cte { cte_id } => {
@@ -601,29 +613,73 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
     }
 }
 
-/// Sub-query in FROM: the child plan under a pass-through projection (module docs).
-fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, child_lp: &LogicalPlan) -> Result<PlanNode> {
-    let mut scan_quals = scan.quals.clone();
-    let narrowed = push_below_locks(st, scan.rt_index, &mut scan_quals, child_lp)?;
+/// Sub-query in FROM: each path of the child under a pass-through projection (module docs).
+pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, child_lp: &LogicalPlan, goal: &Goal, equal: Rc<Equal>) -> Result<Rel> {
+    let mut quals = scan.quals.clone();
+    let narrowed = push_below_locks(st, scan.rt_index, &mut quals, child_lp)?;
     let child_lp = narrowed.as_ref().unwrap_or(child_lp);
-    let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut scan_quals, child_lp)?;
+    let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut quals, child_lp)?;
     let child_lp = restricted.as_ref().unwrap_or(child_lp);
-    let mut child = plan_logical(st, child_lp)?;
-    if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
+    let outs: Vec<BoundExpr> =
+        lp.out.iter().enumerate().map(|(i, c)| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, c.ty)).collect();
+    let below = if crate::append::is_union_all(child_lp) {
+        // PostgreSQL plans its inputs as parts of this level, which can give them in the order that is wanted here.
+        let order = map_ordering(&goal.order, &outs, &child_lp.vars);
+        let kept = goal.kept.filter(|_| quals.is_empty());
+        Goal { order, kept, order_by: Vec::new(), every_order: false, ..goal.clone() }
+    } else {
+        Goal::part(if goal.whole { 0.0 } else { goal.fraction })
+    };
+    let child = crate::upper::paths(st, child_lp, below)?;
+    let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
+    let per_row = cost::CPU_TUPLE_COST + quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let mut share = 1.0;
+    for q in &quals {
+        share *= cost::selectivity(q)?;
+    }
+    let width = f64::from(width_of(lp));
+    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, quals });
+    let mut rel = Rel::new(goal.first_rows(), equal);
+    for path in &child.paths {
+        let mut cost = path.cost;
+        if !shown.quals.is_empty() {
+            cost.total += per_row * path.rows;
+        }
+        let order = map_ordering(&path.order, &child_lp.vars, &shown.outs);
+        let order = if goal.every_order { order } else { rel.equal.useful(&order, goal) };
+        // Conditions that cannot go into the inputs of an `Append` stay above it.
+        let given: &[Rc<Path>] = if shown.quals.is_empty() { &path.parts } else { &[] };
+        let parts = given.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
+        rel.add(Path { order, width, rows: path.rows * share, parts, ..scan_of_subquery(st, path, cost, &shown) });
+    }
+    Ok(rel)
+}
+
+fn scan_of_subquery(st: &PlannerState, path: &Path, cost: Cost, shown: &Rc<SubqueryShown>) -> Path {
+    let shown = Rc::clone(shown);
+    path.above(st, cost, move |st, child| subquery_node(st, child, &shown))
+}
+
+/// What the scan of a sub-query is made of.
+struct SubqueryShown {
+    rt_index: u32,
+    out: Vec<OutCol>,
+    outs: Vec<BoundExpr>,
+    merged: bool,
+    quals: Vec<BoundExpr>,
+}
+
+/// The scan of the sub-query `child`.
+fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) -> Result<PlanNode> {
+    if child.vars.len() != child.width() || child.vars.len() != shown.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
     }
+    let level = st.cur_level;
     let child_exprs = child.vars.clone();
-    let child_est = child.est;
-    let child_ordering = child.ordering.clone();
-    let outs: Vec<BoundExpr> = lp
-        .out
-        .iter()
-        .enumerate()
-        .map(|(i, c)| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, c.ty))
-        .collect();
-    let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
-    let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
-    est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
+    let child_level = child.level;
+    let ordering = map_ordering(&child.ordering, &child_exprs, &shown.outs);
+    let mut est = child.est;
+    est.width = cost::output_width(&shown.out);
     // The projection passes the child's outputs through by position. Its expressions name those outputs, not the
     // child's terms again: two equal volatile outputs (`nextval` twice) must not collapse into one slot.
     let passed: Vec<BoundExpr> =
@@ -632,29 +688,28 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
         _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
-    let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
-    let boundary = SubqueryScan { level: lp.level, rt_index: scan.rt_index, width, merged, whole: false };
+    let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false };
     let mut projection = ProjectNode::new(child, passed);
     projection.scan = Some(Box::new(boundary));
     let kind = NodeKind::Project(Box::new(projection));
-    let mut node = st.new_node(kind, lp.out.clone());
+    let mut node = st.new_node(kind, shown.out.clone());
     // The projection's expressions are the child's (its own level's) terms.
-    node.level = child_lp.level;
-    node.vars = outs;
+    node.level = child_level;
+    node.vars = shown.outs.clone();
     node.ordering = ordering;
     node.est = est;
 
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // They are terms of this level, as the columns of the projection are.
-    let quals = subplan::process_sublinks_in(st, scan_quals)?;
+    let quals = subplan::process_sublinks_in(st, shown.quals.clone())?;
     let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(node),
     };
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
-    let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), lp.level);
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate})), out);
+    let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -714,29 +769,122 @@ fn push_below_locks(
 
 /// Conditions on the columns of a sub-select in FROM restrict its own rows where that cannot change the others (PG
 /// `qual_is_pushdown_safe`, `subquery_push_qual`): not below a LIMIT, below a window function only on columns that every
-/// window partitions by, below `DISTINCT ON` only on its keys. Takes those that can move from `quals`; `None` when there
-/// are none.
+/// window partitions by, below `DISTINCT ON` only on its keys, and into all inputs of a set operation but `EXCEPT`. Takes
+/// those that can move from `quals`; `None` when there are none.
 fn push_into_subquery(
     st: &mut PlannerState,
     scan: (u32, u32),
     quals: &mut Vec<BoundExpr>,
     child: &LogicalPlan,
 ) -> Result<Option<LogicalPlan>> {
-    // The columns that a condition may read: all of them, unless a node on the way down allows only some.
-    let mut node = child;
-    let mut keys: Option<&[u32]> = None;
+    let env = st.ctx.env;
+    let barrier = st.barrier_scans.contains(&scan);
+    let movable = |q: &BoundExpr| {
+        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
+            && (!barrier || qual_order::leakproof(env, q))
+            && !q.contains_sublink()
+            && !crate::cte::expr_volatile(q)
+            && goes_into(st, q, scan.1, child, None)
+    };
+    let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
+    *quals = rest;
+    // Of the rest, a comparison with the result of a window function that only rises or falls along its
+    // partition also says where the window can stop (PG `check_and_push_window_quals`).
+    let mut run = Vec::new();
+    if let Some((project, keys)) = windowed(child) {
+        quals.retain(|q| {
+            // Below `DISTINCT ON`, only a column it keeps apart may be filtered on.
+            let distinct_on = keys.is_some_and(|keys| {
+                q.any(&mut |e| {
+                    matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.1
+                        && !keys.iter().any(|k| i32::from(*k as i16) + 1 == i32::from(c.attnum)))
+                })
+            });
+            let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
+            match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+                Some((condition, keep)) => {
+                    run.push(condition);
+                    keep
+                }
+                None => true,
+            }
+        });
+    }
+    if down.is_empty() && run.is_empty() {
+        return Ok(None);
+    }
+    let mut restricted = child.clone();
+    if !down.is_empty() {
+        put_into(st, &mut restricted, &down)?;
+    }
+    for mut condition in run {
+        // The condition goes one query level down, so what it compares the window function with reads from around this
+        // query one level further out. The function itself is already the sub-select's own.
+        if let ExprKind::Op(o) = &mut condition.kind {
+            for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
+                walk_expr(arg, 0, &mut |e, depth| {
+                    if let ExprKind::Column(c) = &mut e.kind {
+                        if c.levels_up >= depth.max(1) {
+                            c.levels_up += 1;
+                        }
+                    }
+                    Ok(false)
+                })?;
+            }
+        }
+        window::attach_run_condition(&mut restricted, condition);
+    }
+    Ok(Some(restricted))
+}
+
+/// The projection of the sub-select `node`, if it can have windows below it that stop early: not above grouping sets, and
+/// not for a set operation. With it the keys of a `DISTINCT ON` above the projection.
+fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
+    let mut node = node;
+    let mut keys = None;
     let project = loop {
         match &node.node {
             LogicalNode::Sort(sort) => node = &sort.input,
             LogicalNode::Distinct(distinct) => {
                 if distinct.on {
-                    keys = Some(&distinct.key_slots);
+                    keys = Some(distinct.key_slots.as_slice());
                 }
                 node = &distinct.input;
             }
             LogicalNode::Project(project) => break project,
-            _ => return Ok(None),
+            _ => return None,
         }
+    };
+    let mut below = &project.input;
+    while let LogicalNode::Window(window) = &below.node {
+        below = &window.input;
+    }
+    let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
+    (!sets).then_some((project, keys))
+}
+
+/// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.
+/// Only the columns `keys` may be read, if there is a node above that allows no others.
+fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan, keys: Option<&[u32]>) -> bool {
+    let tells_apart = || crate::same_value::tells_apart(st, q, &|c| c.levels_up == 0 && c.rt_index == rt_index);
+    let project = match &node.node {
+        LogicalNode::Sort(sort) => return goes_into(st, q, rt_index, &sort.input, keys),
+        LogicalNode::Distinct(distinct) => {
+            let keys = if distinct.on { Some(distinct.key_slots.as_slice()) } else { keys };
+            return !tells_apart() && goes_into(st, q, rt_index, &distinct.input, keys);
+        }
+        LogicalNode::SetOp(s) => {
+            let except = matches!(s.kind, LogicalSetKind::Setop(SetOpCmd::Except | SetOpCmd::ExceptAll));
+            let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
+            let all = matches!(s.kind, LogicalSetKind::UnionAll);
+            return !except
+                && (all || !tells_apart())
+                && types(&s.left) == types(&s.right)
+                && goes_into(st, q, rt_index, &s.left, keys)
+                && goes_into(st, q, rt_index, &s.right, keys);
+        }
+        LogicalNode::Project(project) => project,
+        _ => return false,
     };
     let mut partitions: Vec<&[BoundExpr]> = Vec::new();
     let mut below = &project.input;
@@ -744,85 +892,60 @@ fn push_into_subquery(
         partitions.push(&window.partition_by);
         below = &window.input;
     }
+    if !partitions.is_empty() && tells_apart() {
+        return false;
+    }
     // Grouping sets put NULLs into the columns they group by, which the condition has to see.
     if matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some()) {
-        return Ok(None);
+        return false;
     }
-    let env = st.ctx.env;
-    let grouped = keys.is_some()
-        || !partitions.is_empty()
-        || matches!(&below.node, LogicalNode::Aggregate(_))
-        || matches!(&child.node, LogicalNode::Distinct(_));
-    let output = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.1);
-    let barrier = st.barrier_scans.contains(&scan);
-    let movable = |q: &BoundExpr| {
-        let fixed = |e: &BoundExpr| {
-            let ExprKind::Column(c) = &e.kind else { return false };
-            let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
-            let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return true };
-            c.levels_up != 0
-                || c.rt_index != scan.1
+    let fixed = |e: &BoundExpr| {
+        let ExprKind::Column(c) = &e.kind else { return false };
+        let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
+        let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return c.levels_up != MARK_LEVEL };
+        // The value of an outer row in a repeated scan.
+        c.levels_up != MARK_LEVEL
+            && (c.levels_up != 0
+                || c.rt_index != rt_index
                 || value.contains_sublink()
                 || value.contains_srf()
                 || crate::cte::expr_volatile(value)
                 || keys.is_some_and(|keys| !keys.iter().any(|k| *k as usize == slot))
-                || partitions.iter().any(|by| !by.contains(value))
-        };
-        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
-            && (!barrier || qual_order::leakproof(env, q))
-            && !q.contains_sublink()
-            && !crate::cte::expr_volatile(q)
-            && !q.any(&mut |e| fixed(e))
-            && !(grouped && crate::pushdown::splits_groups(env, q, &output))
+                || partitions.iter().any(|by| !by.contains(value)))
     };
-    let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
-    *quals = rest;
-    // Of the rest, a comparison with the result of a window function that only rises or falls along its
-    // partition also says where the window can stop (PG `check_and_push_window_quals`).
-    let mut run = Vec::new();
-    quals.retain(|q| {
-        // Below `DISTINCT ON`, only a column it keeps apart may be filtered on.
-        let distinct_on = keys.is_some_and(|keys| {
-            q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if output(e) && !keys.iter().any(|k| i32::from(*k as i16) + 1 == i32::from(c.attnum))))
-        });
-        let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
-        match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
-            Some((condition, keep)) => {
-                run.push(condition);
-                keep
-            }
-            None => true,
+    !q.any(&mut |e| fixed(e))
+}
+
+/// Check `quals`, which [`goes_into`] allows, in the part `plan` of a sub-select.
+fn put_into(st: &mut PlannerState, plan: &mut LogicalPlan, quals: &[BoundExpr]) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    match &mut plan.node {
+        LogicalNode::Sort(sort) => put_into(st, &mut sort.input, quals),
+        LogicalNode::Distinct(distinct) => put_into(st, &mut distinct.input, quals),
+        LogicalNode::SetOp(s) => {
+            put_into(st, &mut s.left, quals)?;
+            put_into(st, &mut s.right, quals)
         }
-    });
-    if down.is_empty() && run.is_empty() {
-        return Ok(None);
-    }
-    let mut values = Vec::with_capacity(down.len());
-    for q in down {
-        values.push(q.transform(&mut |e: BoundExpr| {
-            Ok(match &e.kind {
-                ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok().and_then(|i| project.exprs.get(i)).cloned().unwrap_or(e),
-                _ => e,
-            })
-        })?);
-    }
-    let mut restricted = child.clone();
-    if !values.is_empty() {
-        restrict(st, &mut restricted, values)?;
-    }
-    for mut condition in run {
-        // The condition goes one query level down, so what it reads from around this query is one level further.
-        walk_expr(&mut condition, 0, &mut |e, depth| {
-            if let ExprKind::Column(c) = &mut e.kind {
-                if c.levels_up >= depth.max(1) {
-                    c.levels_up += 1;
+        LogicalNode::Project(project) => {
+            let mut values = Vec::with_capacity(quals.len());
+            for q in quals {
+                let value = q.clone().transform(&mut |e: BoundExpr| {
+                    Ok(match &e.kind {
+                        ExprKind::Column(c) if c.levels_up == 0 => {
+                            usize::try_from(c.attnum - 1).ok().and_then(|i| project.exprs.get(i)).cloned().unwrap_or(e)
+                        }
+                        _ => e,
+                    })
+                })?;
+                let value = simplify::simplify_expr(st, value)?;
+                if !matches!(value.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
+                    values.push(value);
                 }
             }
-            Ok(false)
-        })?;
-        window::attach_run_condition(&mut restricted, condition);
+            if values.is_empty() { Ok(()) } else { restrict(st, &mut project.input, values) }
+        }
+        _ => Err(PgError::internal("a condition cannot go into this part of a sub-select")),
     }
-    Ok(Some(restricted))
 }
 
 /// Put the conditions below the projection and the windows of `plan`, into `HAVING` where it groups.
@@ -842,7 +965,8 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
                     Ok(if aggregate.group_exprs.contains(&e) { BoundExpr::null(e.ty) } else { e })
                 })?;
                 let keys_only = !aggregate.group_exprs.is_empty()
-                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_)));
+                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_)))
+                    && !tells_groups_apart(st, &q, &aggregate.group_exprs)?;
                 if keys_only { down.push(q) } else { having.push(q) }
             }
             aggregate.having.extend(having);
@@ -860,10 +984,47 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
     }
 }
 
+/// Whether `q` could differ between values that grouping by `keys` takes as one.
+fn tells_groups_apart(st: &PlannerState, q: &BoundExpr, keys: &[BoundExpr]) -> Result<bool> {
+    // No column of a query is in this range table entry, which stands for the keys here.
+    const KEYS: u32 = u32::MAX;
+    let named = q.clone().transform(&mut |e: BoundExpr| {
+        Ok(match keys.iter().position(|k| *k == e) {
+            Some(i) => {
+                let mut column = BoundExpr::column(0, KEYS, i16::try_from(i + 1).unwrap_or(i16::MAX), e.ty);
+                column.collation = e.collation;
+                column
+            }
+            None => e,
+        })
+    })?;
+    Ok(crate::same_value::tells_apart(st, &named, &|c| c.levels_up == 0 && c.rt_index == KEYS))
+}
+
+/// Each path of the input with the conditions of `f` on its rows.
+pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel) -> Result<Rel> {
+    let per_row = f.quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let mut share = 1.0;
+    for q in &f.quals {
+        share *= cost::selectivity(q)?;
+    }
+    let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
+    input.map(|path| {
+        let cost = Cost { total: path.cost.total + per_row * path.rows, ..path.cost };
+        let quals = Rc::clone(&shown);
+        let made = path.above(st, cost, move |st, child| filter_node(st, child, &quals));
+        Ok(Path { rows: path.rows * share, ..made })
+    })
+}
+
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    let mut quals = Vec::with_capacity(f.quals.len());
-    for q in &f.quals {
+    filter_node(st, child, &f.quals)
+}
+
+fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) -> Result<PlanNode> {
+    let mut quals = Vec::with_capacity(f_quals.len());
+    for q in f_quals {
         quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
     }
     let predicate = match qual_order::filter(st, quals) {
@@ -1016,10 +1177,9 @@ pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelati
 
 /// `FOR UPDATE` / `FOR SHARE`: the input is passed through; each locked table's rowid slot is located
 /// in the input layout.
-fn plan_lock_rows(st: &mut PlannerState, l: &LogicalLockRows) -> Result<PlanNode> {
-    let child = plan_logical(st, &l.input)?;
-    let mut targets = Vec::with_capacity(l.tables.len());
-    for LockedTable { table, rt_index, strength, wait, check_as } in &l.tables {
+pub(crate) fn lock_rows_node(st: &mut PlannerState, tables: &[LockedTable], child: PlanNode) -> Result<PlanNode> {
+    let mut targets = Vec::with_capacity(tables.len());
+    for LockedTable { table, rt_index, strength, wait, check_as } in tables {
         // A row of `pg_class` is known by its `oid`, its first column.
         let found = if *table == crate::build::PG_CLASS {
             let oid = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == *rt_index && c.attnum == 1);
@@ -1112,15 +1272,6 @@ fn scan_node(st: &PlannerState, lp: &LogicalPlan, kind: NodeKind, shape: &str, r
     node.vars = lp.vars.clone();
     node.est = est;
     Ok(node)
-}
-
-/// Set the names of a projection's output slots from the logical node.
-fn set_names(node: &mut PlanNode, lp: &LogicalPlan) -> Result<()> {
-    if node.out.len() != lp.out.len() {
-        return Err(PgError::internal("projection width does not match its output columns"));
-    }
-    node.out = lp.out.clone();
-    Ok(())
 }
 
 /// Fill the layout of a node built by another module when it left it empty.
