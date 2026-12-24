@@ -125,7 +125,7 @@ use crate::agg::key_expr;
 use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term, over_row};
 use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
-    HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
+    HashJoinNode, IndexScan, InsertSpec, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
     FunctionItem, FunctionScan, SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
 };
 
@@ -1405,7 +1405,10 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
 
 /// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
 /// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
-fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], insert: Option<&InsertSpec>, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if matches!(op, ModifyOp::Insert) {
+        return insert.and_then(|spec| insert_output(spec, child));
+    }
     if !is_plain_scan(child) {
         return None;
     }
@@ -1420,6 +1423,33 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
         ModifyOp::Insert | ModifyOp::Merge => return None,
     };
     exprs.push(rowid);
+    Some((exprs, terms_level(child)))
+}
+
+/// The output of the input of an INSERT, as PostgreSQL's target list has it: every column of the table in order, the
+/// values the statement supplies and the defaults of the others (`NULL` for a column with none).
+fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if !ins.generated.is_empty() || !ins.supplied_checks.is_empty() {
+        return None;
+    }
+    let last = ins.columns.iter().chain(ins.defaults.iter().map(|(attnum, _)| attnum)).copied().max()?;
+    // The values the input gives: a single row is a `Result` with them as expressions, a list of rows is a VALUES scan
+    // whose columns are `"*VALUES*".columnN`.
+    let value = |pos: usize| -> Option<BoundExpr> {
+        match &child.kind {
+            NodeKind::Result(single) => single.exprs.get(pos).cloned(),
+            NodeKind::ValuesScan(_) => Some(BoundExpr::column(0, 0, i16::try_from(pos + 1).ok()?, child.out.get(pos)?.ty)),
+            _ => None,
+        }
+    };
+    let mut exprs = Vec::new();
+    for attnum in 1..=last {
+        if let Some((_, value)) = ins.defaults.iter().find(|(a, _)| *a == attnum) {
+            exprs.push(value.clone());
+        } else if let Some(pos) = ins.columns.iter().position(|a| *a == attnum) {
+            exprs.push(value(pos)?);
+        }
+    }
     Some((exprs, terms_level(child)))
 }
 
@@ -1450,7 +1480,7 @@ fn ann_shown(
         _ => None,
     };
     let dml = match &node.kind {
-        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default())),
+        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default(), m.insert.clone())),
         _ => None,
     };
     let mut under: Vec<Known> = Vec::new();
@@ -1464,7 +1494,7 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns)| dml_scan_output(*op, *slot, assigns, child));
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child));
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
