@@ -76,6 +76,16 @@ pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Re
         crate::unscanned::require_lock(st, &entry);
         merge(out.get_or_insert_with(|| sel.clone()), part, &place)?;
     }
+    if let Some(out) = &out {
+        let reads = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
+        for &i in &sel.group_by.exprs {
+            if let (Some(before), Some(after)) = (sel.target_list.get(i), out.target_list.get(i)) {
+                if reads(&before.expr) && !reads(&after.expr) {
+                    st.pulled_grouping_keys.push(after.expr.clone());
+                }
+            }
+        }
+    }
     Ok(out)
 }
 

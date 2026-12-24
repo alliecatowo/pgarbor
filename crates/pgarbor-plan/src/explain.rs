@@ -832,12 +832,27 @@ fn merge_cond_text(st: &PlannerState<'_>, m: &MergeJoinNode, sc: Scope<'_>) -> R
 /// Group keys of an Aggregate (PG `show_agg_keys`). Grouping sets print one property per set:
 /// `Hash Key` when hashed, `Group Key` otherwise; the empty set prints `()`.
 fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode, sc: Scope<'_>) -> Result<()> {
+    let mut source: &PlanNode = &a.input;
+    while let NodeKind::Project(p) = &source.kind {
+        if p.shown.is_some() {
+            break;
+        }
+        source = &p.input;
+    }
+    let sorted = matches!(source.kind, NodeKind::Sort(_));
+    // PG deparses a key as the input has it: a `Sort` passes up what was computed below it.
+    let key_text = |st: &PlannerState<'_>, e: &BoundExpr| -> Result<String> {
+        let text = render_one(st, e, sc)?;
+        let computed = !matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_));
+        let wrap = sorted && computed && !sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
+        Ok(if wrap { format!("({text})") } else { text })
+    };
     if let Some(sets) = &a.grouping_sets {
         let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
             let mut items = Vec::with_capacity(set.len());
             for idx in set {
                 let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                items.push(render_one(st, e, sc)?);
+                items.push(key_text(st, e)?);
             }
             Ok(items)
         };
@@ -852,7 +867,8 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 // The node's keys are the ones that can be printed: they read its input.
                 for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
                     let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                    items.push(sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?);
+                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?;
+                    items.push(text.replacen(&render_one(st, expr, sc)?, &key_text(st, expr)?, 1));
                 }
                 props.push(prop_list("Sort Key", items));
                 indent = "  ";
@@ -878,7 +894,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
         for i in sequence.iter().filter(|i| !a.dependent.contains(i)) {
             let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
-            items.push(render_one(st, e, sc)?);
+            items.push(key_text(st, e)?);
         }
         props.push(prop_list("Group Key", items));
     }
@@ -1663,16 +1679,26 @@ fn ann_shown(
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
     let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
     // MIN and MAX answered by InitPlans: the nodes above name the outputs, as PostgreSQL does, not the aggregates.
+    let mut answered: Vec<Known> = Vec::new();
     if let NodeKind::Result(r) = &node.kind {
         for (var, expr) in node.vars.iter().zip(&r.exprs) {
             let aggregates = var.any(&mut |e| matches!(e.kind, ExprKind::Aggref(_)));
             if aggregates && expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_))) {
                 let (bare, qualified) = both_texts(st, expr, scope, &windows)?;
-                for known in out.iter_mut().filter(|k| k.expr == *var) {
-                    (known.bare, known.qualified) = (format!("({bare})"), format!("({qualified})"));
-                }
+                out.retain(|k| k.expr != *var);
+                out.push(Known { level, expr: var.clone(), bare: format!("({bare})"), qualified: format!("({qualified})") });
+                // A `Group Key` above is named as the input of the node has it (`node_props`): a lone parameter brings
+                // its own parentheses there, and PostgreSQL adds none.
+                let lone = matches!(expr.kind, ExprKind::SubPlan(_));
+                let wrap = |text: String| if lone { text } else { format!("({text})") };
+                let known = Known { level, expr: var.clone(), bare: wrap(bare), qualified: wrap(qualified) };
+                answered.push(known);
             }
         }
+    }
+    for known in answered {
+        under.retain(|k| k.expr != known.expr);
+        under.push(known);
     }
     Ok(Given { under, out, windows, reads })
 }
@@ -2056,10 +2082,11 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     let mut marked = Ok(());
     each_tree(st, root, &mut |tree| {
         if marked.is_ok() {
-            marked = mark_shown(&names, tree, false, None);
+            marked = mark_shown(&names, tree, false, None, None);
         }
     });
     marked?;
+    each_tree(st, root, &mut |tree| show_inherited_projection(tree));
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
@@ -2069,6 +2096,38 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     result?;
     annotate_all(st, root)
+}
+
+/// PostgreSQL computes the new values of an UPDATE above the `Append` of an inheritance tree, in a `Result` of its
+/// own, because an `Append` computes nothing. A partitioned table has them computed by each member's scan.
+fn show_inherited_projection(node: &mut PlanNode) {
+    for child in node.children_mut() {
+        show_inherited_projection(child);
+    }
+    let NodeKind::ModifyTable(m) = &mut node.kind else { return };
+    let inherited = !m.target.members.is_empty() && m.target.meta.kind != pgarbor_catalog::model::RelKind::PartitionedTable;
+    let computes = m.update.as_ref().is_some_and(|u| {
+        u.assignments.iter().any(|(_, value)| !matches!(value.kind, ExprKind::InputRef(_) | ExprKind::Column(_)))
+    });
+    // A join or a scan computes the values itself, but the scans of an inheritance tree are planned apart from them.
+    let mut shown = &m.input;
+    while let NodeKind::Project(p) = &shown.kind
+        && p.shown.is_none()
+    {
+        shown = &p.input;
+    }
+    let apart = matches!(shown.kind, NodeKind::Append(_) | NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_));
+    if !inherited || !computes || !apart {
+        return;
+    }
+    let (vars, out, est) = (m.input.vars.clone(), m.input.out.clone(), m.input.est);
+    let exprs = (0u32..).zip(&out).map(|(i, col)| BoundExpr::new(ExprKind::InputRef(i), col.ty)).collect();
+    let input = std::mem::replace(&mut m.input, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()));
+    let mut project = ProjectNode::new(input, exprs);
+    project.shown = Some(ShownProject::Result);
+    m.input = PlanNode::new(NodeKind::Project(Box::new(project)), out);
+    m.input.vars = vars;
+    m.input.est = est;
 }
 
 /// A node finds what a lower node computed by the expression as it was written. Where that holds a
