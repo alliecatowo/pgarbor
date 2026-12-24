@@ -42,3 +42,117 @@ fn partitions_that_overlap_are_joined_by_pairs() {
     let found = rows(&mut s, &format!("{query} ORDER BY 1"));
     assert_eq!(found, vec![vec![Datum::Int4(3), Datum::Int4(9)], vec![Datum::Int4(12), Datum::Int4(36)]]);
 }
+
+/// Sorted groups of interleaved list partitions are merged, not appended. The plan is PostgreSQL 18.6's.
+#[test]
+fn sorted_groups_of_partitions_are_merged() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int) PARTITION BY LIST (a);
+        CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1, 3);
+        CREATE TABLE g2 PARTITION OF g FOR VALUES IN (2, 4);
+        INSERT INTO g SELECT i % 4 + 1, i % 3 FROM generate_series(0, 999) i;
+        ANALYZE g;
+        SET enable_partitionwise_aggregate = on;
+        SET max_parallel_workers_per_gather = 0;
+        SET enable_hashagg = off");
+    let query = "SELECT a, count(*) FROM g GROUP BY a ORDER BY a";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Merge Append",
+        "  Sort Key: g.a",
+        "  ->  GroupAggregate",
+        "        Group Key: g.a",
+        "        ->  Sort",
+        "              Sort Key: g.a",
+        "              ->  Seq Scan on g1 g",
+        "  ->  GroupAggregate",
+        "        Group Key: g_1.a",
+        "        ->  Sort",
+        "              Sort Key: g_1.a",
+        "              ->  Seq Scan on g2 g_1",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    let count = |a| vec![Datum::Int4(a), Datum::Int8(250)];
+    assert_eq!(rows(&mut s, query), (1..=4).map(count).collect::<Vec<_>>());
+    // The states of the parts are combined where a group has rows in both.
+    execute(&mut s, "RESET enable_hashagg");
+    let found = rows(&mut s, "SELECT b, count(*), sum(a) FROM g GROUP BY b ORDER BY b");
+    let group = |b, n, sum| vec![Datum::Int4(b), Datum::Int8(n), Datum::Int8(sum)];
+    assert_eq!(found, vec![group(0, 334, 835), group(1, 333, 832), group(2, 333, 833)]);
+}
+
+/// Partitions with other values, a default partition among them, are matched where each has one partner. The plan is
+/// PostgreSQL 18.6's.
+#[test]
+fn partitions_with_other_bounds_are_matched() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ml (a int) PARTITION BY LIST (a);
+        CREATE TABLE ml1 PARTITION OF ml FOR VALUES IN (NULL, 1, 3);
+        CREATE TABLE ml2 PARTITION OF ml FOR VALUES IN (4, 6);
+        CREATE TABLE mr (a int) PARTITION BY LIST (a);
+        CREATE TABLE mr1 PARTITION OF mr FOR VALUES IN (3, 1);
+        CREATE TABLE mr2 PARTITION OF mr DEFAULT;
+        CREATE TABLE mr3 PARTITION OF mr FOR VALUES IN (NULL, 7);
+        CREATE TABLE mr4 PARTITION OF mr FOR VALUES IN (4, 6);
+        INSERT INTO ml SELECT (ARRAY[1,3,4,6,NULL])[i % 5 + 1] FROM generate_series(0, 99) i;
+        INSERT INTO mr SELECT (ARRAY[1,3,6,7,NULL])[i % 5 + 1] FROM generate_series(0, 49) i;
+        ANALYZE ml; ANALYZE mr;
+        SET enable_partitionwise_join = on;
+        SET enable_mergejoin = off;
+        SET enable_nestloop = off");
+    let query = "SELECT count(*) FROM ml l JOIN mr r ON l.a = r.a";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Aggregate",
+        "  ->  Append",
+        "        ->  Hash Join",
+        "              Hash Cond: (l_1.a = r_1.a)",
+        "              ->  Seq Scan on ml1 l_1",
+        "              ->  Hash",
+        "                    ->  Seq Scan on mr1 r_1",
+        "        ->  Hash Join",
+        "              Hash Cond: (l_2.a = r_2.a)",
+        "              ->  Seq Scan on ml2 l_2",
+        "              ->  Hash",
+        "                    ->  Seq Scan on mr4 r_2",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    assert_eq!(rows(&mut s, query), vec![vec![Datum::Int8(600)]]);
+}
+
+/// The input of each partition is sorted for the aggregate's own order too, while the partitions' groups are merged
+/// by the grouping key alone. The plan is PostgreSQL 18.6's.
+#[test]
+fn sorted_groups_with_ordered_aggregates_are_merged_by_the_group_key() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int) PARTITION BY LIST (a);
+        CREATE TABLE g1 PARTITION OF g FOR VALUES IN (1, 3);
+        CREATE TABLE g2 PARTITION OF g FOR VALUES IN (2, 4);
+        INSERT INTO g SELECT i % 4 + 1, i % 3 FROM generate_series(0, 999) i;
+        ANALYZE g;
+        SET enable_partitionwise_aggregate = on;
+        SET max_parallel_workers_per_gather = 0");
+    let query = "SELECT a, string_agg(b::text, '' ORDER BY b DESC) FROM g GROUP BY a ORDER BY a";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Merge Append",
+        "  Sort Key: g.a",
+        "  ->  GroupAggregate",
+        "        Group Key: g.a",
+        "        ->  Sort",
+        "              Sort Key: g.a, g.b DESC",
+        "              ->  Seq Scan on g1 g",
+        "  ->  GroupAggregate",
+        "        Group Key: g_1.a",
+        "        ->  Sort",
+        "              Sort Key: g_1.a, g_1.b DESC",
+        "              ->  Seq Scan on g2 g_1",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    let found = rows(&mut s, query);
+    let keys: Vec<&Datum> = found.iter().map(|row| &row[0]).collect();
+    assert_eq!(keys, [&Datum::Int4(1), &Datum::Int4(2), &Datum::Int4(3), &Datum::Int4(4)]);
+}

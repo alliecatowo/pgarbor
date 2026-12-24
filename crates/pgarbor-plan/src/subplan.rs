@@ -235,6 +235,9 @@ fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     let is_initplan = n_params == 0;
     let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
     // Reserve the id after the body is planned: sub-plans created while planning the body come first.
+    if is_initplan {
+        crate::initplans::note_subplan(st, kind, use_hash, &root.est);
+    }
     let id = st.subplans.len() as u32;
     st.subplans.push(SubPlanDef {
         id,

@@ -97,7 +97,7 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
         {
             // The view stays the target, and a view has no index to arbitrate with. PG's rewriter refuses
             // ON CONFLICT under the view's own rules before the planner looks for an arbiter.
-            let refused = env.snapshot().relation(bound.target.oid).is_some_and(super::rule_rewrite::rules_refuse_on_conflict);
+            let refused = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::rules_refuse_on_conflict(r, env.replica_role()));
             return Err(if refused { super::rule_rewrite::on_conflict_over_rules() } else { on_conflict::no_arbiter_error() });
         }
     }

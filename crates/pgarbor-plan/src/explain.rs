@@ -115,7 +115,7 @@ use pgarbor_sql::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use pgarbor_types::catalog_data::AggKind;
 use pgarbor_sql::ir::{
     Aggref, BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
-    SubPlanRef,
+    SubPlanRef, XmlOp,
 };
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
@@ -126,7 +126,7 @@ use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term,
 use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
-    SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
+    FunctionItem, FunctionScan, SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
 };
 
 /// Namer used while annotating: bind-time `Column` refs through the range names of the node's query
@@ -247,6 +247,14 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
+            if let Some(name) = table_function_name(f) {
+                // PostgreSQL's TableFuncScan: XMLTABLE and JSON_TABLE name the table function, then the alias.
+                let mut text = format!("Table Function Scan on {}", quote_identifier(name)?);
+                if f.alias != name {
+                    text.push_str(&format!(" {}", quote_identifier(&f.alias)?));
+                }
+                return Ok(text);
+            }
             let mut text = "Function Scan on".to_string();
             if let Some(name) = f.function_name() {
                 let schema = if verbose { format!("{}.", quote_identifier(schema_shown(&f.schema))?) } else { String::new() };
@@ -295,7 +303,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::Aggregate(a) => match a.strategy {
             AggStrategy::Plain => "Aggregate".to_string(),
             // The empty set takes no hash table.
-            AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "MixedAggregate".to_string(),
+            AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
             // Grouping without aggregates is a node of its own (PG `Group`).
             AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
@@ -625,7 +633,7 @@ fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<Strin
     let text = render_one(st, e, sc)?;
     let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
     Ok(match &key_expr(st, e).kind {
-        ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_) => text,
+        ExprKind::Column(_) | ExprKind::InputRef(_) => text,
         _ if known => text,
         // An operator already prints its own parentheses (PG `get_oper_expr` without pretty parens).
         _ if encloses_whole(&text) => text,
@@ -785,36 +793,48 @@ fn merge_cond_text(st: &PlannerState<'_>, m: &MergeJoinNode, sc: Scope<'_>) -> R
 /// `Hash Key` when hashed, `Group Key` otherwise; the empty set prints `()`.
 fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode, sc: Scope<'_>) -> Result<()> {
     if let Some(sets) = &a.grouping_sets {
-        let key = match a.strategy {
-            AggStrategy::Hashed => "Hash Key",
-            _ => "Group Key",
-        };
-        for set in sets {
-            if set.is_empty() {
-                // It is no hash table: it comes after them.
-                if a.strategy != AggStrategy::Hashed {
-                    props.push(prop_text(key, "()".to_string()));
-                }
-                continue;
-            }
-            let mut items: Vec<String> = Vec::with_capacity(set.len());
+        let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
+            let mut items = Vec::with_capacity(set.len());
             for idx in set {
-                let e = match a.group_keys.get(*idx) {
-                    Some(e) => e,
-                    None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "grouping set refers to a missing key")),
-                };
+                let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
                 items.push(render_one(st, e, sc)?);
             }
-            props.push(prop_list(key, items));
+            Ok(items)
+        };
+        let mut rest = sets.as_slice();
+        let mut first_sorted = true;
+        for rollup in &a.rollups {
+            let (here, after) = rest.split_at(rollup.sets.min(rest.len()));
+            rest = after;
+            let mut indent = "";
+            if !rollup.hashed && !std::mem::replace(&mut first_sorted, false) && !rollup.keys.is_empty() {
+                let mut items = Vec::with_capacity(rollup.keys.len());
+                // The node's keys are the ones that can be printed: they read its input.
+                for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
+                    let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
+                    items.push(sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?);
+                }
+                props.push(prop_list("Sort Key", items));
+                indent = "  ";
+            }
+            let name = format!("{indent}{}", if rollup.hashed { "Hash Key" } else { "Group Key" });
+            for set in here {
+                if set.is_empty() {
+                    props.push(prop_text(&name, "()".to_string()));
+                } else {
+                    props.push(prop_list(&name, render(st, set)?));
+                }
+            }
         }
-        if a.strategy == AggStrategy::Hashed {
-            for _ in sets.iter().filter(|set| set.is_empty()) {
+        // Without keys all sets are empty.
+        if a.rollups.is_empty() {
+            for _ in sets {
                 props.push(prop_text("Group Key", "()".to_string()));
             }
         }
     } else if !a.group_keys.is_empty() {
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
-        for e in &a.group_keys {
+        for (_, e) in a.group_keys.iter().enumerate().filter(|(i, _)| !a.dependent.contains(i)) {
             items.push(render_one(st, e, sc)?);
         }
         props.push(prop_list("Group Key", items));
@@ -1591,7 +1611,8 @@ fn node_props(
         NodeKind::FunctionScan(f) => {
             if verbose {
                 let calls: Vec<BoundExpr> = f.funcs.iter().map(|item| item.expr.clone()).collect();
-                props.push(prop_text("Function Call", render_all(st, &calls, sc_scan)?.join(", ")));
+                let key = if table_function_name(f).is_some() { "Table Function Call" } else { "Function Call" };
+                props.push(prop_text(key, render_all(st, &calls, sc_scan)?.join(", ")));
             }
             push_filter(st, &mut props, "Filter", f.filter.as_ref(), pend_all, sc_scan)?;
         }
@@ -1624,7 +1645,9 @@ fn node_props(
         }
         NodeKind::Aggregate(a) => {
             agg_key_props(st, &mut props, a, sc_keys)?;
-            push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_up)?;
+            // The parts below a final step hand on states, so its aggregates are not columns of its input.
+            let sc_having = if a.split == AggSplit::Final { Scope { below: &[], ..sc_up } } else { sc_up };
+            push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_having)?;
         }
         NodeKind::WindowAgg(w) => {
             // PG deparses a key in the input node's terms: a key the input computes itself has one pair of
@@ -1682,7 +1705,7 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(render_one(st, e, sc_keys)?);
+                    items.push(key_text(st, e, sc_keys)?);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -1955,6 +1978,8 @@ mod tests {
             group_keys: Vec::new(),
             aggs: Vec::new(),
             grouping_sets: None,
+            rollups: Vec::new(),
+            dependent: Vec::new(),
             expected_groups: vec![1.0],
             having: None,
         };
@@ -2052,5 +2077,14 @@ mod tests {
         assert_eq!(node.props.len(), 1);
         assert_eq!(node.props[0].key, "Filter");
         assert_eq!(node.props[0].value, PropValue::Text("false".to_string()));
+    }
+}
+
+/// `XMLTABLE` or `JSON_TABLE` as a table function, which PostgreSQL plans as a Table Function Scan.
+pub(crate) fn table_function_name(f: &FunctionScan) -> Option<&'static str> {
+    match f.funcs.as_slice() {
+        [FunctionItem { expr: BoundExpr { kind: ExprKind::Xml(x), .. }, .. }] if matches!(x.op, XmlOp::Table { .. }) => Some("xmltable"),
+        [FunctionItem { expr: BoundExpr { kind: ExprKind::JsonTable(_), .. }, .. }] => Some("json_table"),
+        _ => None,
     }
 }

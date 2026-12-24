@@ -61,6 +61,8 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         send
     } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| routine_is(t.output, proc)) {
         output
+    } else if proc.prosrc == "array_in" && proc.nargs == 3 && first == CSTRING {
+        array_input
     } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
         domain_input
     } else if first == CSTRING
@@ -130,6 +132,31 @@ fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)
 }
 
+/// `array_in(cstring, elemtype oid, typmod int4) returns anyarray` (PG `array_in`): the text is an
+/// array of the element type named by the second argument, and the result is that element's array type.
+fn array_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let text = match args.first() {
+        Some(Datum::Text(text)) => text,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => return Err(PgError::internal("array_in expected a cstring argument")),
+    };
+    let Some(Datum::Oid(elem)) = args.get(1) else { return Ok(Datum::Null) };
+    let typmod = match args.get(2) {
+        Some(Datum::Int4(typmod)) => *typmod,
+        _ => -1,
+    };
+    let env = ctx.io_ctx().env;
+    // PG reads the element type's catalog row first (get_type_io_data): a missing one is an internal error.
+    if env.type_info(*elem).is_none() {
+        return Err(PgError::internal(format!("cache lookup failed for type {elem}")));
+    }
+    let array = crate::registry::array_type_of(env, *elem).ok_or_else(|| {
+        let shown = crate::names::format_type(env, *elem, -1).unwrap_or_default();
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not find array type for data type {shown}"))
+    })?;
+    io::input(&ctx.io_ctx(), TypeId { oid: array, typmod }, text)
+}
+
 /// The catalog entry of a type named by an OID argument (PG `lookup_type_cache`: 42704 for an OID
 /// that names no type, which includes 0).
 fn named_type(ctx: &FuncCtx, oid: Oid) -> Result<crate::registry::TypeInfo> {
@@ -195,9 +222,9 @@ mod tests {
         for src in ["float8send", "float8out", "int4in", "varcharin", "textout", "record_out", "numerictypmodin"] {
             assert!(found(src), "{src}");
         }
-        // Receive routines take `internal`; `array_in` cannot name its result type.
-        for src in ["float8recv", "array_in"] {
-            assert!(!found(src), "{src}");
-        }
+        // Receive routines take `internal`, so they have no input routine here.
+        assert!(!found("float8recv"));
+        // `array_in` names its result type from its element-type argument (`array_input`), so it resolves.
+        assert!(found("array_in"));
     }
 }

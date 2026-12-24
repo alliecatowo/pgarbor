@@ -27,7 +27,7 @@ use pgarbor_types::{oids, Datum};
 use crate::context::PlannerState;
 use crate::relstats::RelEstimate;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, LogicalSetKind, ScanSource};
-use crate::plan::{CteBodyPlan, Estimate, JoinType, SetOpCmd};
+use crate::plan::{Estimate, JoinType, SetOpCmd};
 
 // PG `utils/adt/selfuncs.c` default selectivities and `optimizer/path/costsize.c` constants.
 const DEFAULT_EQ_SEL: f64 = 0.005;
@@ -84,14 +84,12 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
         }
         ScanSource::Values { rows } => Ok(rows.len() as f64),
         ScanSource::Cte { cte_id } => match st.ctes.get(*cte_id as usize) {
-            Some(cte) => Ok(match &cte.body {
-                CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => n.est.rows,
-                CteBodyPlan::Recursive { non_recursive, .. } => non_recursive.est.rows,
-            }),
+            Some(cte) => Ok(crate::initplans::cte_estimate(&cte.body).rows),
             None => Ok(opts.default_table_rows),
         },
-        // The working table of a recursive CTE has no estimate of its own: use the default.
-        ScanSource::WorkTable { .. } => Ok(opts.default_table_rows),
+        ScanSource::WorkTable { cte_id } => {
+            Ok(st.recursion_seeds.get(cte_id).map_or(opts.default_table_rows, |seed| crate::initplans::worktable_rows(*seed)))
+        }
         ScanSource::Transition { table, .. } => Ok(table.rows.len() as f64),
         ScanSource::OneRow => Ok(1.0),
     }

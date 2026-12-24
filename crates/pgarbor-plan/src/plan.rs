@@ -138,7 +138,7 @@ pub enum PropValue {
 pub enum AggSplit {
     #[default]
     Simple,
-    /// Runs in each participant of a `Gather` and hands on its transition states.
+    /// Runs in each participant of a `Gather`, or on each partition of an `Append`, and hands on its transition states.
     Partial,
     /// Combines the transition states of the `Partial` node below.
     Final,
@@ -1089,6 +1089,23 @@ pub struct AggregateNode {
     pub expected_groups: Vec<f64>,
     pub having: Option<BoundExpr>,
     pub split: AggSplit,
+    /// With grouping sets over keys: how `grouping_sets` is computed, in runs of consecutive sets.
+    pub rollups: Vec<Rollup>,
+    /// Positions in `group_keys` of keys that the others determine: they are not sorted by, nor printed.
+    pub dependent: Vec<usize>,
+}
+
+/// A run of grouping sets computed in one way. `Hashed` if any is hashed, else `Sorted`, is the strategy of the node.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rollup {
+    /// One set, in a hash table. Otherwise the sets, each a prefix of the one before, are found in rows in the order of
+    /// `keys`: the input's for the first such rollup, sorted again for each further one.
+    pub hashed: bool,
+    /// How many of `grouping_sets` belong to it.
+    pub sets: usize,
+    /// The keys of its longest set, in the order of the members.
+    pub keys: Vec<SortKeySpec>,
 }
 
 /// A window function call.

@@ -273,7 +273,7 @@ fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDe
             let (node, _kind) = build_dml::plan_dml_statement(st, stmt)?;
             CteBodyPlan::Modify(node)
         }
-        CteBody::Query(q) if cte.recursive => plan_recursive_body(st, q)?,
+        CteBody::Query(q) if cte.recursive => plan_recursive_body(st, q, id)?,
         CteBody::Query(q) => CteBodyPlan::Query(planner::plan_query_node(st, q)?),
     };
     let mut corr = Correlation::default();
@@ -293,6 +293,8 @@ fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDe
         }
         st.cte_binds.push(CteBind { cte_id: id, params: corr.args });
     }
+    // The queries of a WITH list run as initplans of its level.
+    st.initplan_cost += crate::initplans::cte_estimate(&body).total_cost;
     Ok(CteDef {
         id,
         name: cte.name.clone(),
@@ -303,7 +305,7 @@ fn plan_cte_body(st: &mut PlannerState, cte: &BoundCte, id: u32) -> Result<CteDe
 }
 
 /// `WITH RECURSIVE` body: `non_recursive UNION [ALL] recursive`.
-fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery) -> Result<CteBodyPlan> {
+fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery, id: u32) -> Result<CteBodyPlan> {
     if !q.order_by.is_empty() {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ORDER BY in a recursive query is not implemented"));
     }
@@ -324,6 +326,7 @@ fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery) -> Result<CteBodyP
         _ => return Err(PgError::internal("recursive CTE body must be a UNION")),
     };
     let non_recursive = planner::plan_query_node(st, &so.left)?;
+    st.recursion_seeds.insert(id, non_recursive.est.rows);
     let recursive = planner::plan_query_node(st, &so.right)?;
     if !so.all {
         check_recursive_union(st, &so.types)?;
@@ -730,7 +733,7 @@ mod tests {
         let mut st = PlannerState::new(&ctx);
         register_ctes(&mut st, &[query_cte(1, None)])?;
         assert!(st.ctes.is_empty());
-        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false, collations: Vec::new() })?;
+        let (source, columns) = plan_cte_reference(&mut st, &RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: false, collations: Vec::new(), frame: 0 })?;
         assert!(matches!(source, ScanSource::Subquery(_)));
         assert!(columns.is_empty());
         unregister_ctes(&mut st);

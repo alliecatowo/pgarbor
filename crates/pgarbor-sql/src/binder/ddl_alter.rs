@@ -1235,6 +1235,34 @@ fn cmd_rename_column(
     Ok(())
 }
 
+/// Whether a column of type `ty` would hold rows of the composite type `rowtype`: directly, through an array, a domain
+/// or an attribute of a composite (PG `CheckAttributeType`). The walk is iterative over a visited set: PG's
+/// types form no cycles, and a chain of any depth is followed to its end.
+fn holds_rows_of(env: &CatalogEnv, ty: Oid, rowtype: Oid) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(t) = pending.pop() {
+        if t == rowtype {
+            return true;
+        }
+        if !seen.insert(t) {
+            continue;
+        }
+        let Some(info) = TypeEnv::type_info(env, t) else { continue };
+        match info.typtype {
+            b'd' => pending.push(info.basetype),
+            b'c' => {
+                if let Some(rel) = env.snapshot().relation(info.relid) {
+                    pending.extend(rel.visible_columns().map(|c| c.type_id.oid));
+                }
+            }
+            _ if info.is_array() => pending.push(info.elem),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `ALTER COLUMN x TYPE t [USING e]` (module docs). Returns the new column type.
 fn cmd_alter_column_type(
     b: &mut Binder,
@@ -1253,6 +1281,17 @@ fn cmd_alter_column_type(
             SqlState::INVALID_TABLE_DEFINITION,
             format!("column \"{col}\" has pseudo-type {}", b.type_name(rt.id)),
         ));
+    }
+    // PG checks this before the USING expression or the cast is looked at.
+    let snap = b.env.snapshot().clone();
+    if let Some(rowtype) = snap.relation(ev.oid).map(|r| r.rowtype).filter(|t| *t != 0) {
+        if holds_rows_of(b.env, rt.id.oid, rowtype) {
+            let name = b.type_name(TypeId::of(rowtype));
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("composite type {name} cannot be made a member of itself"),
+            ));
+        }
     }
     let new_ty = rt.id;
     // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).

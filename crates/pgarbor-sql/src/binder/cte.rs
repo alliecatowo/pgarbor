@@ -80,6 +80,10 @@ pub struct CteEntry {
     pub no_returning: bool,
     /// References seen so far (incremented by `find_cte`); copied into `BoundCte::ref_count`.
     pub ref_count: u32,
+    /// Bound body of a finished non-recursive query item (PG `ctequery`): field selection on a
+    /// record column of the item reads the `ROW(..)` it returns. `None` while analyzed and for
+    /// recursive and data-modifying items.
+    pub body: Option<std::sync::Arc<BoundQuery>>,
 }
 
 /// The CTEs of one WITH clause (one frame per `bind_with` call; innermost last on the Binder).
@@ -110,6 +114,8 @@ pub struct CteRef {
     pub recursive_self: bool,
     pub columns: Vec<OutputColumn>,
     pub collations: Vec<pgarbor_common::Oid>,
+    /// Index of the owning frame in `Binder::cte_frames` (amendment p22-cte-frame-index).
+    pub frame: usize,
 }
 
 /// `CteEntry::index` of a RECURSIVE WITH item that has not been analyzed yet.
@@ -255,6 +261,7 @@ fn pending_entry(name: &str) -> CteEntry {
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        body: None,
     }
 }
 
@@ -542,6 +549,7 @@ fn analyze_dml(
         in_progress: false,
         no_returning,
         ref_count: 0,
+        body: None,
     };
     publish(b, i, entry)?;
     Ok(BoundCte {
@@ -560,21 +568,23 @@ fn analyze_dml(
 /// Publish a query item with its bound body.
 fn finish_query(b: &mut Binder, i: usize, name: &str, bq: BoundQuery, recursive: bool, materialized: Option<bool>) -> Result<BoundCte> {
     let columns = bq.output.clone();
+    let shared = std::sync::Arc::new(bq);
     let entry = CteEntry {
         name: name.to_string(),
         columns: columns.clone(),
-        collations: super::order::output_collations(b, &bq),
+        collations: super::order::output_collations(b, &shared),
         index: i as u32,
         recursive,
         in_progress: false,
         no_returning: false,
         ref_count: 0,
+        body: Some(shared.clone()),
     };
     publish(b, i, entry)?;
     Ok(BoundCte {
         name: name.to_string(),
         columns,
-        body: CteBody::Query(std::sync::Arc::new(bq)),
+        body: CteBody::Query(shared),
         recursive,
         materialized,
         ref_count: 0,
@@ -798,6 +808,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
             recursive_self: true,
             columns: en.columns.clone(),
             collations: en.collations.clone(),
+            frame: f,
         }));
     }
     let en = &mut b.cte_frames[f].entries[e];
@@ -812,6 +823,7 @@ pub fn find_cte(b: &mut Binder, name: &str, pos: Option<u32>) -> Result<Option<C
         recursive_self: false,
         columns: en.columns.clone(),
             collations: en.collations.clone(),
+            frame: f,
     }))
 }
 
@@ -1005,7 +1017,7 @@ mod tests {
 
     #[test]
     fn range_kind_variant_is_matchable() {
-        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true, collations: Vec::new() };
+        let k = RangeKind::Cte { cte_index: 0, levels_up: 0, recursive_self: true, collations: Vec::new(), frame: 0 };
         assert!(matches!(k, RangeKind::Cte { recursive_self: true, .. }));
     }
 }

@@ -739,6 +739,11 @@ fn dml_input(
     where_: Option<&BoundExpr>,
     extras: &build::ScanExtras,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
+    let listed = crate::values_any::convert(st, where_)?;
+    let where_ = listed.as_ref().or(where_);
+    let joins = crate::semijoin_dml::pull_up(st, entries, target_rt, from, where_, extras)?;
+    let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
+    let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
     scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
@@ -759,6 +764,7 @@ fn dml_input(
     if from.is_empty() {
         let (mut expected, mut out) = (target_lp.vars.clone(), target_lp.out.clone());
         let lp = pushdown::push_down_quals(st, target_lp, quals)?;
+        let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
         let mut node = planner::plan_logical(st, &lp)?;
         if no_rowid {
             expected.push(rowid);
@@ -808,6 +814,7 @@ fn dml_input(
         level: st.cur_level,
     };
     let lp = pushdown::push_down_quals(st, joined, quals)?;
+    let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
     let node = planner::plan_logical(st, &lp)?;
     // The join planner may put the FROM side first: restore the layout.
     let mut expected = target_vars;

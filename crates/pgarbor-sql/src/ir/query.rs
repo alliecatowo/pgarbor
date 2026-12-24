@@ -162,6 +162,9 @@ pub enum RangeKind {
         recursive_self: bool,
         /// Collation of each column (0: none known).
         collations: Vec<pgarbor_common::Oid>,
+        /// Index of the owning WITH frame in the binder's frame stack, as bound (amendment
+        /// p22-cte-frame-index); meaningful only while the statement is being bound.
+        frame: usize,
     },
     /// A transition table of the trigger function that runs the statement, by its REFERENCING name
     /// (amendment pgarbor-sql-transition-tables). PG `RTE_NAMEDTUPLESTORE`.

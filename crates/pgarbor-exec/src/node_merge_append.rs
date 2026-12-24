@@ -74,6 +74,20 @@ impl MergeAppendOp {
 }
 
 impl RowSource for MergeAppendOp {
+    /// The final step of a partitionwise aggregation merges the groups of the parts itself.
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        let mut parts = Vec::with_capacity(self.children.len());
+        let live = self.prune.as_ref().map(|tree| crate::part_prune::live_children(ex, tree)).transpose()?;
+        for (i, child) in self.children.iter_mut().enumerate() {
+            if live.as_ref().is_some_and(|live| !live.contains(&i)) {
+                continue;
+            }
+            let Some(of_child) = child.take_partial(ex)? else { return Ok(None) };
+            parts.extend(of_child);
+        }
+        Ok(Some(parts))
+    }
+
     /// All children stand on a row, so `WHERE CURRENT OF` does not look below (PG `search_plan_tree`). What the child of the
     /// current row locked counts all the same.
     fn positions(&self, out: &mut Vec<RowPosition>) {

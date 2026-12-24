@@ -178,6 +178,10 @@ pub struct PlannerState<'a> {
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
+    /// What the initplans of the query level being planned cost (`initplans::charged`).
+    pub(crate) initplan_cost: f64,
+    /// The rows of the first term of each recursive query, by `cte_id`.
+    pub(crate) recursion_seeds: std::collections::HashMap<u32, f64>,
     /// For EXPLAIN: `(level, sub-link, sub-plan)` of every conversion (`subplan::name_subplans`).
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
@@ -235,7 +239,7 @@ pub struct PlannerState<'a> {
     /// The bounds of the partitioned tables of the plan.
     /// Partitioned tables scanned partition by partition: by query level and range entry, the columns of the
     /// partition key. Only those with one level of partitions and plain columns as keys.
-    pub(crate) partitioned_scans: HashMap<(u32, u32), Vec<i16>>,
+    pub(crate) partitioned_scans: HashMap<(u32, u32), crate::partition_agg::PartNode>,
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
@@ -267,6 +271,8 @@ impl<'a> PlannerState<'a> {
         PlannerState {
             ctx,
             subplans: Vec::new(),
+            initplan_cost: 0.0,
+            recursion_seeds: Default::default(),
             ctes: Vec::new(),
             cte_binds: Vec::new(),
             converted: Vec::new(),

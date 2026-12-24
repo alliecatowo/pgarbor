@@ -435,7 +435,8 @@ impl Builder<'_, '_> {
                         let given = a.items.iter().filter(|d| !d.is_null());
                         given.map(|d| BoundExpr::constant(d.clone(), TypeId::of(a.elem))).collect()
                     }
-                    ExprKind::Array(a) if !a.multidims => a.elements.clone(),
+                    // An array that is converted as a whole is not looked into (PG `ArrayCoerceExpr`).
+                    ExprKind::Array(a) if !a.multidims && strip(&s.right).ty == s.right.ty => a.elements.clone(),
                     _ => return Ok(Match::Never),
                 };
                 let op = |v| BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: s.op.clone(), args: vec![s.left.clone(), v] })), TypeId::BOOL);

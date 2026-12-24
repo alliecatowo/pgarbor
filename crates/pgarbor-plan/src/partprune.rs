@@ -1,6 +1,9 @@
 //! Which partitions of a table can have rows with given keys (PG `partprune.c` `get_matching_partitions`,
 //! `partbounds.c`). The planner asks with the constants of a query, the executor with values it knows when it runs:
 //! both follow the same [`PruneStep`]s over the same [`PartitionBounds`].
+mod merge;
+pub(crate) use merge::Side;
+
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
@@ -115,6 +118,15 @@ impl PruneTree {
     }
 
     /// Forget the start steps and the children not in `kept`, and number the others anew.
+    /// The `count` children of a node whose members are all children are read from the last to the first.
+    pub(crate) fn reverse(&mut self, count: usize) {
+        for (_, member) in &mut self.members {
+            if let PruneMember::Child(at) = member {
+                *at = count.saturating_sub(*at + 1);
+            }
+        }
+    }
+
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
         self.start.clear();
         self.members.retain_mut(|(_, member)| match member {
@@ -211,106 +223,6 @@ struct Lookup<'v> {
 }
 
 impl PartitionBounds {
-    /// The partitions of several tables that can have equal keys, in the order of their keys: for each such set the
-    /// place of each table's partition, if it has one. `None` if the tables do not divide the keys in a way that lets
-    /// their partitions be joined by pairs (PG `partition_bounds_merge`).
-    pub(crate) fn merge(env: &CatalogEnv, tables: &[&PartitionBounds]) -> Result<Option<Vec<Vec<Option<usize>>>>> {
-        let Some(first) = tables.first() else { return Ok(None) };
-        if tables.iter().all(|t| first.same_as(t)) {
-            return Ok(Some((0..first.parts.len()).map(|place| vec![Some(place); tables.len()]).collect()));
-        }
-        // What default partitions and remainders take depends on the other partitions: only equal bounds are paired.
-        let alike = |t: &&PartitionBounds| {
-            t.default.is_none() && t.keys == first.keys && std::mem::discriminant(&t.bounds) == std::mem::discriminant(&first.bounds)
-        };
-        if !tables.iter().all(alike) || matches!(first.bounds, Bounds::Hash(_)) {
-            return Ok(None);
-        }
-        let parts: Vec<(usize, usize)> = tables.iter().enumerate().flat_map(|(t, b)| (0..b.parts.len()).map(move |p| (t, p))).collect();
-        let mut set: Vec<usize> = (0..parts.len()).collect();
-        for (i, &(t, p)) in parts.iter().enumerate() {
-            for (j, &(u, q)) in parts.iter().enumerate().take(i) {
-                if t != u && tables[t].overlaps(env, p, tables[u], q)? {
-                    let (from, to) = (set[i], set[j]);
-                    set.iter_mut().filter(|s| **s == from).for_each(|s| *s = to);
-                }
-            }
-        }
-        let mut groups: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::new();
-        let mut done = Vec::new();
-        for (i, &(t, p)) in parts.iter().enumerate() {
-            if done.contains(&set[i]) {
-                continue;
-            }
-            done.push(set[i]);
-            let mut group = vec![None; tables.len()];
-            let mut least = (t, p);
-            for (j, &(u, q)) in parts.iter().enumerate() {
-                if set[j] != set[i] {
-                    continue;
-                }
-                if group[u].replace(q).is_some() {
-                    return Ok(None);
-                }
-                if tables[u].before(env, q, tables[least.0], least.1)? {
-                    least = (u, q);
-                }
-            }
-            groups.push((group, least));
-        }
-        let mut out: Vec<(Vec<Option<usize>>, (usize, usize))> = Vec::with_capacity(groups.len());
-        for (group, (t, p)) in groups {
-            let mut at = out.len();
-            while at > 0 && tables[t].before(env, p, tables[out[at - 1].1 .0], out[at - 1].1 .1)? {
-                at -= 1;
-            }
-            out.insert(at, (group, (t, p)));
-        }
-        Ok(Some(out.into_iter().map(|(group, _)| group).collect()))
-    }
-
-    /// The range of partition `place`, from its first bound up to the one it ends before.
-    fn range(&self, place: usize) -> Option<(&[RangeDatum], &[RangeDatum])> {
-        let Bounds::Range { bounds, owners } = &self.bounds else { return None };
-        let end = owners.iter().position(|o| *o == Some(place))?;
-        Some((bounds.get(end.checked_sub(1)?)?, bounds.get(end)?))
-    }
-
-    /// The least value of list partition `place`.
-    fn least(&self, place: usize) -> Option<&Datum> {
-        let Bounds::List(values) = &self.bounds else { return None };
-        values.iter().find(|v| v.1 == place).map(|v| &v.0)
-    }
-
-    fn overlaps(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
-        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
-            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.1)?.is_lt() && partition::cmp_bounds(env, &self.keys, b.0, a.1)?.is_lt());
-        }
-        if self.null == Some(place) && other.null == Some(at) {
-            return Ok(true);
-        }
-        let (Bounds::List(a), Bounds::List(b)) = (&self.bounds, &other.bounds) else { return Ok(false) };
-        for x in a.iter().filter(|v| v.1 == place) {
-            for y in b.iter().filter(|v| v.1 == at) {
-                if partition::cmp_key(env, &self.keys, 0, &x.0, &y.0)?.is_eq() {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    }
-
-    /// Whether the keys of partition `place` begin before those of partition `at` of `other`. NULL comes last.
-    fn before(&self, env: &CatalogEnv, place: usize, other: &PartitionBounds, at: usize) -> Result<bool> {
-        if let (Some(a), Some(b)) = (self.range(place), other.range(at)) {
-            return Ok(partition::cmp_bounds(env, &self.keys, a.0, b.0)?.is_lt());
-        }
-        Ok(match (self.least(place), other.least(at)) {
-            (Some(a), Some(b)) => partition::cmp_key(env, &self.keys, 0, a, b)?.is_lt(),
-            (a, b) => a.is_some() && b.is_none(),
-        })
-    }
-
     /// Whether the partition in each place takes the same keys in both.
     pub(crate) fn same_as(&self, other: &PartitionBounds) -> bool {
         self.parts.len() == other.parts.len()
@@ -388,6 +300,32 @@ impl PartitionBounds {
             }
         };
         Ok(PartitionBounds { parts, default, null, keys, bounds })
+    }
+
+    /// Whether all keys of one of the partitions `live` come before those of the next one (PG `partitions_are_ordered`).
+    pub(crate) fn in_order(&self, live: &[usize]) -> bool {
+        if self.default.is_some_and(|d| live.contains(&d)) {
+            return false;
+        }
+        match &self.bounds {
+            Bounds::Range { .. } => true,
+            Bounds::Hash(_) => false,
+            Bounds::List(values) => {
+                // A partition with a value behind one of a later partition, or with NULL and other values.
+                let mut last = 0;
+                let interleaved = values.iter().any(|(_, part)| {
+                    let back = *part < last;
+                    last = *part;
+                    (back || self.null == Some(*part)) && live.contains(part)
+                });
+                !interleaved
+            }
+        }
+    }
+
+    /// The collation that each column of the key places rows by.
+    pub(crate) fn collations(&self) -> impl Iterator<Item = Oid> + '_ {
+        self.keys.iter().map(|k| k.1)
     }
 
     /// The partitions, by their place in `parts`, that `steps` leave.
