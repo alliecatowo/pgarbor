@@ -1,0 +1,116 @@
+//! ANALYZE and VACUUM wait only for the table concerned, as in PostgreSQL 18.7: new statistics are no change
+//! of the schema.
+mod support;
+use pgarbor::Database;
+use support::{execute, rows, session};
+
+fn same(s: &mut pgarbor::Session, query: &str, expected: &str) {
+    assert_eq!(format!("{:?}", rows(s, query)), format!("{:?}", rows(s, expected)), "{query}");
+}
+
+const SIZE: &str = "SELECT reltuples::int8 FROM pg_class WHERE relname = 'y'";
+const COLUMNS: &str = "SELECT count(*) FROM pg_stats WHERE tablename = 'y'";
+
+#[test]
+fn analyze_does_not_wait_for_a_schema_change_of_another_table() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut h = session(&db, "main");
+    let (a, h) = (&mut a, &mut h);
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y SELECT generate_series(1, 100)");
+    execute(a, "SET lock_timeout = '3s'");
+    execute(h, "BEGIN");
+    execute(h, "CREATE TABLE held(i int)");
+    for command in ["ANALYZE y", "VACUUM y", "ANALYZE (SKIP_LOCKED) y", "VACUUM (ANALYZE, SKIP_LOCKED) y"] {
+        execute(a, command);
+    }
+    same(a, SIZE, "SELECT 100::int8");
+    same(a, COLUMNS, "SELECT 1::int8");
+    same(h, SIZE, "SELECT 100::int8");
+    execute(h, "COMMIT");
+    same(a, SIZE, "SELECT 100::int8");
+}
+
+#[test]
+fn analyze_is_no_concurrent_change_for_a_statement_of_another_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    let (a, b) = (&mut a, &mut b);
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "CREATE TABLE z(a int)");
+    execute(a, "INSERT INTO y VALUES (1), (2), (3)");
+    for isolation in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        execute(b, &format!("BEGIN ISOLATION LEVEL {isolation}"));
+        execute(b, "CREATE TABLE made(i int)");
+        execute(a, "ANALYZE y");
+        execute(b, "INSERT INTO z VALUES (1)");
+        execute(b, "CREATE INDEX ON z(a)");
+        execute(b, "ROLLBACK");
+    }
+}
+
+#[test]
+fn statistics_of_a_transaction_go_when_it_rolls_back() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let a = &mut a;
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y VALUES (1), (2), (3)");
+    execute(a, "ANALYZE y");
+    execute(a, "BEGIN");
+    execute(a, "INSERT INTO y VALUES (4)");
+    execute(a, "ANALYZE y");
+    same(a, SIZE, "SELECT 4::int8");
+    execute(a, "ROLLBACK");
+    same(a, SIZE, "SELECT 3::int8");
+    execute(a, "BEGIN");
+    execute(a, "DROP TABLE y");
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y VALUES (1)");
+    execute(a, "ANALYZE y");
+    same(a, SIZE, "SELECT 1::int8");
+    execute(a, "ROLLBACK");
+    same(a, SIZE, "SELECT 3::int8");
+    same(a, COLUMNS, "SELECT 1::int8");
+}
+
+#[test]
+fn an_index_built_after_an_analyze_it_waited_for_keeps_the_column_statistics() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    let (a, b) = (&mut a, &mut b);
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y SELECT generate_series(1, 50)");
+    execute(a, "PREPARE q AS SELECT * FROM y WHERE a > $1");
+    execute(a, "EXECUTE q(0)");
+    execute(b, "ANALYZE y");
+    execute(a, "CREATE INDEX ON y(a)");
+    execute(a, "EXECUTE q(0)");
+    same(a, SIZE, "SELECT 50::int8");
+    same(a, COLUMNS, "SELECT 1::int8");
+    execute(b, "DROP TABLE y");
+    same(a, COLUMNS, "SELECT 0::int8");
+}
+
+#[test]
+fn statistics_survive_a_reopen() {
+    let path = std::env::temp_dir().join(format!("pgarbor-statistics-{}.pga", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    {
+        let db = Database::open_or_create(&path, Default::default()).unwrap();
+        let mut a = session(&db, "main");
+        execute(&mut a, "CREATE TABLE y(a int)");
+        execute(&mut a, "INSERT INTO y VALUES (1), (2)");
+        execute(&mut a, "ANALYZE y");
+    }
+    {
+        let db = Database::open_or_create(&path, Default::default()).unwrap();
+        let mut a = session(&db, "main");
+        same(&mut a, SIZE, "SELECT 2::int8");
+        same(&mut a, COLUMNS, "SELECT 1::int8");
+    }
+    let _ = std::fs::remove_file(&path);
+}

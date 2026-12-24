@@ -102,6 +102,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) dirty: bool,
     pub(crate) base_version: CatalogVersion,
     pub(crate) changed: bool,
+    /// Statistics rows changed (`persist::stats`).
+    pub(crate) stats_changed: bool,
     /// A role, membership, database or one of their comments changed.
     pub(crate) changed_shared: bool,
     pub(crate) outcome: DdlOutcome,
@@ -136,6 +138,7 @@ impl<'a> CatalogTxn<'a> {
             dirty: false,
             base_version: cur,
             changed: false,
+            stats_changed: false,
             changed_shared: false,
             outcome: DdlOutcome::default(),
             tablespaces: Default::default(),
@@ -200,7 +203,19 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Insert or replace an object (write-through).
+    /// The statistics row of `relation` as the store shows it, which can be newer than `data`.
+    pub(crate) fn stored_stats(&self, relation: Oid) -> Result<Option<std::sync::Arc<crate::model::RelationStats>>> {
+        persist::stats::read_stats(&*self.store, relation)
+    }
+
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
+        // Statistics are no part of the schema: no version of the catalog changes with them.
+        if matches!(obj, CatalogObject::Stats(_)) {
+            persist::put_object_version(&mut *self.store, &obj, None)?;
+            self.data.insert(obj);
+            self.stats_changed = true;
+            return Ok(());
+        }
         let lost = match &obj {
             CatalogObject::Relation(new) => self.data.relations.get(&new.oid).map(|old| {
                 let kept = parents(new);
@@ -255,6 +270,12 @@ impl<'a> CatalogTxn<'a> {
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> Result<()> {
+        if kind == ObjKind::Stats {
+            persist::delete_object(&mut *self.store, kind, oid)?;
+            self.data.remove(kind, oid);
+            self.stats_changed = true;
+            return Ok(());
+        }
         // The ACL of a relation's row type goes with the relation.
         let rowtype = match kind {
             ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),
@@ -563,7 +584,12 @@ impl<'a> CatalogTxn<'a> {
     pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
         self.apply_default_acls()?;
         self.record_new_storage_horizon()?;
-        let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
+        let CatalogTxn { store, mut data, outcome, changed, stats_changed, changed_shared, base_version, .. } = self;
+        if stats_changed {
+            // A commit replaces it with its own number, so two writers never leave the same one.
+            store.put(&persist::stats::stats_stamp_key(), &stamp.to_be_bytes())?;
+            data.stats_stamp = stamp;
+        }
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;
         }

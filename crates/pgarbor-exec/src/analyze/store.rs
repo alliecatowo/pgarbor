@@ -1,0 +1,38 @@
+//! Writing statistics (amendment `pgarbor-catalog-statistics-writes`): the caller holds the lock of the
+//! table and nothing else. The lock of the schema is not taken and the catalog keeps its version.
+
+use std::sync::Arc;
+
+use pgarbor_catalog::model::{CatalogObject, RelationStats};
+use pgarbor_catalog::persist::{codec, stats};
+use pgarbor_common::{Oid, Result};
+
+use crate::context::ExecContext;
+use crate::ddl_driver::LatestCatalog;
+
+/// The statistics of `table` as committed now, with what this transaction wrote.
+fn latest(cx: &ExecContext, table: Oid) -> Result<Option<Arc<RelationStats>>> {
+    stats::read_stats(&LatestCatalog { txn: &*cx.txn }, table)
+}
+
+/// Whether another session changed the statistics of `table` since the statement read the catalog.
+pub(crate) fn moved_on(cx: &ExecContext, table: Oid) -> Result<bool> {
+    Ok(latest(cx, table)? != cx.se.env.snapshot().relation_stats(table).cloned())
+}
+
+/// Change the statistics of `table`, creating the row when there is none.
+pub(crate) fn store(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
+    let old = latest(cx, table)?;
+    let mut new = old.as_deref().cloned().unwrap_or_else(|| RelationStats::new(table));
+    f(&mut new);
+    if old.as_deref() == Some(&new) {
+        return Ok(());
+    }
+    let bytes = codec::encode_object(&CatalogObject::Stats(Arc::new(new.clone())))?;
+    let stamp = crate::ddl_driver::next_stamp(cx.txn.txn_id());
+    cx.txn.put_fresh(&stats::stats_key(table), &bytes)?;
+    cx.txn.put_fresh(&stats::stats_stamp_key(), &stamp.to_be_bytes())?;
+    let snapshot = cx.se.env.snapshot().with_statistics(new, stamp);
+    cx.set_catalog_snapshot(snapshot);
+    Ok(())
+}

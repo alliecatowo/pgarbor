@@ -5,6 +5,7 @@ mod extended;
 mod freeze;
 mod heap_count;
 pub(crate) mod sizes;
+pub(crate) mod store;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -699,7 +700,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     // The holder it waited for may have changed or dropped the relation: look again.
-    if cx.txn.catalog_moved_on()? {
+    if cx.txn.catalog_moved_on()? || store::moved_on(cx, oid)? {
         return Err(error::catalog_retry());
     }
     let Some((_, name, kind)) = snap.class_identity(shown) else {
@@ -769,23 +770,22 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         None
     };
     if v.analyze || v.process_main {
-        crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(oid, |s| {
-                let kept = (s.frozen_xid, s.freeze_limit);
-                *s = stats;
-                (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
-            })?;
-            d.clear_sticky_flags(oid)
+        store::store(cx, oid, |s| {
+            let kept = (s.frozen_xid, s.freeze_limit);
+            *s = stats;
+            (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
         })?;
+        // A change of the schema, and only then under its lock.
+        if cx.se.env.snapshot().relation(oid).is_some_and(|r| r.had_subclass || r.had_index || r.had_trigger) {
+            crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
+        }
     }
     if let Some(toast) = toast {
-        crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(toast.relation, |s| {
-                *s = toast;
-                if let Some(f) = frozen {
-                    (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
-                }
-            })
+        store::store(cx, toast.relation, |s| {
+            *s = toast;
+            if let Some(f) = frozen {
+                (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
+            }
         })?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {

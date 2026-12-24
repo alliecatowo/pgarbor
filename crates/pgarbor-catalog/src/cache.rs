@@ -30,6 +30,13 @@ pub const DEFAULT_CAPACITY: usize = 16;
 /// is the most recently used cached snapshot, which went through the same function.
 pub type Upgrade = fn(CatalogSnapshot, Option<&CatalogSnapshot>) -> Result<CatalogSnapshot>;
 
+/// The version of the schema and the stamp of the statistics.
+type Key = (CatalogVersion, u64);
+
+fn key_of(snap: &CatalogSnapshot) -> Key {
+    (snap.version(), snap.data().stats_stamp)
+}
+
 /// Thread-safe LRU of snapshots by version. Cheap to share behind an `Arc`.
 // CONTRACT
 #[derive(Debug)]
@@ -37,7 +44,7 @@ pub struct CatalogCache {
     capacity: usize,
     upgrade: Option<Upgrade>,
     /// Most recently used LAST.
-    entries: Mutex<Vec<(CatalogVersion, CatalogSnapshot)>>,
+    entries: Mutex<Vec<(Key, CatalogSnapshot)>>,
 }
 
 impl Default for CatalogCache {
@@ -60,7 +67,7 @@ impl CatalogCache {
     pub fn snapshot(&self, kv: &dyn KvRead) -> Result<CatalogSnapshot> {
         let version = persist::read_version(kv)?;
         if version != CatalogVersion::ZERO {
-            if let Some(s) = self.get(version) {
+            if let Some(s) = self.find((version, persist::stats::read_stats_stamp(kv)?)) {
                 return Ok(s);
             }
         }
@@ -75,10 +82,18 @@ impl CatalogCache {
         Ok(snap)
     }
 
-    /// Cached snapshot for `version` (marks it most recently used).
+    /// Cached snapshot for `version` with the newest statistics seen (marks it most recently used).
     pub fn get(&self, version: CatalogVersion) -> Option<CatalogSnapshot> {
+        let found = {
+            let e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
+            e.iter().rev().find(|((v, _), _)| *v == version).map(|(key, _)| *key)
+        };
+        self.find(found?)
+    }
+
+    fn find(&self, key: Key) -> Option<CatalogSnapshot> {
         let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        let pos = e.iter().position(|(v, _)| *v == version)?;
+        let pos = e.iter().position(|(k, _)| *k == key)?;
         let item = e.remove(pos);
         let snap = item.1.clone();
         e.push(item);
@@ -88,13 +103,13 @@ impl CatalogCache {
     /// Insert (or refresh) a snapshot, evicting the least recently used when full. Used by
     /// `CatalogTxn` consumers that already hold a freshly built snapshot after DDL commit.
     pub fn insert(&self, snap: CatalogSnapshot) {
-        let v = snap.version();
-        if v == CatalogVersion::ZERO {
+        let key = key_of(&snap);
+        if key.0 == CatalogVersion::ZERO {
             return;
         }
         let mut e = self.entries.lock().unwrap_or_else(|p| p.into_inner());
-        e.retain(|(ev, _)| *ev != v);
-        e.push((v, snap));
+        e.retain(|(k, _)| *k != key);
+        e.push((key, snap));
         while e.len() > self.capacity {
             e.remove(0);
         }

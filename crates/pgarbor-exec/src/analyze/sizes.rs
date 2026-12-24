@@ -127,7 +127,7 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
     if new == old {
         return Ok(());
     }
-    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(table, |s| *s = new)).map(|_| ())
+    super::store::store(cx, table, |s| *s = new)
 }
 
 /// Indexes of `table` were built. The table's own estimates are written too, unless autovacuum leaves
@@ -202,7 +202,7 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
 }
 
 /// TRUNCATE is about to give `tables` and their indexes new storage. A table with neither recorded
-/// sizes nor indexes has nothing to forget, and does not take the catalog lock.
+/// sizes nor indexes has nothing to forget, and is left alone.
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {

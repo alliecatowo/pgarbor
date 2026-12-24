@@ -190,6 +190,7 @@ pub fn load_data(kv: &dyn KvRead) -> Result<CatalogData> {
             }
         }
     }
+    data.stats_stamp = super::stats::read_stats_stamp(kv)?;
     Ok(data)
 }
 

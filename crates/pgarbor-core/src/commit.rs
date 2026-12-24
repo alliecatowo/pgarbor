@@ -259,6 +259,11 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
         }
     }
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+    // Readers find changed statistics by their stamp; the commit number is one no other writer has.
+    if local.keys().any(|key| pgarbor_common::stats_keys::is_stats_row_key(key)) {
+        let stamp = w.commit_seq().0.to_be_bytes().to_vec();
+        local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+    }
     let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
     let new_root = w.apply(old_root, &local)?;

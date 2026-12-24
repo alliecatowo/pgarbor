@@ -14,6 +14,7 @@ pub mod relstats;
 pub mod rowver;
 pub mod serverstats;
 pub mod shared_keys;
+pub mod stats_keys;
 pub mod stack;
 pub mod xid_horizon;
 

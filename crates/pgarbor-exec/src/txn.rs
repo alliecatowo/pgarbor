@@ -1594,6 +1594,11 @@ impl<'a> ExecCatalogStore<'a> {
 
 impl KvRead for ExecCatalogStore<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // ANALYZE writes statistics without the lock of the schema: the row can be newer than the snapshot.
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let at = std::ops::Bound::Included(key);
+            return Ok(self.txn.latest_scan_vec(at, at, 1)?.pop().map(|(_, value)| value));
+        }
         self.txn.get(key)
     }
     fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -1617,6 +1622,11 @@ fn class_name(object: &CatalogObject) -> Option<(&str, Oid)> {
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.before_write(key)?;
+        // Whoever writes statistics holds the lock of the table; the row itself is not locked, so one that
+        // changed since the snapshot is no serialization failure.
+        if pgarbor_common::stats_keys::is_stats_key(key) {
+            return self.txn.put_fresh(key, value);
+        }
         // The record of a relation is its `pg_class` row: a change that leaves its OID, name and schema,
         // the columns of the unique indexes, does not wait for FOR KEY SHARE (PG `heap_update`).
         match pgarbor_catalog::persist::keys::decode_key(key) {
@@ -1635,6 +1645,11 @@ impl KvWrite for ExecCatalogStore<'_> {
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.before_write(key)?;
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let existed = self.get(key)?.is_some();
+            self.txn.delete_fresh(key)?;
+            return Ok(existed);
+        }
         self.txn.delete(key)
     }
 }

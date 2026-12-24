@@ -418,7 +418,8 @@ impl CatalogTxn<'_> {
 
     /// Change the stored statistics of `relation`, creating the row when there is none.
     pub fn update_stats(&mut self, relation: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-        let old = self.data().stats.get(&relation).cloned();
+        // The row as it is now: ANALYZE writes it without the lock that keeps the schema still.
+        let old = self.latest_stats(relation)?;
         let mut new = old.as_deref().cloned().unwrap_or_else(|| RelationStats::new(relation));
         f(&mut new);
         if old.as_deref() == Some(&new) {
@@ -427,9 +428,13 @@ impl CatalogTxn<'_> {
         self.put(CatalogObject::Stats(Arc::new(new)))
     }
 
+    fn latest_stats(&self, relation: Oid) -> Result<Option<Arc<RelationStats>>> {
+        self.stored_stats(relation)
+    }
+
     /// Like [`Self::update_stats`], but does nothing for a relation without statistics.
     fn edit_stats(&mut self, relation: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-        if self.data().stats.contains_key(&relation) {
+        if self.latest_stats(relation)?.is_some() {
             self.update_stats(relation, f)?;
         }
         Ok(())
@@ -437,7 +442,7 @@ impl CatalogTxn<'_> {
 
     /// The relation is gone.
     pub(crate) fn forget_relation_stats(&mut self, relation: Oid) -> Result<()> {
-        if self.data().stats.contains_key(&relation) {
+        if self.latest_stats(relation)?.is_some() {
             self.remove(ObjKind::Stats, relation)?;
         }
         Ok(())
