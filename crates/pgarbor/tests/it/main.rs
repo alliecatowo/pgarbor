@@ -5,6 +5,7 @@ mod support;
 
 mod after_trigger_role;
 mod concurrent_index_build;
+mod constraints_beside_writers;
 mod key_share_locks;
 mod restarted_statements;
 mod enum_new_value;

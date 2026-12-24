@@ -14,6 +14,12 @@ pub fn exec_policy(cx: &mut ExecContext, p: &PolicyStmt) -> Result<ExecResult> {
         PolicyStmt::Alter { .. } | PolicyStmt::Rename { .. } => "ALTER POLICY",
         PolicyStmt::Drop { .. } => "DROP POLICY",
     };
+    // PG `CreatePolicy`, `AlterPolicy`, `rename_policy`: writers of the table wait, and obey it afterwards.
+    let table = match p {
+        PolicyStmt::Create(spec) => spec.table,
+        PolicyStmt::Alter { table, .. } | PolicyStmt::Rename { table, .. } | PolicyStmt::Drop { table, .. } => *table,
+    };
+    crate::rel_locks::lock_relation(cx, table, pgarbor_core::locks::LockMode::AccessExclusive)?;
     run_ddl(cx, |ddl| match p {
         PolicyStmt::Create(spec) => ddl.create_policy(spec),
         PolicyStmt::Alter { table, name, changes } => ddl.alter_policy(*table, name, changes),
