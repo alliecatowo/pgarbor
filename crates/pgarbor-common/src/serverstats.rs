@@ -64,6 +64,8 @@ struct State {
     databases: HashMap<StatScope, DbStats>,
     /// Per backend: what it did, and up to when the time of its session is counted.
     backends: HashMap<i32, (IoCounts, i64)>,
+    /// When the statistics of a subscription were last reset.
+    subscription_resets: HashMap<(StatScope, u32), i64>,
 }
 
 /// Part of [`crate::relstats::StatsStore`].
@@ -127,6 +129,16 @@ impl ServerStats {
             *db = DbStats::default();
         }
         db.stats_reset = Some(now);
+    }
+
+    /// `pg_stat_reset_subscription_stats` for one subscription.
+    pub fn reset_subscription(&self, scope: StatScope, subscription: u32) {
+        let now = crate::relstats::now_us();
+        self.lock().subscription_resets.insert((scope, subscription), now);
+    }
+
+    pub fn subscription_reset(&self, scope: StatScope, subscription: u32) -> Option<i64> {
+        self.lock().subscription_resets.get(&(scope, subscription)).copied()
     }
 
     pub fn session_started(&self, scope: StatScope, pid: i32) {
