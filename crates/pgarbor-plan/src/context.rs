@@ -210,6 +210,8 @@ pub struct PlannerState<'a> {
     /// Range table names of EVERY query level seen so far, indexed by level id (never popped):
     /// (alias, column names by attnum-1). Registered by `build::build_query` via [`PlannerState::enter_level`].
     pub range_names: Vec<Vec<(String, Vec<String>)>>,
+    /// The table behind a range entry, by `(level, rt_index)`: EXPLAIN reads the collation of its columns.
+    pub(crate) range_tables: std::collections::HashMap<(u32, u32), Oid>,
     /// Parent query level for resolving correlated references across derived-table boundaries.
     pub level_parents: Vec<Option<u32>>,
     /// Levels of set operations. The binder opens no scope for them: an arm's `levels_up` count skips
@@ -291,6 +293,7 @@ impl<'a> PlannerState<'a> {
             dep_types: Vec::new(),
             dep_functions: Vec::new(),
             range_names: Vec::new(),
+            range_tables: Default::default(),
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),

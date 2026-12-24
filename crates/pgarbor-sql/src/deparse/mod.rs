@@ -20,6 +20,7 @@ use pgarbor_types::{IoConfig, TypeEnv};
 
 use crate::ir::{ColumnRef, OuterRef};
 
+mod assign;
 pub mod expr;
 pub(crate) mod join_alias;
 mod sql_syntax;

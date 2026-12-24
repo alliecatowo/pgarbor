@@ -519,7 +519,18 @@ fn bind_objectagg(
         if strict { "_strict" } else { "" }
     );
     let json = JsonAgg { object: true, absent_on_null: strict, unique_keys: unique, returning: ty };
-    let bound = bind_json_aggregate(b, f, &name, vec![unnamed(k), unnamed(v)], rest, json, ec)?;
+    let mut bound = bind_json_aggregate(b, f, &name, vec![unnamed(k), unnamed(v)], rest, json, ec)?;
+    // PG leaves an untyped literal as the key as it is, as in `JSON_OBJECT`.
+    if matches!(k, sqlparser::ast::Expr::Value(literal) if matches!(literal.value, sqlparser::ast::Value::SingleQuotedString(_))) {
+        let key = match &mut bound.kind {
+            ExprKind::Aggref(a) => a.args.first_mut(),
+            ExprKind::WindowFunc(w) => w.args.first_mut(),
+            _ => None,
+        };
+        if let Some(key) = key.filter(|key| key.ty.oid == oids::TEXT) {
+            key.ty = TypeId::of(oids::UNKNOWN);
+        }
+    }
     super::expr_sqljson::cast_ctor_result(b, bound, ty)
 }
 

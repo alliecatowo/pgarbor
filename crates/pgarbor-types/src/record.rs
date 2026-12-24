@@ -453,6 +453,12 @@ fn rec_type(ctx: &FuncCtx) -> TypeId {
     }
 }
 
+/// A side holds a column of type unknown, which no other column type matches, so the columns are
+/// compared by their types even when the other side names a composite type.
+fn either_has_unknown(ctx: &FuncCtx) -> bool {
+    anon_record::has_unknown(ctx.env, ctx.arg_type(0)) || anon_record::has_unknown(ctx.env, ctx.arg_type(1))
+}
+
 fn column_count_error() -> PgError {
     PgError::new(SqlState::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns")
 }
@@ -589,7 +595,7 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
         return Ok(order == Ordering::Equal);
     }
     let ty = rec_type(ctx);
-    if ty.oid != oids::RECORD && !differing_types(ctx) {
+    if ty.oid != oids::RECORD && !differing_types(ctx) && !either_has_unknown(ctx) {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
@@ -632,7 +638,9 @@ fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     if let Some(order) = compare_uneven(ctx, a, b, false)? {
         return Ok(order);
     }
-    if !a.is_null() && !b.is_null() && (rec_type(ctx).oid == oids::RECORD || differing_types(ctx)) {
+    if !a.is_null() && !b.is_null()
+        && (rec_type(ctx).oid == oids::RECORD || differing_types(ctx) || either_has_unknown(ctx))
+    {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {
             return Ok(order);

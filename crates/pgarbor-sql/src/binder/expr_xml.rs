@@ -67,12 +67,6 @@ fn content(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u
     Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
 }
 
-/// An argument of any type, with its cursor position.
-fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
-    let arg = bind_arg(b, e, ec)?;
-    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
-}
-
 /// The XML name of a labelled value: the label, else the name of the column it references.
 fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
     if !label.is_empty() {

@@ -191,7 +191,12 @@ fn passing(b: &mut Binder, call: &Call, spec: &Jsonb, ec: ExprCtx) -> Result<Vec
     let mut out = Vec::new();
     for p in list(spec, "passing") {
         let arg = passing_value(b, call.expr(number(p, "arg"))?, ec)?;
-        let value = coerce::resolve_unknown_output(b, &arg)?;
+        let mut value = coerce::resolve_unknown_output(b, &arg)?;
+        // PG casts a `json` value to `jsonb` here, without writing the cast back into stored text.
+        if value.ty.oid == oids::JSON {
+            let value_arg = BoundArg::new(value, arg.pos);
+            value = coerce::coerce_strict(b, &value_arg, TypeId::of(oids::JSONB), CastContext::Explicit, CoercionForm::Implicit)?;
+        }
         out.push((text(p, "name").ok_or_else(broken)?.to_string(), value));
     }
     Ok(out)

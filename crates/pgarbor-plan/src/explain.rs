@@ -473,6 +473,12 @@ impl ColumnNamer for PropNamer<'_, '_> {
         let (alias, _) = self.base.ranges.get((col.rt_index as usize).checked_sub(1)?)?;
         let alias = quote_identifier(alias).ok()?;
         if col.attnum == 0 {
+            // PG pulls a FROM (VALUES ...) up into the query, which turns its whole row into a row of its columns.
+            let (name, columns) = self.base.ranges.get((col.rt_index as usize) - 1)?;
+            if name == "*VALUES*" {
+                let fields: Vec<String> = (1i16..).zip(columns).map(|(attnum, _)| self.base.column(&ColumnRef { attnum, ..*col })).collect::<Option<_>>()?;
+                return Some(format!("ROW({})", fields.join(", ")));
+            }
             return Some(format!("{alias}.*"));
         }
         let system = match col.attnum {
@@ -666,6 +672,12 @@ fn encloses_whole(text: &str) -> bool {
     false
 }
 
+fn column_collation(st: &PlannerState<'_>, level: u32, rt_index: u32, attnum: i16) -> u32 {
+    let relation = st.range_tables.get(&(level, rt_index)).and_then(|oid| st.ctx.env.snapshot().relation(*oid));
+    let column = usize::try_from(attnum).ok().and_then(|n| relation?.columns.get(n.checked_sub(1)?));
+    column.map_or(0, |c| c.collation)
+}
+
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
 fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
@@ -673,6 +685,11 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
     let (base, written) = match &k.expr.kind {
         ExprKind::Collate(c) => (&c.arg, c.collation),
         _ => (&k.expr, k.expr.collation),
+    };
+    // A column expression does not carry the collation of its column.
+    let written = match &base.kind {
+        ExprKind::Column(c) if written == 0 && c.levels_up == 0 => column_collation(st, sc.level, c.rt_index, c.attnum),
+        _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
     let mut text = key_text(st, base, sc)?;
@@ -908,7 +925,9 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    st.range_names.iter().map(|names| names.len()).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
+    // PG's range table holds a FROM (VALUES ...) twice: as a subquery and as the values inside it.
+    let entries = |names: &[(String, Vec<String>)]| names.iter().map(|(name, _)| if name == "*VALUES*" { 2 } else { 1 }).sum::<usize>();
+    st.range_names.iter().map(|names| entries(names)).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
 }
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
@@ -1322,6 +1341,12 @@ fn both_texts(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>, windows: &[(B
     Ok((bare, render_with_windows(st, e, Scope { qualify: true, ..sc }, windows.to_vec())?))
 }
 
+fn is_values(st: &PlannerState<'_>, level: u32, rt_index: u32) -> bool {
+    let names = st.range_names.get(level as usize);
+    let entry = names.zip((rt_index as usize).checked_sub(1)).and_then(|(names, at)| names.get(at));
+    entry.is_some_and(|(name, _)| name == "*VALUES*")
+}
+
 /// Those of the values `vars` that are more than a column, and how a node above calls them: as the inputs `below` do, or
 /// as they are computed in `scope`. `computed` tells whether this node computes a column of a sub-select without a node.
 fn values_of(
@@ -1342,6 +1367,7 @@ fn values_of(
         }
         let (bare, qualified) = match &v.kind {
             ExprKind::Const(_) => continue,
+            ExprKind::Column(c) if c.attnum == 0 && is_values(st, level, c.rt_index) => both_texts(st, v, scope, windows)?,
             ExprKind::Column(c) => match scan_term(st, level, c) {
                 Some(term) if !term.simple && computed(v) => (term.bare.clone(), term.qualified.clone()),
                 _ => continue,
@@ -1368,6 +1394,35 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
+/// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
+/// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
+fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if !is_plain_scan(child) {
+        return None;
+    }
+    let rowid = child.vars.get(slot? as usize)?.clone();
+    let mut exprs = match op {
+        ModifyOp::Delete => Vec::new(),
+        ModifyOp::Update => {
+            let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
+            sorted.sort_by_key(|(attnum, _)| *attnum);
+            sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
+        }
+        ModifyOp::Insert | ModifyOp::Merge => return None,
+    };
+    exprs.push(rowid);
+    Some((exprs, terms_level(child)))
+}
+
+/// A table scan, possibly under filters: its output is the table row.
+fn is_plain_scan(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => true,
+        NodeKind::Filter(f) => is_plain_scan(&f.input),
+        _ => false,
+    }
+}
+
 /// Annotate a shown node: its children (the inner side of a nested loop runs with the rendered `inner_params` pushed),
 /// then the names of the sub-selects folded into it, then its properties.
 fn ann_shown(
@@ -1383,6 +1438,10 @@ fn ann_shown(
         NodeKind::NestedLoop(n) => Some(n.inner_params.clone()),
         _ => None,
     };
+    let dml = match &node.kind {
+        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default())),
+        _ => None,
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1392,7 +1451,11 @@ fn ann_shown(
             let texts = render_all(st, params, scope)?;
             outer.push(texts);
         }
-        let given = ann(st, child, Pending::default(), outer, visited);
+        let mut child_pend = Pending::default();
+        if i == 0 {
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns)| dml_scan_output(*op, *slot, assigns, child));
+        }
+        let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
             outer.pop();
         }
@@ -1582,12 +1645,23 @@ fn node_props(
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
         }
         NodeKind::IndexScan(s) => {
+            // An Index Only Scan reads an indexed expression from the index, which PG shows as a column of the index
+            // that is not a `Var`: in parentheses.
+            let mut read = below.to_vec();
+            if s.index_only.is_some() {
+                let order_by = s.method.iter().flat_map(|m| &m.order_by);
+                for key in s.index_cond.iter().chain(order_by).filter_map(indexed_expression) {
+                    let (bare, qualified) = both_texts(st, key, sc_scan, &[])?;
+                    read.push(Known { level, expr: key.clone(), bare: format!("({bare})"), qualified: format!("({qualified})") });
+                }
+            }
+            let sc_cond = Scope { below: &read, ..sc_scan };
             if !s.index_cond.is_empty() {
-                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_scan)?;
+                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_cond)?;
                 props.push(prop_text("Index Cond", text));
             }
             if let Some(m) = s.method.as_ref().filter(|m| !m.order_by.is_empty()) {
-                let texts = m.order_by.iter().map(|e| render_one(st, e, sc_scan)).collect::<Result<Vec<_>>>()?;
+                let texts = m.order_by.iter().map(|e| render_one(st, e, sc_cond)).collect::<Result<Vec<_>>>()?;
                 props.push(prop_text("Order By", texts.join(", ")));
             }
             push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
@@ -1705,7 +1779,7 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(key_text(st, e, sc_keys)?);
+                    items.push(render_one(st, e, sc_keys)?);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -1735,7 +1809,8 @@ fn node_props(
                     }
                     if let ConflictPlanAction::DoUpdate { where_: Some(w), .. } = &cs.action {
                         let row = st.dml_rows.get(&sc_up.level).map(|r| r.conflict_row(&m.target)).unwrap_or_default();
-                        props.push(prop_text("Conflict Filter", render_one(st, &over_row(w, &row), sc_up)?));
+                        let read = crate::explain_rows::name_whole_rows(over_row(w, &row), row.len() / 2);
+                        props.push(prop_text("Conflict Filter", render_one(st, &read, sc_up)?));
                     }
                 }
             }
@@ -1744,6 +1819,12 @@ fn node_props(
         _ => push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?,
     }
     Ok(props)
+}
+
+/// The indexed expression an index condition or ordering operator compares, if it is not a plain column.
+fn indexed_expression(cond: &BoundExpr) -> Option<&BoundExpr> {
+    let ExprKind::Op(op) = &cond.kind else { return None };
+    op.args.first().filter(|key| matches!(key.kind, ExprKind::FuncCall(_) | ExprKind::Op(_)))
 }
 
 /// Annotate a whole finished (but not yet finalized) plan: root, every `SubPlanDef::plan`, every CTE body.

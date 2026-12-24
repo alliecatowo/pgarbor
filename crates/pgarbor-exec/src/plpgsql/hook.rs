@@ -182,7 +182,11 @@ impl VarHook {
                     let v = &vars[*i];
                     (v.value.clone(), v.ty)
                 }
-                VarRef::Field(i, f) => field_of(&vars[*i], f)?,
+                // A field that kept its literal unknown (`r := row('a')`) is read as text.
+                VarRef::Field(i, f) => match field_of(&vars[*i], f)? {
+                    (value, ty) if ty.oid == pgarbor_types::oids::UNKNOWN => (value, TypeId::TEXT),
+                    other => other,
+                },
             }
         };
         // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
