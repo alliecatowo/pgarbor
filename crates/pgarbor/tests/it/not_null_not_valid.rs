@@ -44,3 +44,18 @@ fn a_partitioned_table_answers_null_tests_from_its_own_constraint() {
         assert_eq!(crate::support::seen(&mut s, sql), rows, "{sql}");
     }
 }
+
+#[test]
+fn on_conflict_reads_a_constant_array_to_prove_an_index_predicate() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(&mut s, "create table oca (a int, b int)");
+    crate::support::execute(&mut s, "create unique index on oca (a) where b > 0");
+    for predicate in ["b in (1, null)", "b = any('{1,2}')", "b = any('{}'::int[])"] {
+        crate::support::execute(&mut s, &format!("insert into oca values (1, 1) on conflict (a) where {predicate} do nothing"));
+    }
+    assert_eq!(
+        crate::support::seen(&mut s, "insert into oca values (1, 1) on conflict (a) where b in (1, -1) do nothing"),
+        "42P10 there is no unique or exclusion constraint matching the ON CONFLICT specification"
+    );
+}
