@@ -54,7 +54,7 @@ use sqlparser::ast::{
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
-use super::coerce::coerce_assignment;
+use super::coerce::{coerce_assignment, record_to_composite_error};
 use super::insert_target;
 use super::values::Indirect;
 use super::context::{Binder, BoundArg, ExprCtx};
@@ -610,6 +610,13 @@ pub(super) fn bind_subquery_source(
         let Some(ty) = bq.output.get(n).map(|out| out.ty) else { continue };
         if ty.oid == col.ty.oid && (col.ty.typmod == -1 || ty.typmod == col.ty.typmod) {
             continue;
+        }
+        // The sub-select's column is a record by the time it is assigned, however it is written.
+        if let Some(output) = bq.output.get(n) {
+            let value = BoundArg { expr: BoundExpr::null(output.ty), pos };
+            if let Some(error) = record_to_composite_error(b, &value, col.ty) {
+                return Err(error);
+            }
         }
         let unsupported = || diag::unsupported_construct("type coercion of a multiple-column UPDATE sub-SELECT", pos);
         let plain = bq.order_by.is_empty();

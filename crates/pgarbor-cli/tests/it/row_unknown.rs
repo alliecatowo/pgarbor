@@ -41,3 +41,21 @@ fn a_cast_to_record_keeps_the_unknown_fields() {
     assert_eq!(c.rows("main", "SELECT ROW(1)::record = ROW(1)"), json!([[true]]));
     assert_eq!(c.rows("main", "SELECT ROW('a')::record IS NOT DISTINCT FROM ROW('a')::record"), json!([[true]]));
 }
+
+#[test]
+fn a_record_that_is_not_a_written_row_cannot_become_a_composite() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TYPE cp AS (a int, b text); CREATE TABLE t (c cp, id int)"));
+    for failing in [
+        "INSERT INTO t SELECT ROW('7', 'w')",
+        "INSERT INTO t (c) VALUES ((SELECT ROW('7', 'w')))",
+        "UPDATE t SET c = s.r FROM (SELECT ROW(1, 'a') r) s",
+        "UPDATE t SET (c, id) = (SELECT ROW(1, 'a'), 1)",
+        "MERGE INTO t USING (VALUES (1, ROW('3', 'm'))) s (k, r) ON t.id = s.k WHEN NOT MATCHED THEN INSERT VALUES (s.r, 1)",
+    ] {
+        let output = c.sql("main", failing);
+        let said = format!("{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        assert!(said.contains("cannot cast type record to cp") && said.contains("42846"), "{failing}: {said}");
+    }
+}
