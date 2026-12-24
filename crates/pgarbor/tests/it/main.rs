@@ -73,6 +73,7 @@ mod create_table_like;
 mod ctid;
 mod cte_scope_contract;
 mod explain_json_table;
+mod array_in_element_type;
 mod from_pseudo_function;
 mod record_field_frames;
 mod dml_privileges;

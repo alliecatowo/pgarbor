@@ -146,6 +146,10 @@ fn array_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         _ => -1,
     };
     let env = ctx.io_ctx().env;
+    // PG reads the element type's catalog row first (get_type_io_data): a missing one is an internal error.
+    if env.type_info(*elem).is_none() {
+        return Err(PgError::internal(format!("cache lookup failed for type {elem}")));
+    }
     let array = crate::registry::array_type_of(env, *elem).ok_or_else(|| {
         let shown = crate::names::format_type(env, *elem, -1).unwrap_or_default();
         PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not find array type for data type {shown}"))
