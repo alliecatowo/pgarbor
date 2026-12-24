@@ -944,10 +944,12 @@ mod tests {
 
     #[test]
     fn posix_rule_strings_read_their_capitals() {
-        // `M3.2.0` is the second-Sunday-in-March rule only as written: PG's `tzparse` reads the capital M.
+        // PostgreSQL 18.6 accepts the rule markers in either case: `timezone` and `AT TIME ZONE` give
+        // 2024-07-01 12:00 UTC as 05:00 for PST8PDT, M3.2.0, M11.1.0 and for the lowercase spelling.
         let written = "PST8PDT,M3.2.0,M11.1.0";
         assert_eq!(lookup_zone(written).expect("lookup"), Ok(ZoneSpec::Region(written.to_string())));
-        assert!(lookup_zone(&written.to_ascii_lowercase()).expect("lookup").is_err());
+        let lower = written.to_ascii_lowercase();
+        assert_eq!(lookup_zone(&lower).expect("lookup"), Ok(ZoneSpec::Region(lower.clone())));
     }
 
     #[test]
