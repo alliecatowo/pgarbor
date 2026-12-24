@@ -744,7 +744,7 @@ fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) 
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: false })), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -1078,12 +1078,17 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) ->
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
     }
+    let gate = crate::gating::is_gate(&predicate);
     let rows = child.est.rows * cost::selectivity(&predicate)?;
-    let est = cost::cost_node("filter", rows, child.est.width, &[child.est])?;
+    // PG `create_gating_plan`: a condition asked once costs no more than the plan below it.
+    let est = match gate {
+        true => Estimate { rows: rows.round_ties_even().max(1.0), ..child.est },
+        false => cost::cost_node("filter", rows, child.est.width, &[child.est])?,
+    };
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
-    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate})), out);
+    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate, gate })), out);
     node.vars = vars;
     node.ordering = ordering;
     node.est = est;

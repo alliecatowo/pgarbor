@@ -175,10 +175,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
     let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
+    let mut gates = Vec::new();
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
         let quals = simplify::simplify_quals(st, simplify::split_conjuncts(where_expr.clone()))?;
+        let (once, quals): (Vec<_>, Vec<_>) = quals.into_iter().partition(crate::gating::is_gate);
+        gates = once;
         if !quals.is_empty() {
             plan = pushdown::push_down_quals(st, plan, quals)?;
         }
@@ -192,6 +195,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;
     let outside = extras.columns.get(..extras.outside_conditions).unwrap_or_default();
     crate::join_removal::remove_useless_joins(st, &mut plan, outside)?;
+    plan = crate::gating::gated(plan, gates);
     // ORDER BY sorts below LockRows, so SKIP LOCKED skips held rows before LIMIT counts them.
     // Locking clauses sit above the FROM/WHERE tree. The binder rejects them together with
     // aggregation, windows, DISTINCT and set operations, so the target list is the only thing above.

@@ -910,6 +910,9 @@ pub struct WorkTableScan {
 pub struct FilterNode {
     pub input: PlanNode,
     pub predicate: BoundExpr,
+    /// The predicate reads no row of its level: it is evaluated once, before the input is read, and EXPLAIN shows a
+    /// `Result` with a `One-Time Filter` (PG gating `Result`).
+    pub gate: bool,
 }
 
 /// Projection: output row = `exprs` evaluated over the input row.
