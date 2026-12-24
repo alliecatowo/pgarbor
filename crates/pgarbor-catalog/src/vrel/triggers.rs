@@ -1,5 +1,5 @@
 //! `pg_trigger`. PGArbor enforces foreign keys without trigger objects; the rows PostgreSQL has for
-//! them are made from the `pg_constraint` rows.
+//! them, and for deferrable unique constraints, are made from the `pg_constraint` rows.
 use crate::vrel::rowbuild::opt_expr;
 use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
@@ -114,6 +114,34 @@ fn ri_rows(ctx: &ScanContext, req: &ScanRequest, schema: &'static SystemRel) -> 
                 .set("tgargs", Datum::Bytea(Vec::new()));
             out.push(row.finish()?);
         }
+    }
+    let deferrable = |c: &&Constraint| {
+        matches!(c.kind, ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion) && c.deferrable
+    };
+    for c in snap.data().constraints.values().filter(deferrable) {
+        let oid = c.trigger_oid(0);
+        if !(keep_oid(req, 0, oid) && keep_oid(req, 1, c.table)) {
+            continue;
+        }
+        // PG gives the trigger of a partition no `tgparentid`. `unique_key_recheck`, AFTER INSERT OR UPDATE FOR EACH ROW.
+        let mut row = RowBuilder::new(schema);
+        row.set("oid", d::oid(oid))
+            .set("tgrelid", d::oid(c.table))
+            .set("tgparentid", d::oid(0))
+            .set("tgname", d::name(&c.trigger_name(0)))
+            .set("tgfoid", d::oid(1250))
+            .set("tgtype", d::int2(1 | 4 | 16))
+            .set("tgenabled", d::char_(b'O'))
+            .set("tgisinternal", d::bool_(true))
+            .set("tgconstrrelid", d::oid(0))
+            .set("tgconstrindid", d::oid(c.index))
+            .set("tgconstraint", d::oid(c.oid))
+            .set("tgdeferrable", d::bool_(true))
+            .set("tginitdeferred", d::bool_(c.initially_deferred))
+            .set("tgnargs", d::int2(0))
+            .set("tgattr", d::int2vector(&[]))
+            .set("tgargs", Datum::Bytea(Vec::new()));
+        out.push(row.finish()?);
     }
     Ok(out)
 }
