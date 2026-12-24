@@ -36,6 +36,8 @@ pub(crate) struct Path<'c> {
     total: f64,
     /// Share of the rows of the table it finds.
     selectivity: f64,
+    /// What PG has as the total cost of the path: of one search, that of reading its rows through the index.
+    scan: f64,
 }
 
 enum Tree<'c> {
@@ -66,13 +68,15 @@ impl<'c> Path<'c> {
         }
         let m = c.m.unwrap_or_else(|| IndexMatch::whole(c.idx, &[]));
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, Some(&m));
+        let scan = scan_cost::index_scan(rel, &search, [], c.only.is_some()).total;
         let tree = Tree::Btree { idx: c.idx, predicate: c.predicate, m: Box::new(m) };
-        Some(Path { tree, total: search.cost.total, selectivity: search.selectivity })
+        Some(Path { tree, total: search.cost.total, selectivity: search.selectivity, scan })
     }
 
     fn of_other_method(rel: &RelEstimate, s: Searched<'c>) -> Path<'c> {
         let search = scan_cost::method_search(rel, s.index, &s.predicate, &s.conds, 0);
-        Path { tree: Tree::Other(Box::new(s)), total: search.cost.total, selectivity: search.selectivity }
+        let scan = scan_cost::index_scan(rel, &search, [], false).total;
+        Path { tree: Tree::Other(Box::new(s)), total: search.cost.total, selectivity: search.selectivity, scan }
     }
 
     fn all_of(rel: &RelEstimate, mut paths: Vec<Path<'c>>) -> Option<Path<'c>> {
@@ -80,14 +84,15 @@ impl<'c> Path<'c> {
             return paths.pop();
         }
         let (total, selectivity) = and_cost(rel, paths.iter());
-        Some(Path { tree: Tree::And(paths), total, selectivity })
+        Some(Path { tree: Tree::And(paths), total, selectivity, scan: total })
     }
 
     fn any_of(rel: &RelEstimate, paths: Vec<Path<'c>>) -> Path<'c> {
         let searches: f64 = paths.iter().map(|p| p.cost(rel)).sum();
         let combined = paths.iter().skip(1).filter(|p| matches!(p.tree, Tree::And(_) | Tree::Or(_))).count();
         let selectivity = paths.iter().map(|p| p.selectivity).sum::<f64>().min(1.0);
-        Path { tree: Tree::Or(paths), total: searches + combined as f64 * COMBINE_COST, selectivity }
+        let total = searches + combined as f64 * COMBINE_COST;
+        Path { tree: Tree::Or(paths), total, selectivity, scan: total }
     }
 
     fn rows(&self, rel: &RelEstimate) -> f64 {
@@ -328,9 +333,9 @@ impl Look<'_> {
             let Some(path) = self.arm_path(st, member.clone(), others, true)? else { return Ok(joint.into_iter().collect()) };
             split.push(path);
         }
-        let apart: f64 = split.iter().map(|p| p.total).sum();
+        let apart: f64 = split.iter().map(|p| p.scan).sum();
         Ok(match joint {
-            Some(joint) if joint.total < apart => vec![joint],
+            Some(joint) if joint.scan < apart => vec![joint],
             _ => split,
         })
     }
@@ -343,16 +348,18 @@ impl Look<'_> {
         // The arm itself may be evaluated before the policies, as the whole OR may.
         let arm_scan = LogicalScan { quals, ..self.scan.clone() };
         let allowed = index::allowed(st.ctx.env, &arm_scan);
+        // A group of similar arms may be matched as the array comparison it becomes, which is none of the conditions.
+        let tells = |q: &BoundExpr| conds.contains(q) || (!nested && !others.contains(q));
         let mut paths = Vec::new();
         for c in index::candidates(st, &arm_scan, self.table, &Wanted::default())? {
             // The search has to tell this arm from the others.
-            let answers_arm = c.m.as_ref().is_some_and(|m| m.matched.iter().any(|q| conds.contains(&q.qual)));
+            let answers_arm = c.m.as_ref().is_some_and(|m| m.matched.iter().any(|q| tells(&q.qual)));
             if answers_arm || !c.predicate.iter().all(|p| implied(st.ctx.env, others, p)) {
                 paths.extend(Path::of_index(self.rel, c));
             }
         }
         for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars, None)? {
-            if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied(st.ctx.env, others, p)) {
+            if s.matched.iter().any(tells) || !s.predicate.iter().all(|p| implied(st.ctx.env, others, p)) {
                 paths.push(Path::of_other_method(self.rel, s));
             }
         }
