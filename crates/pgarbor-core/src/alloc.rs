@@ -23,7 +23,6 @@
 use crate::free_slots::FreeSlots;
 use crate::shared_keys::SHARED_DATABASE_OID;
 use crate::txn::Txn;
-use pgarbor_common::page::PageFill;
 use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, SqlState, FIRST_NORMAL_OID};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
@@ -58,8 +57,6 @@ pub(crate) struct RowCounters {
     saved: Option<u64>,
     /// Slots below `slot` that versions fill first.
     free: FreeSlots,
-    /// Fill of the page of the last slot.
-    fill: PageFill,
 }
 
 impl IdAllocator {
@@ -116,7 +113,6 @@ impl IdAllocator {
         if let Some(c) = self.tables().get_mut(table) {
             c.slot = slot;
             c.saved = None;
-            c.fill = PageFill::default();
             c.free = FreeSlots::default();
         }
         self.installed().insert(*table, id).unwrap_or(0)
@@ -150,12 +146,11 @@ impl IdAllocator {
                     Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
                 };
                 let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, free: FreeSlots::default(), fill: PageFill::default() })
+                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, free: FreeSlots::default() })
             }
         };
         c.rowid = c.rowid.max(rowid);
         c.slot = c.slot.max(slot);
-        c.fill = PageFill::default();
         // Freed slots may be among those it took; they are found again by the next VACUUM.
         c.free = FreeSlots::default();
         Ok(())
@@ -187,63 +182,6 @@ pub fn next_rowids(txn: &Txn, relid: RelId, n: u64) -> Result<Range<u64>> {
 /// `rowids` row ids and `slots` slots, both consecutive, and whether the tree stores a slot counter
 /// for the table.
 pub(crate) fn next_rows(txn: &Txn, relid: RelId, rowids: u64, slots: u64) -> Result<(Range<u64>, Range<u64>, bool)> {
-    with_counters(txn, relid, |c| {
-        let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
-        let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
-        (c.rowid, c.slot) = (rowids.end, slots.end);
-        if !slots.is_empty() {
-            c.fill = PageFill::default();
-        }
-        Ok((rowids, slots, c.saved.is_some()))
-    })
-}
-
-/// Row ids and slots of new rows with tuples of `sizes` bytes, as `(row id, slot, out of place)`. The first
-/// `reused.len()` rows take those freed slots; the others are placed after all slots, on pages filled with
-/// `reserve` bytes left free, or, if the transaction gave the table new storage, on its pages. A row placed
-/// after all others takes its slot as row id where that is still free, so that block numbers agree between
-/// what reads slots and what reads row ids. Also whether the tree stores a slot counter for the table.
-pub(crate) fn place_rows(
-    txn: &Txn,
-    relid: RelId,
-    reused: &[u64],
-    sizes: &[u32],
-    reserve: u32,
-    mut storage: Option<(&mut u64, &mut PageFill)>,
-) -> Result<(Vec<(u64, u64, bool)>, bool)> {
-    with_counters(txn, relid, |c| {
-        let mut rows = Vec::with_capacity(sizes.len());
-        for (i, size) in sizes.iter().enumerate() {
-            let (slot, rowid, moved) = match (&mut storage, reused.get(i)) {
-                (_, Some(slot)) => (*slot, c.rowid, true),
-                (Some((next, fill)), None) => {
-                    let slot = fill.place(**next, *size, reserve);
-                    **next = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
-                    (slot, c.rowid, false)
-                }
-                (None, None) => {
-                    let slot = c.fill.place(c.slot, *size, reserve);
-                    c.slot = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
-                    (slot, c.rowid.max(slot), false)
-                }
-            };
-            c.rowid = rowid.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
-            rows.push((rowid, slot, moved));
-        }
-        Ok((rows, c.saved.is_some()))
-    })
-}
-
-/// The slot of one more version of an existing row, placed after all slots.
-pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
-    with_counters(txn, relid, |c| {
-        let slot = c.fill.place(c.slot, size, reserve);
-        c.slot = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
-        Ok(slot)
-    })
-}
-
-fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
     let engine = txn.engine();
     let key = (txn.branch(), txn.database(), relid);
     // The mutex is held while seeding so two sessions never seed the same counter twice.
@@ -258,10 +196,13 @@ fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters)
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
             let free = FreeSlots::load(&head.tree, relid)?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, free, fill: PageFill::default() })
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, free })
         }
     };
-    take(c)
+    let taken = |start: u64, n: u64| start.checked_add(n).map(|end| start..end).ok_or_else(|| exhausted_rowids(relid));
+    let (rowids, slots) = (taken(c.rowid, rowids)?, taken(c.slot, slots)?);
+    (c.rowid, c.slot) = (rowids.end, slots.end);
+    Ok((rowids, slots, c.saved.is_some()))
 }
 
 /// Up to `n` free slots of the table in `within`, the first ones.
@@ -452,7 +393,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default(), fill: PageFill::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);

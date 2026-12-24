@@ -233,8 +233,6 @@ pub struct TableDesc {
     pub renamed_labels: Option<Rc<RenamedLabels>>,
     /// The `toast_tuple_target` storage parameter.
     pub toast_target: Option<u16>,
-    /// Bytes the `fillfactor` storage parameter keeps free on each heap page.
-    pub fill_reserve: u32,
 }
 
 /// PG stores the OID of an enum label, so that a renamed one has its new name in every row at once. Rows here store
@@ -415,9 +413,6 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
         fks_in,
         renamed_labels: RenamedLabels::of(&se.env),
         toast_target: rel.options.iter().find_map(|o| o.strip_prefix("toast_tuple_target=")?.parse().ok()),
-        fill_reserve: pgarbor_common::page::reserve_of(
-            rel.options.iter().find_map(|o| o.strip_prefix("fillfactor=")?.parse().ok()).unwrap_or(100),
-        ),
     })
 }
 

@@ -729,7 +729,7 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         moved_away: i.runs()?,
         rekeyed: i.runs()?,
         storages: i
-            .many(|r| Ok((r.u32()?, NewStorage { id: r.u64()?, next: r.u64()?, fill: Default::default() })))?
+            .many(|r| Ok((r.u32()?, NewStorage { id: r.u64()?, next: r.u64()? })))?
             .into_iter()
             .collect(),
         moved: i.many(In::u32)?.into_iter().collect(),

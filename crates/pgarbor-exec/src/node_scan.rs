@@ -457,7 +457,7 @@ impl RowSource for SeqScanSource {
                 }
             };
             if let Some(sample) = &mut self.sample {
-                if !sample.keep(version.slot)? {
+                if !sample.keep(&row)? {
                     continue;
                 }
             }
@@ -573,10 +573,15 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
-        Some(spec) => Some(Sampler::new(spec)),
+        Some(spec) => {
+            let env = &b.cx.se.env;
+            let options = env.snapshot().relation(n.table.oid).map(|r| r.options.clone()).unwrap_or_default();
+            Some(Sampler::new(spec, &td, env, &options)?)
+        }
         None => None,
     };
-    let needed = needed_mask(&n.needed);
+    // Tuple sizes need every column.
+    let needed = if sample.is_some() { None } else { needed_mask(&n.needed) };
     Ok(Box::new(SeqScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),

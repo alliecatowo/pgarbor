@@ -265,6 +265,7 @@ struct BitmapHeapSource {
     /// The last page counted in `blocks`.
     block: Option<u64>,
     /// Rows a page of the table holds in PostgreSQL's layout, by the typical width of its columns.
+    rows_per_page: u64,
     counter: u32,
 }
 
@@ -327,7 +328,7 @@ impl BitmapHeapSource {
             let next = if self.finds_extra { ex.untracked(|ex| self.next_row(ex))? } else { self.next_row(ex)? };
             let Some((rowid, version, mut row, recheck)) = next else { return Ok(None) };
             self.last = Some(rowid);
-            let block = Some(version.slot.saturating_sub(1) / pgarbor_common::page::ROWS_PER_BLOCK);
+            let block = Some(version.slot.saturating_sub(1) / self.rows_per_page);
             if block != self.block {
                 self.block = block;
                 self.blocks += 1;
@@ -420,6 +421,8 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
+    let types = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty);
+    let rows_per_page = u64::from(pgarbor_types::physical::rows_per_page(&b.cx.se.env, types)).max(1);
     Ok(Box::new(BitmapHeapSource {
         last: None,
         source,
@@ -441,6 +444,7 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         reads: None,
         blocks: 0,
         block: None,
+        rows_per_page,
         counter: 0,
     }))
 }

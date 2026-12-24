@@ -31,7 +31,6 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::stats::index_pages;
 use pgarbor_catalog::model::{IndexMethod, Persistence};
-use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_common::{Oid, PgError, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -315,7 +314,8 @@ impl Update {
     }
 
     pub(crate) fn placement(&self) -> crate::rowstore::Placement {
-        crate::rowstore::Placement { heap_only: !self.entry }
+        let per_page = CAPACITY / (max_align(self.size) + LINE_POINTER);
+        crate::rowstore::Placement { per_page: per_page as u64, heap_only: !self.entry }
     }
 }
 
@@ -513,8 +513,6 @@ pub(crate) struct Survey {
     /// Pages of the former up to the last live chunk.
     toast_used: u32,
     found: Found,
-    /// Pages up to the last slot ever handed out.
-    high_water: u32,
 }
 
 /// Counts of a [`Survey`].
@@ -572,8 +570,6 @@ impl Survey {
             compact_toast: HeapLayout::new(100),
             toast_used: 0,
             found: Found::default(),
-            // A page that a rolled back insert filled stays part of the table.
-            high_water: cx.txn.rows_written(table)?.map_or(0, |w| pages_of(w.versions)),
         })
     }
 
@@ -751,12 +747,7 @@ impl Survey {
         let found = self.found;
         let old = self.map.as_ref().map(|m| m.toast).unwrap_or_default();
         Ok(HeapSpace {
-            // Once rows were updated, deleted or vacuumed, the space they left is taken again, which the
-            // records tell and the slots do not.
-            pages: match &self.map {
-                None if found.records == 0 => Pages::page(self.pages.used.len()).max(self.high_water),
-                _ => Pages::page(self.pages.used.len()),
-            },
+            pages: Pages::page(self.pages.used.len()),
             last_live: self.last_live,
             runs,
             referenced: self.referenced,
@@ -783,14 +774,8 @@ impl Survey {
             },
             found,
             map: self.map,
-            high_water: self.high_water,
         })
     }
-}
-
-/// Pages of a table whose last slot is `slot` (0 = none).
-fn pages_of(slot: u64) -> u32 {
-    slot.checked_sub(1).map_or(0, |index| u32::try_from(index / ROWS_PER_BLOCK + 1).unwrap_or(u32::MAX))
 }
 
 fn flag(pages: &mut Vec<bool>, page: u32) {
@@ -912,8 +897,6 @@ pub(crate) struct HeapSpace {
     compact_toast: ToastSpace,
     found: Found,
     map: Option<SpaceMap>,
-    /// Pages up to the last slot ever handed out.
-    high_water: u32,
 }
 
 impl HeapSpace {
@@ -1085,12 +1068,6 @@ impl HeapSpace {
             SpaceMap { toast, ..SpaceMap::default() }
         } else {
             SpaceMap { pages, horizon: self.horizon, runs: self.runs.clone(), toast }
-        };
-        // A map says that VACUUM has seen the table: the slots alone no longer tell its pages.
-        let map = if map == SpaceMap::default() && self.high_water > pages {
-            SpaceMap { pages, horizon: self.horizon, ..map }
-        } else {
-            map
         };
         let is_flagged = |pages: &[bool], page: usize| pages.get(page).copied().unwrap_or(false);
         let not_visible = |page: &usize| is_flagged(&self.recent, *page) || keep_entries && is_flagged(&self.referenced, *page);

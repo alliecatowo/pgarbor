@@ -126,11 +126,10 @@ impl ExecTxn for MemTxn {
         self.next_rowid.insert(relid, start + n);
         Ok(start..start + n)
     }
-    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
-        let n = sizes.len() as u64;
+    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
         let rowids = self.alloc_rowids(relid, n)?;
         let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
-        Ok(NewRows { rows: rowids.zip(slots).map(|(rowid, slot)| (rowid, slot, false)).collect() })
+        Ok(NewRows { rowids, reused: Vec::new(), slots })
     }
     fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {
         change(self.pending_lists.entry(index).or_default());

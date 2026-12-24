@@ -808,7 +808,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
 fn rewrite(cx: &mut ExecContext, oid: Oid) -> Result<()> {
     let prior = cx.txn.begin_latest_read()?;
     let mut rt = Runtime::default();
-    let done = crate::rowstore::renumber_rows(&mut Executor::new(&mut rt, cx), oid, None);
+    let done = crate::rowstore::renumber_rows(&mut Executor::new(&mut rt, cx), oid);
     if let Some(prior) = prior {
         cx.txn.end_latest_read(prior);
     }

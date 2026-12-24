@@ -44,7 +44,6 @@ mod heap_space;
 mod concurrent_index;
 mod index_unfinished;
 mod row_order;
-mod row_size;
 mod catalog_update;
 pub mod constraints;
 pub mod context;

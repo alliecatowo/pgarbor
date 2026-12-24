@@ -9,7 +9,6 @@ pub mod time;
 pub mod ids;
 pub mod kv;
 pub mod iocounts;
-pub mod page;
 pub mod relstats;
 pub mod rowver;
 pub mod serverstats;
