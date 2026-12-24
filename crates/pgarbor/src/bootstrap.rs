@@ -154,6 +154,10 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
             format!("database \"{}\" is not currently accepting connections", database.name),
         ));
     }
+    // PG InitPostgres: CONNECT on the database, which superusers and background processes skip.
+    if !internal && !role.superuser {
+        pgarbor_catalog::ddl::schema::check_database_connect(&snapshot, database.oid, role.oid).map_err(fatal)?;
+    }
 
     // Connection limits (PG counts existing backends; superusers are exempt).
     // PGArbor: a branch is its own server here, so only its sessions count.
