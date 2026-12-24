@@ -156,7 +156,9 @@ fn require_copy_privilege(b: &mut Binder, rel: &Relation, columns: &[Ident], is_
         return Ok(());
     }
     let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
-    let mut copied = rel.columns.iter().filter(|c| !c.dropped && (names.is_empty() || names.contains(&c.name))).peekable();
+    // Without a column list, COPY leaves the generated columns out (PG `CopyGetAttnums`).
+    let listed = |name: &String, generated: bool| if names.is_empty() { !generated } else { names.contains(name) };
+    let mut copied = rel.columns.iter().filter(|c| !c.dropped && listed(&c.name, c.generated.is_some())).peekable();
     let mut held = copied.peek().is_some();
     for column in copied {
         held = held

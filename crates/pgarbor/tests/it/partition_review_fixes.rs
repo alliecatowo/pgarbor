@@ -96,3 +96,13 @@ fn rule_names_fold_and_drop_routine_keeps_its_tag() {
     let out = s.simple_query("DROP ROUTINE IF EXISTS nope(nosuchtype)").expect("drop");
     assert_eq!(out[0].result, StatementResult::Command { tag: "DROP ROUTINE".to_string() });
 }
+
+#[test]
+fn copy_without_a_column_list_needs_no_privilege_on_generated_columns() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE ROLE writer; CREATE TABLE gc (a int, b int GENERATED ALWAYS AS (a + 1) STORED)");
+    ok(&mut s, "ALTER TABLE gc ENABLE ROW LEVEL SECURITY; GRANT INSERT (a) ON gc TO writer; SET ROLE writer");
+    let refused = "0A000 COPY FROM not supported with row-level security";
+    assert_eq!(run(&mut s, "COPY gc FROM STDIN"), Err(refused.to_string()));
+}
