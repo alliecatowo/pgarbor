@@ -52,6 +52,7 @@ pub mod cursors;
 pub mod ctas;
 pub mod ddl_alter;
 pub mod ddl_driver;
+pub mod ddl_order;
 pub mod ddl_drop;
 pub mod ddl_ext;
 pub mod ddl_followup;
