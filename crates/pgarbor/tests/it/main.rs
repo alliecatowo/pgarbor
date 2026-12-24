@@ -168,6 +168,7 @@ mod sql_view_defaults;
 mod case_collation;
 mod strings_collate;
 mod icu_collations;
+mod join_removal_collations;
 mod nondeterministic_match;
 mod ctas_no_data;
 mod plpgsql_call_targets;

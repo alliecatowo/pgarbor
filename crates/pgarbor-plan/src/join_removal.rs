@@ -7,7 +7,7 @@ use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RulePrivilege};
 
 use crate::context::PlannerState;
-use crate::join::is_unique_by;
+use crate::join::{collations_agree, is_unique_by, sort_key};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::plan::{JoinType, SetOpCmd, TableRef};
 use crate::narrow;
@@ -66,9 +66,14 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
             match &scan.source {
                 ScanSource::Table { table, is_virtual: false } if is_unique_by(st, other, &keys) => tables.push(table.clone()),
                 ScanSource::Subquery(query) => {
-                    let slot = |k: &BoundExpr| match &k.kind {
-                        ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok(),
-                        _ => None,
+                    let slot = |k: &BoundExpr| {
+                        let column = match &k.kind {
+                            ExprKind::Collate(c) => &c.arg,
+                            _ => k,
+                        };
+                        let ExprKind::Column(c) = &column.kind else { return None };
+                        let slot = usize::try_from(c.attnum - 1).ok()?;
+                        slot_collations(query, slot)?.into_iter().all(|u| collations_agree(st, u, k.collation)).then_some(slot)
                     };
                     let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
                     if !is_distinct_for(query, &slots) || !plain_reads(query, &mut tables) {
@@ -90,6 +95,18 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
     };
     *plan = removed;
     Ok(true)
+}
+
+/// The collations that the column at `slot` of the sub-query may be told apart by, `None` if they are not known.
+fn slot_collations(query: &LogicalPlan, slot: usize) -> Option<Vec<pgarbor_common::Oid>> {
+    match &query.node {
+        LogicalNode::Sort(s) => slot_collations(&s.input, slot),
+        LogicalNode::Limit(l) => slot_collations(&l.input, slot),
+        LogicalNode::Distinct(d) => slot_collations(&d.input, slot),
+        LogicalNode::SetOp(s) => Some([slot_collations(&s.left, slot)?, slot_collations(&s.right, slot)?].concat()),
+        LogicalNode::Project(p) => p.exprs.get(slot).map(|e| vec![e.collation]),
+        _ => None,
+    }
 }
 
 /// Whether no two rows of the sub-query have the same values in the columns at `slots` (PG `query_is_distinct_for`).
@@ -146,8 +163,8 @@ fn equated(q: &BoundExpr, rt: u32) -> Option<BoundExpr> {
     let column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt);
     let free = |e: &BoundExpr| !expr_relids(e).contains(&rt);
     match (column(a) && free(b), column(b) && free(a)) {
-        (true, _) => Some(a.clone()),
-        (_, true) => Some(b.clone()),
+        (true, _) => Some(sort_key(a, o.op.collation)),
+        (_, true) => Some(sort_key(b, o.op.collation)),
         _ => None,
     }
 }
