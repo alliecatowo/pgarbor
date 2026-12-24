@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::IndexMethod;
-use pgarbor_common::{PgError, Result, RowHeader};
+use pgarbor_common::{PgError, Result, RowHeader, SqlState};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{IndexProbe, IndexScan, MethodSearch};
 use pgarbor_sql::ir::BoundExpr;
@@ -194,6 +194,15 @@ impl MethodScanSource {
                 });
             }
             found.push((rowid, distances));
+        }
+        // PG `gist_circle_distance` and `gist_poly_distance` always set the recheck flag, so an index-only
+        // scan cannot return their distances (nodeIndexonlyscan.c).
+        let lossy_distance = one_page && self.index_desc()?.keys.first().is_some_and(|k| matches!(k.ty.oid, oids::CIRCLE | oids::POLYGON));
+        if self.only && lossy_distance && !found.is_empty() {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "lossy distance functions are not supported in index-only scans",
+            ));
         }
         let env = &ex.cx.se.env;
         let compare = |a: &[Datum], b: &[Datum]| -> Result<Ordering> {

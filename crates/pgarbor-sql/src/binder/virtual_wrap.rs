@@ -154,6 +154,7 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         if let Some(entry) = b.scope_mut()?.range_table.get_mut(index) {

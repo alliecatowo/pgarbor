@@ -1865,6 +1865,7 @@ impl<'e> Printer<'e> {
         let need_paren = !node.ctes.is_empty()
             || !node.order_by.is_empty()
             || node.limit.is_some()
+            || node.limit_all
             || node.offset.is_some()
             || !node.locking.is_empty()
             || matches!(node.body, QueryBody::SetOp(_));
@@ -1935,6 +1936,9 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(&t);
                 }
             }
+        } else if q.limit_all {
+            self.keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.buf.push_str("ALL");
         }
         if let Some(s) = sel {
             for lc in &q.locking {
@@ -2977,6 +2981,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         }
     }
@@ -3142,6 +3147,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         let text = deparse_viewdef(
