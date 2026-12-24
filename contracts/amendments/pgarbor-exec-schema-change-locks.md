@@ -38,7 +38,8 @@ draws from a sequence it wrote is not handed to the next attempt.
 | ALTER INDEX ... ATTACH PARTITION | ACCESS EXCLUSIVE on the child index | none on the child index |
 
 Known difference: PGArbor lets one transaction at a time change the catalog, so a schema change also waits for
-a transaction that has changed something else.
+a transaction that has changed something else. TRUNCATE of tables with no index and no recorded
+size does not wait: while another transaction has changed the catalog, the tables keep their `relfilenode`.
 
 Known difference: in a REPEATABLE READ or SERIALIZABLE transaction whose snapshot lacks committed rows, ALTER
 TABLE and CREATE INDEX that have to read them fail with 40001. PostgreSQL reads the latest rows.

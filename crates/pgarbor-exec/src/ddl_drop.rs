@@ -301,8 +301,15 @@ fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
     }
 
     // The new files are recorded in the catalog. Its lock is taken before anything is written, so that a
-    // statement that finds the catalog changed can start again.
-    cx.txn.lock_ddl()?;
+    // statement that finds the catalog changed can start again. Index entries and recorded sizes have to be
+    // forgotten there; a table with neither is emptied beside another transaction's schema change, as
+    // PostgreSQL does, and keeps its file node.
+    let record_files = if crate::analyze::sizes::kept_for_truncate(cx, &rels)? {
+        cx.txn.lock_ddl()?;
+        true
+    } else {
+        cx.txn.lock_ddl_if_free()?
+    };
     crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {
         crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
@@ -336,7 +343,9 @@ fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
         files.push(oid);
         files.extend(snap.indexes_of(oid).iter().map(|i| i.oid));
     }
-    crate::utility::new_filenodes(cx, files)?;
+    if record_files {
+        crate::utility::new_filenodes(cx, files)?;
+    }
     for &oid in &rels {
         let (_, subxact) = cx.txn.writer_id();
         if let Some(stats) = cx.txn.stats() {

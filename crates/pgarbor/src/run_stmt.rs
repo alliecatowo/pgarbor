@@ -452,6 +452,16 @@ impl Session {
             return Ok(result);
         }
 
+        // PG refuses a schema change in a read-only transaction before it asks whether the command may run
+        // inside a transaction block.
+        if matches!(statement, BoundStatement::CreateIndex(_) | BoundStatement::AlterTable(_)
+            | BoundStatement::Alter(_) | BoundStatement::Ext(_) | BoundStatement::CreateDatabase(_)
+            | BoundStatement::DropDatabase { .. } | BoundStatement::CreateTablespace(_)
+            | BoundStatement::DropTablespace { .. })
+        {
+            self.txn.as_ref().map_or(Ok(()), |t| t.check_writable(&statement.tag()))?;
+        }
+
         match &statement {
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {

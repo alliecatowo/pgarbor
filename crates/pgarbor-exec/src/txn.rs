@@ -494,6 +494,11 @@ pub trait ExecTxn: KvWrite {
     /// for a restart. False when another transaction holds the lock or has changed the catalog since the
     /// statement's snapshot. `shared_catalogs` takes their lock as well.
     fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool>;
+    /// [`ExecTxn::lock_ddl`] for a change that is left out when another transaction holds the lock: false
+    /// then, without waiting. A catalog that has changed restarts the statement as `lock_ddl` does.
+    fn lock_ddl_if_free(&mut self) -> Result<bool> {
+        self.lock_ddl().map(|()| true)
+    }
     /// Make the following [`ExecTxn::lock_ddl`] calls share the lock with other parallel DDL (or not).
     /// Returns the previous setting.
     fn set_parallel_ddl(&mut self, _on: bool) -> bool {
@@ -1372,6 +1377,18 @@ impl ExecTxn for TxnKv<'_> {
         self.txn().check_not_failed()?;
         let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
         lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
+    }
+
+    fn lock_ddl_if_free(&mut self) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        let written = self.txn().catalog_written_this_statement();
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        match self.txn_mut().lock_key(&pgarbor_catalog::ddl_lock_key(), mode, WaitPolicy::SkipLocked)? {
+            LockOutcome::Unchanged => Ok(true),
+            LockOutcome::Changed(_) if written => Ok(true),
+            LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
+            LockOutcome::NotAvailable => Ok(false),
+        }
     }
 
     fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool> {
