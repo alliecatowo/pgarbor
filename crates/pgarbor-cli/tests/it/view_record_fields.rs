@@ -20,3 +20,14 @@ fn a_field_is_found_through_sub_selects_and_with_queries() {
     assert_eq!(c.rows("main", "SELECT a FROM v"), json!([[2], [4]]));
     assert_eq!(c.rows("main", "SELECT (x).f2 FROM (SELECT ss.r AS x FROM (SELECT row(1,2) AS r) ss) t"), json!([[2]]));
 }
+
+#[test]
+fn an_expression_in_from_is_printed_as_a_function() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE VIEW v AS SELECT * FROM cast(1+2 AS int) i4, current_timestamp ct"));
+    assert_eq!(
+        c.rows("main", "SELECT pg_get_viewdef('v', true)"),
+        json!([[" SELECT i4.i4,\n    ct.ct\n   FROM CAST(1 + 2 AS integer) i4(i4),\n    CURRENT_TIMESTAMP ct(ct);"]])
+    );
+}

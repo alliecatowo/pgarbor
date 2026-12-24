@@ -147,7 +147,7 @@ use pgarbor_types::{IoConfig, TypeEnv, TypeId};
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
 use crate::binder::stored::record_casts;
-use crate::ir::{XmlOp, GroupingItem,
+use crate::ir::{CoercionForm, XmlOp, GroupingItem,
     BoundCte, BoundExpr, BoundQuery, BoundSelect, BoundStatement, BoundValues, ColumnRef, CteBody, SearchCycle, DistinctSpec,
     ExprKind, FrameBound, FrameExclusion, FrameUnits, FromItem, JoinItem, JoinKind, LockStrength,
     LockWait, OpRef, OuterRef, PseudoRelation, QueryBody, RangeColumn, RangeEntry, RangeKind, SetOpBody, SetOpKind, WindowDef,
@@ -529,6 +529,23 @@ fn lower_levels(e: &mut BoundExpr) -> bool {
         all &= lowered || !child.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
     });
     columns && all
+}
+
+/// PG `looks_like_function`: whether the expression prints as `func_expr_windowless`.
+fn looks_like_function(e: &BoundExpr) -> bool {
+    match &e.kind {
+        ExprKind::FuncCall(_)
+        | ExprKind::Coalesce(_)
+        | ExprKind::NullIf(_)
+        | ExprKind::MinMax(_)
+        | ExprKind::SqlValue(_)
+        | ExprKind::Xml(_)
+        | ExprKind::SqlJson(_)
+        | ExprKind::JsonTable(_)
+        | ExprKind::JsonCtor(_) => true,
+        ExprKind::Cast(c) => c.form == CoercionForm::ExplicitCall,
+        _ => false,
+    }
 }
 
 fn same_entries(a: &[u32], b: &[u32]) -> bool {
@@ -1503,8 +1520,15 @@ impl<'e> Printer<'e> {
                 // WITH ORDINALITY only accepts a column definition list inside ROWS FROM.
                 let wrap_single = *with_ordinality && coldefs.contains(&true);
                 if funcs.len() == 1 && !wrap_single {
-                    let t = self.expr(scope, &funcs[0].expr)?;
-                    self.buf.push_str(&t);
+                    let value = &funcs[0].expr;
+                    let t = self.expr(scope, value)?;
+                    if looks_like_function(value) {
+                        self.buf.push_str(&t);
+                    } else {
+                        // PG `get_rule_expr_funccall`: anything else in FROM needs function syntax.
+                        let ty = self.with_ctx(scope, |ctx| type_display_name(ctx, value.ty))?;
+                        self.buf.push_str(&format!("CAST({t} AS {ty})"));
+                    }
                 } else {
                     let all_unnest = funcs.iter().all(
                         |f| matches!(&f.expr.kind, ExprKind::FuncCall(fc) if fc.name == "unnest"),
