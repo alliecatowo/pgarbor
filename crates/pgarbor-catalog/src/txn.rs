@@ -92,6 +92,7 @@ pub fn shared_ddl_lock_key() -> Vec<u8> {
 
 /// DDL writer for one statement (module docs).
 pub struct CatalogTxn<'a> {
+    pub(crate) system_table_mods: bool,
     pub(crate) store: &'a mut dyn CatalogStore,
     /// Session naming context (search_path, current user); its snapshot is refreshed lazily.
     pub(crate) env: CatalogEnv,
@@ -122,6 +123,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(crate::errors::concurrent_catalog_change());
         }
         Ok(CatalogTxn {
+            system_table_mods: false,
             created_for_acl: Vec::new(),
             removed: Default::default(),
             store,
@@ -541,6 +543,12 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Finish the statement (module docs, step 5).
+    /// The session has `allow_system_table_mods` on.
+    pub fn allowing_system_table_mods(mut self, allow: bool) -> Self {
+        self.system_table_mods = allow;
+        self
+    }
+
     pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
         self.apply_default_acls()?;
         let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;

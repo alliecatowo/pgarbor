@@ -143,7 +143,7 @@ impl<'a> CatalogTxn<'a> {
             ObjClass::Relation | ObjClass::Type | ObjClass::Proc | ObjClass::Namespace | ObjClass::Constraint
             | ObjClass::Role | ObjClass::Database | ObjClass::Trigger | ObjClass::EventTrigger | ObjClass::Publication | ObjClass::Subscription
             | ObjClass::Conversion | ObjClass::Rewrite | ObjClass::Policy | ObjClass::AccessMethod
-            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::Language | ObjClass::ForeignDataWrapper
+            | ObjClass::TsConfig | ObjClass::TsDictionary | ObjClass::TsParser | ObjClass::TsTemplate | ObjClass::Language | ObjClass::ForeignDataWrapper
             | ObjClass::ForeignServer | ObjClass::Tablespace | ObjClass::Statistic => addr.class.classid(),
             _ => return None,
         };
@@ -284,6 +284,8 @@ impl<'a> CatalogTxn<'a> {
                     | ExtObject::Cast(_)
                     | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
+                    | ExtObject::TsParser(_)
+                    | ExtObject::TsTemplate(_)
                     | ExtObject::AccessMethod(_)
                     // REASSIGN OWNED leaves default privileges and user mappings to DROP OWNED.
                     | ExtObject::UserMapping(_)

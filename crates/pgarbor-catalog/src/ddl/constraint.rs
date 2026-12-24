@@ -1255,6 +1255,22 @@ impl<'a> CatalogTxn<'a> {
                 let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
                 Ok(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type))
             };
+            // PG `ATAddForeignKeyConstraint`: equality under a nondeterministic collation is that collation's own.
+            let merges = |c: Oid| env.collation_info(c).is_some_and(|i| !i.builtin && !i.deterministic);
+            if fkc.collation != pkc.collation && (merges(fkc.collation) || merges(pkc.collation)) {
+                let shown = |c: Oid| env.format_collation(c).unwrap_or_default();
+                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
+                let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
+                return Err(PgError::new(
+                    SqlState::COLLATION_MISMATCH,
+                    format!("foreign key constraint \"{name}\" cannot be implemented"),
+                )
+                .with_detail(format!(
+                    "Key columns \"{fk_name}\" of the referencing table and \"{pk_name}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                    shown(fkc.collation),
+                    shown(pkc.collation)
+                )));
+            }
             if spec.period && i + 1 == fk_attnums.len() {
                 let overlaps = period_operator(&env, ref_idx.as_ref(), *pa)?;
                 if fk_base != pk_base {

@@ -85,6 +85,10 @@ pub enum KeyRule {
     /// One entry per distinct lexeme of a tsvector, for GIN and GiST `tsvector_ops`; always rechecked
     /// (`@@`, and `@@@` for GIN).
     TsVector,
+    /// BRIN: at most `values_per_range` boundary values of intervals that cover the values of a range.
+    MinMaxMulti,
+    /// BRIN: a Bloom filter over the values of a range; answers equality only.
+    Bloom,
 }
 
 impl KeyRule {
@@ -92,8 +96,8 @@ impl KeyRule {
     /// operator with any other strategy to the filter of a different scan.
     pub fn answers(self, strategy: i16) -> bool {
         match self {
-            KeyRule::Ordered | KeyRule::Compared | KeyRule::MinMax => (1..=5).contains(&strategy),
-            KeyRule::Hash | KeyRule::HashBy => strategy == 1,
+            KeyRule::Ordered | KeyRule::Compared | KeyRule::MinMax | KeyRule::MinMaxMulti => (1..=5).contains(&strategy),
+            KeyRule::Hash | KeyRule::HashBy | KeyRule::Bloom => strategy == 1,
             // The recheck evaluates the operator itself, so every search operator of the family works.
             KeyRule::Scan => true,
             KeyRule::GinArray => (1..=4).contains(&strategy),
@@ -105,7 +109,12 @@ impl KeyRule {
     }
     /// `amsearchnulls`: `IS NULL` and `IS NOT NULL` can be answered.
     pub fn answers_null_tests(self) -> bool {
-        matches!(self, KeyRule::MinMax | KeyRule::Scan)
+        self.summarizes_values() || matches!(self, KeyRule::Scan)
+    }
+
+    /// The BRIN classes that keep something about the values of a range of rows.
+    pub fn summarizes_values(self) -> bool {
+        matches!(self, KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom)
     }
 }
 
@@ -289,6 +298,8 @@ fn builtin_key_rule(row: &BuiltinOpclass) -> Option<KeyRule> {
         },
         // Inclusion summaries are lossy: every range holding a value is read and rechecked.
         3580 if row.name.ends_with("_inclusion_ops") => Some(KeyRule::Scan),
+        3580 if row.name.ends_with("_bloom_ops") => Some(KeyRule::Bloom),
+        3580 if row.name.ends_with("_minmax_multi_ops") => Some(KeyRule::MinMaxMulti),
         3580 => row.name.ends_with("_minmax_ops").then_some(KeyRule::MinMax),
         _ => None,
     }
@@ -427,6 +438,82 @@ fn holds_split_ties(env: &CatalogEnv, collation: Oid, oid: Oid) -> bool {
     }
 }
 
+/// A parameter of an operator class (its `options` support function).
+enum OpclassParam {
+    Int(i64, i64),
+    Real(f64, f64),
+}
+
+/// The parameters the operator classes of a rule declare.
+fn opclass_params(rule: Option<KeyRule>) -> &'static [(&'static str, OpclassParam)] {
+    match rule {
+        Some(KeyRule::MinMaxMulti) => &[("values_per_range", OpclassParam::Int(8, 256))],
+        Some(KeyRule::Bloom) => &[
+            ("n_distinct_per_range", OpclassParam::Real(-1.0, 2147483647.0)),
+            ("false_positive_rate", OpclassParam::Real(0.0001, 0.25)),
+        ],
+        _ => &[],
+    }
+}
+
+/// The value of parameter `name` among stored `name=value` options.
+pub fn opclass_real(options: &[String], name: &str) -> Option<f64> {
+    options.iter().find_map(|o| match split_option(o) {
+        (n, Some(v)) if n == name => v.trim().parse().ok(),
+        _ => None,
+    })
+}
+
+/// Check `name=value` parameters given to operator class `opclass` (PG `index_opclass_options`); returns
+/// them as they are stored.
+pub fn validate_opclass_options(env: &CatalogEnv, opclass: Oid, raw: &[(String, String)]) -> Result<Vec<(String, String)>> {
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let invalid = |m: String| PgError::new(SqlState::INVALID_PARAMETER_VALUE, m);
+    let params = opclass_params(builtin_opclass(opclass).and_then(builtin_key_rule));
+    if params.is_empty() {
+        let name = builtin_opclass(opclass)
+            .map(|r| r.name.to_string())
+            .or_else(|| env.snapshot().user_opclass(opclass).map(|c| c.name.clone()))
+            .ok_or_else(|| PgError::internal(format!("cache lookup failed for opclass {opclass}")))?;
+        return Err(invalid(format!("operator class {name} has no options")));
+    }
+    let mut seen: Vec<&str> = Vec::new();
+    for option in raw {
+        let (name, value) = (option.0.as_str(), option.1.as_str());
+        let Some((_, param)) = params.iter().find(|(n, _)| *n == name) else {
+            return Err(invalid(format!("unrecognized parameter \"{name}\"")));
+        };
+        if seen.contains(&name) {
+            return Err(invalid(format!("parameter \"{name}\" specified more than once")));
+        }
+        seen.push(name);
+        let out_of_bounds = |min: String, max: String| {
+            invalid(format!("value {value} out of bounds for option \"{name}\""))
+                .with_detail(format!("Valid values are between \"{min}\" and \"{max}\"."))
+        };
+        match *param {
+            OpclassParam::Int(min, max) => {
+                let v = parse_reloption_int(value)
+                    .ok_or_else(|| invalid(format!("invalid value for integer option \"{name}\": {value}")))?;
+                if !(min..=max).contains(&i64::from(v)) {
+                    return Err(out_of_bounds(min.to_string(), max.to_string()));
+                }
+            }
+            OpclassParam::Real(min, max) => {
+                let v: f64 = value.trim().parse().ok().filter(|v: &f64| !v.is_nan()).ok_or_else(|| {
+                    invalid(format!("invalid value for floating point option \"{name}\": {value}"))
+                })?;
+                if v < min || v > max {
+                    return Err(out_of_bounds(format!("{min:.6}"), format!("{max:.6}")));
+                }
+            }
+        }
+    }
+    Ok(raw.to_vec())
+}
+
 /// The rule for a new index key of type `ty`, or 0A000 when the operator class or the key type has
 /// no implementation.
 pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<KeyRule> {
@@ -451,7 +538,7 @@ pub fn require_key_rule(env: &CatalogEnv, opclass: Oid, ty: TypeId) -> Result<Ke
     };
     let rule = key_rule(env, opclass).ok_or_else(missing)?;
     let stored = match rule {
-        KeyRule::Hash | KeyRule::MinMax => Some(ty.oid),
+        KeyRule::Hash | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom => Some(ty.oid),
         KeyRule::GinArray => {
             let base = pgarbor_types::registry::base_type(env, ty.oid);
             env.type_info(base).map(|i| i.elem).filter(|e| *e != 0)
@@ -523,6 +610,17 @@ pub fn returnable(env: &CatalogEnv, method: IndexMethod, position: usize, opclas
 pub fn btree_strategy(op: Oid) -> Option<i16> {
     let btree = IndexMethod::Btree.am_oid();
     builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's').map(|r| r.4)
+}
+
+/// The member of `strategy` that stands beside the built-in btree operator `op`: same family, same
+/// operand types (PG `get_opfamily_member`).
+pub fn btree_sibling(op: Oid, strategy: i16) -> Option<Oid> {
+    let btree = IndexMethod::Btree.am_oid();
+    let member = builtin::ext_rows::AMOPS.iter().find(|r| r.7 == btree && r.6 == op && r.5 == b's')?;
+    builtin::ext_rows::AMOPS
+        .iter()
+        .find(|r| r.7 == btree && r.5 == b's' && (r.1, r.2, r.3) == (member.1, member.2, member.3) && r.4 == strategy)
+        .map(|r| r.6)
 }
 
 /// Whether `op` can order rows (PG `get_ordering_op_properties`): the direction it sorts in, true for
@@ -824,9 +922,8 @@ mod tests {
                 405 => assert_eq!(rule, Some(KeyRule::Hash)),
                 783 if row.name == "tsvector_ops" => assert_eq!(rule, Some(KeyRule::TsVector)),
                 783 | 4000 => assert_eq!(rule, Some(KeyRule::Scan)),
-                3580 if row.name.contains("bloom") || row.name.contains("multi") => {
-                    assert_eq!(rule, None, "{}", row.name)
-                }
+                3580 if row.name.contains("bloom") => assert_eq!(rule, Some(KeyRule::Bloom), "{}", row.name),
+                3580 if row.name.contains("multi") => assert_eq!(rule, Some(KeyRule::MinMaxMulti), "{}", row.name),
                 3580 if row.name.contains("inclusion") => assert_eq!(rule, Some(KeyRule::Scan), "{}", row.name),
                 3580 => assert_eq!(rule, Some(KeyRule::MinMax), "{}", row.name),
                 _ => {}

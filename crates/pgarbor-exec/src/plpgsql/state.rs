@@ -22,6 +22,8 @@ pub struct Var {
     pub rec_fields: Option<Vec<(String, TypeId)>>,
     pub constant: bool,
     pub not_null: bool,
+    /// The declared `COLLATE`, or 0: that of the call.
+    pub collation: Oid,
     /// Bound cursor declaration (`c CURSOR (args) FOR query`).
     pub cursor: Option<Rc<CursorDecl>>,
 }
@@ -80,6 +82,8 @@ pub struct Interp {
     pub sig: String,
     pub fname: String,
     pub fn_oid: Oid,
+    /// Collation of the call, or 0: the collatable variables have it unless declared otherwise.
+    pub collation: Oid,
     /// The function is STABLE or IMMUTABLE: its statements may not write.
     pub read_only: bool,
     /// The trigger this call runs for, else 0.
@@ -152,6 +156,7 @@ impl Interp {
             sig,
             fname,
             fn_oid,
+            collation: 0,
             read_only: false,
             trigger_oid: 0,
             options,
@@ -230,6 +235,7 @@ impl Interp {
             value,
             constant: false,
             not_null: false,
+            collation: 0,
             cursor: None,
         };
         let idx = {

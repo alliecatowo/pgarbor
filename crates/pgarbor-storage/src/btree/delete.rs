@@ -271,7 +271,7 @@ fn del_rec(
 /// Left side = `sizes[..s]`, right side = `sizes[s+skip..]`; both plus `header` must fit `cap` and
 /// be non-empty. `key_ok(s)` filters candidates by the separator that would be installed in the
 /// parent. Minimizes the byte imbalance; ties go to the smaller index.
-fn pick_split(sizes: &[usize], header: usize, cap: usize, skip: usize, key_ok: &dyn Fn(usize) -> bool) -> Option<usize> {
+pub(crate) fn pick_split(sizes: &[usize], header: usize, cap: usize, skip: usize, key_ok: &dyn Fn(usize) -> bool) -> Option<usize> {
     let n = sizes.len();
     let total: usize = sizes.iter().sum();
     let mut best: Option<(usize, usize)> = None; // (diff, s)

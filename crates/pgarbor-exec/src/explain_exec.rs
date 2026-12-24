@@ -114,6 +114,8 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if let Some(cursor) = opts.cursor {
         planner.cursor_fraction = crate::spi::cursor_fraction(cx)?;
         planner.cursor_scroll = cursor.scroll;
+        // PG runs no cursor in parallel.
+        planner.parallel.workers_per_gather = 0;
     }
     let t_plan = Instant::now();
     let plan = {

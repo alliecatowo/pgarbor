@@ -5,7 +5,10 @@
 //! so are joins of tables where a partition of one can have the keys of two partitions of another.
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_catalog::model::Relation;
+use pgarbor_catalog::partition::key_items;
+use pgarbor_catalog::CatalogEnv;
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 
 use crate::context::PlannerState;
@@ -25,6 +28,8 @@ struct Table<'p> {
     /// The partition key, in terms of the table's range entry.
     keys: Vec<BoundExpr>,
     bounds: Rc<PartitionBounds>,
+    /// `partcollation` of each key.
+    collations: Vec<Oid>,
     /// An outer join or antijoin can lack a row of this table.
     nullable: bool,
 }
@@ -111,11 +116,27 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
-            if i == j && a != b {
+            // Rows the comparison calls equal have to be rows the partitioning keeps together.
+            let agrees = |t: usize| {
+                let by = tables.get(t).and_then(|table| table.collations.get(i)).copied().unwrap_or(0);
+                by == o.op.collation || !(merging(st.ctx.env, by) || merging(st.ctx.env, o.op.collation))
+            };
+            if i == j && a != b && agrees(a) && agrees(b) {
                 out.push((i, a, b));
             }
         }
     }
+}
+
+/// A nondeterministic collation, which calls different strings equal.
+pub(crate) fn merging(env: &CatalogEnv, collation: Oid) -> bool {
+    env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic)
+}
+
+/// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
+/// where the key partitions by another collation than the one a column merges values with.
+pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
+    key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
 }
 
 fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
@@ -244,7 +265,8 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
             let Some(expr) = expr else { return Ok(None) };
             keys.push(expr);
         }
-        found.push(Table { scan, table, keys, bounds, nullable });
+        let collations = key_items(st.ctx.env, rel).iter().map(|item| item.collation).collect();
+        found.push(Table { scan, table, keys, bounds, collations, nullable });
     }
     let Some(width) = found.first().map(|t| t.keys.len()) else { return Ok(None) };
     let mut equal = Equal(vec![(0..found.len()).collect(); width]);
@@ -314,7 +336,8 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, wanted: Option<&Want
     // Whose key all rows of a part have in its partition: a grouping by it can be done part by part.
     for t in found.iter().filter(|t| !t.nullable) {
         let Some(key) = snap.relation(t.table.oid).and_then(|r| r.partition_key.as_ref()) else { continue };
-        if key.columns.iter().all(|a| *a > 0) {
+        let relation = snap.relation(t.table.oid);
+        if key.columns.iter().all(|a| *a > 0) && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel)) {
             st.partitioned_scans.insert((lp.level, t.scan.rt_index), key.columns.clone());
         }
     }

@@ -12,11 +12,12 @@ use crate::ddl::ext_spec::{AlterExt, ExtDdl, QName, TsArg, TsMapping, TsOptionVa
 use crate::ddl::spec::{ExprRewriter, NameChange};
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::ext::{TsConfig, TsDict};
+use crate::model::ext::{TsConfig, TsDict, TsParser, TsTemplate};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
 use crate::ownership::Written;
 use crate::stored_names::NameUse;
 use crate::txn::CatalogTxn;
+use super::ext_operator::{func_signature, lookup_func_exact};
 
 const DEFAULT_PARSER: Oid = 3722;
 const SIMPLE_DICTIONARY: Oid = 3765;
@@ -302,9 +303,15 @@ impl CatalogEnv {
     fn build_ts_dictionary(&self, template: Oid, options: &[DictOption]) -> Result<Arc<Dictionary>> {
         static CACHE: Mutex<Option<HashMap<String, Arc<Dictionary>>>> = Mutex::new(None);
         const MAX_CACHED: usize = 256;
-        let kind = TEMPLATES.iter().find(|t| t.0 == template).map(|t| t.2).ok_or_else(|| {
-            PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search template {template}"))
-        })?;
+        let kind = self.ts_template_kind(template)?;
+        if !options.is_empty() {
+            if let Some(row) = self.ts_template_by_oid(template).filter(|t| t.init == 0) {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("text search template \"{}\" does not accept options", row.name),
+                ));
+            }
+        }
         let key = format!("{template} {options:?}");
         let ctype = TypeEnv::database_text(self).ctype;
         if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
@@ -312,15 +319,14 @@ impl CatalogEnv {
         }
         let built = Arc::new(Dictionary::build(ctype, kind, options, &|name| {
             let dict = self.resolve_ts_dict(&qualified_name(name)?)?;
-            if TEMPLATES.iter().any(|t| t.0 == dict.template && t.2 == Template::Thesaurus) {
+            let kind = self.ts_template_kind(dict.template)?;
+            if kind == Template::Thesaurus {
                 return Err(PgError::unimplemented("CAT-EXT-TS", "a thesaurus as subdictionary of a thesaurus"));
             }
             let options = match &dict.options {
                 Some(text) => tslex::deserialize_options(text)?,
                 None => Vec::new(),
             };
-            let kind = TEMPLATES.iter().find(|t| t.0 == dict.template).map(|t| t.2);
-            let kind = kind.ok_or_else(|| PgError::internal("unknown text search template"))?;
             Dictionary::build(ctype, kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
         })?);
         if kind != Template::Thesaurus {
@@ -339,7 +345,7 @@ impl CatalogEnv {
         let config = self.ts_config_by_oid(config).ok_or_else(|| {
             PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search configuration {config}"))
         })?;
-        if config.parser != DEFAULT_PARSER {
+        if !self.runs_default_parser(config.parser) {
             return Err(PgError::unimplemented("CAT-EXT-TS", "custom text search parsers"));
         }
         let mut built: BTreeMap<Oid, Arc<Dictionary>> = BTreeMap::new();
@@ -369,11 +375,97 @@ impl CatalogEnv {
         }
     }
 
-    fn resolve_ts_parser(&self, name: &QName) -> Result<Oid> {
-        if self.ts_builtin_namespace(name)? && name.name == "default" {
-            return Ok(DEFAULT_PARSER);
+    /// The built-in parser and the transaction-visible ones.
+    pub fn ts_parsers(&self) -> impl Iterator<Item = TsParser> + '_ {
+        let (oid, name, [start, token, end, headline, lextype]) = DEFAULT_PARSER_ROW;
+        let namespace = PG_CATALOG_NAMESPACE;
+        let builtin = TsParser { oid, name: name.into(), namespace, start, token, end, lextype, headline };
+        std::iter::once(builtin).chain(self.snapshot().data().ext.values().filter_map(|obj| match obj {
+            ExtObject::TsParser(p) => Some(p.clone()),
+            _ => None,
+        }))
+    }
+
+    pub fn ts_parser_by_oid(&self, oid: Oid) -> Option<TsParser> {
+        self.ts_parsers().find(|p| p.oid == oid)
+    }
+
+    pub(crate) fn ts_parser_in_namespace(&self, ns: Oid, name: &str) -> Option<TsParser> {
+        self.ts_parsers().find(|p| p.namespace == ns && p.name == name)
+    }
+
+    pub fn lookup_ts_parser(&self, name: &QName) -> Result<Option<TsParser>> {
+        if let Some(schema) = &name.schema {
+            let ns = self.namespace_for_use(schema)?;
+            return Ok(self.ts_parser_in_namespace(ns, &name.name));
         }
-        Err(missing("parser", name))
+        let mut path = self.session_path().effective.iter();
+        Ok(path.find_map(|ns| self.ts_parser_in_namespace(*ns, &name.name)))
+    }
+
+    pub fn ts_parser_is_visible(&self, oid: Oid) -> Result<bool> {
+        let Some(parser) = self.ts_parser_by_oid(oid) else { return Ok(false) };
+        let first = self.lookup_ts_parser(&QName::new(None, parser.name))?;
+        Ok(first.is_some_and(|found| found.oid == oid))
+    }
+
+    /// The built-in templates and the transaction-visible ones.
+    pub fn ts_templates(&self) -> impl Iterator<Item = TsTemplate> + '_ {
+        let builtin = TEMPLATES.iter().map(|&(oid, name, _, init, lexize)| TsTemplate {
+            oid,
+            name: name.into(),
+            namespace: PG_CATALOG_NAMESPACE,
+            init,
+            lexize,
+        });
+        builtin.chain(self.snapshot().data().ext.values().filter_map(|obj| match obj {
+            ExtObject::TsTemplate(t) => Some(t.clone()),
+            _ => None,
+        }))
+    }
+
+    pub fn ts_template_by_oid(&self, oid: Oid) -> Option<TsTemplate> {
+        self.ts_templates().find(|t| t.oid == oid)
+    }
+
+    pub(crate) fn ts_template_in_namespace(&self, ns: Oid, name: &str) -> Option<TsTemplate> {
+        self.ts_templates().find(|t| t.namespace == ns && t.name == name)
+    }
+
+    pub fn lookup_ts_template(&self, name: &QName) -> Result<Option<TsTemplate>> {
+        if let Some(schema) = &name.schema {
+            let ns = self.namespace_for_use(schema)?;
+            return Ok(self.ts_template_in_namespace(ns, &name.name));
+        }
+        let mut path = self.session_path().effective.iter();
+        Ok(path.find_map(|ns| self.ts_template_in_namespace(*ns, &name.name)))
+    }
+
+    pub fn ts_template_is_visible(&self, oid: Oid) -> Result<bool> {
+        let Some(template) = self.ts_template_by_oid(oid) else { return Ok(false) };
+        let first = self.lookup_ts_template(&QName::new(None, template.name))?;
+        Ok(first.is_some_and(|found| found.oid == oid))
+    }
+
+    /// What a template does, which its `lexize` function decides.
+    fn ts_template_kind(&self, oid: Oid) -> Result<Template> {
+        let template = self.ts_template_by_oid(oid).ok_or_else(|| {
+            PgError::new(SqlState::INTERNAL_ERROR, format!("cache lookup failed for text search template {oid}"))
+        })?;
+        TEMPLATES
+            .iter()
+            .find(|t| t.4 == template.lexize)
+            .map(|t| t.2)
+            .ok_or_else(|| PgError::internal("unknown text search lexize function"))
+    }
+
+    /// Whether the parser is one this engine runs: the built-in word parser, under any name.
+    fn runs_default_parser(&self, parser: Oid) -> bool {
+        parser == DEFAULT_PARSER || self.ts_parser_by_oid(parser).is_some()
+    }
+
+    fn resolve_ts_parser(&self, name: &QName) -> Result<Oid> {
+        self.lookup_ts_parser(name)?.map(|p| p.oid).ok_or_else(|| missing("parser", name))
     }
 
     /// Check a `default_text_search_config` value and return its schema-qualified form.
@@ -399,12 +491,7 @@ impl CatalogEnv {
     }
 
     fn resolve_ts_template(&self, name: &QName) -> Result<Oid> {
-        if self.ts_builtin_namespace(name)? {
-            if let Some(t) = TEMPLATES.iter().find(|t| t.1 == name.name) {
-                return Ok(t.0);
-            }
-        }
-        Err(missing("template", name))
+        self.lookup_ts_template(name)?.map(|t| t.oid).ok_or_else(|| missing("template", name))
     }
 }
 
@@ -450,7 +537,7 @@ fn address(oid: Oid) -> ObjectAddress {
 }
 
 fn token_ids(parser: Oid, tokens: &[String]) -> Result<Vec<(&str, i32)>> {
-    if parser != DEFAULT_PARSER {
+    if parser != DEFAULT_PARSER && parser < pgarbor_common::FIRST_NORMAL_OID {
         return Err(PgError::unimplemented(
             "CAT-EXT-TS",
             "custom text search parser token types",
@@ -766,10 +853,13 @@ impl CatalogTxn<'_> {
         self.alter_ext_generic(&ObjectAddress::new(ObjClass::TsDictionary, dict.oid), action)
     }
 
-    /// `DROP TEXT SEARCH PARSER | TEMPLATE`. No statement makes either, so one that exists is built in.
-    pub fn drop_ts_parsers(&mut self, template: bool, names: &[QName], if_exists: bool) -> Result<()> {
+    /// `DROP TEXT SEARCH PARSER | TEMPLATE`. Both belong to the superusers.
+    pub fn drop_ts_parsers(&mut self, template: bool, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let kind = if template { "template" } else { "parser" };
+        let class = if template { ObjClass::TsTemplate } else { ObjClass::TsParser };
         let env = self.env()?;
+        let user = self.current_user();
+        let mut targets = Vec::new();
         for name in names {
             if let Some(schema) = &name.schema {
                 if if_exists && env.explicit_namespace(schema).is_none() {
@@ -777,20 +867,164 @@ impl CatalogTxn<'_> {
                     continue;
                 }
             }
-            let builtin = env.ts_builtin_namespace(name)?
-                && if template { TEMPLATES.iter().any(|t| t.1 == name.name) } else { name.name == "default" };
-            if builtin {
+            let found = if template {
+                env.lookup_ts_template(name)?.map(|t| t.oid)
+            } else {
+                env.lookup_ts_parser(name)?.map(|p| p.oid)
+            };
+            let Some(oid) = found else {
+                if !if_exists {
+                    return Err(missing(kind, name));
+                }
+                let message = format!("text search {kind} \"{}\" does not exist, skipping", name.display());
+                self.notice(PgError::notice(message));
+                continue;
+            };
+            if !self.is_superuser(user)? {
+                return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "must be superuser"));
+            }
+            if oid < pgarbor_common::FIRST_NORMAL_OID {
                 return Err(PgError::new(
                     SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
                     format!("cannot drop text search {kind} {} because it is required by the database system", name.name),
                 ));
             }
-            if !if_exists {
-                return Err(missing(kind, name));
-            }
-            self.notice(PgError::notice(format!("text search {kind} \"{}\" does not exist, skipping", name.display())));
+            targets.push(ObjectAddress::new(class, oid));
         }
+        self.drop_objects(&targets, if cascade { DropBehavior::Cascade } else { DropBehavior::Restrict })
+    }
+
+    /// The function a definition element of a parser or template names, which must take `args` and
+    /// return `result`.
+    fn ts_support_function(&mut self, value: Option<&TsArg>, option: &str, args: &[Oid], result: Oid) -> Result<Oid> {
+        let name = match value {
+            Some(TsArg::Name(n)) => n.clone(),
+            Some(TsArg::Text(s)) => QName::new(None, s.clone()),
+            Some(TsArg::Number(n)) => QName::new(None, n.clone()),
+            None => return Err(PgError::new(SqlState::SYNTAX_ERROR, format!("{option} requires a parameter"))),
+        };
+        let env = self.env()?;
+        let oid = lookup_func_exact(&env, &name, args, false)?
+            .ok_or_else(|| PgError::internal("support function lookup"))?;
+        let candidates = env.function_candidates(name.schema.as_deref(), &name.name)?;
+        if !candidates.iter().any(|c| c.oid == oid && c.ret == result) {
+            return Err(PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!(
+                    "function {} should return type {}",
+                    func_signature(&env, &name, args),
+                    pgarbor_types::names::display_name(&env, result)
+                ),
+            ));
+        }
+        Ok(oid)
+    }
+
+    pub fn create_ts_support(&mut self, template: bool, name: &QName, defs: &[(String, Option<TsArg>)]) -> Result<()> {
+        const INTERNAL: Oid = 2281;
+        const INT4: Oid = 23;
+        const VOID: Oid = 2278;
+        const TSQUERY: Oid = 3615;
+        let kind = if template { "template" } else { "parser" };
+        let user = self.current_user();
+        if !self.is_superuser(user)? {
+            return Err(PgError::new(
+                SqlState::INSUFFICIENT_PRIVILEGE,
+                format!("must be superuser to create text search {kind}s"),
+            ));
+        }
+        let env = self.env()?;
+        let ns = match &name.schema {
+            Some(schema) => env.explicit_namespace_oid(schema)?,
+            None => env.creation_namespace()?,
+        };
+        // Parameter name, argument types and result type, in the order PG requires them.
+        let params: &[(&str, &[Oid], Oid)] = if template {
+            &[("init", &[INTERNAL], INTERNAL), ("lexize", &[INTERNAL; 4], INTERNAL)]
+        } else {
+            &[
+                ("start", &[INTERNAL, INT4], INTERNAL),
+                ("gettoken", &[INTERNAL; 3], INTERNAL),
+                ("end", &[INTERNAL], VOID),
+                ("headline", &[INTERNAL, INTERNAL, TSQUERY], INTERNAL),
+                ("lextypes", &[INTERNAL], INTERNAL),
+            ]
+        };
+        let mut functions = vec![0; params.len()];
+        for (option, value) in defs {
+            let Some(at) = params.iter().position(|p| p.0 == option) else {
+                return Err(PgError::new(
+                    SqlState::SYNTAX_ERROR,
+                    format!("text search {kind} parameter \"{option}\" not recognized"),
+                ));
+            };
+            let (_, args, result) = params[at];
+            functions[at] = self.ts_support_function(value.as_ref(), option, args, result)?;
+        }
+        for (param, function) in params.iter().zip(&functions) {
+            if *function == 0 && !matches!(param.0, "init" | "headline") {
+                return Err(PgError::new(
+                    SqlState::INVALID_OBJECT_DEFINITION,
+                    format!("text search {kind} {} method is required", param.0),
+                ));
+            }
+        }
+        let taken = if template {
+            env.ts_template_in_namespace(ns, &name.name).is_some()
+        } else {
+            env.ts_parser_in_namespace(ns, &name.name).is_some()
+        };
+        if taken {
+            let (index, table, column) = if template {
+                ("pg_ts_template_tmplname_index", "pg_ts_template", "tmpl")
+            } else {
+                ("pg_ts_parser_prsname_index", "pg_ts_parser", "prs")
+            };
+            let detail = format!("Key ({column}name, {column}namespace)=({}, {ns}) already exists.", name.name);
+            return Err(errors::catalog_key_exists(table, index, detail));
+        }
+        // Only the functions of the built-in parser and dictionaries can be run.
+        let oid = match functions[..] {
+            [init, lexize] => {
+                let known = TEMPLATES.iter().find(|t| t.4 == lexize);
+                if !known.is_some_and(|t| init == 0 || init == t.3) {
+                    return Err(PgError::unimplemented("CAT-EXT-TS", "text search templates with other functions"));
+                }
+                let oid = self.new_oid()?;
+                let name = name.name.clone();
+                self.put_ext(ExtObject::TsTemplate(TsTemplate { oid, name, namespace: ns, init, lexize }))?;
+                oid
+            }
+            [start, token, end, headline, lextype] => {
+                let (_, _, [s, t, e, h, l]) = DEFAULT_PARSER_ROW;
+                if (start, token, end, lextype) != (s, t, e, l) || !(headline == 0 || headline == h) {
+                    return Err(PgError::unimplemented("CAT-EXT-TS", "text search parsers with other functions"));
+                }
+                let oid = self.new_oid()?;
+                let name = name.name.clone();
+                let parser = TsParser { oid, name, namespace: ns, start, token, end, lextype, headline };
+                self.put_ext(ExtObject::TsParser(parser))?;
+                oid
+            }
+            _ => return Err(PgError::internal("text search function list")),
+        };
+        let class = if template { ObjClass::TsTemplate } else { ObjClass::TsParser };
+        self.record_created(ObjectAddress::new(class, oid));
         Ok(())
+    }
+
+    pub fn alter_ts_support(&mut self, template: bool, name: &QName, action: &AlterExt) -> Result<()> {
+        let env = self.env()?;
+        let (kind, class, found) = if template {
+            ("template", ObjClass::TsTemplate, env.lookup_ts_template(name)?.map(|t| t.oid))
+        } else {
+            ("parser", ObjClass::TsParser, env.lookup_ts_parser(name)?.map(|p| p.oid))
+        };
+        let addr = ObjectAddress::new(class, found.ok_or_else(|| missing(kind, name))?);
+        if addr.is_pinned() {
+            return Err(PgError::unimplemented("CAT-EXT-TS", "altering builtin text search parsers and templates"));
+        }
+        self.alter_ext_generic(&addr, action)
     }
 
     pub fn drop_ts_dicts(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {

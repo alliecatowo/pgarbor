@@ -308,6 +308,12 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         ModifyOp::Merge => EpqPolicy { merge: true, ..EpqPolicy::default() },
     };
     policy.system.clone_from(&n.target_system);
+    if matches!(n.op, ModifyOp::Update | ModifyOp::Delete)
+        && policy.quals.is_none()
+        && let Some(slot) = n.rowid_slot
+    {
+        policy.join = crate::recheck::Recheck::of_join(&n.input, slot as usize).map(Rc::new);
+    }
     // Anything else in the input row, a joined table's columns say, belongs to the version that was read.
     if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {
         policy.members.clear();
@@ -720,7 +726,7 @@ impl RowSource for ModifyTableOp {
 }
 
 /// 21000 for a MERGE that updates or deletes the same target row twice (PG `ExecMergeMatched`).
-fn merge_twice() -> PgError {
+pub(crate) fn merge_twice() -> PgError {
     PgError::new(pgarbor_common::SqlState::CARDINALITY_VIOLATION, "MERGE command cannot affect row a second time")
         .with_hint("Ensure that not more than one source row matches any one target row.")
 }
@@ -1143,9 +1149,7 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
         _ => &[],
     };
     let members: Vec<_> = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
-    // Anything else, such as joins, runs again as a whole.
-    let again = members.is_empty().then(|| Recheck::of(input)).filter(Recheck::reaches_target).map(Rc::new);
-    Ok(EpqPolicy { members, again, ..EpqPolicy::default() })
+    Ok(EpqPolicy { members, ..EpqPolicy::default() })
 }
 
 fn below_filters<'a>(mut node: &'a PlanNode, filters: &mut Vec<&'a BoundExpr>) -> &'a PlanNode {
@@ -1202,7 +1206,7 @@ fn row_image(ex: &Executor, table: pgarbor_common::Oid, rowid: u64) -> Result<Op
 
 /// Whether another part of this query wrote the row, which is then left alone. PG `TM_SelfModified`:
 /// it is an error if a command nested in the query wrote it again since.
-fn written_by_statement(ex: &Executor, table: pgarbor_common::Oid, rowid: u64, change: &str) -> Result<bool> {
+pub(crate) fn written_by_statement(ex: &Executor, table: pgarbor_common::Oid, rowid: u64, change: &str) -> Result<bool> {
     let Some(left) = ex.rt.modified_rows.get(&(table, rowid)) else { return Ok(false) };
     if *left != row_image(ex, table, rowid)? {
         return Err(crate::error::tuple_already_modified(change));

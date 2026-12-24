@@ -231,6 +231,7 @@ EXTERNAL = [
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_safe_snapshot_blocking_pids$', r'^pg_isolation_test_session_is_blocked$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
+    r'^pg_stat_(get_numscans|get_lastscan|get_tuples_returned|get_tuples_fetched|get_tuples_inserted|get_tuples_updated|get_tuples_deleted|get_tuples_hot_updated|get_tuples_newpage_updated|get_live_tuples|get_dead_tuples|get_mod_since_analyze|get_ins_since_vacuum|get_last_vacuum_time|get_last_autovacuum_time|get_last_analyze_time|get_last_autoanalyze_time|get_vacuum_count|get_autovacuum_count|get_analyze_count|get_autoanalyze_count|get_total_vacuum_time|get_total_autovacuum_time|get_total_analyze_time|get_total_autoanalyze_time|get_xact_numscans|get_xact_tuples_returned|get_xact_tuples_fetched|get_xact_tuples_inserted|get_xact_tuples_updated|get_xact_tuples_deleted|get_xact_tuples_hot_updated|get_xact_tuples_newpage_updated|get_function_calls|get_function_total_time|get_function_self_time|get_xact_function_calls|get_xact_function_total_time|get_xact_function_self_time|force_next_flush|clear_snapshot|get_snapshot_timestamp|have_stats|reset|reset_single_table_counters|reset_single_function_counters)$',
     r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$', r'^pg_numa_available$',
 ]
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
@@ -443,6 +444,29 @@ for a in sorted(aggs, key=lambda r: int(r['aggfnoid'])):
                  rs_str(a['aggtransfn']), rs_str(a['aggfinalfn']), a['aggtranstype'], init, agg_module[a['aggfnoid']]))
 L.append("];\n")
 with open(os.path.join(OUT, 'catalog_data', 'aggregates.rs'), 'w') as f:
+    f.write('\n'.join(L))
+
+# ---------------------------------------------------------------------------------------------
+# estimators.rs
+# ---------------------------------------------------------------------------------------------
+sel = rd(os.path.join(CRATE, 'gen', 'pg_operator_selectivity.csv'))
+sorts = rd(os.path.join(CRATE, 'gen', 'pg_aggregate_sortop.csv'))
+L = [HEADER, "//! `pg_operator.oprrest` / `oprjoin` and `pg_aggregate.aggsortop` of the built-in rows that have one.",
+     "", "use pgarbor_common::Oid;", "", "/// `(oid, oprrest, oprjoin)`, sorted by OID.",
+     "static SELECTIVITY: &[(Oid, Oid, Oid)] = &["]
+L += ["    (%s, %s, %s)," % (r['oid'], r['rest'], r['join']) for r in sel]
+L += ["];", "", "/// `(aggfnoid, aggsortop)`, sorted by aggfnoid.", "static SORT_OPERATORS: &[(Oid, Oid)] = &["]
+L += ["    (%s, %s)," % (r['aggfnoid'], r['aggsortop']) for r in sorts]
+L += ["];", "",
+      "/// The restriction and join estimators of a built-in operator, 0 for none.",
+      "pub fn operator_selectivity(oid: Oid) -> (Oid, Oid) {",
+      "    SELECTIVITY.binary_search_by_key(&oid, |r| r.0).map_or((0, 0), |i| (SELECTIVITY[i].1, SELECTIVITY[i].2))",
+      "}", "",
+      "/// The sort operator of a built-in `min`-like aggregate, 0 for the others.",
+      "pub fn aggregate_sort_operator(oid: Oid) -> Oid {",
+      "    SORT_OPERATORS.binary_search_by_key(&oid, |r| r.0).map_or(0, |i| SORT_OPERATORS[i].1)",
+      "}", ""]
+with open(os.path.join(OUT, 'catalog_data', 'estimators.rs'), 'w') as f:
     f.write('\n'.join(L))
 
 if '-v' in sys.argv:

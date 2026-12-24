@@ -513,7 +513,7 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relacl = d::acl_array(rel.acl.as_ref());
     let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
     c.reloptions = text_or_null(&own);
-    c.reltoastrelid = rel.toast.map_or(0, |t| t.table);
+    c.reltoastrelid = rel.toast.as_ref().map_or(0, |t| t.table);
     c.reloftype = rel.of_type.unwrap_or(0);
     c
 }

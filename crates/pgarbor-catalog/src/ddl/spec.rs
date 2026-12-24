@@ -768,6 +768,8 @@ pub enum FollowUp {
     RewriteAccessMethod { table: Oid },
     /// Delete all data keys of this relation or index OID (DROP TABLE/INDEX/MATERIALIZED VIEW).
     DropRelationData { relation: Oid },
+    /// A table, index or function was dropped: its cumulative statistics go when the drop commits.
+    DropStats { function: bool, oid: Oid },
     /// Create sequence state (`pgarbor_core::sequence::store::create`) for the sequence definition.
     CreateSequenceState { sequence: Oid },
     /// Drop sequence state.

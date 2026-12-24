@@ -312,8 +312,17 @@ pub(crate) fn write_row_locked(
         ex.rt.versions.wrote(td.oid, rowid, header);
         return Ok(());
     };
-    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+    let same_page = page.is_some_and(|page| page.contains(&slot));
+    if placement.heap_only && same_page {
         header.root = old.root;
+    }
+    if let Some(stats) = ex.txn().stats() {
+        let counter = stats.reads(td.oid);
+        if !same_page {
+            counter.newpage_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if placement.heap_only {
+            counter.hot_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
     let put = |ex: &mut Executor, value: &[u8]| match mode {
@@ -445,6 +454,7 @@ pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &Ro
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
+    toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
@@ -710,6 +720,8 @@ pub struct HeapCursor {
     pub long_values: Vec<LongValue>,
     /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
     moved: Option<MovedRows>,
+    /// The rows come from a scan shared with other participants of a parallel plan.
+    share: Option<crate::node_gather::Share>,
 }
 
 impl HeapCursor {
@@ -723,6 +735,7 @@ impl HeapCursor {
             last_rowid: None,
             moved: Some(MovedRows::default()),
             long_values: Vec::new(),
+            share: None,
         }
     }
 
@@ -796,7 +809,31 @@ impl HeapCursor {
         Ok(Some((row.rowid, row.version, values)))
     }
 
+    /// Move the next `n` rows of this cursor, which other scans share, into the buffer of `to`. False at the end.
+    pub(crate) fn hand_over(&mut self, ex: &Executor, to: &mut HeapCursor, n: usize) -> Result<bool> {
+        for _ in 0..n {
+            match self.next_stored(ex)? {
+                Some(row) => to.buf.push_back(row),
+                None => break,
+            }
+        }
+        Ok(!to.buf.is_empty())
+    }
+
+    /// Read a part of a scan that several participants share.
+    pub(crate) fn share(&mut self, share: crate::node_gather::Share) {
+        self.share = Some(share);
+        self.moved = None;
+    }
+
     fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
+        if let Some(share) = &self.share {
+            if self.buf.is_empty() && !self.exhausted {
+                let share = share.clone();
+                self.exhausted = !share.take(ex, self)?;
+            }
+            return Ok(self.buf.pop_front());
+        }
         while self.buf.is_empty() && !self.exhausted {
             self.refill(ex)?;
         }
@@ -871,6 +908,7 @@ mod tests {
             missing,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 

@@ -226,7 +226,7 @@ impl CatalogSnapshot {
     }
     /// The relation whose TOAST table is `toast`.
     pub fn toast_owner(&self, toast: Oid) -> Option<&Relation> {
-        let owned = |r: &&Relation| r.toast.is_some_and(|t| t.table == toast);
+        let owned = |r: &&Relation| r.toast.as_ref().is_some_and(|t| t.table == toast);
         let system = || system_toasts::toasted_catalog(toast).and_then(builtin::builtin_relation);
         self.inner.data.relations.values().find(owned).or_else(system)
     }

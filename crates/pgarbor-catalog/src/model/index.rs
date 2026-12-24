@@ -88,7 +88,7 @@ pub struct IndexKey {
     pub opclass: Oid,
     /// Operator class options of the key (`indclass` options, as `pg_attribute.attoptions` of the index
     /// column); empty for none.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub opclass_options: Vec<(String, String)>,
     /// DESC.
     #[serde(default)]
@@ -106,6 +106,11 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
+    /// The operator class parameters as `name=value` texts.
+    pub fn option_texts(&self) -> Vec<String> {
+        self.opclass_options.iter().map(|(name, value)| format!("{name}={value}")).collect()
+    }
+
     /// `indoption` bits for this key: 1 = DESC, 2 = NULLS FIRST (PG `INDOPTION_*`).
     pub fn indoption(&self) -> i16 {
         (self.descending as i16) | ((self.nulls_first as i16) << 1)

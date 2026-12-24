@@ -18,7 +18,7 @@
 //! with ties emits nothing. Output row = input row. Int8 limit values (`Datum::Int8`).
 use std::cmp::Ordering;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::explain_fmt::{ScanCounters, SortReport};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
 use pgarbor_sql::ir::BoundExpr;
@@ -27,6 +27,8 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
+use crate::node_window::same_keys;
+use pgarbor_types::context::TypeEnv;
 use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
@@ -212,11 +214,26 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         Some(l) => Some(usize::try_from(l).unwrap_or(usize::MAX)),
         None => None,
     };
-    Ok(Box::new(SortOp {
+    let keys: Vec<SortKeyRt> = n.keys.iter().map(SortKeyRt::from_spec).collect();
+    let (input, presorted): (Box<dyn RowSource>, bool) = match n.keys.get(..n.presorted).filter(|k| !k.is_empty()) {
+        Some(prefix) => {
+            let groups = Groups {
+                types: prefix.iter().map(|k| (k.expr.ty, k.expr.collation)).collect(),
+                keys: prefix.iter().map(SortKeyRt::from_spec).collect(),
+                input,
+                current: None,
+                ahead: None,
+                done: false,
+            };
+            (Box::new(groups), true)
+        }
+        None => (input, false),
+    };
+    let sort = SortOp {
         locks: Vec::new(),
         current: None,
         input,
-        keys: n.keys.iter().map(SortKeyRt::from_spec).collect(),
+        keys,
         limit,
         rows: Vec::new(),
         walk: Walk::default(),
@@ -227,7 +244,85 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         ticks: 0,
         measured,
         report: None,
-    }))
+    };
+    Ok(if presorted { Box::new(IncrementalSortOp(sort)) } else { Box::new(sort) })
+}
+
+/// One group after another of an input that is sorted by `keys` already: the rows of a group, then `None`.
+struct Groups {
+    input: Box<dyn RowSource>,
+    keys: Vec<SortKeyRt>,
+    types: Vec<(TypeId, Oid)>,
+    /// The keys of the group being read.
+    current: Option<Vec<Datum>>,
+    /// The first row of the next group.
+    ahead: Option<(Row, Vec<Datum>)>,
+    done: bool,
+}
+
+impl RowSource for Groups {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if let Some((row, key)) = self.ahead.take() {
+            self.current = Some(key);
+            return Ok(Some(row));
+        }
+        if self.done {
+            return Ok(None);
+        }
+        let Some(row) = self.input.next(ex)? else {
+            self.done = true;
+            return Ok(None);
+        };
+        let key = eval_keys(ex, &self.keys, &row)?;
+        if let Some(current) = &self.current {
+            let env: &dyn TypeEnv = &ex.se().env;
+            if !same_keys(env, &self.types, current, &key)? {
+                self.current = None;
+                self.ahead = Some((row, key));
+                return Ok(None);
+            }
+        } else {
+            self.current = Some(key);
+        }
+        Ok(Some(row))
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        (self.current, self.ahead, self.done) = (None, None, false);
+        self.input.rescan(ex, params)
+    }
+}
+
+/// PG's Incremental Sort: a `SortOp` over one group of `Groups` at a time, so that only a group is held
+/// and nothing past the last group that is wanted is read.
+struct IncrementalSortOp(SortOp);
+
+impl IncrementalSortOp {
+    fn restart(&mut self) {
+        self.0.rows.clear();
+        self.0.walk = Walk::default();
+        self.0.filled = false;
+    }
+}
+
+impl RowSource for IncrementalSortOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        loop {
+            if let Some(row) = self.0.next(ex)? {
+                return Ok(Some(row));
+            }
+            // Only the pass after the last group finds no row.
+            if self.0.rows.is_empty() {
+                return Ok(None);
+            }
+            self.restart();
+        }
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.restart();
+        self.0.input.rescan(ex, params)
+    }
 }
 
 /// Why a limit gives no more rows.

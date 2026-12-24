@@ -438,6 +438,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 /// evaluated over. Children nodes are not entered.
 pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
             each_opt(&mut n.one_time_filter, Scope::NoRow, f)?;
@@ -555,6 +556,8 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 each_vec(&mut w.args, Scope::Input, f)?;
                 each_opt(&mut w.filter, Scope::Input, f)?;
             }
+            each_opt(&mut n.run_condition, Scope::Own, f)?;
+            each_opt(&mut n.filter, Scope::Own, f)?;
         }
         NodeKind::Sort(n) => {
             for k in n.keys.iter_mut() {
@@ -684,6 +687,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
             out.extend(n.one_time_filter.iter());
@@ -786,6 +790,8 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 out.extend(w.args.iter());
                 out.extend(w.filter.iter());
             }
+            out.extend(n.run_condition.iter());
+            out.extend(n.filter.iter());
         }
         NodeKind::Sort(n) => {
             for k in &n.keys {
@@ -976,7 +982,16 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
             *e = translate(taken, scopes.get(scope))?;
             Ok(())
         };
-        for_each_expr_mut(&mut node.kind, &mut visit)?;
+        match &mut node.kind {
+            // A projection that hands its input on column by column, as a sub-query scan does, reads them by
+            // position: two of them may be written the same way (`SELECT random() x, random() y`).
+            NodeKind::Project(n) if child_vars.first().is_some_and(|vars| *vars == n.exprs) => {
+                for (slot, e) in (0u32..).zip(n.exprs.iter_mut()) {
+                    *e = BoundExpr::input_ref(slot, e.ty);
+                }
+            }
+            kind => for_each_expr_mut(kind, &mut visit)?,
+        }
     }
 
     for (child, vars) in node.children_mut().into_iter().zip(child_vars.into_iter()) {
@@ -1231,6 +1246,7 @@ mod tests {
         let agg_expr = count_expr(col(1, 2));
         let mut agg = PlanNode::new(
             NodeKind::Aggregate(Box::new(AggregateNode {
+                split: Default::default(),
                 strategy: AggStrategy::Hashed,
                 input: scan(1, 2),
                 group_keys: vec![col(1, 1)],
@@ -1325,6 +1341,9 @@ mod tests {
                     between: false,
                 },
                 window_name: "w".to_string(),
+                run_condition: None,
+                filter: None,
+                top: true,
                 funcs: vec![WindowCall {
                     func: 3100,
                     name: "row_number".to_string(),

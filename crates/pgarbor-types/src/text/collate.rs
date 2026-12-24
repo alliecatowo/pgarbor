@@ -274,6 +274,20 @@ pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollatio
     }
 }
 
+/// The bytes a string hash reads: those of the string, or of its sort key under a nondeterministic
+/// collation, so that equal strings hash alike.
+pub(crate) fn hash_input<'s>(env: &dyn TypeEnv, s: &'s str) -> Result<std::borrow::Cow<'s, [u8]>> {
+    match env.text_order() {
+        TextOrder::Icu(c) if !c.deterministic => {
+            let mut key: Vec<u8> = c.sort_key(s);
+            key.push(0);
+            Ok(key.into())
+        }
+        TextOrder::Indeterminate => Err(indeterminate("string hashing")),
+        _ => Ok(super::encoding::server_bytes(env.database_text().encoding, s)),
+    }
+}
+
 /// 0A000 for what PostgreSQL does not do under a nondeterministic collation either.
 pub(crate) fn refuse_nondeterministic(env: &dyn TypeEnv, operation: &str) -> Result<()> {
     match env.text_order() {
@@ -447,7 +461,9 @@ impl IcuCollator {
     /// Open the collation of a language tag, with the collation settings in its `-u-` extension.
     pub fn open(tag: &str) -> Result<IcuCollator> {
         let locale = Locale::try_from_str(tag).map_err(|_| unsupported(tag))?;
+        check_settings(tag)?;
         let mut options = CollatorOptions::default();
+        let mut backwards = None;
         for (key, value) in locale.extensions.unicode.keywords.iter() {
             let value = value.to_string();
             match (key.as_str(), value.as_str()) {
@@ -467,16 +483,32 @@ impl IcuCollator {
                 // Read from the locale by the collator itself.
                 ("kn", "" | "true" | "false") | ("kf", "upper" | "lower" | "false") | ("co", _) => {}
                 // Canonically equivalent strings always compare equal here.
-                ("kk", "" | "true" | "false") | ("kb", "false") => {}
+                ("kk", "" | "true" | "false") => {}
+                ("kb", "" | "true") => backwards = Some(true),
+                ("kb", "false") => backwards = Some(false),
                 ("ks" | "ka" | "kv" | "kc" | "kn" | "kf" | "kk" | "kb" | "kh" | "kr" | "vt", _) => return Err(unsupported(tag)),
                 // Not a collation setting.
                 _ => {}
             }
         }
-        let collator = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
+        let language = locale.id.language.to_string();
+        let region = locale.id.region.map(|r| r.to_string());
+        let mut opened = locale.clone();
+        // ICU4X takes a backwards second level from the data alone. Canadian French is the root order with it.
+        let canadian = language == "fr" && region.as_deref() == Some("CA");
+        match backwards {
+            Some(true) if ROOT_ORDER.contains(&language.as_str()) => {
+                let french = Locale::try_from_str("fr-CA").map_err(|_| unsupported(tag))?;
+                opened.id = french.id;
+            }
+            Some(true) => return Err(unsupported(tag)),
+            Some(false) if canadian => opened.id.region = None,
+            _ => {}
+        }
+        let collator = Collator::try_new((&opened).into(), options).map_err(|_| unsupported(tag))?;
         options.strength = Some(Strength::Primary);
-        let primary = Collator::try_new((&locale).into(), options).map_err(|_| unsupported(tag))?;
-        Ok(IcuCollator { collator, primary, language: locale.id.language.to_string(), custom: None })
+        let primary = Collator::try_new((&opened).into(), options).map_err(|_| unsupported(tag))?;
+        Ok(IcuCollator { collator, primary, language, custom: None })
     }
 
     /// [`IcuCollator::open`] with custom rules (`collicurules`).
@@ -681,6 +713,27 @@ fn split_literal(pattern: &str) -> Result<(String, &str)> {
         }
     }
     Ok((literal, ""))
+}
+
+/// What `ucol_open` refuses: a collation setting of a language tag with a value it does not take.
+pub fn check_settings(tag: &str) -> Result<()> {
+    let Ok(locale) = Locale::try_from_str(tag) else { return Ok(()) };
+    for (key, value) in locale.extensions.unicode.keywords.iter() {
+        let value = value.to_string();
+        let known = match key.as_str() {
+            "ks" => matches!(value.as_str(), "level1" | "level2" | "level3" | "level4" | "identic"),
+            "ka" => matches!(value.as_str(), "noignore" | "shifted"),
+            "kv" => matches!(value.as_str(), "space" | "punct" | "symbol" | "currency"),
+            "kf" => matches!(value.as_str(), "upper" | "lower" | "false"),
+            "kb" | "kc" | "kh" | "kk" | "kn" => matches!(value.as_str(), "" | "true" | "false"),
+            _ => true,
+        };
+        if !known {
+            let message = format!("could not open collator for locale \"{tag}\": U_ILLEGAL_ARGUMENT_ERROR");
+            return Err(PgError::new(SqlState::INTERNAL_ERROR, message));
+        }
+    }
+    Ok(())
 }
 
 fn unsupported(tag: &str) -> PgError {

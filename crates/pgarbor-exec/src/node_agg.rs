@@ -53,7 +53,7 @@ use std::collections::{HashMap, HashSet};
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{AggCall, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec, WindowCall};
+use pgarbor_plan::plan::{AggCall, AggSplit, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec, WindowCall};
 use crate::node_window::WindowInput;
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::text::collate::with_collation;
@@ -437,6 +437,8 @@ pub(crate) fn user_window_aggregate(
 
 /// One group: its key values and the state of every aggregate call.
 struct Group {
+    /// Where a participant of a parallel aggregation first saw the group, in the order of the serial scan.
+    place: u64,
     /// One value per `group_keys` entry; NULL for keys outside the grouping set.
     keys: Vec<Datum>,
     insts: Vec<AggInstance>,
@@ -474,6 +476,20 @@ struct AggregateOp {
     memory: Option<HashMemory>,
     /// Groups HAVING rejected.
     removed: u64,
+    split: AggSplit,
+    /// In a participant: the place in the shared scans its rows come from.
+    place: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
+    /// The final step of a sorted aggregation: the group keys its groups come out ordered by.
+    merge: Vec<(usize, SortKeyRt)>,
+}
+
+/// The states one participant of a partial aggregation ended up with.
+pub struct PartialGroups(Vec<Group>);
+
+impl PartialGroups {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -493,7 +509,7 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     for members in &set_lists {
         sets.push(make_set(members, &n.group_keys)?);
     }
-    let sorted_mode = !grouping && matches!(n.strategy, AggStrategy::Sorted) && nkeys > 0;
+    let sorted_mode = n.split == AggSplit::Simple && !grouping && matches!(n.strategy, AggStrategy::Sorted) && nkeys > 0;
     let mut calls = Vec::with_capacity(n.aggs.len());
     for call in &n.aggs {
         let mut rt = build_call(call);
@@ -528,6 +544,15 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     } else {
         None
     };
+    let place = b.participant.as_ref().map(|p| std::sync::Arc::clone(&p.place));
+    let mut merge = Vec::new();
+    if let (AggSplit::Final, NodeKind::Gather(g)) = (n.split, &n.input.kind) {
+        for spec in &g.merge {
+            if let Some(at) = n.group_keys.iter().position(|k| *k == spec.expr) {
+                merge.push((at, SortKeyRt::from_spec(spec)));
+            }
+        }
+    }
     let input = b.child(&n.input)?;
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
@@ -548,6 +573,9 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         cur: None,
         memory,
         removed: 0,
+        split: n.split,
+        place,
+        merge,
     }))
 }
 
@@ -876,7 +904,7 @@ fn find_or_create(
         keys[k] = kv[k].clone();
     }
     let insts = new_instances(ex, calls, row)?;
-    table.groups.push(Group { keys, insts });
+    table.groups.push(Group { place: 0, keys, insts });
     let gi = table.groups.len() - 1;
     table.index.insert(bytes, gi);
     Ok(gi)
@@ -894,8 +922,50 @@ fn keys_match(ex: &Executor, types: &[(TypeId, Oid)], a: &[Datum], b: &[Datum]) 
 
 impl AggregateOp {
     /// Hashed mode: consume the whole input into one hash table per grouping set.
+    /// The final step: put together the states the participants ended up with.
+    fn combine(&mut self, ex: &mut Executor) -> Result<()> {
+        let parts = self.input.take_partial(ex)?.ok_or_else(|| PgError::internal("no partial aggregation below"))?;
+        let mut groups: Vec<Group> = parts.into_iter().flat_map(|p| p.0).collect();
+        groups.sort_by_key(|g| g.place);
+        let (Some(set), Some(table)) = (self.sets.first(), self.tables.first_mut()) else { return Ok(()) };
+        for group in groups {
+            ex.tick(&mut self.ticks)?;
+            let member_vals: Vec<Datum> = set.members.iter().map(|&k| group.keys[k].clone()).collect();
+            let bytes = encode_key_vec(&ex.se().env, &set.key_cols, &member_vals)?;
+            match table.index.get(&bytes) {
+                None => {
+                    table.index.insert(bytes, table.groups.len());
+                    table.groups.push(group);
+                }
+                Some(&at) => {
+                    for ((c, into), from) in self.calls.iter().zip(&mut table.groups[at].insts).zip(group.insts) {
+                        if let (GroupState::Builtin(a), GroupState::Builtin(b)) = (&mut into.state, &from.state) {
+                            let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
+                        }
+                    }
+                }
+            }
+        }
+        if !self.merge.is_empty() {
+            let keys: Vec<SortKeyRt> = self.merge.iter().map(|(_, k)| k.clone()).collect();
+            let mut order: Vec<(Vec<Datum>, Group)> = std::mem::take(&mut table.groups)
+                .into_iter()
+                .map(|g| (self.merge.iter().map(|(at, _)| g.keys[*at].clone()).collect(), g))
+                .collect();
+            crate::sortutil::sort_pairs(ex, &keys, &mut order)?;
+            table.groups = order.into_iter().map(|(_, g)| g).collect();
+        }
+        Ok(())
+    }
+
     fn consume(&mut self, ex: &mut Executor) -> Result<()> {
-        while let Some(row) = self.input.next(ex)? {
+        if self.split == AggSplit::Final {
+            self.combine(ex)?;
+        }
+        loop {
+            let next = if self.split == AggSplit::Final { None } else { self.input.next(ex)? };
+            let Some(row) = next else { break };
             ex.tick(&mut self.ticks)?;
             let kv = eval_exprs(ex, &self.keys, &row)?;
             let mut hashed = 0;
@@ -903,6 +973,9 @@ impl AggregateOp {
                 let known = self.tables[si].groups.len();
                 let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
                 let group = &mut self.tables[si].groups[gi];
+                if gi == known {
+                    group.place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
+                }
                 if self.sets[si].members.is_empty() {
                     feed_row(ex, &self.calls, &mut group.insts, &row, None)?;
                     continue;
@@ -987,7 +1060,7 @@ impl AggregateOp {
                 }
                 continue;
             }
-            let mut fresh = Group { keys: kv, insts: new_instances(ex, &self.calls, &row)? };
+            let mut fresh = Group { place: 0, keys: kv, insts: new_instances(ex, &self.calls, &row)? };
             feed_row(ex, &self.calls, &mut fresh.insts, &row, None)?;
             if let Some(mut finished) = self.cur.replace(fresh) {
                 if let Some(out) = emit_group(ex, &self.calls, &self.sets[0], false, &mut finished, &self.having)? {
@@ -1000,6 +1073,15 @@ impl AggregateOp {
 }
 
 impl RowSource for AggregateOp {
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
+        if self.split != AggSplit::Partial {
+            return Ok(None);
+        }
+        self.consume(ex)?;
+        let groups = self.tables.first_mut().map(std::mem::take).map_or_else(Vec::new, |t| t.groups);
+        Ok(Some(vec![PartialGroups(groups)]))
+    }
+
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.sorted_mode {
             self.next_sorted(ex)
@@ -1142,6 +1224,9 @@ mod tests {
             cur: None,
             memory: None,
             removed: 0,
+            split: Default::default(),
+            place: None,
+            merge: Vec::new(),
         })
     }
 

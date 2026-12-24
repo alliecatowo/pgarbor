@@ -81,6 +81,7 @@ pub fn call_function(
     args: Vec<Datum>,
     arg_types: Vec<TypeId>,
     result_type: TypeId,
+    collation: Oid,
 ) -> Result<CallOutput> {
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
@@ -104,6 +105,7 @@ pub fn call_function(
     interp.ret_type = result_type;
     interp.record_desc = record_desc;
     interp.atomic = true;
+    interp.collation = collation;
     if result_type.oid == oids::TRIGGER || result_type.oid == oids::EVENT_TRIGGER {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,

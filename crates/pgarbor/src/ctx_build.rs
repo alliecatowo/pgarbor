@@ -378,6 +378,7 @@ impl Session {
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
             let read_only = txn.is_read_only();
+            txn.stats().set_counting(guc.show("track_counts").map_or(true, |v| v != "off"));
             let mut kv = txn.kv(command);
             kv.set_no_key_update(false);
 

@@ -213,6 +213,14 @@ impl Count {
 }
 
 impl AggState for Count {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.n += other.n;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         if self.counts(args) {
             self.n += 1;
@@ -263,6 +271,15 @@ impl IntSum {
 }
 
 impl AggState for IntSum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.sum += other.sum;
+        self.n += other.n;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         self.apply(args, 1)
     }
@@ -328,6 +345,23 @@ impl NumSum {
 }
 
 impl AggState for NumSum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.finite = arith::add(&self.finite, &other.finite)?;
+        self.n += other.n;
+        self.nan += other.nan;
+        self.pinf += other.pinf;
+        self.ninf += other.ninf;
+        if other.scale > self.scale {
+            (self.scale, self.at_scale) = (other.scale, other.at_scale);
+        } else if other.scale == self.scale {
+            self.at_scale += other.at_scale;
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("sum", args)?;
         if a.is_null() {
@@ -423,6 +457,17 @@ impl IntervalSum {
 }
 
 impl AggState for IntervalSum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.sum = ival::add(&self.sum, &other.sum)?;
+        self.n += other.n;
+        self.pinf += other.pinf;
+        self.ninf += other.ninf;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("sum", args)?;
         if a.is_null() {
@@ -472,6 +517,16 @@ struct MoneySum {
 }
 
 impl AggState for MoneySum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if let Some(sum) = other.sum {
+            self.transition(&[Datum::Int8(sum)], ctx)?;
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let v = match one_arg("sum", args)? {
             Datum::Null => return Ok(()),
@@ -493,6 +548,16 @@ struct Float4Sum {
 }
 
 impl AggState for Float4Sum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if let Some(sum) = other.sum {
+            self.transition(&[Datum::Float4(sum)], ctx)?;
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("sum", args)?;
         let v = match a {
@@ -525,6 +590,16 @@ struct Float8Sum {
 }
 
 impl AggState for Float8Sum {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if let Some(sum) = other.sum {
+            self.transition(&[Datum::Float8(sum)], ctx)?;
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("sum", args)?;
         let v = match a {
@@ -566,6 +641,29 @@ struct FloatAvg {
 }
 
 impl AggState for FloatAvg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if other.n == 0 {
+            return Ok(());
+        }
+        if self.n == 0 {
+            (self.n, self.sx, self.sxx) = (other.n, other.sx, other.sxx);
+            return Ok(());
+        }
+        let (n1, n2) = (self.n as f64, other.n as f64);
+        let sx = self.sx + other.sx;
+        if sx.is_infinite() && !self.sx.is_infinite() && !other.sx.is_infinite() {
+            return Err(float_overflow());
+        }
+        let tmp = self.sx / n1 - other.sx / n2;
+        self.sxx += other.sxx + n1 * n2 * tmp * tmp / (n1 + n2);
+        self.n += other.n;
+        self.sx = sx;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("avg", args)?;
         let v = match a {
@@ -614,6 +712,16 @@ struct MinMax {
 }
 
 impl AggState for MinMax {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if let Some(value) = &other.cur {
+            self.transition(std::slice::from_ref(value), ctx)?;
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], ctx: &FuncCtx) -> Result<()> {
         let a = one_arg(if self.is_max { "max" } else { "min" }, args)?;
         if a.is_null() {
@@ -672,6 +780,16 @@ impl BoolAgg {
 }
 
 impl AggState for BoolAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.n += other.n;
+        self.t += other.t;
+        self.f += other.f;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         self.apply(args, 1)
     }
@@ -713,6 +831,23 @@ struct BitAgg {
 }
 
 impl AggState for BitAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if let Some(v) = other.cur {
+            self.cur = Some(match self.cur {
+                None => v,
+                Some(c) => match self.op {
+                    BitOp::And => c & v,
+                    BitOp::Or => c | v,
+                    BitOp::Xor => c ^ v,
+                },
+            });
+        }
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("bit_and", args)?;
         let v: i64 = match a {
@@ -752,6 +887,15 @@ struct BitStringAgg {
 }
 
 impl AggState for BitStringAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        match &super::same::<Self>(other)?.cur {
+            Some(v) => self.transition(std::slice::from_ref(v), ctx),
+            None => Ok(()),
+        }
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("bit_and", args)?;
         if a.is_null() {

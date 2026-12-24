@@ -94,6 +94,8 @@ pub enum ObjClass {
     /// pg_statistic_ext (amendment pgarbor-catalog-statistics).
     Statistic,
     TsDictionary,
+    TsParser,
+    TsTemplate,
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
     Policy,
@@ -151,6 +153,8 @@ impl ObjClass {
             ObjClass::Subscription => PG_SUBSCRIPTION,
             ObjClass::Statistic => PG_STATISTIC_EXT,
             ObjClass::TsDictionary => PG_TS_DICT,
+            ObjClass::TsParser => 3601,
+            ObjClass::TsTemplate => 3764,
             ObjClass::Transform => PG_TRANSFORM,
             ObjClass::ForeignDataWrapper => PG_FOREIGN_DATA_WRAPPER,
             ObjClass::ForeignServer => PG_FOREIGN_SERVER,
@@ -195,6 +199,8 @@ impl ObjClass {
             PG_TS_CONFIG => ObjClass::TsConfig,
             PG_STATISTIC_EXT => ObjClass::Statistic,
             PG_TS_DICT => ObjClass::TsDictionary,
+            3601 => ObjClass::TsParser,
+            3764 => ObjClass::TsTemplate,
             PG_TRANSFORM => ObjClass::Transform,
             PG_FOREIGN_DATA_WRAPPER => ObjClass::ForeignDataWrapper,
             PG_FOREIGN_SERVER => ObjClass::ForeignServer,

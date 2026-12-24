@@ -5,6 +5,7 @@
 //! reachable from it stay valid and unchanged (copy-on-write), so snapshots holding old roots keep
 //! reading consistent data. No sibling pointers exist (they are incompatible with path copying);
 //! iteration keeps a root-to-leaf stack.
+mod apply;
 pub mod bulk;
 pub mod delete;
 pub mod insert;

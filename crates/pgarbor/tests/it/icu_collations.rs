@@ -274,7 +274,7 @@ fn a_pruned_case_keeps_its_indeterminate_collation() {
 }
 
 #[test]
-fn user_operators_reject_an_icu_collation_in_every_comparison_form() {
+fn user_operators_compare_under_an_icu_collation_in_every_form() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
@@ -287,8 +287,7 @@ fn user_operators_reject_an_icu_collation_in_every_comparison_form() {
         "'A' COLLATE ci === ALL (ARRAY['a'])",
         "'A' COLLATE ci === ANY (SELECT 'a'::text)",
     ] {
-        let refused = s.simple_query(&format!("SELECT {test}"));
-        assert!(refused.is_err_and(|e| e.sqlstate.code() == "0A000"), "{test}");
+        assert_eq!(rows(&mut s, &format!("SELECT {test}")), [[Datum::Bool(true)]], "{test}");
     }
     assert_eq!(rows(&mut s, "SELECT 'a' === ANY (ARRAY['a'])"), [[Datum::Bool(true)]]);
 }

@@ -172,6 +172,7 @@ impl Search<'_> {
                 let out: Vec<OutCol> = group_keys.iter().map(|e| name_of(&input, e)).collect();
                 let vars = group_keys.clone();
                 let kind = AggregateNode {
+                    split: Default::default(),
                     strategy: AggStrategy::Hashed,
                     input,
                     group_keys,
@@ -324,7 +325,7 @@ fn sort(st: &PlannerState, input: PlanNode, keys: Vec<SortKeySpec>) -> PlanNode 
     let cost = crate::join_cost::Input::of(&input).sorted(st.ctx.options.work_mem).cost;
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..input.est };
     let (out, vars) = (input.out.clone(), input.vars.clone());
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None })), out);
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { presorted: 0, input, keys: keys.clone(), limit: None })), out);
     (node.vars, node.ordering, node.est) = (vars, keys, est);
     node
 }

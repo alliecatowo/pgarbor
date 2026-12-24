@@ -223,32 +223,54 @@ fn is_dml(stmt: &BoundStatement) -> bool {
     target_of(stmt).is_some()
 }
 
-/// Reject a data-modifying statement in WITH that rules would rewrite.
-pub fn check_nested(b: &mut Binder, stmt: &BoundStatement) -> Result<()> {
+/// Apply the rules to a data-modifying statement in WITH (PG `RewriteQuery` on the CTEs): the one action of an
+/// unconditional DO INSTEAD rule takes its place, and whatever else rules would do is refused. Returns the statement
+/// to run and what the one written needs on its target.
+pub fn rewrite_nested(b: &mut Binder, stmt: BoundStatement) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
     let views = std::mem::take(&mut b.ruled_views);
-    if let BoundStatement::Merge(m) = stmt {
-        return reject_merge(b, m.target.oid);
+    if let BoundStatement::Merge(m) = &stmt {
+        reject_merge(b, m.target.oid)?;
+        return Ok((stmt, Vec::new()));
     }
-    let Some((target, kind)) = target_of(stmt) else { return Ok(()) };
-    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(()) };
-    check_on_conflict(stmt, rel)?;
+    let Some((target, kind)) = target_of(&stmt) else { return Ok((stmt, Vec::new())) };
+    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok((stmt, Vec::new())) };
+    check_on_conflict(&stmt, rel)?;
     // A retargeted view statement is subject to the rules of the views too, not only the base table's.
+    let through_view = !views.is_empty();
     let mut rules = rules_of(b, views.into_iter().chain([target.oid]).map(|oid| (oid, kind)).collect());
     rules.retain(|r| r.instead || !r.actions.is_empty());
     if rules.is_empty() {
-        return Ok(());
+        return Ok((stmt, Vec::new()));
     }
-    Err(feature(if rules.iter().any(|r| r.instead && r.actions.is_empty() && r.qual.is_none()) {
-        "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH"
+    let refused = if rules.iter().any(|r| r.instead && r.actions.is_empty() && r.qual.is_none()) {
+        Some("DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().any(|r| r.instead && r.qual.is_some()) {
-        "conditional DO INSTEAD rules are not supported for data-modifying statements in WITH"
+        Some("conditional DO INSTEAD rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().any(|r| !r.instead) {
-        "DO ALSO rules are not supported for data-modifying statements in WITH"
+        Some("DO ALSO rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().map(|r| r.actions.len()).sum::<usize>() > 1 {
-        "multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH"
+        Some("multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH")
     } else {
-        return Err(unsupported("a data-modifying statement in WITH on a table with rules"));
-    }))
+        None
+    };
+    if let Some(message) = refused {
+        return Err(feature(message));
+    }
+    if through_view {
+        return Err(unsupported("a data-modifying statement in WITH on a view with rules"));
+    }
+    let levels = Levels { stmt, updated: Vec::new() };
+    let BoundStatement::Rewritten(rewritten) = rewrite(b, levels)? else {
+        return Err(PgError::internal("a statement with an INSTEAD rule was not rewritten"));
+    };
+    let BoundRewritten { mut queries, requires, .. } = *rewritten;
+    match (queries.pop(), queries.is_empty()) {
+        (Some(BoundStatement::Notify { .. }), true) => {
+            Err(feature("DO INSTEAD NOTIFY rules are not supported for data-modifying statements in WITH"))
+        }
+        (Some(query), true) if target_of(&query).is_some() => Ok((query, requires)),
+        _ => Err(unsupported("this rule action for a data-modifying statement in WITH")),
+    }
 }
 
 /// Rewrite a top-level statement; statements no rule applies to are returned unchanged.

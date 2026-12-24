@@ -318,6 +318,8 @@ pub struct Txn {
     pub(crate) prepared_gid: Option<String>,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
+    /// What the transaction counted for the cumulative statistics.
+    pub(crate) stats: pgarbor_common::relstats::TxnStats,
 }
 
 // CONTRACT: Txn moves between threads with its session (wire: thread per connection).
@@ -386,7 +388,9 @@ impl Txn {
         let id = engine.next_txn_id();
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
+        let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
         Ok(Txn {
+            stats,
             engine,
             branch: session.branch,
             branch_name: head.record.name.clone(),
@@ -668,6 +672,11 @@ impl Txn {
     /// of the operations already queued stay closed.
     fn reopen_database(&self, oid: Oid) {
         self.engine.sessions().reopen_one(self.id, self.branch, oid);
+    }
+
+    /// The cumulative statistics as this transaction counts and sees them.
+    pub fn stats(&self) -> &pgarbor_common::relstats::TxnStats {
+        &self.stats
     }
 
     pub fn database(&self) -> Oid {
@@ -1341,6 +1350,8 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
+        // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();

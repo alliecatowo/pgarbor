@@ -242,6 +242,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::TsParser(_) | ExtObject::TsTemplate(_) => continue,
             ExtObject::BuiltinRoutineAcl(a) => {
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
@@ -868,10 +869,24 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             for dictionary in dictionaries {
                 push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
             }
+            if c.parser >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsParser, c.parser), DepType::Normal);
+            }
         }
         ExtObject::TsDict(d) => {
             let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
             push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
+            if d.template >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsTemplate, d.template), DepType::Normal);
+            }
+        }
+        ExtObject::TsParser(p) => {
+            let me = ObjectAddress::new(ObjClass::TsParser, p.oid);
+            push(out, me, ObjectAddress::namespace(p.namespace), DepType::Normal);
+        }
+        ExtObject::TsTemplate(t) => {
+            let me = ObjectAddress::new(ObjClass::TsTemplate, t.oid);
+            push(out, me, ObjectAddress::namespace(t.namespace), DepType::Normal);
         }
         ExtObject::Statistic(s) => {
             let me = ObjectAddress::new(ObjClass::Statistic, s.oid);

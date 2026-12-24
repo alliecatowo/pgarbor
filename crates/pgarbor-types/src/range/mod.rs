@@ -8,6 +8,7 @@
 //! - an empty range is `bounds: None`; an unbounded side has no value and is never inclusive;
 //! - a discrete range is stored in canonical `[)` form;
 //! - the ranges of a multirange are sorted, non-empty, and neither overlap nor touch.
+use crate::text::collate::with_collation;
 use crate::compare;
 use crate::context::TypeEnv;
 use crate::datum::{type_mismatch, Datum, TypeId};
@@ -249,6 +250,8 @@ pub(crate) fn multirange_arg(d: &Datum) -> Result<&Multirange> {
 pub(crate) struct Subtype<'a> {
     env: &'a dyn TypeEnv,
     subtype: Oid,
+    /// `rngcollation`.
+    collation: Oid,
     pub(crate) canonical: Option<Canonical>,
 }
 
@@ -272,11 +275,12 @@ impl Side {
 impl<'a> Subtype<'a> {
     pub(crate) fn of_range(env: &'a dyn TypeEnv, range: Oid) -> Result<Subtype<'a>> {
         let info = range_info(env, range)?;
-        Ok(Subtype { env, subtype: info.subtype, canonical: info.canonical })
+        Ok(Subtype { env, subtype: info.subtype, collation: info.collation, canonical: info.canonical })
     }
 
     pub(crate) fn cmp_values(&self, a: &Datum, b: &Datum) -> Result<Ordering> {
-        compare::cmp_datums(self.env, TypeId::of(self.subtype), a, b)
+        // The bounds are ordered by the collation of the range type, whatever that of the statement.
+        with_collation(self.env, self.collation, |env| compare::cmp_datums(env, TypeId::of(self.subtype), a, b))
     }
 
     /// Order of two bounds by position on the number line, ignoring inclusivity.

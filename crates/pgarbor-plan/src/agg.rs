@@ -312,7 +312,8 @@ pub fn build_aggregate(
     let mut having: Vec<BoundExpr> = Vec::new();
     let mut below: Vec<BoundExpr> = Vec::new();
     for c in having_conjuncts {
-        if can_push_below(&c, &group_exprs, plain_group) {
+        let is_key = |e: &BoundExpr| group_exprs.contains(e);
+        if can_push_below(&c, &group_exprs, plain_group) && !pushdown::splits_groups(st.ctx.env, &c, &is_key) {
             below.push(c);
         } else {
             having.push(c);
@@ -479,6 +480,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: input.est.width };
 
     let kind = NodeKind::Aggregate(Box::new(AggregateNode {
+        split: Default::default(),
         strategy,
         input,
         group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
@@ -591,7 +593,12 @@ fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
 /// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
 /// have costs that follow PG's; any other input is hashed.
 fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> Result<bool> {
-    let table = match &child.kind {
+    // A projection that only computes keys leaves it the same scan.
+    let scan = match &child.kind {
+        NodeKind::Project(p) if p.scan.is_none() => &p.input,
+        _ => child,
+    };
+    let table = match &scan.kind {
         NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
         NodeKind::IndexScan(s) => s.table.oid,
         NodeKind::BitmapHeapScan(s) => s.table.oid,
@@ -747,7 +754,7 @@ fn insert_sort(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>) -> Re
     let size = SortSize { rows: child.est.rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
     let cost = Cost { startup: child.est.startup_cost, total: child.est.total_cost }.sorted(size);
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
-    let kind = NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit: None }));
+    let kind = NodeKind::Sort(Box::new(SortNode { presorted: 0, input: child, keys: keys.clone(), limit: None }));
     let mut node = st.new_node(kind, out);
     node.vars = vars;
     node.est = est;

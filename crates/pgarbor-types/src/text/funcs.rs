@@ -45,6 +45,7 @@
 //! - Known gaps in this module: `casefold` (needs simple case-folding tables), `normalize` /
 //!   `is_normalized` / `unicode_assigned` (need Unicode normalization and assignment tables) and
 //!   `to_ascii` (locale transliteration tables) return 0A000 through `unsupported`.
+use super::collate::hash_input;
 use crate::catalog_data::BuiltinProc;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended, pg_hash_uint32, pg_hash_uint32_extended};
 use crate::context::FuncCtx;
@@ -439,21 +440,21 @@ text_cmp_int!(btbpchar_pattern_cmp, Compare::BpcharPattern);
 // ---------------------------------------------------------------------------------------------
 
 fn hashtext(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(text_arg(a, 0)?))? as i32))
+    Ok(Datum::Int4(pg_hash_bytes(&hash_input(ctx.env, text_arg(a, 0)?)?)? as i32))
 }
 
 fn hashtextextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(text_arg(a, 0)?), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&hash_input(ctx.env, text_arg(a, 0)?)?, seed)? as i64))
 }
 
 fn hashbpchar(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Int4(pg_hash_bytes(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)))? as i32))
+    Ok(Datum::Int4(pg_hash_bytes(&hash_input(ctx.env, bpchar_trimmed(text_arg(a, 0)?))?)? as i32))
 }
 
 fn hashbpcharextended(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let seed = int8_arg(a, 1)? as u64;
-    Ok(Datum::Int8(pg_hash_bytes_extended(&ctx.server_bytes(bpchar_trimmed(text_arg(a, 0)?)), seed)? as i64))
+    Ok(Datum::Int8(pg_hash_bytes_extended(&hash_input(ctx.env, bpchar_trimmed(text_arg(a, 0)?))?, seed)? as i64))
 }
 
 /// `hashchar`: `hash_uint32((int32) PG_GETARG_CHAR(0))`, where `char` is signed in the C ABI.

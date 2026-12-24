@@ -374,7 +374,7 @@ impl<'a> RowVersions<'a> {
         for r in data.relations.values() {
             within.insert(r.rowtype, (r.oid, ROW_TYPE));
             within.insert(r.array_type, (r.oid, ROW_TYPE));
-            if let Some(toast) = r.toast {
+            if let Some(toast) = &r.toast {
                 within.insert(toast.table, (r.oid, TOAST_ROW));
                 within.insert(toast.index, (r.oid, TOAST_INDEX_ROW));
             }

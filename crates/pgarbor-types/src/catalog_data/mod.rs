@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub mod aggregates;
+pub mod estimators;
 pub mod casts;
 pub mod operators;
 mod pgarbor_procs;

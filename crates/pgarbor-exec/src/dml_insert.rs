@@ -158,6 +158,7 @@ pub(crate) fn store_new_row_with(
     ready: &mut Vec<(Oid, index_key::EntryKey)>,
 ) -> Result<u64> {
     let rowid = rowstore::insert_heap(ex, td, row)?;
+    crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
     let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
     constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
@@ -283,6 +284,7 @@ mod tests {
             missing: None,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 

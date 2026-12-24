@@ -88,8 +88,6 @@ EMPTY = {
     ("pg_catalog", "pg_stat_progress_create_index"): "index builds are synchronous and not reported",
     ("pg_catalog", "pg_stat_progress_vacuum"): "no long-running maintenance command reports progress",
     ("pg_catalog", "pg_stat_recovery_prefetch"): "no recovery",
-    ("pg_catalog", "pg_stat_user_functions"): "function call statistics are not collected (track_functions = none)",
-    ("pg_catalog", "pg_stat_xact_user_functions"): "function call statistics are not collected",
     ("information_schema", "transforms"): "transforms are unsupported",
 }
 

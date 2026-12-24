@@ -36,7 +36,11 @@ impl<'a> CatalogTxn<'a> {
             AlterTsDictionaryOptions { name, defs } => self.alter_ts_dict_options(name, defs),
             AlterTsDictionary { name, action } => self.alter_ts_dict(name, action),
             DropTsDictionaries { names, if_exists, cascade } => self.drop_ts_dicts(names, *if_exists, *cascade),
-            DropTsParsers { template, names, if_exists } => self.drop_ts_parsers(*template, names, *if_exists),
+            CreateTsSupport { template, name, defs } => self.create_ts_support(*template, name, defs),
+            AlterTsSupport { template, name, action } => self.alter_ts_support(*template, name, action),
+            DropTsParsers { template, names, if_exists, cascade } => {
+                self.drop_ts_parsers(*template, names, *if_exists, *cascade)
+            }
             CreateOperator { name, defs } => self.create_operator(name, defs).map(|_| ()),
             AlterOperatorSet { op, defs } => self.alter_operator_set(op, defs),
             AlterOperatorOwner { op, owner } => self.alter_operator_owner(op, *owner),

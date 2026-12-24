@@ -325,6 +325,14 @@ fn comment_address(b: &mut Binder, o: &ObjectRef) -> Result<ObjectAddress> {
                     .lookup_ts_config(&q)?
                     .map(|c| ObjectAddress::new(ObjClass::TsConfig, c.oid))
                     .ok_or_else(|| undefined(format!("text search configuration \"{shown}\" does not exist"))),
+                "TEXT SEARCH PARSER" => env
+                    .lookup_ts_parser(&q)?
+                    .map(|p| ObjectAddress::new(ObjClass::TsParser, p.oid))
+                    .ok_or_else(|| undefined(format!("text search parser \"{shown}\" does not exist"))),
+                "TEXT SEARCH TEMPLATE" => env
+                    .lookup_ts_template(&q)?
+                    .map(|t| ObjectAddress::new(ObjClass::TsTemplate, t.oid))
+                    .ok_or_else(|| undefined(format!("text search template \"{shown}\" does not exist"))),
                 "LANGUAGE" => env
                     .snapshot()
                     .language_by_name(&q.name)
@@ -571,8 +579,19 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
             if_exists: *if_exists,
             cascade: *cascade,
         })),
-        ExtStmt::DropTsParsers { template, names, if_exists } => Ok(ext(ExtDdl::DropTsParsers {
+        ExtStmt::CreateTsSupport { template, name, defs } => {
+            let name = qname(b, name)?;
+            let defs = ts_args(b, defs);
+            Ok(ext(ExtDdl::CreateTsSupport { template: *template, name, defs }))
+        }
+        ExtStmt::AlterTsSupport { template, name, action } => Ok(ext(ExtDdl::AlterTsSupport {
             template: *template,
+            name: qname(b, name)?,
+            action: alter_ext(b, action)?,
+        })),
+        ExtStmt::DropTsParsers { template, names, if_exists, cascade } => Ok(ext(ExtDdl::DropTsParsers {
+            template: *template,
+            cascade: *cascade,
             names: names.iter().map(|n| qname(b, n)).collect::<Result<_>>()?,
             if_exists: *if_exists,
         })),

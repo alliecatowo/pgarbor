@@ -74,9 +74,10 @@ pub fn delete_one(
                 if crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
                     return Ok(None);
                 }
-            } else if policy.quals.is_none() {
-                let mode = LockMode::ForUpdate;
-                if crate::dml_update::rerun_input(ex, td, td, policy, &latest, input, rowid, mode)?.is_none() {
+            } else if let (None, Some(join)) = (&policy.quals, &policy.join) {
+                rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
+                let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                if join.run(ex, &row)?.is_none() {
                     return Ok(None);
                 }
             } else {
@@ -124,6 +125,7 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
     crate::heap_space::deleted(ex, td, rowid, old_row)?;
+    crate::stat_counts::changed(ex, td.oid, [0, 0, 1]);
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)
 }

@@ -17,7 +17,7 @@ use crate::runtime::{Executor, Row};
 
 /// How to run one node again for a single row of each table.
 #[derive(Debug)]
-pub(crate) enum Recheck {
+pub enum Recheck {
     /// A table scan: its conditions, and the slot of its row identity if it has one.
     Scan { quals: Vec<BoundExpr>, rowid: Option<usize> },
     /// Scans of the members of an inheritance tree, by table. `rowid` tells which one a row is from.
@@ -37,14 +37,14 @@ pub(crate) enum Recheck {
 
 /// Where the output of a projection has a slot of its input.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Place {
+pub enum Place {
     Slot(usize),
     /// The second field of the record in this slot: the row identity in `ROW(member, rowid)`.
     Identity(usize),
 }
 
 #[derive(Debug)]
-pub(crate) struct Join {
+pub struct Join {
     join_type: JoinType,
     outer: Recheck,
     inner: Recheck,
@@ -107,6 +107,7 @@ impl Recheck {
             NodeKind::Result(r) => Recheck::Result { exprs: r.exprs.clone(), filter: r.one_time_filter.clone() },
             NodeKind::Sort(n) => Recheck::of(&n.input),
             NodeKind::Materialize(n) => Recheck::of(&n.input),
+            NodeKind::Memoize(n) => Recheck::of(&n.input),
             NodeKind::LockRows(n) => Recheck::of(&n.input),
             NodeKind::NestedLoop(n) => {
                 join(n.join_type, &n.outer, &n.inner, Some(n.inner_params.clone()), Vec::new(), &n.qual)
@@ -122,18 +123,6 @@ impl Recheck {
                 join(n.join_type, &n.left, &n.right, None, keys.collect(), &n.qual)
             }
             _ => Recheck::Kept,
-        }
-    }
-
-    /// Whether running the plan again tests the scan that returns row ids, which in an UPDATE or DELETE is the one
-    /// of the target. A part that is kept as it was hides it.
-    pub(crate) fn reaches_target(&self) -> bool {
-        match self {
-            Recheck::Scan { rowid, .. } => rowid.is_some(),
-            Recheck::Members { .. } => true,
-            Recheck::Filter { input, .. } | Recheck::Project { input, .. } => input.reaches_target(),
-            Recheck::Join(join) => join.outer.reaches_target() || join.inner.reaches_target(),
-            Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => false,
         }
     }
 
@@ -175,10 +164,35 @@ impl Recheck {
                         matches!(place, Some(Place::Slot(s) | Place::Identity(s)) if *s == slot) && input.tests(i)
                     })
             }
-            // Every slot goes into the row the conditions of the join see.
-            Recheck::Join(_) | Recheck::Kept => true,
+            Recheck::Join(join) => join.tests(slot, &reads),
+            Recheck::Kept => true,
             Recheck::Result { .. } | Recheck::Unknown => false,
         }
+    }
+
+    /// Whether running the node again reads the table whose row identity is in output slot `slot`,
+    /// and so tests that table's conditions on the row it is given.
+    fn reaches(&self, slot: usize) -> bool {
+        match self {
+            Recheck::Scan { rowid, .. } => *rowid == Some(slot),
+            Recheck::Members { rowid, .. } => *rowid == slot,
+            Recheck::Filter { input, .. } => input.reaches(slot),
+            Recheck::Project { input, from, .. } => from.iter().enumerate().any(|(i, place)| {
+                matches!(place, Some(Place::Slot(s) | Place::Identity(s)) if *s == slot) && input.reaches(i)
+            }),
+            Recheck::Join(join) => match slot.checked_sub(join.outer_width) {
+                Some(inner) => join.inner.reaches(inner),
+                None => join.outer.reaches(slot),
+            },
+            Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => false,
+        }
+    }
+
+    /// The check for an UPDATE or DELETE whose input `node` joins its target, which has its row identity
+    /// in slot `rowid`; `None` when the target's conditions cannot be tested again.
+    pub(crate) fn of_join(node: &PlanNode, rowid: usize) -> Option<Recheck> {
+        let recheck = Recheck::of(node);
+        recheck.reaches(rowid).then_some(recheck)
     }
 
     /// The output slot of the row identity of a scan under projections.
@@ -269,6 +283,21 @@ fn place_of(exprs: &[BoundExpr], slot: usize) -> Option<Place> {
 }
 
 impl Join {
+    /// Whether running the join again reads its output slot `slot` as it was.
+    fn tests(&self, slot: usize, reads: &dyn Fn(&BoundExpr) -> bool) -> bool {
+        if self.qual.as_ref().is_some_and(reads) {
+            return true;
+        }
+        match slot.checked_sub(self.outer_width) {
+            Some(inner) => self.inner.tests(inner) || self.keys.iter().any(|k| k.inner.any(&mut |x| matches!(&x.kind, ExprKind::InputRef(i) if *i as usize == inner))),
+            None => {
+                self.outer.tests(slot)
+                    || self.keys.iter().any(|k| reads(&k.outer))
+                    || self.params.iter().flatten().any(reads)
+            }
+        }
+    }
+
     fn run(&self, ex: &mut Executor, row: &[Datum]) -> Result<Option<Row>> {
         let (left, right) = row
             .split_at_checked(self.outer_width)

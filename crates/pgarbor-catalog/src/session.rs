@@ -228,6 +228,10 @@ pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
 pub trait SessionInfo {
+    /// The cumulative statistics of the database, `None` without a transaction that keeps them.
+    fn statistics(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        None
+    }
     /// Sends a message to the client. Sessions without a client drop it.
     fn notice(&self, _notice: pgarbor_common::PgError) {}
     /// All GUCs as `pg_settings` rows, sorted by name (PG order is by name, case-insensitively).

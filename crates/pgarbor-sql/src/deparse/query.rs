@@ -2858,6 +2858,7 @@ mod tests {
             body: CteBody::Query(std::sync::Arc::new(cte_query)),
             search_cycle: None,
             aliases: 0,
+            requires: Vec::new(),
             recursive: false,
             materialized: None,
             ref_count: 1,
