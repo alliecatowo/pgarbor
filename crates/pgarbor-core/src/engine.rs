@@ -124,6 +124,8 @@ pub struct Engine {
     pub(crate) ssi: SsiTracker,
     pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
+    /// The highest attribute version given out so far, 0 when this process gave out none yet.
+    pub(crate) attribute_version: AtomicU64,
     /// See [`Engine::oldest_xid`].
     oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
@@ -161,6 +163,7 @@ impl Engine {
             ssi: SsiTracker::new(),
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
+            attribute_version: AtomicU64::new(0),
             oldest_xid: FIRST_TXN_ID,
             aborted: crate::aborted::AbortedXids::new(),
             prepared: Default::default(),
@@ -287,6 +290,27 @@ impl Engine {
     /// before which the commit log says nothing (PG `oldestClogXid`).
     pub fn oldest_xid(&self) -> u64 {
         self.oldest_xid
+    }
+
+    /// A new version for attributes of a composite type (PG `GetNextAttributeVersion`): above `above`, the
+    /// durable end of the commit log and every version this file gave out, committed or not.
+    pub fn next_attribute_version(&self, above: u64) -> Result<u64> {
+        let stored = match self.attribute_version.load(Ordering::SeqCst) {
+            0 => directory::attribute_version(&self.container.snapshot().directory())?.unwrap_or(0),
+            _ => 0,
+        };
+        let floor = stored.max(above).max(self.container.commit_position());
+        let next = |last: u64| last.max(floor) + 1;
+        let last = self.attribute_version.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last)));
+        Ok(next(last.unwrap_or_else(|last| last)))
+    }
+
+    /// Before a commit ends: keep the versions given out from being given again after a crash.
+    pub(crate) fn store_attribute_version(&self, dir: &mut dyn pgarbor_common::KvWrite) -> Result<()> {
+        match self.attribute_version.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            last => directory::raise_attribute_version(dir, last),
+        }
     }
 
     /// Next in-process transaction id.

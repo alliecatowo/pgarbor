@@ -100,7 +100,7 @@ pub fn eval(ex: &mut Executor, e: &BoundExpr, row: &[Datum]) -> Result<Datum> {
         ExprKind::CoerceToDomain(c) => eval_cast::eval_coerce_to_domain(ex, c, e.ty, row),
         ExprKind::Collate(c) => eval(ex, &c.arg, row),
         ExprKind::Array(a) => eval_cast::eval_array(ex, a, row),
-        ExprKind::Row(r) => eval_cast::eval_row(ex, r, row),
+        ExprKind::Row(r) => eval_cast::eval_row(ex, r, e.ty, row),
         ExprKind::FieldSelect(f) => eval_cast::eval_field_select(ex, f, e.ty, row),
         ExprKind::Subscript(s) => eval_cast::eval_subscript(ex, s, e.ty, row),
         ExprKind::SubscriptAssign(s) => eval_cast::eval_subscript_assign(ex, s, row),
@@ -586,11 +586,11 @@ mod tests {
         assert_eq!(run(&null_test(i4(1), true, false)).unwrap(), Datum::Bool(false));
         assert_eq!(run(&null_test(i4(1), false, false)).unwrap(), Datum::Bool(true));
         // ROW(1, NULL): neither IS NULL nor IS NOT NULL.
-        let row = BoundExpr::constant(Datum::Record(vec![Datum::Int4(1), Datum::Null]), TypeId::RECORD);
+        let row = BoundExpr::constant(Datum::record(vec![Datum::Int4(1), Datum::Null]), TypeId::RECORD);
         assert_eq!(run(&null_test(row.clone(), true, true)).unwrap(), Datum::Bool(false));
         assert_eq!(run(&null_test(row, false, true)).unwrap(), Datum::Bool(false));
         // ROW(NULL, NULL) IS NULL is true.
-        let all_null = BoundExpr::constant(Datum::Record(vec![Datum::Null, Datum::Null]), TypeId::RECORD);
+        let all_null = BoundExpr::constant(Datum::record(vec![Datum::Null, Datum::Null]), TypeId::RECORD);
         assert_eq!(run(&null_test(all_null, true, true)).unwrap(), Datum::Bool(true));
     }
 

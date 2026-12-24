@@ -56,6 +56,9 @@ pub struct BuildCtx<'p, 'c, 'a> {
     rewinds: bool,
     /// Set in a participant of a parallel plan: which scans it shares.
     pub(crate) participant: Option<crate::node_gather::Participant>,
+    /// Set while the root of an uncorrelated sub-plan is built: a `Materialize` there keeps its rows for
+    /// every later read, as nothing it depends on changes (PG rescans it only for changed parameters).
+    pub(crate) keeps_rows: bool,
     /// Operators built so far that change a table.
     pub(crate) changes: usize,
 }
@@ -63,7 +66,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, looks_again: false, rewinds: false, participant: None, changes: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, looks_again: false, rewinds: false, participant: None, changes: 0, keeps_rows: false }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -275,6 +278,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         let mut rt = Runtime::default();
         for def in &plan.subplans {
             rt.subplan_actuals.push(b.counter);
+            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, NodeKind::Materialize(_));
             let op = b.child(&def.plan)?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,

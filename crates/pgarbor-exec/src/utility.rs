@@ -253,12 +253,12 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
                 Vec::new()
             } else if outs.len() == 1 {
                 match out {
-                    Datum::Record(mut v) if v.len() == 1 => vec![v.pop().unwrap_or(Datum::Null)],
+                    Datum::Record(v) if v.len() == 1 => v.into_fields(),
                     other => vec![other],
                 }
             } else {
                 match out {
-                    Datum::Record(v) => v,
+                    Datum::Record(v) => v.into_fields(),
                     _ => vec![Datum::Null; outs.len()],
                 }
             }

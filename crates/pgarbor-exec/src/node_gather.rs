@@ -235,6 +235,7 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
         // A participant computes for itself the sub-plans its expressions call.
         for def in &leader.plan.subplans {
             rt.subplan_actuals.push(b.counter);
+            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
             let op = b.child(&def.plan)?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,

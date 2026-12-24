@@ -49,7 +49,12 @@ pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 // CONTRACT
 /// Feature bits this build understands.
 pub const KNOWN_FEATURES: u64 =
-    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM;
+    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM | FEATURE_COMPOSITE_VERSIONS;
+// CONTRACT
+/// Required: some stored composite value carries the version of its row type (amendment
+/// `pgarbor-types-attribute-versions`), which older builds cannot read. Set by the commit that writes the
+/// first one; never cleared.
+pub const FEATURE_COMPOSITE_VERSIONS: u64 = 1 << 37;
 // CONTRACT
 /// Required: some table records the room on its pages, which a build that does not know it would overfill
 /// (amendment `core-page-space`). Set by the VACUUM that first records some; never cleared.

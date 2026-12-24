@@ -179,7 +179,7 @@ pub fn expand_record(value: Datum, ncols: usize) -> Result<Vec<Datum>> {
         Datum::Null => Ok(vec![Datum::Null; ncols]),
         Datum::Record(fields) => {
             if fields.len() == ncols {
-                Ok(fields)
+                Ok(fields.into_fields())
             } else {
                 Err(PgError::internal(format!(
                     "set-returning function produced a record of {} fields, expected {}",
@@ -317,7 +317,7 @@ mod tests {
 
     #[test]
     fn expand_record_yields_fields() {
-        let out = expand_record(Datum::Record(vec![Datum::Int4(1), Datum::Text("a".to_string())]), 2).unwrap();
+        let out = expand_record(Datum::record(vec![Datum::Int4(1), Datum::Text("a".to_string())]), 2).unwrap();
         assert_eq!(out, vec![Datum::Int4(1), Datum::Text("a".to_string())]);
     }
 
@@ -329,14 +329,14 @@ mod tests {
 
     #[test]
     fn expand_record_single_column_not_expanded() {
-        let rec = Datum::Record(vec![Datum::Int4(1), Datum::Int4(2)]);
+        let rec = Datum::record(vec![Datum::Int4(1), Datum::Int4(2)]);
         let out = expand_record(rec.clone(), 1).unwrap();
         assert_eq!(out, vec![rec]);
     }
 
     #[test]
     fn expand_record_width_mismatch_is_error() {
-        assert!(expand_record(Datum::Record(vec![Datum::Int4(1)]), 2).is_err());
+        assert!(expand_record(Datum::record(vec![Datum::Int4(1)]), 2).is_err());
     }
 
     #[test]

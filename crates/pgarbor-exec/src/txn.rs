@@ -108,6 +108,8 @@ pub trait ExecTxn: KvWrite {
     /// Rows with long values were written: builds that do not know their header must refuse the file.
     /// Nothing to do for a view that is not backed by a database file.
     fn note_long_values(&mut self) {}
+    /// Composite values with a version were written: builds that do not know them must refuse the file.
+    fn note_composite_versions(&mut self) {}
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -605,6 +607,8 @@ pub trait ExecTxn: KvWrite {
     /// Fresh OID for a catalog object (core `alloc::next_oid`, non-transactional). `seed` must be
     /// `pgarbor_catalog::persist::oid_seed`-like: smallest OID above every catalog OID.
     fn alloc_oid(&mut self, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid>;
+    /// A new attribute version above `above` (core `Engine::next_attribute_version`, non-transactional).
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64>;
     /// `nextval` (core `sequence::store::nextval`).
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64>;
     /// `setval(seq, value, is_called)`; returns `value`.
@@ -963,6 +967,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn note_long_values(&mut self) {
         self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+    }
+    fn note_composite_versions(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_COMPOSITE_VERSIONS);
     }
     fn end_and_restart(
         &mut self,
@@ -1348,6 +1355,9 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_oid(&mut self, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
         pgarbor_core::alloc::next_oid(self.txn(), seed)
     }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.txn().engine().next_attribute_version(above)
+    }
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
         lock_sequence(self, relid)?;
         seqstore::nextval(self.txn_mut(), relid, params)
@@ -1536,6 +1546,9 @@ impl ExecTxn for Reader<'_> {
     fn alloc_oid(&mut self, _seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
         Err(read_only_worker())
     }
+    fn next_attribute_version(&mut self, _above: u64) -> Result<u64> {
+        Err(read_only_worker())
+    }
     fn seq_nextval(&mut self, _relid: RelId, _params: &SequenceParams) -> Result<i64> {
         Err(read_only_worker())
     }
@@ -1697,5 +1710,8 @@ impl pgarbor_catalog::OidSource for ExecCatalogStore<'_> {
     }
     fn next_oid(&mut self) -> Result<Oid> {
         self.txn.alloc_oid(&|kv| pgarbor_catalog::persist::oid_seed(kv))
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.txn.next_attribute_version(above)
     }
 }

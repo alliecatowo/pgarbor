@@ -722,7 +722,7 @@ fn shape_result_row(
         None => {
             let (v, t) = match (row.len(), col_types.first()) {
                 (1, Some(t)) => (row.pop().unwrap_or(Datum::Null), *t),
-                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::Record(row)),
+                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::record(row)),
                 (_, Some(t)) => return Err(mismatch(cx, *t)),
                 (_, None) => return Ok(Datum::Null),
             };
@@ -730,7 +730,7 @@ fn shape_result_row(
                 return Ok(match v {
                     v @ (Datum::Record(_) | Datum::Null) => v,
                     v if t.oid == oids::RECORD => v,
-                    v => Datum::Record(vec![v]),
+                    v => Datum::record(vec![v]),
                 });
             }
             if t.oid == result_type.oid {
@@ -764,7 +764,7 @@ fn shape_result_row(
                         for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
                             vals.push(coerce_value(cx, v, *src_t, *ft)?);
                         }
-                        return Ok(Datum::Record(vals));
+                        return Ok(crate::record_check::new_row(cx, result_type.oid, vals));
                     }
                 }
             }
@@ -791,15 +791,7 @@ fn shape_result_row(
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
             }
-            // A value of a named row type has a place for each attribute, the dropped ones too.
-            if let Some(desc) = cx.se.env.composite_fields(result_type.oid) {
-                let mut live = vals.into_iter();
-                vals = desc
-                    .iter()
-                    .map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) })
-                    .collect();
-            }
-            Ok(Datum::Record(vals))
+            Ok(crate::record_check::new_row(cx, result_type.oid, vals))
         }
     }
 }

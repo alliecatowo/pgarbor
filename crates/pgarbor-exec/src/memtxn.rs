@@ -33,6 +33,7 @@ pub struct MemTxn {
     /// Next slot of tables with updated rows; others number slots like row ids.
     next_slot: HashMap<RelId, u64>,
     next_oid: Option<Oid>,
+    attribute_version: u64,
     pending_lists: HashMap<Oid, pgarbor_core::PendingList>,
     last_val: HashMap<RelId, i64>,
     last_seq: Option<RelId>,
@@ -235,6 +236,10 @@ impl ExecTxn for MemTxn {
         };
         self.next_oid = Some(cur + 1);
         Ok(cur)
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.attribute_version = self.attribute_version.max(above) + 1;
+        Ok(self.attribute_version)
     }
 
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
