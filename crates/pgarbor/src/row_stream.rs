@@ -6,7 +6,7 @@ use std::rc::Rc;
 use pgarbor_common::Result;
 use pgarbor_exec::context::{reaches_client, ExecContext};
 use pgarbor_exec::outlet::{RowOutlet, SharedOutlet};
-use pgarbor_exec::Row;
+use pgarbor_exec::{ExecResult, Row};
 
 use crate::portal::{column_formats, encode_row_with};
 use crate::session::Session;
@@ -82,6 +82,17 @@ impl Session {
         let codec = self.text_codec()?;
         let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         Ok(Some(Rc::new(RefCell::new(Outlet { sink, columns, formats, header, codec, client_min, sent: false, rows: 0 }))))
+    }
+}
+
+/// A result that began to leave ends the same way: its last rows go through the outlet too.
+pub(crate) fn put_last(outlet: Option<&Rc<RefCell<Outlet>>>, cx: &mut ExecContext, result: &mut Result<ExecResult>) {
+    let (Some(outlet), Ok(ExecResult::Rows { rows, .. })) = (outlet, &mut *result) else { return };
+    if outlet.borrow().sent {
+        let last = std::mem::take(rows);
+        if let Err(error) = outlet.borrow_mut().put(cx, last) {
+            *result = Err(error);
+        }
     }
 }
 

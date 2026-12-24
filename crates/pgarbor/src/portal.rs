@@ -719,7 +719,11 @@ impl Session {
                         portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
                     ));
                 };
-                self.run_statement(raw, &portal.params)?
+                // An Execute has no RowDescription to send: what runs here returns its rows whole.
+                let sink = self.row_sink.take();
+                let run = self.run_statement(raw, &portal.params);
+                self.row_sink = sink;
+                run?
             }
         };
         notices.extend(out.notices);

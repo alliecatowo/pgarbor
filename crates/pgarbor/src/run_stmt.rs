@@ -528,15 +528,7 @@ impl Session {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
-            // A result that began to leave ends the same way.
-            if let (Some(outlet), Ok(ExecResult::Rows { rows, .. })) = (&outlet, &mut result) {
-                if outlet.borrow().sent {
-                    let last = std::mem::take(rows);
-                    if let Err(error) = pgarbor_exec::outlet::RowOutlet::put(&mut *outlet.borrow_mut(), cx, last) {
-                        result = Err(error);
-                    }
-                }
-            }
+            crate::row_stream::put_last(outlet.as_ref(), cx, &mut result);
             source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
