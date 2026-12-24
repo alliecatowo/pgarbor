@@ -488,8 +488,9 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
+        // Not a `\q`: the caller sees the flag and ends its script with the status of the failure.
         if settings.connect_failed {
-            return Ok(true);
+            break;
         }
     }
     Ok(false)

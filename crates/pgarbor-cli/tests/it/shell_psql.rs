@@ -267,6 +267,20 @@ fn a_script_whose_connect_fails_stops_and_runs_nothing_after_it() {
 }
 
 #[test]
+fn a_failed_connect_in_a_saved_query_ends_the_script_that_ran_it() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    for (first, status) in [("", 2), ("\\set ON_ERROR_STOP 1\n", 3)] {
+        std::fs::write(&script, format!("{first}\\save s \\c no_such_branch\n\\run s\n\\echo after\n")).unwrap();
+        let out = c.command().env("PGARBOR_QUERIES", c.dir.path().join("queries.json"))
+            .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+        assert_eq!(out.status.code(), Some(status), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("after"));
+    }
+}
+
+#[test]
 fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
     let (code, _, err) = shell("\\if true\n\\c no_such_branch\n\\endif\n");
     assert_eq!(code, 2, "{err}");
