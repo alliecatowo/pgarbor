@@ -134,3 +134,31 @@ fn a_table_of_an_older_build_is_not_pruned_by_the_collation() {
     assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a < 'c' ORDER BY a"), ["a", "b"]);
     assert_eq!(texts(&mut s, "SELECT a FROM r WHERE a = 'E'"), ["E"]);
 }
+
+#[test]
+fn a_table_of_an_older_build_is_not_planned_partition_by_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        for sql in [
+            "CREATE TABLE r (a text COLLATE \"en-x-icu\") PARTITION BY RANGE (a)",
+            "CREATE TABLE r1 PARTITION OF r FOR VALUES FROM ('a') TO ('c')",
+            "CREATE TABLE r2 PARTITION OF r FOR VALUES FROM ('D') TO ('F')",
+        ] {
+            execute(&mut s, sql);
+        }
+        assert_eq!(forget_the_mark(&db), 1);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO r VALUES ('a'), ('b'), ('D'), ('E')");
+    execute(&mut s, "SET enable_partitionwise_aggregate = on");
+    let plan = texts(&mut s, "EXPLAIN (COSTS OFF) SELECT a, count(*) FROM r GROUP BY a");
+    assert_eq!(plan.iter().filter(|line| line.contains("Aggregate")).count(), 1, "{plan:?}");
+    // The same while the statement runs, when the value compared with is a parameter.
+    execute(&mut s, "SET plan_cache_mode = force_generic_plan");
+    execute(&mut s, "PREPARE after(text) AS SELECT a FROM r WHERE a > $1 ORDER BY a");
+    assert_eq!(texts(&mut s, "EXECUTE after('c')"), ["D", "E"]);
+}

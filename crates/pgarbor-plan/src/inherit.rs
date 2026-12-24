@@ -480,12 +480,15 @@ pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u
 
 /// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
 /// where the key partitions by another collation than a nondeterministic one of its column, which calls
-/// different strings equal.
+/// different strings equal. A table of an older build, placed in byte order under an ICU collation
+/// (`placed_by_collation`), is not planned partition by partition at all.
 fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
     let merging = |collation| env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic);
+    let placed = pgarbor_catalog::partition::key_orders(env, rel);
     pgarbor_catalog::partition::key_items(env, rel)
         .iter()
-        .all(|item| item.collation == item.type_collation || !merging(item.type_collation))
+        .zip(placed)
+        .all(|(item, (_, placed))| item.collation == placed && (item.collation == item.type_collation || !merging(item.type_collation)))
 }
 
 /// The tables that a statement with the range entry `target` as its target changes, with their range entries, as `input`
