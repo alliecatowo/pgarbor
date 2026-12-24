@@ -478,7 +478,7 @@ mod tests {
 
     fn path(cost: Cost, rows: f64, width: f64) -> Rc<Path> {
         let make = Rc::new(|_: &mut PlannerState<'_>| Err(PgError::internal("not to be built")));
-        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), make })
+        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, make })
     }
 
     /// PostgreSQL 18.6: `SELECT unique1 FROM tenk1 UNION ALL SELECT fivethous FROM tenk1` costs 0.29..815.29, and merging the
