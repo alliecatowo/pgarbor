@@ -286,6 +286,7 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
         }
         Item::Json(j) => match j.as_ref() {
             Jsonb::String(s) if e.op == SqlJsonOp::Value || e.omit_quotes => s.clone(),
+            Jsonb::Bool(b) if e.op == SqlJsonOp::Value && e.json_coercion => String::from(if *b { "true" } else { "false" }),
             Jsonb::Bool(b) if e.op == SqlJsonOp::Value => String::from(if *b { "t" } else { "f" }),
             other => {
                 let structured = matches!(other, Jsonb::Array(_) | Jsonb::Object(_) | Jsonb::String(_));

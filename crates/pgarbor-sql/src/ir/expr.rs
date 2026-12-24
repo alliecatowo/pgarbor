@@ -397,6 +397,9 @@ pub struct SqlJsonExpr {
     pub coercion: Option<BoundExpr>,
     /// Type of the coercion's input: `text`, `jsonb`, or `bool` for EXISTS.
     pub coerce_from: TypeId,
+    /// PG `use_json_coercion` of a `JSON_VALUE` or `JSON_TABLE` column whose RETURNING is a domain with
+    /// checks: a scalar item reaches the domain as its JSON text, so a boolean reads `true` or `false`.
+    pub json_coercion: bool,
     pub wrapper: JsonWrapper,
     pub omit_quotes: bool,
     /// `None` when the clause was not written.
