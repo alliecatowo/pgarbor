@@ -25,6 +25,7 @@ use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, Persistence, RelKi
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
+use pgarbor_catalog::CatalogVersion;
 use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::physical::{stored_row, HeapLayout};
@@ -172,7 +173,14 @@ fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy:
 
 /// The catalog as committed now, with the transaction's own changes.
 pub(crate) fn latest_catalog(cx: &ExecContext) -> Result<CatalogSnapshot> {
-    CatalogSnapshot::load(&LatestKv(&*cx.txn))
+    let latest = LatestKv(&*cx.txn);
+    // Every change of the catalog gives it a new version. Under the same one the statement's is the latest,
+    // unless it still reads a partition that is being detached.
+    let held = cx.se.env.snapshot();
+    if held.version() != CatalogVersion::ZERO && !held.reads_detaching() && pgarbor_catalog::persist::read_version(&latest)? == held.version() {
+        return Ok(held.clone());
+    }
+    CatalogSnapshot::load(&latest)
 }
 
 /// For a lock taken in the middle of a statement: from here on read definitions as committed now, as PG does

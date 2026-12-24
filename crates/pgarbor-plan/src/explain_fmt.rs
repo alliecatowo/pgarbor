@@ -1437,7 +1437,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
 /// Whether `below` is planned as part of the query of `top`: at its level, or in a sub-select that PostgreSQL merges into it.
 fn same_query_level(parent: &PlanNode, below: &PlanNode) -> bool {
     let merged = |n: &PlanNode| matches!(&n.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| s.merged));
-    parent.level == below.level || merged(parent) || merged(below)
+    // The scan of a sub-query that was not merged ends its level: the init plans of the sub-query stay below it (PG
+    // attaches them to the top node of the sub-query's own plan).
+    let boundary = matches!(&parent.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| !s.merged));
+    (!boundary && parent.level == below.level) || merged(parent) || merged(below)
 }
 
 /// Sub-plan ids referenced by the node's own expressions (sorted, unique).

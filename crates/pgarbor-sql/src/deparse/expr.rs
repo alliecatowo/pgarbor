@@ -1292,6 +1292,9 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
         out.push(')');
     } else if initplan {
         out.push_str(&format!("(InitPlan {number}).col1"));
+    } else if p.kind == SubLinkKind::Row {
+        // The hidden target list entry of `SET (a, b) = (SELECT ..)`; its columns are `FieldSelect`s.
+        out.push_str(&format!("(rescan {plan})"));
     } else {
         match p.kind {
             SubLinkKind::Exists => out.push_str(&format!("EXISTS({plan})")),
