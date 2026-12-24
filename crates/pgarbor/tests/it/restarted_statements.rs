@@ -150,6 +150,19 @@ fn a_statement_of_a_function_run_again_acts_once() {
     assert_eq!(seen(&mut a, "SELECT current_setting('x.seen')"), ".");
 }
 
+/// After a procedure or DO block has committed, the statement that has to start again is undone and run again
+/// by itself, also when it has written rows.
+#[test]
+fn a_statement_after_a_commit_is_run_again() {
+    let db = Database::in_memory().expect("create");
+    let mut a = writes_before_a_lock(&db);
+    let block = format!("DO $$BEGIN INSERT INTO log (p) VALUES (5); COMMIT; {WRITE_THEN_LOCK}; END$$");
+    let notices = run_across_a_change(&db, &mut a, CHANGE_S, &block);
+    assert_eq!(notices, ["row 1", "row 2"]);
+    assert_eq!(seen(&mut a, "SELECT (SELECT count(*) FROM log), (SELECT count(*) FROM out),
+                             (SELECT count(*) FROM later), current_setting('x.seen')"), "2|1|2|..");
+}
+
 /// PostgreSQL locks what all queries of a rewritten statement use before it runs the first. The action of an
 /// UPDATE rule reads the table and runs first; only the update itself has to wait for the index.
 #[test]

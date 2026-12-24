@@ -19,7 +19,7 @@ are recorded, and the next attempt is handed them instead of doing them again.
 
 ## Session (`with_exec`)
 
-Around every execution: the mark, a settings level (not where the statement ended its transaction), NOTIFY,
+Around every execution: the mark, a settings level (left alone where the statement ended its transaction; CALL and DO have one too), NOTIFY,
 large object descriptor and cursor levels, deferred trigger events. All are undone when the error is
 `catalog_retry`. Functions' queued PREPARE/DEALLOCATE are dropped. Notices already sent ahead of a lock wait
 are not sent again. PL/pgSQL handlers, `WHEN others` included, never catch `catalog_retry`.
@@ -41,8 +41,8 @@ There are no per-table statistics counters to undo.
 | `txn_block` deferred events at COMMIT | run again, undone by `with_exec` |
 | `txn_block::remove_temp_objects` | whole transaction rolled back and redone |
 | `prepared` PREPARE | raised by `lock_prepared`, before any write; bound again |
-| `spi` statement of a function | run again only if it wrote nothing (mark keeps its sequence values); else passed up to the session |
-| `spi::run_current` (after a procedure committed) | run again only if it wrote nothing; else the client gets the error |
+| `spi` statement of a function | run again only if it wrote nothing; else passed up to the session. Sequence values, settings and notices (`restart::attempt`) are treated as by the session |
+| `spi::run_current` (after a procedure committed) | the statement is undone (`restart::attempt`) and run again, also if it wrote |
 | `concurrent_index`, `detach::as_of_now` | loops around taking a lock, before writes of that step |
 | `index_method::brin` | without a blocking policy: skips summarizing |
 | `ddl_objects` CREATE | turned into PostgreSQL's duplicate-name error where the name is now taken |

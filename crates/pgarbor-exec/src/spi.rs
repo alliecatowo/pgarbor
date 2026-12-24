@@ -30,7 +30,6 @@ use pgarbor_sql::{BindContext, BindOutput, BindSession, RawStatement};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::{ExecContext, ParameterRights};
-use crate::error::is_catalog_retry;
 use crate::execute::execute;
 use crate::result::ExecResult;
 
@@ -358,17 +357,18 @@ pub fn execute_bound(
 }
 
 /// Run one statement of a procedure or DO block. Once that has ended a transaction it cannot start again as a whole
-/// when another session has changed the catalog, so this statement does, if it has not written anything.
+/// when another session has changed the catalog, so this statement does, undone first.
 pub(crate) fn run_current<T>(cx: &mut ExecContext, run: &mut dyn FnMut(&mut ExecContext) -> Result<T>) -> Result<T> {
     loop {
-        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
-        match run(cx) {
-            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && cx.txn.writes_so_far() == writes => {
+        if !cx.stmt.ended_transaction {
+            return run(cx);
+        }
+        match crate::restart::attempt(cx, |_| true, &mut *run)? {
+            (_, true) => {
                 cx.txn.check_interrupts()?;
-                cx.se.notices.borrow_mut().truncate(notices);
                 crate::concurrent_index::refresh(cx)?;
             }
-            result => return result,
+            (result, false) => return result,
         }
     }
 }
