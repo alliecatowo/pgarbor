@@ -258,6 +258,17 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     let schema: Option<&str> = qn.schema.as_deref();
     let qdisp: String = qn.display();
 
+    // `NORMALIZE(s)` with the keyword written bare leaves the form out.
+    let bare = matches!(f.name.0.as_slice(), [sqlparser::ast::ObjectNamePart::Identifier(id)] if id.quote_style.is_none());
+    if name == "normalize" && bare {
+        if let FunctionArguments::List(list) = &f.args {
+            if list.args.len() == 1 {
+                let mut args = vec![bind_arg(b, &plain_exprs(f, pos)?[0], ec)?];
+                args.push(BoundArg::new(BoundExpr::constant(Datum::text("NFC".to_string()), TypeId::of(oids::UNKNOWN)), pos));
+                return pg_call(b, "normalize", args, pos, ec).map(mark_sql_normalize).map(mark_sql_extract);
+            }
+        }
+    }
     // `normalize(s, NFC)`: the grammar's unicode_normal_form keyword becomes a text constant.
     if name == "normalize" && (qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG)) {
         if let FunctionArguments::List(list) = &f.args {
@@ -860,13 +871,14 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             // Only the FROM/FOR syntax names `pg_catalog.substring`.
             let schema = (!plain).then_some(PG_CATALOG);
             let n = args.len();
-            resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)
+            let call = resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)?;
+            Ok(if plain { call } else { mark_sql_normalize(call) })
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
             let haystack = bind_arg(b, r#in, ec)?;
             let needle = bind_arg(b, expr, ec)?;
-            pg_call(b, "position", vec![haystack, needle], pos, ec)
+            pg_call(b, "position", vec![haystack, needle], pos, ec).map(mark_sql_normalize)
         }
         Expr::Overlay { expr, overlay_what, overlay_from, overlay_for } => {
             let mut args = vec![
@@ -877,7 +889,7 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             if let Some(for_expr) = overlay_for {
                 args.push(bind_arg(b, for_expr, ec)?);
             }
-            pg_call(b, "overlay", args, pos, ec)
+            pg_call(b, "overlay", args, pos, ec).map(mark_sql_normalize)
         }
         Expr::Trim { trim_where, trim_what, expr, trim_characters } => {
             let name = match trim_where {
@@ -895,15 +907,19 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                     _ => return Err(diag::syntax("syntax error", pos)),
                 }
             }
-            pg_call(b, name, args, pos, ec)
+            pg_call(b, name, args, pos, ec).map(mark_sql_normalize)
         }
         Expr::IsNormalized { expr, form, negated } => {
+            let omitted = form.is_none();
             let form = form.as_ref().map_or_else(|| "NFC".to_string(), |f| f.to_string());
             let args = vec![
                 bind_arg(b, expr, ec)?,
                 BoundArg::new(BoundExpr::constant(Datum::text(form), TypeId::of(oids::UNKNOWN)), pos),
             ];
-            let call = pg_call(b, "is_normalized", args, pos, ec)?;
+            let mut call = mark_sql_normalize(pg_call(b, "is_normalized", args, pos, ec)?);
+            if omitted {
+                call = mark_sql_extract(call);
+            }
             if !*negated {
                 return Ok(call);
             }

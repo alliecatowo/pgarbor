@@ -22,6 +22,7 @@ use crate::ir::{ColumnRef, OuterRef};
 
 pub mod expr;
 pub(crate) mod join_alias;
+mod sql_syntax;
 mod json;
 mod xml;
 pub mod query;

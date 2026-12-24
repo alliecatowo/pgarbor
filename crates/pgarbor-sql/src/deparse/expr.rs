@@ -863,6 +863,9 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
         out.push_str("SYSTEM_USER");
         return Ok(());
     }
+    if f.sql_normalize && super::sql_syntax::call(ctx, f, out)? {
+        return Ok(());
+    }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
     if f.sql_extract && f.args.len() == 2 {
         if let ExprKind::Const(field) = &f.args[0].kind {
@@ -871,19 +874,6 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
                 out.push_str(field);
                 out.push_str(" FROM ");
                 expr(ctx, &f.args[1], out)?;
-                out.push(')');
-                return Ok(());
-            }
-        }
-    }
-    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
-    if f.sql_normalize && f.args.len() == 2 {
-        if let ExprKind::Const(form) = &f.args[1].kind {
-            if let Some(form) = form.as_str() {
-                out.push_str("NORMALIZE(");
-                expr(ctx, &f.args[0], out)?;
-                out.push_str(", ");
-                out.push_str(form);
                 out.push(')');
                 return Ok(());
             }
