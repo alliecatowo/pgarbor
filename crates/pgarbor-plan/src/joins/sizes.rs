@@ -25,7 +25,7 @@ impl Problem {
         if let ExprKind::Column(c) = &strip_relabel(e).kind {
             let scan = self.entry(NullSets::entry(c.rt_index)).filter(|_| c.levels_up == 0).and_then(|e| e.scan());
             if let Some(scan) = scan {
-                return values_of_scan(st, scan, c.attnum);
+                return values_of_scan(st, self.level, scan, c.attnum);
             }
         }
         Ok(Values { column: None, tuples: rows, rows, unique: false })

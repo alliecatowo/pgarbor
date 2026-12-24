@@ -1,0 +1,36 @@
+//! Row estimates over inheritance trees, expression statistics and coerced arrays, as PostgreSQL 18 shows them.
+use crate::support;
+use pgarbor::{Database, OpenOptions, Session};
+use support::*;
+
+/// The estimated rows of the top plan node.
+fn estimate(s: &mut Session, sql: &str) -> String {
+    let line = format!("{:?}", rows(s, &format!("EXPLAIN {sql}"))[0]);
+    line.split("rows=").nth(1).and_then(|r| r.split(' ').next()).unwrap_or_default().to_string()
+}
+
+#[test]
+fn grouping_a_tree_uses_the_statistics_of_the_whole_tree() {
+    let dir = std::env::temp_dir().join(format!("pgarbor-tree-estimates-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::create(&dir.join("db.pga"), OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE p(a int, b int)",
+        "CREATE TABLE c() INHERITS (p)",
+        "INSERT INTO p SELECT mod(a,50), mod(a,100) FROM generate_series(0, 1999) a",
+        "INSERT INTO c SELECT mod(a,100), mod(a,100) FROM generate_series(0, 999) a",
+        "CREATE STATISTICS pst ON a, b FROM p",
+        "ANALYZE p",
+        "ANALYZE c",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(estimate(&mut s, "SELECT a, b FROM p* GROUP BY 1, 2"), "150");
+    let plan = format!("{:?}", rows(&mut s, "EXPLAIN SELECT * FROM p WHERE a = ANY('{1,2}'::int[]::numeric[])"));
+    assert!(plan.contains("'{1,2}'::numeric[]") && !plan.contains("integer[]"), "{plan}");
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

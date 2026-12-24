@@ -422,15 +422,20 @@ impl RelEstimate<'_> {
         let mut left = vars.to_vec();
         let mut out = Vec::new();
         while left.len() > 1 {
+            // Most expressions first, then most columns.
             let mut best: Option<(Vec<i16>, f64)> = None;
+            let mut matched = (0, 0);
             for object in &self.extended.objects {
                 let Some(items) = object.data.ndistinct.as_deref() else { continue };
                 let shared: Vec<i16> = left.iter().copied().filter(|a| object.dims.contains(a)).collect();
-                if shared.len() < 2 || best.as_ref().is_some_and(|(b, _)| b.len() >= shared.len()) {
+                let exprs = shared.iter().filter(|a| **a <= EXPRESSION).count();
+                let of_kind = (exprs, shared.len() - exprs);
+                if shared.len() < 2 || of_kind <= matched {
                     continue;
                 }
                 let exact = items.iter().find(|i| i.attrs.len() == shared.len() && i.attrs.iter().all(|a| shared.contains(&object.id(*a))));
                 if let Some(item) = exact {
+                    matched = of_kind;
                     best = Some((shared, item.ndistinct));
                 }
             }

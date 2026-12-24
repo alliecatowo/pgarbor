@@ -134,6 +134,7 @@ mod shared_catalog_ddl;
 mod shared_catalog_read;
 mod correlated_queries;
 mod sql_analyze_statistics;
+mod sql_tree_estimates;
 mod window_user_aggregate;
 mod p16_types_c;
 mod partition_concurrency;

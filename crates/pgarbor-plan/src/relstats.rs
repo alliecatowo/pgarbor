@@ -128,6 +128,22 @@ impl<'a> RelEstimate<'a> {
         Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
     }
 
+    /// The parent of a scan of an inheritance or partition tree, with the statistics taken over the whole
+    /// tree (`examine_variable` reads `stainherit` for an appendrel parent). `None` if none were collected.
+    pub fn of_tree(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
+        let env = st.ctx.env;
+        let snap = env.snapshot();
+        let analyzed = |s: &&RelationStats| s.columns.iter().any(|c| c.inherited) || s.extended.iter().any(|e| e.inherited);
+        let Some(stats) = snap.relation_stats(table).map(|s| &**s).filter(analyzed) else { return Ok(None) };
+        let mut tuples = 0.0;
+        for member in env.without_other_temp(snap.inheritance_tree(table)) {
+            tuples += RelEstimate::of(st, member)?.map_or(0.0, |r| r.tuples);
+        }
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
+        Ok(Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) }))
+    }
+
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
     pub fn index_size(&self, idx: &Index, selected: f64) -> (f64, f64) {
         let counted = self.stats.and_then(|s| s.index(idx.oid)).filter(|s| s.tuples >= 0.0);
