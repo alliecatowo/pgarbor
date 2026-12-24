@@ -346,3 +346,28 @@ fn update_that_moves_a_referenced_row_to_another_partition_is_refused() {
     );
     assert_eq!(count(&mut s, "SELECT count(*) FROM rf"), 2);
 }
+
+#[test]
+fn drop_owned_takes_the_newest_object_first() {
+    let setup = [
+        "CREATE ROLE owner_a",
+        "CREATE TABLE pk(id int PRIMARY KEY) PARTITION BY RANGE (id)",
+        "CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (id)",
+        "CREATE TABLE pk21 PARTITION OF pk2 FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE e(id int PRIMARY KEY)",
+        "CREATE TABLE d(id int PRIMARY KEY)",
+        "ALTER TABLE pk2 OWNER TO owner_a",
+        "ALTER TABLE pk21 OWNER TO owner_a",
+        "ALTER TABLE e OWNER TO owner_a",
+        "ALTER TABLE d OWNER TO owner_a",
+        "CREATE TABLE rf(x int CONSTRAINT fk REFERENCES pk, y int CONSTRAINT fke REFERENCES e, \
+         z int CONSTRAINT fkd REFERENCES d)",
+    ];
+    let (_dir, _db, mut s) = fixture_with(&setup);
+    // PostgreSQL 18.7 takes the targets newest first and reports them in the reverse of that order.
+    let detail = "constraint fk on table rf depends on table pk21\n\
+                  constraint fke on table rf depends on table e\n\
+                  constraint fkd on table rf depends on table d";
+    let want = refused_restrict("cannot drop desired object(s) because other objects depend on them", detail);
+    assert_eq!(refused(&mut s, "DROP OWNED BY owner_a"), want);
+}

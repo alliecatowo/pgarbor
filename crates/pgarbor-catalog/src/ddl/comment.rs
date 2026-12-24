@@ -392,7 +392,10 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         if !targets.is_empty() {
-            let list: Vec<ObjectAddress> = targets.into_iter().collect();
+            // Newest first (PG `sort_object_addresses`): the order decides which object a refusal
+            // names and the order of its DETAIL and NOTICE lines.
+            let mut list: Vec<ObjectAddress> = targets.into_iter().collect();
+            list.sort_by_key(|a| std::cmp::Reverse(a.oid));
             self.drop_objects(&list, behavior)?;
         }
 
