@@ -1066,7 +1066,8 @@ pub(crate) fn build_checking(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc,
     crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
         let mut ex = Executor::new(rt, cx);
         let (entries, key_size) = build_index_in(&mut ex, td, idx, check)?;
-        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
+        let dedup_pages = crate::relsize::dedup_build_pages(&mut ex, idx, key_size)?;
+        Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size, dedup_pages })
     })
 }
 
