@@ -341,3 +341,19 @@ fn a_committed_statement_does_not_fail_for_an_advisory_lock() {
     assert_eq!(result, Ok(()));
     assert_eq!(seen(&mut s, "SELECT count(*) FROM out"), "2");
 }
+
+/// PG `find_composite_type_dependencies`: a value inside another one cannot be checked, so the change is
+/// refused, however the domain got in there.
+#[test]
+fn a_domain_held_inside_another_value_refuses_a_checking_change() {
+    for (container, column) in [
+        ("CREATE TABLE inner_t (v d); CREATE TABLE u (r inner_t)", "u.r"),
+        ("CREATE TABLE inner_t (v d); CREATE VIEW w AS SELECT v FROM inner_t; CREATE TABLE u (r w[])", "u.r"),
+        ("CREATE DOMAIN list AS d[]; CREATE TABLE u (r list)", "u.r"),
+        ("CREATE TYPE pair AS (a d); CREATE TABLE u (r pair)", "u.r"),
+    ] {
+        let (_db, mut s) = database(&["CREATE DOMAIN d AS int", container]);
+        let error = s.simple_query("ALTER DOMAIN d ADD CHECK (VALUE > 0)").expect_err(container);
+        assert_eq!(error.message, format!("cannot alter type \"d\" because column \"{column}\" uses it"), "{container}");
+    }
+}
