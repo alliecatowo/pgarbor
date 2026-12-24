@@ -811,12 +811,19 @@ fn bind_function_factor(
     let is_record = ret.oid == oids::RECORD;
     let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
     let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
-    // PG `get_expr_result_type`: a pseudo-type result (not void, record or composite) gives the call no
-    // row description, so the function cannot be called in FROM. Pseudo-typed arrays such as `_record`
-    // are ordinary arrays and have an element type.
-    let pseudo_result = !is_record && !composite && outs.is_empty() && ret.oid != oids::VOID
+    // PG `get_expr_result_type`: a pseudo-type result (not void, cstring, record or composite) gives the
+    // call no row description, so the function cannot be called in FROM (PG `get_type_func_class` treats
+    // void and cstring as scalars). Pseudo-typed arrays such as `_record` are ordinary arrays.
+    let pseudo_result = !is_record && !composite && outs.is_empty() && ret.oid != oids::VOID && ret.oid != oids::CSTRING
         && b.env.type_info(ret.oid).is_some_and(|t| t.typtype == b'p' && t.elem == 0);
+    // Errors about a column definition list that must not be there point at its first column.
+    let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
     if pseudo_result {
+        // PG checks the column definition list first: for any result that is not a record or a composite
+        // type, a list is refused as only allowed for "record" (parse_relation.c, the coldeflist switch).
+        if any_typed {
+            return Err(only_record_error(defs_pos));
+        }
         let fname = func_oid
             .and_then(|f| match b.env.snapshot().function(f) {
                 Some(func) => Some(func.name.clone()),
@@ -824,14 +831,12 @@ fn bind_function_factor(
             })
             .unwrap_or_default();
         let mut e = PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
+            SqlState::DATATYPE_MISMATCH,
             format!("function \"{fname}\" in FROM has unsupported return type {}", pgarbor_types::names::display_name(b.env, ret.oid)),
         );
         e.position = pos;
         return Err(e);
     }
-    // Errors about a column definition list that must not be there point at its first column.
-    let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
 
     let mut names_from_defs = false;
     let mut fn_columns: Vec<RangeColumn> = if let Some(columns) = branch_columns {
