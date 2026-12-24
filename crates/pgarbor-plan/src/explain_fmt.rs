@@ -544,6 +544,7 @@ fn build_and_emit(
         aware: Vec::new(),
         printed: vec![false; plan.subplans.len()],
         below_top: Default::default(),
+        inherited: Vec::new(),
     };
     let root = builder.build_root()?;
     match options.format {
@@ -688,6 +689,8 @@ struct Builder<'a> {
     printed: Vec<bool>,
     /// Nodes under the top node of their query level, which prints their init plans.
     below_top: std::collections::HashSet<*const PlanNode>,
+    /// Sub-plans that the new values of an UPDATE compute in its input: the input owns them, as PG's target list does.
+    inherited: Vec<u32>,
 }
 
 impl<'a> Builder<'a> {
@@ -792,11 +795,35 @@ impl<'a> Builder<'a> {
         self.actual.and_then(|stats| stats.nodes.get(self.next_index - 1).copied())
     }
 
+    /// Correlated sub-plans in the new values of an UPDATE, which PG evaluates in the input of the ModifyTable (its target
+    /// list); the input shows them. Init plans stay with the ModifyTable.
+    fn input_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::ModifyTable(m) = &node.kind else { return Vec::new() };
+        let Some(update) = &m.update else { return Vec::new() };
+        let mut ids = Vec::new();
+        for (_, e) in &update.assignments {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        ids.retain(|id| self.plan.subplans.get(*id as usize).is_some_and(|d| !d.is_initplan));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
+        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`).
+        let moved = self.input_subplans(node);
+        ids.retain(|id| !moved.contains(id));
+        ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
             let under = |parent| PlanNode::children(parent).into_iter().map(move |child| (parent, child));
@@ -884,6 +911,9 @@ impl<'a> Builder<'a> {
         let is_subquery = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })));
         let mut children = init_blocks;
         for (i, kid) in node.children().into_iter().enumerate() {
+            if i == 0 {
+                self.inherited = self.input_subplans(node);
+            }
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
                 let inner = self.build_node(kid, "Outer", None)?;
