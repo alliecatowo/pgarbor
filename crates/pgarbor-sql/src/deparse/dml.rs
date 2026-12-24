@@ -96,7 +96,7 @@ impl<'e> Printer<'e> {
         enclosing: &[String],
     ) -> Result<()> {
         match stmt {
-            BoundStatement::Query(q) => self.query_def(q, outer, enclosing, !self.routine_body, None, false),
+            BoundStatement::Query(q) => self.query_def(q, outer, enclosing, true, None, false),
             BoundStatement::Insert(i) => {
                 self.dml(&i.range_table, &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
             }
