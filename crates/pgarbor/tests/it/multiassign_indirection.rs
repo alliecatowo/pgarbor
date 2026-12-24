@@ -115,3 +115,23 @@ fn a_rule_cannot_read_new_of_a_part_that_a_sub_select_assigns() {
     let expected = format!("{:?}", rows(&mut s, "VALUES ('{7} 1'), ('{1} 1')"));
     assert_eq!(format!("{:?}", rows(&mut s, "SELECT m FROM log")), expected);
 }
+
+#[test]
+fn a_prepared_statement_may_assign_to_parts_of_columns() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (id int, a int[])",
+        "INSERT INTO t VALUES (1, '{1,2}')",
+        "PREPARE p AS UPDATE t SET a[1] = 5",
+        "EXECUTE p",
+        "PREPARE q (int) AS UPDATE t SET (a[$1], id) = (3, 1)",
+        "EXECUTE q(2)",
+        "PREPARE r (int) AS INSERT INTO t (a[1], id) VALUES ($1, 9)",
+        "EXECUTE r(4)",
+    ] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let expected = format!("{:?}", rows(&mut s, "VALUES (1, '{5,3}'::int[]), (9, '{4}')"));
+    assert_eq!(format!("{:?}", rows(&mut s, "SELECT id, a FROM t ORDER BY id")), expected);
+}
