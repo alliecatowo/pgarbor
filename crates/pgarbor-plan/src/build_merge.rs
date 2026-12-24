@@ -27,7 +27,7 @@ use crate::plan::{
     InsertSpec, JoinType, MergePlanAction, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget,
     NodeKind, OutCol, PlanNode, UpdateSpec,
 };
-use crate::{planner, simplify, subplan};
+use crate::{planner, pushdown, simplify, subplan};
 
 /// The `(a, b) = (SELECT ..)` items that the statement's parameters stand for. PostgreSQL numbers these
 /// items within each action, but keeps one list of output parameters per number for the whole statement
@@ -163,6 +163,9 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         rels,
         level,
     };
+    // A condition of ON that reads one side only filters that side's scan, where the join keeps no row for failing it.
+    // The executor checks the whole condition again against a target row that changed meanwhile.
+    let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
     let mut input = planner::plan_logical(st, &joined)?;
 
     // Slots of the physical join output.
