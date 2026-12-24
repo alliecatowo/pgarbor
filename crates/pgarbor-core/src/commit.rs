@@ -184,7 +184,10 @@ impl Txn {
         }
         self.slot_counters_saved(&slot_counters);
         self.finish_versions(Some(seq));
-        engine.storage_changes.publish(self.branch, self.database, seq, &self.storage_changes);
+        // The changed relations are still locked, so the newest head has them as this commit left them.
+        engine.storage_changes.publish(self.branch, self.database, seq, &self.storage_changes, || {
+            engine.branch_head(&self.branch, self.database).ok().map(|head| (head.tree, head.shared))
+        });
         // The commit is durable; a lock-release failure cannot undo it.
         let _ = self.release_all();
         // 6. Session activity.
