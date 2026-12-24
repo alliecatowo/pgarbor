@@ -159,6 +159,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
+    setrefs::stamp_rows(&mut plan, ctx.env)?;
     setrefs::note_function_deps(&mut plan);
     // A plan also depends on the functions whose bodies it has in place of a call.
     plan.deps.functions.extend(ctx.functions.used.take());
