@@ -172,6 +172,12 @@ impl CatalogSnapshot {
     }
 
     /// User relation or builtin system table/view.
+    /// `relfilenode` of an object with storage: its OID until a rewrite gave it another.
+    pub fn filenode_of(&self, oid: Oid) -> Oid {
+        let stored = self.relation(oid).map(|r| r.filenode).or_else(|| self.index(oid).map(|i| i.filenode));
+        stored.filter(|&filenode| filenode != 0).unwrap_or(oid)
+    }
+
     pub fn relation(&self, oid: Oid) -> Option<&Relation> {
         let toast = || self.inner.idx.toast_tables.get(&oid);
         let builtin = || self.inner.idx.regranted.get(&oid).or_else(|| builtin::builtin_relation(oid));

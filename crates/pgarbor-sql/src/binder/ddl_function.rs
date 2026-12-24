@@ -86,6 +86,9 @@ pub fn bind_do(b: &mut Binder, language: Option<&Ident>, code: &str) -> Result<B
     let lang = find_language(b.env, &name)?;
     // PG ExecuteDoStmt: a language without an inline handler cannot run DO blocks.
     if lang.inline_handler == 0 {
+        // The privilege check comes first; for the other languages it is made at execution.
+        let graph = pgarbor_catalog::acl::RoleGraph::build(b.env.snapshot(), b.env.database())?;
+        pgarbor_catalog::ddl::ext_language::require_code_in_language(&graph, b.env.current_user(), &lang)?;
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("language \"{name}\" does not support inline code execution"),

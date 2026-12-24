@@ -206,10 +206,8 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
     }
     for r in data.relations.values() {
         note(ObjectAddress::relation(r.oid), Some(r.owner), r.acl.as_ref());
-        for c in &r.columns {
-            if !c.dropped {
-                note(ObjectAddress::column(r.oid, c.attnum), None, c.acl.as_ref());
-            }
+        for (attnum, acl) in r.column_acls() {
+            note(ObjectAddress::column(r.oid, attnum), None, Some(acl));
         }
     }
     for i in data.indexes.values() {
@@ -245,6 +243,10 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
                 for (attnum, acl) in &a.columns {
                     note(ObjectAddress::column(a.oid, *attnum), None, Some(acl));
                 }
+                continue;
+            }
+            ExtObject::BuiltinObjectAcl(a) => {
+                note(ObjectAddress::new(a.class, a.oid), None, Some(&a.acl));
                 continue;
             }
             ExtObject::BuiltinSchemaAcl(a) => {
@@ -771,7 +773,7 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             push(out, me, proc(t.func), DepType::Normal);
         }
         // A built-in routine depends on nothing that can be dropped.
-        ExtObject::BuiltinSchemaAcl(_) => {}
+        ExtObject::BuiltinSchemaAcl(_) | ExtObject::BuiltinObjectAcl(_) => {}
         ExtObject::BuiltinRoutineAcl(_) | ExtObject::DroppedBuiltin(_) => {}
         // PG `changeDependencyFor`: a pinned object moved out of a pinned schema starts to depend on the new one.
         ExtObject::BuiltinNamed(b) => {
@@ -916,8 +918,8 @@ mod derive_tests {
     const CHK: Oid = 16406;
 
     fn rel(oid: Oid, name: &str, cols: Vec<Column>) -> Relation {
-        Relation {
-            had_subclass: false, had_index: false, had_trigger: false,
+        Relation { filenode: 0,
+            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.into(),
             namespace: NS,
@@ -1030,7 +1032,7 @@ mod derive_tests {
         data.constraints.insert(CHK, chk);
         data.indexes.insert(
             IDX,
-            Index {
+            Index { filenode: 0,
                 oid: IDX,
                 name: "t_pkey".into(),
                 namespace: NS,

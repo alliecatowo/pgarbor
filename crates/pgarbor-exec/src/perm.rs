@@ -47,45 +47,6 @@ fn relation_word(kind: RelKind) -> &'static str {
     }
 }
 
-/// The right to run code in `language` (PG `ExecuteDoStmt`): USAGE of a trusted one, superuser for an
-/// untrusted one, which no grant can stand in for.
-pub(crate) fn require_language_use(se: &SessionEnv, language: &str) -> Result<()> {
-    let snap = se.env.snapshot();
-    let Some(lang) = snap.language_by_name(language) else { return Ok(()) };
-    let user = se.env.current_user();
-    let graph = RoleGraph::build(snap, se.env.database())?;
-    let allowed = graph.is_superuser(user)
-        || lang.trusted && {
-            let acl = effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
-            privilege_mask(&graph, user, lang.owner, &acl, acl_mode::USAGE, false)? != 0
-        };
-    if allowed {
-        Ok(())
-    } else {
-        Err(permission_denied_for("language", &lang.name))
-    }
-}
-
-/// MAINTAIN for REINDEX TABLE `target` (PG `RangeVarCallbackMaintainsTable`) and for REINDEX INDEX
-/// `target` (PG `RangeVarCallbackForReindexIndex`: the MAINTAIN check is on the index's table, and its
-/// 42501 names the index). Both checks are the same privilege test; only the 42501 wording differs.
-pub(crate) fn require_reindex_maintain(se: &SessionEnv, target: Oid) -> Result<()> {
-    let snap = se.env.snapshot();
-    let (table, word, name) = match snap.index(target) {
-        Some(index) => (index.table, "index", index.name.clone()),
-        None => match snap.relation(target) {
-            Some(rel) => (target, relation_word(rel.kind), rel.name.clone()),
-            None => return Ok(()),
-        },
-    };
-    match require_relation_privilege(se, table, acl_mode::MAINTAIN, &[]) {
-        Err(e) if e.sqlstate.code() == SqlState::INSUFFICIENT_PRIVILEGE.code() => {
-            Err(permission_denied_for(word, &name))
-        }
-        other => other,
-    }
-}
-
 /// 42P01 for an OID that names no relation or sequence (should not happen after binding).
 fn missing_relation(oid: Oid) -> PgError {
     PgError::new(SqlState::UNDEFINED_TABLE, format!("relation with OID {oid} does not exist"))
@@ -146,17 +107,13 @@ pub(crate) fn require_relation_privilege_as(
     let col_mask = mode & acl_mode::ALL_COLUMN;
     if col_mask != 0 && !columns.is_empty() {
         for &attnum in columns {
-            // No grant names a system column: the privilege has to be on the table.
-            if attnum < 0 {
-                return Err(permission_denied_for(relation_word(r.kind), &r.name));
-            }
-            let col = r.columns.iter().find(|c| c.attnum == attnum).ok_or_else(|| {
+            let (_, col_acl) = r.column_acl(attnum).ok_or_else(|| {
                 PgError::new(
                     SqlState::UNDEFINED_COLUMN,
                     format!("column number {attnum} of relation \"{}\" does not exist", r.name),
                 )
             })?;
-            let col_acl = effective_acl(AclObject::Column, owner, col.acl.as_ref())?;
+            let col_acl = effective_acl(AclObject::Column, owner, col_acl)?;
             if privilege_mask(&graph, user, owner, &col_acl, col_mask, false)? == 0 {
                 // PG `ExecCheckOneRelPerms`: a column-level miss is still reported as the table-level 42501.
                 return Err(permission_denied_for(relation_word(r.kind), &r.name));
@@ -224,24 +181,21 @@ pub(crate) fn require_catalog_select(
     if privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0 {
         return Ok(());
     }
-    let readable = |c: &pgarbor_catalog::model::Column| -> Result<bool> {
-        let acl = effective_acl(AclObject::Column, r.owner, c.acl.as_ref())?;
-        Ok(c.acl.is_some() && privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
+    let readable = |attnum: i16| -> Result<bool> {
+        let Some((_, Some(granted))) = r.column_acl(attnum) else { return Ok(false) };
+        let acl = effective_acl(AclObject::Column, r.owner, Some(granted))?;
+        Ok(privilege_mask(&graph, user, r.owner, &acl, acl_mode::SELECT, false)? != 0)
     };
     let allowed = if columns.is_empty() {
         let mut any = false;
         for c in r.columns.iter().filter(|c| !c.dropped) {
-            any = any || readable(c)?;
+            any = any || readable(c.attnum)?;
         }
         any
     } else {
         let mut all = true;
         for attnum in columns {
-            all = all
-                && match r.columns.iter().find(|c| c.attnum == *attnum) {
-                    Some(c) => readable(c)?,
-                    None => false,
-                };
+            all = all && readable(*attnum)?;
         }
         all
     };
@@ -308,6 +262,23 @@ pub(crate) fn require_function_privilege_as(
 
 /// Require `EXECUTE` on the built-in routine `oid` for the current user. Nearly every built-in routine has the
 /// default ACL, which lets everyone call it.
+/// `EXECUTE` on every function `plan` calls, which PG checks when it starts the plan (`ExecInitFunc`),
+/// whether a row reaches the call or not.
+pub(crate) fn require_plan_functions(se: &SessionEnv, plan: &pgarbor_plan::plan::Plan) -> Result<()> {
+    let snap = se.env.snapshot();
+    let user = se.env.current_user();
+    if plan.deps.functions.is_empty() || snap.role(user).is_some_and(|r| r.superuser) {
+        return Ok(());
+    }
+    for &oid in &plan.deps.functions {
+        match snap.function(oid) {
+            Some(f) => require_function_privilege(se, f)?,
+            None => require_builtin_privilege(se, oid)?,
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn require_builtin_privilege(se: &SessionEnv, oid: Oid) -> Result<()> {
     require_builtin_privilege_as(se, oid, se.env.current_user())
 }

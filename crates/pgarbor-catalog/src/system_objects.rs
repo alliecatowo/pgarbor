@@ -44,6 +44,7 @@ static INDEXES: LazyLock<Vec<Index>> = LazyLock::new(|| {
                 })
                 .collect::<Vec<_>>();
             Some(Index {
+                filenode: 0,
                 citext_by_ctype: true,
                 oid: system.oid,
                 name: index.name.to_string(),

@@ -67,6 +67,9 @@ impl<'a> CatalogTxn<'a> {
                 return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot add column to a partition"));
             }
         }
+        if (spec.serial.is_some() || spec.identity.is_some()) && !(if_not_exists && rel.column_by_name(&spec.name).is_some()) {
+            self.require_create_for_sequence(&rel)?;
+        }
         let Some(attnum) = self.add_column(table, spec, if_not_exists)? else { return Ok(Vec::new()) };
         let mut added = vec![(table, attnum)];
         let children = self.rec_children(table)?;
@@ -326,6 +329,7 @@ impl<'a> CatalogTxn<'a> {
 
     /// Count one inheritance source of NOT NULL on `child` alone. True when the constraint is new.
     fn inherit_not_null(&mut self, child: Oid, column: &str, name: &str, valid: bool) -> Result<bool> {
+        self.require_owner(&ObjectAddress::relation(child))?;
         let rel = self.rec_rel(child)?;
         let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { return Ok(false) };
         if let Some(con) = self.rec_not_null(child, attnum)? {
@@ -478,6 +482,12 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
+    /// A new sequence for a column of `rel` goes to the schema of the table.
+    fn require_create_for_sequence(&mut self, rel: &Relation) -> Result<()> {
+        self.require_owner(&ObjectAddress::relation(rel.oid))?;
+        self.require_schema_create(rel.namespace)
+    }
+
     /// ADD CONSTRAINT with recursion: CHECK and NOT NULL are inherited, and a primary key on a
     /// plain inheritance parent makes its columns NOT NULL in the children.
     pub fn alter_add_constraint(&mut self, table: Oid, spec: &ConstraintSpec, only: bool) -> Result<()> {
@@ -492,6 +502,10 @@ impl<'a> CatalogTxn<'a> {
         }
         if let (true, ConstraintSpecKind::PrimaryKey { columns, .. }) = (only, &spec.kind) {
             self.not_null_for_only_primary_key(&rel, columns)?;
+        }
+        if matches!(&spec.kind, ConstraintSpecKind::PrimaryKey { .. } | ConstraintSpecKind::Unique { .. } | ConstraintSpecKind::Exclusion { .. }) {
+            self.require_owner(&ObjectAddress::relation(table))?;
+            self.require_create_for_indexes(&rel)?;
         }
         match &spec.kind {
             ConstraintSpecKind::NotNull { column, .. } => self.not_null_recursing(table, column, only, false, |ddl| {
@@ -597,6 +611,7 @@ impl<'a> CatalogTxn<'a> {
     fn add_check_below(&mut self, children: &[Oid], con: &Constraint, rebound: &[ChildCheck]) -> Result<()> {
         let parent = self.rec_rel(con.table)?;
         for &child in children {
+            self.require_owner(&ObjectAddress::relation(child))?;
             let rel = self.rec_rel(child)?;
             let names = |n: i16| parent.column(n).and_then(|c| rel.column_by_name(&c.name)).map(|c| c.attnum);
             // PG parses the constraint again for each child, where the name of the parent's whole row may mean
@@ -851,6 +866,10 @@ impl<'a> CatalogTxn<'a> {
         self.identity_needs_partitions(table, only, "cannot add identity to a column of only the partitioned table", |r| {
             r.column_by_name(column).is_some_and(integer)
         })?;
+        let rel = self.rec_rel(table)?;
+        if rel.column_by_name(column).is_some() {
+            self.require_create_for_sequence(&rel)?;
+        }
         self.add_identity(table, column, identity)?;
         for child in self.identity_partitions(table)? {
             let rel = self.rec_rel(child)?;

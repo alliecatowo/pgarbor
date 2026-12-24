@@ -385,6 +385,10 @@ fn case_line(out: &mut String, level: usize) {
 /// messages (`PRETTYFLAG_INDENT`, which every `pg_get_*def` and `pg_get_expr` sets): each `CASE`,
 /// `WHEN`, `ELSE` and `END` starts a line, one step of four further for each enclosing `CASE`.
 pub(crate) fn case_layout(sql: &str) -> String {
+    // The definition printer lays `CASE` out itself; a keyword alone on its line is its work.
+    if sql.lines().any(|line| line.trim() == "CASE") {
+        return sql.to_string();
+    }
     let mut out = String::with_capacity(sql.len());
     let mut level = 0usize;
     let mut chars = sql.char_indices().peekable();
@@ -1571,8 +1575,8 @@ mod tests {
     }
 
     fn relation_fixture(oid: Oid, name: &str, namespace: Oid) -> Relation {
-        Relation {
-            had_subclass: false, had_index: false, had_trigger: false,
+        Relation { filenode: 0,
+            had_subclass: false, had_index: false, had_trigger: false, system_acls: Vec::new(),
             oid,
             name: name.into(),
             namespace,

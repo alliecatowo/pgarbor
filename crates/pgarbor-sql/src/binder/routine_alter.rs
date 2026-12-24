@@ -3,13 +3,15 @@
 //! `LookupFuncWithArgs`).
 use pgarbor_catalog::ddl::function::FunctionChanges;
 use pgarbor_catalog::errors;
-use pgarbor_catalog::model::FuncKind;
+use pgarbor_catalog::model::{FuncKind, ObjectAddress};
+use pgarbor_catalog::ownership::Written;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::TypeId;
 
 use super::context::Binder;
 use super::ddl_alter_other::ident_role;
+use super::rights::require_owner;
 use super::routine::{require_leakproof_right, Attributes};
 use super::types::resolve_data_type;
 use crate::extra_stmt::{AlterRoutine, AlterRoutineAction, RoutineKind, RoutineOption, RoutineParam, RoutineParamMode};
@@ -154,6 +156,10 @@ pub(super) fn lookup_routine(
 pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<BoundStatement> {
     let name = b.qual(&ar.name)?;
     let func = lookup_routine(b, ar.kind, &name, ar.args.as_deref())?.oid;
+    if matches!(ar.action, AlterRoutineAction::Options(_) | AlterRoutineAction::DependsOnExtension { .. }) {
+        let written = Written { word: Some(kind_word(ar.kind)), name: &name.display() };
+        require_owner(b, &ObjectAddress::proc(func), Some(written))?;
+    }
     let action = match &ar.action {
         AlterRoutineAction::Options(options) => attributes(b, func, &name, options)?,
         AlterRoutineAction::RenameTo(new_name) => {
@@ -187,8 +193,12 @@ pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<Bound
 /// Built-in routines have no catalog row that could change.
 fn user_routine(b: &Binder<'_>, oid: Oid) -> Result<Oid> {
     match b.env.snapshot().function(oid) {
+        // The catalog asks for ownership after the rights of the action (PG `AlterObjectNamespace_internal`).
         Some(_) => Ok(oid),
-        None => Err(PgError::unimplemented("SQL-34", "ALTER of a built-in routine")),
+        None => {
+            require_owner(b, &ObjectAddress::proc(oid), None)?;
+            Err(PgError::unimplemented("SQL-34", "ALTER of a built-in routine"))
+        }
     }
 }
 

@@ -115,6 +115,12 @@ impl<'a> CatalogTxn<'a> {
     /// After `index` was created on a table: if that table is partitioned, validate the index and
     /// create its counterpart on every existing partition.
     pub(crate) fn propagate_index(&mut self, index: Oid) -> Result<()> {
+        self.propagate_index_to_partitions(index, true)
+    }
+
+    /// `check_rights`: a partition that gets a new index needs CREATE on its schema (PG `DefineIndex`
+    /// recursion). ATTACH and CREATE TABLE .. PARTITION OF skip that check (PG `AttachPartitionEnsureIndexes`).
+    fn propagate_index_to_partitions(&mut self, index: Oid, check_rights: bool) -> Result<()> {
         let snap = self.snapshot()?;
         let Some(idx) = snap.index(index) else { return Err(errors::cache_lookup_failed("index", index)) };
         let table = idx.table;
@@ -128,7 +134,7 @@ impl<'a> CatalogTxn<'a> {
             let attached = snap.indexes_of(child).iter().find(|i| i.parent == index).map(|i| i.valid);
             valid &= match attached {
                 Some(valid) => valid,
-                None => self.clone_index_to_partition(index, child, false)?,
+                None => self.clone_index_to_partition(index, child, false, check_rights)?,
             };
         }
         if !valid {
@@ -163,7 +169,7 @@ impl<'a> CatalogTxn<'a> {
             self.data().indexes.values().filter(|i| i.table == parent).map(|i| i.oid).collect();
         indexes.sort_unstable();
         for index in indexes {
-            self.clone_index_to_partition(index, child, new_table)?;
+            self.clone_index_to_partition(index, child, new_table, false)?;
         }
         Ok(())
     }
@@ -171,7 +177,7 @@ impl<'a> CatalogTxn<'a> {
     /// Adopt an equivalent index of `child` as the partition of `parent_index`, or create one.
     /// `new_table` marks a partition created by this statement (empty: nothing to build).
     /// Returns whether the partition's index is valid.
-    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool) -> Result<bool> {
+    fn clone_index_to_partition(&mut self, parent_index: Oid, child: Oid, new_table: bool, check_rights: bool) -> Result<bool> {
         let snap = self.snapshot()?;
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
@@ -212,6 +218,10 @@ impl<'a> CatalogTxn<'a> {
             return Ok(valid);
         }
 
+        // Only a new index needs CREATE on the partition's schema: an adopted one is never built.
+        if check_rights {
+            self.require_schema_create(crel.namespace)?;
+        }
         let primary = wanted.primary;
         if primary && self.data().constraints.values().any(|c| c.table == child && c.kind == ConstraintKind::PrimaryKey) {
             return Err(errors::multiple_primary_keys(&crel.name));
@@ -267,7 +277,7 @@ impl<'a> CatalogTxn<'a> {
             self.record_created(ObjectAddress::constraint(oid));
         }
         if crel.kind == RelKind::PartitionedTable {
-            self.propagate_index(index)?;
+            self.propagate_index_to_partitions(index, check_rights)?;
             return Ok(self.data().indexes.get(&index).is_some_and(|i| i.valid));
         }
         if !new_table {

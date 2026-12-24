@@ -1126,9 +1126,9 @@ pub enum MaintenanceKind {
     ReindexMultiple(&'static str),
     /// `REINDEX SCHEMA` of a schema with nothing to rebuild: the same transaction-block rule, no work.
     ReindexEmptySchema { concurrently: bool },
-    /// `REINDEX SCHEMA` by a role that does not own the schema. The error is raised at execution,
-    /// after the transaction-block check.
-    ReindexNotOwner { schema: Oid, concurrently: bool },
+    /// `REINDEX SCHEMA`, or `REINDEX DATABASE | SYSTEM` without `schema`, by a role that does not own it. The
+    /// error is raised at execution, after the transaction-block check under the name `command`.
+    ReindexNotOwner { schema: Option<Oid>, command: &'static str },
     Cluster { verbose: bool },
     Checkpoint,
 }
@@ -1254,8 +1254,9 @@ pub enum BoundStatement {
     AlterDefaultPrivileges(Box<pgarbor_catalog::ddl::spec::DefaultPrivilegesSpec>),
     /// `GRANT` / `REVOKE .. ON PARAMETER ..` (amendment pgarbor-catalog-parameter-acl).
     ParameterGrant(Box<BoundParameterGrant>),
-    /// `REVOKE [ADMIN OPTION FOR] role FROM member`: one spec per pair.
-    RevokeRole { specs: Vec<MembershipSpec>, admin_option_only: bool, cascade: bool },
+    /// `REVOKE [ADMIN | INHERIT | SET OPTION FOR] role FROM member`: one spec per pair. `option` is the
+    /// one option to clear, None for the whole membership.
+    RevokeRole { specs: Vec<MembershipSpec>, option: Option<pgarbor_catalog::ddl::spec::MembershipOption>, cascade: bool },
     ReassignOwned { old_roles: Vec<Oid>, new_owner: Oid },
     DropOwned { roles: Vec<Oid>, cascade: bool },
     RefreshMatView { view: Oid, with_data: bool, concurrently: bool },

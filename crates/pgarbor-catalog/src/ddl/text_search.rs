@@ -7,7 +7,6 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::tslex::{self, Analyzer, DictOption, Dictionary, OptionValue, Template};
 
-use crate::acl::RoleGraph;
 use crate::builtin::{BOOTSTRAP_SUPERUSER, PG_CATALOG_NAMESPACE};
 use crate::ddl::ext_spec::{AlterExt, ExtDdl, QName, TsArg, TsMapping, TsOptionValue};
 use crate::ddl::spec::{ExprRewriter, NameChange};
@@ -15,6 +14,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::model::ext::{TsConfig, TsDict};
 use crate::model::{DropBehavior, ExtObject, ObjClass, ObjectAddress};
+use crate::ownership::Written;
 use crate::stored_names::NameUse;
 use crate::txn::CatalogTxn;
 
@@ -769,7 +769,6 @@ impl CatalogTxn<'_> {
     pub fn drop_ts_dicts(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let env = self.env()?;
         let mut targets = Vec::new();
-        let graph = RoleGraph::build(env.snapshot(), env.database())?;
         for name in names {
             let dict = match env.lookup_ts_dict(name) {
                 Ok(dict) => dict,
@@ -782,10 +781,7 @@ impl CatalogTxn<'_> {
             match dict {
                 Some(dict) => {
                     let addr = ObjectAddress::new(ObjClass::TsDictionary, dict.oid);
-                    let schema_owner = self.owner_of(&ObjectAddress::namespace(dict.namespace))?;
-                    if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                        self.require_owner(&addr)?;
-                    }
+                    self.require_drop(&addr, Written::as_named(&name.display()))?;
                     targets.push(addr);
                 }
                 None if if_exists => {
@@ -801,7 +797,6 @@ impl CatalogTxn<'_> {
     pub fn drop_ts_configs(&mut self, names: &[QName], if_exists: bool, cascade: bool) -> Result<()> {
         let env = self.env()?;
         let mut targets = Vec::new();
-        let graph = RoleGraph::build(env.snapshot(), env.database())?;
         for name in names {
             let config = match env.lookup_ts_config(name) {
                 Ok(config) => config,
@@ -813,10 +808,7 @@ impl CatalogTxn<'_> {
             };
             if let Some(config) = config {
                 let addr = address(config.oid);
-                let schema_owner = self.owner_of(&ObjectAddress::namespace(config.namespace))?;
-                if !graph.has_privs_of_role(self.current_user(), schema_owner)? {
-                    self.require_owner(&addr)?;
-                }
+                self.require_drop(&addr, Written::as_named(&name.display()))?;
                 if addr.is_pinned() {
                     return Err(PgError::unimplemented(
                         "CAT-EXT-TS",

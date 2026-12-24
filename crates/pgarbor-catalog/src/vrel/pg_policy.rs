@@ -1,13 +1,12 @@
 //! `pg_policy`, `pg_policies` and `pg_rules` (amendment pgarbor-catalog-policies-rules): rows from
 //! `Relation::policies` and `Relation::rules`. PG reference: `catalog/system_views.sql` (`pg_policies`,
 //! `pg_rules`), `utils/adt/ruleutils.c` (`pg_get_ruledef`).
-use crate::model::StoredExpr;
 use crate::vrel::rowbuild::opt_expr;
 use crate::printer::{PrintStyle, TextOwner};
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
-use crate::model::{Policy, Relation, Rule};
+use crate::model::{Policy, Relation, Rule, StoredExpr};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum;

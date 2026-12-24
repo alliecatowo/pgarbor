@@ -22,8 +22,8 @@
 //! ## `pg_node_tree` arguments
 //! Catalog columns of type `pg_node_tree` (`pg_attrdef.adbin`, `pg_constraint.conbin`,
 //! `pg_index.indexprs/indpred`, `pg_proc.proargdefaults`) hold the canonical expression TEXT in
-//! PGArbor (see `vrel`), so `pg_get_expr(node_tree, relid [, pretty])` simply returns its first
-//! argument unchanged (NULL in -> NULL out).
+//! PGArbor (see `vrel`). `pg_get_expr(node_tree, relid [, pretty])` finds the expression of the relation with that
+//! text and prints it for the current search_path; any other text it returns unchanged.
 mod amvalidate;
 pub mod info;
 pub mod introspect;

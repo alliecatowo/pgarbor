@@ -127,6 +127,7 @@ impl<'a> CatalogTxn<'a> {
         if spec.keys.len() + spec.include.len() > INDEX_MAX_KEYS {
             return Err(errors::too_many_index_columns());
         }
+        self.require_create_for_indexes(&rel)?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         let snap = env.snapshot();
@@ -156,6 +157,13 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
         }
         Ok(Some(oid))
+    }
+
+    /// The owner of `rel` also needs CREATE on its schema to give it an index (PG `DefineIndex`,
+    /// `check_rights`). A partition needs it only where it gets a new index, which
+    /// `clone_index_to_partition` checks: a partition that already has a matching index is adopted.
+    pub(crate) fn require_create_for_indexes(&mut self, rel: &Relation) -> Result<()> {
+        self.require_schema_create(rel.namespace)
     }
 
     /// `indisvalid` of `index`: an invalid index is catalogued but neither used nor maintained.
@@ -318,6 +326,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let idx = index_of(&env, index)?;
         self.require_owner(&ObjectAddress::relation(index))?;
+        self.require_schema_create(idx.namespace)?;
         if env.snapshot().class_in_namespace(idx.namespace, new_name).is_some() {
             return Err(errors::relation_already_exists(new_name));
         }
@@ -442,7 +451,7 @@ impl<'a> CatalogTxn<'a> {
             index_am::check_support_procs(&env, k.opclass, spec.method, attno, &name)?;
         }
         let oid = self.new_oid()?;
-        let index = Index {
+        let index = Index { filenode: 0,
             oid,
             name,
             namespace: rel.namespace,

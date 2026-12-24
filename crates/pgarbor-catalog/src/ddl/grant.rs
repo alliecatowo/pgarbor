@@ -132,6 +132,8 @@ enum Found {
     BuiltinSchema(Namespace),
     Function(Function),
     BuiltinRoutine(&'static BuiltinProc),
+    BuiltinLanguage(Language),
+    Tablespace(&'static builtin::BuiltinTablespace),
     Database(Database),
     Language(Language),
     ForeignDataWrapper(ForeignDataWrapper),
@@ -178,20 +180,12 @@ impl<'a> CatalogTxn<'a> {
                     let system = builtin::builtin_relations().iter().filter(|r| r.namespace == *ns);
                     return Ok(system.filter_map(|r| snap.relation(r.oid)).map(|r| Found::Relation(r.clone())).collect());
                 }
-                Ok(data
-                    .relations
-                    .values()
-                    .filter(|r| {
-                        r.namespace == *ns
-                            && matches!(
-                                r.kind,
-                                RelKind::Table
-                                    | RelKind::View
-                                    | RelKind::MatView
-                                    | RelKind::PartitionedTable
-                                    | RelKind::ForeignTable
-                            )
-                    })
+                // PG `objectsInSchemaToOids` lists one relation kind after the other.
+                let kinds =
+                    [RelKind::Table, RelKind::View, RelKind::MatView, RelKind::ForeignTable, RelKind::PartitionedTable];
+                Ok(kinds
+                    .into_iter()
+                    .flat_map(|kind| data.relations.values().filter(move |r| r.namespace == *ns && r.kind == kind))
                     .map(|r| Found::Relation(r.clone()))
                     .collect())
             }
@@ -308,8 +302,11 @@ impl<'a> CatalogTxn<'a> {
             }
             ObjClass::Language => match self.ext_object(oid) {
                 Some(ExtObject::Language(l)) => Ok(Found::Language(l)),
-                // `sql` and `plpgsql` rows are built in, so their ACL has nowhere to be stored yet.
-                _ => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on built-in languages")),
+                // The pg_language row of a built-in language is compiled in; only its ACL is stored.
+                _ => snap
+                    .language(oid)
+                    .map(Found::BuiltinLanguage)
+                    .ok_or_else(|| errors::cache_lookup_failed("language", oid)),
             },
             ObjClass::ForeignDataWrapper => match self.ext_object(oid) {
                 Some(ExtObject::ForeignDataWrapper(w)) => Ok(Found::ForeignDataWrapper(w)),
@@ -319,8 +316,12 @@ impl<'a> CatalogTxn<'a> {
                 Some(ExtObject::ForeignServer(s)) => Ok(Found::ForeignServer(s)),
                 _ => Err(errors::cache_lookup_failed("foreign server", oid)),
             },
-            // Tablespace ACLs need storage that the v1 catalog data does not have yet.
-            ObjClass::Tablespace => Err(PgError::unimplemented("CAT-21", "GRANT/REVOKE on tablespace objects")),
+            // The two tablespaces are compiled in; only their ACL is stored.
+            ObjClass::Tablespace => builtin::TABLESPACES
+                .iter()
+                .find(|t| t.oid == oid)
+                .map(Found::Tablespace)
+                .ok_or_else(|| errors::cache_lookup_failed("tablespace", oid)),
             // Not GRANT targets (PG `ExecGrantStmt_oids` / `objectNamesToOids` reject them by grammar).
             other => Err(PgError::internal(format!("unrecognized GrantStmt.objtype for {other:?}"))),
         }
@@ -439,6 +440,20 @@ impl<'a> CatalogTxn<'a> {
                 )?;
                 self.put_ext(ExtObject::Language(l))
             }
+            Found::BuiltinLanguage(l) => {
+                let bits =
+                    requested_bits(spec.privileges, acl_mode::ALL_LANGUAGE, acl_mode::ALL_LANGUAGE, "language")?;
+                let kind = AclObject::Language;
+                let acl = self.grant_plain(snap, kind, &l.name, l.owner, l.acl.as_ref(), bits, spec, revoke)?;
+                self.store_builtin_object_acl(ObjClass::Language, l.oid, acl)
+            }
+            Found::Tablespace(t) => {
+                let kind = AclObject::Tablespace;
+                let bits = requested_bits(spec.privileges, kind.all_privileges(), kind.all_privileges(), "tablespace")?;
+                let current = snap.builtin_object_acl(t.oid);
+                let acl = self.grant_plain(snap, kind, t.name, t.owner, current, bits, spec, revoke)?;
+                self.store_builtin_object_acl(ObjClass::Tablespace, t.oid, acl)
+            }
             Found::ForeignDataWrapper(mut w) => {
                 let bits = requested_bits(spec.privileges, acl_mode::USAGE, acl_mode::USAGE, "foreign-data wrapper")?;
                 let kind = AclObject::ForeignDataWrapper;
@@ -500,6 +515,15 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::BuiltinSchemaAcl(BuiltinSchemaAcl { oid, acl }))
     }
 
+    /// Store the ACL (None = the default) of a built-in language or tablespace.
+    pub(crate) fn store_builtin_object_acl(&mut self, class: ObjClass, oid: Oid, acl: Option<Acl>) -> Result<()> {
+        match acl {
+            Some(acl) => self.put_ext(ExtObject::BuiltinObjectAcl(BuiltinObjectAcl { class, oid, acl })),
+            None if self.data().ext.contains_key(&oid) => self.remove(ObjKind::Ext, oid),
+            None => Ok(()),
+        }
+    }
+
     /// Store `typacl` (None = the default) with the type, or apart for a type that has no stored row.
     pub(crate) fn store_type_acl(&mut self, oid: Oid, acl: Option<Acl>) -> Result<()> {
         if self.data().types.contains_key(&oid) {
@@ -542,18 +566,9 @@ impl<'a> CatalogTxn<'a> {
         // A table-level REVOKE also revokes from every column, system columns included, and warns
         // about each one the grantor cannot revoke on (PG `expand_all_col_privileges`).
         if revoke && (bits & acl_mode::ALL_COLUMN) != 0 {
-            let system: &[(i16, &str)] = if rel.kind.has_system_columns() {
-                &[(-6, "tableoid"), (-5, "cmax"), (-4, "xmax"), (-3, "cmin"), (-2, "xmin"), (-1, "ctid")]
-            } else {
-                &[]
-            };
-            let system = system.iter().map(|&(attnum, name)| (attnum, name, None));
-            let user = rel
-                .columns
-                .iter()
-                .filter(|c| c.is_visible() && c.attnum > 0)
-                .map(|c| (c.attnum, c.name.as_str(), c.acl.as_ref()));
-            for (attnum, name, current) in system.chain(user) {
+            let system = crate::model::SYSTEM_COLUMNS.iter().map(|(attnum, _)| *attnum);
+            for attnum in system.chain(rel.columns.iter().map(|c| c.attnum)) {
+                let Some((name, current)) = rel.column_acl(attnum) else { continue };
                 let ch = self.column_acl_change(snap, &rel, name, current, bits & acl_mode::ALL_COLUMN, spec, true)?;
                 let acl = self.take_change(ch);
                 if current.is_some() {
@@ -564,9 +579,7 @@ impl<'a> CatalogTxn<'a> {
         self.update_relation_acl(rel.oid, |r| {
             r.acl = table_acl;
             for (attnum, acl) in col_acls {
-                if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
-                    c.acl = acl;
-                }
+                r.set_column_acl(attnum, acl);
             }
             Ok(())
         })
@@ -587,29 +600,15 @@ impl<'a> CatalogTxn<'a> {
         attnums.dedup();
         let mut col_acls: Vec<(i16, Option<Acl>)> = Vec::with_capacity(attnums.len());
         for attnum in attnums {
-            if attnum == 0 {
-                // PG `expand_col_privileges`: the binder never yields attnum 0.
-                return Err(PgError::internal("column number out of range"));
-            }
-            if attnum < 0 {
-                // System-column ACLs need per-attribute storage for pg_attribute system rows, which
-                // the v1 relation model does not carry.
-                return Err(PgError::unimplemented("CAT-21", "privileges on system columns"));
-            }
             // Dropped columns are invisible to name lookup, so an attnum naming one is unknown here.
-            let col = match rel.columns.iter().find(|c| c.attnum == attnum) {
-                Some(c) if c.is_visible() => c,
-                _ => return Err(missing_column(attnum, &rel.name)),
-            };
-            let change = self.column_acl_change(snap, &rel, &col.name, col.acl.as_ref(), bits, spec, revoke)?;
+            let Some((name, current)) = rel.column_acl(attnum) else { return Err(missing_column(attnum, &rel.name)) };
+            let change = self.column_acl_change(snap, &rel, name, current, bits, spec, revoke)?;
             let acl = self.take_change(change);
             col_acls.push((attnum, acl));
         }
         self.update_relation_acl(rel.oid, |r| {
             for (attnum, acl) in col_acls {
-                if let Some(c) = r.columns.iter_mut().find(|c| c.attnum == attnum) {
-                    c.acl = acl;
-                }
+                r.set_column_acl(attnum, acl);
             }
             Ok(())
         })
@@ -654,6 +653,7 @@ impl<'a> CatalogTxn<'a> {
             caller: self.current_user(),
             grantor: spec.grantor,
             privileges,
+            all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
             cascade: spec.cascade,
@@ -687,6 +687,7 @@ impl<'a> CatalogTxn<'a> {
             caller: self.current_user(),
             grantor: spec.grantor,
             privileges,
+            all: spec.privileges == PrivilegeSet::All,
             grantees: &spec.grantees,
             grant_option: spec.grant_option,
             cascade: spec.cascade,
@@ -875,7 +876,8 @@ mod tests {
         assert_eq!(stored_acl(&env, oid)?, Some(expected));
 
         let (_, env) = testing::run(&mut kv, &env, |t| t.grant_object_privileges(&spec, true))?;
-        assert_eq!(stored_acl(&env, oid)?, None);
+        // Written out from then on, although it is the default.
+        assert_eq!(stored_acl(&env, oid)?, Some(acl::acldefault(AclObject::Table, POSTGRES)?));
         Ok(())
     }
 

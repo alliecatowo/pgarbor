@@ -113,7 +113,11 @@ fn bind_policy_expr(b: &mut Binder, table: Oid, e: &Expr) -> Result<StoredExpr> 
         err.position = None;
         err
     };
-    let bound = bind_relation_expr(b, e, table, policy_ctx()).map_err(strip)?;
+    // A view stays a view, and the policies of the tables in a sub-select apply when the policy is used.
+    let storing = std::mem::replace(&mut b.storing_definition, true);
+    let bound = bind_relation_expr(b, e, table, policy_ctx());
+    b.storing_definition = storing;
+    let bound = bound.map_err(strip)?;
     let bound = if bound.ty.oid == pgarbor_types::oids::BOOL {
         bound
     } else {
