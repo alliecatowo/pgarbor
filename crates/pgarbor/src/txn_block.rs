@@ -242,8 +242,11 @@ impl Session {
             return Ok(());
         }
         let mut attempt = 0;
+        let queued = self.pending_notices.len();
         loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
+            self.pending_notices.truncate(queued);
             self.current_txn_mut()?.begin_statement()?;
             let env = self.refresh_env()?;
             let fired = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), |cx| after::fire_deferred(cx, true));
@@ -315,8 +318,10 @@ impl Session {
             return Ok(());
         }
         let mut attempt = 0;
+        let queued = self.pending_notices.len();
         loop {
             attempt += 1;
+            self.pending_notices.truncate(queued);
             // What the session chose for its own transactions must not keep its objects alive.
             self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
             let removed = match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {

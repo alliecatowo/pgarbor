@@ -573,6 +573,7 @@ impl Session {
         }
         for item in &work {
             let mut attempt = 0;
+            let queued = self.pending_notices.len();
             loop {
                 attempt += 1;
                 if own_transactions || attempt > 1 {
@@ -590,6 +591,8 @@ impl Session {
                     // Only this relation is redone: the ones before it are committed. The name is not looked up again
                     // either: a relation dropped while its lock was waited for is skipped with a warning.
                     Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                        // The attempt that finishes reports them again.
+                        self.pending_notices.truncate(queued);
                         self.end_transaction(false)?;
                     }
                     Err(e) => return Err(e),
