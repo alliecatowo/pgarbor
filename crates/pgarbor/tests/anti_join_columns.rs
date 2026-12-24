@@ -61,3 +61,18 @@ fn an_antijoin_in_a_sub_select_of_delete_using_reads_the_columns_of_the_missing_
     assert_eq!(seen(s, sql), "2");
     assert_eq!(seen(s, "SELECT id FROM x ORDER BY id"), "1");
 }
+
+#[test]
+fn a_condition_of_an_outer_join_rejects_the_rows_a_join_inside_its_matched_side_fills_with_nulls() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    // `t2.y > 1` is never true of a filled row, so the join of t0 and t2 is an inner one, and `t2.y IS NULL` above asks
+    // for the rows of t1 without a partner.
+    execute(s, "CREATE TABLE t0 (id int PRIMARY KEY, x int, y int NOT NULL); CREATE TABLE t1 (LIKE t0); CREATE TABLE t2 (LIKE t0 INCLUDING ALL)");
+    execute(s, "INSERT INTO t1 VALUES (2,3,1); ANALYZE t1");
+    let inner = "t0 LEFT JOIN t2 ON t0.x = t2.x AND t2.y > 1";
+    let on = "t0.y = t1.x AND t2.y > 1";
+    for from in [format!("({inner}) RIGHT JOIN t1 ON {on}"), format!("t1 LEFT JOIN ({inner}) ON {on}")] {
+        assert_eq!(seen(s, &format!("SELECT t0.y, t2.id, t1.id FROM {from} WHERE t2.y IS NULL")), "NULL|NULL|2");
+    }
+}
