@@ -1164,8 +1164,54 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        SubLinkKind::Row => return Err(PgError::unimplemented("SQL-43", "row sub-select deparse")),
+        SubLinkKind::Row => row_comparison_sublink(ctx, s, out)?,
     }
+    Ok(())
+}
+
+/// A row compared with a sub-select (PG `ROWCOMPARE_SUBLINK`): the binder's `test` is the comparison of each
+/// column with a field of the sub-select's row, and what is printed is the row, the operator and the sub-select.
+fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
+    let unsupported = || PgError::unimplemented("SQL-43", "row sub-select deparse");
+    let Some(test) = s.test.as_deref() else { return Err(unsupported()) };
+    let (left, name): (Vec<&BoundExpr>, String) = match &test.kind {
+        ExprKind::RowCompare(compare) => {
+            let name = match compare.kind {
+                RowCompareKind::Lt => "<",
+                RowCompareKind::Le => "<=",
+                RowCompareKind::Gt => ">",
+                RowCompareKind::Ge => ">=",
+            };
+            (compare.left.iter().collect(), name.to_string())
+        }
+        _ => {
+            let columns: Vec<&BoundExpr> = match &test.kind {
+                ExprKind::Bool(b) => b.args.iter().collect(),
+                _ => vec![test],
+            };
+            let mut left = Vec::with_capacity(columns.len());
+            let mut name = String::new();
+            for column in columns {
+                let ExprKind::Op(o) = &column.kind else { return Err(unsupported()) };
+                let [own, selected] = o.args.as_slice() else { return Err(unsupported()) };
+                left.push(own);
+                name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.to_string();
+            }
+            (left, name)
+        }
+    };
+    out.push_str(if left.len() > 1 { "((" } else { "(ROW(" });
+    for (i, column) in left.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        argument(ctx, column, out)?;
+    }
+    out.push_str(&format!(") {name} ( "));
+    let mut query = String::new();
+    push_query(ctx, &s.subquery, &mut query)?;
+    out.push_str(query.trim_start());
+    out.push_str("))");
     Ok(())
 }
 

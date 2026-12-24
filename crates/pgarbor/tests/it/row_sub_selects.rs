@@ -22,6 +22,11 @@ fn a_row_sub_select_runs_once_per_row() {
     ] {
         assert_eq!(rows(&mut s, query), text(expected), "{query}");
     }
+    execute(&mut s, "CREATE VIEW v AS SELECT (a, b) < (SELECT 1, 2) AS x FROM t");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_viewdef('v')"),
+        text(" SELECT ((a, b) < ( SELECT 1,\n            2)) AS x\n   FROM t;")
+    );
 }
 
 #[test]
