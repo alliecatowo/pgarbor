@@ -46,3 +46,13 @@ fn asking_for_the_current_schema_makes_the_temporary_one() {
         is_error(&mut s, "PREPARE TRANSACTION 'x'", "0A000", refused);
     }
 }
+
+#[test]
+fn settings_have_their_flags() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let sql = "SELECT pg_settings_get_flags('Work_Mem')::text, pg_settings_get_flags('default_statistics_target')::text, \
+        pg_settings_get_flags('does_not_exist') IS NULL";
+    let text = |t: &str| Datum::Text(t.to_string());
+    assert_eq!(rows(&mut s, sql), [[text("{EXPLAIN}"), text("{}"), Datum::Bool(true)]]);
+}
