@@ -627,3 +627,18 @@ fn a_data_only_dump_ignores_an_unused_tablespace() {
     ok(c.run(&["dump",path(&c.db),"--data-only","--output",path(&dump)]));
     assert!(std::fs::read_to_string(&dump).unwrap().contains("7"));
 }
+
+/// A data-only dump writes no schema object, so a user-defined operator or collation does not block it.
+/// The full dump still refuses them (see `dump_safely_refuses_inheritance_policies_and_extensibility_without_publishing`).
+#[test]
+fn a_data_only_dump_ignores_schema_objects_that_it_does_not_write() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE d(a int, b int4); INSERT INTO d VALUES (7, 8)"));
+    json_ok(c.sql("main", "CREATE OPERATOR === (LEFTARG = int4, RIGHTARG = int4, FUNCTION = int4eq); CREATE COLLATION mycoll FROM \"C\""));
+    let dump = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("INSERT INTO public.d (a, b) VALUES (7, 8);"), "{text}");
+    assert!(!text.contains("CREATE OPERATOR") && !text.contains("CREATE COLLATION"), "{text}");
+}

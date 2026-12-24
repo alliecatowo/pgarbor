@@ -123,6 +123,9 @@ pub(super) fn text_rows(session: &mut pgarbor::Session, sql: &str) -> CliResult<
 pub(super) fn required(row: &[Option<String>], slot: usize) -> CliResult<&str> {
     row.get(slot).and_then(|v|v.as_deref()).ok_or_else(||CliError::internal("missing dump catalog field"))
 }
+/// The blockers of `build_dump` that stay in force for a data-only dump.
+const DATA_READING_BLOCKERS: [&str; 3] = ["table inheritance or partitioning", "row-level security policies", "large objects"];
+
 /// One refusal naming every blocker (`schema.object (kind)[: reason]`). Stays 0A000 (exit 8).
 fn refuse(blockers: &[String]) -> CliError {
     let plural=if blockers.len()==1 {""} else {"s"};
@@ -479,8 +482,10 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),
         ("SELECT objoid FROM pg_seclabel","security labels"),
     ] {
-        // A data-only dump does not recreate tablespaces, so an unused one does not block it.
-        if args.data_only && what == "tablespaces" {continue;}
+        // A data-only dump writes no schema object, so a schema object does not block it (PG writes these in
+        // SECTION_PRE_DATA or SECTION_POST_DATA, and `--data-only` keeps only SECTION_DATA). Inheritance, row
+        // policies and large objects change which rows or values the dump reads, so they still block it.
+        if args.data_only && !DATA_READING_BLOCKERS.contains(&what) {continue;}
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
