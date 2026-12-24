@@ -51,3 +51,17 @@ fn a_parameterised_brin_bitmap_scan_counts_its_pages() {
     let got = plan(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM t a JOIN t b ON a.d = b.d");
     assert!(got.contains("Bitmap Index Scan on t_d_idx (actual rows=10.00 loops=2)"), "{got}");
 }
+
+#[test]
+fn a_window_key_has_the_parentheses_of_the_node_that_computes_it() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    execute(s, "CREATE TABLE g (p point, a int); INSERT INTO g SELECT point(i,i), i%5 FROM generate_series(1,100) i");
+    execute(s, "CREATE INDEX ON g USING gist (p); CREATE INDEX ON g ((a+1)); ANALYZE g; SET enable_seqscan = off");
+    let got = plan(s, "EXPLAIN (COSTS OFF) SELECT rank() OVER (ORDER BY p <-> point '(0,0)') FROM g");
+    assert!(got.contains("Window: w1 AS (ORDER BY (p <-> '(0,0)'::point) ROWS UNBOUNDED PRECEDING)"), "{got}");
+    let got = plan(s, "EXPLAIN (COSTS OFF) SELECT rank() OVER (ORDER BY a+1) FROM g");
+    assert!(got.contains("Window: w1 AS (ORDER BY (a + 1) ROWS UNBOUNDED PRECEDING)"), "{got}");
+    let got = plan(s, "EXPLAIN (COSTS OFF) SELECT rank() OVER (PARTITION BY a+1 ORDER BY -a) FROM g");
+    assert!(got.contains("Window: w1 AS (PARTITION BY ((a + 1)) ORDER BY ((- a)) ROWS UNBOUNDED PRECEDING)"), "{got}");
+}

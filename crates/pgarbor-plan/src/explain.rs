@@ -1627,7 +1627,14 @@ fn node_props(
             push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_up)?;
         }
         NodeKind::WindowAgg(w) => {
-            props.push(prop_text("Window", window_text(st, w, sc_up)?));
+            // PG deparses a key in the input node's terms: a key the input computes itself has one pair of
+            // parentheses, one it only passes on from further down has two.
+            let computes = node.children().first().is_some_and(|c| {
+                use NodeKind as K;
+                matches!(c.kind, K::SeqScan(_) | K::IndexScan(_) | K::BitmapHeapScan(_) | K::VirtualScan(_) | K::ValuesScan(_) | K::FunctionScan(_) | K::CteScan(_) | K::Result(_) | K::Project(_) | K::Aggregate(_))
+            });
+            let sc_window = if computes { Scope { below: &input.under, ..sc_up } } else { sc_up };
+            props.push(prop_text("Window", window_text(st, w, sc_window)?));
             if let Some(run) = &w.run_condition {
                 let text = render_with_windows(st, run, sc_up, windows.to_vec())?;
                 props.push(prop_text("Run Condition", text));
