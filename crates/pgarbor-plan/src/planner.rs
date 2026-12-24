@@ -60,7 +60,7 @@ use crate::index;
 use crate::join::{self, MARK_LEVEL};
 use crate::logical::{LockedTable, LogicalFilter, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalSetKind, Policy, ScanSource};
 use crate::plan::{
-    ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
+    ColumnDesc, CteScan, Estimate, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SetOpCmd, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
 };
 use crate::paths::{Goal, Path, Rel};
@@ -117,7 +117,9 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         | BoundStatement::Merge(_)
         | BoundStatement::CreateTableAs(_)
         | BoundStatement::CreateView(_) => {
-            let (root, kind) = build_dml::plan_dml_statement(&mut st, stmt)?;
+            let (mut root, kind) = build_dml::plan_dml_statement(&mut st, stmt)?;
+            root.est.startup_cost += st.initplan_cost;
+            root.est.total_cost += st.initplan_cost;
             let output = dml_output(stmt);
             (root, kind, output)
         }
@@ -171,7 +173,9 @@ pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode
 pub(crate) fn plan_query_share(st: &mut PlannerState, q: &BoundQuery, fraction: f64) -> Result<PlanNode> {
     // An expression of a node that has not planned its input yet may hold the query.
     let outer = st.wanted.take();
-    let planned = build::build_query(st, q).and_then(|lp| plan_goal(st, &lp, Goal::part(fraction)));
+    let planned = crate::initplans::charged(st, |st| {
+        build::build_query(st, q).and_then(|lp| plan_goal(st, &lp, Goal::part(fraction)))
+    });
     st.wanted = outer;
     planned
 }
@@ -242,9 +246,14 @@ fn sublinks_below(lp: &LogicalPlan) -> bool {
 
 /// `path` with the target list `target`.
 fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
-    let cost = Cost { total: path.cost.total + cost::projection_cost(st, &target.costed, path.rows), ..path.cost };
+    let (rows, added) = if target.has_srf {
+        crate::srf_cost::set_projection(st, &target.costed, path.rows)
+    } else {
+        (path.rows, cost::projection_cost(st, &target.costed, path.rows))
+    };
+    let cost = Cost { total: path.cost.total + added, ..path.cost };
     let target = Rc::clone(target);
-    path.above(st, cost, move |st, child| {
+    let made = path.above(st, cost, move |st, child| {
         let mut node = project_node(st, child, &target.exprs, target.has_srf)?;
         if node.out.len() != target.out.len() {
             return Err(PgError::internal("projection width does not match its output columns"));
@@ -255,7 +264,8 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
             node.vars.clone_from(&target.vars);
         }
         Ok(node)
-    })
+    });
+    Path { rows, ..made }
 }
 
 struct Target {
@@ -301,7 +311,8 @@ fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], h
     } else if has_srf {
         let child = project_inner_srfs(st, child, &exprs);
         let child_est = child.est;
-        let est = cost::cost_node("project", child_est.rows, width, &[child_est])?;
+        let (rows, added) = crate::srf_cost::set_projection(st, &exprs, child_est.rows);
+        let est = Estimate { rows, total_cost: child_est.total_cost + added, width, ..child_est };
         // What is computed from the results of the calls is projected above them.
         let remaining = exprs.iter().any(|e| e.any(&mut |part| is_set_call(part) && !child.vars.contains(part)));
         let kind = if remaining {
@@ -377,7 +388,8 @@ fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[Bound
             vars.push(call.clone());
         }
         let outs: Vec<OutCol> = list.iter().map(|e| OutCol { name: "?column?".to_string(), ty: e.ty }).collect();
-        let est = input.est;
+        let (rows, added) = crate::srf_cost::set_projection(st, &list, input.est.rows);
+        let est = Estimate { rows, total_cost: input.est.total_cost + added, ..input.est };
         let mut node = st.new_node(NodeKind::ProjectSet(Box::new(ProjectSetNode { input, exprs: list })), outs);
         node.est = est;
         node.vars = vars;
@@ -571,7 +583,8 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 schema,
                 filter: qual_order::filter(st, quals),
             });
-            scan_node(st, lp, kind, "function", rows)
+            let called = funcs.iter().map(|f| qual_order::per_row(st.ctx.env, &st.subplans, &f.expr)).sum::<f64>();
+            rows_node(st, scan, lp, kind, rows, cost::CPU_TUPLE_COST, called * cost::CPU_OPERATOR_COST)
         }
         ScanSource::Values { rows } => {
             let mut cells = Vec::with_capacity(rows.len());
@@ -581,19 +594,19 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let est_rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::ValuesScan(ValuesScan::new(cells, qual_order::filter(st, quals)));
-            scan_node(st, lp, kind, "values", est_rows)
+            rows_node(st, scan, lp, kind, est_rows, cost::CPU_OPERATOR_COST + cost::CPU_TUPLE_COST, 0.0)
         }
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            scan_node(st, lp, kind, "seqscan", rows)
+            rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::WorkTableScan(WorkTableScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            scan_node(st, lp, kind, "seqscan", rows)
+            rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)
         }
         ScanSource::Transition { name, table } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
@@ -1250,11 +1263,11 @@ fn width_of(lp: &LogicalPlan) -> u32 {
 
 /// Estimated rows of a leaf scan after its (processed) quals.
 fn scan_rows(st: &PlannerState, scan: &LogicalScan, quals: &[BoundExpr]) -> Result<f64> {
-    let mut rows = cost::estimate_scan_rows(st, scan)?;
+    let mut rows = cost::table_rows(st, scan)?;
     for q in quals {
         rows *= cost::selectivity(q)?;
     }
-    Ok(rows)
+    Ok(rows.round().max(1.0))
 }
 
 /// A leaf scan node that reads its own rows (layout and bind-time vars from `lp`), with the quals
@@ -1271,6 +1284,19 @@ fn scan_node(st: &PlannerState, lp: &LogicalPlan, kind: NodeKind, shape: &str, r
     let mut node = st.new_node(kind, lp.out.clone());
     node.vars = lp.vars.clone();
     node.est = est;
+    Ok(node)
+}
+
+/// A scan of rows that no table holds (PostgreSQL `cost_functionscan`, `cost_valuesscan`, `cost_ctescan`):
+/// `once` is paid before the first row, `fetch` and the conditions for each row read.
+fn rows_node(st: &PlannerState, scan: &LogicalScan, lp: &LogicalPlan, kind: NodeKind, rows: f64, fetch: f64, once: f64) -> Result<PlanNode> {
+    let mut node = scan_node(st, lp, kind, "result", rows)?;
+    let test = scan.quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>();
+    let tuples = cost::table_rows(st, scan)?;
+    node.est.startup_cost = once;
+    // Summed in PostgreSQL's order, so that a cost that ends in a half prints alike.
+    let each = if fetch > cost::CPU_TUPLE_COST * 1.5 { cost::CPU_TUPLE_COST + (cost::CPU_TUPLE_COST + test * cost::CPU_OPERATOR_COST) } else { fetch + test * cost::CPU_OPERATOR_COST };
+    node.est.total_cost = once + tuples * each;
     Ok(node)
 }
 

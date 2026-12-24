@@ -712,7 +712,7 @@ impl<'a> Builder<'a> {
                         extra: Vec::new(),
                         rel: "InitPlan",
                         heading: Some(heading),
-                        cost: first.cost,
+                        cost: Some(crate::initplans::cte_estimate(&cte.body)).filter(|_| first.cost.is_some()),
                         actual: actual.map(NodeActual::per_loop),
                         aware: false,
                         disabled: false,
