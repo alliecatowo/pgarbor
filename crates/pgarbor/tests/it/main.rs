@@ -30,6 +30,7 @@ mod currtid_relation_kinds;
 mod review_215_sessions;
 mod gist_nan_points;
 mod json_table_name_position;
+mod populate_variable_record;
 mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
