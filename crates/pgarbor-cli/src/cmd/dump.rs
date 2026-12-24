@@ -718,14 +718,15 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             }
             // An inherited column takes its default from its parents when the child is created, which
             // misses a parent default set later and a child default that differs. So each one is stated.
-            if !local && generated.is_none() {
+            // A local column that declares no default still takes its parents' default when the child is created.
+            if generated.is_none() {
                 let parents=inherits.get(&oid.to_string()).into_iter().flatten().map(|(parent,_)|parent.as_str())
                     .chain(partition_of.get(&oid.to_string()).map(|(parent,_)|parent.as_str()));
                 let parent_has_default=parents.into_iter().any(|parent|defaulted.contains(&(parent.to_owned(),name.clone())));
                 match expression {
-                    Some(default)=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?)),
+                    Some(default) if !local=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?)),
                     None if parent_has_default=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} DROP DEFAULT;\n",quote_ident(&name)?)),
-                    None=>{}
+                    _=>{}
                 }
             }
             let mut identity_ddl=None;
