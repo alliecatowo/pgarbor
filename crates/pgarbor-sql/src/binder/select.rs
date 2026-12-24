@@ -56,6 +56,7 @@
 //! [`bind_query_statement`] wraps `bind_query` in `BoundStatement::Query`, and turns
 //! `SELECT ... INTO [TEMP] t` into `BoundStatement::CreateTableAs` via
 //! `ddl_table::bind_select_into` (TEMP: 0A000).
+use crate::source::SourceMap;
 use pgarbor_catalog::model::RelKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use sqlparser::ast::{
@@ -419,7 +420,7 @@ fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<Bound
     let written = match (&q.fetch, &q.limit_clause) {
         (Some(fetch), _) => fetch.quantity.is_some(),
         (None, Some(LimitClause::LimitOffset { limit: Some(_), .. })) => true,
-        (None, _) => limit_all_written(b, q),
+        (None, _) => limit_all_written(b.src, q),
     };
     let limit_all = limit.is_none() && written;
     Ok((limit, offset, with_ties, limit_all))
@@ -427,15 +428,15 @@ fn bind_tail(b: &mut Binder, q: &Query, has_order: bool) -> Result<(Option<Bound
 
 /// Whether the tail of `q` has a top-level `LIMIT ALL` or `LIMIT NULL`. sqlparser drops a bare `LIMIT ALL`
 /// from the tree, so the source tokens after the body decide it (as [`fetch_with_ties_position`] does).
-fn limit_all_written(b: &Binder, q: &Query) -> bool {
-    if !b.src.text().as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"limit")) {
+pub(super) fn limit_all_written(src: &SourceMap, q: &Query) -> bool {
+    if !src.text().as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"limit")) {
         return false;
     }
-    let Some(start) = b.pos(q.body.as_ref()) else { return false };
-    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, b.src.text()).tokenize_with_location() else { return false };
+    let Some(start) = src.pos_of_span(q.body.span()) else { return false };
+    let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, src.text()).tokenize_with_location() else { return false };
     let tokens: Vec<_> = tokens
         .iter()
-        .skip_while(|t| b.src.char_pos(t.span.start).is_some_and(|pos| pos < start))
+        .skip_while(|t| src.char_pos(t.span.start).is_some_and(|pos| pos < start))
         .take_while(|t| t.token != Token::SemiColon)
         .filter(|t| !matches!(t.token, Token::Whitespace(_)))
         .collect();
