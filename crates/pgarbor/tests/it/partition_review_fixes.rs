@@ -44,3 +44,14 @@ fn a_range_key_with_many_bounds_on_each_column_is_pruned_within_a_budget() {
     let sql = format!("SELECT a::text FROM m WHERE {} AND c >= 0", bounds.join(" AND "));
     assert_eq!(ok(&mut s, &sql), ["100"]);
 }
+
+#[test]
+fn groups_of_a_nondeterministic_column_span_partitions_of_another_collation() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+    ok(&mut s, "CREATE TABLE pa (a text COLLATE ci) PARTITION BY LIST (a COLLATE \"C\")");
+    ok(&mut s, "CREATE TABLE pa1 PARTITION OF pa FOR VALUES IN ('a'); CREATE TABLE pa2 PARTITION OF pa FOR VALUES IN ('A')");
+    ok(&mut s, "INSERT INTO pa VALUES ('a'), ('A'), ('a'); SET enable_partitionwise_aggregate = on");
+    assert_eq!(ok(&mut s, "SELECT count(*)::text, lower(a) FROM pa GROUP BY a"), ["3|a"]);
+}
