@@ -71,6 +71,41 @@ fn number(s: &mut Session, sql: &str) -> u64 {
     value(s, sql).parse().expect("xid")
 }
 
+/// PostgreSQL never freezes past the oldest transaction still running, a prepared one included: its
+/// rows stay newer than `relfrozenxid` after it commits.
+#[test]
+fn vacuum_freeze_stops_at_the_oldest_running_transaction() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("horizon.pga");
+    let options = || OpenOptions { max_prepared_transactions: 2, ..OpenOptions::default() };
+    let db = Database::create(&path, options()).expect("create");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t (a int)");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "INSERT INTO t VALUES (7)");
+    execute(&mut b, "VACUUM FREEZE");
+    execute(&mut a, "COMMIT");
+    let xmin = number(&mut b, "SELECT xmin::text FROM t");
+    assert!(number(&mut b, RELFROZEN) <= xmin);
+    assert!(number(&mut b, DATFROZEN) <= xmin);
+    execute(&mut b, "VACUUM t");
+    assert_eq!(number(&mut b, RELFROZEN), xmin);
+
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "INSERT INTO t VALUES (8)");
+    execute(&mut a, "PREPARE TRANSACTION 'p1'");
+    drop((a, b));
+    drop(db);
+    let db = Database::open(&path, options()).expect("reopen");
+    let mut b = session(&db, "main");
+    execute(&mut b, "VACUUM FREEZE");
+    execute(&mut b, "COMMIT PREPARED 'p1'");
+    let xmin = number(&mut b, "SELECT xmin::text FROM t WHERE a = 8");
+    execute(&mut b, "VACUUM t");
+    assert!(number(&mut b, RELFROZEN) <= xmin);
+}
+
 /// A table created or emptied while an older transaction writes takes that transaction's id as
 /// `relfrozenxid` (PostgreSQL's `RecentXmin`).
 #[test]

@@ -9,6 +9,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundVacuum;
 
 use crate::context::ExecContext;
+use crate::heap_space;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
@@ -34,8 +35,10 @@ fn freeze_min_age(cx: &ExecContext, v: &BoundVacuum) -> u64 {
 
 /// What VACUUM records for the table `td` whose rows it has just read.
 pub(super) fn table(cx: &mut ExecContext, v: &BoundVacuum, td: &TableDesc) -> Result<Frozen> {
-    let oldest_running = cx.txn.xid_snapshot().0;
-    let limit = cx.txn.next_txn_id().saturating_sub(freeze_min_age(cx, v)).max(FIRST_NORMAL_XID);
+    // PG `OldestXmin`: nothing is frozen at or past the oldest transaction a session, a prepared one
+    // included, still counts as running.
+    let oldest_running = heap_space::removable_before(cx, td.oid);
+    let limit = cx.txn.next_txn_id().saturating_sub(freeze_min_age(cx, v)).max(FIRST_NORMAL_XID).min(oldest_running);
     let snap = cx.se.env.snapshot().clone();
     let freeze_limit = snap.relation_stats(td.oid).map_or(0, |s| s.freeze_limit).max(limit);
     let mut oldest_unfrozen = oldest_running;
@@ -65,7 +68,7 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     }
     let database: Oid = cx.se.env.database();
     let oldest = cx.txn.oldest_xid();
-    let oldest_running = cx.txn.xid_snapshot().0;
+    let oldest_running = cx.txn.removable_before(false);
     let whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
     let snap = cx.se.env.snapshot();
     let before = (snap.catalog_relfrozenxid(database, oldest), snap.datfrozenxid(database, oldest));
