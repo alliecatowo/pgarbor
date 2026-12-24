@@ -3,6 +3,7 @@
 mod column;
 mod extended;
 mod freeze;
+mod heap_count;
 pub(crate) mod sizes;
 
 use std::collections::HashSet;
