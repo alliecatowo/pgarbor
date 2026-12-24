@@ -28,6 +28,23 @@ fn view_definitions_keep_the_written_shape() {
     }
 }
 
+/// The COALESCE an inner FULL join merges is hidden by the outer join's USING, so the printed
+/// expression keeps its inputs; a bare `id` would bind to the outer merged column.
+#[test]
+fn an_inner_merged_expression_is_not_printed_as_a_bare_outer_merged_column() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    for table in ["l", "r", "s"] {
+        execute(s, &format!("CREATE TABLE {table}(id int)"));
+    }
+    assert_eq!(
+        definition(s, "SELECT coalesce(l.id, r.id) AS original_id FROM (l FULL JOIN r USING (id)) FULL JOIN s USING (id)"),
+        "SELECT COALESCE(l.id, r.id) AS original_id FROM ((l FULL JOIN r USING (id)) FULL JOIN s USING (id));",
+    );
+    execute(s, "SELECT * FROM v");
+}
+
 #[test]
 fn distinct_on_picks_rows_before_unsorted_functions_expand() {
     let db = Database::in_memory().unwrap();
