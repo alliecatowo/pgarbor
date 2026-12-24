@@ -35,3 +35,20 @@ fn collation_for_is_deparsed_and_evaluated_at_run_time() {
     assert_eq!(text_rows(&mut s, "SELECT c, k FROM vc"), [vec!["\"C\"".to_string(), "\"default\"".to_string()]]);
     assert_eq!(text_rows(&mut s, "SELECT COLLATION FOR (NULL::text)"), [vec!["\"default\"".to_string()]]);
 }
+
+#[test]
+fn a_non_collatable_argument_is_refused_when_the_call_runs() {
+    // PostgreSQL 18.6: CREATE VIEW binds the call; the error comes when a row reaches it, and an empty scan never calls it.
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE src (a int, s int[])");
+    execute(&mut s, "CREATE VIEW vc AS SELECT COLLATION FOR (1) AS c");
+    assert!(rows(&mut s, "SELECT COLLATION FOR (1) FROM src WHERE false").is_empty());
+    let err = s.simple_query("SELECT * FROM vc").expect_err("view");
+    assert_eq!(err.message, "collations are not supported by type integer");
+    execute(&mut s, "INSERT INTO src VALUES (1, '{1}')");
+    let err = s.simple_query("SELECT COLLATION FOR (s) FROM src").expect_err("array");
+    assert_eq!(err.message, "collations are not supported by type integer[]");
+    let err = s.simple_query("SELECT COLLATION FOR (ROW(1))").expect_err("row");
+    assert_eq!(err.message, "collations are not supported by type record");
+}

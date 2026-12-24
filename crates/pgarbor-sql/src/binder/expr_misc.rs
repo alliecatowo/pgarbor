@@ -584,15 +584,8 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
 /// column or an expression over one, the collation pass replaces the call this returns.
 pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
+    // PG refuses a non-collatable operand when the call runs (`pg_collation_for`), not when it is bound.
     let arg_ty = arg.ty();
-    let collatable = arg_ty.oid == oids::UNKNOWN || {
-        let env: &dyn TypeEnv = b.env;
-        env.type_info(arg_ty.oid).map(|t| t.is_collatable()).unwrap_or(false)
-    };
-    if !collatable {
-        let msg = format!("collations are not supported by type {}", b.type_name(arg_ty));
-        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-    }
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
         // A subquery's output may have a collation of its own.

@@ -409,6 +409,13 @@ fn column_compression_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 /// PG `pg_collation_for`: the collation of the argument, which the call carries as its input collation
 /// (`PG_GET_COLLATION`). No collation (0, or indeterminate) gives NULL.
 fn collation_for_sql(_args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    // PG raises this when the call runs, so a view or an empty scan over `COLLATION FOR (1)` succeeds.
+    let Some(arg) = ctx.arg_types.first() else { return Ok(Datum::Null) };
+    let collatable = arg.oid == oids::UNKNOWN || ctx.env.type_info(arg.oid).is_some_and(|t| t.is_collatable());
+    if !collatable {
+        let shown = names::format_type(ctx.env, arg.oid, -1)?;
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("collations are not supported by type {shown}")));
+    }
     if ctx.collation == 0 || ctx.collation == oids::INDETERMINATE_COLLATION {
         return Ok(Datum::Null);
     }
