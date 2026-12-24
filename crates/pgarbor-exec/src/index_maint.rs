@@ -302,7 +302,13 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
     let upper = prefix_upper_bound(probe);
     let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
     // `own` is there, so a second entry is another row's.
-    if owned || kv_scan_vec(&*ex.txn(), Bound::Included(probe.as_slice()), upper, 2)?.len() > 1 {
+    // Entries of rows deleted meanwhile are in this transaction's snapshot only, so what is committed now is
+    // read. What it keeps for its own scans ([`put_owner`]) is no row's entry either.
+    let taken = owned || {
+        let entries = ex.txn().latest_scan_vec(Bound::Included(probe.as_slice()), upper, usize::MAX)?;
+        entries.iter().filter(|(key, _)| !ex.txn().is_private(key)).count() > 1
+    };
+    if taken {
         return Err(taken_probe(ex, &td, idx, probe, &e.values)?);
     }
     ex.txn().delete(&own)?;

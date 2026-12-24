@@ -249,6 +249,11 @@ pub trait ExecTxn: KvWrite {
         self.scan(lower, upper)?.collect()
     }
 
+    /// Whether `key` holds what only this transaction reads and no commit applies.
+    fn is_private(&self, _key: &[u8]) -> bool {
+        false
+    }
+
     /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
     /// that hold a lock excluding concurrent writers of what they read.
     fn latest_scan_vec(
@@ -703,6 +708,9 @@ impl ExecTxn for TxnKv<'_> {
         TxnKv::scan_frozen(self, at, lower, upper)
     }
 
+    fn is_private(&self, key: &[u8]) -> bool {
+        self.txn().is_private(key)
+    }
     fn latest_scan_vec(
         &self,
         lower: std::ops::Bound<&[u8]>,

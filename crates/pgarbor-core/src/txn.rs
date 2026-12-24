@@ -951,6 +951,11 @@ impl Txn {
         self.snapshot = Some(prior);
     }
 
+    /// Whether `key` was written for this transaction's reads alone.
+    pub fn is_private(&self, key: &[u8]) -> bool {
+        self.overlay.is_private(key)
+    }
+
     /// Up to `limit` pairs of the latest committed data merged with this transaction's writes,
     /// whatever the statement snapshot is.
     pub fn scan_latest(
