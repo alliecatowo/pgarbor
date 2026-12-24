@@ -14,6 +14,7 @@ use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::stmt::{AlterTableCmd, DetachMode};
 use pgarbor_catalog::txn::CatalogTxn;
 use pgarbor_catalog::DropBehavior;
+use pgarbor_catalog::drop::DropPlan;
 
 use crate::txn::ExecCatalogStore;
 
@@ -132,7 +133,23 @@ pub(crate) fn lock_drop_plan(
         CatalogTxn::begin(&mut store, &env).and_then(|mut ddl| ddl.plan_by_names(kind, targets, if_exists, behavior))
     };
     let Ok(plan) = plan else { return Ok(()) };
-    let snapshot = env.snapshot();
+    lock_planned(cx, env.snapshot(), &plan)
+}
+
+/// [`lock_drop_plan`] for `DROP OWNED`, which also changes the policies that name the roles (PG
+/// `RemoveRoleFromObjectPolicy` locks their tables as a drop does).
+pub(crate) fn lock_drop_owned_plan(cx: &mut ExecContext, roles: &[Oid], behavior: DropBehavior) -> Result<()> {
+    let env = cx.se.env.clone();
+    let plan = {
+        let mut store = ExecCatalogStore::new(&mut *cx.txn);
+        CatalogTxn::begin(&mut store, &env).and_then(|mut ddl| ddl.plan_owned(roles, behavior))
+    };
+    let Ok((plan, policy_tables)) = plan else { return Ok(()) };
+    lock_planned(cx, env.snapshot(), &plan)?;
+    policy_tables.into_iter().try_for_each(|table| lock_relation(cx, table, LockMode::AccessExclusive))
+}
+
+fn lock_planned(cx: &mut ExecContext, snapshot: &CatalogSnapshot, plan: &DropPlan) -> Result<()> {
     let dropped: Vec<ObjectAddress> = plan.items.iter().map(|item| item.address).collect();
     // Tables before their indexes, as in every other statement.
     for address in &dropped {

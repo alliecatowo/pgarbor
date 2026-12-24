@@ -340,6 +340,7 @@ fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
 
 pub fn exec_drop_owned(cx: &mut ExecContext, roles: &[Oid], behavior: DropBehavior) -> Result<ExecResult> {
     cx.txn.check_writable("DROP OWNED")?;
+    crate::rel_locks::lock_drop_owned_plan(cx, roles, behavior)?;
     let (_, outcome) = run_shared_ddl(cx, |ddl| ddl.drop_owned(roles, behavior))?;
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command("DROP OWNED"))
