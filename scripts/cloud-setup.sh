@@ -219,8 +219,10 @@ elif [ "${SKIP_PG_SOURCE:-0}" = 1 ]; then
 else
   if [ -d "$PG_SRC_DIR/src" ]; then
     old="$(pg_src_version "$PG_SRC_DIR")"; old="${old:-unknown}"
-    warn "PG source at $PG_SRC_DIR is $old, want $PG_WANT; moving it aside to $PG_SRC_DIR.$old"
-    rm -rf "$PG_SRC_DIR.$old"; mv "$PG_SRC_DIR" "$PG_SRC_DIR.$old"
+    backup="$PG_SRC_DIR.$old"; n=1
+    while [ -e "$backup" ] || [ -L "$backup" ]; do n=$((n + 1)); backup="$PG_SRC_DIR.$old.$n"; done
+    warn "PG source at $PG_SRC_DIR is $old, want $PG_WANT; moving it aside to $backup"
+    mv "$PG_SRC_DIR" "$backup"
   fi
   mkdir -p "$(dirname "$PG_SRC_DIR")"; rm -rf "$PG_SRC_DIR.partial"
   if timeout 240 git clone -q --depth 1 --branch "REL_${PG_WANT//./_}" https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
