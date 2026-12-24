@@ -95,13 +95,20 @@ fn a_drop_of_the_original_deadlocks_and_the_rebuild_goes_on() {
         true
     };
     std::thread::scope(|scope| {
-        let run = |sql: &'static str| {
+        // Which waiter finds the cycle is decided by the deadlock timers, not by how long the rebuild takes. The drop
+        // checks first, when its wait is older than the rebuild's second wait: the rebuild starts that wait only after
+        // the writer commits and the copy is built. The rebuild's own check comes much later, and only as a fallback.
+        let run = |sql: &'static str, deadlock_timeout: &'static str| {
             let db = &db;
-            scope.spawn(move || session(db, "main").simple_query(sql).map(|_| ()).map_err(|e| e.message))
+            scope.spawn(move || {
+                let mut s = session(db, "main");
+                execute(&mut s, &format!("SET deadlock_timeout = '{deadlock_timeout}'"));
+                s.simple_query(sql).map(|_| ()).map_err(|e| e.message)
+            })
         };
-        let reindex = run("REINDEX INDEX CONCURRENTLY y_a");
+        let reindex = run("REINDEX INDEX CONCURRENTLY y_a", "10s");
         let reindex_waited = until_waiting(1);
-        let drop = run("DROP INDEX y_a");
+        let drop = run("DROP INDEX y_a", "3s");
         let drop_waited = reindex_waited && until_waiting(2);
         // The rebuild waits for the drop once the writer is gone. By then the drop has waited long enough that a late
         // wake-up does not turn the order of the two deadlock checks around.
