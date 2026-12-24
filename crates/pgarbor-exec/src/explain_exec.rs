@@ -160,10 +160,9 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         analyze_lines(cx, stmt, &plan, opts, &session, (planning_ms, planning_buffers))
     } else {
         cx.se.options.explain_only = true;
-        let checked = check_privileges_only(cx, &plan);
+        let checked = check_privileges_only(cx, &plan).and_then(|()| crate::runtime::lock_plan_tables(cx, &plan));
         cx.se.options.explain_only = false;
         checked?;
-        crate::runtime::lock_plan_tables(cx, &plan)?;
         pgarbor_plan::explain_plan(&plan, opts, &session)
     }
 }

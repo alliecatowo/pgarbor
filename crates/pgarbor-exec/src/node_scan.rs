@@ -110,7 +110,10 @@ pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
 /// Take the scan lock on the table (module docs), waiting for DDL only: `AccessShare`, or the lock the statement
 /// already has on it as a target. PG's planner opens every index of the table in the same mode.
 pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
-    crate::temp::check_not_other_temp(&ex.cx.se.env, relid, "access")?;
+    // PG refuses when the rows are read, which a plain EXPLAIN never does.
+    if !ex.cx.se.options.explain_only {
+        crate::temp::check_not_other_temp(&ex.cx.se.env, relid, "access")?;
+    }
     let mut stale = false;
     let mode = match ex.target_lock(relid) {
         Some(mode) => {
