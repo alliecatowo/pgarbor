@@ -262,6 +262,8 @@ pub struct Txn {
     pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Format features of the data written ([`Txn::require_feature`]).
     pub(crate) features: u64,
+    /// See [`Txn::note_temp_drop`].
+    pub(crate) dropped_temp: bool,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
@@ -380,6 +382,7 @@ impl Txn {
             new_storage: Default::default(),
             features: 0,
             storage_changes: Vec::new(),
+            dropped_temp: false,
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
