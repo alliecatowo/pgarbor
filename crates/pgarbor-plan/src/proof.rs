@@ -170,6 +170,17 @@ fn strict_for(e: &BoundExpr, part: &BoundExpr, or_false: bool) -> bool {
     }
 }
 
+/// A constant without the relabelings around it.
+fn bare(e: &BoundExpr) -> &BoundExpr {
+    Some(strip_relabel(e)).filter(|s| matches!(s.kind, ExprKind::Const(_))).unwrap_or(e)
+}
+
+/// Whether two operands are one expression (PG `equal`): relabeled to different types they are not, as their
+/// comparisons differ (`bpchar` ignores trailing blanks, `oid` is unsigned).
+fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
+    a.ty.oid == b.ty.oid && strip_relabel(a) == strip_relabel(b)
+}
+
 /// `clause` and `predicate` as comparisons of the same expression with constants.
 fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute: bool, weak: bool) -> bool {
     let (ExprKind::Op(c), ExprKind::Op(p)) = (&clause.kind, &predicate.kind) else { return false };
@@ -177,10 +188,10 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
         return false;
     }
     let ([c1, c2], [p1, p2]) = (c.args.as_slice(), p.args.as_slice()) else { return false };
-    let (c1, c2, p1, p2) = (strip_relabel(c1), strip_relabel(c2), strip_relabel(p1), strip_relabel(p2));
+    let (c1, c2, p1, p2) = (bare(c1), bare(c2), bare(p1), bare(p2));
     let turned = |op: &OpRef| env.operator_info(op.op).map(|o| o.commutator).filter(|o| *o != 0);
-    if (c1 == p1 && c2 == p2) || (c1 == p2 && c2 == p1) {
-        let Some(over) = (if c1 == p1 && c2 == p2 { Some(c.op.op) } else { turned(&c.op) }) else { return false };
+    if (same(c1, p1) && same(c2, p2)) || (same(c1, p2) && same(c2, p1)) {
+        let Some(over) = (if same(c1, p1) && same(c2, p2) { Some(c.op.op) } else { turned(&c.op) }) else { return false };
         return same_operands(env, over, p.op.op, refute, weak);
     }
     // The constant to the right.
@@ -190,7 +201,7 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
         _ => None,
     };
     let (Some((x, cop, cv, cty)), Some((y, pop, pv, pty))) = (side(c1, c2, &c.op), side(p1, p2, &p.op)) else { return false };
-    if x != y {
+    if !same(&x, &y) {
         return false;
     }
     if cv.is_null() {
