@@ -234,3 +234,37 @@ fn extensions_are_not_installed_in_temporary_schemas() {
     let shown = seen(&mut s, "DO $$ BEGIN EXECUTE format('CREATE EXTENSION citext SCHEMA %I', (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())); END $$");
     assert!(shown.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{shown}");
 }
+
+/// CVE-2026-116303: the casts of a referenced key run as the owner of the table that declares the foreign
+/// key, not as the owner of one of its partitions.
+#[test]
+fn referential_actions_call_casts_as_the_owner_of_the_declaring_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE b; GRANT CREATE ON SCHEMA public TO b");
+    execute(&mut s, "CREATE TABLE seen(f text, who text); GRANT ALL ON seen TO public");
+    execute(&mut s, "SET ROLE b");
+    execute(&mut s, "CREATE TYPE k AS (v int)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION k2t(k) RETURNS int LANGUAGE plpgsql AS \
+         $$ begin insert into seen values ('k2t', current_user); return $1.v; end $$",
+    );
+    execute(
+        &mut s,
+        "CREATE FUNCTION t2k(int) RETURNS k LANGUAGE plpgsql AS \
+         $$ begin insert into seen values ('t2k', current_user); return row($1)::k; end $$",
+    );
+    execute(&mut s, "CREATE CAST (k AS int) WITH FUNCTION k2t(k) AS IMPLICIT");
+    execute(&mut s, "CREATE CAST (int AS k) WITH FUNCTION t2k(int) AS ASSIGNMENT");
+    execute(&mut s, "CREATE TABLE pk(id int PRIMARY KEY); INSERT INTO pk VALUES (1), (2)");
+    execute(&mut s, "CREATE TABLE f(x int, id k REFERENCES pk ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY LIST (x)");
+    execute(&mut s, "CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); INSERT INTO f VALUES (1, row(1)::k)");
+    execute(&mut s, "RESET ROLE; ALTER TABLE f1 OWNER TO postgres; DELETE FROM seen");
+    execute(&mut s, "UPDATE pk SET id = 3 WHERE id = 1");
+    execute(&mut s, "DELETE FROM pk WHERE id = 3");
+    check(
+        &mut s,
+        &[("SELECT DISTINCT f, who FROM seen ORDER BY 1, 2", "k2t|b; t2k|b"), ("SELECT count(*) FROM f", "0")],
+    );
+}
