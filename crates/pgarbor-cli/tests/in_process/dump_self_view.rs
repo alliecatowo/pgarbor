@@ -67,3 +67,22 @@ fn dump_keeps_a_plain_view() {
     assert_eq!(exit, Exit::OK, "stdout={out}\nstderr={err}");
     assert!(out.contains("CREATE VIEW"), "stdout={out}");
 }
+
+#[test]
+fn dump_refreshes_only_the_views_postgresql_can_refresh() {
+    // `ma` is unpopulated, so a refresh of `mc` (which reads `ma`) fails in PostgreSQL 18.6 with
+    // `materialized view "ma" has not been populated`. Only `mp` may be refreshed.
+    let (_dir, db) = database_with(
+        "CREATE TABLE b (x int);\n\
+         CREATE MATERIALIZED VIEW ma AS SELECT x FROM b;\n\
+         CREATE MATERIALIZED VIEW mc AS SELECT x FROM ma;\n\
+         CREATE MATERIALIZED VIEW mp AS SELECT x FROM b;\n\
+         REFRESH MATERIALIZED VIEW ma WITH NO DATA;\n",
+        "refresh",
+    );
+    let (exit, out, err) = run(&["pgarbor", "dump", &db]);
+    assert_eq!(exit, Exit::OK, "stdout={out}\nstderr={err}");
+    let refreshes: Vec<&str> = out.lines().filter(|l| l.starts_with("REFRESH MATERIALIZED VIEW")).collect();
+    assert_eq!(refreshes.len(), 1, "stdout={out}");
+    assert_eq!(refreshes[0], "REFRESH MATERIALIZED VIEW public.mp;", "stdout={out}");
+}
