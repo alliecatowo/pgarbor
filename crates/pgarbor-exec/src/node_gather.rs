@@ -536,6 +536,7 @@ fn add_actual(total: &mut NodeActual, one: &NodeActual) {
     total.loops += one.loops;
     total.startup_ms += one.startup_ms;
     total.total_ms += one.total_ms;
+    total.buffers = total.buffers.plus(one.buffers);
     if let Some(removed) = one.removed_by_filter {
         *total.removed_by_filter.get_or_insert(0.0) += removed;
     }

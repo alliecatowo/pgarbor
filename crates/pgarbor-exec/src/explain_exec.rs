@@ -117,6 +117,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         // PG runs no cursor in parallel.
         planner.parallel.workers_per_gather = 0;
     }
+    let before_plan = pgarbor_common::iocounts::current();
     let t_plan = Instant::now();
     let plan = {
         // What the start of the plan leaves out is not shown, and takes no names.
@@ -140,6 +141,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         plan
     };
     let planning_ms = elapsed_ms(t_plan);
+    let planning_buffers = pgarbor_common::iocounts::current().minus(before_plan);
     // What stable functions rule out when the plan starts is left out too, so that the plan shown is the one that
     // runs. A generic plan explained without values for its parameters keeps everything.
     let plan = match crate::part_prune::at_start(cx, &plan) {
@@ -155,7 +157,7 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
     let session = ExplainSession { planner, settings };
     if opts.analyze {
-        analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
+        analyze_lines(cx, stmt, &plan, opts, &session, (planning_ms, planning_buffers))
     } else {
         cx.se.options.explain_only = true;
         let checked = check_privileges_only(cx, &plan);
@@ -209,7 +211,7 @@ fn analyze_lines(
     plan: &Plan,
     opts: &ExplainOptions,
     session: &ExplainSession,
-    planning_ms: f64,
+    (planning_ms, planning_buffers): (f64, pgarbor_common::iocounts::IoCounts),
 ) -> Result<Vec<String>> {
     cx.se.options.collect_stats = true;
     let run = run_instrumented(cx, stmt, plan, opts.serialize);
@@ -218,7 +220,7 @@ fn analyze_lines(
         Some(done) => done,
         None => return Ok(Vec::new()),
     };
-    let actual = ActualStats { nodes, triggers, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
+    let actual = ActualStats { nodes, triggers, planning_ms, planning_buffers, execution_ms, serialization: opts.serialize.map(|_| serialization) };
     render_analyze(plan, opts, session, &actual)
 }
 

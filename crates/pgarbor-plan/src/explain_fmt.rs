@@ -63,6 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
+use pgarbor_common::iocounts::IoCounts;
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
@@ -96,6 +97,8 @@ pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
     pub triggers: TriggerReport,
     pub planning_ms: f64,
+    /// The pages planning used.
+    pub planning_buffers: IoCounts,
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
     pub serialization: Option<Serialization>,
@@ -171,6 +174,8 @@ pub struct NodeActual {
     /// when the operator does not count them, so no line is shown.
     pub removed_by_filter: Option<f64>,
     pub scan: ScanCounters,
+    /// The pages the node and its children used, over all loops (`Buffers`).
+    pub buffers: IoCounts,
 }
 
 impl NodeActual {
@@ -539,6 +544,10 @@ fn top_entries(
         top.push(("Settings".to_string(), Val::Obj(entries)));
     }
     if let Some(a) = actual {
+        if options.buffers {
+            let entries = buffer_props(a.planning_buffers).into_iter().map(|(k, v)| (k.to_string(), vnum(v as f64, 0))).collect();
+            top.push(("Planning".to_string(), Val::Obj(entries)));
+        }
         if options.summary {
             top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
         }
@@ -577,12 +586,12 @@ struct Hidden {
 impl Hidden {
     /// The actuals of the node below, which returns what the hidden nodes do.
     fn over(self, node: NodeActual) -> NodeActual {
-        let NodeActual { rows, loops, startup_ms, total_ms, .. } = self.result;
+        let NodeActual { rows, loops, startup_ms, total_ms, buffers, .. } = self.result;
         let removed_by_filter = match node.removed_by_filter {
             removed if self.filters => Some(removed.unwrap_or(0.0) + (node.rows - rows).max(0.0)),
             removed => removed,
         };
-        NodeActual { rows, loops, startup_ms, total_ms, removed_by_filter, scan: node.scan }
+        NodeActual { rows, loops, startup_ms, total_ms, removed_by_filter, scan: node.scan, buffers }
     }
 }
 
@@ -901,6 +910,13 @@ impl<'a> Builder<'a> {
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
         props.splice(at..at, hash);
         props.extend(actual.iter().flat_map(|a| space_props(&a.scan, text)));
+        if let Some(used) = actual.filter(|_| self.opts.buffers).map(|a| a.buffers) {
+            if !text {
+                props.extend(buffer_props(used).into_iter().map(|(key, n)| int(key, n)));
+            } else if let Some(line) = buffer_line(used) {
+                props.push(Prop { key: "Buffers".to_string(), value: PropValue::Text(line) });
+            }
+        }
         props
     }
 
@@ -1329,6 +1345,33 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     }
 }
 
+/// The buffer counts of a node under their names (PG `show_buffer_usage`). Pages are written when a
+/// transaction commits, never dirtied by a plan node, and there are no local or temporary buffers.
+fn buffer_props(use_: IoCounts) -> [(&'static str, u64); 10] {
+    [
+        ("Shared Hit Blocks", use_.hits),
+        ("Shared Read Blocks", use_.reads),
+        ("Shared Dirtied Blocks", 0),
+        ("Shared Written Blocks", use_.writes),
+        ("Local Hit Blocks", 0),
+        ("Local Read Blocks", 0),
+        ("Local Dirtied Blocks", 0),
+        ("Local Written Blocks", 0),
+        ("Temp Read Blocks", 0),
+        ("Temp Written Blocks", 0),
+    ]
+}
+
+/// The `Buffers` line of the text format: what is not zero, `None` if all is.
+fn buffer_line(use_: IoCounts) -> Option<String> {
+    let parts: Vec<String> = [("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| format!("{name}={n}"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("shared {}", parts.join(" ")))
+}
+
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
 /// no extra line, and the text format also omits it when no row was removed. The other counters of a
@@ -1714,6 +1757,7 @@ mod tests {
     fn serialization_line_rounds_up_to_kilobytes() {
         let o = ExplainOptions { analyze: true, serialize: Some(ExplainSerialize::Text), ..opts(false) };
         let actual = ActualStats {
+            planning_buffers: Default::default(),
             nodes: Vec::new(),
             triggers: TriggerReport::default(),
             planning_ms: 0.0,
@@ -1824,10 +1868,10 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default() });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
@@ -1836,7 +1880,7 @@ mod tests {
         let actual = ActualStats {
             serialization: None,
             triggers: TriggerReport::default(),
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() }],
             planning_ms: 0.1,
             execution_ms: 0.2,
         };
@@ -1907,7 +1951,7 @@ mod tests {
     #[test]
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
-        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default() };
+        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default(), buffers: Default::default() };
         let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");
