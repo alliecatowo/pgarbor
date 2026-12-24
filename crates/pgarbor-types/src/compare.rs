@@ -535,6 +535,10 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         ));
     }
     for (column, (a, b)) in x.iter().zip(y.iter()).enumerate() {
+        // PG looks the column type's function up before it looks at the values.
+        if matches!(kind, Kind::Row(kinds) if matches!(kinds.get(column), Some(Kind::Unknown))) {
+            return Err(unknown_err(eq));
+        }
         if a.is_null() && b.is_null() {
             continue;
         }
