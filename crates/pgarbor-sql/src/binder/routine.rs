@@ -1108,7 +1108,7 @@ fn coerce_anonymous_row_result(b: &mut Binder<'_>, f: &Function, stmt: &mut Boun
 }
 
 /// The stored body of `f` after a rename: bound with the old names and printed with the current ones.
-pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
+pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, body: &StoredExpr, io: &pgarbor_types::IoConfig) -> Result<String> {
     let (form, source) = crate::parser::parse_routine_body_form(TypeEnv::database_text(b.env).encoding, &body.sql)?;
     let (atomic, written) = match &form {
         RoutineBody::Return(stmt) => (false, std::slice::from_ref(stmt)),
@@ -1118,7 +1118,7 @@ pub(crate) fn reprint_body(b: &mut Binder<'_>, new: &CatalogEnv, f: &Function, b
     for w in written {
         stmts.push((bind_body_statement(b, f, &w.to_raw(&source), true)?, w.is_return));
     }
-    deparse_routine_body(new, &b.ctx.io_config, atomic, &stmts)
+    deparse_routine_body(new, io, atomic, &stmts)
 }
 
 /// PG `check_sql_fn_statements`.
@@ -1173,7 +1173,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         stmts.push((bound, w.is_return));
     }
     let encoding = TypeEnv::database_text(b.env).encoding;
-    let body = deparse_routine_body(b.env, &b.ctx.io_config, atomic, &stmts)?;
+    let body = deparse_routine_body(b.env, &pgarbor_types::IoConfig::default(), atomic, &stmts)?;
     let sql = nesting::readable(body, |sql| parse_routine_body_in(encoding, sql))?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();

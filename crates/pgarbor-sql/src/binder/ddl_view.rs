@@ -255,7 +255,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
-    let sql = cycle_values_as_constants(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?);
+    let sql = cycle_values_as_constants(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?);
     let sql = nesting::readable(sql, parse)?;
 
     super::type_usage::require_in_query(b.env, &bq, &b.views)?;

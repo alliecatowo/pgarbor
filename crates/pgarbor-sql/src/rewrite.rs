@@ -100,7 +100,9 @@ impl ExprRewriter for SqlExprRewriter {
     ) -> Result<StoredExpr> {
         let names = stored_names(old, &body.sql, &body.depends_on);
         let _casts = names.enter_stored_casts(body);
-        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body))?;
+        // The rewritten text is stored: canonical I/O settings, as in `store_expr_as`.
+        let io = IoConfig::default();
+        let sql = with_binder(&names, &body.sql, |b| reprint_body(b, new, function, body, &io))?;
         Ok(StoredExpr { sql, bound: None, ..body.clone() })
     }
 
@@ -157,7 +159,7 @@ fn reprint(
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
-            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), new.io_config())?
+            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), &IoConfig::default())?
         } else {
             let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
             with_binder(new, &stored.sql, |printer| store_again(printer, &bound, Some(owner), &column))?.sql
@@ -659,7 +661,7 @@ fn rewrite_expression(sql: &str, change: &NameChange, env: &CatalogEnv, depends_
         bound
     })?;
     let namer = TableColumns { names: post_names, table: owner_name };
-    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: env.io_config() };
+    let dctx = DeparseCtx { env, catalog: env, namer: &namer, opts: DeparseOptions::default(), io: &IoConfig::default() };
     deparse_expr(&dctx, &bound)
 }
 
@@ -800,22 +802,23 @@ fn rewrite_view(sql: &str, change: &NameChange, env: &CatalogEnv, deps: &[Object
 
 /// Parse, bind and deparse a rewritten view query.
 fn bind_view(sql: &str, old_names: &[Option<String>], env: &CatalogEnv, deps: &[ObjectAddress]) -> Result<String> {
-    bind_view_with(sql, old_names, &stored_names(env, sql, deps), env, DeparseOptions::default())
+    bind_view_with(sql, old_names, &stored_names(env, sql, deps), env, DeparseOptions::default(), &IoConfig::default())
 }
 
-/// The view query `sql` bound in `names` and printed for `env`.
+/// The view query `sql` bound in `names` and printed for `env`, with the constants written under `io`.
 pub(crate) fn bind_view_with(
     sql: &str,
     old_names: &[Option<String>],
     names: &CatalogEnv,
     env: &CatalogEnv,
     opts: DeparseOptions,
+    io: &IoConfig,
 ) -> Result<String> {
     let query = stored_query(sql)?;
     let ctx = BindContext {
         env: names,
         session: BindSession { database: String::new() },
-        io_config: env.io_config().clone(),
+        io_config: io.clone(),
         statement_timestamp: 0,
         declared_params: Vec::new(),
         transform_null_equals: false,
@@ -838,7 +841,7 @@ pub(crate) fn bind_view_with(
             .map(|(old, col)| old.clone().unwrap_or_else(|| col.name.clone()))
             .collect()
     };
-    deparse_viewdef(env, &bq, &names, opts, env.io_config())
+    deparse_viewdef(env, &bq, &names, opts, io)
 }
 
 // ---------------------------------------------------------------------------------------------
