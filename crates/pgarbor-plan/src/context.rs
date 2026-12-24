@@ -257,6 +257,9 @@ pub struct PlannerState<'a> {
     pub row_secured: bool,
     /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
     pub merged_levels: std::collections::HashSet<u32>,
+    /// Levels of the inputs of set operations, each with whether it is one relation without conditions, which
+    /// PostgreSQL makes a member of the `UNION ALL` itself (`is_safe_append_member`).
+    pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
@@ -317,6 +320,7 @@ impl<'a> PlannerState<'a> {
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),
+            setop_inputs: Default::default(),
             barrier_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),

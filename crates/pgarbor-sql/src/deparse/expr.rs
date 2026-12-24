@@ -1190,7 +1190,7 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        // `(a, b) = (SELECT ..)` of an UPDATE has no test of its own.
+        // Without a comparison it is `(a, b) = (SELECT ..)` of an UPDATE.
         SubLinkKind::Row if s.test.is_none() => {
             out.push('(');
             push_query(ctx, &s.subquery, out)?;

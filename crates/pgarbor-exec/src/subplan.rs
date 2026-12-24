@@ -10,9 +10,8 @@
 //!   `Executor::with_outer` around the whole probe; then `op.rescan(ex, &args)` and `next()` calls.
 //! * Uncorrelated sub-plans (`SubPlanRt::is_initplan`): run once, store the result in
 //!   `SubPlanRt::cache` (`SubPlanCache`) and reuse it for later probes of the same execution.
-//!   Volatile uncorrelated sub-plans (`volatility == Volatile`) are re-run for every probe, except
-//!   `Row`: all columns of `SET (a, b) = (SELECT ..)` come from one run.
-//! * A correlated `Row` sub-plan runs once for each row an UPDATE builds ([`Executor::per_row`]).
+//!   Volatile uncorrelated `ANY` and `ALL` sub-plans are re-run for every probe.
+//! * A `Row` sub-plan runs once for each row that reads its columns (`Executor::per_row`).
 //!
 //! ## Result per kind (PG semantics)
 //! * `Exists`: TRUE iff the sub-plan yields at least one row (stop after the first row); never NULL.
@@ -88,7 +87,7 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
     match sp.kind {
         SubLinkKind::Exists => eval_exists(ex, idx, args, cacheable),
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
-        SubLinkKind::Row => Err(PgError::internal("row sub-plan evaluated above")),
+        SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, true),

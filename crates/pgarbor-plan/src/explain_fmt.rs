@@ -859,6 +859,16 @@ impl<'a> Builder<'a> {
         if let NodeKind::Gather(g) = &node.kind {
             if !g.single_copy {
                 parallel_aware(&g.input, &mut self.aware);
+                if !g.append_aware {
+                    let mut appends = Vec::new();
+                    appends_below(&g.input, &mut appends);
+                    self.aware.retain(|found| !appends.contains(found));
+                }
+                let mut scans = Vec::new();
+                g.input.driving_scans(&mut scans);
+                for scan in g.serial.iter().filter_map(|&at| scans.get(at)) {
+                    self.aware.retain(|found| !std::ptr::eq(*found, *scan));
+                }
             }
         }
         let actual = match (own, above) {
@@ -1117,6 +1127,7 @@ impl<'a> Builder<'a> {
                 Some(ShownProject::Result) => ("Result", Vec::new()),
                 None => return Err(hidden_node()),
             },
+            NodeKind::Filter(f) if f.gate => ("Result", Vec::new()),
             NodeKind::Filter(_) | NodeKind::BindCtes(_) => return Err(hidden_node()),
         };
         Ok((name.to_string(), extra))
@@ -1181,6 +1192,13 @@ fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
     }
 }
 
+fn appends_below(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    if matches!(node.kind, NodeKind::Append(_)) {
+        found.push(node);
+    }
+    node.children().into_iter().for_each(|child| appends_below(child, found));
+}
+
 fn hidden_node() -> PgError {
     PgError::new(SqlState::INTERNAL_ERROR, "EXPLAIN: a hidden plan node reached the renderer")
 }
@@ -1189,7 +1207,7 @@ fn hidden_node() -> PgError {
 fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
-        NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::Filter(f) if !f.gate => Some(&f.input),
         NodeKind::Gather(g) if g.hidden => Some(&g.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,

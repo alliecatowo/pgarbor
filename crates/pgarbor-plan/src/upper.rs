@@ -74,8 +74,8 @@ fn rows(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
     let equal = Rc::new(Equal::in_rows_of(lp));
     // A way to read the table is chosen already.
     if st.wanted.is_none() {
-        if let Some(node) = crate::partitionwise::plan(st, lp, &goal)? {
-            return Ok(Rel::of_node(st, node, equal));
+        if let Some(rel) = crate::partitionwise::paths(st, lp, &goal)? {
+            return Ok(rel);
         }
         let looked_up = goal.loops.is_some() && matches!(lp.node, LogicalNode::Scan(_));
         if let Some(rel) = if looked_up { None } else { crate::joins::paths(st, lp, &goal, &equal)? } {
