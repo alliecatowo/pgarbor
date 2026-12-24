@@ -40,6 +40,9 @@ draws from a sequence it wrote is not handed to the next attempt.
 Known difference: PGArbor lets one transaction at a time change the catalog, so a schema change also waits for
 a transaction that has changed something else.
 
+Known difference: in a REPEATABLE READ or SERIALIZABLE transaction whose snapshot lacks committed rows, ALTER
+TABLE and CREATE INDEX that have to read them fail with 40001. PostgreSQL reads the latest rows.
+
 A row routed to a partition obeys the constraints, indexes and triggers the partition has when it is locked. A
 domain constraint is applied before routing, so, as in PostgreSQL, a writer that holds only the partitioned
 table when the constraint commits can still store a value it rejects.
