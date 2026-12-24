@@ -497,6 +497,16 @@ pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nu
     }
 }
 
+/// The scan under the projection that [`add_table_identity`] puts on a row source without an identity: for the join search
+/// the two are one range entry.
+pub(crate) fn marked_scan(plan: &LogicalPlan) -> Option<&LogicalScan> {
+    let LogicalNode::Project(p) = &plan.node else { return None };
+    let LogicalNode::Scan(scan) = &p.input.node else { return None };
+    let marks = plan.vars.last().is_some_and(|v| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == scan.rt_index && c.attnum == -6));
+    let table = matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. });
+    (marks && !table && plan.vars.len() == p.input.vars.len() + 1).then_some(scan)
+}
+
 /// Project a non-null constant under the identity column of range entry `rt`.
 fn add_presence_marker(plan: &mut LogicalPlan, rt: u32) {
     let input = plan.clone();

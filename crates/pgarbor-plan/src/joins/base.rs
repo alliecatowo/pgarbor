@@ -78,6 +78,7 @@ fn entries_of(lp: &LogicalPlan, out: &mut Vec<u32>) {
         }
         LogicalNode::Filter(f) => entries_of(&f.input, out),
         LogicalNode::Scan(s) => out.push(s.rt_index),
+        LogicalNode::Project(_) => out.extend(crate::build::marked_scan(lp).map(|s| s.rt_index)),
         _ => {}
     }
 }
@@ -171,6 +172,17 @@ impl Problem {
                     tree = Tree::Where { input: Box::new(tree), quals };
                 }
                 Ok((tree, Visible::from([(id, Relids::EMPTY)])))
+            }
+            LogicalNode::Project(project) if let Some(scan) = crate::build::marked_scan(lp) => {
+                let (tree, visible) = self.convert_node(st, &project.input, next, outer)?;
+                if let Some(entry) = self.entry_mut(scan.rt_index) {
+                    let mut plan = lp.clone();
+                    if let LogicalNode::Project(p) = &mut plan.node {
+                        p.input = entry.plan.clone();
+                    }
+                    entry.plan = plan;
+                }
+                Ok((tree, visible))
             }
             _ => Err(pgarbor_common::PgError::internal("a FROM clause with an unknown part")),
         }

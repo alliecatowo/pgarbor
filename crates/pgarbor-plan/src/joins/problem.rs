@@ -1040,6 +1040,7 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
         }
         // A gate stays above the joins: the search plans what is below it.
         LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
+        LogicalNode::Project(p) => crate::build::marked_scan(lp).is_some() && is_known(&p.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
             let known = rt != 0 && !seen.contains(&rt);

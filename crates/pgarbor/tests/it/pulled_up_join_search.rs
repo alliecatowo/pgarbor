@@ -94,3 +94,18 @@ fn a_value_follows_the_rows_that_are_left_after_several_rows_without_from_are_dr
         "- x x x y",
     )]);
 }
+
+#[test]
+fn a_whole_row_of_a_values_list_leaves_a_condition_free_to_move_above_an_outer_join() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, TABLES);
+    execute(
+        &mut s,
+        "CREATE TABLE h (a int, b int, c text); CREATE TABLE h1 () INHERITS (h);
+         INSERT INTO h VALUES (1, 3, 'y'), (NULL, NULL, 'x'); INSERT INTO h1 VALUES (2, 2, NULL), (3, NULL, 'z');",
+    );
+    let sql = "SELECT coalesce(q1.b::text, '-') FROM t2 q1 LEFT JOIN LATERAL (SELECT q1.a AS k0 FROM h q2 JOIN (VALUES (1), (2)) q3 \
+               ON q2.a = q3.column1 AND (CASE WHEN q3 IS NOT NULL THEN 6 END) <> q1.a) q6 ON true ORDER BY 1";
+    assert_eq!(rows(&mut s, sql), "- - 1 1 2 2 3 3");
+}
