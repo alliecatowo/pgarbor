@@ -58,3 +58,34 @@ fn sql_function_parameter_yields_to_schema_qualified_row() {
     }
     assert_eq!(seen(&mut s, "SELECT j::text FROM s(row(9)::s.t) AS j"), "{\"a\":1}; {\"a\":2}");
 }
+
+#[test]
+fn a_not_enforced_key_alone_does_not_stop_truncate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE k(a int PRIMARY KEY)");
+    execute(&mut s, "CREATE TABLE r(a int REFERENCES k NOT ENFORCED)");
+    execute(&mut s, "TRUNCATE k");
+    // A table that had triggers keeps being looked at.
+    execute(&mut s, "CREATE TABLE p(a int PRIMARY KEY)");
+    execute(&mut s, "CREATE TABLE c(a int CONSTRAINT fk REFERENCES p)");
+    execute(&mut s, "ALTER TABLE c ALTER CONSTRAINT fk NOT ENFORCED");
+    assert!(seen(&mut s, "TRUNCATE p").starts_with("0A000"));
+    execute(&mut s, "CREATE TABLE q(a int PRIMARY KEY, u int UNIQUE DEFERRABLE)");
+    execute(&mut s, "CREATE TABLE qr(a int REFERENCES q NOT ENFORCED)");
+    assert!(seen(&mut s, "TRUNCATE q").starts_with("0A000"));
+    execute(&mut s, "CREATE TABLE e(a int REFERENCES k)");
+    assert!(seen(&mut s, "TRUNCATE k, e").starts_with("0A000"));
+}
+
+#[test]
+fn the_extra_checks_apply_to_creating_a_routine_only() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let body = "$$ DECLARE a int; BEGIN DECLARE a int; BEGIN RETURN 1; END; END $$";
+    execute(&mut s, &format!("CREATE FUNCTION ex() RETURNS int LANGUAGE plpgsql AS {body}"));
+    execute(&mut s, "SET plpgsql.extra_errors = 'shadowed_variables'");
+    assert_eq!(seen(&mut s, "SELECT ex()"), "1");
+    execute(&mut s, "DO $$ DECLARE a int; BEGIN DECLARE a int; BEGIN NULL; END; END $$");
+    assert!(seen(&mut s, &format!("CREATE FUNCTION ex2() RETURNS int LANGUAGE plpgsql AS {body}")).starts_with("42712"));
+}

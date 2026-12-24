@@ -1868,6 +1868,13 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             })?;
+            // PG leaves `relhastriggers` set when it drops the triggers, on both tables.
+            if con.enforced && !new_enforced {
+                let tables = [Some(as_enforced.table), as_enforced.fk.as_ref().map(|fk| fk.ref_table)];
+                for table in tables.into_iter().flatten() {
+                    self.set_sticky_flags(table, |r| r.had_trigger = true)?;
+                }
+            }
         }
         if queue_validation {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });

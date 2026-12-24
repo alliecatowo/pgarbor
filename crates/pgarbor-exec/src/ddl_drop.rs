@@ -23,7 +23,7 @@
 //!   new)` (tags `DROP OWNED`, `REASSIGN OWNED`) followed by follow-ups.
 //! * [`exec_drop_database`]: removes the `pg_database` row and the database's tree at commit.
 use pgarbor_catalog::acl::RoleGraph;
-use pgarbor_catalog::model::{IndexMethod, RelKind};
+use pgarbor_catalog::model::{Constraint, ConstraintKind, IndexMethod, RelKind};
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogSnapshot, DropBehavior};
@@ -112,9 +112,20 @@ fn referencing_tables(snap: &CatalogSnapshot, rel: Oid) -> Vec<Oid> {
     found.into_iter().collect()
 }
 
+/// PG `heap_truncate_check_FKs` looks only at tables with triggers and at partitioned ones: a NOT ENFORCED foreign
+/// key makes no trigger, so alone it does not keep the referenced table from being truncated.
+fn has_truncate_triggers(snap: &CatalogSnapshot, rel: Oid) -> bool {
+    let enforced = |c: &Constraint| c.kind == ConstraintKind::ForeignKey && c.enforced;
+    snap.relation(rel).is_none_or(|r| r.kind == RelKind::PartitionedTable || r.had_trigger)
+        || snap.triggers_of(rel).next().is_some()
+        // A deferrable key is checked by a trigger.
+        || snap.constraints_of(rel).iter().any(|c| enforced(c) || c.deferrable && c.kind != ConstraintKind::ForeignKey)
+        || snap.foreign_keys_referencing(rel).into_iter().any(enforced)
+}
+
 /// Non-CASCADE check: every table referencing one of `rels` must itself be in `rels`.
 fn check_fk_restrict(snap: &CatalogSnapshot, rels: &[Oid]) -> Result<()> {
-    for &parent in rels {
+    for &parent in rels.iter().filter(|r| has_truncate_triggers(snap, **r)) {
         for child in referencing_tables(snap, parent) {
             if !rels.contains(&child) {
                 let child = relation_name(snap, child)?;
