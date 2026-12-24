@@ -244,19 +244,20 @@ pub(super) fn bind_tuple(
         };
         let container = match at.and_then(|at| values.get(at)) {
             Some(value) => value.clone(),
-            None => {
-                if subscripted.iter().any(|(attnum, _)| *attnum == it.col.attnum) {
-                    return Err(diag::unsupported_construct("a sub-SELECT assigned into a column assigned before", pos));
+            // An earlier item of the list assigned into the column: this one goes on top of what it made.
+            None => match take_previous(out, subscripted, it.col.attnum) {
+                Some(value) => value,
+                None => {
+                    if !b.storing_definition {
+                        claim(seen, &it.col)?;
+                    }
+                    let base = registry::base_type(b.env, it.col.ty.oid);
+                    if base != it.col.ty.oid {
+                        return Err(diag::unsupported_construct("a sub-SELECT assigned into part of a domain column", pos));
+                    }
+                    container_column(b, &it.col, base, target_rt, pos)?
                 }
-                if !b.storing_definition {
-                    claim(seen, &it.col)?;
-                }
-                let base = registry::base_type(b.env, it.col.ty.oid);
-                if base != it.col.ty.oid {
-                    return Err(diag::unsupported_construct("a sub-SELECT assigned into part of a domain column", pos));
-                }
-                container_column(b, &it.col, base, target_rt, pos)?
-            }
+            },
         };
         let value = insert_target::compose(b, container, &entry.path, selected)?;
         match at.and_then(|at| values.get_mut(at)) {
@@ -275,8 +276,38 @@ pub(super) fn bind_tuple(
             BoundExpr::new(ExprKind::Row(Box::new(row)), TypeId::of(pgarbor_types::oids::RECORD))
         }
     };
+    // A later item that assigns into one of these columns goes on top of it.
+    for (it, _) in items.iter().zip(&fields).filter(|(it, _)| it.entry.is_some()) {
+        if !subscripted.iter().any(|(attnum, _)| *attnum == it.col.attnum) {
+            subscripted.push((it.col.attnum, out.len()));
+        }
+    }
     out.push(Assignment { targets: targets.iter().map(SetCol::assign_target).collect(), value });
     Ok(())
+}
+
+/// Remove what an earlier item assigns to column `attnum` through a subscript or field, and return it.
+fn take_previous(out: &mut Vec<Assignment>, subscripted: &mut Vec<(i16, usize)>, attnum: i16) -> Option<BoundExpr> {
+    let entry = subscripted.iter().position(|(a, _)| *a == attnum)?;
+    let at = subscripted[entry].1;
+    let assignment = out.get_mut(at)?;
+    let n = assignment.targets.iter().position(|t| t.attnum == attnum)?;
+    subscripted.remove(entry);
+    if assignment.targets.len() > 1 {
+        let ExprKind::Row(row) = &mut assignment.value.kind else { return None };
+        assignment.targets.remove(n);
+        row.names.remove(n);
+        let value = row.args.remove(n);
+        if let ([only], 1) = (row.args.as_slice(), assignment.targets.len()) {
+            assignment.value = only.clone();
+        }
+        return Some(value);
+    }
+    let value = out.remove(at).value;
+    for (_, later) in subscripted.iter_mut().filter(|(_, later)| *later > at) {
+        *later -= 1;
+    }
+    Some(value)
 }
 
 /// The old value of the column, as its base type.
@@ -304,7 +335,8 @@ pub(super) fn finish(
     for &(attnum, at) in subscripted {
         let Some(column) = target.live_columns().find(|c| c.attnum == attnum) else { continue };
         let Some(assignment) = out.get_mut(at) else { continue };
-        if assignment.value.ty != column.ty {
+        // The row of a multiple-column item holds columns that are of their type already.
+        if assignment.targets.len() == 1 && assignment.value.ty != column.ty {
             let arg = BoundArg::new(assignment.value.clone(), None);
             assignment.value = coerce::coerce_assignment(b, &arg, &column.name, column.ty)?;
         }

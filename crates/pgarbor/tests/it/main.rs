@@ -345,3 +345,4 @@ mod pseudoconstant_join;
 mod vacuum_cost_delay;
 mod view_only;
 mod procedural_execute;
+mod update_array_targets;
