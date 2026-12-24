@@ -313,7 +313,12 @@ impl Problem {
             let mut plan = entry.plan.clone();
             let mut table = false;
             if let LogicalNode::Scan(scan) = &mut plan.node {
-                table = matches!(scan.source, ScanSource::Table { is_virtual: false, .. }) && !st.is_inherit_scan(plan.level, id);
+                table = match &scan.source {
+                    ScanSource::Table { is_virtual: false, .. } => !st.is_inherit_scan(plan.level, id),
+                    // A catalog with indexes is searched as a table is, by the values of outer rows too.
+                    ScanSource::Table { table, .. } => crate::system_index::scans_by_index(scan, table),
+                    _ => false,
+                };
                 if table {
                     scan.quals = quals.clone();
                     for (clause, restriction) in derived {
@@ -336,7 +341,12 @@ impl Problem {
             let mut others = Vec::new();
             if table {
                 rows = match &plan.node {
-                    LogicalNode::Scan(scan) => crate::cost::estimate_scan_rows(st, scan)?,
+                    LogicalNode::Scan(scan) => match scan.source {
+                        ScanSource::Table { ref table, is_virtual: true } => {
+                            crate::system_index::estimate(st, table.oid).map_or(1.0, |rel| rel.rows(&scan.quals))
+                        }
+                        _ => crate::cost::estimate_scan_rows(st, scan)?,
+                    },
                     _ => 1.0,
                 };
             } else {
@@ -689,13 +699,18 @@ impl Search {
             return Ok(());
         }
         let names = self.names(id);
-        let choices = index::choices(st, &scan, &table, &names, None)?;
+        let catalog = crate::system_index::scans_by_index(&scan, &table);
+        let choices = match catalog {
+            true => index::catalog_choices(st, &scan, &table, &names, None)?,
+            false => index::choices(st, &scan, &table, &names, None)?,
+        };
         let current = matches!(choices.as_slice(), [only] if matches!(only.pick, Pick::Tid(_)));
         let rows = self.rels[at].rows;
         for choice in choices {
             self.offer_scan(st, at, id, &scan.quals, &names, None, choice, rows, Relids::EMPTY, &[], true)?;
         }
-        if current {
+        // A catalog whose row ids or system columns are read has only its sequential scan.
+        if current || (!catalog && crate::system_index::is_indexed_catalog(table.oid)) {
             return Ok(());
         }
         // Searches for the values of outer rows.
@@ -758,7 +773,7 @@ impl Search {
             matches!(&strip_relabel(e).kind, ExprKind::Column(c) if c.attnum == CTID_ATTNUM)
         };
         let mut out = self.p.column_equalities(st, id, banned, &ctid);
-        for index in env.snapshot().indexes_of(table.oid) {
+        for index in crate::system_index::indexes_of(env, table.oid) {
             let columns = index.referenced_columns();
             for key in index.key_columns() {
                 let family = pgarbor_catalog::index_am::opclass_family(env, key.opclass);
@@ -796,11 +811,20 @@ impl Search {
         let ScanSource::Table { table, .. } = &scan.source else { return Ok(()) };
         let loops = self.repeated(st, id, needs)?;
         let marked = |q: &BoundExpr| q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == MARK_LEVEL));
-        let rows = match RelEstimate::of(st, table.oid)? {
+        let catalog = crate::system_index::scans_by_index(scan, table);
+        let estimate = match catalog {
+            true => crate::system_index::estimate(st, table.oid),
+            false => RelEstimate::of(st, table.oid)?,
+        };
+        let rows = match estimate {
             Some(rel) => clamp_rows(rel.rows(&scan.quals)).min(self.rels[at].rows),
             None => self.rels[at].rows,
         };
-        for choice in index::choices(st, scan, table, names, Some(loops))? {
+        let choices = match catalog {
+            true => index::catalog_choices(st, scan, table, names, Some(loops))?,
+            false => index::choices(st, scan, table, names, Some(loops))?,
+        };
+        for choice in choices {
             let mut used = Vec::with_capacity(checks.len());
             for c in &checks {
                 used.push(choice.by.contains(&self.marked(*c, id)?));

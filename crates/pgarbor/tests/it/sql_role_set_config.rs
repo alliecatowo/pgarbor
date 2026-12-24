@@ -205,3 +205,29 @@ fn reset_role_in_a_routine_returns_to_the_stored_role() {
     execute(&mut s, "SET ROLE NONE");
     assert_eq!(text(&mut s, "SELECT pl()"), "mem");
 }
+
+/// PostgreSQL 18.6 marks these `GUC_DISALLOW_IN_FILE` or `GUC_DISALLOW_IN_AUTO_FILE`. A stored `role` or
+/// `allow_alter_system` could not be taken out again.
+#[test]
+fn alter_system_refuses_what_no_configuration_file_may_set() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    s.simple_query("CREATE ROLE bob LOGIN").expect("role");
+    for name in [
+        "allow_alter_system",
+        "config_file",
+        "data_directory",
+        "role",
+        "seed",
+        "session_authorization",
+        "transaction_deferrable",
+        "transaction_isolation",
+        "transaction_read_only",
+    ] {
+        for sql in [format!("ALTER SYSTEM SET {name} = 'off'"), format!("ALTER SYSTEM RESET {name}")] {
+            let refused = s.simple_query(&sql).expect_err(&sql);
+            assert_eq!(refused.to_string(), format!("ERROR: parameter \"{name}\" cannot be changed (55P02)"));
+        }
+    }
+    s.simple_query("ALTER SYSTEM SET work_mem = '2MB'").expect("ALTER SYSTEM still works");
+}

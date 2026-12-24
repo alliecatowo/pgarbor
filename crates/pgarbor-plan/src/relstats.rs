@@ -6,6 +6,7 @@
 //! its typical width. Where a column has no statistics the defaults of [`crate::cost`] hold.
 use std::cmp::Ordering;
 
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_catalog::model::stats::{
     ColumnStats, RelationStats, index_pages, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCELEM, KIND_MCV,
 };
@@ -67,55 +68,54 @@ struct ColumnTest<'e> {
     value: &'e BoundExpr,
 }
 
-/// Pages and rows of `rel`, last counted as `stats` say, now that `now` has been written, and the rows its
-/// indexes have entries of if there are more. Rows are never taken off: deleted ones leave their pages.
-fn grown(env: &CatalogEnv, rel: &Relation, stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
+/// Pages and rows of a relation, last counted as `stats` say, now that `now` has been written, and the rows
+/// its indexes have entries of if there are more. PostgreSQL takes its current number of pages and the
+/// density it had when counted.
+fn grown(stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
     let (pages, tuples) = (f64::from(stats.pages.max(0)), f64::from(stats.tuples));
     let Some(then) = stats.counted_at else { return (pages, tuples, None) };
-    let inserted = now.rows.saturating_sub(then.rows) as f64;
-    let versions = match now.versions.checked_sub(then.versions) {
-        Some(n) => n as f64,
-        // The table was rewritten: only its rows were left.
-        None => now.versions as f64 - tuples,
+    let now_pages = match now.versions.checked_sub(then.versions) {
+        Some(_) => pages + pages_of(now.versions).saturating_sub(pages_of(then.versions)) as f64,
+        // The table was rewritten.
+        None => pages_of(now.versions) as f64,
     };
-    // An update puts a second version next to the row. Later ones find that space free again.
-    let added = versions.min(tuples + 2.0 * inserted);
-    if added <= 0.0 {
-        return (pages, tuples, None);
+    let inserted = now.rows.saturating_sub(then.rows);
+    let entries = (inserted > 0).then(|| tuples + rows_of(inserted, per_page));
+    if now_pages == pages {
+        return (pages, tuples, entries);
     }
-    let width: usize = rel
-        .columns
-        .iter()
-        .filter(|c| c.is_visible())
-        .map(|c| match stats.column(c.attnum, false).map(|s| usize::try_from(s.width)) {
-            Some(Ok(known)) if known > 0 => known,
-            _ => typical_width(env, c.type_id),
-        })
-        .sum();
-    // The last page may have room.
-    let filled = (pages - 1.0).max(0.0) + added / f64::from(rows_of_width(width));
-    let now_pages = filled.ceil().max(pages);
     let density = if pages > 0.0 { tuples / pages } else { per_page };
-    (now_pages, (density * now_pages).round_ties_even(), Some(tuples + inserted))
+    (now_pages, (density * now_pages).round_ties_even(), entries)
+}
+
+/// Pages up to slot `slot`, which the counters of rows and versions give.
+fn pages_of(slot: u64) -> u64 {
+    slot.div_ceil(ROWS_PER_BLOCK)
+}
+
+/// The counters number slots, of which a page fills only the first ones.
+fn rows_of(slots: u64, per_page: f64) -> f64 {
+    (slots as f64 * (per_page / ROWS_PER_BLOCK as f64).min(1.0)).round_ties_even()
 }
 
 impl<'a> RelEstimate<'a> {
     /// `None` for a relation without stored rows (or, in tests, without a catalog entry).
     pub fn of(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
         let env = st.ctx.env;
+        if let Some(catalog) = crate::system_index::estimate(st, table) {
+            return Ok(Some(catalog));
+        }
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
         let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
         let counted = stats.filter(|s| s.tuples >= 0.0);
         let (pages, tuples, entries) = match (counted, written) {
-            (Some(s), Some(now)) => grown(env, rel, s, now, per_page),
+            (Some(s), Some(now)) => grown(s, now, per_page),
             (Some(s), None) => (f64::from(s.pages.max(0)), f64::from(s.tuples), None),
             (None, Some(now)) => {
-                // Pages of old row versions are used again.
-                let versions = now.versions.min(now.rows.saturating_mul(2)) as f64;
-                let pages = (versions / per_page).ceil().max(DEFAULT_PAGES);
-                (pages, pages * per_page, Some(now.rows.min(now.versions) as f64))
+                let pages = (pages_of(now.versions) as f64).max(DEFAULT_PAGES);
+                (pages, pages * per_page, Some(rows_of(now.rows.min(now.versions), per_page)))
             }
             (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page, None),
         };
@@ -123,6 +123,18 @@ impl<'a> RelEstimate<'a> {
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
         let extended = extended::Extended::load(st.ctx, table, stats, false);
         Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), readers: st.stat_readers.clone(), table, pages, tuples, visible, entries, stats }))
+    }
+
+    /// A system catalog, as large as `stats` says and grown by `added` rows since.
+    pub(crate) fn of_catalog(st: &PlannerState<'a>, table: Oid, stats: &'a pgarbor_catalog::model::stats::RelationStats, added: f64) -> RelEstimate<'a> {
+        let env = st.ctx.env;
+        let (counted_pages, counted) = (f64::from(stats.pages.max(1)), f64::from(stats.tuples.max(1.0)));
+        let tuples = counted + added;
+        let pages = (counted_pages * tuples / counted).ceil();
+        let visible = (f64::from(stats.all_visible.max(0)) / pages).min(1.0);
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), false);
+        RelEstimate { extended, inherited: false, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
     }
 
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
@@ -551,7 +563,7 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn is_unique(&self, attnum: i16) -> bool {
-        attnum == CTID_ATTNUM || self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        attnum == CTID_ATTNUM || crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             i.unique && i.predicate.is_none() && matches!(i.key_columns(), [k] if k.column == Some(attnum))
         })
     }
@@ -565,7 +577,7 @@ impl<'a> RelEstimate<'a> {
     /// Whether a unique index leaves at most one row for given values of `columns`
     /// (`relation_has_unique_index_for`).
     pub fn allows_one_row(&self, columns: &[i16]) -> bool {
-        self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             let covered = |k: &pgarbor_catalog::model::IndexKey| k.column.is_some_and(|c| columns.contains(&c));
             i.unique && i.valid && i.immediate && i.predicate.is_none() && i.key_columns().iter().all(covered)
         })

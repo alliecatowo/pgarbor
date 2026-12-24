@@ -85,6 +85,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         &crate::open::OpenSpec {
             read_only: opts.read_only,
             max_prepared_transactions,
+            settings: settings.clone(),
             ..crate::open::OpenSpec::existing()
         },
     )?;
@@ -213,7 +214,9 @@ fn command_line_settings(raw: &[String]) -> CliResult<Vec<(String, String)>> {
         // (SET-able by clients) take effect in every session.
         let session_level = pgarbor::guc_def::find_def(name)
             .is_some_and(|d| matches!(d.context, pgarbor::guc_def::GucContext::User | pgarbor::guc_def::GucContext::Superuser));
-        if !session_level && !SERVED_SERVER_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
+        // The autovacuum settings are read from the database's options.
+        let autovacuum = name.to_ascii_lowercase().starts_with("autovacuum") || name.eq_ignore_ascii_case("allow_alter_system");
+        if !session_level && !autovacuum && !SERVED_SERVER_SETTINGS.iter().any(|s| s.eq_ignore_ascii_case(name)) {
             return Err(CliError::from(pgarbor_common::PgError::unimplemented(
                 "SERVE-SERVER-SETTING",
                 format!("server setting \"{name}\" at start"),

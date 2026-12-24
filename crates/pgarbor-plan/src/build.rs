@@ -174,7 +174,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
     let mut gates = Vec::new();
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
@@ -308,6 +308,9 @@ fn note_columns_only_tested(st: &PlannerState, plan: &mut LogicalPlan, sel: &Bou
 pub struct ScanExtras {
     /// Entries whose scans have the row identity slot.
     pub rowid: Vec<u32>,
+    /// Entries of `pg_class` whose rows are locked. They are known by their `oid`, which the scan has to
+    /// return whether the query reads it or not.
+    pub class_locks: Vec<u32>,
     /// System columns the statement reads.
     pub system: Vec<(u32, i16)>,
     /// Whole rows (attnum 0) and `tableoid` it reads, for [`add_table_identity`].
@@ -673,7 +676,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         quals: without_rows(st, entry),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
-        reads: match extras.columns_known {
+        reads: match extras.columns_known && !extras.class_locks.contains(&rt_index) {
             true => Some(ScanReads { columns: read_columns(rt_index, extras, &policies)?, ..ScanReads::default() }),
             false => None,
         },
@@ -1087,6 +1090,12 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
         })
     };
     q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
+}
+
+/// Range-table indexes of the `pg_class` entries that the locking clauses name.
+fn locked_class_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
+    let is_class = |rt: &u32| entry_at(&sel.range_table, *rt).is_ok_and(|e| matches!(e.kind, RangeKind::Relation { oid, .. } if oid == PG_CLASS));
+    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_class).collect()
 }
 
 /// Lock the tables that the locking clauses name; a sub-select has clauses of its own.

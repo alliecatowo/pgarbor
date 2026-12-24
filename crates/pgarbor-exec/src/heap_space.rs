@@ -31,6 +31,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::stats::index_pages;
 use pgarbor_catalog::model::{IndexMethod, Persistence};
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_common::{Oid, PgError, Result, RowHeader};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -314,8 +315,7 @@ impl Update {
     }
 
     pub(crate) fn placement(&self) -> crate::rowstore::Placement {
-        let per_page = CAPACITY / (max_align(self.size) + LINE_POINTER);
-        crate::rowstore::Placement { per_page: per_page as u64, heap_only: !self.entry }
+        crate::rowstore::Placement { heap_only: !self.entry }
     }
 }
 
@@ -502,7 +502,6 @@ pub(crate) struct Survey {
     /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
     runs: Vec<(u64, u32)>,
     after_gap: bool,
-    last_live: Option<u32>,
     /// The live rows alone, one after the other, and whether each is on the same page there.
     compact: HeapLayout,
     is_compact: bool,
@@ -513,6 +512,10 @@ pub(crate) struct Survey {
     /// Pages of the former up to the last live chunk.
     toast_used: u32,
     found: Found,
+    /// Pages up to the last slot ever handed out.
+    high_water: u32,
+    /// Pages up to the last row, by its slot.
+    live_end: u32,
 }
 
 /// Counts of a [`Survey`].
@@ -562,7 +565,6 @@ impl Survey {
             moved: Vec::new(),
             runs: Vec::new(),
             after_gap: false,
-            last_live: None,
             compact: HeapLayout::new(fillfactor),
             is_compact: true,
             last_rowid: 0,
@@ -570,11 +572,16 @@ impl Survey {
             compact_toast: HeapLayout::new(100),
             toast_used: 0,
             found: Found::default(),
+            // A page that a rolled back insert filled stays part of the table.
+            high_water: cx.txn.rows_written(table)?.map_or(0, |w| pages_of(w.versions)),
+            live_end: 0,
         })
     }
 
     /// The next row, with its tuple size and the sizes of its values in the TOAST table.
-    pub(crate) fn row(&mut self, cx: &ExecContext, rowid: u64, xmin: u64, size: usize, external: &[usize]) -> Result<()> {
+    pub(crate) fn row(&mut self, cx: &ExecContext, rowid: u64, version: &RowHeader, size: usize, external: &[usize]) -> Result<()> {
+        let xmin = version.xmin;
+        self.live_end = self.live_end.max(pages_of(version.slot));
         while self.dead.peek(cx)?.is_some_and(|(id, _)| id < rowid) {
             if let Some((id, dead)) = self.dead.next(cx)? {
                 self.place_deleted(id, &dead);
@@ -606,7 +613,6 @@ impl Survey {
                     flag(&mut self.recent, page);
                 }
                 self.is_compact &= page == block;
-                self.last_live = self.last_live.max(Some(page));
                 if std::mem::take(&mut self.after_gap) {
                     self.runs.push((rowid, page));
                 } else {
@@ -727,7 +733,6 @@ impl Survey {
             }
             if let Some(block) = l.live {
                 self.is_compact &= page == block;
-                self.last_live = self.last_live.max(Some(page));
                 self.runs.push((l.rowid, page));
                 if l.heap_only && page != l.home {
                     // On another page the version needs index entries of its own.
@@ -747,8 +752,14 @@ impl Survey {
         let found = self.found;
         let old = self.map.as_ref().map(|m| m.toast).unwrap_or_default();
         Ok(HeapSpace {
-            pages: Pages::page(self.pages.used.len()),
-            last_live: self.last_live,
+            // Once rows were updated, deleted or vacuumed, the space they left is taken again, which the
+            // records tell and the slots do not. No row is past the end, by its slot.
+            pages: match &self.map {
+                None if found.records == 0 => Pages::page(self.pages.used.len()).max(self.high_water),
+                _ => Pages::page(self.pages.used.len()),
+            }
+            .max(self.live_end),
+            live_end: self.live_end,
             runs,
             referenced: self.referenced,
             visible_below: self.visible_below,
@@ -774,8 +785,14 @@ impl Survey {
             },
             found,
             map: self.map,
+            high_water: self.high_water,
         })
     }
+}
+
+/// Pages of a table whose last slot is `slot` (0 = none).
+fn pages_of(slot: u64) -> u32 {
+    slot.checked_sub(1).map_or(0, |index| u32::try_from(index / ROWS_PER_BLOCK + 1).unwrap_or(u32::MAX))
 }
 
 fn flag(pages: &mut Vec<bool>, page: u32) {
@@ -798,7 +815,7 @@ pub(crate) fn survey(
     ex: &mut Executor,
     td: &TableDesc,
     recent_from: u64,
-    mut each: impl FnMut(&RowHeader, Vec<Datum>),
+    mut each: impl FnMut(&RowHeader, Vec<Datum>, usize),
 ) -> Result<HeapSpace> {
     let columns = stored_columns(td);
     let mut survey = Survey::open(ex.cx, td, recent_from)?;
@@ -808,8 +825,8 @@ pub(crate) fn survey(
         ex.tick(&mut ticks)?;
         let written = columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
-        survey.row(ex.cx, rowid, version.xmin, size, &external)?;
-        each(&version, row);
+        survey.row(ex.cx, rowid, &version, size, &external)?;
+        each(&version, row, size);
     }
     survey.finish(ex.cx)
 }
@@ -840,7 +857,7 @@ impl Visibility {
                 }
             }
             let marked = ex.txn().dead_entries_marked_before(index);
-            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _| {})?)))
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
         })
     }
 
@@ -882,7 +899,7 @@ pub(crate) struct HeapSpace {
     pub compact_pages: u32,
     /// `Some` when every row is where new storage would have it.
     compact: Option<u32>,
-    last_live: Option<u32>,
+    live_end: u32,
     runs: Vec<(u64, u32)>,
     referenced: Vec<bool>,
     visible_below: u64,
@@ -897,6 +914,8 @@ pub(crate) struct HeapSpace {
     compact_toast: ToastSpace,
     found: Found,
     map: Option<SpaceMap>,
+    /// Pages up to the last slot ever handed out.
+    high_water: u32,
 }
 
 impl HeapSpace {
@@ -1032,7 +1051,8 @@ impl HeapSpace {
         if what.main && what.truncate {
             let kept = if keep_entries { self.referenced.iter().rposition(|r| *r).map(Pages::page) } else { None };
             let recent = self.recent.iter().rposition(|r| *r).map(Pages::page);
-            let used = self.last_live.max(kept).max(recent).map_or(0, |p| p.saturating_add(1));
+            let ends = kept.max(recent).map_or(0, |p| p.saturating_add(1));
+            let used = self.live_end.max(ends.min(pages));
             if worth_truncating(pages, used) && cx.txn.lock_relation(table, LockMode::AccessExclusive, WaitPolicy::SkipLocked)? {
                 pages = used;
             }
@@ -1067,7 +1087,14 @@ impl HeapSpace {
         } else if self.compact == Some(pages) && !keep_entries {
             SpaceMap { toast, ..SpaceMap::default() }
         } else {
-            SpaceMap { pages, horizon: self.horizon, runs: self.runs.clone(), toast }
+            let runs = self.runs.iter().filter(|_| pages > 0).map(|&(rowid, page)| (rowid, page.min(pages - 1))).collect();
+            SpaceMap { pages, horizon: self.horizon, runs, toast }
+        };
+        // A map says that VACUUM has seen the table: the slots alone no longer tell its pages.
+        let map = if map == SpaceMap::default() && self.high_water > pages {
+            SpaceMap { pages, horizon: self.horizon, ..map }
+        } else {
+            map
         };
         let is_flagged = |pages: &[bool], page: usize| pages.get(page).copied().unwrap_or(false);
         let not_visible = |page: &usize| is_flagged(&self.recent, *page) || keep_entries && is_flagged(&self.referenced, *page);
@@ -1182,7 +1209,7 @@ pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
     let recent_from = removable_before(cx, table);
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
-    let found = survey(&mut ex, &td, recent_from, |_, _| {})?.found;
+    let found = survey(&mut ex, &td, recent_from, |_, _, _| {})?.found;
     Ok(found.dead_entries.saturating_sub(found.recent_entries))
 }
 

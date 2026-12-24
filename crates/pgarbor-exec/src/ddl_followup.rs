@@ -424,7 +424,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     }
     // Preserve the constraint evaluation order used by the executor.
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
-    rowstore::renumber_rows(ex, table)?;
+    rowstore::renumber_rows(ex, table, Some(old_rows.unwrap_or(&td)))?;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
     while let Some((rowid, version, old)) = cursor.next_version(ex, old_rows.unwrap_or(&td), None)? {
@@ -462,6 +462,8 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         }
         rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
+    // The new rows have other sizes: lay them out again.
+    rowstore::renumber_rows(ex, table, None)?;
 
     for relid in std::iter::once(table).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
         ex.txn().note_storage_change(relid, StorageChange::Emptied);

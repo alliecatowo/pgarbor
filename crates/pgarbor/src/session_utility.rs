@@ -694,6 +694,10 @@ impl Session {
     ) -> Result<Option<StatementResult>> {
         use BoundStatement as S;
         let r = match stmt {
+            S::AlterSystem { name, values } => {
+                self.alter_system(name.as_deref(), values.as_deref())?;
+                StatementResult::Command { tag: "ALTER SYSTEM".to_string() }
+            }
             S::Set(s) => self.exec_set(s)?,
             S::Reset(n) => self.exec_reset(n.as_deref())?,
             S::Show(n) => self.exec_show(n.as_deref())?,

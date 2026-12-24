@@ -47,6 +47,7 @@ pub mod prepared;
 mod query_id;
 pub mod row_stream;
 pub mod run_stmt;
+mod server_config;
 pub mod session;
 mod table_at;
 mod session_load;

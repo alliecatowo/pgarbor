@@ -57,6 +57,8 @@ pub struct Session {
     pub(crate) txn: Option<Txn>,
     pub(crate) block: BlockState,
     pub(crate) guc: GucTable,
+    /// The server settings this session has applied.
+    pub(crate) server_settings: crate::server_config::Loaded,
     /// Naming context of the last statement start (snapshot + resolved search_path); reused for
     /// statements that need no catalog (transaction control in a failed block).
     pub(crate) env: Option<CatalogEnv>,

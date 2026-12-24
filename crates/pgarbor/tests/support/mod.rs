@@ -95,3 +95,11 @@ pub fn while_waiting_at_most(db: &Database, limit: &str, statements: &[&str], th
         waiting.join().expect("waiting session")
     })
 }
+
+/// A throw-away database set up as the PostgreSQL that the recorded values come from: with autovacuum
+/// off, CREATE INDEX and the like leave a table's estimates alone.
+pub fn autovacuum_off() -> pgarbor::Database {
+    let settings = vec![("autovacuum".to_string(), "off".to_string())];
+    let opts = pgarbor::OpenOptions { settings, ..pgarbor::OpenOptions::in_memory() };
+    pgarbor::Database::create("memory.pga", opts).expect("database")
+}

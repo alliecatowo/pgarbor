@@ -451,6 +451,9 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
+    if let Some((pages, tuples, visible)) = crate::builtin::system_statistics::system_size(r.oid) {
+        (c.relpages, c.reltuples, c.relallvisible) = (pages, tuples, visible);
+    }
     c.reltoastrelid = builtin::system_toasts::toast_of(r.oid).map_or(0, |t| t.table);
     // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
     if matches!(r.oid, 12053 | 12058 | 12063) {

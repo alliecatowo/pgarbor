@@ -224,12 +224,18 @@ pub fn split_position(key: &[u8], value: &[u8]) -> Result<(u64, u64)> {
 const VACATED: &[u8] = b"\0\0\0\x03gap:";
 
 /// Key that says that no row is in place at `slot` of table `relid`, because its version there was
-/// deleted or replaced. The value is empty.
+/// deleted or replaced. The value is empty, or the end (u64 BE) of a run of slots from `slot` that no
+/// version ever had.
 pub fn vacated_key(relid: u32, slot: u64) -> Vec<u8> {
     let mut key = VACATED.to_vec();
     key.extend_from_slice(&relid.to_be_bytes());
     key.extend_from_slice(&slot.to_be_bytes());
     key
+}
+
+/// The first slot behind those a [`vacated_key`] entry names.
+pub fn vacated_end(slot: u64, value: &[u8]) -> u64 {
+    <[u8; 8]>::try_from(value).map_or(slot.saturating_add(1), u64::from_be_bytes)
 }
 
 /// The slot of a [`vacated_key`].
@@ -259,6 +265,57 @@ pub fn decode_free_slots(mut value: &[u8]) -> Result<Vec<Range<u64>>> {
         runs.push(start..before);
     }
     Ok(runs)
+}
+
+/// Room VACUUM found on one page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageRoom {
+    pub block: u64,
+    /// Free bytes, without line pointers.
+    pub free: u32,
+    /// The lowest line pointer above all that are in use.
+    pub next: u16,
+    /// Unused line pointers below `next`, ascending.
+    pub holes: Vec<Range<u16>>,
+}
+
+/// Key of the [`PageRoom`]s of table `relid`. It lies between [`positions_key`] and the slot keys.
+pub fn page_room_key(relid: u32) -> Vec<u8> {
+    let mut key = positions_key(relid);
+    key.push(0);
+    key
+}
+
+/// Value of [`page_room_key`]: the first slot no version had when VACUUM looked, then the pages.
+pub fn encode_page_room(end: u64, rooms: &[PageRoom]) -> Vec<u8> {
+    let mut out = Vec::new();
+    put_varint(&mut out, end);
+    for room in rooms {
+        let holes: Vec<Range<u64>> = room.holes.iter().map(|r| u64::from(r.start)..u64::from(r.end)).collect();
+        let holes = encode_free_slots(&holes);
+        for number in [room.block, u64::from(room.free), u64::from(room.next), holes.len() as u64] {
+            put_varint(&mut out, number);
+        }
+        out.extend_from_slice(&holes);
+    }
+    out
+}
+
+pub fn decode_page_room(mut value: &[u8]) -> Result<(u64, Vec<PageRoom>)> {
+    let end = take_varint(&mut value)?;
+    let mut rooms = Vec::new();
+    while !value.is_empty() {
+        let block = take_varint(&mut value)?;
+        let free = u32::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let next = u16::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let len = usize::try_from(take_varint(&mut value)?).map_err(|_| bad_position())?;
+        let (runs, rest) = value.split_at_checked(len).ok_or_else(bad_position)?;
+        value = rest;
+        let narrow = |n: u64| u16::try_from(n).ok().filter(|n| *n <= 292).ok_or_else(bad_position);
+        let holes = decode_free_slots(runs)?.into_iter().map(|r| Ok(narrow(r.start)?..narrow(r.end)?)).collect::<Result<_>>()?;
+        rooms.push(PageRoom { block, free, next, holes });
+    }
+    Ok((end, rooms))
 }
 
 fn bad_position() -> PgError {
