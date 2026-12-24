@@ -258,6 +258,7 @@ fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
         if t.named.contains(&oid) {
             truncate_perm(cx, oid)?;
         }
+        crate::temp::check_not_other_temp(&cx.se.env, oid, "truncate")?;
         lock_for_truncate(cx, &name, oid)?;
         check_not_in_use(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);

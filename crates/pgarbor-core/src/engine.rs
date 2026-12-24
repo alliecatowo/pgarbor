@@ -52,6 +52,7 @@ use pgarbor_branches::{
 use crate::rowmarks::RowMarks;
 use pgarbor_common::{BranchId, KvIter, KvRead, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::ops::Bound;
+use pgarbor_common::xid_horizon::{FRESH_NEXT_XID, FRESH_OLDEST_XID};
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -123,6 +124,8 @@ pub struct Engine {
     pub(crate) ssi: SsiTracker,
     pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
+    /// See [`Engine::oldest_xid`].
+    oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) closed: AtomicBool,
 }
@@ -158,6 +161,7 @@ impl Engine {
             ssi: SsiTracker::new(),
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
+            oldest_xid: FIRST_TXN_ID,
             aborted: crate::aborted::AbortedXids::new(),
             prepared: Default::default(),
             closed: AtomicBool::new(false),
@@ -179,7 +183,15 @@ impl Engine {
         let container = Container::create_with(vfs, path, &copts)?;
         let branches = BranchManager::new(container.clone());
         branches.initialize(&options.initial_branch)?;
-        Ok(Arc::new(Engine::from_parts(container, branches, options.clone())))
+        // The new file starts its transaction ids where `initdb` leaves them.
+        branches.write(|dir, _| {
+            directory::store_next_xid(dir, FRESH_NEXT_XID)?;
+            directory::store_oldest_xid(dir, FRESH_OLDEST_XID)
+        })?;
+        let mut engine = Engine::from_parts(container, branches, options.clone());
+        engine.next_txn = AtomicU64::new(FRESH_NEXT_XID);
+        engine.oldest_xid = FRESH_OLDEST_XID;
+        Ok(Arc::new(engine))
     }
 
     fn vfs_of(options: &EngineOptions) -> Arc<dyn Vfs> {
@@ -213,6 +225,7 @@ impl Engine {
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
+        engine.oldest_xid = directory::oldest_xid(&engine.container.snapshot().directory())?.unwrap_or(FIRST_TXN_ID);
         engine.restore_prepared()?;
         Ok(Arc::new(engine))
     }
@@ -267,6 +280,12 @@ impl Engine {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+    /// The oldest transaction id of the file: what a new database's `datfrozenxid` is, and the id
+    /// before which the commit log says nothing (PG `oldestClogXid`).
+    pub fn oldest_xid(&self) -> u64 {
+        self.oldest_xid
+    }
+
     /// Next in-process transaction id.
     pub fn next_txn_id(&self) -> TxnId {
         TxnId(self.next_txn.fetch_add(1, Ordering::SeqCst))

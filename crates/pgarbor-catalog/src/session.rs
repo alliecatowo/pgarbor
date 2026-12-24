@@ -228,6 +228,10 @@ pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
 pub trait SessionInfo {
+    /// The oldest transaction id of the database file (`Engine::oldest_xid`).
+    fn oldest_xid(&self) -> u64 {
+        pgarbor_common::xid_horizon::FIRST_NORMAL_XID
+    }
     /// The cumulative statistics of the database, `None` without a transaction that keeps them.
     fn statistics(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
         None

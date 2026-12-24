@@ -59,7 +59,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
+use pgarbor_exec::{execute_with_channel, vacuum_relation, finish_vacuum, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
@@ -604,6 +604,14 @@ impl Session {
         }
         // The caller ends the statement's transaction as it does for any other.
         self.ensure_txn()?;
+        if own_transactions {
+            let txn = self.live_txn()?;
+            txn.set_limits(limits);
+            txn.begin_statement()?;
+        }
+        let env = self.refresh_env()?;
+        let ((), side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v))?;
+        notices.extend(side.notices);
         Ok(StatementResult::Command { tag: command.to_string() })
     }
 

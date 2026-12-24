@@ -52,7 +52,8 @@ use super::from;
 use super::scope::{self, AccessKind, JoinRow, NsColumn, NsItem};
 use crate::parser::USING_ALIAS_MARKER;
 use crate::diag;
-use crate::ir::{BoundExpr, ExprKind, FromItem, JoinItem, JoinKind};
+use crate::deparse::join_alias::{alias_slots, first_column};
+use crate::ir::{BoundExpr, ExprKind, FromItem, JoinAlias, JoinItem, JoinKind};
 
 /// A USING column name (already case-folded) with the position of its identifier.
 type UsingName = (String, Option<u32>);
@@ -193,17 +194,18 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         using_alias: false,
         join_row: None,
     });
-    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name })))
+    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name, alias: None })))
 }
 
 /// `(a JOIN b ...) AS alias [(cols)]` (PG transformFromClauseItem): the alias names the join's output
 /// columns and hides every name inside the parentheses, which are the namespace items from `base` on.
-pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, join: &FromItem) -> Result<()> {
+pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, item: &FromItem) -> Result<JoinAlias> {
     let name = b.ident(&alias.name);
     let columns: Vec<String> = alias.columns.iter().map(|c| b.ident(&c.name)).collect();
     if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
         return Err(syntax_error_at(&dt.to_string()));
     }
+    let slots = alias_slots(item, &b.scope()?.range_table);
     let namespace = &mut b.scope_mut()?.namespace;
     if namespace[..base.min(namespace.len())]
         .iter()
@@ -219,25 +221,30 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias, 
         item.cols_visible = false;
     }
     top.columns.retain(|c| !c.hidden_from_star && !c.dropped);
-    if columns.len() > top.columns.len() {
+    if columns.len() > slots.len() {
         return Err(PgError::new(
             SqlState::INVALID_COLUMN_REFERENCE,
             format!(
                 "join expression \"{name}\" has {} columns available but {} columns specified",
-                top.columns.len(),
+                slots.len(),
                 columns.len()
             ),
         ));
     }
-    for (column, new_name) in top.columns.iter_mut().zip(columns) {
-        column.name = new_name;
+    let mut renamed = Vec::with_capacity(columns.len());
+    for (ids, new_name) in slots.iter().zip(columns) {
+        let named = top.columns.iter_mut().find(|c| first_column(&c.expr).is_some_and(|id| ids.contains(&id)));
+        if let Some(column) = named {
+            column.name = new_name.clone();
+        }
+        renamed.extend(ids.first().map(|id| (*id, new_name)));
     }
-    top.alias = Some(name);
+    top.alias = Some(name.clone());
     top.rel_visible = true;
     let mut present = Vec::new();
-    rows_present(join, &mut present)?;
+    rows_present(item, &mut present)?;
     top.join_row = Some(JoinRow { present, nulled: false });
-    Ok(())
+    Ok(JoinAlias { name, columns: renamed })
 }
 
 /// Range entries of which one at least has a row in every row of `item`.

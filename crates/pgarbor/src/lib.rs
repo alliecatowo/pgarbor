@@ -46,6 +46,7 @@ pub mod prepared;
 pub mod run_stmt;
 pub mod session;
 mod table_at;
+mod session_load;
 pub mod session_utility;
 pub mod simple_query;
 pub mod txn_block;

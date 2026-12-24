@@ -139,6 +139,11 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 if let Some(op) = op {
                     return expr_func::bind_sql_value_function(b, op, None, p);
                 }
+                // gram.y makes `SYSTEM_USER` a call of `pg_catalog.system_user()`.
+                if id.value.eq_ignore_ascii_case("system_user") {
+                    let name = "system_user";
+                    return expr_func::resolve_and_build_call(b, None, name, Vec::new(), Vec::new(), false, p, ec);
+                }
             }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
                 // gram.y makes DEFAULT an `a_expr`; parse analysis rejects it outside VALUES/SET.
