@@ -595,6 +595,9 @@ pub struct StmtState {
     pub ended_transaction: bool,
     /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
     pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
+    /// The running query reads a catalog older than the transaction's (`CREATE TABLE AS` hides its destination
+    /// from its own query), so a command run from inside it takes the transaction's one first.
+    pub catalog_behind: bool,
     /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
     /// may still change its characteristics.
     pub snapshot_unused: bool,

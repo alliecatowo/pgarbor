@@ -25,11 +25,11 @@
 //! index, so rows committed while a refresh waited for its lock go too), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
-use pgarbor_catalog::model::IndexMethod;
+use pgarbor_catalog::model::{FuncVolatility, IndexMethod};
 use std::collections::HashSet;
 use std::io::{BufReader, Read, Seek, Write};
 
-use pgarbor_catalog::snapshot::ClassRef;
+use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::RelKind;
@@ -91,10 +91,13 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if !existed {
         cx.se.env.check_schema_create(spec.namespace)?;
     }
-    // The query runs before the table exists, so it cannot see the table it creates (PG runs the query on the
-    // snapshot taken before the command's own catalog changes). Its rows are spooled and inserted afterwards.
+    // The query cannot see the table it creates (PG runs it on the snapshot taken before the command's own
+    // catalog changes), so its rows are spooled first. Commands run by a volatile function do see the table and
+    // the rows inserted so far; a query that calls one runs beside the inserts (`insert_beside_nested`).
+    let before = cx.se.env.snapshot().clone();
+    let beside = plan.is_some_and(|p| calls_volatile_function(cx, p));
     let spooled = match plan {
-        Some(p) if bound.with_data && !existed => Some(spool_query_rows(&mut *cx, p)?),
+        Some(p) if bound.with_data && !existed && !beside => Some(spool_query_rows(&mut *cx, p)?),
         _ => None,
     };
     // Creates the table, or (IF NOT EXISTS and already present) skips it and queues the NOTICE. Any
@@ -119,7 +122,7 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     let td = tabledesc::table_desc(&*cx, oid)?;
     let n = match spooled {
         Some(mut spool) => insert_batches(&mut *cx, &td, None, |_| spool.next_batch(FETCH_BATCH))?,
-        None => insert_query_rows(&mut *cx, plan, &td, None)?.0,
+        None => insert_beside_nested(&mut *cx, plan, &td, &before)?.0,
     };
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
@@ -197,6 +200,7 @@ pub fn analyze_create_table_as(
     }
     let spec = &bound.table;
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
+    let before = cx.se.env.snapshot().clone();
     ddl_table::exec_create_table(&mut *cx, spec)?;
     if existed {
         return Ok(None);
@@ -207,7 +211,7 @@ pub fn analyze_create_table_as(
     };
     let actuals = if bound.with_data {
         let td = tabledesc::table_desc(&*cx, oid)?;
-        insert_query_rows(&mut *cx, plan, &td, None)?.1
+        insert_beside_nested(&mut *cx, plan, &td, &before)?.1
     } else {
         open_plan(plan, cx)?.actuals()
     };
@@ -220,6 +224,7 @@ pub fn analyze_create_table_as(
 /// or only start that plan `WITH NO DATA`. The caller has set `collect_stats` and found the name free.
 pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &Plan) -> Result<Vec<NodeActual>> {
     let spec = &v.spec;
+    let before = cx.se.env.snapshot().clone();
     let (_, outcome) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.create_view(spec))?;
     let mut relation = None;
     for follow_up in &outcome.follow_ups {
@@ -231,7 +236,7 @@ pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &
     let actuals = match relation {
         Some(oid) => {
             let td = tabledesc::table_desc(&*cx, oid)?;
-            insert_query_rows(&mut *cx, plan, &td, None)?.1
+            insert_beside_nested(&mut *cx, plan, &td, &before)?.1
         }
         None => open_plan(plan, cx)?.actuals(),
     };
@@ -326,10 +331,13 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
         // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
         // removed and the new rows written against the current one.
         // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
+        // A user's function reads the old contents while the query runs, so then the rows are spooled too.
         let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
             let rows = spool_query_rows(cx, &plan);
             cx.txn.exchange_pinned_snapshot();
             Some(rows?)
+        } else if plan.deps.functions.iter().any(|f| cx.se.env.snapshot().function(*f).is_some()) {
+            Some(spool_query_rows(cx, &plan)?)
         } else {
             None
         };
@@ -480,6 +488,42 @@ fn insert_query_rows(
     let mut stream = open_plan(plan, &mut *cx)?;
     let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
     Ok((inserted, stream.actuals()))
+}
+
+fn calls_volatile_function(cx: &ExecContext, plan: &Plan) -> bool {
+    let snapshot = cx.se.env.snapshot();
+    plan.deps.functions.iter().any(|f| snapshot.function(*f).is_some_and(|f| f.volatility == FuncVolatility::Volatile))
+}
+
+/// [`insert_query_rows`] into a relation this command has just made. The query keeps reading the catalog
+/// `before` it, while a command run by one of its volatile functions sees the relation and the rows so far: each
+/// row is inserted before the next one is computed (PG: the `DestIntoRel` receiver).
+fn insert_beside_nested(
+    cx: &mut ExecContext,
+    plan: &Plan,
+    td: &TableDesc,
+    before: &CatalogSnapshot,
+) -> Result<(u64, Option<Vec<NodeActual>>)> {
+    if !calls_volatile_function(cx, plan) {
+        return insert_query_rows(cx, plan, td, None);
+    }
+    let after = cx.se.env.snapshot().clone();
+    let behind = std::mem::replace(&mut cx.stmt.catalog_behind, true);
+    cx.stmt.followed_catalog = Some(after.clone());
+    let _in_use = crate::in_use::InUse::new(cx.se.services.session_key(), vec![td.oid]);
+    cx.se.env = cx.se.env.with_snapshot(before.clone());
+    let result = open_plan(plan, &mut *cx).and_then(|mut stream| {
+        let inserted = insert_batches(cx, td, None, |cx| {
+            cx.se.env = cx.se.env.with_snapshot(before.clone());
+            let rows = stream.fetch(cx, Some(1));
+            cx.se.env = cx.se.env.with_snapshot(after.clone());
+            rows
+        })?;
+        Ok((inserted, stream.actuals()))
+    });
+    cx.se.env = cx.se.env.with_snapshot(after);
+    cx.stmt.catalog_behind = behind;
+    result
 }
 
 /// Every output row of `plan`, spooled.
