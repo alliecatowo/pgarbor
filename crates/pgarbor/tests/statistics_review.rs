@@ -385,8 +385,12 @@ fn only_named_relations_are_reported_as_locked_or_dropped() {
                 assert!(std::time::Instant::now() < end, "{sql} never waited");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            execute(&mut owner, "DROP TABLE p2; COMMIT");
-            waiting.join().unwrap()
+            // The locks go whatever the DROP did: the waiting session cannot finish while `owner` holds them.
+            let dropped = owner.simple_query("DROP TABLE p2").map(drop).map_err(|e| format!("{e:?}"));
+            let _ = owner.simple_query("COMMIT");
+            let said = waiting.join().unwrap();
+            dropped.unwrap_or_else(|e| panic!("DROP TABLE p2: {e}"));
+            said
         });
         assert_eq!(said, Vec::from_iter(expected), "{sql}");
     }

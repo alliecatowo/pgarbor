@@ -3176,16 +3176,16 @@ pub const NO_ARGUMENTS_TYPE: &str = "pgarbor no arguments";
 /// `GRANT | REVOKE ... ON FUNCTION | PROCEDURE | ROUTINE f([argmode] [argname] type, ...)`: only the
 /// types of the input arguments identify a routine (gram.y `function_with_argtypes`), and sqlparser
 /// reads nothing but types, so modes, names and OUT arguments are removed.
-fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
+fn grant_signature_types(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     }
     let Some(on) = (1..sig.len()).find(|&k| {
         word(k).as_deref() == Some("ON") && matches!(word(k + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE"))
     }) else {
-        return toks.to_vec();
+        return Ok(toks.to_vec());
     };
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len());
     let mut copied = 0;
@@ -3196,41 +3196,38 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(close) = closing_paren(toks, sig[k]) else { break };
+        let next = sig.partition_point(|&i| i <= close);
+        let list = &toks[sig[k] + 1..close];
         // An empty entry in a list (`f(, int)`) is a syntax error: leave the text as written.
-        if has_empty_entry(&toks[sig[k] + 1..close]) {
-            k = sig.partition_point(|&i| i <= close);
+        if has_empty_entry(list) {
+            k = next;
             continue;
         }
+        let kept = match signature_types(list, sig[k] + 1) {
+            Ok(kept) => kept,
+            Err(at) => {
+                let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+                return Err(match src.char_pos(toks[at].span.start) {
+                    Some(pos) => err.with_position(pos),
+                    None => err,
+                });
+            }
+        };
         out.extend_from_slice(&toks[copied..=sig[k]]);
-        let mut kept = 0;
-        let mut depth = 0usize;
-        let mut start = sig[k] + 1;
-        for i in sig[k] + 1..=close {
-            match toks[i].token {
-                Token::LParen | Token::LBracket => depth += 1,
-                Token::RParen | Token::RBracket if i < close => depth = depth.saturating_sub(1),
-                _ => {}
+        for (n, arg) in kept.iter().enumerate() {
+            if n > 0 {
+                out.push(TokenWithSpan::new(Token::Comma, toks[close].span));
             }
-            if i < close && !(depth == 0 && toks[i].token == Token::Comma) {
-                continue;
-            }
-            if let Some(arg) = signature_type(&toks[start..i]) {
-                if kept > 0 {
-                    out.push(TokenWithSpan::new(Token::Comma, toks[start].span));
-                }
-                out.extend_from_slice(arg);
-                kept += 1;
-            }
-            start = i + 1;
+            out.extend_from_slice(arg);
         }
-        if kept == 0 {
+        if kept.is_empty() {
             out.push(TokenWithSpan::new(Token::make_word(NO_ARGUMENTS_TYPE, Some('"')), toks[close].span));
         }
         copied = close;
-        k = sig.partition_point(|&i| i <= close);
+        k = next;
     }
     out.extend_from_slice(&toks[copied..]);
-    out
+    Ok(out)
 }
 
 /// True when a comma-delimited argument list has an empty entry and more than one entry. `f()` has
@@ -3260,8 +3257,49 @@ fn has_empty_entry(list: &[TokenWithSpan]) -> bool {
     entries > 1 && any_empty
 }
 
-/// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
-fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
+/// The input argument types of a routine signature list, in order. `base` is the index of the list's
+/// first token; Err holds the index of the token where PostgreSQL reports the syntax error. An all-blank
+/// list is `f()`, which has no types.
+fn signature_types(list: &[TokenWithSpan], base: usize) -> std::result::Result<Vec<&[TokenWithSpan]>, usize> {
+    if list.iter().all(|t| matches!(t.token, Token::Whitespace(_))) {
+        return Ok(Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    for i in 0..=list.len() {
+        let end = i == list.len();
+        if !end {
+            match list[i].token {
+                Token::LParen | Token::LBracket => depth += 1,
+                Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if !(depth == 0 && list[i].token == Token::Comma) {
+                continue;
+            }
+        }
+        match signature_arg(&list[start..i]) {
+            SignatureArg::Out => {}
+            SignatureArg::Input(arg) => kept.push(arg),
+            SignatureArg::Malformed(offset) => return Err(base + start + offset),
+        }
+        start = i + 1;
+    }
+    Ok(kept)
+}
+
+/// One entry of a routine signature: an OUT argument, an input argument's type, or a malformed entry
+/// (the offset of the token where PostgreSQL reports the error).
+enum SignatureArg<'a> {
+    Out,
+    Input(&'a [TokenWithSpan]),
+    Malformed(usize),
+}
+
+/// The type tokens of one argument of a routine signature; a malformed entry has a mode or name with no type.
+fn signature_arg(mut arg: &[TokenWithSpan]) -> SignatureArg<'_> {
+    let total = arg.len();
     fn skip_space(mut t: &[TokenWithSpan]) -> &[TokenWithSpan] {
         while t.first().is_some_and(|t| matches!(t.token, Token::Whitespace(_))) {
             t = &t[1..];
@@ -3277,17 +3315,23 @@ fn signature_type(mut arg: &[TokenWithSpan]) -> Option<&[TokenWithSpan]> {
     let mut named = false;
     loop {
         arg = skip_space(arg);
-        let first = arg.first()?;
+        // A mode or name with no type ends at the separator after it, which is where PostgreSQL stops.
+        let Some(first) = arg.first() else { return SignatureArg::Malformed(total) };
         match bare_word(&first.token).as_deref() {
             Some("OUT") => out = true,
             Some("IN" | "INOUT" | "VARIADIC") => {}
-            // A second word that is not part of the type makes the first the argument's name.
-            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => named = true,
+            // A second word that is not part of the type makes the first the argument's name, which must be an identifier.
+            _ if !named && !is_type(arg) && skip_space(&arg[1..]).first().is_some() => {
+                if !matches!(first.token, Token::Word(_)) {
+                    return SignatureArg::Malformed(total - arg.len());
+                }
+                named = true;
+            }
             _ => break,
         }
         arg = &arg[1..];
     }
-    (!out).then_some(arg)
+    if out { SignatureArg::Out } else { SignatureArg::Input(arg) }
 }
 
 /// Joins schema and name in the one identifier sqlparser allows after `CREATE DOMAIN ... COLLATE`.
@@ -3382,34 +3426,81 @@ fn all_column_privileges(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 
 /// `GRANT|REVOKE .. ON FUNCTION|PROCEDURE|ROUTINE f(..), g(..) ..`: the token ranges of the routines after the
 /// first, each with the comma before it. sqlparser knows only one.
-fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
+fn further_routines(toks: &[TokenWithSpan]) -> std::result::Result<Vec<std::ops::Range<usize>>, usize> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let mut found = Vec::new();
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
-        return found;
+        return Ok(found);
     }
-    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return found };
-    if !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
-        return found;
+    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return Ok(found) };
+    // `ON routine.t` and `ON function, u` name tables: the keyword is an object kind only before a name.
+    let name_follows = sig.get(on + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_)));
+    if !name_follows || !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
+        return Ok(found);
     }
     let mut depth = 0usize;
-    let mut comma = None;
-    for &i in sig.iter().skip(on + 2) {
+    // The comma that opens the routine being scanned, and the `sig` position just after it.
+    let mut open: Option<(usize, usize)> = None;
+    for k in on + 2..sig.len() {
+        let i = sig[k];
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
-                found.extend(comma.replace(i).map(|from| from..i));
+                if let Some((from, start)) = open.replace((i, k + 1)) {
+                    found.push(routine_range(toks, from, &sig[start..=k])?);
+                }
             }
             t if depth == 0 && matches!(bare_word(t).as_deref(), Some("TO" | "FROM")) => {
-                found.extend(comma.map(|from| from..i));
-                return found;
+                if let Some((from, start)) = open {
+                    found.push(routine_range(toks, from, &sig[start..=k])?);
+                }
+                return Ok(found);
             }
             _ => {}
         }
     }
-    Vec::new()
+    Ok(Vec::new())
+}
+
+/// One later routine of a GRANT/REVOKE list, from the comma before it (`from`) to the token that ends it
+/// (`seg`'s last entry: the next comma, TO or FROM). Its name must be `ColId ( . ColId )*` with an optional
+/// argument list, as PostgreSQL's `function_with_argtypes` takes it. `Err` is the first token that is not.
+fn routine_range(toks: &[TokenWithSpan], from: usize, seg: &[usize]) -> std::result::Result<std::ops::Range<usize>, usize> {
+    let end = seg.len() - 1;
+    let tok = |p: usize| &toks[seg[p]].token;
+    let mut p = 0;
+    loop {
+        if p >= end || !matches!(tok(p), Token::Word(_)) {
+            return Err(seg[p]);
+        }
+        p += 1;
+        if p < end && matches!(tok(p), Token::Period) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    if p < end && matches!(tok(p), Token::LParen) {
+        let mut depth = 0usize;
+        let close = (p..end).find(|&q| {
+            match tok(q) {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        });
+        match close {
+            Some(q) => p = q + 1,
+            None => return Err(seg[end]),
+        }
+    }
+    if p < end {
+        return Err(seg[p]);
+    }
+    Ok(from..seg[end])
 }
 
 /// The routines after the first that a GRANT/REVOKE statement names, each as a GRANT of its own for the
@@ -3417,7 +3508,7 @@ fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
 pub fn grant_further_routines(text: &str) -> Vec<String> {
     let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
     let entry = |range: std::ops::Range<usize>| toks[range].iter().skip(1).map(|t| t.token.to_string()).collect::<String>();
-    further_routines(&toks).into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
+    further_routines(&toks).unwrap_or_default().into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
 }
 
 /// `SET LOCAL|SESSION SESSION AUTHORIZATION ..` (gram.y `SET set_scope SESSION AUTHORIZATION`): sqlparser
@@ -4118,7 +4209,15 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut repl: Vec<(usize, usize, &'static str, usize)> = Vec::new();
     let mut inserts: Vec<(usize, &'static str, usize)> = Vec::new(); // (after token idx, marker, position)
     let mut depth = 0usize;
-    let mut k = 3;
+    // The name and the base type are no qualifiers, whatever unreserved words they are.
+    let after_name = |mut k: usize| {
+        while sig.get(k + 1).is_some_and(|&i| toks[i].token == Token::Period) {
+            k += 2;
+        }
+        k + 1
+    };
+    let name_end = after_name(2);
+    let mut k = after_name(if word(name_end).as_deref() == Some("AS") { name_end + 1 } else { name_end });
     let mut seen_default = false;
     // The first token of the last CHECK constraint, its CONSTRAINT name included.
     let mut check_start: Option<usize> = None;
@@ -4542,7 +4641,7 @@ fn mark_variadic_args(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<Tok
     Ok(out)
 }
 
-/// The comma or closing parenthesis that ends the argument at `from`.
+/// The comma, closing parenthesis or `ORDER BY` that ends the argument at `from`.
 fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
     let mut depth = 0usize;
     for (i, t) in toks.iter().enumerate().skip(from) {
@@ -4551,6 +4650,13 @@ fn argument_end(toks: &[TokenWithSpan], from: usize) -> Option<usize> {
             Token::RParen | Token::Comma if depth == 0 => return Some(i),
             Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
             Token::SemiColon => return None,
+            // The sort keys are not arguments. After a dot the word names a column instead.
+            _ if depth == 0
+                && bare_word(&t.token).as_deref() == Some("ORDER")
+                && next_significant(toks, i + 1).is_some_and(|n| bare_word(&toks[n].token).as_deref() == Some("BY")) =>
+            {
+                return Some(i);
+            }
             _ => {}
         }
     }
@@ -5325,6 +5431,10 @@ fn misplaced_key_enforced(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()>
             Some("PRIMARY") if word(k + 1).as_deref() == Some("KEY") => k + 2,
             _ => continue,
         };
+        // `t.unique enforced` is a column and its alias.
+        if k > 0 && (matches!(toks[sig[k - 1]].token, Token::Period) || word(k - 1).as_deref() == Some("AS")) {
+            continue;
+        }
         let (what, at) = match word(key_end).as_deref() {
             Some("ENFORCED") => ("ENFORCED", key_end),
             Some("NOT") if word(key_end + 1).as_deref() == Some("ENFORCED") => ("NOT ENFORCED", key_end),
@@ -5353,8 +5463,16 @@ fn not_valid_last(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     // Each (start, end) pair in significant tokens: `NOT VALID` at start, the action's end token at end.
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut k = 0;
+    // Constraint attributes stand outside every parenthesis; `NOT valid` inside one is an expression.
+    let mut level = 0i32;
     while k + 2 < sig.len() {
-        if word(k).as_deref() == Some("NOT") && word(k + 1).as_deref() == Some("VALID") && attribute_after(k + 2) {
+        match toks[sig[k]].token {
+            Token::LParen => level += 1,
+            Token::RParen => level -= 1,
+            _ => {}
+        }
+        let not_valid = word(k).as_deref() == Some("NOT") && word(k + 1).as_deref() == Some("VALID");
+        if level == 0 && not_valid && attribute_after(k + 2) {
             let mut depth = 0i32;
             let mut end = k + 2;
             while end < sig.len() {
@@ -6431,7 +6549,9 @@ fn strip_merge_target_star(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 fn parenthesize_merge_join(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut i = 0;
     while i < toks.len() {
-        let merge = bare_word(&toks[i].token).as_deref() == Some("MERGE");
+        // `merge` is also a column name: only `MERGE INTO` starts the statement.
+        let merge = bare_word(&toks[i].token).as_deref() == Some("MERGE")
+            && next_significant(&toks, i + 1).is_some_and(|k| bare_word(&toks[k].token).as_deref() == Some("INTO"));
         i += 1;
         if !merge {
             continue;
@@ -6444,6 +6564,8 @@ fn parenthesize_merge_join(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 Token::SemiColon if depth == 0 => break,
                 _ if depth == 0 => match bare_word(&t.token).as_deref() {
                     Some("USING") if using.is_none() => using = Some(k),
+                    // `SELECT merge INTO t FROM ...`: the statement's own USING comes before any FROM.
+                    Some("FROM") if using.is_none() => break,
                     Some("JOIN") if using.is_some() => joined = true,
                     Some("ON") if using.is_some() => on = Some(k),
                     // The first WHEN after the condition; one in the condition is inside a CASE.
@@ -9043,7 +9165,7 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
     let toks = substring_similar_args(&toks);
     let toks = crate::parser_from_expr::mark(&toks);
     let toks = crate::parser_xml::rewrite(&toks, src)?.unwrap_or(toks);
-    let toks = grant_signature_types(&toks);
+    let toks = grant_signature_types(&toks, src)?;
     let toks = mark_variadic_args(&toks, src)?;
     let toks = mark_between_symmetric(&toks);
     let toks = trim_list_forms(&toks);
@@ -9096,7 +9218,14 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let mut toks = toks;
-    for range in further_routines(&toks).into_iter().rev() {
+    let further = further_routines(&toks).map_err(|at| {
+        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+        match src.char_pos(toks[at].span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        }
+    })?;
+    for range in further.into_iter().rev() {
         toks.drain(range);
     }
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
@@ -10230,6 +10359,29 @@ mod tests {
     }
 
     #[test]
+    fn tables_named_like_routine_keywords_keep_every_target() {
+        // PG gram.y: `routine`, `function` and `procedure` are unreserved; before `.` or `,` they name a table.
+        assert!(parse_one("GRANT SELECT ON routine.t, public.u TO r").is_ok());
+        assert!(grant_further_routines("GRANT SELECT ON routine.t, public.u TO r").is_empty());
+        assert!(grant_further_routines("REVOKE SELECT ON function, public.u FROM r").is_empty());
+        assert!(grant_further_routines("GRANT SELECT ON procedure TO r").is_empty());
+        assert_eq!(grant_further_routines("GRANT EXECUTE ON ROUTINE routine.f(), public.g TO r").len(), 1);
+    }
+
+    #[test]
+    fn later_routine_names_are_syntax_checked_before_they_are_removed() {
+        // PG gram.y `function_with_argtypes`: each later routine is `func_name [ ( args ) ]`; the error names the
+        // first token that is not part of it, at its position.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message, e.position));
+        let syntax = |at: &str, pos: u32| Some(("42601".to_string(), format!("syntax error at or near \"{at}\""), Some(pos)));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), 42 TO PUBLIC"), syntax("42", 32));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), g x TO r"), syntax("x", 34));
+        assert_eq!(err("GRANT EXECUTE ON ROUTINE f(), g. TO r"), syntax("TO", 34));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), TO r"), syntax("TO", 32));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(), \"public\".g(int), h TO r").is_ok());
+    }
+
+    #[test]
     fn empty_routine_signature_entry_is_a_syntax_error() {
         // PG gram.y: `func_args` takes no empty entries; only `f()` names a routine with no arguments.
         let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
@@ -10238,6 +10390,22 @@ mod tests {
         assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
         assert!(parse_one("GRANT EXECUTE ON FUNCTION f() TO r").is_ok());
         assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT x int, int) TO r").is_ok());
+    }
+
+    #[test]
+    fn malformed_routine_signature_entry_is_not_the_empty_signature() {
+        // PostgreSQL 18.6: `f(IN)` and `f(OUT)` are syntax errors at ")"; `f(1 int)` at "1". `f(OUT int)` is `f()`.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(IN) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(OUT) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(1 int) TO r"), syntax("1"));
+        assert_eq!(err("REVOKE EXECUTE ON FUNCTION f(IN) FROM r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(IN, int) TO r"), syntax(","));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int, OUT) TO r"), syntax(")"));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int, 2 text) TO r"), syntax("2"));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT int) TO r").is_ok());
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(IN int) TO r").is_ok());
     }
 
     #[test]

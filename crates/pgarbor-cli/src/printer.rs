@@ -177,19 +177,23 @@ fn lines_of(value: &str) -> Vec<String> {
         .split('\n')
         .map(|line| {
             let mut shown = String::with_capacity(line.len());
+            // The display width of `shown`, kept as it grows, so that a tab costs its own spaces only.
+            let mut width = 0;
             for c in line.chars() {
-                match c {
-                    '\t' => loop {
-                        shown.push(' ');
-                        if display_width(&shown) % 8 == 0 {
-                            break;
-                        }
-                    },
-                    '\r' => shown.push_str("\\r"),
-                    c if c.is_ascii_control() => shown.push_str(&format!("\\x{:02X}", u32::from(c))),
-                    c if c.is_control() => shown.push_str(&format!("\\u{:04X}", u32::from(c))),
-                    c => shown.push(c),
+                if c == '\t' {
+                    let fill = 8 - width % 8;
+                    shown.extend(std::iter::repeat_n(' ', fill));
+                    width += fill;
+                    continue;
                 }
+                let piece = match c {
+                    '\r' => "\\r".to_owned(),
+                    c if c.is_ascii_control() => format!("\\x{:02X}", u32::from(c)),
+                    c if c.is_control() => format!("\\u{:04X}", u32::from(c)),
+                    c => c.to_string(),
+                };
+                width += display_width(&piece);
+                shown.push_str(&piece);
             }
             shown
         })

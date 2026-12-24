@@ -163,9 +163,12 @@ fn a_bound_query_survives_ddl_of_another_session() {
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
             let waited = !other.is_finished();
-            let out = a.execute("", 0).unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
+            // The Sync releases the portal's locks before anything can fail, so the DDL thread is never left waiting.
+            let out = a.execute("", 0);
+            let synced = a.sync();
+            let out = out.unwrap_or_else(|e| panic!("{ddl}: {e:?}"));
             assert_eq!(out.rows, vec![vec![Some(b"2".to_vec())]], "{ddl}");
-            a.sync().expect("sync");
+            synced.expect("sync");
             assert_eq!(other.join().expect("ddl thread"), Ok(()), "{ddl}");
             assert!(waited, "{ddl} did not wait");
         });

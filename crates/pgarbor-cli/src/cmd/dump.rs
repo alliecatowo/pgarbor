@@ -136,6 +136,9 @@ pub(super) fn text_rows(session: &mut pgarbor::Session, sql: &str) -> CliResult<
 pub(super) fn required(row: &[Option<String>], slot: usize) -> CliResult<&str> {
     row.get(slot).and_then(|v|v.as_deref()).ok_or_else(||CliError::internal("missing dump catalog field"))
 }
+/// The blockers of `build_dump` that stay in force for a data-only dump.
+const DATA_READING_BLOCKERS: [&str; 3] = ["table inheritance or partitioning", "row-level security policies", "large objects"];
+
 /// One refusal naming every blocker (`schema.object (kind)[: reason]`). Stays 0A000 (exit 8).
 fn refuse(blockers: &[String]) -> CliError {
     let plural=if blockers.len()==1 {""} else {"s"};
@@ -532,7 +535,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::conversions(s)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
-    let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
+    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
     if !args.data_only {
         let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));
@@ -563,8 +566,10 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),
         ("SELECT objoid FROM pg_seclabel","security labels"),
     ] {
-        // A data-only dump does not recreate tablespaces, so an unused one does not block it.
-        if args.data_only && what == "tablespaces" {continue;}
+        // A data-only dump writes no schema object, so a schema object does not block it (PG writes these in
+        // SECTION_PRE_DATA or SECTION_POST_DATA, and `--data-only` keeps only SECTION_DATA). Inheritance, row
+        // policies and large objects change which rows or values the dump reads, so they still block it.
+        if args.data_only && !DATA_READING_BLOCKERS.contains(&what) {continue;}
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
@@ -665,12 +670,19 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         let mut ddl_columns=Vec::new();let mut names=Vec::new();let mut identity_always=Vec::new();
         let typed=match required(r,12)? {"0"=>None,of=>Some(text_rows(s,&format!("SELECT format_type({of}::pg_catalog.oid, NULL)"))?.into_iter().next().and_then(|r|r.into_iter().next().flatten())
             .ok_or_else(||CliError::internal("typed table without a type"))?)};
-        // PARTITION OF gives a partition its parent's column order. One that has another is created on its own
-        // and attached.
+        // PARTITION OF gives a partition its parent's column order and generation expressions. One that has
+        // other ones is created on its own and attached.
         let reordered=match partition_of.get(&oid.to_string()) {
             Some((parent,_))=>{
-                let above=text_rows(s,&format!("SELECT attname FROM pg_attribute WHERE attrelid={parent} AND attnum>0 AND NOT attisdropped ORDER BY attnum"))?;
+                let above=text_rows(s,&format!("SELECT a.attname, a.attgenerated, pg_get_expr(d.adbin, d.adrelid) FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid={parent} AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum"))?;
+                // The kind and the expression of a generated column; a plain one has neither.
+                let generation=|row:&[Option<String>],kind:usize,expression:usize|{
+                    let kind=row.get(kind).cloned().flatten().unwrap_or_default();
+                    let expression=if kind.is_empty() {None} else {row.get(expression).cloned().flatten()};
+                    (kind,expression)
+                };
                 above.iter().map(|r|r.first()).ne(columns.iter().map(|c|c.first()))
+                    || above.iter().zip(&columns).any(|(p,c)|generation(p,1,2)!=generation(c,5,3))
             }
             None=>false,
         };
@@ -716,11 +728,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                 }
             }
             let mut identity_ddl=None;
+            // A partition inherits its identity from the parent and has no DDL for it, but its rows still
+            // need OVERRIDING SYSTEM VALUE to be loaded with the saved values.
+            if required(&col,4)?=="a" {identity_always.push(name.clone());}
             if let Some(kind)=identity {
                 let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
                     .ok_or_else(||CliError::internal("identity column without a sequence"))?;
                 identity_ddl=Some((sequence.oid.clone(),format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options)));
-                if kind=="ALWAYS" {identity_always.push(name.clone());}
             }
             if local && required(&col,2)?=="t" {declared_not_null.insert(format!("NOT NULL {}",quote_ident(&name)?));}
             if required(&col,2)?=="t" {
@@ -857,6 +871,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         moves.push_str(&format!("ALTER {keyword} {} SET TABLESPACE {target};\n",qualified_name(required(r,1)?,required(r,2)?)?));
     }}
     let view_defaults=if args.data_only {String::new()} else {view_column_defaults(s,&relations)?};
+    // The operators are created after the tables, so a column expression that uses a user-defined operator cannot
+    // be created before it. The dump refuses that, rather than write a table that the restore rejects.
+    if !args.data_only {for r in text_rows(s,"SELECT n.nspname, c.relname, o.oprname FROM pg_depend d JOIN pg_attrdef a ON a.oid=d.objid JOIN pg_class c ON c.oid=a.adrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_operator o ON o.oid=d.refobjid WHERE d.classid=2604 AND d.refclassid=2617 AND o.oid>=16384 ORDER BY 1, 2, 3")? {
+        blockers.push(format!("{} (table): an expression uses the user-defined operator {}",qualified_name(required(&r,0)?,required(&r,1)?)?,required(&r,2)?));
+    }}
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
@@ -890,8 +909,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         text.push_str(&String::from_utf8(data).map_err(|_|CliError::internal("dump text is not UTF8"))?);
     }
     // Foreign keys go last so forward, self and mutual references find their target unique index. Statistics
-    // follow the views, since one may be on a materialized view that must exist first.
-    if !args.data_only {for ddl in after_rows.into_iter().chain(index_settings).chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
+    // follow the views, since one may be on a materialized view that must exist first. So do the index settings:
+    // a materialized view's indexes are created with it.
+    if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(index_settings).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
     if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     // By name, so that a restored database, which numbers its objects anew, dumps the same text.
@@ -900,7 +920,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         by_name.sort_by(|a,b|a.qualified.cmp(&b.qualified));
         for q in by_name {text.push_str(&sequence_position(s,q)?);}
     }
-    // Large object contents are data; their definitions below name objects that these create.
+    // Large objects are created by the schema, whatever the mode, and their contents are data. The
+    // definitions below name these objects, so a schema-only dump creates them too.
+    text.push_str(&large_creates);
     if !args.schema_only {text.push_str(&large_contents);}
     if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments).chain(super::dump_extras::event_triggers(s)?) {text.push_str(&c);}}
     Ok((text,tables.len(),rows))

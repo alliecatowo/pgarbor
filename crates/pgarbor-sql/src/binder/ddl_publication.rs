@@ -17,7 +17,7 @@ use super::context::{Binder, BoundArg, ExprCtx};
 use super::stored::{bind_relation_expr, store_expr};
 use crate::diag::ExprClause;
 use crate::ext_stmt::PublicationObject;
-use crate::ir::{BoundExpr, ExprKind};
+use crate::ir::{BoundExpr, ExprKind, OpRef};
 
 /// Resolve `objects`. `via_root` is the publication's `publish_via_partition_root` when row filters
 /// are to be bound, and `None` for DROP, which only refuses them.
@@ -225,6 +225,22 @@ fn refused_node(e: &BoundExpr, collation: Oid) -> Option<&'static str> {
         | ExprKind::Collate(_)
         | ExprKind::Xml(_) => {}
         _ => return Some(SIMPLE),
+    }
+    // Every operator the node applies is checked, as PG `check_simple_rowfilter_expr` checks the opno of each
+    // OpExpr, DistinctExpr, NullIfExpr and ScalarArrayOpExpr, and each opno of a RowCompareExpr. These operators
+    // are not operands the walk visits, so the node's own operator refs are checked here.
+    let ops: Vec<&OpRef> = match &e.kind {
+        ExprKind::DistinctFrom(d) => vec![&d.eq],
+        ExprKind::NullIf(n) => vec![&n.eq],
+        ExprKind::ScalarArrayOp(s) => vec![&s.op],
+        ExprKind::RowCompare(r) => r.ops.iter().chain(&r.eq_ops).collect(),
+        _ => Vec::new(),
+    };
+    for op in ops {
+        if user(op.op) {
+            return Some("User-defined operators are not allowed.");
+        }
+        mutable |= op.volatility != Volatility::Immutable;
     }
     if user(e.ty.oid) {
         Some("User-defined types are not allowed.")

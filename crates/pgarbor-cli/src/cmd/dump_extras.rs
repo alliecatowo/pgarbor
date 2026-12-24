@@ -655,7 +655,7 @@ pub(super) fn column_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
 pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relowner, c.relacl IS NOT NULL FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v','m','S') AND (c.relowner <> 10 OR c.relacl IS NOT NULL) ORDER BY c.oid")? {
+    for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relowner, c.relacl IS NOT NULL, EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v','m','S') AND (c.relowner <> 10 OR c.relacl IS NOT NULL) ORDER BY c.oid")? {
         let object = qualified_name(required(&r, 1)?, required(&r, 2)?)?;
         let (kind, grant_kind) = match required(&r, 3)? {
             "r" | "p" => ("TABLE", "TABLE"),
@@ -664,7 +664,10 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
             _ => ("SEQUENCE", "SEQUENCE"),
         };
         let owner = required(&r, 4)?;
-        if owner != OWNER {
+        // A sequence that a column owns (a serial or identity one) takes the owner of its table, and PostgreSQL
+        // refuses to change it alone. The table's own ALTER ... OWNER TO carries it.
+        let owned_sequence = kind == "SEQUENCE" && required(&r, 6)? == "t";
+        if owner != OWNER && !owned_sequence {
             let name = roles.get(owner).ok_or_else(|| CliError::internal("relation names a missing owner"))?;
             statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
         }
@@ -816,12 +819,12 @@ pub(super) fn schema_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
     Ok(statements)
 }
 
-/// `ALTER ... OWNER TO` and the privileges of the functions and procedures whose owner is not the
-/// bootstrap superuser or whose ACL is set.
+/// `ALTER ... OWNER TO` and the privileges of the functions, procedures and aggregates whose owner is
+/// not the bootstrap superuser or whose ACL is set. An aggregate is granted on as a function is.
 pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl IS NOT NULL, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p') AND (p.proowner <> 10 OR p.proacl IS NOT NULL) ORDER BY p.oid")? {
+    for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl IS NOT NULL, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p','a') AND (p.proowner <> 10 OR p.proacl IS NOT NULL) ORDER BY p.oid")? {
         let object = format!("{}({})", qualified_name(required(&r, 1)?, required(&r, 2)?)?, required(&r, 6)?);
         let kind = if required(&r, 3)? == "p" { "PROCEDURE" } else { "FUNCTION" };
         let owner = required(&r, 4)?;
@@ -837,15 +840,16 @@ pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<St
     Ok(statements)
 }
 
-/// The large objects: their contents as `lo_create` and `lo_put` (for the data), and their owner,
-/// comment and privileges (for the definitions). The contents come first in the returned pair.
-pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, Vec<String>)> {
+/// The large objects: their `lo_create` (the schema, which the definitions name), their contents as `lo_put`
+/// (the data), and their owner, comment and privileges (the definitions).
+pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<(String, String, Vec<String>)> {
     let roles = role_names(s)?;
+    let mut creates = String::new();
     let mut contents = String::new();
     let mut definitions = Vec::new();
     for r in text_rows(s, "SELECT m.oid, m.lomowner FROM pg_largeobject_metadata m ORDER BY m.oid")? {
         let oid = required(&r, 0)?;
-        contents.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
+        creates.push_str(&format!("SELECT pg_catalog.lo_create({oid});\n"));
         if let Some(hex) = text_rows(s, &format!("SELECT encode(lo_get({oid}), 'hex')"))?.first().and_then(|row| row.first()).and_then(|v| v.as_deref()).filter(|h| !h.is_empty()) {
             contents.push_str(&format!("SELECT pg_catalog.lo_put({oid}, 0, {});\n", quote_literal(&format!("\\x{hex}"))?));
         }
@@ -863,7 +867,7 @@ pub(super) fn large_objects(s: &mut pgarbor::Session, blockers: &mut Vec<String>
             definitions.extend(acl_statements(s, &roles, &source, &object, owner, "LARGE OBJECT", "large object", blockers)?);
         }
     }
-    Ok((contents, definitions))
+    Ok((creates, contents, definitions))
 }
 
 /// What an index is told after it is made: that its table is clustered on it, and the statistics targets of its

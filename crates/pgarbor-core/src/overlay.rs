@@ -236,6 +236,11 @@ impl Overlay {
         self.put(key, value)
     }
 
+    /// Whether a commit leaves `key` out ([`Overlay::put_private`]).
+    pub(crate) fn is_private(&self, key: &[u8]) -> bool {
+        self.private.contains(key)
+    }
+
     /// The entries a commit applies.
     pub fn committed_entries(&self) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
         let mut map = self.map.clone();

@@ -99,9 +99,15 @@ fn run_pager(lines: &[String]) -> bool {
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "less -FRSX".to_string());
+    run_pager_command(&command, lines)
+}
+
+/// Runs `command` through `sh` with `lines` on its input. False when the shell could not find the command:
+/// then nothing was shown, and the caller prints the lines itself.
+fn run_pager_command(command: &str, lines: &[String]) -> bool {
     // Ctrl-C belongs to the pager while it runs; the shell must outlive it, as psql does.
     let _interrupt = crate::signals::guard_interrupt().ok();
-    let Ok(mut child) = Command::new("sh").arg("-c").arg(&command).stdin(Stdio::piped()).spawn() else {
+    let Ok(mut child) = Command::new("sh").arg("-c").arg(command).stdin(Stdio::piped()).spawn() else {
         return false;
     };
     if let Some(mut stdin) = child.stdin.take() {
@@ -111,8 +117,8 @@ fn run_pager(lines: &[String]) -> bool {
             }
         }
     }
-    let _ = child.wait();
-    true
+    // `sh` exits with 127 for a command it does not find; a pager that the user quits exits otherwise.
+    !matches!(child.wait(), Ok(status) if status.code() == Some(127))
 }
 
 /// Expanded mode name for messages (psql wording).
@@ -146,5 +152,17 @@ mod tests {
     fn expanded_messages_follow_psql() {
         assert_eq!(expanded_message(Expanded::Auto), "Expanded display is used automatically.");
         assert_eq!(expanded_message(Expanded::Off), "Expanded display is off.");
+    }
+
+    #[test]
+    fn a_pager_that_is_not_installed_leaves_the_result_to_the_caller() {
+        // sh exits with 127 for a command it cannot find; the lines then are not shown by any pager.
+        assert!(!run_pager_command("pgarbor-no-such-pager --missing", &["1 row".to_string()]));
+    }
+
+    #[test]
+    fn a_pager_that_runs_takes_the_result_even_when_the_user_quits_it() {
+        assert!(run_pager_command("cat > /dev/null", &["1 row".to_string()]));
+        assert!(run_pager_command("exit 1", &["1 row".to_string()]));
     }
 }

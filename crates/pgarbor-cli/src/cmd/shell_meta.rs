@@ -744,8 +744,9 @@ pub fn interpolate(text: &str, variables: &BTreeMap<String, String>) -> String {
         let next = chars.get(at + 1).copied();
         let end = match (c, next) {
             ('\'' | '"', _) => Some(find_closing(&chars, at + 1, c)),
+            ('e' | 'E', Some('\'')) if at == 0 || !is_word(chars[at - 1]) => Some(escape_string_end(&chars, at + 1)),
             ('-', Some('-')) => Some(chars[at..].iter().position(|&ch| ch == '\n').map_or(chars.len(), |p| at + p)),
-            ('/', Some('*')) => Some(find_text(&chars, at + 2, "*/").map_or(chars.len(), |p| p + 2)),
+            ('/', Some('*')) => Some(block_comment_end(&chars, at)),
             ('$', _) => dollar_quote_end(&chars, at),
             (':', Some(':')) => {
                 out.push_str("::");
@@ -781,15 +782,54 @@ fn find_closing(chars: &[char], from: usize, quote: char) -> usize {
     chars[from..].iter().position(|&ch| ch == quote).map_or(chars.len(), |p| from + p + 1)
 }
 
+fn is_word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
 /// Index of the first occurrence of `needle` at or after `from`.
 fn find_text(chars: &[char], from: usize, needle: &str) -> Option<usize> {
     let needle: Vec<char> = needle.chars().collect();
     (from..chars.len()).find(|&i| chars[i..].starts_with(&needle))
 }
 
+/// The index just past the escape string (`E'...'`) whose opening quote is at `quote`: a backslash takes the
+/// next character with it, so `E'it\'s'` does not close at the escaped quote.
+fn escape_string_end(chars: &[char], quote: usize) -> usize {
+    let mut i = quote + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '\'' if chars.get(i + 1) == Some(&'\'') => i += 2,
+            '\'' => return i + 1,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The index just past the block comment that opens at `at`. Block comments nest, as in PostgreSQL.
+fn block_comment_end(chars: &[char], at: usize) -> usize {
+    let mut depth = 0usize;
+    let mut i = at;
+    while i < chars.len() {
+        if chars[i..].starts_with(&['/', '*']) {
+            depth += 1;
+            i += 2;
+        } else if chars[i..].starts_with(&['*', '/']) {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return i;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    chars.len()
+}
+
 /// If a dollar quote (`$$` or `$tag$`) opens at `at`, the index just past its closing delimiter.
 fn dollar_quote_end(chars: &[char], at: usize) -> Option<usize> {
-    let is_word = |ch: char| ch.is_alphanumeric() || ch == '_';
     if at > 0 && is_word(chars[at - 1]) {
         return None;
     }
@@ -974,5 +1014,22 @@ mod tests {
         assert_eq!(closest("dtt", &all_names()).as_deref(), Some("dt"));
         assert_eq!(closest("conninfo", &all_names()), None);
         assert_eq!(closest("qq", &all_names()).as_deref(), Some("q"));
+    }
+}
+
+#[cfg(test)]
+mod interpolation_tests {
+    use super::interpolate;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn an_escape_string_and_a_nested_comment_keep_their_variables_as_psql_does() {
+        // PostgreSQL 18.6, psql with \set v 1: the backslash-quote does not close E'...', and the comment
+        // nests, so :v is substituted only after the comment has closed.
+        let vars = BTreeMap::from([("v".to_owned(), "1".to_owned())]);
+        assert_eq!(interpolate("SELECT E'it\\'s :v' AS s, :v AS n", &vars), "SELECT E'it\\'s :v' AS s, 1 AS n");
+        assert_eq!(interpolate("/* outer /* inner */ :v */ SELECT :v", &vars), "/* outer /* inner */ :v */ SELECT 1");
+        // A name that ends in e is an identifier, so the quote after it is a standard string.
+        assert_eq!(interpolate("SELECT ne':v', :v", &vars), "SELECT ne':v', 1");
     }
 }

@@ -556,7 +556,22 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
 
 /// The type and collation of each key item, which the order of bounds and rows depends on.
 pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<(TypeId, Oid)> {
-    key_items(env, rel).iter().map(|item| (item.ty, item.collation)).collect()
+    key_items(env, rel).iter().map(|item| (item.ty, placement_collation(env, rel, item.collation))).collect()
+}
+
+/// Whether `rel` is a table of an older build whose rows are not where a collation of its key orders them.
+pub fn keeps_byte_order(env: &CatalogEnv, rel: &Relation) -> bool {
+    key_items(env, rel).iter().any(|item| placement_collation(env, rel, item.collation) != item.collation)
+}
+
+/// The collation that decides where the rows of `rel` go: the key's own `collation`, except in a table of an
+/// older build, whose rows were placed in byte order. Those keep it (`C`) where the collation is an ICU one,
+/// since rows are not moved.
+pub fn placement_collation(env: &CatalogEnv, rel: &Relation, collation: Oid) -> Oid {
+    match &rel.partition_key {
+        Some(key) if !key.placed_by_collation && env.is_icu_collation(collation) => oids::C_COLLATION,
+        _ => collation,
+    }
 }
 
 /// Display names of the key items (column names; expression text for expressions).
@@ -806,7 +821,9 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
     let bound = PartitionBound::parse(text)?;
     let mut exprs = key.exprs.iter();
     let mut keys = Vec::new();
-    for (attnum, item) in key.columns.iter().zip(key_items(env, prel)) {
+    for (attnum, mut item) in key.columns.iter().zip(key_items(env, prel)) {
+        // The constraint says where the rows are: of an older table, in byte order.
+        item.collation = placement_collation(env, prel, item.collation);
         let name = match prel.column(*attnum) {
             Some(column) => quote_identifier(&column.name)?,
             None => {

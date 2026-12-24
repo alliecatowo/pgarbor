@@ -201,6 +201,11 @@ impl Session {
             None => snap,
         };
 
+        let snapshot_xids = then.as_ref().and_then(|_| self.txn.as_ref()).map(|t| {
+            let xids = t.xid_snapshot();
+            (xids.xmax, xids.running)
+        });
+
         // Until the transaction writes, its view of the catalog is the committed one.
         let committed = if self.txn.as_ref().is_some_and(|t| t.has_written()) {
             self.committed_catalog()?
@@ -238,6 +243,7 @@ impl Session {
                     .with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings)
                     .with_committed(Some(committed))
                     .with_transaction_catalog(then, changed)
+                    .with_snapshot_xids(snapshot_xids)
                     .with_indexed_later(indexed_later)
                     .with_shown_catalog(shown)
                     .with_branch_catalogs(catalogs);
@@ -247,7 +253,7 @@ impl Session {
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }

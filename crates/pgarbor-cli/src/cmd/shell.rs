@@ -304,7 +304,26 @@ pub(crate) enum Flow {
 
 /// Runs a script (a file, `\i` or piped input) line by line as psql reads it. `file` names the
 /// script in messages.
+/// Runs the lines of one input, a script or a file that `\i` includes. As in psql, each input has its own
+/// conditional stack: an `\if` that the input leaves open does not reach the input that included it, and
+/// an open one at the end of the input is an error.
 pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str, file: Option<&str>) -> CliResult<Flow> {
+    let outer = std::mem::take(&mut settings.conditionals);
+    let result = run_input(ctx, session, settings, branch, text, file);
+    let open = std::mem::replace(&mut settings.conditionals, outer);
+    let flow = result?;
+    if flow != Flow::Quit && !open.is_empty() {
+        let at = match file {
+            Some(file) => format!("psql:{file}:{}: ", text.lines().count()),
+            None => "psql: ".to_owned(),
+        };
+        let _ = writeln!(ctx.err, "{at}error: reached EOF without finding closing \\endif(s)");
+        return Ok(if stops_on_error(settings) { Flow::Stop } else { Flow::Done });
+    }
+    Ok(flow)
+}
+
+fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str, file: Option<&str>) -> CliResult<Flow> {
     let mut splitter = ScriptSplitter::new();
     let outer = std::mem::take(&mut ctx.at);
     let mut lines = text.split_inclusive('\n');
@@ -383,10 +402,6 @@ fn run_script_in(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
-    if flow == Flow::Done && !settings.conditionals.is_empty() {
-        let _ = writeln!(ctx.err, "\\if: no matching \\endif");
-        if stops_on_error(settings) { return Exit(3); }
-    }
     if flow == Flow::Stop { Exit(3) } else { Exit::OK }
 }
 

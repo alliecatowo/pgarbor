@@ -23,26 +23,6 @@ fn dump_writes_collations_comments_and_policies_for_a_reload() {
     }
 }
 
-/// The rights and comments a reload needs: a column privilege, a default privilege, and comments on
-/// a function, a constraint and a enum type. The lines are what PostgreSQL 18.6 writes for them.
-#[test]
-fn dump_writes_column_rights_default_rights_and_comments() {
-    let c=Cli::new(); c.init();
-    json_ok(c.sql("main","CREATE ROLE s2r; CREATE TABLE t(a int, b int, CONSTRAINT t_pos CHECK (a > 0)); GRANT SELECT(a) ON t TO s2r; CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1'; COMMENT ON FUNCTION f(int) IS 'fn'; COMMENT ON CONSTRAINT t_pos ON t IS 'ck'; CREATE TYPE e AS ENUM ('x'); COMMENT ON TYPE e IS 'en'; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO s2r;"));
-    let dump=c.dir.path().join("dump.sql");
-    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
-    let text=std::fs::read_to_string(&dump).unwrap();
-    for line in [
-        "GRANT SELECT(a) ON TABLE public.t TO s2r;",
-        "COMMENT ON FUNCTION public.f(integer) IS 'fn';",
-        "COMMENT ON CONSTRAINT t_pos ON public.t IS 'ck';",
-        "COMMENT ON TYPE public.e IS 'en';",
-        "GRANT SELECT ON TABLES TO s2r;",
-    ] {
-        assert!(text.contains(line), "missing `{line}` in:\n{text}");
-    }
-}
-
 /// Dumps what `setup` makes, loads the dump into a new file, and asks both the same questions.
 fn reloads_alike(setup: &str, questions: &[&str]) {
     let c=Cli::new(); c.init();
@@ -101,6 +81,132 @@ fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
     );
 }
 
+#[test]
+fn a_reload_keeps_the_privileges_of_an_aggregate() {
+    // PostgreSQL 18.6: the revoked EXECUTE leaves proacl as {postgres=X/postgres}, and an aggregate's ACL is
+    // read like a function's.
+    reloads_alike(
+        "CREATE FUNCTION sf(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'; \
+         CREATE AGGREGATE agg(int) (SFUNC = sf, STYPE = int, INITCOND = '0'); \
+         REVOKE EXECUTE ON FUNCTION agg(int) FROM PUBLIC",
+        &["SELECT proname, proacl::text FROM pg_proc WHERE proname IN ('agg', 'sf') ORDER BY 1"],
+    );
+}
+
+#[test]
+fn a_reload_keeps_the_generation_expression_of_a_partition() {
+    // PostgreSQL 18.6: a partition may have its own generation expression; the row inserted through the
+    // parent is stored as (2, 6) in the partition, where the parent's expression would give 4.
+    reloads_alike(
+        "CREATE TABLE gp(a int, g int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a); \
+         CREATE TABLE gc(a int, g int GENERATED ALWAYS AS (a * 3) STORED); \
+         ALTER TABLE gp ATTACH PARTITION gc FOR VALUES FROM (0) TO (10); \
+         INSERT INTO gp VALUES (2)",
+        &[
+            "SELECT tableoid::regclass::text, a, g FROM gp ORDER BY 1, 2",
+            "SELECT adrelid::regclass::text, pg_get_expr(adbin, adrelid) FROM pg_attrdef ORDER BY 1, 2",
+        ],
+    );
+}
+
+#[test]
+fn a_schema_only_dump_creates_the_large_object_its_comment_names() {
+    // PostgreSQL 18.6: lo_create(42) makes an empty large object; the comment on it is part of the schema.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_create(42); COMMENT ON LARGE OBJECT 42 IS 'kept'"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--schema-only", "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT m.oid, d.description FROM pg_largeobject_metadata m LEFT JOIN pg_description d ON d.objoid = m.oid AND d.classoid = 'pg_largeobject'::regclass";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}
+
+#[test]
+fn a_reload_loads_the_identity_values_of_a_partition_that_inherits_always() {
+    // PostgreSQL 18.6: the partition's id is GENERATED ALWAYS (inherited, not local), so a row with a saved
+    // value needs OVERRIDING SYSTEM VALUE.
+    reloads_alike(
+        "CREATE TABLE ip(id int GENERATED ALWAYS AS IDENTITY, v text) PARTITION BY LIST (v); \
+         CREATE TABLE ip1 PARTITION OF ip FOR VALUES IN ('x'); \
+         INSERT INTO ip1 (id, v) OVERRIDING SYSTEM VALUE VALUES (7, 'x')",
+        &["SELECT tableoid::regclass::text, id, v FROM ip ORDER BY 1, 2"],
+    );
+}
+
+#[test]
+fn a_reload_gives_a_serial_sequence_the_owner_and_grants_of_its_table() {
+    // PostgreSQL 18.6: the owner of an owned sequence cannot be changed alone, and changing the table's owner
+    // changes its sequences' owner too.
+    // Roles are not in a dump, so the copy has the role before the dump is loaded, as a server would.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE ROLE ow; CREATE TABLE st(id serial, v int); ALTER TABLE st OWNER TO ow; GRANT USAGE ON SEQUENCE st_id_seq TO PUBLIC"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["--json", "exec", path(&copy), "--branch", "main", "-c", "CREATE ROLE ow"]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let question = "SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relname LIKE 'st%' ORDER BY 1";
+    let ask = |db: &std::path::Path| json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone();
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}
+
+#[test]
+fn a_reload_sets_the_statistics_of_an_index_on_a_materialized_view_after_the_view() {
+    // PostgreSQL 18.6: the expression column of the index has the statistics target 50.
+    reloads_alike(
+        "CREATE TABLE mt(a int); CREATE MATERIALIZED VIEW mv AS SELECT a FROM mt; \
+         CREATE INDEX mvi ON mv ((a + 1)); ALTER INDEX mvi ALTER COLUMN 1 SET STATISTICS 50",
+        &["SELECT c.relname, a.attnum, a.attstattarget FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'mvi' ORDER BY 1, 2"],
+    );
+}
+
+#[test]
+fn a_dump_refuses_a_column_expression_that_uses_a_user_operator() {
+    // PostgreSQL 18.6: the generated column uses the operator, which the dump creates after the tables, so
+    // the dump is refused and writes nothing.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE FUNCTION addz(a int, b int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a + b'; \
+         CREATE OPERATOR %%% (FUNCTION = addz, LEFTARG = int, RIGHTARG = int); \
+         CREATE TABLE ot(a int, g int GENERATED ALWAYS AS (a %%% 1) STORED)",
+    ));
+    let dump = c.dir.path().join("dump.sql");
+    let refused = c.run(&["dump", path(&c.db), "--output", path(&dump)]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("user-defined operator"), "{refused:?}");
+    assert!(!dump.exists());
+}
+
+/// The rights and comments a reload needs: a column privilege, a default privilege, and comments on
+/// a function, a constraint and a enum type. The lines are what PostgreSQL 18.6 writes for them.
+#[test]
+fn dump_writes_column_rights_default_rights_and_comments() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE ROLE s2r; CREATE TABLE t(a int, b int, CONSTRAINT t_pos CHECK (a > 0)); GRANT SELECT(a) ON t TO s2r; CREATE FUNCTION f(int) RETURNS int LANGUAGE sql AS 'select $1'; COMMENT ON FUNCTION f(int) IS 'fn'; COMMENT ON CONSTRAINT t_pos ON t IS 'ck'; CREATE TYPE e AS ENUM ('x'); COMMENT ON TYPE e IS 'en'; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO s2r;"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "GRANT SELECT(a) ON TABLE public.t TO s2r;",
+        "COMMENT ON FUNCTION public.f(integer) IS 'fn';",
+        "COMMENT ON CONSTRAINT t_pos ON public.t IS 'ck';",
+        "COMMENT ON TYPE public.e IS 'en';",
+        "GRANT SELECT ON TABLES TO s2r;",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
+
 /// An ordered-set aggregate defaults to READ_WRITE final functions, so only a READ_ONLY one is
 /// written. PostgreSQL 18.6 `pg_dump` writes `FINALFUNC_MODIFY = READ_ONLY` for it and omits the
 /// default; the reloaded catalog then stores `aggfinalmodify = 'r'`.
@@ -133,3 +239,4 @@ fn dump_writes_column_grants_default_privileges_and_function_comments_as_pg_dump
         assert!(text.contains(line), "missing `{line}` in:\n{text}");
     }
 }
+
