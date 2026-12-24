@@ -101,6 +101,11 @@ pub(crate) fn connect_internal_as(db: &Database, branch: &BranchRef, opts: Sessi
     attach(db, branch, opts, Login::Oid(role))
 }
 
+/// The session of an autovacuum worker on a database of a branch.
+pub(crate) fn connect_autovacuum(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
+    attach(db, branch, opts, Login::Autovacuum)
+}
+
 /// Who [`attach`] connects as.
 enum Login {
     /// A client logging in as `opts.user`.
@@ -109,6 +114,8 @@ enum Login {
     Named(Oid),
     /// An internal session as the role with this OID.
     Oid(Oid),
+    /// An autovacuum worker, which runs as the bootstrap superuser.
+    Autovacuum,
 }
 
 fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<Session> {
@@ -122,7 +129,12 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
     let (branch_id, snapshot) = read_catalog_of(db, branch, POSTGRES_DATABASE_OID)?;
 
     // 3: role.
-    if let Login::Oid(oid) = login {
+    let fixed = match login {
+        Login::Oid(oid) => Some(oid),
+        Login::Autovacuum => Some(pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER),
+        _ => None,
+    };
+    if let Some(oid) = fixed {
         let role = snapshot.role(oid);
         opts.user = role.ok_or_else(|| PgError::internal(format!("role {oid} is missing on branch \"{branch}\"")))?.name.clone();
     }
@@ -223,8 +235,13 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         server_port: opts.server_port,
         cancel_key_len: opts.cancel_key_len,
         internal,
+        autovacuum: matches!(login, Login::Autovacuum),
     };
     let handle = engine.attach_session(&request).map_err(fatal)?;
+
+    if let (false, Some(autovacuum)) = (internal, &db.autovacuum) {
+        autovacuum.start(db);
+    }
 
     // 6: notification mailbox; undone if the rest of the connection setup fails.
     let pid = handle.id().0;

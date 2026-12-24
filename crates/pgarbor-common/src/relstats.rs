@@ -39,6 +39,26 @@ pub struct RelStats {
     /// Microseconds spent in VACUUM and in ANALYZE.
     pub total_vacuum_us: i64,
     pub total_analyze_us: i64,
+    /// The same for what autovacuum did, which is counted apart.
+    pub last_autovacuum: Option<i64>,
+    pub last_autoanalyze: Option<i64>,
+    pub autovacuum_count: i64,
+    pub autoanalyze_count: i64,
+    pub total_autovacuum_us: i64,
+    pub total_autoanalyze_us: i64,
+}
+
+impl RelStats {
+    fn count_vacuum(&mut self, auto: bool, elapsed_us: i64) {
+        let (last, count, total) = if auto {
+            (&mut self.last_autovacuum, &mut self.autovacuum_count, &mut self.total_autovacuum_us)
+        } else {
+            (&mut self.last_vacuum, &mut self.vacuum_count, &mut self.total_vacuum_us)
+        };
+        *last = Some(now_us());
+        *count += 1;
+        *total += elapsed_us;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,11 +83,35 @@ pub struct StatsStore {
     server: ServerStats,
     /// What transactions waiting for `COMMIT PREPARED` changed, by identifier.
     prepared: Mutex<HashMap<(StatScope, String), Prepared>>,
+    /// The backend ids of running autovacuum workers.
+    autovacuum: Mutex<HashSet<i32>>,
 }
 
 impl StatsStore {
     pub fn server(&self) -> &ServerStats {
         &self.server
+    }
+
+    /// What the backend `pid` vacuums and analyzes counts as autovacuum's while `on`.
+    pub fn set_autovacuum_backend(&self, pid: i32, on: bool) {
+        let mut pids = lock(&self.autovacuum);
+        if on {
+            pids.insert(pid);
+        } else {
+            pids.remove(&pid);
+        }
+    }
+
+    /// The relations with changes that no VACUUM or ANALYZE has taken in yet, by database.
+    pub fn changed_relations(&self) -> HashMap<StatScope, Vec<(Oid, RelStats)>> {
+        let data = lock(&self.data);
+        let mut changed: HashMap<StatScope, Vec<(Oid, RelStats)>> = HashMap::new();
+        for ((scope, rel), s) in &data.relations {
+            if s.mod_since_analyze > 0 || s.dead_tuples > 0 || s.ins_since_vacuum > 0 {
+                changed.entry(*scope).or_default().push((*rel, *s));
+            }
+        }
+        changed
     }
 }
 
@@ -464,14 +508,17 @@ impl TxnStats {
         if !self.counting() {
             return;
         }
+        let auto = self.by_autovacuum();
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.live_tuples = live;
         s.dead_tuples = dead;
         s.ins_since_vacuum = 0;
-        s.last_vacuum = Some(now_us());
-        s.vacuum_count += 1;
-        s.total_vacuum_us += elapsed_us;
+        s.count_vacuum(auto, elapsed_us);
+    }
+
+    fn by_autovacuum(&self) -> bool {
+        lock(&self.store.autovacuum).contains(&self.backend.load(Ordering::Relaxed))
     }
 
     /// VACUUM of a TOAST relation, whose rows are not counted.
@@ -479,12 +526,11 @@ impl TxnStats {
         if !self.counting() {
             return;
         }
+        let auto = self.by_autovacuum();
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.ins_since_vacuum = 0;
-        s.last_vacuum = Some(now_us());
-        s.vacuum_count += 1;
-        s.total_vacuum_us += elapsed_us;
+        s.count_vacuum(auto, elapsed_us);
     }
 
     /// ANALYZE of a relation with `live` rows. Not transactional.
@@ -492,14 +538,21 @@ impl TxnStats {
         if !self.counting() {
             return;
         }
+        let auto = self.by_autovacuum();
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.live_tuples = live;
         s.dead_tuples = dead;
         s.mod_since_analyze = 0;
-        s.last_analyze = Some(now_us());
-        s.analyze_count += 1;
-        s.total_analyze_us += elapsed_us;
+        if auto {
+            s.last_autoanalyze = Some(now_us());
+            s.autoanalyze_count += 1;
+            s.total_autoanalyze_us += elapsed_us;
+        } else {
+            s.last_analyze = Some(now_us());
+            s.analyze_count += 1;
+            s.total_analyze_us += elapsed_us;
+        }
     }
 
     // ---- reading -------------------------------------------------------------------------------

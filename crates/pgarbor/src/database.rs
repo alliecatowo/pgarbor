@@ -35,6 +35,7 @@ use pgarbor_common::{stack, PgError, Result};
 use pgarbor_core::Engine;
 use pgarbor_sql::rewrite::qualify_stored_definitions;
 
+use crate::autovacuum::Autovacuum;
 use crate::server_config::{self, ServerSettings};
 use crate::bootstrap;
 use crate::notify::NotifyHub;
@@ -67,6 +68,9 @@ pub(crate) type BranchRenameHook = Box<dyn Fn() -> bool + Send + Sync>;
 #[derive(Clone)]
 pub struct Database {
     pub(crate) inner: Arc<DbInner>,
+    /// `None` for the handle of the autovacuum thread itself, which must not keep it alive. Declared
+    /// after `inner`: the thread's own reference is the last one once the drop has joined it.
+    pub(crate) autovacuum: Option<Arc<Autovacuum>>,
 }
 
 impl std::fmt::Debug for Database {
@@ -96,7 +100,13 @@ impl Database {
                 conf_load_time_us: AtomicI64::new(now_us - PG_EPOCH_OFFSET_US),
                 server: ServerSettings::default(),
             }),
+            autovacuum: Some(Arc::default()),
         }
+    }
+
+    /// The handle of the autovacuum thread.
+    pub(crate) fn background(inner: Arc<DbInner>) -> Database {
+        Database { inner, autovacuum: None }
     }
 
     /// The core engine (advanced use: wire server, tooling).
@@ -238,6 +248,9 @@ impl Database {
 
     /// Clean shutdown (module docs). Idempotent in the engine.
     pub fn close(&self) -> Result<()> {
+        if let Some(autovacuum) = &self.autovacuum {
+            autovacuum.stop();
+        }
         stack::deep(|| {
             self.inner.engine.close()
         })

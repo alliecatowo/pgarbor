@@ -304,4 +304,5 @@ mod composite_constant_row;
 mod subplan_materialize;
 mod partial_index_proofs;
 mod pseudoconstant_join;
+mod autovacuum;
 mod index_build_statistics;

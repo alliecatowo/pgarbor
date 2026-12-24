@@ -162,8 +162,8 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             backend_xid: a.backend_xid.map(|x| x.0),
             backend_xmin: None,
             query_id: None,
-            query: a.query,
-            backend_type: "client backend".to_string(),
+            query: if s.autovacuum { s.autovacuum_task.lock().unwrap_or_else(|e| e.into_inner()).clone() } else { a.query },
+            backend_type: if s.autovacuum { "autovacuum worker" } else { "client backend" }.to_string(),
             branch: s.branch_name(),
         });
     }

@@ -46,6 +46,7 @@ pub mod txn_kv;
 pub mod types;
 pub mod versions;
 mod aborted;
+mod autovacuum;
 mod exported;
 
 pub use alloc::IdAllocator;
