@@ -246,7 +246,7 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
     let shown = |ex: &Executor, ty: Oid| pgarbor_types::names::format_type(&ex.cx.se.env, ty, -1);
     let key: Vec<Datum> = if variadic {
         let [Datum::Array(array)] = values else { return Ok(Datum::Bool(false)) };
-        for (i, ty) in info.key_types.iter().enumerate().filter(|(_, ty)| ty.oid != array.elem) {
+        if let Some((i, ty)) = info.key_types.iter().enumerate().find(|(_, ty)| ty.oid != array.elem) {
             let (wanted, given) = (shown(ex, ty.oid)?, shown(ex, array.elem)?);
             let column = i + 1;
             return Err(invalid(format!(
