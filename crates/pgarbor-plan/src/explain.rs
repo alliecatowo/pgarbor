@@ -912,7 +912,9 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    st.range_names.iter().map(|names| names.len()).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
+    // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
+    st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
+        || !st.inherit_scans.is_empty()
 }
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.

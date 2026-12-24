@@ -1,0 +1,41 @@
+//! Plans of grouping, DISTINCT and parallel queries; the expected values are PostgreSQL 18.6's.
+mod support;
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{execute, rows, session};
+
+fn plan(s: &mut Session, sql: &str) -> Vec<String> {
+    rows(s, &format!("EXPLAIN (COSTS OFF) {sql}"))
+        .into_iter()
+        .map(|row| match row.first() {
+            Some(Datum::Text(line)) => line.trim().to_string(),
+            other => format!("{other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn grouping_sets_hash_the_small_sets_that_fit_beside_a_sorted_rollup() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g AS SELECT i AS u, i % 2 AS two, i % 4 AS four, i % 10 AS ten, i % 100 AS hundred, \
+                     i % 1000 AS thousand, i % 2000 AS twothousand FROM generate_series(0, 9999) i");
+    execute(&mut s, "ANALYZE g");
+    execute(&mut s, "SET work_mem = '64kB'");
+    execute(&mut s, "SET hash_mem_multiplier = 1.0");
+    execute(&mut s, "SET max_parallel_workers_per_gather = 0");
+    let got = plan(&mut s, "SELECT u, count(two), count(four), count(ten), count(hundred), count(thousand), \
+                            count(twothousand), count(*) FROM g \
+                            GROUP BY GROUPING SETS (u, twothousand, thousand, hundred, ten, four, two)");
+    assert_eq!(got[..6], ["MixedAggregate", "Hash Key: two", "Hash Key: four", "Hash Key: ten", "Hash Key: hundred", "Group Key: u"]);
+}
+
+#[test]
+fn values_in_from_are_named_with_their_range_entry() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let got = plan(&mut s, "SELECT * FROM (VALUES (1, 2), (3, 4)) v(a, b) ORDER BY a");
+    assert!(got.contains(&"Sort Key: \"*VALUES*\".column1".to_string()), "{got:?}");
+    let got = plan(&mut s, "VALUES (2), (1) ORDER BY 1");
+    assert!(got.contains(&"Sort Key: column1".to_string()), "{got:?}");
+}

@@ -348,19 +348,25 @@ impl Planning<'_> {
                     continue;
                 }
                 // Hash the sets of as many of the further rollups as have room.
-                let all: f64 = chains.iter().filter(|c| c.hashable).flat_map(|c| &c.groups).sum();
-                let room = budget - self.table_bytes(sorted.width, all);
+                // What the sets that no sort can serve need comes off first.
+                let fixed: f64 = unsorted.iter().flat_map(|(c, _)| &c.groups).sum();
+                let room = budget - self.table_bytes(sorted.width, fixed);
+                // The sizes are counted in twentieths of the room per rollup, rounded down, as PostgreSQL packs them.
+                let scale = (room / (20.0 * chains.len() as f64)).max(1.0);
                 let weights: Vec<(usize, f64)> = chains
                     .iter()
                     .enumerate()
                     .skip(1)
                     .filter(|(_, c)| c.hashable)
-                    .map(|(i, c)| (i, self.table_bytes(sorted.width, c.groups.iter().sum())))
+                    .map(|(i, c)| (i, (self.table_bytes(sorted.width, c.groups.iter().sum()) / scale).floor()))
                     .collect();
-                let chosen = if room > 0.0 { lightest(&weights, room) } else { Vec::new() };
+                let chosen = if room > 0.0 && chains.len() > 1 { lightest(&weights, (room / scale).floor()) } else { Vec::new() };
                 if chosen.is_empty() && unsortable.is_empty() {
                     continue;
                 }
+                // Each table goes in front, so they print in the reverse of the order of their rollups.
+                let mut chosen = chosen;
+                chosen.sort_unstable();
                 let mut rollups = unsorted.clone();
                 for &i in &chosen {
                     for set in chains.get(i).into_iter().flat_map(|c| &c.sets) {
