@@ -424,7 +424,7 @@ impl<'a> CatalogTxn<'a> {
         ))
     }
 
-    /// A composite type gained or lost an attribute: rewrite the stored values that do not say with which
+    /// A composite type, or a table's row type, gained or lost an attribute: rewrite the stored values that do not say with which
     /// attributes they were made, and the index entries, whose keys have a part for each attribute.
     pub(crate) fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
         let old_dropped = dropped_flags(before);
@@ -452,11 +452,21 @@ impl<'a> CatalogTxn<'a> {
             if !new_dropped.contains(&true) && self.snapshot()?.indexes_of(table).is_empty() {
                 continue;
             }
+            // One statement can change the attributes more than once, and the values are rewritten after the
+            // last change: from the layout they had before the first one.
+            let queued = self.outcome.follow_ups.iter().position(|f| {
+                matches!(f, FollowUp::ConformComposite { table: t, attnum: a, type_oid, .. }
+                    if (*t, *a, *type_oid) == (table, attnum, before.rowtype))
+            });
+            let old_dropped = match queued.map(|i| self.outcome.follow_ups.remove(i)) {
+                Some(FollowUp::ConformComposite { old_dropped: first, .. }) => first,
+                _ => old_dropped.clone(),
+            };
             self.follow_up(FollowUp::ConformComposite {
                 table,
                 attnum,
                 type_oid: before.rowtype,
-                old_dropped: old_dropped.clone(),
+                old_dropped,
                 new_dropped: new_dropped.clone(),
             });
         }
@@ -651,9 +661,7 @@ impl<'a> CatalogTxn<'a> {
         if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
             self.refuse_row_type_use(&rel)?;
         }
-        if composite {
-            self.queue_composite_conform(&rel)?;
-        }
+        self.queue_composite_conform(&rel)?;
         Ok(Some(attnum))
     }
 
@@ -678,9 +686,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::column_in_partition_key("drop", column, &rel.name));
         }
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
-        if rel.kind == RelKind::CompositeType {
-            self.queue_composite_conform(&rel)?;
-        }
+        self.queue_composite_conform(&rel)?;
         Ok(true)
     }
 

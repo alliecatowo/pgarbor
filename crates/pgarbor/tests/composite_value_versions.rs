@@ -265,3 +265,24 @@ fn values_written_before_versions_are_read_and_get_one_when_written_again() {
     assert_eq!(seen(&mut s, all), r#"1(x,,5){"(y,,)"} 2(z,,) 3(q,"\\x01",){"(r,\"\\\\x02\",)"}"#);
     assert_ne!(feature_flags(&path) & COMPOSITE_VERSIONS, 0);
 }
+
+/// `tests/fixtures/composite-reshaped-899b.pga` was written by a build from before attribute versions.
+fn old_reshaped_file() -> (tempfile::TempDir, Database) {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("old.pga");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/composite-reshaped-899b.pga"), &path).expect("copy");
+    let db = Database::open(&path, OpenOptions::default()).expect("open");
+    (dir, db)
+}
+
+#[test]
+fn old_values_follow_attributes_added_and_dropped_in_one_statement() {
+    let (_dir, db) = old_reshaped_file();
+    let mut s = session(&db, "main");
+    execute(&mut s, "ALTER TYPE a1 ADD ATTRIBUTE c int, DROP ATTRIBUTE a");
+    assert_eq!(seen(&mut s, "SELECT v::text || (v).b || coalesce((v).c::text, 'NULL') FROM h1"), "(3,)3NULL");
+    execute(&mut s, "ALTER TYPE a2 DROP ATTRIBUTE a, ADD ATTRIBUTE c text");
+    assert_eq!(seen(&mut s, "SELECT v::text FROM h2"), "(3,)");
+    execute(&mut s, "ALTER TABLE tb ADD COLUMN c int, DROP COLUMN a");
+    assert_eq!(seen(&mut s, "SELECT v::text FROM htb"), "(3,)");
+}
