@@ -131,3 +131,22 @@ fn foreign_key_checks_need_execute_on_the_cast_function() {
         ],
     );
 }
+
+/// CVE-2026-116316: a security-restricted operation creates no temporary types either.
+#[test]
+fn security_restricted_operations_create_no_temporary_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE keep(i int); CREATE TABLE t(i int); INSERT INTO t VALUES (1)");
+    let cases = [
+        ("create type pg_temp.a as enum ()", "cannot create a type in a temporary schema"),
+        ("create domain pg_temp.b as int", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.c as range (subtype = int)", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.d as (x int)", "cannot create temporary table"),
+    ];
+    for (i, (ddl, message)) in cases.iter().enumerate() {
+        execute(&mut s, &format!("CREATE FUNCTION f{i}(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{ddl}'; RETURN $1; END $$"));
+        let refused = format!("42501 {message} within security-restricted operation");
+        check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
+    }
+}
