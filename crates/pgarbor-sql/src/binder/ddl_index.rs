@@ -203,9 +203,11 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_TOAST_NAMESPACE {
         return Err(at(catalog_errors::system_catalog_permission(&rel.name), qn.pos));
     }
+    // PG DefineIndex: only these kinds take an index; any other kind is "cannot create index on relation".
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
         return Err(at(
-            PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table or materialized view", rel.name)),
+            PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{}\"", rel.name))
+                .with_detail(super::merge::relkind_detail(rel.kind)),
             qn.pos,
         ));
     }

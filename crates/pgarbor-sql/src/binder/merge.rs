@@ -127,7 +127,7 @@ fn match_kind(k: MergeClauseKind) -> MergeMatchKind {
 }
 
 /// PG `errdetail_relkind_not_supported` wording for a MERGE target of the wrong kind.
-fn relkind_detail(kind: RelKind) -> &'static str {
+pub(super) fn relkind_detail(kind: RelKind) -> &'static str {
     match kind {
         RelKind::MatView => "This operation is not supported for materialized views.",
         RelKind::Sequence => "This operation is not supported for sequences.",
