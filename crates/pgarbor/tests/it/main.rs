@@ -168,6 +168,7 @@ mod sql_view_defaults;
 mod case_collation;
 mod strings_collate;
 mod icu_collations;
+mod distinct_volatile_keys;
 mod range_containment_operator;
 mod nondeterministic_match;
 mod ctas_no_data;
