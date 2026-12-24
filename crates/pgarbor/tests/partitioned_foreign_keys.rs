@@ -373,3 +373,23 @@ fn truncate_follows_keys_through_partitions() {
     fails(s, "TRUNCATE p1", "0A000", "cannot truncate a table referenced in a foreign key constraint");
     execute(s, "TRUNCATE p1 CASCADE");
 }
+
+#[test]
+fn a_key_is_added_to_a_table_partitioned_over_several_levels() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE r(id int PRIMARY KEY) PARTITION BY RANGE (id);
+        CREATE TABLE r1 PARTITION OF r FOR VALUES FROM (0) TO (20);
+        CREATE TABLE p(id int PRIMARY KEY, up int, ref int) PARTITION BY RANGE (id);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id);
+        CREATE TABLE p21 PARTITION OF p2 FOR VALUES FROM (10) TO (20);
+        INSERT INTO r VALUES (1);
+        INSERT INTO p VALUES (11, 11, 1), (12, 19, 5)");
+    let refused = |name: &str| format!("insert or update on table \"p21\" violates foreign key constraint \"{name}\"");
+    fails(s, "ALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (ref) REFERENCES r", "23503", &refused("f"));
+    fails(s, "ALTER TABLE p ADD CONSTRAINT self FOREIGN KEY (up) REFERENCES p", "23503", &refused("self"));
+    execute(s, "UPDATE p SET up = 11, ref = 1;
+        ALTER TABLE p ADD CONSTRAINT f FOREIGN KEY (ref) REFERENCES r;
+        ALTER TABLE p ADD CONSTRAINT self FOREIGN KEY (up) REFERENCES p");
+}
