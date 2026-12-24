@@ -83,22 +83,23 @@ pub(crate) fn drop_one_rows(st: &mut PlannerState, plan: LogicalPlan) -> Result<
     if !st.has_one_rows {
         return Ok(plan);
     }
-    let mut dropped = false;
-    let plan = reduce(st, plan, &mut dropped)?;
-    if dropped { settle(st, plan) } else { Ok(plan) }
+    let mut gone = Vec::new();
+    let plan = reduce(st, plan, &mut gone)?;
+    if gone.is_empty() { Ok(plan) } else { settle(st, plan) }
 }
 
-fn reduce(st: &mut PlannerState, plan: LogicalPlan, dropped: &mut bool) -> Result<LogicalPlan> {
+/// `gone` gets the rows that are taken out, which the parts above still list.
+fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Result<LogicalPlan> {
     pgarbor_common::stack::check()?;
     let LogicalPlan { node, vars, out, rels, level } = plan;
     let node = match node {
         LogicalNode::Filter(mut f) => {
-            f.input = reduce(st, f.input, dropped)?;
+            f.input = reduce(st, f.input, gone)?;
             LogicalNode::Filter(f)
         }
         LogicalNode::Join(mut j) => {
-            j.left = reduce(st, j.left, dropped)?;
-            j.right = reduce(st, j.right, dropped)?;
+            j.left = reduce(st, j.left, gone)?;
+            j.right = reduce(st, j.right, gone)?;
             let (left, right) = (one_row(&j.left), one_row(&j.right));
             let goes = match (j.join_type, left, right) {
                 (JoinType::Inner, Some(rt), _) if !reads(st, &j.right, &values_of(st, level, rt)) => Some((rt, true, true)),
@@ -109,9 +110,10 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, dropped: &mut bool) -> Resul
                 _ => None,
             };
             if let Some((rt, is_left, tests)) = goes {
-                *dropped = true;
+                gone.push(rt);
                 let rest = if is_left { j.right } else { j.left };
-                moved(st, level, rt, &rest.rels);
+                let there: Vec<u32> = rest.rels.iter().copied().filter(|r| !gone.contains(r)).collect();
+                moved(st, level, rt, &there);
                 if !tests || j.quals.is_empty() {
                     return Ok(rest);
                 }

@@ -84,3 +84,13 @@ fn delete_and_update_compute_the_values_of_the_sub_queries_that_their_conditions
         execute(&mut s, "ROLLBACK");
     }
 }
+
+#[test]
+fn a_value_follows_the_rows_that_are_left_after_several_rows_without_from_are_dropped() {
+    check(&[(
+        "SELECT coalesce(q1.c, '-') FROM ((SELECT a, b, c FROM t1 WHERE a IS NOT NULL OR b > 1) q1 FULL JOIN ((SELECT 3 AS k0, 7 AS k2) AS q4 \
+         JOIN (p q5 CROSS JOIN LATERAL (SELECT q5.a AS k1 FROM t2 q6 WHERE EXISTS (SELECT * FROM t1 q7 WHERE q7.a = q6.a)) AS q9) \
+         ON q4.k2 = q5.b) ON q1.a = q4.k0) ORDER BY 1",
+        "- x x x y",
+    )]);
+}
