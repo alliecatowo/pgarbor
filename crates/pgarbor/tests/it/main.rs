@@ -405,3 +405,4 @@ mod member_null_tests;
 mod constraint_exclusion_direct;
 mod partitionwise_computed_columns;
 mod removed_join_contradiction;
+mod session_start_beside_ddl;
