@@ -692,6 +692,9 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
+                // `array_in` and `array_out` are STABLE.
+                && !is_array(from.oid)
+                && !is_array(to.oid)
         }
         // PG eval_const_expressions simplifies an ArrayCoerceExpr's arguments but never evaluates it, so the
         // element function's EXECUTE check runs when the executor starts (see `require_element_functions`).
@@ -703,6 +706,10 @@ fn step_foldable(step: &CastStep) -> bool {
 /// either, and anonymous records, which may hold them.
 fn prints_floats(oid: Oid) -> bool {
     matches!(oid, 700 | 701 | 1021 | 1022 | 600..=604 | 628 | 718 | 629 | 719 | 1017..=1020 | 1027 | 2249)
+}
+
+fn is_array(oid: Oid) -> bool {
+    pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.input == "array_in")
 }
 
 fn is_text_like(oid: Oid) -> bool {
