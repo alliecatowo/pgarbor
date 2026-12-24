@@ -153,3 +153,14 @@ fn a_record_holding_a_composite_value_prints_no_dropped_attributes() {
     assert_eq!(c.rows("main", "SELECT row(row(1,2)::inr, 7)"), json!([["(\"(1,2)\",7)"]]));
     assert_eq!(c.rows("main", "SELECT r FROM (SELECT row(row(1,2)::inr, 7) r OFFSET 0) s"), json!([["(\"(1,2)\",7)"]]));
 }
+
+#[test]
+fn intersect_and_except_count_each_group_of_their_left_input() {
+    let c = Cli::new();
+    c.init();
+    let of = |op: &str| format!("SELECT g FROM (VALUES (1), (2), (1), (3), (1), (2)) l(g) {op} SELECT g FROM (VALUES (1), (1), (3), (3), (4)) r(g) ORDER BY 1");
+    assert_eq!(c.rows("main", &of("INTERSECT")), json!([[1], [3]]));
+    assert_eq!(c.rows("main", &of("INTERSECT ALL")), json!([[1], [1], [3]]));
+    assert_eq!(c.rows("main", &of("EXCEPT")), json!([[2]]));
+    assert_eq!(c.rows("main", &of("EXCEPT ALL")), json!([[1], [2], [2]]));
+}
