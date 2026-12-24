@@ -16,6 +16,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 
 use crate::composite::{Record, Stamp};
 use crate::context::{CompositeField, CompositeMismatch, RowTypeVersion, TypeEnv};
+use crate::datum::TypeId;
 use crate::datum::Datum;
 use crate::oids;
 
@@ -95,7 +96,13 @@ pub fn stamped(env: &dyn TypeEnv, type_oid: Oid, fields: Vec<Datum>) -> Record {
 
 /// `fields`, one for each attribute, as a value of composite type `type_oid` as it was at `version`, when the
 /// expression that makes the value was bound. Without one: as it is now ([`stamped`]).
-pub fn planned(env: &dyn TypeEnv, type_oid: Oid, version: Option<u64>, fields: Vec<Datum>) -> Record {
+///
+/// An anonymous row says which shape it was made as: a column of rows of several shapes is a plain `record`.
+pub fn planned(env: &dyn TypeEnv, ty: TypeId, version: Option<u64>, fields: Vec<Datum>) -> Record {
+    let type_oid = ty.oid;
+    if type_oid == oids::RECORD && ty.typmod >= 0 {
+        return Record::from(fields).with_shape(ty.typmod);
+    }
     match version {
         Some(version) => Record::with_stamp(fields, Stamp::new(type_oid, version)),
         None => stamped(env, type_oid, fields),

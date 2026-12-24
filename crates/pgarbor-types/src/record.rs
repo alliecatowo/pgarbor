@@ -419,6 +419,9 @@ fn record_pair<'a>(a: &'a Datum, b: &'a Datum) -> Result<(&'a Record, &'a Record
 /// `ty` of a value, or the type it was made as where it is seen as `record`.
 fn own_type(ty: TypeId, value: &Record) -> TypeId {
     match record_version::own_type(ty.oid, value) {
+        oids::RECORD if ty.oid == oids::RECORD && ty.typmod < 0 => {
+            value.shape().map_or(ty, |typmod| TypeId::new(oids::RECORD, typmod))
+        }
         oid if oid == ty.oid => ty,
         oid => TypeId::of(oid),
     }

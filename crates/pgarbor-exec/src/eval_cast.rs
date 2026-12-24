@@ -385,7 +385,7 @@ pub fn eval_row(ex: &mut Executor, r: &RowExpr, ty: TypeId, row: &[Datum]) -> Re
     for e in &r.args {
         fields.push(eval(ex, e, row)?);
     }
-    Ok(Datum::Record(record_version::planned(&ex.cx.se.env, ty.oid, r.version, fields)))
+    Ok(Datum::Record(record_version::planned(&ex.cx.se.env, ty, r.version, fields)))
 }
 
 /// `(composite).field`: NULL record -> NULL; otherwise the 1-based field of the record.

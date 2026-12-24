@@ -34,12 +34,24 @@ impl Stamp {
 pub struct Record {
     fields: Vec<Datum>,
     stamp: Option<Stamp>,
+    /// The typmod of the anonymous row type the value was made as, plus one. It lives as long as the
+    /// value does in memory and is never stored.
+    shape: Option<NonZeroU32>,
 }
 
 impl Record {
     /// Use [`crate::record_version::stamped`], which looks up the version, unless it is known.
     pub fn with_stamp(fields: Vec<Datum>, stamp: Option<Stamp>) -> Record {
-        Record { fields, stamp }
+        Record { fields, stamp, shape: None }
+    }
+    /// The value as one of the anonymous row type with this typmod.
+    pub fn with_shape(mut self, typmod: i32) -> Record {
+        self.shape = u32::try_from(typmod).ok().and_then(|t| NonZeroU32::new(t.saturating_add(1)));
+        self
+    }
+    /// The typmod of the anonymous row type the value says it has.
+    pub fn shape(&self) -> Option<i32> {
+        self.shape.and_then(|t| i32::try_from(t.get() - 1).ok())
     }
     pub fn stamp(&self) -> Option<Stamp> {
         self.stamp
@@ -68,7 +80,7 @@ impl PartialEq for Record {
 
 impl From<Vec<Datum>> for Record {
     fn from(fields: Vec<Datum>) -> Record {
-        Record { fields, stamp: None }
+        Record { fields, stamp: None, shape: None }
     }
 }
 
