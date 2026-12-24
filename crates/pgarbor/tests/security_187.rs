@@ -729,3 +729,27 @@ fn joined_strings_report_the_sizes_postgresql_reports() {
         assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{sql}");
     }
 }
+
+/// `record[]` does not become an array of a composite type: only an `ARRAY[..]` cast to one is taken apart.
+#[test]
+fn anonymous_record_arrays_are_not_converted_to_composite_arrays() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE n AS (p int, q int); CREATE TABLE t(x n[])");
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE FUNCTION a(x n[] DEFAULT array[row(1,2)]) RETURNS text LANGUAGE sql AS 'select 1'",
+                "42804 argument of DEFAULT must be type n[], not type record[]",
+            ),
+            (
+                "CREATE TABLE d(x n[] DEFAULT array[row(1,2)])",
+                "42804 column \"x\" is of type n[] but default expression is of type record[]",
+            ),
+            ("INSERT INTO t VALUES (array[row(1,2)])", "42804 column \"x\" is of type n[] but expression is of type record[]"),
+            ("SELECT ('{}'::record[])::n[]", "42846 cannot cast type record[] to n[]"),
+            ("SELECT ((array[row(1,2)])::n[])::text", "{\"(1,2)\"}"),
+        ],
+    );
+}
