@@ -21,3 +21,17 @@ fn integers_of_two_widths_join_by_hash_and_merge() {
         assert_eq!(rows[0][0], Datum::Int8(500), "{node}");
     }
 }
+
+/// PostgreSQL costs a nested loop over a side without rows as if it had one, so hashing that side wins.
+#[test]
+fn a_side_that_gives_no_rows_is_still_hashed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE i8(q1 int8, q2 int8); INSERT INTO i8 VALUES (1,2),(3,4),(5,6),(7,8),(9,10); ANALYZE i8")
+        .expect("setup");
+    let out = s
+        .simple_query("EXPLAIN (COSTS OFF) SELECT * FROM i8 t1 LEFT JOIN (i8 t2 JOIN i8 t3 ON false) ON t1.q1 = t2.q1")
+        .expect("explain");
+    let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+    assert_eq!(rows[0][0], Datum::Text("Hash Left Join".into()), "{rows:?}");
+}
