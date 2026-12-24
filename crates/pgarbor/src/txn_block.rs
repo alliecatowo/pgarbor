@@ -776,9 +776,13 @@ impl Session {
             }
             BlockState::Started | BlockState::ImplicitBlock => self.end_transaction(false).map(|_| ()),
             BlockState::InBlock => {
-                self.current_txn_mut()?.mark_failed();
+                let txn = self.current_txn_mut()?;
+                txn.mark_failed();
+                let wrote = txn.has_written();
                 self.block = BlockState::Failed;
-                Ok(())
+                // PG aborts the (sub)transaction at once, which sets its parameters back: the client
+                // hears of it with the error, and `client_encoding` applies again from here.
+                self.revert_identity_with(wrote, |guc| guc.at_statement_error())
             }
             BlockState::Failed => Ok(()),
         }

@@ -526,6 +526,11 @@ impl<'a> CatalogTxn<'a> {
         let Some(key) = self.data().constraints.get(&key).cloned() else { return Ok(()) };
         let snap = self.snapshot()?;
         for (partition, _) in partition::partitions_of(&snap, key.table)? {
+            // PG: the referenced table is open while the key is added, so its partition is in use.
+            if key.fk.as_ref().is_some_and(|fk| fk.ref_table == partition) {
+                let name = snap.relation(partition).map(|r| r.name.clone()).unwrap_or_default();
+                return Err(table_in_use(&name));
+            }
             // The statement adding `key` already checks the rows of the whole tree.
             self.clone_foreign_key(&key, partition, false, false)?;
         }
@@ -559,10 +564,7 @@ impl<'a> CatalogTxn<'a> {
             // PG only foresees this for the table being attached. Further down, the referenced table
             // fails its check for being in use.
             if key.parent != 0 {
-                return Err(PgError::new(
-                    SqlState::OBJECT_IN_USE,
-                    format!("cannot ALTER TABLE \"{}\" because it is being used by active queries in this session", to.name),
-                ));
+                return Err(table_in_use(&to.name));
             }
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
@@ -881,6 +883,13 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+}
+
+fn table_in_use(table: &str) -> PgError {
+    PgError::new(
+        SqlState::OBJECT_IN_USE,
+        format!("cannot ALTER TABLE \"{table}\" because it is being used by active queries in this session"),
+    )
 }
 
 #[cfg(test)]
