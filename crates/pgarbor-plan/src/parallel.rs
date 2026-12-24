@@ -363,7 +363,8 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         }
         NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Sorted),
         NodeKind::SetOp(s) => s.sorted,
-        NodeKind::WindowAgg(_) => true,
+        // Without keys a window takes its rows as they come.
+        NodeKind::WindowAgg(w) => !w.partition_by.is_empty() || !w.order_by.is_empty(),
         NodeKind::Append(n) => !n.merge.is_empty(),
         _ => ordered,
     };
