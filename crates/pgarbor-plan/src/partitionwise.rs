@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use pgarbor_catalog::index_am;
-use pgarbor_catalog::partition::key_items;
+use pgarbor_catalog::partition::{key_items, key_orders};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 
@@ -120,8 +120,12 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
                 let Some(rel) = tables.get(t).and_then(|table| st.ctx.env.snapshot().relation(table.table.oid)) else {
                     return false;
                 };
-                key_items(st.ctx.env, rel).get(i).is_some_and(|item| {
-                    item.collation == o.op.collation
+                // A table of an older build, placed in byte order under an ICU collation (`placed_by_collation`),
+                // does not keep a row where the bounds of another table with its key would.
+                let placed = key_orders(st.ctx.env, rel);
+                key_items(st.ctx.env, rel).get(i).zip(placed.get(i)).is_some_and(|(item, &(_, placed))| {
+                    item.collation == placed
+                        && item.collation == o.op.collation
                         && index_am::opclass_family(st.ctx.env, item.opclass).is_some_and(|f| families.contains(&f))
                 })
             };
