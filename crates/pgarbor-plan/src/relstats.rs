@@ -194,7 +194,7 @@ impl<'a> RelEstimate<'a> {
         let mut used = vec![false; flat.len()];
         let mut sel = 1.0;
         // A single condition is estimated alone (`clauselist_selectivity`).
-        if flat.len() > 1 {
+        if flat.len() > 1 && self.uses_objects() {
             sel *= self.mcv_and(&flat, &mut used);
             sel *= self.dependencies(&flat, &mut used);
         }

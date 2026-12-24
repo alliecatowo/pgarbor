@@ -3,6 +3,7 @@
 //!
 //! An expression that a statistics object was made over counts as a column of its own: conditions are
 //! rewritten so that it appears as a column numbered from [`EXPRESSION`] downwards.
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -32,6 +33,8 @@ pub(super) struct Extended<'a> {
     /// Expressions of the statistics objects, over range-table entry 0, and what ANALYZE found of each.
     exprs: Vec<(BoundExpr, Option<&'a ColumnStats>)>,
     objects: Vec<Object<'a>>,
+    /// Set while the estimate that assumes independence is taken, which no statistics object may change.
+    suppressed: Cell<bool>,
 }
 
 struct Object<'a> {
@@ -161,6 +164,18 @@ impl RelEstimate<'_> {
             .unwrap_or_else(|_| e.clone())
     }
 
+    pub(super) fn uses_objects(&self) -> bool {
+        !self.extended.suppressed.get()
+    }
+
+    /// The estimate `estimate` makes without statistics over several columns (`use_extended_stats` off).
+    fn without_objects(&self, estimate: impl FnOnce() -> f64) -> f64 {
+        let before = self.extended.suppressed.replace(true);
+        let sel = estimate();
+        self.extended.suppressed.set(before);
+        sel
+    }
+
     /// The columns a condition reads, if it is of a form an MCV list can tell the outcome of.
     fn mcv_columns(&self, e: &BoundExpr, out: &mut Vec<i16>) -> bool {
         match &e.kind {
@@ -286,7 +301,7 @@ impl RelEstimate<'_> {
             let Some(object) = self.extended.objects.get(object) else { return sel };
             let Some(items) = object.data.mcv.as_deref() else { return sel };
             let chosen: Vec<&BoundExpr> = clauses.iter().map(|i| quals[*i]).collect();
-            let simple = self.independent(&chosen, &mut vec![false; chosen.len()]);
+            let simple = self.without_objects(|| self.independent(&chosen, &mut vec![false; chosen.len()]));
             let (mcv, base) = sums(items, |i| chosen.iter().all(|c| self.item_passes(&object.dims, &items[i], c)));
             let (total, _) = sums(items, |_| true);
             sel *= combine(simple, mcv, base, total);
@@ -299,7 +314,7 @@ impl RelEstimate<'_> {
         let quals: Vec<&BoundExpr> = args.iter().collect();
         let mut used = vec![false; quals.len()];
         let mut sel = 0.0;
-        loop {
+        while self.uses_objects() {
             let columns = self.clause_columns(&quals, &used);
             let Some((object, clauses)) = self.best_mcv(&columns) else { break };
             let Some(object) = self.extended.objects.get(object) else { break };
@@ -308,7 +323,7 @@ impl RelEstimate<'_> {
             let (mut any, mut simple_any, mut own) = (vec![false; items.len()], 0.0, 0.0);
             for at in clauses {
                 used[at] = true;
-                let simple = self.clause(quals[at]);
+                let simple = self.without_objects(|| self.clause(quals[at]));
                 let simple_overlap = simple_any * simple;
                 simple_any = (simple_any + simple - simple_overlap).clamp(0.0, 1.0);
                 let passes: Vec<bool> = items.iter().map(|item| self.item_passes(&object.dims, item, quals[at])).collect();
