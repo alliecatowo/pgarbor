@@ -374,7 +374,12 @@ fn bind_stored_forms(st: &PlannerState, sel: &BoundSelect) -> Result<Option<Boun
         if !(call.packed_arg && is_storage_function(call.func)) {
             return Ok(false);
         }
-        let [BoundExpr { kind: ExprKind::Column(c), .. }] = call.args.as_slice() else { return Ok(false) };
+        let [BoundExpr { kind: ExprKind::Column(c), .. }] = call.args.as_slice() else {
+            // A flattened view or sub-query computes the value: nothing stores it.
+            call.packed_arg = call.args.len() != 1;
+            changed |= !call.packed_arg;
+            return Ok(false);
+        };
         let is_column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(k) if (k.levels_up, k.rt_index, k.attnum) == (0, c.rt_index, c.attnum));
         let grouped = sel.group_by.exprs.iter().filter_map(|i| sel.target_list.get(*i)).any(|t| is_column(&t.expr));
         if c.levels_up != depth || c.attnum <= 0 || grouped {
