@@ -1431,7 +1431,7 @@ enum LoopCtl {
     Next,
 }
 
-fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
+pub(crate) fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
 }
 

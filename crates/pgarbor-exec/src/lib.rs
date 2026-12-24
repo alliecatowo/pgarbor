@@ -48,6 +48,7 @@ mod concurrent_index;
 mod index_unfinished;
 mod row_order;
 mod carried;
+mod execute_prepared;
 mod catalog_update;
 pub mod constraints;
 pub mod context;
