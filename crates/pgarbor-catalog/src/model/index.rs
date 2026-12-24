@@ -192,6 +192,11 @@ pub struct Index {
     /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
     #[serde(default)]
     pub citext_by_ctype: bool,
+    /// For a copy made by REINDEX CONCURRENTLY, and for the index such a copy has replaced: the index
+    /// whose deferred constraint rechecks this one follows (amendment `catalog-index-checked-with`). 0 in
+    /// any other index, and in all indexes of older builds.
+    #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
+    pub checked_with: Oid,
 }
 
 /// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or

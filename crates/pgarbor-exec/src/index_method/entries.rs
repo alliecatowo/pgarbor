@@ -42,6 +42,7 @@ use pgarbor_types::keycodec::{self, KeyColumn};
 use pgarbor_types::{registry, Datum, TypeId};
 
 use super::jsonpath::{self, Need};
+use super::tsquery;
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest};
 use crate::eval_call::call_operator;
 use crate::index_key::{self, entry_value, index_prefix, rowid_of_entry_value};
@@ -55,7 +56,7 @@ const EMPTY: [u8; 1] = [0x01];
 const PRESENT: [u8; 1] = [0x02];
 const ABSENT: [u8; 1] = [0x03];
 /// Longest item stored as is.
-const MAX_ITEM: usize = 512;
+pub(super) const MAX_ITEM: usize = 512;
 
 /// A set of items, each without its index and column prefix.
 type Items = BTreeSet<Vec<u8>>;
@@ -71,7 +72,7 @@ enum Query {
     Any { items: Items, recheck: bool },
     /// Rows with all of the items.
     All { items: Items, recheck: bool },
-    /// Rows with the items a jsonpath requires, to be rechecked.
+    /// Rows with the items a jsonpath or a tsquery requires, to be rechecked.
     Path(Need),
 }
 
@@ -142,7 +143,7 @@ pub(super) fn json_key(env: &dyn TypeEnv, s: &str) -> Result<Vec<u8>> {
     tagged(env, b'K', TypeId::TEXT, &Datum::text(s))
 }
 
-fn tagged(env: &dyn TypeEnv, tag: u8, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
+pub(super) fn tagged(env: &dyn TypeEnv, tag: u8, ty: TypeId, v: &Datum) -> Result<Vec<u8>> {
     let mut out = vec![tag];
     keycodec::encode_value(env, &KeyColumn::asc(ty), v, &mut out)?;
     Ok(out)
@@ -482,9 +483,12 @@ fn query_of(env: &dyn TypeEnv, rule: KeyRule, ty: TypeId, test: &SearchTest) -> 
                 }
             })
         }
-        // `@@` and `@@@`: the query's terms are not split into keys, so every row with a tsvector is rechecked.
+        // `@@` and `@@@`.
         (KeyRule::TsVector, 1 | 2) => match value {
-            Datum::TsQuery(_) => Ok(Query::Everything { recheck: true }),
+            Datum::TsQuery(query) => Ok(match &query.root {
+                None => Query::Nothing,
+                Some(root) => tsquery::need(env, root)?.map_or(Query::Everything { recheck: true }, Query::Path),
+            }),
             _ => Err(unexpected("a tsquery")),
         },
         (KeyRule::GinJsonb | KeyRule::GinJsonbPath, 7) => Ok(everything_or(items_of(env, rule, ty, value)?.0, true)),
@@ -608,6 +612,13 @@ fn rows_with(ex: &mut Executor, prefix: &[u8], need: &Need) -> Result<Bitmap> {
     match need {
         Need::Item(item) => {
             let ids = Posting::open(ex, [prefix, item.as_slice()].concat())?.rest(ex)?;
+            Ok(Bitmap::from_sorted(ids, true))
+        }
+        Need::Prefix(item) => {
+            // The entries of one item after another, so a row can come up several times.
+            let mut ids = Posting::open(ex, [prefix, item.as_slice()].concat())?.rest(ex)?;
+            ids.sort_unstable();
+            ids.dedup();
             Ok(Bitmap::from_sorted(ids, true))
         }
         Need::Any(parts) => parts.iter().try_fold(Bitmap::default(), |all, p| Ok(all.union(&rows_with(ex, prefix, p)?))),
