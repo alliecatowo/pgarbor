@@ -130,3 +130,20 @@ fn a_truncate_after_the_exporter_ended_empties_the_table_for_the_importer() {
         execute(&mut b, "COMMIT");
     }
 }
+
+#[test]
+fn a_concurrent_refresh_stays_hidden_after_a_frozen_one() {
+    let db = Database::in_memory().expect("create");
+    let (mut a, mut b) = (session(&db, "main"), session(&db, "main"));
+    execute(&mut a, "CREATE TABLE s (x int PRIMARY KEY); INSERT INTO s VALUES (1)");
+    execute(&mut a, "CREATE MATERIALIZED VIEW m AS SELECT x FROM s; CREATE UNIQUE INDEX ON m (x)");
+    execute(&mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    rows(&mut a, "SELECT 1");
+    execute(&mut b, "INSERT INTO s VALUES (2)");
+    execute(&mut b, "REFRESH MATERIALIZED VIEW m");
+    execute(&mut b, "INSERT INTO s VALUES (3)");
+    execute(&mut b, "REFRESH MATERIALIZED VIEW CONCURRENTLY m");
+    assert_eq!(rows(&mut a, "SELECT x FROM m ORDER BY x"), [[Datum::Int4(1)], [Datum::Int4(2)]]);
+    assert!(rows(&mut a, "SELECT x FROM m WHERE x = 3").is_empty());
+    execute(&mut a, "COMMIT");
+}
