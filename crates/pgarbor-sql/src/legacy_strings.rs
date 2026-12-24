@@ -8,9 +8,10 @@ use std::collections::HashMap;
 
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 
-use crate::binder::literal::{decode_escape_bytes, escaped_text};
+use crate::binder::literal::{decode_escape_bytes, decode_escape_string, escaped_text};
 use crate::diag;
 use crate::source::SourceMap;
+use pgarbor_types::text::encoding::UTF8;
 
 /// The result of scanning a query string.
 #[derive(Debug, Default)]
@@ -103,24 +104,30 @@ pub(crate) fn forbid_backslash_quote(sql: &str, src: &SourceMap, standard_string
     Ok(())
 }
 
-/// [`escape_string_end`] that refuses `\'`; `start` is where the literal's token begins.
-fn checked_escape_end(b: &[u8], src: &SourceMap, start: usize, open: usize) -> Result<usize> {
-    let end = escape_string_end(b, open);
-    let mut i = open + 1;
-    while i < end {
-        match b[i] {
-            b'\\' if b.get(i + 1) == Some(&b'\'') => {
-                let e = PgError::new(SqlState(*b"22P06"), "unsafe use of \\' in a string literal")
-                    .with_hint(
-                        "Use '' to write quotes in strings. \\' is insecure in client-only encodings.",
-                    );
-                return Err(diag::with_position(e, Some(src.pos_of_byte(start))));
+/// [`escape_string_end`] that refuses `\'`, in the literal and in its continuations, which keep its
+/// escape rules; `start` is where the literal's token begins.
+fn checked_escape_end(b: &[u8], src: &SourceMap, start: usize, mut open: usize) -> Result<usize> {
+    loop {
+        let end = escape_string_end(b, open);
+        let mut i = open + 1;
+        while i < end {
+            match b[i] {
+                b'\\' if b.get(i + 1) == Some(&b'\'') => {
+                    let e = PgError::new(SqlState(*b"22P06"), "unsafe use of \\' in a string literal")
+                        .with_hint(
+                            "Use '' to write quotes in strings. \\' is insecure in client-only encodings.",
+                        );
+                    return Err(diag::with_position(e, Some(src.pos_of_byte(start))));
+                }
+                b'\\' => i += 2,
+                _ => i += 1,
             }
-            b'\\' => i += 2,
-            _ => i += 1,
+        }
+        match continuation(b, end) {
+            Some(next) => open = next,
+            None => return Ok(end),
         }
     }
-    Ok(end)
 }
 
 /// One plain literal whose opening quote is at `quote`, with its continuations. Returns the byte
@@ -223,6 +230,12 @@ pub(crate) fn mask_continued_escapes(sql: &str) -> Option<String> {
                     let quote = i;
                     i = escape_string_end(b, i);
                     mask_high_bytes(b, quote + 1, i.saturating_sub(1), &mut out);
+                    // A character split over two segments leaves the first one undecodable alone.
+                    let close = i.saturating_sub(1);
+                    let alone = sql.get(quote + 1..close);
+                    if continuation(b, i).is_some() && alone.is_some_and(|body| decode_escape_string(body, UTF8, None).is_err()) {
+                        mask_pairs(b, quote, close, &mut out);
+                    }
                     while let Some(next) = continuation(b, i) {
                         i = escape_string_end(b, next);
                         mask_pairs(b, next, i.saturating_sub(1), &mut out);

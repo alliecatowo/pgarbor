@@ -43,7 +43,10 @@ pub(crate) fn build(n: &ModifyTableNode, b: &mut BuildCtx) -> Result<Box<dyn Row
     if n.target.meta.columns.get(column).map(|c| c.attnum) != Some(*attnum) {
         return Err(unsupported());
     }
-    b.cx.txn.check_writable("UPDATE")?;
+    // PG `ExecutorStart`: a plan that only EXPLAIN reads writes nothing.
+    if !b.cx.se.options.explain_only {
+        b.cx.txn.check_writable("UPDATE")?;
+    }
     Ok(Box::new(CatalogUpdateOp {
         input: b.child(&n.input)?,
         column,

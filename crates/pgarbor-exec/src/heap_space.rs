@@ -36,7 +36,7 @@ use pgarbor_types::physical::{
 use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
-use crate::rowstore::HeapCursor;
+use crate::rowstore::{row_key, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::txn::kv_scan_vec;
@@ -675,18 +675,45 @@ pub(crate) fn survey(ex: &mut Executor, td: &TableDesc, mut each: impl FnMut(Vec
 
 /// Tells for which rows an index-only scan of PostgreSQL would visit the heap (`Heap Fetches`). Entries of
 /// dead row versions, which it visits too until a scan has marked them, are not known here.
-pub(crate) struct Visibility(Option<HeapSpace>);
+pub(crate) enum Visibility {
+    /// No VACUUM has marked a page all-visible.
+    Nothing,
+    /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
+    Below(u64),
+    /// Which pages changed since is known from the pages of all rows.
+    Surveyed(Box<HeapSpace>),
+}
 
 impl Visibility {
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc) -> Result<Visibility> {
-        let vacuumed = ex.se().env.snapshot().relation_stats(td.oid).is_some_and(|s| s.visible_below > 0);
-        Ok(Visibility(if vacuumed { Some(survey(ex, td, drop)?) } else { None }))
+        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
+        Ok(if below == 0 {
+            Visibility::Nothing
+        } else if unchanged_since(ex.cx, td.oid, below)? {
+            Visibility::Below(below)
+        } else {
+            Visibility::Surveyed(Box::new(survey(ex, td, drop)?))
+        })
     }
 
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
-        self.0.as_ref().is_some_and(|space| space.is_visible(rowid))
+        match self {
+            Visibility::Nothing => false,
+            Visibility::Below(below) => rowid < *below,
+            Visibility::Surveyed(space) => space.is_visible(rowid),
+        }
     }
+}
+
+/// Whether `table` has neither a dead row nor a row with id `below` or above. Reads at most one entry of
+/// each, and takes no predicate lock: PostgreSQL takes none on its visibility map.
+fn unchanged_since(cx: &ExecContext, table: Oid, below: u64) -> Result<bool> {
+    let (map, end) = record_range(table);
+    // The key of the map, which comes first, is not a row's.
+    let dead = cx.txn.latest_scan_vec(Bound::Excluded(&map), end.as_ref().map(Vec::as_slice), 1)?;
+    let (first, last) = (row_key(table, below), row_key(table, u64::MAX));
+    Ok(dead.is_empty() && cx.txn.latest_scan_vec(Bound::Included(&first), Bound::Included(&last), 1)?.is_empty())
 }
 
 /// The pages of a table.

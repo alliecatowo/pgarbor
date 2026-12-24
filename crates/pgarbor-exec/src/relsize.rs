@@ -394,7 +394,8 @@ fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     Ok(Pages { heap: layout.pages(), ..Pages::default() })
 }
 
-/// `pg_tablespace_size(name | oid)`. `pg_default` holds the whole database; `pg_default` and
+/// `pg_tablespace_size(name | oid)`. `pg_default` holds the whole database, and is refused when one a user
+/// created would add to it; `pg_default` and
 /// `pg_global` are the only tablespaces, and an OID that names neither gives NULL, as PG does when
 /// its directory is missing.
 fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
@@ -411,6 +412,12 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
     };
     match oid {
         builtin::DEFAULT_TABLESPACE => {
+            // PG adds up every database, and another one's size cannot be told here.
+            let current = ex.cx.se.env.database();
+            let others = ex.cx.se.env.snapshot().data().databases.values();
+            if others.map(|d| d.oid).any(|oid| oid != current && oid >= pgarbor_common::FIRST_NORMAL_OID) {
+                return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+            }
             let database = Datum::Oid(ex.cx.se.env.database());
             database_size(ex, &[database])
         }

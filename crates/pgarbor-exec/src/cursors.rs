@@ -113,25 +113,30 @@ pub fn current_row(ex: &mut Executor, args: &[BoundExpr]) -> Result<Option<u64>>
 
 /// PostgreSQL locks a `FOR UPDATE`/`FOR SHARE` cursor's rows as it fetches them, and passes over a
 /// row the cursor's own transaction has updated or deleted since the cursor opened
-/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows among those not fetched yet;
-/// `fetched` counts the rows already passed.
-pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize) {
+/// (`heap_lock_tuple` reports `TM_SelfModified`). Drop such rows as the cursor reaches them: it moves
+/// `forward` rows past the `fetched` it has passed. A row it has not reached stays, as a rollback to a
+/// savepoint may restore it.
+pub fn skip_rewritten(opened: &ReadView, positions: &mut CursorPositions, rows: &mut Vec<Vec<Datum>>, fetched: usize, forward: usize) {
     // Entry 0 of the positions precedes the first row; entry `i + 1` belongs to `rows[i]`.
     if positions.0.len() <= rows.len() {
         return;
     }
-    let mut i = fetched.min(rows.len());
-    while i < rows.len() {
-        let rewritten = positions.0[i + 1]
+    let start = fetched.min(rows.len());
+    // Rows `start..kept` stay and `kept..next` go: they are removed at once, which moves the rest only once.
+    let (mut kept, mut next) = (start, start);
+    while next < rows.len() && kept - start < forward {
+        let rewritten = positions.0[next + 1]
             .iter()
             .any(|p| p.locked && p.rowid.is_some_and(|rowid| opened.written(&row_key(p.table, rowid))));
-        if rewritten {
-            rows.remove(i);
-            positions.0.remove(i + 1);
-        } else {
-            i += 1;
+        if !rewritten {
+            rows.swap(kept, next);
+            positions.0.swap(kept + 1, next + 1);
+            kept += 1;
         }
+        next += 1;
     }
+    rows.drain(kept..next);
+    positions.0.drain(kept + 1..next + 1);
 }
 
 fn cursor_state(message: String) -> PgError {
@@ -267,7 +272,13 @@ impl Portal {
         let mut out: Option<Vec<Vec<Datum>>> = if fetch_rows { Some(Vec::new()) } else { None };
         let mut none: Option<Vec<Vec<Datum>>> = None;
         if let Some(opened) = &self.opened {
-            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur);
+            let forward = match dir {
+                Direction::Forward | Direction::Relative => count,
+                Direction::Backward => count.saturating_neg(),
+                Direction::Absolute => count.saturating_sub(i64::try_from(self.cur).unwrap_or(i64::MAX)),
+            };
+            let forward = usize::try_from(forward.max(0)).unwrap_or(usize::MAX);
+            skip_rewritten(opened, Rc::make_mut(&mut self.positions), &mut self.rows, self.cur, forward);
         }
         let mut dir = dir;
         let mut count = count;

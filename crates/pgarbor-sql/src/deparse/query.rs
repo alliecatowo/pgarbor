@@ -2058,7 +2058,8 @@ fn without_search_cycle(bq: &BoundQuery, spec: &SearchCycle) -> Result<WrittenCt
     let added = usize::from(spec.search.is_some()) + 2 * usize::from(spec.cycle.is_some());
     let mut mark_values = None;
     if spec.cycle.is_some() {
-        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`.
+        // The recursive wrapper ends `..., CASE .. THEN to ELSE default END AS mark, path`, where each of the
+        // two is `CASE WHEN .. THEN default ELSE to END`, which gives the values their common type.
         let QueryBody::Select(sel) = &set.right.body else { return Err(shape()) };
         let mark = sel.target_list.len().checked_sub(2).and_then(|i| sel.target_list.get(i));
         let Some(ExprKind::Case(case)) = mark.map(|t| &t.expr.kind) else { return Err(shape()) };
