@@ -100,6 +100,7 @@ fn drop_owned_leaves_policies_of_other_owners() {
     execute(&mut s, "RESET ROLE; GRANT ALL ON d TO eve; SET ROLE eve");
     check(&mut s, &[("SELECT count(*) FROM d", "1")]);
 }
+
 /// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
 #[test]
 fn foreign_key_checks_need_execute_on_the_cast_function() {
@@ -453,5 +454,49 @@ fn an_index_element_takes_parentheses_around_a_field() {
             ("CREATE INDEX ON t ((c)[1])", "42601 syntax error at or near \"[\""),
             ("CREATE INDEX ON t (((ROW(a, b)::r).a), (c[1]), abs(a))", ""),
         ],
+    );
+}
+
+/// A stored `ROW(...)` of a composite type keeps its meaning when the type's attributes change, in a
+/// function body as in a view.
+#[test]
+fn a_stored_row_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c6 AS (a int, b int); CREATE TYPE c3 AS (a int, b int); CREATE TABLE tt(a int, b int)");
+    execute(&mut s, "CREATE TYPE d AS (a int, b int)");
+    for (ty, name) in [("c6", "6"), ("c3", "3"), ("tt", "t")] {
+        execute(&mut s, &format!("CREATE FUNCTION f{name}() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::{ty}).a"));
+        execute(&mut s, &format!("CREATE VIEW v{name} AS SELECT (ROW(1,2)::{ty}).a"));
+    }
+    execute(&mut s, "CREATE FUNCTION g1() RETURNS d LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT ROW(1,2)::d; END");
+    execute(&mut s, "CREATE FUNCTION g2() RETURNS d LANGUAGE sql RETURN ROW(1,2)::d");
+    execute(&mut s, "ALTER TYPE c6 DROP ATTRIBUTE b; ALTER TYPE c3 ADD ATTRIBUTE c int; ALTER TABLE tt RENAME COLUMN a TO aa");
+    execute(&mut s, "ALTER TYPE d DROP ATTRIBUTE a; ALTER TYPE d ADD ATTRIBUTE c int");
+    check(
+        &mut s,
+        &[
+            ("SELECT f6(), f3(), ft()", "1|1|1"),
+            ("SELECT * FROM v6, v3, vt", "1|1|1"),
+            ("SELECT g1()::text, g2()::text", "(2,)|(2,)"),
+            ("SELECT pg_get_viewdef('v6')", " SELECT (ROW(1)::c6).a AS a;"),
+            ("SELECT pg_get_viewdef('v3')", " SELECT (ROW(1, 2, NULL)::c3).a AS a;"),
+        ],
+    );
+}
+
+/// Renaming the type prints each stored text again, which must not lose what its `ROW(...)` meant.
+#[test]
+fn a_stored_row_printed_again_still_follows_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c AS (a int, b int); CREATE VIEW v AS SELECT ROW(1,2)::c AS x");
+    execute(&mut s, "CREATE FUNCTION f() RETURNS c LANGUAGE sql RETURN ROW(1,2)::c");
+    execute(&mut s, "ALTER TYPE c ADD ATTRIBUTE d int; ALTER TYPE c RENAME TO c2; ALTER TYPE c2 ADD ATTRIBUTE e int");
+    check(&mut s, &[("SELECT x::text, f()::text FROM v", "(1,2,,)|(1,2,,)")]);
+    execute(&mut s, "ALTER TYPE c2 DROP ATTRIBUTE a; ALTER TYPE c2 RENAME TO c3; ALTER TYPE c3 ADD ATTRIBUTE g int");
+    check(
+        &mut s,
+        &[("SELECT x::text, f()::text FROM v", "(2,,,)|(2,,,)"), ("SELECT pg_get_viewdef('v')", " SELECT ROW(2, NULL, NULL, NULL)::c3 AS x;")],
     );
 }
