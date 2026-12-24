@@ -541,6 +541,11 @@ impl Search {
     /// A semijoin whose right side is one relation with at most one row for each row of the left side is an inner
     /// join (PG `reduce_unique_semijoins`).
     pub fn reduce_unique_semijoins(&mut self, st: &PlannerState) -> Result<()> {
+        // The rows of an UPDATE, DELETE or a locking clause are read again when another transaction changed them, and
+        // that recheck only knows how to ask a semijoin for a partner.
+        if self.p.entries.iter().flatten().any(|e| e.scan().is_some_and(|s| s.with_rowid)) {
+            return Ok(());
+        }
         let mut at = 0;
         while let Some(special) = self.p.specials.get(at) {
             let (kind, x, y) = (special.kind, special.min_left, special.min_right);
