@@ -32,6 +32,7 @@
 //! * Duplicate index definitions are allowed (PG warns nothing).
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::errors as catalog_errors;
 use pgarbor_catalog::ext::opclass_does_not_exist;
 use pgarbor_catalog::index_am;
@@ -53,6 +54,12 @@ use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::ir::{BoundExpr, BoundStatement, ExprKind};
 use crate::names::QualName;
+
+/// PG DefineIndex: a relation of a kind that takes no index is "cannot create index on relation".
+fn kind_error(name: &str, kind: RelKind) -> PgError {
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{name}\""))
+        .with_detail(super::merge::relkind_detail(kind))
+}
 
 /// First OID of user objects (PG `FirstNormalObjectId`); lower OIDs are builtin/system objects.
 const FIRST_NORMAL_OID: Oid = 16384;
@@ -197,7 +204,17 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     }
     let env: &'a CatalogEnv = b.env;
     // DefineIndex looks the table up without a parse location: no POSITION field.
-    let rel = env.resolve_relation(qn.schema_str(), &qn.name)?;
+    // A sequence or an index is found by name but is not a Relation: DefineIndex refuses it by kind.
+    let rel = match env.resolve_class(qn.schema_str(), &qn.name)? {
+        ClassRef::Relation(oid) => {
+            env.snapshot().relation(oid).ok_or_else(|| catalog_errors::cache_lookup_failed("relation", oid))?
+        }
+        ClassRef::Sequence(_) => {
+            return Err(at(kind_error(&qn.name, RelKind::Sequence), qn.pos));
+        }
+        ClassRef::Index(_) => return Err(at(kind_error(&qn.name, RelKind::Index), qn.pos)),
+        _ => env.resolve_relation(qn.schema_str(), &qn.name)?,
+    };
     // PG DefineIndex: `IsSystemRelation` is the catalog OID range or a TOAST relation. A user table moved into
     // pg_catalog keeps its normal OID and stays indexable.
     if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_TOAST_NAMESPACE {
@@ -205,11 +222,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     }
     // PG DefineIndex: only these kinds take an index; any other kind is "cannot create index on relation".
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
-        return Err(at(
-            PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{}\"", rel.name))
-                .with_detail(super::merge::relkind_detail(rel.kind)),
-            qn.pos,
-        ));
+        return Err(at(kind_error(&rel.name, rel.kind), qn.pos));
     }
     Ok(rel)
 }
