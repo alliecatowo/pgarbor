@@ -497,6 +497,14 @@ impl<'a> CatalogTxn<'a> {
         let columns = remap(&key.columns)?;
         let Some(mut fk) = key.fk.clone() else { return Ok(()) };
         if fk.ref_table == partition && !creating {
+            // PG only foresees this for the table being attached. Further down, the referenced table
+            // fails its check for being in use.
+            if key.parent != 0 {
+                return Err(PgError::new(
+                    SqlState::OBJECT_IN_USE,
+                    format!("cannot ALTER TABLE \"{}\" because it is being used by active queries in this session", to.name),
+                ));
+            }
             return Err(PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 format!("cannot attach table \"{}\" as a partition because it is referenced by foreign key \"{}\"", to.name, key.name),
