@@ -47,6 +47,7 @@ pub(crate) fn resolve(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opt
             inner.statement = BoundStatement::Explain(Box::new(BoundExplain {
                 options: explain.options.clone(),
                 statement: Box::new(inner.statement),
+                option_error: explain.option_error.clone(),
             }));
             Ok(Some(inner))
         }
