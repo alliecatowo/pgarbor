@@ -640,7 +640,7 @@ impl Search {
         let Input { cost, again, .. } = Input::of(&node);
         let rel = &mut self.rels[at];
         rel.rows = 0.0;
-        let (relids, width) = (rel.relids, rel.width);
+        let (relids, width, needs) = (rel.relids, rel.width, rel.reads);
         rel.paths = vec![Rc::new(Path {
             what: What::Nothing,
             relids,
@@ -650,7 +650,8 @@ impl Search {
             disabled: 0,
             width,
             keys: Vec::new(),
-            needs: Relids::EMPTY,
+            // What is computed over the rows that are not there may still read others.
+            needs,
             checks: Vec::new(),
             searches: false,
             keeps_rows: true,

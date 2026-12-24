@@ -190,7 +190,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             note_columns_only_tested(st, &mut plan, sel)?;
         }
     } else {
-        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
+        pushdown::reduce_outer_joins(st, &mut plan, &mut Vec::new());
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;

@@ -11,7 +11,7 @@
 //! | [`add_to`] | makes the entry one of the members of the smallest part of the `FROM` clause that has all it is made of |
 //! | [`crate::joins`] | computes it where its columns meet, and lets outer joins make it NULL (`joins/computed.rs`) |
 //! | [`in_projections`] | the same for a `FROM` clause that is not planned there |
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use pgarbor_common::Result;
@@ -283,43 +283,54 @@ pub(crate) fn merge_projections(st: &mut PlannerState, root: &mut PlanNode) -> R
     if st.computed.is_empty() {
         return Ok(());
     }
-    let merged = |node: &mut PlanNode| merge_below(node);
-    merged(root)?;
-    for i in 0..st.subplans.len() {
-        merged(&mut st.subplans[i].plan)?;
+    let names: HashSet<(u32, u32)> = st.computed.keys().copied().collect();
+    merge_below(&names, root)?;
+    for sub in &mut st.subplans {
+        merge_below(&names, &mut sub.plan)?;
     }
     for cte in &mut st.ctes {
         match &mut cte.body {
-            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => merged(n)?,
+            CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => merge_below(&names, n)?,
             CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
-                merged(non_recursive)?;
-                merged(recursive)?;
+                merge_below(&names, non_recursive)?;
+                merge_below(&names, recursive)?;
             }
         }
     }
     Ok(())
 }
 
-fn merge_below(node: &mut PlanNode) -> Result<()> {
+fn merge_below(names: &HashSet<(u32, u32)>, node: &mut PlanNode) -> Result<()> {
     pgarbor_common::stack::check()?;
     if let NodeKind::Project(p) = &mut node.kind
         && let NodeKind::Project(below) = &p.input.kind
         && below.scan.is_none()
         && below.shown.is_none()
     {
-        let is_name = |v: &BoundExpr| matches!(v.kind, ExprKind::Column(_));
-        let (names, own): (Vec<&BoundExpr>, Vec<&BoundExpr>) =
-            p.input.vars.iter().zip(&below.exprs).filter(|(v, e)| v != e && is_name(v)).unzip();
-        let same = p.input.vars.iter().zip(&below.exprs).all(|(v, e)| v == e || is_name(v));
-        if same && !names.is_empty() {
+        let level = p.input.level;
+        let is_name = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && names.contains(&(level, c.rt_index)));
+        let computes = |i: usize, v: &BoundExpr| {
+            let passed = |k: u32| below.input.vars.get(k as usize) == Some(v);
+            is_name(v) && below.exprs.get(i).is_some_and(|e| e != v && !matches!(e.kind, ExprKind::InputRef(k) if passed(k)))
+        };
+        if p.input.vars.iter().enumerate().any(|(i, v)| computes(i, v)) {
             for e in &mut p.exprs {
-                *e = e.clone().transform(&mut |x| Ok(names.iter().position(|n| **n == x).map_or(x, |i| own[i].clone())))?;
+                *e = e.clone().transform_down(&mut |x| {
+                    let slot = match &x.kind {
+                        ExprKind::InputRef(i) => Some(*i as usize),
+                        _ => p.input.vars.iter().position(|v| *v == x),
+                    };
+                    Ok(match slot.and_then(|i| below.exprs.get(i)) {
+                        Some(own) => (own.clone(), false),
+                        None => (x, true),
+                    })
+                })?;
             }
             p.input = below.input.clone();
         }
     }
     for child in node.children_mut() {
-        merge_below(child)?;
+        merge_below(names, child)?;
     }
     Ok(())
 }

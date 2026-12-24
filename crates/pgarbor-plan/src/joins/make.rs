@@ -225,7 +225,8 @@ impl Search {
     /// The conditions that decide about partners, and those on the joined rows.
     fn split(&self, join: &Joined) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
         let (mut own, mut above) = (Vec::new(), Vec::new());
-        let there = |c: &super::computed::Computed| c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
+        // One with only a part of its members here has the others as outer rows.
+        let there = |c: &super::computed::Computed| !c.at.meets(join.relids) || c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
         for c in join.clauses.iter().map(|c| &self.p.clauses[*c]) {
             let e = self.p.spread(&c.expr, &there)?;
             if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
@@ -269,12 +270,20 @@ impl Search {
         let outer = self.make(st, &join.outer)?;
         let mut inner = self.make(st, &join.inner)?;
         let (own, above) = self.split(join)?;
-        let mut params = Vec::new();
+        let (mut params, mut parts) = (Vec::new(), Vec::new());
         if join.inner.needs.meets(join.outer.relids) {
-            let rels = self.p.rts_of(join.outer.relids);
+            let mut rels = self.p.rts_of(join.outer.relids);
+            // The rest of what a value is computed from can be the outer rows of a loop around this one.
+            parts = self.p.computed_between(join.outer.relids, path.needs);
+            rels.extend(parts.iter().map(|c| c.entry));
             crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
         }
-        let inner_params = params.into_iter().map(|(c, ty)| BoundExpr::new(ExprKind::Column(c), ty)).collect();
+        let there = |c: &super::computed::Computed| !parts.iter().any(|p| (p.entry, p.attnum) == (c.entry, c.attnum));
+        let value = |(c, ty): (pgarbor_sql::ir::ColumnRef, pgarbor_types::TypeId)| match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
+            Some(p) => self.p.spread(&p.expr, &there),
+            None => Ok(BoundExpr::new(ExprKind::Column(c), ty)),
+        };
+        let inner_params = params.into_iter().map(value).collect::<Result<_>>()?;
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);

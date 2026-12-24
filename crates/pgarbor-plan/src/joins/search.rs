@@ -394,6 +394,10 @@ impl Search {
                 rel.joins.push(*c);
             }
         }
+        // Else no order would be found in which the rows that a value computed here reads come first.
+        for c in self.p.computed.iter().filter(|c| c.at.within(relids) && !c.at.within(self.rels[a].relids) && !c.at.within(self.rels[b].relids)) {
+            rel.reads_directly = rel.reads_directly.or(c.reads.minus(relids));
+        }
         rel.class_joins = self.p.classes_leave(relids);
         self.rels.push(rel);
         self.at.insert(relids, self.rels.len() - 1);
@@ -431,7 +435,7 @@ impl Search {
             disabled: 0,
             width: r.width,
             keys: Vec::new(),
-            needs: Relids::EMPTY,
+            needs: r.reads,
             checks: Vec::new(),
             searches: false,
             keeps_rows: true,

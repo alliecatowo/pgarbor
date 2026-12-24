@@ -35,7 +35,8 @@ impl Problem {
     pub(super) fn meet_computed(&mut self, st: &PlannerState, lp: &LogicalPlan, outer: &Visible, visible: &mut Visible) {
         for rt in &lp.rels {
             let Some(computed) = st.computed.get(&(self.level, *rt)).filter(|_| !visible.contains_key(rt)) else { continue };
-            let members: Relids = computed.members.iter().copied().collect();
+            // Joins that change nothing may have been left out with some of them.
+            let members = computed.members.iter().copied().collect::<Relids>().and(self.base);
             let joins = self.join_scopes.iter().filter(|(scope, _)| scope.within(members)).map(|(_, id)| *id);
             let within = joins.fold(members, Relids::with);
             let mut named = outer.clone();
@@ -127,6 +128,14 @@ impl Problem {
         own.map(|c| crate::qual_order::per_row(st.ctx.env, &st.subplans, &c.expr)).sum::<f64>() * crate::cost::CPU_OPERATOR_COST
     }
 
+    /// The values computed from rows of `outer` and of `above`, the outer rows that a join of `outer` depends on (PG
+    /// `identify_current_nestloop_params`).
+    pub(super) fn computed_between(&self, outer: Relids, above: Relids) -> Vec<Computed> {
+        let have = outer.or(above).and(self.base);
+        let part = |c: &&Computed| !c.at.within(outer) && c.at.meets(outer.and(self.base)) && c.at.and(self.base).within(have);
+        self.computed.iter().filter(part).cloned().collect()
+    }
+
     /// The range entries whose columns the rows of `relids` have.
     pub(super) fn rts_of(&self, relids: Relids) -> Vec<u32> {
         let mut out: Vec<u32> = relids.and(self.base).iter().collect();
@@ -148,7 +157,8 @@ impl Search {
             return Ok(node);
         }
         let (mut vars, mut out, mut exprs) = (node.vars.clone(), node.out.clone(), node.vars.clone());
-        let there = |c: &Computed| node.vars.contains(&column(c));
+        // One that is computed from other members than these is a value of an outer row.
+        let there = |c: &Computed| !c.at.meets(relids) || node.vars.contains(&column(c));
         for c in missing {
             exprs.push(self.p.spread(&c.expr, &there)?);
             vars.push(column(c));

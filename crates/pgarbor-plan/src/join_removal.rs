@@ -38,14 +38,15 @@ fn has_subquery(plan: &LogicalPlan) -> bool {
 
 fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
     pgarbor_common::stack::check()?;
-    let removed = match &mut plan.node {
+    let level = plan.level;
+    let mut removed = match &mut plan.node {
         LogicalNode::Filter(f) => return remove_one(st, &mut f.input),
         LogicalNode::Join(j) => {
             if remove_one(st, &mut j.left)? || remove_one(st, &mut j.right)? {
                 let mut rels = [j.left.rels.as_slice(), j.right.rels.as_slice()].concat();
                 rels.sort_unstable();
                 rels.dedup();
-                plan.rels.retain(|r| rels.contains(r));
+                plan.rels.retain(|r| rels.contains(r) || st.computed.contains_key(&(level, *r)));
                 return Ok(true);
             }
             let (kept, other) = match j.join_type {
@@ -93,6 +94,10 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
         }
         _ => return Ok(false),
     };
+    // The values of merged sub-queries that only the join had all members of are computed from what is left.
+    let computed = plan.rels.iter().filter(|rt| st.computed.contains_key(&(level, **rt)) && !removed.rels.contains(rt));
+    removed.rels.extend(computed.copied().collect::<Vec<u32>>());
+    removed.rels.sort_unstable();
     *plan = removed;
     Ok(true)
 }

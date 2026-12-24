@@ -265,8 +265,9 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
             return Err(PgError::internal("projection width does not match its output columns"));
         }
         node.out.clone_from(&target.out);
-        // A presence marker is known upwards by its identity column, not by its constant.
-        if matches!(target.vars.last().map(|v| &v.kind), Some(ExprKind::Column(c)) if c.attnum == -6) {
+        // A presence marker is known upwards by its identity column, not by its constant, and the value of a merged
+        // sub-query by the column it was.
+        if target.vars.iter().zip(&target.exprs).any(|(v, e)| v != e && matches!(v.kind, ExprKind::Column(_))) {
             node.vars.clone_from(&target.vars);
         }
         Ok(node)
