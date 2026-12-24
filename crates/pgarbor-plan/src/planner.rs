@@ -225,6 +225,9 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
             costed.push(e.clone());
         }
     }
+    if p.has_srf {
+        costed = costed.iter().map(|e| crate::srf_cost::above(e, &p.input.vars)).collect();
+    }
     // A Sort, Unique or set operation computes nothing, so what is computed above one takes a Result node,
     // which hands every row on once more (PG `create_projection_path`).
     let sorted = matches!(p.input.node, LogicalNode::Sort(_) | LogicalNode::Distinct(_) | LogicalNode::SetOp(_));
@@ -336,7 +339,7 @@ fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], h
         let (rows, added) = crate::srf_cost::set_projection(st, &exprs, child_est.rows);
         let est = Estimate { rows, total_cost: child_est.total_cost + added, width, ..child_est };
         // What is computed from the results of the calls is projected above them.
-        let remaining = exprs.iter().any(|e| e.any(&mut |part| is_set_call(part) && !child.vars.contains(part)));
+        let remaining = exprs.iter().any(|e| crate::srf_cost::makes_set(e, &child.vars));
         let kind = if remaining {
             NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs }))
         } else {
@@ -367,6 +370,8 @@ fn is_set_call(e: &BoundExpr) -> bool {
 /// expression computes something from a call's result, the last level is below as well.
 fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
     let is_srf = is_set_call;
+    let exprs: Vec<BoundExpr> = exprs.iter().map(|e| crate::srf_cost::above(e, &input.vars)).collect();
+    let exprs = &exprs[..];
     let over = exprs.iter().any(|e| !is_srf(e) && e.any(&mut |n| is_srf(n)));
     let takes_set = |e: &BoundExpr| match &e.kind {
         ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),

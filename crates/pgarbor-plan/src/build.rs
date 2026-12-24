@@ -1125,7 +1125,7 @@ pub(crate) fn append_columns(input: LogicalPlan, added: Vec<BoundExpr>) -> Logic
         return input;
     }
     let added = exprs.iter().skip(input.vars.len());
-    let has_srf = added.clone().any(BoundExpr::contains_srf);
+    let has_srf = added.clone().any(|e| crate::srf_cost::makes_set(e, &input.vars));
     let mut out = input.out.clone();
     out.extend(added.map(|e| OutCol { name: "?column?".into(), ty: e.ty }));
     let (rels, level, n_visible) = (input.rels.clone(), input.level, exprs.len());
@@ -1167,12 +1167,14 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
     let n_visible = sel.visible_targets().count();
     let rels = input.rels.clone();
     let level = st.current_level();
+    // Sets that are grouping or window values are columns of the input by now.
+    let has_srf = sel.has_target_srfs && exprs.iter().any(|e| crate::srf_cost::makes_set(e, &input.vars));
     Ok(LogicalPlan {
         node: LogicalNode::Project(Box::new(LogicalProject {
             input,
             exprs: exprs.clone(),
             n_visible,
-            has_srf: sel.has_target_srfs,
+            has_srf,
         })),
         vars: exprs,
         out,

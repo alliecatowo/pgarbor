@@ -91,7 +91,7 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     let keys: Vec<usize> = q.order_by.iter().map(|k| k.target_idx).chain(on.iter().copied()).collect();
     let is_key = |i: usize| keys.contains(&i) || sel.group_by.exprs.contains(&i);
     // Sets that the input has made already, as grouping keys, are columns of it by now.
-    let makes_set = |e: &BoundExpr| e.contains_srf() && !p.input.vars.contains(e);
+    let makes_set = |e: &BoundExpr| crate::srf_cost::makes_set(e, &p.input.vars);
     let sets = p.has_srf
         && p.exprs.iter().any(makes_set)
         && keys.iter().all(|&i| p.exprs.get(i).is_some_and(|e| !e.contains_srf()));
