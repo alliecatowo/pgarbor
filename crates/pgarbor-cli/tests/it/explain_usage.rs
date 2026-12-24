@@ -54,3 +54,26 @@ fn pages_of_a_temporary_table_are_local_buffers() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("Buffers: local ") && !text.contains("Buffers: shared"), "{text}");
 }
+
+#[test]
+fn gather_counts_the_pages_its_workers_asked_for() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE t AS SELECT g FROM generate_series(1, 20000) g");
+    let sql = "SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; \
+               SET min_parallel_table_scan_size = 0; EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, FORMAT JSON) SELECT count(*) FROM t";
+    let rows = c.rows("main", sql);
+    let explained = match &rows[0][0] {
+        serde_json::Value::String(text) => serde_json::from_str(text).expect("EXPLAIN JSON"),
+        other => other.clone(),
+    };
+    // Finalize Aggregate, Gather, Partial Aggregate, Parallel Seq Scan.
+    let mut node = &explained[0]["Plan"];
+    let mut hits = Vec::new();
+    while node.is_object() {
+        hits.push(node["Shared Hit Blocks"].as_u64().expect("Shared Hit Blocks"));
+        node = &node["Plans"][0];
+    }
+    assert!(hits.len() == 4 && hits[3] > 0, "{explained}");
+    assert!(hits.windows(2).all(|pair| pair[0] >= pair[1]), "{explained}");
+}
