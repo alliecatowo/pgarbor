@@ -51,6 +51,8 @@ pub(crate) fn init_pending_namespace(cx: &mut ExecContext) -> Result<()> {
         ));
     }
     run_ddl(cx, |ddl| ddl.check_creatable_namespace(temp, ""))?;
+    Ok(())
+}
 
 /// A temporary type shadows a permanent one like a temporary table does, so maintenance code running
 /// another user's functions may not create one either (18.7 `typecmds.c`). The error undoes the
@@ -71,6 +73,7 @@ pub(crate) fn check_restricted_types(snapshot: &CatalogSnapshot, created: &[Obje
         };
         let message = format!("cannot create {what} within security-restricted operation");
         return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
+    }
     Ok(())
 }
 
