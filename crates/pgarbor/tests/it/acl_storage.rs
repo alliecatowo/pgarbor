@@ -219,3 +219,16 @@ fn copy_and_lock_check_the_statement_before_the_table() {
     let lock = error(&mut s, "LOCK TABLE nope");
     assert_eq!(lock, ("25P01".into(), "LOCK TABLE can only be used in transaction blocks".into()));
 }
+
+#[test]
+fn table_list_after_a_routine_keyword_named_table_grants_every_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_db, mut s) = new_session(&dir);
+    execute(&mut s, "CREATE ROLE r; CREATE SCHEMA routine; CREATE TABLE routine.t (x int); CREATE TABLE public.u (x int)");
+    let acl = "SELECT string_agg(relname || '=' || relacl::text, ' ' ORDER BY relname) FROM pg_class \
+               WHERE relnamespace IN ('routine'::regnamespace, 'public'::regnamespace) AND relname IN ('t', 'u')";
+    execute(&mut s, "GRANT SELECT ON routine.t, public.u TO r");
+    assert_eq!(one(&mut s, acl), Datum::text("t={postgres=arwdDxtm/postgres,r=r/postgres} u={postgres=arwdDxtm/postgres,r=r/postgres}"));
+    execute(&mut s, "REVOKE SELECT ON routine.t, public.u FROM r");
+    assert_eq!(one(&mut s, acl), Datum::text("t={postgres=arwdDxtm/postgres} u={postgres=arwdDxtm/postgres}"));
+}
