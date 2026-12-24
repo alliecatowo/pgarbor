@@ -129,3 +129,11 @@ pub(super) const DICT_XSYN: &[&str] = &[
     "CREATE TEXT SEARCH DICTIONARY xsyn (TEMPLATE = xsyn_template)",
     "COMMENT ON TEXT SEARCH DICTIONARY xsyn IS 'eXtended synonym dictionary'",
 ];
+
+pub(super) static DBLINK: &[&str] = &[
+    "ALTER FUNCTION dblink_connect_u(text) SECURITY DEFINER",
+    "ALTER FUNCTION dblink_connect_u(text, text) SECURITY DEFINER",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text) FROM public",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text, text) FROM public",
+    "CREATE FOREIGN DATA WRAPPER dblink_fdw VALIDATOR dblink_fdw_validator",
+];

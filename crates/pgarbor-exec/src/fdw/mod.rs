@@ -2,7 +2,11 @@
 //!
 //! The planner asks [`pgarbor_catalog::ddl::foreign::handler`] which handler a wrapper has and records
 //! what the wrapper decided in the [`ForeignScan`] node; [`ForeignRows`] is what runs it.
+mod connect;
+pub(crate) mod dblink;
+mod dblink_sql;
 mod file;
+mod pq;
 mod program;
 
 
@@ -94,9 +98,33 @@ pub(crate) fn build_scan(n: &ForeignScan, b: &mut BuildCtx) -> Result<Box<dyn Ro
 pub(crate) fn validate_options(cx: &mut ExecContext, symbol: &str, check: &OptionCheck) -> Result<bool> {
     match symbol {
         "file_fdw_validator" => file::validate(cx, &check.options, check.catalog)?,
+        "dblink_fdw_validator" => validate_dblink(&check.options, check.catalog)?,
         _ => return Ok(false),
     }
     Ok(true)
+}
+
+/// PG `dblink_fdw_validator`: libpq's options, `user` and the secret ones for a user mapping.
+fn validate_dblink(options: &[String], catalog: pgarbor_common::Oid) -> Result<()> {
+    const SERVER: &[&str] = &[
+        "service", "passfile", "channel_binding", "connect_timeout", "dbname", "host", "hostaddr", "port",
+        "options", "application_name", "keepalives", "keepalives_idle", "keepalives_interval", "keepalives_count",
+        "tcp_user_timeout", "sslmode", "sslnegotiation", "sslcompression", "sslcert", "sslkey", "sslcertmode",
+        "sslrootcert", "sslcrl", "sslcrldir", "sslsni", "requirepeer", "require_auth", "min_protocol_version",
+        "max_protocol_version", "ssl_min_protocol_version", "ssl_max_protocol_version", "gssencmode", "krbsrvname",
+        "gsslib", "gssdelegation", "target_session_attrs", "load_balance_hosts", "use_scram_passthrough",
+    ];
+    const MAPPING: &[&str] = &["user", "password", "sslpassword", "use_scram_passthrough"];
+    // `pg_foreign_server` and `pg_user_mapping`.
+    let valid: &[&str] = match catalog {
+        1417 => SERVER,
+        1418 => MAPPING,
+        _ => &[],
+    };
+    match split_options(options).into_iter().find(|(name, _)| !valid.contains(name)) {
+        Some((name, _)) => Err(invalid_option(name, valid)),
+        None => Ok(()),
+    }
 }
 
 /// `name=value` as `pg_options_to_table` splits it.

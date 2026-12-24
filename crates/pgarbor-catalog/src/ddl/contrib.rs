@@ -261,6 +261,15 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "dblink",
+        versions: &["1.2"],
+        comment: "connect to other PostgreSQL databases from within a database",
+        trusted: false,
+        scripts: scripts::dblink::SCRIPTS,
+        sql: super::contrib_sql::DBLINK,
+        ..NOTHING
+    },
+    Control {
         name: "earthdistance",
         versions: &["1.1", "1.2"],
         comment: "calculate great-circle distances on the surface of the Earth",
