@@ -1212,7 +1212,7 @@ fn wrap_set_body(q: &mut BoundQuery) -> Result<()> {
     let mut columns = Vec::new();
     for (n, c) in (1i16..).zip(&q.output) {
         sel.target_list.push(output(BoundExpr::column(0, 1, n, c.ty), c.name.clone()));
-        columns.push(RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false });
+        columns.push(RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() });
     }
     let output = q.output.clone();
     let body = std::mem::replace(&mut q.body, QueryBody::Select(Box::new(BoundSelect::empty())));
