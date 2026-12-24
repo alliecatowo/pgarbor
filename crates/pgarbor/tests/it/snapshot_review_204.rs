@@ -32,6 +32,40 @@ fn someone_waits(s: &mut Session) -> bool {
 }
 
 #[test]
+fn a_statement_snapshot_exported_after_a_truncate_shows_it() {
+    let db = Database::in_memory().expect("create");
+    let mut other = session(&db, "main");
+    let mut watcher = session(&db, "main");
+    execute(&mut other, "CREATE TABLE t (a int)");
+    execute(&mut other, "INSERT INTO t VALUES (1)");
+    execute(&mut other, "SELECT pg_advisory_lock(1)");
+    let (exported, id) = std::sync::mpsc::channel();
+    let (done, finish) = std::sync::mpsc::channel::<()>();
+    std::thread::scope(|scope| {
+        let db = &db;
+        // The exporting transaction stays open until the importer is done.
+        scope.spawn(move || {
+            let mut exporter = session(db, "main");
+            execute(&mut exporter, "BEGIN");
+            let id = text(&mut exporter, "SELECT pg_export_snapshot() FROM (SELECT pg_advisory_xact_lock(1)) l").remove(0);
+            exported.send(id).expect("send");
+            let _ = finish.recv_timeout(Duration::from_secs(60));
+        });
+        let waited = someone_waits(&mut watcher);
+        // The statement has its snapshot and has not exported it yet.
+        execute(&mut other, "TRUNCATE t");
+        execute(&mut other, "SELECT pg_advisory_unlock(1)");
+        assert!(waited, "the export did not wait");
+        let id = id.recv_timeout(Duration::from_secs(20)).expect("exported");
+        let mut importer = session(db, "main");
+        execute(&mut importer, RR);
+        execute(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        assert_eq!(rows(&mut importer, "SELECT count(*) FROM t"), [[Datum::Int8(0)]]);
+        done.send(()).expect("send");
+    });
+}
+
+#[test]
 fn a_privilege_revoked_while_lock_table_waits_is_refused() {
     let db = Database::in_memory().expect("create");
     let mut owner = session(&db, "main");
