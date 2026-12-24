@@ -236,8 +236,8 @@ pub(crate) fn method_search(
     distances: usize,
 ) -> IndexSearch {
     let predicate_sel = if predicate.is_empty() { 1.0 } else { rel.conjunction(predicate) };
-    let new: Vec<BoundExpr> = conds.iter().filter(|c| !implied_by(predicate, c)).cloned().collect();
-    let selectivity = predicate_sel * rel.conjunction(&new);
+    // PG `add_predicate_to_index_quals`: the predicate conjuncts the conditions do not imply join the conditions.
+    let selectivity = rel.conjunction(&with_predicate(predicate, conds));
     let (pages, tuples) = rel.index_size(idx, predicate_sel);
     let test = (conds.len() + distances) as f64 * CPU_OPERATOR_COST;
     let searches: f64 = conds
