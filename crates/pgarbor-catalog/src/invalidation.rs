@@ -8,10 +8,17 @@
 //! each snapshot swap. Stale -> re-parse/re-bind/re-plan (PG: `cached plan must not change result
 //! type` 0A000 if the result descriptor changed for a protocol-level prepared statement; that
 //! check is the session layer's).
+use crate::data::CatalogData;
+use crate::model::constraint::Constraint;
+use crate::model::index::Index;
+use crate::model::object::Trigger;
+use crate::model::relation::Relation;
+use crate::model::types::TypeDef;
 use crate::model::{ObjClass, ObjectAddress};
 use crate::snapshot::CatalogSnapshot;
+use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::Oid;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// What changed between two snapshots.
 // CONTRACT
@@ -157,4 +164,141 @@ pub fn table_children_changed(table: Oid, inv: &Invalidation, old: &CatalogSnaps
         }
         _ => false,
     })
+}
+/// Whether what a statement relies on to write `table`, or a table under it, differs between `old` and `new`.
+/// Records are compared, never how many there are. Other relations may have come and gone.
+pub fn writes_differ(old: &CatalogData, new: &CatalogData, table: Oid) -> bool {
+    // Not tied to one relation: functions, operators, collations and whatever else expressions name, and who
+    // may do what.
+    if old.functions != new.functions
+        || old.ext != new.ext
+        || old.roles != new.roles
+        || old.memberships != new.memberships
+        || old.parameter_acls != new.parameter_acls
+        || altered(&old.types, &new.types)
+        || altered(&old.namespaces, &new.namespaces)
+    {
+        return true;
+    }
+    // A column, a cast or a function may use any domain, also inside a composite or another domain.
+    fn of_domains(data: &CatalogData) -> impl Iterator<Item = &Constraint> {
+        data.constraints.values().filter(|c| c.domain != 0)
+    }
+    if of_domains(old).ne(of_domains(new)) {
+        return true;
+    }
+    // A relation of the same name that was not there may be the one the name means now.
+    let name = old.relations.get(&table).map(|r| r.name.as_str());
+    if new.relations.iter().any(|(oid, r)| Some(r.name.as_str()) == name && !old.relations.contains_key(oid)) {
+        return true;
+    }
+    // The tables above, whose bounds a row of a partition has to satisfy, then everything below any of them.
+    let mut tables = vec![table];
+    let mut at = 0;
+    while let Some(table) = tables.get(at).copied() {
+        at += 1;
+        for data in [old, new] {
+            let parents = data.relations.get(&table).into_iter().flat_map(|r| r.inherits.iter().copied());
+            let parents: Vec<Oid> = parents.filter(|oid| !tables.contains(oid)).collect();
+            tables.extend(parents);
+        }
+    }
+    let mut at = 0;
+    while let Some(table) = tables.get(at).copied() {
+        at += 1;
+        for data in [old, new] {
+            let children = data.relations.iter().filter(|(_, r)| r.inherits.contains(&table)).map(|(oid, _)| *oid);
+            let children: Vec<Oid> = children.filter(|oid| !tables.contains(oid)).collect();
+            tables.extend(children);
+        }
+    }
+    tables.iter().any(|&table| {
+        fn indexes(data: &CatalogData, table: Oid) -> impl Iterator<Item = &Index> {
+            data.indexes.values().filter(move |i| i.table == table)
+        }
+        fn constraints(data: &CatalogData, table: Oid) -> impl Iterator<Item = &Constraint> {
+            let on = move |c: &&Constraint| c.table == table || c.fk.as_ref().is_some_and(|f| f.ref_table == table);
+            data.constraints.values().filter(on)
+        }
+        fn triggers(data: &CatalogData, table: Oid) -> impl Iterator<Item = &Trigger> {
+            data.triggers.values().filter(move |t| t.relation == table)
+        }
+        old.relations.get(&table) != new.relations.get(&table)
+            || old.sequences.get(&table) != new.sequences.get(&table)
+            || indexes(old, table).ne(indexes(new, table))
+            || constraints(old, table).ne(constraints(new, table))
+            || triggers(old, table).ne(triggers(new, table))
+            || row_types_differ(old, new, table)
+    })
+}
+
+/// Whether a record of `old` is another one in `new`. Records that were added or dropped do not count.
+fn altered<T: PartialEq>(old: &BTreeMap<Oid, T>, new: &BTreeMap<Oid, T>) -> bool {
+    old.iter().any(|(oid, record)| new.get(oid).is_some_and(|now| now != record))
+}
+
+/// Whether a relation whose rows are values in a column of `table`, however deeply, differs.
+fn row_types_differ(old: &CatalogData, new: &CatalogData, table: Oid) -> bool {
+    let columns = |r: &Relation| r.columns.iter().map(|c| c.type_id.oid).collect::<Vec<Oid>>();
+    let mut types: Vec<Oid> = old.relations.get(&table).map(&columns).unwrap_or_default();
+    let mut at = 0;
+    while let Some(ty) = types.get(at).copied() {
+        at += 1;
+        let mut inner = Vec::new();
+        if ty >= FIRST_NORMAL_OID {
+            match old.types.get(&ty).map(|t| &t.def) {
+                Some(TypeDef::Domain { base, .. }) => inner.push(base.oid),
+                Some(TypeDef::Range(range)) => inner.push(range.subtype),
+                Some(TypeDef::Multirange { range, .. }) => inner.push(*range),
+                Some(_) => {}
+                None => inner.extend(old.types.values().filter(|t| t.array_type == ty).map(|t| t.oid)),
+            }
+            for (oid, relation) in old.relations.iter().filter(|(_, r)| r.rowtype == ty || r.array_type == ty) {
+                if new.relations.get(oid) != Some(relation) {
+                    return true;
+                }
+                inner.extend(columns(relation));
+            }
+        }
+        inner.retain(|ty| !types.contains(ty));
+        types.extend(inner);
+    }
+    false
+}
+
+
+#[cfg(test)]
+mod writes_differ_tests {
+    use super::writes_differ;
+    use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use crate::model::relation::{Persistence, RelKind};
+    use crate::testing::{bootstrapped, run};
+    use pgarbor_types::TypeId;
+
+    fn table(name: &str, inherits: Vec<pgarbor_common::Oid>) -> CreateTableSpec {
+        CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::of(23))],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_changes_to_what_a_write_uses_count() {
+        let (mut kv, env) = bootstrapped().expect("catalog");
+        let env = run(&mut kv, &env, |t| t.create_table(&table("t", Vec::new())).map(|_| ())).expect("t").1;
+        let t = env.snapshot().user_relations().find(|r| r.name == "t").expect("t").oid;
+        let other = run(&mut kv, &env, |d| d.create_table(&table("u", Vec::new())).map(|_| ())).expect("u").1;
+        assert!(!writes_differ(env.snapshot().data(), other.snapshot().data(), t));
+        let child = run(&mut kv, &other, |d| d.create_table(&table("c", vec![t])).map(|_| ())).expect("c").1;
+        assert!(writes_differ(other.snapshot().data(), child.snapshot().data(), t));
+    }
 }

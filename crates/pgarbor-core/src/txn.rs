@@ -258,6 +258,7 @@ pub struct Txn {
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
     pub(crate) overlay: Overlay,
+    pub(crate) attempts: crate::attempt::Attempts,
     /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
     pub(crate) guarded: Vec<GuardedWrite>,
     /// Other sessions do not wait for this transaction's snapshot ([`Txn::hide_snapshot`]).
@@ -387,6 +388,7 @@ impl Txn {
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
+            attempts: Default::default(),
             guarded: Vec::new(),
             snapshot_hidden: false,
             cursors: Default::default(),
@@ -888,6 +890,16 @@ impl Txn {
 
     /// Whether what this statement knows of the catalog, by its version `keys`, and of truncated tables is
     /// still true. For transactions that keep their snapshot.
+    /// Whether `relid` has the storage this statement's snapshot reads (no TRUNCATE or rewrite committed since).
+    pub fn storage_matches_head(&self, relid: RelId) -> bool {
+        let Some(snapshot) = self.snapshot.as_ref() else { return true };
+        let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        match &snapshot.later {
+            Some(later) => later.changed().get(&relid) == changed.get(&relid),
+            None => !changed.contains_key(&relid),
+        }
+    }
+
     pub fn catalog_matches_head(&self, keys: &[&[u8]]) -> Result<bool> {
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);

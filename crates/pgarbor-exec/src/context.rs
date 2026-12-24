@@ -584,6 +584,10 @@ pub struct StmtState {
     pub boundary_env: Option<CatalogEnv>,
     /// Procedural code committed or rolled back: the statement must not be run again.
     pub ended_transaction: bool,
+    /// How many transactions the statement has ended.
+    pub boundaries: u64,
+    /// Shared with the session's sender of notices.
+    pub sent_ahead: Rc<crate::restart::SentAhead>,
     /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
     pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
     /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`

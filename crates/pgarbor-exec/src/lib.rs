@@ -57,6 +57,7 @@ pub mod ddl_followup;
 pub mod ddl_objects;
 pub mod ddl_table;
 pub mod ddl_rewrite;
+pub mod restart;
 pub mod rewritten;
 mod detach;
 pub mod dml_conflict;

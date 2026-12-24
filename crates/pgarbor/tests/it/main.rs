@@ -7,6 +7,7 @@ mod after_trigger_role;
 mod concurrent_index_build;
 mod foreign_keys_beside_ddl;
 mod key_share_locks;
+mod restarted_statements;
 mod enum_new_value;
 mod lock_view;
 mod multirange_types;
