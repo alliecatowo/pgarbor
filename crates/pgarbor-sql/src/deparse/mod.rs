@@ -51,6 +51,10 @@ pub trait ColumnNamer {
     fn refnames(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The size of the largest merged column of this level and those around it: nothing larger can be one.
+    fn merged_size(&self) -> usize {
+        0
+    }
     /// The quoted name of the merged `USING` column of a join that reads as `e`.
     fn merged_column(&self, _e: &crate::ir::BoundExpr) -> Option<String> {
         None

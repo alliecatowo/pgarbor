@@ -245,12 +245,22 @@ impl ScopeNamer<'_> {
 impl ColumnNamer for ScopeNamer<'_> {
     fn merged_column(&self, e: &BoundExpr) -> Option<String> {
         let Some((_, name)) = self.merged.iter().find(|(value, _)| value == e) else {
-            // A merged column of an enclosing level, read from below it.
+            // A merged column of an enclosing level, read from below it. This is asked of every node, so
+            // only one small enough to be such a column is copied and looked through.
+            let limit = self.outer.map_or(0, |outer| outer.merged_size());
+            if limit == 0 || larger_than(e, limit) {
+                return None;
+            }
             let mut lowered = e.clone();
             return lower_levels(&mut lowered).then(|| self.outer?.merged_column(&lowered)).flatten();
         };
         let through = first_column(e).and_then(|id| self.join_reference(id, self.qualify));
         through.or_else(|| quote_identifier(name).ok())
+    }
+
+    fn merged_size(&self) -> usize {
+        let own = self.merged.iter().map(|(value, _)| node_count(value)).max().unwrap_or(0);
+        own.max(self.outer.map_or(0, |outer| outer.merged_size()))
     }
 
     fn column(&self, col: &ColumnRef) -> Option<String> {
@@ -512,6 +522,24 @@ fn level_column_names(env: &pgarbor_catalog::CatalogEnv, from: &[FromItem], rt: 
             names
         })
         .collect()
+}
+
+fn node_count(e: &BoundExpr) -> usize {
+    let mut n = 0;
+    e.walk(&mut |_| {
+        n += 1;
+        true
+    });
+    n
+}
+
+/// Whether `e` has more than `limit` nodes, looking at no more than that.
+fn larger_than(e: &BoundExpr, limit: usize) -> bool {
+    let mut n = 0;
+    e.any(&mut |_| {
+        n += 1;
+        n > limit
+    })
 }
 
 /// Move every column reference of `e` one query level inwards. False when some reference is to
