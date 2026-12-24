@@ -233,14 +233,16 @@ impl CatalogEnv {
     }
 
     /// The session's temporary namespace, when it has been created.
-    /// `tables` without the temporary tables of other sessions, which no statement reads through
-    /// their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
+    /// The inheritance tree `tables`, its root first, without the temporary tables of other sessions below
+    /// the root: no statement reads them through their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
     pub fn without_other_temp(&self, mut tables: Vec<Oid>) -> Vec<Oid> {
         let own = self.path.temp_namespace;
+        let root = tables.first().copied();
         tables.retain(|oid| {
-            self.snapshot.relation(*oid).is_none_or(|r| {
-                r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
-            })
+            Some(*oid) == root
+                || self.snapshot.relation(*oid).is_none_or(|r| {
+                    r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
+                })
         });
         tables
     }

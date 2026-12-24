@@ -17,6 +17,7 @@ mod predefined_data_roles;
 mod range_support;
 mod locking_clauses;
 mod locking_clause_errors;
+mod load_library;
 mod session_state;
 mod snapshot_export;
 mod snapshot_review_204;

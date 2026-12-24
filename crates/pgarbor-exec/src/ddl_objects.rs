@@ -266,6 +266,7 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
 }
 
 fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> Result<ExecResult> {
+    crate::temp::check_not_other_temp(&cx.se.env, spec.table, "create indexes")?;
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     evaluate_constant_calls(cx, spec)?;
     if concurrently {

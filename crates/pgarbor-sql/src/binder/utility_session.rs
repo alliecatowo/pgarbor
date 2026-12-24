@@ -418,6 +418,14 @@ pub fn bind_show(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     Ok(BoundStatement::Show(Some(parts.join("."))))
 }
 
+/// `LOAD 'filename'`: PostgreSQL's grammar takes a string literal only.
+pub fn bind_load(file: &Ident) -> Result<BoundStatement> {
+    if file.quote_style != Some('\'') {
+        return Err(PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{file}\"")));
+    }
+    Ok(BoundStatement::Load(file.value.clone()))
+}
+
 /// DISCARD.
 pub fn bind_discard(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let _ = b;
