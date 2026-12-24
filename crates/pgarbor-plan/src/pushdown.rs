@@ -35,6 +35,8 @@
 //!   original query (tests: row-count equality on small fixtures).
 //!
 //! The helper predicates below are used by `index`, `join` and `subplan` as well.
+use pgarbor_types::cast::{CastPlan, CastStep};
+use pgarbor_types::catalog_data::builtin_proc;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ColumnRef, ExprKind, OpExpr, OpRef};
 use pgarbor_types::{Datum, TypeId};
@@ -219,6 +221,15 @@ fn drop_implied_equalities(conj: &mut Vec<BoundExpr>) {
 // Strictness
 // ---------------------------------------------------------------------------------------------
 
+/// Whether the cast of NULL is NULL: it is, unless it calls a function that is not strict. `of_user` answers for the
+/// functions that users made.
+pub(crate) fn strict_cast(plan: &CastPlan, of_user: impl Fn(Oid) -> bool) -> bool {
+    plan.steps.iter().all(|step| match step {
+        CastStep::Func { proc, .. } => builtin_proc(*proc).map_or_else(|| of_user(*proc), |p| p.strict),
+        _ => true,
+    })
+}
+
 /// `e` evaluates to NULL whenever every level-0 column of `rels` is NULL (a strict value expression
 /// over such a column). Conservative: `false` when unsure.
 fn null_forced(e: &BoundExpr, rels: &[u32]) -> bool {
@@ -230,7 +241,7 @@ fn null_forced(e: &BoundExpr, rels: &[u32]) -> bool {
         ExprKind::FuncCall(f) => {
             f.strict && !f.retset && f.args.iter().any(|a| null_forced(a, rels))
         }
-        ExprKind::Cast(c) => null_forced(&c.arg, rels),
+        ExprKind::Cast(c) => strict_cast(&c.plan, |_| false) && null_forced(&c.arg, rels),
         ExprKind::Collate(c) => null_forced(&c.arg, rels),
         ExprKind::NullIf(n) => null_forced(&n.left, rels),
         ExprKind::Bool(b) if b.op == BoolOp::Not => b.args.iter().any(|a| null_forced(a, rels)),

@@ -120,8 +120,11 @@ fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
     }
 }
 
-pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
+pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
     let rows = cost::estimate_scan_rows(st, scan)?;
+    if let Some(rel) = tree_of(st, level, scan)? {
+        return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
+    }
     if let ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } = &scan.source {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
             return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
@@ -143,7 +146,7 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attn
             if let Some(c) = local_column(e) {
                 if let Some(below) = scan_of(input, c.rt_index) {
                     pgarbor_common::stack::check()?;
-                    return Ok(Values { rows, ..values_of_scan(st, below, c.attnum)? });
+                    return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
                 }
             }
         }
@@ -154,7 +157,7 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attn
 fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_rows: f64) -> Result<Values<'a>> {
     if let Some(c) = local_column(e) {
         if let Some(scan) = scan_of(side, c.rt_index) {
-            return values_of_scan(st, scan, c.attnum);
+            return values_of_scan(st, side.level, scan, c.attnum);
         }
     }
     Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
@@ -271,6 +274,46 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
     }))
 }
 
+/// `estimate_multivariate_bucketsize`: the share of a bucket that statistics over several hash keys of one
+/// table tell, and which keys they account for. `scan_of` finds the scan of a range entry of level `level`.
+pub(crate) fn joint_bucket<'p>(
+    st: &PlannerState<'_>,
+    level: u32,
+    keys: &[Option<&BoundExpr>],
+    scan_of: impl Fn(u32) -> Option<&'p LogicalScan>,
+) -> Result<(f64, Vec<bool>)> {
+    let mut used = vec![false; keys.len()];
+    let mut share = 1.0f64;
+    let columns: Vec<Option<ColumnRef>> = keys.iter().map(|k| k.and_then(local_column)).collect();
+    let mut tables: Vec<u32> = columns.iter().flatten().map(|c| c.rt_index).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for rt in tables {
+        let mut vars: Vec<i16> = columns.iter().flatten().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        let Some(scan) = scan_of(rt).filter(|_| vars.len() > 1) else { continue };
+        let rel = match (tree_of(st, level, scan)?, &scan.source) {
+            (Some(rel), _) => rel,
+            (None, ScanSource::Table { table, is_virtual: false }) => match RelEstimate::of(st, table.oid)? {
+                Some(rel) => rel,
+                None => continue,
+            },
+            _ => continue,
+        };
+        while let Some((counted, n)) = rel.counted_together(&vars) {
+            if n > 0.0 {
+                share = share.min(1.0 / n);
+            }
+            for (used, c) in used.iter_mut().zip(&columns) {
+                *used |= c.as_ref().is_some_and(|c| c.rt_index == rt && counted.contains(&c.attnum));
+            }
+            vars.retain(|a| !counted.contains(a));
+        }
+    }
+    Ok((share, used))
+}
+
 /// Share of the inner rows in the hash bucket of a value of `key`, with `buckets` buckets.
 pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &BoundExpr, side_rows: f64, buckets: f64) -> Result<f64> {
     Ok(share_of_bucket(&values(st, side, key, side_rows)?, buckets))
@@ -334,8 +377,20 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
 
 /// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
 fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
-    match scan_of(input, rt).map(|scan| &scan.source) {
-        Some(ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. }) => RelEstimate::of(st, table.oid),
+    let Some(scan) = scan_of(input, rt) else { return Ok(None) };
+    if let Some(rel) = tree_of(st, input.level, scan)? {
+        return Ok(Some(rel));
+    }
+    match &scan.source {
+        ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } => RelEstimate::of(st, table.oid),
+        _ => Ok(None),
+    }
+}
+
+/// The estimate of a whole inheritance tree, if `scan` reads one and it has statistics.
+fn tree_of<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan) -> Result<Option<RelEstimate<'a>>> {
+    match &scan.source {
+        ScanSource::Table { table, is_virtual: false } if st.is_inherit_scan(level, scan.rt_index) => RelEstimate::of_tree(st, table.oid),
         _ => Ok(None),
     }
 }
@@ -383,7 +438,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
             (Some(scan), Some(rel)) => {
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, scan, *attnum)?;
+                    let v = values_of_scan(st, input.level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     guess |= v.distinct().1;
                 }
@@ -392,7 +447,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
             (Some(scan), None) => {
                 let mut factors = Vec::new();
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, scan, *attnum)?;
+                    let v = values_of_scan(st, input.level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     let (n, guessed) = v.distinct();
                     guess |= guessed;

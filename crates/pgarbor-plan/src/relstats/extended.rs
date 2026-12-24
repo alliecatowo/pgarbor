@@ -91,6 +91,17 @@ impl<'a> Extended<'a> {
     pub fn load(plan: &PlanContext<'_>, table: Oid, stats: Option<&'a RelationStats>, inherited: bool) -> Extended<'a> {
         let mut out = Extended::default();
         let Some(stats) = stats else { return out };
+        // The statistics of an index expression (PG `examine_variable` looks at the indexes first).
+        for idx in plan.env.snapshot().indexes_of(table).into_iter().filter(|i| !inherited && i.predicate.is_none()) {
+            let Some(counted) = stats.index(idx.oid) else { continue };
+            for (at, key) in idx.keys.iter().enumerate() {
+                let Some(bound) = key.expr.as_ref().and_then(|stored| bind(plan, stored, table)) else { continue };
+                let found = counted.columns.iter().find(|c| usize::try_from(c.attnum).is_ok_and(|n| n == at + 1));
+                if found.is_some() && !out.exprs.iter().any(|(e, _)| *e == bound) {
+                    out.exprs.push((bound, found));
+                }
+            }
+        }
         for data in stats.extended.iter().filter(|e| e.inherited == inherited) {
             let Some(object) = plan.env.snapshot().statistic_ext(data.statistic) else { continue };
             let mut dims = object.keys.clone();
@@ -193,7 +204,7 @@ impl RelEstimate<'_> {
                 _ => false,
             },
             ExprKind::Column(_) => e.ty == TypeId::BOOL && column_of(e).map(|a| add(out, a)).is_some(),
-            _ => match column_test(e) {
+            _ => match column_test(self.env, e) {
                 Some(t) if self.value(t.value).is_some() => {
                     add(out, t.attnum);
                     true
@@ -251,7 +262,7 @@ impl RelEstimate<'_> {
                 }
             }
             ExprKind::Column(_) => column_of(e).and_then(at).is_some_and(|v| *v == Datum::Bool(true)),
-            _ => match column_test(e) {
+            _ => match column_test(self.env, e) {
                 Some(t) => match (at(t.attnum), self.value(t.value)) {
                     (Some(v), Some(value)) => self.holds(strip_relabel(t.value).ty, v, t.op, value),
                     _ => false,
@@ -361,7 +372,7 @@ impl RelEstimate<'_> {
             },
             ExprKind::Column(_) => column_of(e).filter(|_| e.ty == TypeId::BOOL),
             ExprKind::ScalarArrayOp(s) => column_of(&s.left).filter(|_| s.use_or && s.op.name == "=" && self.array(&s.right).is_some()),
-            _ => column_test(e).filter(|t| t.op == "=" && known(t.value)).map(|t| t.attnum),
+            _ => column_test(self.env, e).filter(|t| t.op == "=" && known(t.value)).map(|t| t.attnum),
         }
     }
 
@@ -416,25 +427,35 @@ impl RelEstimate<'_> {
         related.iter().filter_map(|a| columns.get(a)).product::<f64>().clamp(0.0, 1.0)
     }
 
+    /// The columns among `vars` that one statistics object counted together, and their distinct count.
+    /// An object with most expressions among them wins, then one with most columns.
+    pub(crate) fn counted_together(&self, vars: &[i16]) -> Option<(Vec<i16>, f64)> {
+        let mut best: Option<(Vec<i16>, f64)> = None;
+        let mut matched = (0, 0);
+        for object in &self.extended.objects {
+            let Some(items) = object.data.ndistinct.as_deref() else { continue };
+            let shared: Vec<i16> = vars.iter().copied().filter(|a| object.dims.contains(a)).collect();
+            let exprs = shared.iter().filter(|a| **a <= EXPRESSION).count();
+            let of_kind = (exprs, shared.len() - exprs);
+            if shared.len() < 2 || of_kind <= matched {
+                continue;
+            }
+            let exact = items.iter().find(|i| i.attrs.len() == shared.len() && i.attrs.iter().all(|a| shared.contains(&object.id(*a))));
+            if let Some(item) = exact {
+                matched = of_kind;
+                best = Some((shared, item.ndistinct));
+            }
+        }
+        best
+    }
+
     /// The distinct counts to multiply for grouping by `vars`: one for each set of them that a statistics
     /// object counted together, one for each other (`estimate_multivariate_ndistinct`).
     pub(crate) fn distinct_factors(&self, vars: &[i16]) -> Vec<f64> {
         let mut left = vars.to_vec();
         let mut out = Vec::new();
         while left.len() > 1 {
-            let mut best: Option<(Vec<i16>, f64)> = None;
-            for object in &self.extended.objects {
-                let Some(items) = object.data.ndistinct.as_deref() else { continue };
-                let shared: Vec<i16> = left.iter().copied().filter(|a| object.dims.contains(a)).collect();
-                if shared.len() < 2 || best.as_ref().is_some_and(|(b, _)| b.len() >= shared.len()) {
-                    continue;
-                }
-                let exact = items.iter().find(|i| i.attrs.len() == shared.len() && i.attrs.iter().all(|a| shared.contains(&object.id(*a))));
-                if let Some(item) = exact {
-                    best = Some((shared, item.ndistinct));
-                }
-            }
-            let Some((counted, n)) = best else { break };
+            let Some((counted, n)) = self.counted_together(&left) else { break };
             out.push(n);
             left.retain(|a| !counted.contains(a));
         }

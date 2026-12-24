@@ -156,7 +156,7 @@ fn walk_insert(i: &mut BoundInsert, depth: u32, f: &mut Visit<'_>) -> Result<()>
     Ok(())
 }
 
-fn walk_update(u: &mut BoundUpdate, depth: u32, f: &mut Visit<'_>) -> Result<()> {
+pub(super) fn walk_update(u: &mut BoundUpdate, depth: u32, f: &mut Visit<'_>) -> Result<()> {
     walk_range(&mut u.range_table, depth, f)?;
     for cte in &mut u.ctes {
         match &mut cte.body {
@@ -179,7 +179,7 @@ fn walk_update(u: &mut BoundUpdate, depth: u32, f: &mut Visit<'_>) -> Result<()>
     Ok(())
 }
 
-fn walk_delete(d: &mut BoundDelete, depth: u32, f: &mut Visit<'_>) -> Result<()> {
+pub(super) fn walk_delete(d: &mut BoundDelete, depth: u32, f: &mut Visit<'_>) -> Result<()> {
     walk_range(&mut d.range_table, depth, f)?;
     for cte in &mut d.ctes {
         match &mut cte.body {

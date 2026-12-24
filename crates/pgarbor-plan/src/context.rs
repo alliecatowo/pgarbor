@@ -202,6 +202,8 @@ pub struct PlannerState<'a> {
     pub partitioned: Vec<pgarbor_common::Oid>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// Who scans each table, for who may see its statistics.
+    pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
     pub depends_on_role: bool,
     pub dep_relations: Vec<Oid>,
@@ -285,6 +287,7 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),
             view_access: Vec::new(),
+            stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,
             dep_relations: Vec::new(),
