@@ -1510,7 +1510,7 @@ impl<'e> Printer<'e> {
                     }
                     differs.then_some(list)
                 });
-                if refname != current_name(self.env, *oid, name) || renamed.is_some() {
+                if entry.written_alias || refname != current_name(self.env, *oid, name) || renamed.is_some() {
                     self.push_alias(&refname)?;
                 }
                 if let Some(cols) = &renamed {
@@ -1535,7 +1535,7 @@ impl<'e> Printer<'e> {
                     quote_identifier(&name)?
                 };
                 self.buf.push_str(&rel);
-                if refname != name {
+                if entry.written_alias || refname != name {
                     self.push_alias(&refname)?;
                 }
             }

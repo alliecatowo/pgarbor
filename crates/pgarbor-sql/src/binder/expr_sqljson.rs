@@ -260,6 +260,13 @@ fn behavior(
             } else {
                 CastContext::Explicit
             };
+            // PG 18.6 turns a boolean DEFAULT of a string result, whatever it says, into the jsonb `false`.
+            let arg = if arg.ty().oid == oids::BOOL && is_string(env, base) && !arg.expr.as_const().is_some_and(Datum::is_null) {
+                let jsonb = Datum::Jsonb(pgarbor_types::json::Jsonb::Bool(false));
+                BoundArg::new(BoundExpr::constant(jsonb, TypeId::of(oids::JSONB)), arg.pos)
+            } else {
+                arg
+            };
             // The cast PG adds here is an explicit one, so the stored definition shows it. What it coerces at
             // run time (a jsonb, a null, a boolean for other than integer) has none.
             let at_run_time = arg.ty().oid == oids::JSONB
