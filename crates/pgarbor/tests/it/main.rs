@@ -186,6 +186,7 @@ mod record_shape_reassign;
 mod rename_stored_text;
 mod view_stored_columns;
 mod server_files;
+mod server_version;
 mod database_locale;
 mod shared_catalog_ddl;
 mod shared_catalog_read;
