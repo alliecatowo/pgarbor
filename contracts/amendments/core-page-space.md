@@ -12,6 +12,8 @@ Replaces the free slot list of `exec-row-order` as the source of new slots; exte
 - Inserts choose their page as PostgreSQL does: the current target, then a listed page, then the end. An
   update stays on the page of the old version when it fits there, pruning versions ended by committed
   transactions that no snapshot needs; heap-only ones free their line pointers.
+- A `vacated_key` entry may carry the end (u64 BE) of a run of slots no version ever had: the unused end of
+  a page the table grew past, written by the next commit that records moved rows.
 
 ## Known differences from PostgreSQL 18.6
 
