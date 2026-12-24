@@ -320,6 +320,10 @@ pub fn exec_maintenance(
 ) -> Result<ExecResult> {
     match kind {
         MaintenanceKind::Cluster { verbose } => {
+            // PG RangeVarCallbackMaintainsTable: the named table needs MAINTAIN before anything is locked.
+            if let Some(&table) = targets.first() {
+                perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[])?;
+            }
             for &oid in targets {
                 crate::rel_locks::lock_relation(cx, oid, CoreLockMode::AccessExclusive)?;
             }
