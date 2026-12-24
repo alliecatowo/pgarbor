@@ -27,13 +27,13 @@ fn disabled_rule_does_not_fire_until_enabled() {
     run(&mut s, "CREATE RULE r AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a);");
     run(&mut s, "ALTER TABLE t DISABLE RULE r;");
     run(&mut s, "INSERT INTO t VALUES (1);");
-    assert_eq!(value(&mut s, "SELECT count(*) FROM log"), "0");
+    assert_eq!(value(&mut s, "SELECT count(*)::text FROM log"), "0");
     run(&mut s, "ALTER TABLE t ENABLE RULE r;");
     run(&mut s, "INSERT INTO t VALUES (2);");
-    assert_eq!(value(&mut s, "SELECT count(*) FROM log"), "1");
+    assert_eq!(value(&mut s, "SELECT count(*)::text FROM log"), "1");
     run(&mut s, "ALTER TABLE t ENABLE ALWAYS RULE r;");
     run(&mut s, "INSERT INTO t VALUES (3);");
-    assert_eq!(value(&mut s, "SELECT count(*) FROM log"), "2");
+    assert_eq!(value(&mut s, "SELECT count(*)::text FROM log"), "2");
 }
 
 #[test]
