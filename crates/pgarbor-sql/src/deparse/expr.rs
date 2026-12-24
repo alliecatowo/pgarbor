@@ -375,6 +375,22 @@ fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<(
     push_args(ctx, args, false, out)
 }
 
+/// The fields of a `ROW(..)`.
+fn row_fields(ctx: &DeparseCtx, fields: &[BoundExpr], out: &mut String) -> Result<()> {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        expr(ctx, field, out)?;
+        // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
+        if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
+            out.push_str("::");
+            out.push_str(&type_display_name(ctx, field.ty)?);
+        }
+    }
+    Ok(())
+}
+
 /// `ORDER BY` / `WITHIN GROUP` keys (PG `get_rule_orderby`): `DESC` and non-default NULLS placement.
 fn sort_list(ctx: &DeparseCtx, items: &[SortExpr], out: &mut String) -> Result<()> {
     for (i, s) in items.iter().enumerate() {
@@ -693,17 +709,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::Row(r) => {
             out.push_str("ROW(");
-            for (i, field) in r.args.iter().enumerate() {
-                if i > 0 {
-                    out.push_str(", ");
-                }
-                expr(ctx, field, out)?;
-                // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
-                if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
-                    out.push_str("::");
-                    out.push_str(&type_display_name(ctx, field.ty)?);
-                }
-            }
+            row_fields(ctx, &r.args, out)?;
             out.push(')');
             if r.explicit_cast {
                 out.push_str("::");
@@ -788,7 +794,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::RowCompare(r) => {
             out.push_str("(ROW(");
-            expr_list(ctx, &r.left, out)?;
+            row_fields(ctx, &r.left, out)?;
             out.push_str(") ");
             out.push_str(match r.kind {
                 RowCompareKind::Lt => "<",
@@ -797,7 +803,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 RowCompareKind::Ge => ">=",
             });
             out.push_str(" ROW(");
-            expr_list(ctx, &r.right, out)?;
+            row_fields(ctx, &r.right, out)?;
             out.push_str("))");
             Ok(())
         }
