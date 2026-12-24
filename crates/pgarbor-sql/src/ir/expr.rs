@@ -188,6 +188,9 @@ pub struct FuncCallExpr {
     /// The `nextval` of an identity column's default (PG `NextValueExpr`): the right to insert
     /// covers it, so the sequence's own privileges are not asked for.
     pub identity_next: bool,
+    /// The call as written with `name => value`: how many arguments came by position, then the declared parameter and
+    /// name of each named one, in written order. A stored definition prints it that way again.
+    pub written_args: Option<Box<(usize, Vec<(usize, String)>)>>,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.

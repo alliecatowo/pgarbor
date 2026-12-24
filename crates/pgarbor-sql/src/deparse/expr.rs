@@ -219,6 +219,27 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
     Ok(())
 }
 
+/// The arguments of a call written with `name => value`; the defaults it left out stay out.
+fn named_args(ctx: &DeparseCtx, written: &(usize, Vec<(usize, String)>), args: &[BoundExpr], variadic: bool, out: &mut String) -> Result<()> {
+    let (positional, named) = written;
+    let order = (0..*positional).map(|at| (at, None)).chain(named.iter().map(|(at, name)| (*at, Some(name))));
+    for (i, (at, name)) in order.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if variadic && at + 1 == args.len() {
+            out.push_str("VARIADIC ");
+        }
+        if let Some(name) = name {
+            out.push_str(&pgarbor_types::text::format::quote_identifier(name)?);
+            out.push_str(" => ");
+        }
+        let arg = args.get(at).ok_or_else(|| PgError::internal("named argument without a parameter"))?;
+        argument(ctx, arg, out)?;
+    }
+    Ok(())
+}
+
 /// The operand under the domain coercions that a domain-typed column needs to read as its base type.
 /// PG reads such a Var directly, so no coercion is written around it.
 fn implicit_coercion_operand(e: &BoundExpr) -> &BoundExpr {
@@ -926,7 +947,10 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     }
     out.push_str(&function_display_name(ctx, f.func, &f.name, &f.args, f.variadic)?);
     out.push('(');
-    push_args(ctx, &f.args, f.variadic, out)?;
+    match f.written_args.as_deref().filter(|_| !ctx.opts.explain) {
+        Some(written) => named_args(ctx, written, &f.args, f.variadic, out)?,
+        None => push_args(ctx, &f.args, f.variadic, out)?,
+    }
     out.push(')');
     Ok(())
 }
@@ -1475,7 +1499,7 @@ mod tests {
                         sql_at_local: false,
                         identity_next: false,
                         input_collation: 0,
-                        packed_arg: false,
+                        packed_arg: false, written_args: None,
                     })),
                     TypeId::FLOAT8,
                 )
@@ -1509,7 +1533,7 @@ mod tests {
                         sql_normalize,
                         sql_at_time_zone: false,
                         sql_at_local: false,
-                        input_collation: 0,
+                        input_collation: 0, written_args: None,
                     })),
                     TypeId::TEXT,
                 )
@@ -1542,7 +1566,7 @@ mod tests {
                         sql_at_time_zone,
                         sql_at_local,
                         identity_next: false,
-                        input_collation: 0,
+                        input_collation: 0, written_args: None,
                     })),
                     TypeId::TIMESTAMPTZ,
                 )
@@ -1578,7 +1602,7 @@ mod tests {
                     sql_at_local: false,
                     identity_next: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: false, written_args: None,
                 })),
                 TypeId::TEXT,
             );
@@ -1599,7 +1623,7 @@ mod tests {
                     sql_at_local: false,
                     identity_next: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: false, written_args: None,
                 })),
                 TypeId::new(1184, -1),
             );

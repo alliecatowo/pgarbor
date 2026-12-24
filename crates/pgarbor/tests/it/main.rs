@@ -80,6 +80,7 @@ mod ctid;
 mod cte_scope_contract;
 mod explain_json_table;
 mod explain_key_text;
+mod view_named_arguments;
 mod array_in_element_type;
 mod composite_chain_cycle;
 mod from_pseudo_function;

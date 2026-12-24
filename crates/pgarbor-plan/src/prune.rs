@@ -665,7 +665,7 @@ pub fn support_call(env: &CatalogEnv, proc: Oid, collation: Oid, args: [(Datum, 
         packed_arg: false,
         identity_next: false,
         sql_at_time_zone: false,
-        sql_at_local: false,
+        sql_at_local: false, written_args: None,
     };
     BoundExpr::new(ExprKind::FuncCall(Box::new(call)), result)
 }
