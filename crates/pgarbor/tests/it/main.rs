@@ -282,6 +282,7 @@ mod review_catalog;
 mod review_parity_repairs;
 mod publication_rights;
 mod parser_storage_order;
+mod cte_cycle_order;
 mod record_mixed_types;
 mod sql_form_reading;
 mod volatile_beside_sets;
