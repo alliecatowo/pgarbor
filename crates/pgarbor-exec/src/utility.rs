@@ -466,6 +466,7 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
+        crate::temp::check_not_other_temp(&cx.se.env, table, "cluster")?;
         crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     // The leaf partitions of a partitioned table that the role may MAINTAIN.
@@ -522,6 +523,10 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         (None, None) => clustered_tables(cx, &snap)?,
     };
     for table in tables {
+        // CLUSTER of every clustered table passes over those of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, table) {
+            continue;
+        }
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
         cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
@@ -1069,6 +1074,13 @@ fn reindex(
                 catalog_warned = true;
             }
             continue;
+        }
+        // A multi-table REINDEX passes over the temporary tables of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, item.table) {
+            if multiple {
+                continue;
+            }
+            crate::temp::check_not_other_temp(&cx.se.env, item.table, "reindex")?;
         }
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
