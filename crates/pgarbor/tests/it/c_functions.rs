@@ -83,3 +83,25 @@ mod with_the_test_library {
         assert_eq!(e.map(|e| e.message), Some("pglz_decompress failed".into()));
     }
 }
+
+#[cfg(feature = "regress-library")]
+#[test]
+fn a_type_over_native_input_and_output_takes_modifiers_and_refuses_bad_text_outright() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION widget_in(cstring) RETURNS widget AS 'regress' LANGUAGE C STRICT IMMUTABLE");
+    execute(&mut s, "CREATE FUNCTION widget_out(widget) RETURNS cstring AS 'regress' LANGUAGE C STRICT IMMUTABLE");
+    execute(
+        &mut s,
+        "CREATE TYPE widget (internallength = 24, input = widget_in, output = widget_out, \
+         typmod_in = numerictypmodin, typmod_out = numerictypmodout, alignment = double)",
+    );
+    execute(&mut s, "CREATE TABLE t (w widget(42,13))");
+    execute(&mut s, "INSERT INTO t VALUES ('(-44,5.5,12)')");
+    let got = crate::support::rows(&mut s, "SELECT w::text, format_type(atttypid, atttypmod) FROM t, pg_attribute WHERE attrelid = 't'::regclass AND attname = 'w'");
+    let text = |v: &str| pgarbor_types::Datum::Text(v.into());
+    assert_eq!(got, vec![vec![text("(-44,5.5,12)"), text("widget(42,13)")]]);
+    let sql = "SELECT pg_input_is_valid('{\"(1,2)\"}', 'widget[]')";
+    let e = s.simple_query(sql).expect_err(sql);
+    assert_eq!(e.message, "invalid input syntax for type widget: \"(1,2)\"");
+}

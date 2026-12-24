@@ -25,6 +25,7 @@ pub mod cast;
 pub mod catalog_data;
 pub mod compare;
 pub mod composite;
+pub mod native_io;
 pub mod context;
 pub mod contrib;
 pub mod crypto;

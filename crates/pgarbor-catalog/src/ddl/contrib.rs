@@ -1000,6 +1000,8 @@ impl<'a> CatalogTxn<'a> {
         let [input, output, receive, send] = ids;
         let [input_symbol, output_symbol, receive_symbol, send_symbol] = symbols;
         let base = BaseTypeDef {
+            typmod_in: 0,
+            typmod_out: 0,
             input,
             output,
             receive,

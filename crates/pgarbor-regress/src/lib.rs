@@ -10,6 +10,7 @@
 
 mod encoding;
 mod tuples;
+mod types;
 mod values;
 
 use pgarbor_catalog::native::{Library, Symbol};
@@ -20,6 +21,7 @@ static LIBRARY: Library = Library { name: "regress", symbol };
 /// Make `CREATE FUNCTION ... AS '.../regress.so', 'symbol' LANGUAGE C` and `LOAD` find the library.
 pub fn register() {
     pgarbor_exec::native::register(&LIBRARY);
+    types::register();
 }
 
 macro_rules! symbols {
@@ -42,6 +44,8 @@ symbols! {
     "expanded_record_identity" => Value(tuples::expanded_record_identity),
     "expanded_record_info" => Value(tuples::expanded_record_info),
     "get_environ" => Value(values::get_environ),
+    "int44in" => Value(types::int44in),
+    "int44out" => Value(types::int44out),
     "interpt_pp" => Value(values::interpt_pp),
     "is_catalog_text_unique_index_oid" => Value(values::is_catalog_text_unique_index_oid),
     "make_tuple_indirect" => Value(tuples::make_tuple_indirect),
@@ -64,4 +68,6 @@ symbols! {
     "test_text_to_bytea" => Value(encoding::test_text_to_bytea),
     "test_valid_server_encoding" => Value(encoding::test_valid_server_encoding),
     "trigger_return_old" => Trigger(values::trigger_return_old),
+    "widget_in" => Value(types::widget_in),
+    "widget_out" => Value(types::widget_out),
 }

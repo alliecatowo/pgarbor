@@ -281,10 +281,10 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         interval_typmod(tn.interval_range, mods)?
     } else if mods.is_empty() {
         default_typmod.unwrap_or(-1)
-    } else if !has_typmodin(oid) {
+    } else if !has_typmodin(env.typmod_like(oid)) {
         return Err(syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn))));
     } else {
-        typmod::typmod_in(oid, mods)?.0
+        typmod::typmod_in(env.typmod_like(oid), mods)?.0
     };
 
     if tn.array_dims > 0 {
@@ -834,7 +834,10 @@ fn format_base(env: &dyn TypeEnv, info: &registry::TypeInfo, typmod_v: i32, typm
         oids::JSON => "json".to_string(),
         _ => {
             let name: &str = &info.name;
-            if env.type_by_name(None, name) == Some(oid) {
+            let like = env.typmod_like(oid);
+            if with_typemod && like != oid {
+                print_typmod(&quote_ident(name), like, typmod_v)?
+            } else if env.type_by_name(None, name) == Some(oid) {
                 quote_ident(name)
             } else {
                 let nsp = if info.namespace == oids::PG_CATALOG_NAMESPACE {

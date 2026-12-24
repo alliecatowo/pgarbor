@@ -336,6 +336,9 @@ fn io_name(symbol: &str) -> Result<&'static str> {
     if symbol.is_empty() {
         return Ok("-");
     }
+    if let Some(name) = pgarbor_types::native_io::symbol_name(symbol) {
+        return Ok(name);
+    }
     if let Some(name) = pgarbor_types::contrib::io_name(symbol) {
         return Ok(name);
     }
@@ -918,6 +921,14 @@ impl CatalogEnv {
 }
 
 impl TypeEnv for CatalogEnv {
+    fn typmod_like(&self, oid: Oid) -> Oid {
+        let user = self.snapshot().type_obj(oid);
+        match user.map(|t| &t.def) {
+            Some(TypeDef::Base(b)) if b.typmod_in != 0 => pgarbor_types::oids::NUMERIC,
+            _ => oid,
+        }
+    }
+
     fn text_order(&self) -> TextOrder<'_> {
         match self.database_text().encoding {
             // The order of the code points is the order of the bytes.

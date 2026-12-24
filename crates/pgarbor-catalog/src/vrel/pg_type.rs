@@ -362,8 +362,10 @@ fn user_row(
         };
     }
     let mut io = [info.input, info.output, info.receive, info.send].map(regproc_oid);
+    let mut modifiers = (0, 0);
     if let Some(TypeDef::Base(b)) = own.map(|obj| &obj.def) {
         io = [b.input, b.output, b.receive, b.send];
+        modifiers = (b.typmod_in, b.typmod_out);
         default = b.default.as_deref();
     }
     let [input, output, receive, send] = io;
@@ -388,8 +390,8 @@ fn user_row(
         receive,
         send,
         analyze,
-        modin: 0,
-        modout: 0,
+        modin: modifiers.0,
+        modout: modifiers.1,
         align: info.align,
         storage: info.storage,
         notnull,
