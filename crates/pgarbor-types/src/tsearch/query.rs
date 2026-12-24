@@ -9,6 +9,9 @@ pub const MAX_DISTANCE: i32 = 1 << 14;
 /// Node limit. Trees are walked recursively, so their size must stay far below the thread stack.
 pub const MAX_NODES: usize = 4096;
 
+/// Operators a parenthesized group may hold pending at once (PostgreSQL's `STACKDEPTH`).
+const OP_STACK_DEPTH: usize = 32;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Operand {
     pub word: String,
@@ -224,32 +227,50 @@ impl Node {
         a.send(out);
     }
 
-    fn recv(r: &mut Wire<'_>, left: &mut usize) -> Option<Node> {
-        *left = left.checked_sub(1)?;
-        match r.u8()? {
+    /// Read one item of the binary form. Checks that PostgreSQL's `tsqueryrecv` makes raise
+    /// internal errors (XX000) with its own messages; a short or unknown item is malformed.
+    fn recv(r: &mut Wire<'_>, left: &mut usize) -> Result<Node> {
+        *left = left.checked_sub(1).ok_or_else(malformed_binary)?;
+        match r.u8().ok_or_else(malformed_binary)? {
             1 => {
-                let weight = r.u8()?;
-                let prefix = r.u8()? != 0;
-                let word = r.cstring()?;
-                (weight <= 15 && word.len() <= super::vector::MAX_LEXEME)
-                    .then_some(Node::Val(Operand { word, weight, prefix }))
+                let weight = r.u8().ok_or_else(malformed_binary)?;
+                let prefix = r.u8().ok_or_else(malformed_binary)? != 0;
+                let word = r.cstring().ok_or_else(malformed_binary)?;
+                if weight > 0xF {
+                    return Err(PgError::internal("invalid tsquery: invalid weight bitmap"));
+                }
+                if word.is_empty() {
+                    return Err(PgError::internal("invalid tsquery: empty operand"));
+                }
+                if word.len() > super::vector::MAX_LEXEME {
+                    return Err(PgError::internal("invalid tsquery: operand too long"));
+                }
+                Ok(Node::Val(Operand { word, weight, prefix }))
             }
             2 => {
-                let code = r.u8()?;
-                if code == 1 {
-                    return Some(Node::negate(Node::recv(r, left)?));
+                let code = r.u8().ok_or_else(malformed_binary)?;
+                if !matches!(code, 1..=4) {
+                    return Err(PgError::internal(format!(
+                        "invalid tsquery: unrecognized operator type {}",
+                        code as i8
+                    )));
                 }
-                let distance = if code == 4 { r.u16()? } else { 0 };
+                if code == 1 {
+                    return Ok(Node::negate(Node::recv(r, left)?));
+                }
+                let distance = if code == 4 { r.u16().ok_or_else(malformed_binary)? } else { 0 };
+                if i32::from(distance) > MAX_DISTANCE {
+                    return Err(PgError::internal(format!("invalid tsquery: invalid phrase distance {distance}")));
+                }
                 let b = Node::recv(r, left)?;
                 let a = Node::recv(r, left)?;
-                match code {
-                    2 => Some(Node::and(a, b)),
-                    3 => Some(Node::or(a, b)),
-                    4 if i32::from(distance) <= MAX_DISTANCE => Some(Node::phrase(a, b, distance)),
-                    _ => None,
-                }
+                Ok(match code {
+                    2 => Node::and(a, b),
+                    3 => Node::or(a, b),
+                    _ => Node::phrase(a, b, distance),
+                })
             }
-            _ => None,
+            other => Err(PgError::internal(format!("unrecognized tsquery node type: {}", other as i8))),
         }
     }
 }
@@ -415,13 +436,19 @@ impl TsQuery {
         out
     }
 
-    pub fn recv(buf: &[u8]) -> Option<TsQuery> {
+    /// Binary input. A zero item count is the empty value (accepted since PostgreSQL 18.7).
+    pub fn recv(buf: &[u8]) -> Result<TsQuery> {
         let mut r = Wire { buf };
-        let n = usize::try_from(r.i32()?).ok()?;
+        let n = r.i32().ok_or_else(malformed_binary)?;
+        let n = usize::try_from(n).map_err(|_| PgError::internal("invalid size of tsquery"))?;
         let mut left = n.min(MAX_NODES);
         let root = if n == 0 { None } else { Some(Node::recv(&mut r, &mut left)?) };
         let query = TsQuery { root };
-        (r.buf.is_empty() && query.numnode() == n).then_some(query)
+        if r.buf.is_empty() && query.numnode() == n {
+            Ok(query)
+        } else {
+            Err(malformed_binary())
+        }
     }
 
     /// Size of PostgreSQL's in-memory value.
@@ -482,6 +509,11 @@ impl TsQuery {
             },
         }
     }
+}
+
+/// The error for a binary value that is cut short or has an unknown shape.
+fn malformed_binary() -> PgError {
+    crate::io::invalid_binary("")
 }
 
 pub(crate) fn distance_error() -> PgError {
@@ -586,13 +618,21 @@ impl Parser<'_> {
             Paren,
             Binary(Op, Node),
         }
+        /// Pending operators of the parenthesized group being read, which PostgreSQL keeps on a
+        /// stack of 32 in each group.
+        fn pending(open: &[Open]) -> usize {
+            open.iter().rev().take_while(|o| !matches!(o, Open::Paren)).count()
+        }
+        fn too_complex() -> PgError {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "tsquery is too complex")
+        }
         let mut open: Vec<Open> = Vec::new();
         // The `!` and `(` among them.
         let mut depth = 0;
         loop {
             self.skip_space();
             if depth >= MAX_NODES / 4 {
-                return Err(too_long("tsquery is nested too deeply".into()));
+                return Err(pgarbor_common::stack::depth_error());
             }
             let mut node = match self.peek() {
                 None => {
@@ -604,6 +644,9 @@ impl Parser<'_> {
                 Some('!') => {
                     self.count()?;
                     self.bump();
+                    if pending(&open) >= OP_STACK_DEPTH {
+                        return Err(too_complex());
+                    }
                     open.push(Open::Not);
                     depth += 1;
                     continue;
@@ -633,6 +676,9 @@ impl Parser<'_> {
                 };
                 if let Some(op) = self.operator(min)? {
                     self.count()?;
+                    if pending(&open) >= OP_STACK_DEPTH {
+                        return Err(too_complex());
+                    }
                     open.push(Open::Binary(op, node));
                     break;
                 }
@@ -702,5 +748,80 @@ impl Parser<'_> {
             }
         }
         Ok(operand)
+    }
+}
+
+#[cfg(test)]
+mod recv_tests {
+    use super::TsQuery;
+    use pgarbor_common::SqlState;
+
+    /// One operand item of the binary form: type 1, weight, prefix flag, NUL-terminated word.
+    fn val(word: &[u8]) -> Vec<u8> {
+        let mut out = vec![1, 0, 0];
+        out.extend_from_slice(word);
+        out.push(0);
+        out
+    }
+
+    /// Item count followed by the items.
+    fn query(count: i32, items: &[u8]) -> Vec<u8> {
+        let mut out = count.to_be_bytes().to_vec();
+        out.extend_from_slice(items);
+        out
+    }
+
+    #[test]
+    fn zero_items_is_the_empty_value() {
+        // Value from PostgreSQL 18.7: an item count of zero is accepted, not "operand not found".
+        let q = TsQuery::recv(&query(0, &[])).unwrap();
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn empty_lexeme_is_refused_with_the_18_7_message() {
+        let err = TsQuery::recv(&query(1, &val(b""))).unwrap_err();
+        assert_eq!(err.message, "invalid tsquery: empty operand");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    }
+
+    #[test]
+    fn phrase_distance_limit_follows_18_7() {
+        // 'b' <distance> 'a': the right operand is written first, as in the binary form.
+        let phrase = |distance: u16| {
+            let mut items = vec![2, 4];
+            items.extend_from_slice(&distance.to_be_bytes());
+            items.extend(val(b"b"));
+            items.extend(val(b"a"));
+            query(3, &items)
+        };
+        assert!(TsQuery::recv(&phrase(16384)).is_ok());
+        let err = TsQuery::recv(&phrase(16385)).unwrap_err();
+        assert_eq!(err.message, "invalid tsquery: invalid phrase distance 16385");
+        assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod parse_limit_tests {
+    use super::TsQuery;
+    use pgarbor_common::SqlState;
+
+    #[test]
+    fn pending_negations_stop_at_the_operator_stack_limit() {
+        // Values from PostgreSQL 18.7: the 33rd pending `!` is "tsquery is too complex" (54000).
+        let nots = |n: usize| format!("{}a", "!".repeat(n));
+        assert!(TsQuery::parse(&nots(32)).is_ok());
+        let err = TsQuery::parse(&nots(33)).unwrap_err();
+        assert_eq!(err.message, "tsquery is too complex");
+        assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+    }
+
+    #[test]
+    fn nested_groups_report_the_stack_depth_limit() {
+        // Each group starts a fresh operator stack, so only the depth of nesting is refused.
+        let err = TsQuery::parse(&format!("{}a{}", "(".repeat(5000), ")".repeat(5000))).unwrap_err();
+        assert_eq!(err.message, "stack depth limit exceeded");
+        assert_eq!(err.sqlstate, SqlState::STATEMENT_TOO_COMPLEX);
     }
 }

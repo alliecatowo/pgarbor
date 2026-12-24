@@ -689,13 +689,21 @@ fn input_error(ctx: &CatalogCallCtx, value: &str, type_name: &str) -> Result<Opt
     io_ctx.now = ctx.session.transaction_timestamp();
     match io::input(&io_ctx, ty, value) {
         Ok(_) => Ok(None),
-        Err(err) if is_hard_error(&err) || is_hard_name_error(ty, &err) => Err(err),
+        Err(err) if (is_hard_error(&err) && !is_soft_tsquery_limit(ty, &err)) || is_hard_name_error(ty, &err) => Err(err),
         Err(err) => Ok(Some(err)),
     }
 }
 
 fn is_hard_error(err: &PgError) -> bool {
     matches!(err.sqlstate.class(), "XX" | "53" | "54" | "57" | "58" | "0A")
+}
+
+/// `tsquery` input reports its operator-stack limit softly (PostgreSQL 18.7, `pushOpStack` with
+/// `escontext`), although the class 54 limit would otherwise be hard.
+fn is_soft_tsquery_limit(ty: pgarbor_types::TypeId, err: &PgError) -> bool {
+    ty.oid == pgarbor_types::oids::TSQUERY
+        && err.sqlstate == SqlState::PROGRAM_LIMIT_EXCEEDED
+        && err.message == "tsquery is too complex"
 }
 
 /// PostgreSQL's `reg*` input functions report only some failures softly. The type-name grammar, type
