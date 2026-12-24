@@ -338,8 +338,10 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
                 MergeInsertKind::Row => return Err(diag::syntax_error_near("ROW", b.pos_span(ins.kind_token.0.span))),
                 MergeInsertKind::Wildcard => return Err(diag::syntax_error_near("*", b.pos_span(ins.kind_token.0.span))),
             };
-            if vals.rows.len() > 1 {
-                return Err(diag::syntax_error_near(",", None));
+            if let [first, _, ..] = vals.rows.as_slice() {
+                // The comma follows the first row's closing parenthesis.
+                let comma = b.pos_span(first.closing_token.0.span).map(|p| p + 1);
+                return Err(diag::syntax_error_near(",", comma));
             }
             let overriding = b.overriding;
             let explicit = !ins.columns.is_empty();
