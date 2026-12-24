@@ -16,19 +16,30 @@ fn outcome(setup: &str, insert: &str) -> Option<String> {
     a.simple_query("BEGIN ISOLATION LEVEL SERIALIZABLE").expect("begin");
     a.simple_query(insert).expect("insert");
     let (read, has_read) = channel();
+    let (updated, is_updated) = channel();
+    let (go, may_commit) = channel::<()>();
     let (done, result) = channel();
     let other = Arc::clone(&db);
     std::thread::spawn(move || {
         let mut b = other.session("main", SessionOptions::default()).expect("session b");
         b.simple_query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM ioc_b").expect("read");
         read.send(()).expect("send");
-        // Waits for the row lock of DO UPDATE until session 1 ends.
-        let failed = b.simple_query("UPDATE ioc_a SET val = 1 WHERE key = 1").and_then(|_| b.simple_query("COMMIT"));
+        // DO NOTHING returns at once; DO UPDATE waits for the row lock until session 1 ends.
+        let update = b.simple_query("UPDATE ioc_a SET val = 1 WHERE key = 1");
+        updated.send(()).expect("send");
+        // Session 2 commits after session 1 has written and committed, in the order of the 18.7 isolation spec.
+        may_commit.recv().expect("go");
+        let failed = update.and_then(|_| b.simple_query("COMMIT"));
         done.send(failed.err().map(|e| e.sqlstate.code().to_string())).expect("send");
     });
     has_read.recv_timeout(Duration::from_secs(30)).expect("session b read");
+    let returned_early = is_updated.recv_timeout(Duration::from_secs(2)).is_ok();
     a.simple_query("INSERT INTO ioc_b VALUES (1, 10)").expect("write");
     a.simple_query("COMMIT").expect("commit");
+    if !returned_early {
+        is_updated.recv_timeout(Duration::from_secs(30)).expect("session b updated");
+    }
+    go.send(()).expect("go");
     result.recv_timeout(Duration::from_secs(30)).expect("session b ended")
 }
 
