@@ -59,6 +59,7 @@ pub mod partition;
 pub mod persist;
 pub mod printer;
 pub mod resolve;
+mod ri_rows;
 pub mod row_security;
 pub mod row_versions;
 pub mod seclabel;

@@ -129,7 +129,7 @@ impl CatalogSnapshot {
     pub fn load(kv: &dyn KvRead) -> Result<CatalogSnapshot> {
         let version = persist::read_version(kv)?;
         let data = persist::load_data(kv)?;
-        CatalogSnapshot::build(version, data)
+        crate::ri_rows::upgrade(version, CatalogSnapshot::build(version, data)?)
     }
 
     /// Wrap already-built parts (used by `build`).
@@ -418,6 +418,20 @@ impl CatalogSnapshot {
             .get(&table)
             .map(|v| v.iter().filter_map(|o| self.constraint(*o)).collect())
             .unwrap_or_default()
+    }
+    /// The row of foreign key `key` for partition `ref_table` of the table it references.
+    pub fn referenced_side_row(&self, key: Oid, ref_table: Oid) -> Option<&Constraint> {
+        self.foreign_keys_referencing(ref_table).into_iter().filter(|c| c.referenced_side).find(|row| {
+            let mut above = row.parent;
+            // The chain is at most as deep as the partition tree.
+            for _ in 0..=self.partition_ancestors(ref_table).len() {
+                if above == key {
+                    return true;
+                }
+                above = self.constraint(above).map_or(0, |c| c.parent);
+            }
+            false
+        })
     }
     /// The table's primary key constraint.
     pub fn primary_key(&self, table: Oid) -> Option<&Constraint> {

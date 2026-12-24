@@ -827,7 +827,7 @@ impl<'a> CatalogTxn<'a> {
                 .data()
                 .constraints
                 .values()
-                .filter(|c| c.table == relation && c.kind == ConstraintKind::ForeignKey)
+                .filter(|c| c.table == relation && c.kind == ConstraintKind::ForeignKey && !c.referenced_side)
                 .filter(|c| c.enforced && c.validated && c.columns.contains(&attnum))
                 .map(|c| c.oid)
                 .collect();

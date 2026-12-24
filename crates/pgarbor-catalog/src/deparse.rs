@@ -755,7 +755,8 @@ fn function_name(env: &CatalogEnv, func: Oid) -> Result<String> {
 
 /// `pg_get_triggerdef(oid)`.
 pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option<String>> {
-    let Some(t) = env.snapshot().trigger(trigger) else { return Ok(None) };
+    let Some(t) = crate::ri_rows::any_trigger(env.snapshot(), trigger) else { return Ok(None) };
+    let t = &t;
     let constraint = t.constraint != 0;
     let mut buf = format!(
         "CREATE {}TRIGGER {} {}",

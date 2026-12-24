@@ -559,6 +559,17 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
         push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
         push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
     }
+    // A row for a partition of the referenced table is part of the row above it (PG `addFkConstraint`).
+    if c.referenced_side {
+        push(out, me, ObjectAddress::constraint(c.parent), DepType::Internal);
+        if let Some(fk) = c.fk.as_ref() {
+            for k in &fk.ref_columns {
+                push(out, me, ObjectAddress::column(fk.ref_table, *k), DepType::Normal);
+            }
+            push(out, me, ObjectAddress::relation(fk.ref_index), DepType::Normal);
+        }
+        return;
+    }
     // A derived foreign key lives and dies with the one it comes from.
     let derived_fk = c.parent != 0 && c.fk.is_some();
     if derived_fk {
@@ -1041,6 +1052,7 @@ mod derive_tests {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: false,
             fk: None,
