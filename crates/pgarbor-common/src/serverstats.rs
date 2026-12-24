@@ -47,6 +47,7 @@ pub struct Server {
     pub bgwriter_reset: i64,
     pub checkpointer_reset: i64,
     pub wal_reset: i64,
+    pub recovery_prefetch_reset: i64,
     pub io_reset: i64,
     pub slru_reset: [i64; 8],
     /// Checkpoints `CHECKPOINT` asked for; each is complete when it returns, as every commit is durable.
@@ -79,6 +80,7 @@ impl Default for ServerStats {
             bgwriter_reset: now,
             checkpointer_reset: now,
             wal_reset: now,
+            recovery_prefetch_reset: now,
             io_reset: now,
             slru_reset: [now; 8],
             ..Server::default()
@@ -94,6 +96,7 @@ pub enum Shared {
     Bgwriter,
     Checkpointer,
     Io,
+    RecoveryPrefetch,
     Slru,
     Wal,
 }
@@ -174,6 +177,7 @@ impl ServerStats {
             Shared::Bgwriter => server.bgwriter_reset = now,
             Shared::Checkpointer => (server.checkpointer_reset, server.checkpoints) = (now, 0),
             Shared::Io => (server.io_reset, server.io) = (now, IoCounts::default()),
+            Shared::RecoveryPrefetch => server.recovery_prefetch_reset = now,
             Shared::Slru => server.slru_reset = [now; 8],
             Shared::Wal => (server.wal_reset, server.wal) = (now, IoCounts::default()),
         }

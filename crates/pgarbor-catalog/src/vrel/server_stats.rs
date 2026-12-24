@@ -94,6 +94,13 @@ impl VirtualRelation for ServerView {
             relid::PG_STAT_DATABASE_CONFLICTS => databases(ctx, true)?,
             relid::PG_STAT_IO => io_rows(&call)?,
             relid::PG_STAT_SLRU => slru_rows(&call)?,
+            // Nothing is ever recovered: only the time of the last reset is not zero.
+            relid::PG_STAT_RECOVERY_PREFETCH => {
+                let mut row = vec![Datum::TimestampTz(server()?.recovery_prefetch_reset)];
+                row.extend(std::iter::repeat_n(Datum::Int8(0), 6));
+                row.extend(std::iter::repeat_n(Datum::Int4(0), 3));
+                vec![row]
+            }
             relid::PG_STAT_WAL => {
                 let server = server()?;
                 vec![wal_row(server.wal, Datum::TimestampTz(server.wal_reset))]
@@ -133,6 +140,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &ServerView(relid::PG_STAT_DATABASE),
     &ServerView(relid::PG_STAT_DATABASE_CONFLICTS),
     &ServerView(relid::PG_STAT_IO),
+    &ServerView(relid::PG_STAT_RECOVERY_PREFETCH),
     &ServerView(relid::PG_STAT_SLRU),
     &ServerView(relid::PG_STAT_WAL),
 ];

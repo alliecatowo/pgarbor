@@ -309,8 +309,7 @@ fn reset_shared(ctx: &CatalogCallCtx, target: Option<&Datum>) -> Result<()> {
             "bgwriter" => &[Bgwriter],
             "checkpointer" => &[Checkpointer],
             "io" => &[Io],
-            // No recovery, so there is nothing of it to reset.
-            "recovery_prefetch" => &[],
+            "recovery_prefetch" => &[RecoveryPrefetch],
             "slru" => &[Slru],
             "wal" => &[Wal],
             other => {
@@ -321,7 +320,7 @@ fn reset_shared(ctx: &CatalogCallCtx, target: Option<&Datum>) -> Result<()> {
                 .with_hint("Target must be \"archiver\", \"bgwriter\", \"checkpointer\", \"io\", \"recovery_prefetch\", \"slru\", or \"wal\"."));
             }
         },
-        _ => &[Archiver, Bgwriter, Checkpointer, Io, Slru, Wal],
+        _ => &[Archiver, Bgwriter, Checkpointer, Io, RecoveryPrefetch, Slru, Wal],
     };
     what.iter().for_each(|w| server.reset(*w));
     Ok(())

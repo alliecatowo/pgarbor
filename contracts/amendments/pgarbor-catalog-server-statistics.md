@@ -14,3 +14,5 @@ Supersedes more of pgarbor-catalog-07-statistics-fail-closed: `pg_stat_database`
   what PostgreSQL shows when nothing happened.
 - Work of parallel workers' threads is not counted.
 - Counts of a prepared transaction are kept until it is committed or rolled back, not across a restart.
+- `pg_stat_recovery_prefetch` shows one row of zeros. `pg_wait_events` lists PostgreSQL's events.
+- `pg_config` has PostgreSQL's names; only `VERSION` and `BINDIR` have a value, the others are `not recorded`.

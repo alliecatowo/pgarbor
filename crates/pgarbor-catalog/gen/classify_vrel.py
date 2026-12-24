@@ -87,7 +87,6 @@ EMPTY = {
     ("pg_catalog", "pg_stat_progress_copy"): "COPY progress is not reported",
     ("pg_catalog", "pg_stat_progress_create_index"): "index builds are synchronous and not reported",
     ("pg_catalog", "pg_stat_progress_vacuum"): "no long-running maintenance command reports progress",
-    ("pg_catalog", "pg_stat_recovery_prefetch"): "no recovery",
     ("information_schema", "transforms"): "transforms are unsupported",
 }
 
@@ -100,10 +99,8 @@ UNSUPPORTED = {
     ("pg_catalog", "pg_ts_template"): "text search is unsupported",
     ("pg_catalog", "pg_aios"): "asynchronous I/O is not implemented",
     ("pg_catalog", "pg_backend_memory_contexts"): "memory contexts are not tracked",
-    ("pg_catalog", "pg_config"): "build configuration is not exposed",
     ("pg_catalog", "pg_shmem_allocations"): "shared memory is not used",
     ("pg_catalog", "pg_shmem_allocations_numa"): "shared memory is not used",
-    ("pg_catalog", "pg_wait_events"): "wait event catalog is not materialized",
     ("information_schema", "sql_features"): "static SQL feature table not materialized",
     ("information_schema", "sql_implementation_info"): "static table not materialized",
     ("information_schema", "sql_parts"): "static table not materialized",

@@ -96,8 +96,8 @@ mod tests {
         let io = IoConfig::default();
         let session = NullSessionInfo;
         let ctx = ScanContext { env: &env, session: &session, io_config: &io };
-        let err = super::super::scan(&ctx, relid::PG_CONFIG, &ScanRequest::all()).expect_err("pg_config must not scan");
+        let err = super::super::scan(&ctx, relid::PG_SHMEM_ALLOCATIONS, &ScanRequest::all()).expect_err("pg_shmem_allocations must not scan");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
-        assert!(err.message.contains("pg_catalog.pg_config"), "message: {}", err.message);
+        assert!(err.message.contains("pg_catalog.pg_shmem_allocations"), "message: {}", err.message);
     }
 }
