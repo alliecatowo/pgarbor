@@ -139,3 +139,29 @@ fn expressions_of_a_unique_side_keep_their_columns() {
         ),
     ]);
 }
+
+/// A value that reads an outer row is a key of the cache over the table where it is computed (PG adds it to the
+/// `lateral_vars` of that relation), also where it is only a filter there.
+#[test]
+fn values_that_read_outer_rows_are_cache_keys() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE tk (unique1 int, two int, twenty int);
+         INSERT INTO tk SELECT g, g % 2, g % 20 FROM generate_series(0, 9999) g;
+         CREATE UNIQUE INDEX tk_u ON tk (unique1);
+         ANALYZE tk;
+         SET enable_hashjoin = off; SET enable_bitmapscan = off",
+    );
+    for (select, condition, key) in [
+        ("t1.two + 1 AS c1, t2.unique1 AS c2", "ON true", "(t1.two + 1)"),
+        ("t1.twenty AS c1, t2.unique1 AS c2, t2.two", "ON t1.two = s.two", "t1.two, t1.twenty"),
+    ] {
+        let sql = format!(
+            "EXPLAIN (COSTS OFF) SELECT count(*) FROM tk t1 LEFT JOIN LATERAL (SELECT {select} FROM tk t2) s {condition} WHERE s.c1 = s.c2 AND t1.unique1 < 1000"
+        );
+        let plan = rows(&mut s, &sql);
+        assert!(plan.contains(&format!("Cache Key: {key}")) && plan.contains("Cache Mode: binary"), "{sql}: {plan}");
+    }
+}

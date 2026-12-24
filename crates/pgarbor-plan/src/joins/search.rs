@@ -1133,7 +1133,8 @@ impl Search {
             return Ok(None);
         }
         let y = self.rels[inner].relids;
-        let reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        let mut reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        reads.extend(self.p.computed_reads(y));
         if (i.checks.is_empty() && reads.is_empty()) || (!extra.unique && matches!(how, Match::Semi | Match::Anti)) {
             return Ok(None);
         }

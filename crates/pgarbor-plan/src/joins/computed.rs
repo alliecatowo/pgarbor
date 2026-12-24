@@ -74,6 +74,34 @@ impl Problem {
         Ok(())
     }
 
+    /// What the values that are computed at the single entry `at` read of other entries, which varies with the outer
+    /// row like the columns that the entry itself reads (PG adds them to its `lateral_vars`). A value of outer columns
+    /// alone is one key; of a value that also reads the entry, each outer column is one.
+    pub(super) fn computed_reads(&self, at: Relids) -> Vec<BoundExpr> {
+        let mut out = Vec::new();
+        for c in self.computed.iter().filter(|c| c.at == at && at.single().is_some() && !c.reads.is_empty()) {
+            if !self.relids(&c.expr).meets(at) {
+                out.push(c.expr.clone());
+                continue;
+            }
+            let mut columns = Vec::new();
+            c.expr.collect_columns(0, &mut columns);
+            for column in columns {
+                let read = BoundExpr::column(0, column.rt_index, column.attnum, pgarbor_types::TypeId::of(0));
+                if !self.relids(&read).meets(at) {
+                    c.expr.any(&mut |e| {
+                        let same = matches!(e.kind, ExprKind::Column(x) if x == column);
+                        if same {
+                            out.push(e.clone());
+                        }
+                        same
+                    });
+                }
+            }
+        }
+        out
+    }
+
     fn next_unsettled(&self) -> Option<usize> {
         let waits = |c: &Computed| {
             let mut read = Vec::new();
