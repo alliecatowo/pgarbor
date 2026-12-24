@@ -194,16 +194,6 @@ pub(crate) fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
     entry.is_some_and(|e| matches!(e.kind, RangeKind::Subquery { .. }))
 }
 
-/// The columns the statement reads of a target view, for its SELECT privilege: no scan of the view
-/// itself checks that. 0 stands for the whole row.
-pub(crate) fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
-    if !is_triggered_view(entries, rt) {
-        return Vec::new();
-    }
-    let access = &entries[rt as usize - 1].access;
-    if access.select && access.select_cols.is_empty() { vec![0] } else { access.select_cols.clone() }
-}
-
 /// Alias of range-table entry `rt` (1-based), or `fallback` when the entry is missing.
 pub(crate) fn target_alias(entries: &[RangeEntry], rt: u32, fallback: &str) -> String {
     match (rt as usize).checked_sub(1).and_then(|i| entries.get(i)) {
@@ -896,14 +886,7 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let entries = expand_whole_rows(&ins.returning, target, &[(1, false), (ins.old_rt, true), (ins.new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let mut table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
-    // An INSERT has no scan of its target: RETURNING and ON CONFLICT reads are checked by the write.
-    if let Some(entry) = ins.range_table.first() {
-        if entry.access.select || !entry.access.select_cols.is_empty() {
-            table.select_cols = entry.access.select_cols.clone();
-            table.select_acl = Some(target.oid);
-        }
-    }
+    let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
@@ -1044,8 +1027,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let entries = expand_whole_rows(&upd.returning, target, &rows)?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let mut table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
-    table.select_cols = view_columns_read(&upd.range_table, upd.target_rt);
+    let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
     let node = ModifyTableNode {
         op: ModifyOp::Update,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
@@ -1082,8 +1064,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let entries = expand_whole_rows(&del.returning, target, &rows)?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let mut table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
-    table.select_cols = view_columns_read(&del.range_table, del.target_rt);
+    let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
     let node = ModifyTableNode {
         op: ModifyOp::Delete,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },

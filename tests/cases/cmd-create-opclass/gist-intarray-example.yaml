@@ -1,17 +1,14 @@
-# Documented example: gist__int_ops for _int4 (the intarray module). Quarantined because it needs the intarray contrib extension and its C support functions (g_int_*), which PGArbor does not load.
+# The documented gist__int_ops example, run against the support functions, operators and types of the intarray module.
 id: cmd-create-opclass.gist-intarray-example
 title: "Documented GiST example for _int4 (intarray) with its contrib support functions"
 family: cmd-create-opclass
 tier: extended
 feature_ids: [create-operator-class, gist, arrays, contrib-intarray, example]
-required_capabilities: [create-operator-class, gist, contrib-extension, arrays]
+required_capabilities: [create-operator-class, gist, contrib-extension, arrays, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/create_opclass.sgml#sql-createopclass (Examples)"
 sessions: [a]
-quarantine:
-  reason: "Needs the intarray contrib extension: its support functions g_int_consistent/g_int_union/etc. are C functions in the module, and PGArbor has no extension loading"
-  since: "2026-10-15"
 steps:
   - sql: |
       CREATE OPERATOR CLASS gist__int_ops
@@ -28,4 +25,116 @@ steps:
               FUNCTION        5       g_int_penalty (internal, internal, internal),
               FUNCTION        6       g_int_picksplit (internal, internal),
               FUNCTION        7       g_int_same (_int4, _int4, internal)
+    expect: error
+    sqlstate: "42883"
+    comment: "without the module there is no operator declared for exactly (integer[], integer[])"
+  - sql: |
+      CREATE EXTENSION intarray
     expect: ok
+  - sql: |
+      CREATE OPERATOR CLASS gist__int_ops
+          DEFAULT FOR TYPE _int4 USING gist AS
+              OPERATOR        3       &&,
+              OPERATOR        6       = (anyarray, anyarray),
+              OPERATOR        7       @>,
+              OPERATOR        8       <@,
+              OPERATOR        20      @@ (_int4, query_int),
+              FUNCTION        1       g_int_consistent (internal, _int4, smallint, oid, internal),
+              FUNCTION        2       g_int_union (internal, internal),
+              FUNCTION        3       g_int_compress (internal),
+              FUNCTION        4       g_int_decompress (internal),
+              FUNCTION        5       g_int_penalty (internal, internal, internal),
+              FUNCTION        6       g_int_picksplit (internal, internal),
+              FUNCTION        7       g_int_same (_int4, _int4, internal)
+    expect: error
+    sqlstate: "42710"
+    comment: "the module already provides a class of this name"
+  - sql: |
+      CREATE OPERATOR CLASS gist__int_ops_two
+          DEFAULT FOR TYPE _int4 USING gist AS
+              OPERATOR        3       &&,
+              OPERATOR        6       = (anyarray, anyarray),
+              OPERATOR        7       @>,
+              OPERATOR        8       <@,
+              OPERATOR        20      @@ (_int4, query_int),
+              FUNCTION        1       g_int_consistent (internal, _int4, smallint, oid, internal),
+              FUNCTION        2       g_int_union (internal, internal),
+              FUNCTION        3       g_int_compress (internal),
+              FUNCTION        4       g_int_decompress (internal),
+              FUNCTION        5       g_int_penalty (internal, internal, internal),
+              FUNCTION        6       g_int_picksplit (internal, internal),
+              FUNCTION        7       g_int_same (_int4, _int4, internal)
+    expect: error
+    sqlstate: "42710"
+    comment: "only one class can be the default for a type and access method"
+  - sql: |
+      SELECT opcname FROM pg_opclass WHERE opcname LIKE 'gist\_\_int\_ops%' ORDER BY opcname
+    expect: rows
+    order: ordered
+    comment: "the refused statements created nothing"
+  - sql: |
+      ALTER EXTENSION intarray DROP OPERATOR CLASS gist__int_ops USING gist;
+      ALTER EXTENSION intarray DROP OPERATOR FAMILY gist__int_ops USING gist;
+      DROP OPERATOR FAMILY gist__int_ops USING gist
+    expect: ok
+    comment: "removes the module's own class, keeping its types, operators and support functions"
+  - sql: |
+      CREATE OPERATOR CLASS gist__int_ops
+          DEFAULT FOR TYPE _int4 USING gist AS
+              OPERATOR        3       &&,
+              OPERATOR        6       = (anyarray, anyarray),
+              OPERATOR        7       @>,
+              OPERATOR        8       <@,
+              OPERATOR        20      @@ (_int4, query_int),
+              FUNCTION        1       g_int_consistent (internal, _int4, smallint, oid, internal),
+              FUNCTION        2       g_int_union (internal, internal),
+              FUNCTION        3       g_int_compress (internal),
+              FUNCTION        4       g_int_decompress (internal),
+              FUNCTION        5       g_int_penalty (internal, internal, internal),
+              FUNCTION        6       g_int_picksplit (internal, internal),
+              FUNCTION        7       g_int_same (_int4, _int4, internal)
+    expect: ok
+    comment: "the documented statement, unchanged"
+  - sql: |
+      SELECT opcname, opcintype::regtype AS input_type, opcdefault FROM pg_opclass WHERE opcname = 'gist__int_ops'
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT amopstrategy, amopopr::regoperator AS operator FROM pg_amop WHERE amopfamily = (SELECT opcfamily FROM pg_opclass WHERE opcname = 'gist__int_ops') ORDER BY amopstrategy
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT amprocnum, amproc::regproc AS function FROM pg_amproc WHERE amprocfamily = (SELECT opcfamily FROM pg_opclass WHERE opcname = 'gist__int_ops') ORDER BY amprocnum
+    expect: rows
+    order: ordered
+  - sql: |
+      CREATE TABLE gi (id int4, v int4[]);
+      INSERT INTO gi VALUES (1, '{1,2,3}'), (2, '{3,4}'), (3, '{5}'), (4, '{}');
+      CREATE INDEX gi_v ON gi USING gist (v);
+      SET enable_seqscan = off
+    expect: ok
+  - sql: |
+      SELECT o.opcname FROM pg_index i JOIN pg_opclass o ON o.oid = i.indclass[0] WHERE i.indexrelid = 'gi_v'::regclass
+    expect: rows
+    order: ordered
+    comment: "the new class is picked as the default"
+  - sql: |
+      SELECT id FROM gi WHERE v && '{3}' ORDER BY id
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT id FROM gi WHERE v @> '{1,2}' ORDER BY id
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT id FROM gi WHERE v <@ '{3,4,5}' ORDER BY id
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT id FROM gi WHERE v = '{5}' ORDER BY id
+    expect: rows
+    order: ordered
+  - sql: |
+      SELECT id FROM gi WHERE v @@ '3&!4'::query_int ORDER BY id
+    expect: rows
+    order: ordered

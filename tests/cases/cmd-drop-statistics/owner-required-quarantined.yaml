@@ -1,25 +1,76 @@
-# Only the owner, the schema owner, or a superuser may drop a statistics object.
+# A role that owns neither the statistics object nor its schema gets 42501; the object owner and the schema owner may drop it.
 id: cmd-drop-statistics.owner-required-quarantined
 title: Non-owner DROP STATISTICS is denied with insufficient_privilege
 family: cmd-drop-statistics
 tier: extended
 feature_ids: [drop-statistics, privileges, extended-statistics]
-required_capabilities: [create-table, extended-statistics, drop-statistics, roles, set-role]
+required_capabilities: [create-table, extended-statistics, drop-statistics, create-schema, create-role, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/drop_statistics.sgml#sql-dropstatistics (Description)"
-quarantine:
-  reason: "needs a non-superuser role; CREATE ROLE is cluster-wide and the oracle runs single isolated databases, so the role would leak across cases"
-  since: "2026-10-15"
 sessions: [a]
 setup: |
-  CREATE TABLE ds_own (a int, b int);
-  CREATE STATISTICS ds_own_s ON a, b FROM ds_own;
+  CREATE ROLE dstat_owner;
+  CREATE ROLE dstat_schema_owner;
+  CREATE ROLE dstat_other;
+  CREATE SCHEMA dstat_ns AUTHORIZATION dstat_schema_owner;
+  GRANT USAGE ON SCHEMA dstat_ns TO dstat_other;
+  CREATE TABLE dstat_t (a int4, b int4);
+  CREATE STATISTICS dstat_a ON a, b FROM dstat_t;
+  CREATE STATISTICS dstat_ns.dstat_b ON a, b FROM dstat_t;
+  ALTER STATISTICS dstat_a OWNER TO dstat_owner;
+  ALTER STATISTICS dstat_ns.dstat_b OWNER TO dstat_owner;
 steps:
   - sql: |
-      SET ROLE ds_nonowner
-    expect: error
+      SET ROLE dstat_other
+    expect: ok
   - sql: |
-      DROP STATISTICS ds_own_s
+      DROP STATISTICS dstat_a
     expect: error
     sqlstate: "42501"
+    comment: "owns neither the object nor the schema"
+  - sql: |
+      DROP STATISTICS dstat_ns.dstat_b
+    expect: error
+    sqlstate: "42501"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT n.nspname, s.stxname, pg_get_userbyid(s.stxowner) AS owner
+        FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+        WHERE s.stxname LIKE 'dstat%' ORDER BY 1, 2
+    expect: rows
+    order: ordered
+    comment: "both still there"
+  - sql: |
+      SET ROLE dstat_owner
+    expect: ok
+  - sql: |
+      DROP STATISTICS dstat_a
+    expect: ok
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SET ROLE dstat_schema_owner
+    expect: ok
+  - sql: |
+      DROP STATISTICS dstat_ns.dstat_b
+    expect: ok
+    comment: "the schema owner may drop another role's object"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT n.nspname, s.stxname, pg_get_userbyid(s.stxowner) AS owner
+        FROM pg_statistic_ext s JOIN pg_namespace n ON n.oid = s.stxnamespace
+        WHERE s.stxname LIKE 'dstat%' ORDER BY 1, 2
+    expect: rows
+    order: ordered
+  - sql: |
+      DROP SCHEMA dstat_ns
+    expect: ok
+  - sql: |
+      DROP ROLE dstat_owner, dstat_schema_owner, dstat_other
+    expect: ok

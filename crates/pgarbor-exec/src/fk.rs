@@ -238,6 +238,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
     // A referential action is not checked against the running statement's WITH CHECK OPTIONs.
     let outer_wco = std::mem::take(&mut ex.cx.stmt.wco);
+    let outer_written = std::mem::take(&mut ex.cx.stmt.written);
     let result = crate::plpgsql::at_trigger_depth(|| {
         // PG runs the action as one statement on the table that declares the key, so that table's
         // statement triggers fire, whether or not a row matches.
@@ -257,6 +258,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
         }
     });
     ex.cx.stmt.wco = outer_wco;
+    ex.cx.stmt.written = outer_written;
     result
 }
 

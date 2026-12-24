@@ -102,13 +102,7 @@ pub(super) fn suspend() -> Guard {
 /// Bind `f` with no variables in scope: the arguments of an `EXECUTE` inside a utility statement, which
 /// PL/pgSQL does not substitute into.
 pub(crate) fn without_hook<T>(f: impl FnOnce() -> T) -> T {
-    struct Restore(Vec<Active>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            ACTIVE.with(|a| *a.borrow_mut() = std::mem::take(&mut self.0));
-        }
-    }
-    let _restore = Restore(ACTIVE.with(|a| std::mem::take(&mut *a.borrow_mut())));
+    let _guard = suspend();
     f()
 }
 

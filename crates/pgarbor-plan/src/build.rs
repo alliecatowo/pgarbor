@@ -418,7 +418,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         }
         None => (entry, Vec::new()),
     };
-    require_lock(st, entry);
+    crate::unscanned::require_lock(st, entry);
     let source = match &entry.kind {
         RangeKind::Relation { oid, schema, name, .. } => {
             let env = st.ctx.env;
@@ -868,18 +868,6 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 // ---------------------------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------------------------
-
-/// Record `UPDATE` on the relation or view of `entry` if its rows are locked (PG `ACL_SELECT_FOR_UPDATE`).
-pub(crate) fn require_lock(st: &mut PlannerState, entry: &RangeEntry) {
-    let table = match &entry.kind {
-        RangeKind::Relation { oid, .. } => Some(*oid),
-        _ => entry.access.view,
-    };
-    if let Some(table) = table.filter(|_| entry.access.lock) {
-        let (mode, check_as) = (acl_mode::UPDATE, entry.access.check_as);
-        st.lock_access.push(RulePrivilege { table, mode, columns: Vec::new(), check_as });
-    }
-}
 
 /// Range-table indexes that must carry a row-id slot: the scans named by the locking clauses
 /// (`of` empty = every base table of the block).

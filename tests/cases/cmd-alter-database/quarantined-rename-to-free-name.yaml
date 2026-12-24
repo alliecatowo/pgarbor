@@ -1,17 +1,86 @@
-# Successful rename of a database other than the session's needs a second database (CREATE DATABASE side effects).
+# Renaming another database needs ownership and, for a non-superuser, CREATEDB.
 id: cmd-alter-database.quarantined-rename-to-free-name
 title: ALTER DATABASE RENAME TO a free name succeeds for another database
 family: cmd-alter-database
 tier: extended
-feature_ids: [alter-database, rename]
-required_capabilities: [plpgsql]
+feature_ids: [alter-database, rename, roles, privileges]
+required_capabilities: [alter-database, create-database, roles, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "ref/alter_database.sgml#sql-alterdatabase (Description, RENAME TO)"
 sessions: [a]
 steps:
   - sql: |
-      ALTER DATABASE cmd_alter_database_other RENAME TO cmd_alter_database_renamed
+      CREATE ROLE cad_rn_owner NOLOGIN
     expect: ok
-quarantine:
-  reason: "needs a second database; isolated case databases cannot create one (CREATE DATABASE side effects)"
+  - sql: |
+      CREATE ROLE cad_rn_other NOLOGIN CREATEDB
+    expect: ok
+  - sql: |
+      CREATE DATABASE cad_rn_src OWNER cad_rn_owner TEMPLATE template0
+    expect: ok
+  - sql: |
+      CREATE DATABASE cad_rn_taken TEMPLATE template0
+    expect: ok
+  - sql: |
+      SET ROLE cad_rn_other
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_rn_src RENAME TO cad_rn_dst
+    expect: error
+    sqlstate: "42501"
+    comment: "CREATEDB alone is not enough: not the owner"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SET ROLE cad_rn_owner
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_rn_src RENAME TO cad_rn_dst
+    expect: error
+    sqlstate: "42501"
+    comment: "a non-superuser owner also needs CREATEDB"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      ALTER ROLE cad_rn_owner CREATEDB
+    expect: ok
+  - sql: |
+      SET ROLE cad_rn_owner
+    expect: ok
+  - sql: |
+      ALTER DATABASE cad_rn_src RENAME TO cad_rn_taken
+    expect: error
+    sqlstate: "42P04"
+  - sql: |
+      SELECT datname, pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname LIKE 'cad\_rn\_%' ORDER BY datname
+    expect: rows
+    order: ordered
+    comment: "the refused statements renamed nothing"
+  - sql: |
+      ALTER DATABASE cad_rn_src RENAME TO cad_rn_dst
+    expect: ok
+    comment: "the owner with CREATEDB renames a database it is not connected to"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT datname, pg_get_userbyid(datdba) AS owner FROM pg_database WHERE datname LIKE 'cad\_rn\_%' ORDER BY datname
+    expect: rows
+    order: ordered
+  - sql: |
+      ALTER DATABASE cad_rn_src RENAME TO cad_rn_again
+    expect: error
+    sqlstate: "3D000"
+    comment: "the old name is gone"
+  - sql: |
+      DROP DATABASE cad_rn_dst
+    expect: ok
+  - sql: |
+      DROP DATABASE cad_rn_taken
+    expect: ok
+  - sql: |
+      DROP ROLE cad_rn_owner, cad_rn_other
+    expect: ok

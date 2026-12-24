@@ -221,8 +221,7 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
         for pair in entries.windows(2) {
             let [a, b] = pair else { continue };
             if can_conflict(idx, &a.keys) && equal(ex, idx, &a.keys, &b.keys)? {
-                let desc = crate::index_maint::key_desc(ex, idx, &b.keys)?;
-                return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
+                return Err(crate::index_maint::duplicate_key(ex, td, idx, &b.keys)?);
             }
         }
     }
@@ -469,10 +468,7 @@ fn publish(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
 /// 23505 if the stored row `rowid` has the key of another row.
 pub(crate) fn check_unique(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     match find_equal(ex, idx, Some(rowid), row)? {
-        Some((_, keys)) => {
-            let desc = crate::index_maint::key_desc(ex, idx, &keys)?;
-            Err(error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc))
-        }
+        Some((_, keys)) => Err(crate::index_maint::taken_key(ex, td, idx, &keys)?),
         None => Ok(()),
     }
 }

@@ -1083,7 +1083,6 @@ mod tests {
             output: Vec::new(),
             param_types: Vec::new(),
             view_access: Vec::new(),
-            lock_access: Vec::new(),
             depends_on_role: false,
             deps: PlanDeps::default(),
             unscanned: Vec::new(),

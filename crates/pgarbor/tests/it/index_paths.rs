@@ -282,6 +282,34 @@ fn nested_loops_look_rows_up_where_that_is_cheaper() {
 }
 
 #[test]
+fn a_simple_case_over_a_column_waits_for_the_policies() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE ROLE reader",
+        "CREATE TABLE cased (a int, b int)",
+        "INSERT INTO cased SELECT g, g FROM generate_series(1, 10) g",
+        "CREATE TABLE seen (a int)",
+        "ALTER TABLE cased ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON cased USING (b % 2 = 0)",
+        "CREATE SCHEMA own",
+        "CREATE FUNCTION own.same(int, int) RETURNS bool LANGUAGE plpgsql COST 0.1 \
+         AS 'begin insert into public.seen values ($1); return false; end'",
+        "CREATE OPERATOR own.= (FUNCTION = own.same, LEFTARG = int, RIGHTARG = int)",
+        "GRANT ALL ON cased, seen TO reader",
+        "GRANT USAGE ON SCHEMA own TO reader",
+        "SET ROLE reader",
+        "SET search_path = own, pg_catalog, public",
+    ] {
+        execute(&mut s, sql);
+    }
+    // The comparison reads the column through the operand of the CASE, not by its name.
+    assert_eq!(count(&mut s, "SELECT count(*) FROM cased WHERE CASE a WHEN 0 THEN false ELSE true END"), 5);
+    assert_eq!(count(&mut s, "SELECT count(*) FROM seen"), 5);
+    assert_eq!(count(&mut s, "SELECT count(*) FROM seen WHERE a % 2 <> 0"), 0);
+}
+
+#[test]
 fn nothing_that_leaks_sees_a_row_before_its_policies() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

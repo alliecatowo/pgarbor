@@ -17,7 +17,7 @@ use pgarbor_types::TypeId;
 
 use crate::build;
 use crate::build_dml::{
-    is_triggered_view, view_columns_read,
+    is_triggered_view,
     assign_fields, check_update_targets, column_of, plan_row_source, row_source, default_expr, generated_exprs, in_level, lower_assignment, expand_whole_rows, lower_returning, TABLEOID_ATTNUM,
     lower_value, remap_columns, returning_system, table_ref, target_alias, target_checks, with_ctes,
 };
@@ -328,8 +328,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let entries = expand_whole_rows(&m.returning, target, &[(target_rt, false), (old_rt, true), (new_rt, true)])?;
     let (returning, out) = lower_returning(st, &entries, &ret_map)?;
 
-    let mut table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
-    table.select_cols = view_columns_read(&m.range_table, m.target_rt);
+    let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
     let node = ModifyTableNode {
         op: ModifyOp::Merge,
         target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: crate::build_dml::target_wco(st, target)? },

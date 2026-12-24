@@ -65,7 +65,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             reject_catalog_target(b, target)?;
             // PG transformOnConflictArbiter: arbiter first, then the (absent) action.
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, false)?;
-            select_arbiter_columns(b, &arbiter)?;
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoNothing, excluded_rt: 0 })
         }
         OnConflictAction::DoUpdate(du) => {
@@ -88,7 +87,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
             let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, true)?;
-            select_arbiter_columns(b, &arbiter)?;
             let excluded_rt = bind_excluded(b, target)?;
             ensure_target_visible(b)?;
             let assignments = bind_assignments(b, &du.assignments, target, TARGET_RT)?;
@@ -102,26 +100,6 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoUpdate { assignments, where_ }, excluded_rt })
         }
     }
-}
-
-/// PG `transformOnConflictArbiter`: naming an arbiter requires `SELECT` on its columns.
-fn select_arbiter_columns(b: &mut Binder, arbiter: &Arbiter) -> Result<()> {
-    let snap = b.env.snapshot();
-    let columns: Vec<i16> = arbiter
-        .indexes
-        .iter()
-        .filter_map(|oid| snap.index(*oid))
-        .flat_map(|index| index.keys.iter().take(usize::from(index.n_key_columns)).filter_map(|k| k.column))
-        .collect();
-    if arbiter.any_unique {
-        return Ok(());
-    }
-    if let Some(entry) = b.scope_mut()?.range_table.get_mut(TARGET_RT as usize - 1) {
-        for attnum in columns {
-            mark_access(&mut entry.access, AccessKind::Select, attnum);
-        }
-    }
-    Ok(())
 }
 
 /// PG 42P10 raised by `infer_arbiter_indexes` (plancat.c) when no index matches.

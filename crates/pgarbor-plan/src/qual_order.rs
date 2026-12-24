@@ -101,7 +101,10 @@ fn leakproof(env: &CatalogEnv, e: &BoundExpr) -> bool {
             ExprKind::Row(_) | ExprKind::FieldSelect(_) => true,
             _ => false,
         };
-        safe &= node_safe || !reads_row(n);
+        // The operand of a simple CASE reaches its comparisons through a placeholder. It stands for the row: an operand
+        // that does not depend on it was put in its place before.
+        let reads_operand = |n: &BoundExpr| n.any(&mut |n| matches!(n.kind, ExprKind::CaseTestValue));
+        safe &= node_safe || !(reads_row(n) || reads_operand(n));
         safe
     });
     safe

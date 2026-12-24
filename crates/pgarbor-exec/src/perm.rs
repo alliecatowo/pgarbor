@@ -21,9 +21,9 @@
 //! relations (`oid < 16384`) are readable by everyone, except the restricted ones
 //! ([`require_catalog_select`]).
 //! Failure: 42501 `permission denied for table t` (word `sequence`/`view` as appropriate: use
-//! `pgarbor_catalog::errors::permission_denied_for(word, name)`); views: the view owner's privileges
-//! apply to the underlying tables (`check_as`), and the view itself is checked against the caller
-//! (`Plan::view_access`, `TargetTable::requires`).
+//! `pgarbor_catalog::errors::permission_denied_for(word, name)`). A view's tables are bound with
+//! `check_as` = the view owner, unless the view is `security_invoker`; the view itself is checked against
+//! the caller (`Plan::view_access`, `TargetTable::requires`).
 use pgarbor_catalog::acl::{
     catalog_object_word, effective_acl, privilege_mask, AclObject, RoleGraph,
 };
@@ -36,8 +36,6 @@ use crate::context::SessionEnv;
 use pgarbor_plan::plan::TableRef;
 use pgarbor_sql::ir::RulePrivilege;
 
-const PG_READ_ALL_DATA: Oid = 6181;
-
 /// Object word used in 42501 messages for a relation kind (PG `get_relkind_objtype` + `ObjectTypeString`).
 fn relation_word(kind: RelKind) -> &'static str {
     match kind {
@@ -46,6 +44,45 @@ fn relation_word(kind: RelKind) -> &'static str {
         RelKind::ForeignTable => "foreign table",
         RelKind::Sequence => "sequence",
         _ => "table",
+    }
+}
+
+/// The right to run code in `language` (PG `ExecuteDoStmt`): USAGE of a trusted one, superuser for an
+/// untrusted one, which no grant can stand in for.
+pub(crate) fn require_language_use(se: &SessionEnv, language: &str) -> Result<()> {
+    let snap = se.env.snapshot();
+    let Some(lang) = snap.language_by_name(language) else { return Ok(()) };
+    let user = se.env.current_user();
+    let graph = RoleGraph::build(snap, se.env.database())?;
+    let allowed = graph.is_superuser(user)
+        || lang.trusted && {
+            let acl = effective_acl(AclObject::Language, lang.owner, lang.acl.as_ref())?;
+            privilege_mask(&graph, user, lang.owner, &acl, acl_mode::USAGE, false)? != 0
+        };
+    if allowed {
+        Ok(())
+    } else {
+        Err(permission_denied_for("language", &lang.name))
+    }
+}
+
+/// MAINTAIN for REINDEX TABLE `target` (PG `RangeVarCallbackMaintainsTable`) and for REINDEX INDEX
+/// `target` (PG `RangeVarCallbackForReindexIndex`: the MAINTAIN check is on the index's table, and its
+/// 42501 names the index). Both checks are the same privilege test; only the 42501 wording differs.
+pub(crate) fn require_reindex_maintain(se: &SessionEnv, target: Oid) -> Result<()> {
+    let snap = se.env.snapshot();
+    let (table, word, name) = match snap.index(target) {
+        Some(index) => (index.table, "index", index.name.clone()),
+        None => match snap.relation(target) {
+            Some(rel) => (target, relation_word(rel.kind), rel.name.clone()),
+            None => return Ok(()),
+        },
+    };
+    match require_relation_privilege(se, table, acl_mode::MAINTAIN, &[]) {
+        Err(e) if e.sqlstate.code() == SqlState::INSUFFICIENT_PRIVILEGE.code() => {
+            Err(permission_denied_for(word, &name))
+        }
+        other => other,
     }
 }
 
@@ -132,7 +169,8 @@ pub(crate) fn require_relation_privilege_as(
 }
 
 /// The `SELECT` check of a table scan: the columns the statement references (`TableRef::select_cols`),
-/// not the columns the scan decodes.
+/// not the columns the scan decodes. A query that reads rows but no column (`count(*)`) needs
+/// `SELECT` on the table or on any one column (PG `ExecCheckOneRelPerms`).
 pub(crate) fn require_scan_select(se: &SessionEnv, table: &TableRef) -> Result<()> {
     let Some(rel) = table.select_acl else { return Ok(()) };
     require_select(se, rel, &table.select_cols, table.check_as)

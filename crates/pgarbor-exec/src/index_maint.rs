@@ -101,11 +101,18 @@ pub(crate) fn key_desc(ex: &Executor, idx: &IndexDesc, values: &[Datum]) -> Resu
 /// (module docs, "Unique check"). `fresh_row`: the heap row is brand new (no existing entries).
 /// Returns true when the row needs a recheck (module docs, "Deferrable unique indexes").
 /// The 23505 for a key another row of `idx` holds.
-fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+pub(crate) fn taken_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
     let desc = key_desc(ex, idx, values)?;
     let e = error::unique_violation(&td.schema, &td.name, idx.violation_name(), &desc);
-    let shown = visible::stored_key(ex, td, idx.keys.iter().map(|k| k.column))?;
+    let shown = visible::key(ex, td.oid, idx.keys.iter().map(|k| k.column))?;
     Ok(if shown { e } else { visible::with_detail(e, None) })
+}
+
+/// The 23505 for a key that two rows have while unique index `idx` is built.
+pub(crate) fn duplicate_key(ex: &Executor, td: &TableDesc, idx: &IndexDesc, values: &[Datum]) -> Result<PgError> {
+    let e = error::unique_build_violation(&td.schema, &td.name, &idx.name, &key_desc(ex, idx, values)?);
+    let shown = visible::key(ex, td.oid, idx.keys.iter().map(|k| k.column))?;
+    Ok(if shown { e } else { e.with_detail("Duplicate keys exist.") })
 }
 
 fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, rowid: u64, fresh_row: bool) -> Result<bool> {
@@ -683,8 +690,7 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
                     Some(row) => index_key::make_entry(ex, idx, first, row)?,
                     None => None,
                 };
-                let desc = key_desc(ex, idx, &first_entry.as_ref().unwrap_or(&e).values)?;
-                return Err(error::unique_build_violation(&td.schema, &td.name, &idx.name, &desc));
+                return Err(duplicate_key(ex, td, idx, &first_entry.as_ref().unwrap_or(&e).values)?);
             }
         }
         if fresh {

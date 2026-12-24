@@ -1,6 +1,6 @@
 {
   "case_id": "doc-explicit-locking.deadlock-detected-40p01",
-  "case_sha256": "f85eb465738b0c4f05eda3721effb1f7c9eea56c4f3c53abd32a548f7136477b",
+  "case_sha256": "b2230c6f49a06d2ade98661abc7b079d132a3cafe7756aa91339910731d1d3f7",
   "format": "pgarbor-expected/1",
   "reference": {
     "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
@@ -54,7 +54,7 @@
         "results": [
           {
             "columns": [],
-            "command_tag": "BEGIN",
+            "command_tag": "SET",
             "error": null,
             "kind": "command",
             "param_type_oids": null,
@@ -63,7 +63,7 @@
         ],
         "session": "a",
         "timed_out": false,
-        "txn_status": "T"
+        "txn_status": "I"
       },
       {
         "blocked_observed": null,
@@ -76,7 +76,7 @@
         "results": [
           {
             "columns": [],
-            "command_tag": "BEGIN",
+            "command_tag": "SET",
             "error": null,
             "kind": "command",
             "param_type_oids": null,
@@ -85,7 +85,7 @@
         ],
         "session": "b",
         "timed_out": false,
-        "txn_status": "T"
+        "txn_status": "I"
       },
       {
         "blocked_observed": null,
@@ -98,7 +98,7 @@
         "results": [
           {
             "columns": [],
-            "command_tag": "UPDATE 1",
+            "command_tag": "BEGIN",
             "error": null,
             "kind": "command",
             "param_type_oids": null,
@@ -120,7 +120,7 @@
         "results": [
           {
             "columns": [],
-            "command_tag": "UPDATE 1",
+            "command_tag": "BEGIN",
             "error": null,
             "kind": "command",
             "param_type_oids": null,
@@ -132,24 +132,11 @@
         "txn_status": "T"
       },
       {
-        "blocked_observed": true,
-        "connection_lost": false,
-        "elapsed_ms": 0,
-        "harness_error": null,
-        "index": 4,
-        "kind": "sql",
-        "notices": [],
-        "results": [],
-        "session": "b",
-        "timed_out": false,
-        "txn_status": "A"
-      },
-      {
         "blocked_observed": null,
         "connection_lost": false,
         "elapsed_ms": 0,
         "harness_error": null,
-        "index": 5,
+        "index": 4,
         "kind": "sql",
         "notices": [],
         "results": [
@@ -171,8 +158,43 @@
         "connection_lost": false,
         "elapsed_ms": 0,
         "harness_error": null,
+        "index": 5,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "UPDATE 1",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "b",
+        "timed_out": false,
+        "txn_status": "T"
+      },
+      {
+        "blocked_observed": true,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
         "index": 6,
-        "kind": "wait",
+        "kind": "sql",
+        "notices": [],
+        "results": [],
+        "session": "b",
+        "timed_out": false,
+        "txn_status": "A"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 7,
+        "kind": "sql",
         "notices": [],
         "results": [
           {
@@ -181,7 +203,7 @@
             "error": {
               "column_name": null,
               "constraint_name": null,
-              "context": "while updating tuple (0,1) in relation \"accounts\"",
+              "context": "while updating tuple (0,2) in relation \"accounts\"",
               "datatype_name": null,
               "detail": "Process <pid> waits for ShareLock on transaction <xid>; blocked by process <pid>.\nProcess <pid> waits for ShareLock on transaction <xid>; blocked by process <pid>.",
               "hint": "See server log for query details.",
@@ -199,9 +221,160 @@
             "rows": []
           }
         ],
-        "session": "b",
+        "session": "a",
         "timed_out": false,
         "txn_status": "E"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 8,
+        "kind": "wait",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "UPDATE 1",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "b",
+        "timed_out": false,
+        "txn_status": "T"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 9,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": null,
+            "error": {
+              "column_name": null,
+              "constraint_name": null,
+              "context": null,
+              "datatype_name": null,
+              "detail": null,
+              "hint": null,
+              "internal_position": null,
+              "internal_query": null,
+              "message": "current transaction is aborted, commands ignored until end of transaction block",
+              "position": null,
+              "schema_name": null,
+              "severity": "ERROR",
+              "sqlstate": "25P02",
+              "table_name": null
+            },
+            "kind": "error",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "E"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 10,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "ROLLBACK",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 11,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [],
+            "command_tag": "COMMIT",
+            "error": null,
+            "kind": "command",
+            "param_type_oids": null,
+            "rows": []
+          }
+        ],
+        "session": "b",
+        "timed_out": false,
+        "txn_status": "I"
+      },
+      {
+        "blocked_observed": null,
+        "connection_lost": false,
+        "elapsed_ms": 0,
+        "harness_error": null,
+        "index": 12,
+        "kind": "sql",
+        "notices": [],
+        "results": [
+          {
+            "columns": [
+              {
+                "column_attnum": 1,
+                "format": 0,
+                "name": "acctnum",
+                "table_oid": 1000000001,
+                "type_oid": 23,
+                "typmod": -1
+              },
+              {
+                "column_attnum": 2,
+                "format": 0,
+                "name": "balance",
+                "table_oid": 1000000001,
+                "type_oid": 23,
+                "typmod": -1
+              }
+            ],
+            "command_tag": "SELECT 2",
+            "error": null,
+            "kind": "rows",
+            "param_type_oids": null,
+            "rows": [
+              [
+                "11111",
+                "-100"
+              ],
+              [
+                "22222",
+                "100"
+              ]
+            ]
+          }
+        ],
+        "session": "a",
+        "timed_out": false,
+        "txn_status": "I"
       }
     ]
   }

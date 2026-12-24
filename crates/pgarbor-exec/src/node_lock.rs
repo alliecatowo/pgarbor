@@ -28,12 +28,10 @@ use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::Datum;
 use std::rc::Rc;
 
-use pgarbor_catalog::model::common::acl_mode;
 
 use crate::build::BuildCtx;
 use crate::error::row_lock_not_available;
 use crate::eval::eval_qual;
-use crate::perm;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::TableDesc;

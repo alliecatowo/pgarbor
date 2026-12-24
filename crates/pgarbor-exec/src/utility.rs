@@ -163,6 +163,8 @@ impl KvRead for LatestKv<'_> {
 /// `DO` (PG `ExecuteDoStmt`): run the block with the PL/pgSQL interpreter. Transaction control is
 /// allowed when the session marked the statement non-atomic (`cx.stmt.nonatomic`).
 pub fn exec_do(cx: &mut ExecContext, d: &BoundDo) -> Result<ExecResult> {
+    // PG ExecuteDoStmt: the right to use the language is checked before its handler is called.
+    perm::require_language_use(&cx.se, &d.language)?;
     // PG ExecuteDoStmt calls the language's inline handler; PL/pgSQL's is the only one with an engine.
     let runs_plpgsql = cx.se.env.snapshot().language_by_name(&d.language).is_some_and(|l| {
         l.engine() == pgarbor_catalog::ext::LanguageEngine::PlPgSql
@@ -318,6 +320,10 @@ pub fn exec_maintenance(
 ) -> Result<ExecResult> {
     match kind {
         MaintenanceKind::Cluster { verbose } => {
+            // PG RangeVarCallbackMaintainsTable: the named table needs MAINTAIN before anything is locked.
+            if let Some(&table) = targets.first() {
+                perm::require_relation_privilege(&cx.se, table, acl_mode::MAINTAIN, &[])?;
+            }
             for &oid in targets {
                 crate::rel_locks::lock_relation(cx, oid, CoreLockMode::AccessExclusive)?;
             }
@@ -859,6 +865,13 @@ fn reindex_plan(snap: &CatalogSnapshot, targets: &[Oid]) -> Result<Vec<ReindexIt
 /// delete its entry data and rebuild it from the heap. `multiple`: REINDEX SCHEMA, DATABASE or SYSTEM.
 fn reindex(cx: &mut ExecContext, targets: &[Oid], concurrently: bool, multiple: bool) -> Result<ExecResult> {
     cx.txn.check_writable("REINDEX")?;
+    // REINDEX TABLE and REINDEX INDEX need MAINTAIN on the table; SCHEMA and DATABASE skip the tables
+    // the role may not maintain instead.
+    if !multiple {
+        for &oid in targets {
+            perm::require_reindex_maintain(&cx.se, oid)?;
+        }
+    }
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);

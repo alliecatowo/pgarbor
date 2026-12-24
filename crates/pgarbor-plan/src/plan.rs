@@ -165,15 +165,13 @@ pub struct Plan {
     pub param_types: Vec<TypeId>,
     /// `SELECT` checks on the views the statement reads, made before the plan runs.
     pub view_access: Vec<ViewAccess>,
-    /// `UPDATE` on the relations and views whose rows are locked, checked before the plan runs.
-    pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
-    /// An inlined function body carries what row security gives the planning role, so the plan is good for no
-    /// other role (PG `PlannedStmt.dependsOnRole`).
+    /// A function put into the plan reads a table with row-level security, so the plan is good only for the
+    /// role it was made for (PG `PlannedStmt::dependsOnRole`).
     pub depends_on_role: bool,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
-    /// Privileges on relations the query names in a part the plan dropped, so that no scan checks
-    /// them.
+    /// Privileges that no scan checks: `SELECT` on relations the query names in a part the plan dropped, and
+    /// `UPDATE` on relations whose rows it locks.
     pub unscanned: Vec<pgarbor_sql::ir::RulePrivilege>,
     /// Catalog snapshot version the plan was made against.
     pub catalog_version: CatalogVersion,
@@ -382,7 +380,7 @@ pub struct TableRef {
     pub col_types: Vec<TypeId>,
     /// The role whose privileges the scan or write checks instead of the current user's (rule actions).
     pub check_as: Option<Oid>,
-    /// Attnums the statement reads, for the column privileges of built-in catalogs and of a target view.
+    /// Attnums the statement reads, for the column privileges of built-in catalogs.
     pub select_cols: Vec<i16>,
     /// The relation whose ACL the scan checks `SELECT` on, for `select_cols` (empty: any one column
     /// will do). `None`: the statement does not read the relation. An inheritance child names its

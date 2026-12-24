@@ -1,21 +1,60 @@
-# A non-owner cannot drop a routine; this needs a second non-superuser role, which is cluster-global state.
+# DROP ROUTINE by a role that owns neither the function nor the procedure gets 42501 and drops nothing; the owner succeeds.
 id: cmd-drop-routine.owner-required-quarantined
 title: "DROP ROUTINE by a non-owner role is rejected with insufficient privilege"
 family: cmd-drop-routine
 tier: core
 feature_ids: [drop-routine, privileges, ownership]
-required_capabilities: [create-function, create-role, privileges, errors]
+required_capabilities: [create-function, create-procedure, drop-routine, create-role, set-role, catalog-introspection, errors]
 provenance:
   source: pg-docs
   ref: "doc/src/sgml/ref/drop_procedure.sgml#sql-dropprocedure-description (owner)"
 sessions: [a]
-quarantine:
-  reason: "needs a non-superuser role; roles are cluster-global and this harness runs each case in an isolated database"
-  since: "2026-10-15"
+setup: |
+  CREATE ROLE drout_owner;
+  CREATE ROLE drout_other;
+  CREATE FUNCTION drout_f(int4) RETURNS int4 LANGUAGE sql AS 'SELECT $1';
+  CREATE PROCEDURE drout_p() LANGUAGE sql AS 'SELECT 1';
+  ALTER ROUTINE drout_f(int4) OWNER TO drout_owner;
+  ALTER ROUTINE drout_p() OWNER TO drout_owner;
 steps:
   - sql: |
-      CREATE FUNCTION oq_f(integer) RETURNS int LANGUAGE sql AS 'SELECT $1'
+      SET ROLE drout_other
     expect: ok
   - sql: |
-      DROP ROUTINE oq_f(integer)
+      DROP ROUTINE drout_f(int4)
+    expect: error
+    sqlstate: "42501"
+    comment: "not the owner of the function"
+  - sql: |
+      DROP ROUTINE drout_p()
+    expect: error
+    sqlstate: "42501"
+    comment: "not the owner of the procedure"
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT p.proname, p.prokind, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.proname LIKE 'drout%' ORDER BY 1
+    expect: rows
+    order: ordered
+    comment: "both still there"
+  - sql: |
+      SET ROLE drout_owner
+    expect: ok
+  - sql: |
+      DROP ROUTINE drout_f(int4)
+    expect: ok
+  - sql: |
+      DROP ROUTINE drout_p()
+    expect: ok
+  - sql: |
+      RESET ROLE
+    expect: ok
+  - sql: |
+      SELECT p.proname, p.prokind, pg_get_userbyid(p.proowner) AS owner FROM pg_proc p WHERE p.proname LIKE 'drout%' ORDER BY 1
+    expect: rows
+    order: ordered
+    comment: "the owner dropped both"
+  - sql: |
+      DROP ROLE drout_owner, drout_other
     expect: ok
