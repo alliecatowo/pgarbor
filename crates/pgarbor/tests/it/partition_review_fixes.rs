@@ -55,3 +55,16 @@ fn groups_of_a_nondeterministic_column_span_partitions_of_another_collation() {
     ok(&mut s, "INSERT INTO pa VALUES ('a'), ('A'), ('a'); SET enable_partitionwise_aggregate = on");
     assert_eq!(ok(&mut s, "SELECT count(*)::text, lower(a) FROM pa GROUP BY a"), ["3|a"]);
 }
+
+#[test]
+fn update_does_not_list_partitions_that_a_sub_query_only_reads() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    for t in ["src", "tgt"] {
+        ok(&mut s, &format!("CREATE TABLE {t} (a int) PARTITION BY RANGE (a)"));
+        ok(&mut s, &format!("CREATE TABLE {t}1 PARTITION OF {t} FOR VALUES FROM (0) TO (10)"));
+    }
+    let plan = ok(&mut s, "EXPLAIN (COSTS OFF) UPDATE tgt SET a = s.a FROM (SELECT a FROM src LIMIT 1) s");
+    assert_eq!(plan[..2], ["Update on tgt", "  Update on tgt1 tgt_1"]);
+    assert!(!plan.iter().any(|line| line.contains("Update on src")), "{plan:?}");
+}
