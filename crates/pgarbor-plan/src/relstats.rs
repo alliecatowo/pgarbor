@@ -334,6 +334,10 @@ impl<'a> RelEstimate<'a> {
             },
         };
         let each = |value: Option<&Datum>| {
+            // The operators are strict: no row passes a comparison with a null element.
+            if value.is_some_and(Datum::is_null) {
+                return 0.0;
+            }
             let Some(attnum) = column else {
                 return match op {
                     "=" => DEFAULT_EQ_SEL,
@@ -710,6 +714,7 @@ fn scalar(d: &Datum) -> Option<f64> {
         Datum::Oid(v) => f64::from(*v),
         Datum::Float4(v) => f64::from(*v),
         Datum::Float8(v) => *v,
+        Datum::Numeric(v) => pgarbor_types::numeric::funcs::to_f64(v).ok()?,
         Datum::Date(v) => f64::from(*v),
         Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as f64,
         _ => return None,
