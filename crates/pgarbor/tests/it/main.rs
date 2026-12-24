@@ -103,6 +103,7 @@ mod attach_partition_key_names;
 mod array_in_element_type;
 mod simple_query_no_params;
 mod rows_before_error;
+mod stat_activity_privileges;
 mod composite_chain_cycle;
 mod from_pseudo_function;
 mod prepared_replica_rules;

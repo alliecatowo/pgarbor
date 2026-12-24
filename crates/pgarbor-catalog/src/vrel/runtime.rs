@@ -109,6 +109,22 @@ impl VirtualRelation for PgSettings {
     }
 }
 
+/// The columns of another role's session that PG `pg_stat_get_activity` shows only to a role with the
+/// owner's privileges or those of `pg_read_all_stats`; `query` says so, the rest is NULL.
+pub(crate) const PRIVATE_ACTIVITY: &[&str] = &[
+    "state", "wait_event_type", "wait_event", "xact_start", "query_start", "backend_start", "state_change",
+    "client_addr", "client_hostname", "client_port", "backend_type", "ssl", "gss_auth", "gss_enc",
+    "gss_delegation", "leader_pid", "query_id",
+];
+pub(crate) const HIDDEN_QUERY: &str = "<insufficient privilege>";
+
+/// PG `HAS_PGSTAT_PERMISSIONS`, for each of `owners`.
+pub(crate) fn may_read_stats(snap: &crate::snapshot::CatalogSnapshot, database: Oid, me: Oid, owners: impl Iterator<Item = Oid>) -> Result<Vec<bool>> {
+    let graph = crate::acl::RoleGraph::build(snap, database)?;
+    let all = graph.has_privs_of_role(me, PG_READ_ALL_STATS)?;
+    owners.map(|owner| Ok(all || graph.has_privs_of_role(me, owner)?)).collect()
+}
+
 /// Producer for `pg_stat_activity`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatActivity;
@@ -123,7 +139,8 @@ impl VirtualRelation for PgStatActivity {
         let snap = ctx.env.snapshot();
         let activity = ctx.session.activity()?;
         let mut rows = Vec::with_capacity(activity.len());
-        for a in &activity {
+        let visible = may_read_stats(snap, ctx.env.database(), ctx.env.current_user(), activity.iter().map(|a| a.usesysid))?;
+        for (a, visible) in activity.iter().zip(visible) {
             // Names are resolved from the catalog when the object still exists; the session's
             // copy is the fallback (e.g. a role dropped while the session was connected).
             let datname: Option<&str> = if a.datid == 0 {
@@ -160,6 +177,13 @@ impl VirtualRelation for PgStatActivity {
                 .set("query_id", d::opt_int8(a.query_id))
                 .set("query", d::text(&a.query))
                 .set("backend_type", d::text(&a.backend_type));
+            if !visible {
+                // The view has no columns for TLS and GSSAPI.
+                for name in PRIVATE_ACTIVITY.iter().filter(|name| !name.starts_with("ssl") && !name.starts_with("gss")) {
+                    b.set(name, Datum::Null);
+                }
+                b.set("query", d::text(HIDDEN_QUERY));
+            }
             rows.push(b.finish()?);
         }
         Ok(rows)
