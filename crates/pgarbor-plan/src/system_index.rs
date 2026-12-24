@@ -31,6 +31,12 @@ pub fn all_of(conditions: Vec<pgarbor_sql::ir::BoundExpr>) -> Option<pgarbor_sql
     crate::simplify::make_and(conditions)
 }
 
+/// The equalities that the producer of a catalog's rows may look up ([`crate::plan::VirtualScan`]'s
+/// `eq_filters`), from the conditions of an index or bitmap scan.
+pub fn equality_hints(env: &CatalogEnv, conditions: &[pgarbor_sql::ir::BoundExpr]) -> Vec<(i16, pgarbor_sql::ir::BoundExpr)> {
+    crate::index::catalog_equalities(env, conditions)
+}
+
 /// The indexes of `table`, of the user's or of a system catalog.
 pub(crate) fn indexes_of(env: &CatalogEnv, table: Oid) -> Vec<&Index> {
     if is_indexed_catalog(table) {

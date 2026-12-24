@@ -5,7 +5,7 @@
 use std::cmp::Ordering;
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_plan::plan::{IndexScan, KeyEq, ScanDirection};
+use pgarbor_plan::plan::{IndexScan, ScanDirection};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::compare::cmp_sort;
 use pgarbor_types::text::collate::with_collation;
@@ -17,16 +17,6 @@ pub(crate) struct CatalogIndex {
     conditions: Vec<BoundExpr>,
     index: pgarbor_common::Oid,
     backward: bool,
-}
-
-/// The equalities of the leading key columns, which the producer of the rows may look up directly.
-pub(crate) fn equalities(n: &IndexScan) -> Vec<(i16, BoundExpr)> {
-    let eq = n.bounds.eq.iter().zip(&n.index.keys);
-    eq.filter_map(|(bound, key)| match (bound, key.column) {
-        (KeyEq::Value(value), Some(attnum)) if value.ty.oid == key.ty.oid => Some((attnum, value.clone())),
-        _ => None,
-    })
-    .collect()
 }
 
 impl CatalogIndex {

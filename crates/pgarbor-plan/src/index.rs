@@ -1313,6 +1313,23 @@ fn virtual_eq_filters(env: &CatalogEnv, quals: &[BoundExpr], rt: u32) -> Vec<(i1
         .collect()
 }
 
+/// The `column = value` conjuncts among `conditions`, all of which are on the one relation of a
+/// system catalog scan. The producer of the rows may look these up directly, whatever the scan.
+pub(crate) fn catalog_equalities(env: &CatalogEnv, conditions: &[BoundExpr]) -> Vec<(i16, BoundExpr)> {
+    let mut rt = None;
+    for condition in conditions {
+        condition.any(&mut |n| {
+            if let ExprKind::Column(c) = &n.kind {
+                if c.levels_up == 0 {
+                    rt = Some(c.rt_index);
+                }
+            }
+            rt.is_some()
+        });
+    }
+    rt.map_or_else(Vec::new, |rt| virtual_eq_filters(env, conditions, rt))
+}
+
 /// Sequential scan node over `scan`.
 fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: Vec<OutCol>, vars: Vec<BoundExpr>, base: f64) -> Result<PlanNode> {
     let ncols = out.len();
@@ -2193,6 +2210,16 @@ mod tests {
 
     fn int4(v: i32) -> BoundExpr {
         BoundExpr::constant(Datum::Int4(v), TypeId::INT4)
+    }
+
+    /// Index and bitmap scans of a catalog must not build every row for each lookup: every
+    /// `column = value` condition is looked up, whichever key column of the index it is.
+    #[test]
+    fn catalog_scans_look_up_each_equality() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let conditions = [op("=", col(3, TypeId::INT4), int4(7)), op("<", col(2, TypeId::INT4), int4(9)), op("=", int4(5), col(1, TypeId::INT4))];
+        assert_eq!(catalog_equalities(&env, &conditions), [(3, int4(7)), (1, int4(5))]);
+        assert!(catalog_equalities(&env, &[]).is_empty());
     }
 
     fn op(name: &str, l: BoundExpr, r: BoundExpr) -> BoundExpr {
