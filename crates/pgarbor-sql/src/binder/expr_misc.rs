@@ -1139,9 +1139,15 @@ mod tests {
             unreachable!("expected a query");
         };
         let targets = &query.as_select().expect("expected SELECT").target_list;
-        assert_eq!(targets[0].expr.kind, ExprKind::Const(Datum::Text(r#""default""#.into())));
-        assert_eq!(targets[1].expr.kind, ExprKind::Const(Datum::Text(r#""C""#.into())));
-        assert_eq!(targets[2].expr.kind, ExprKind::Const(Datum::Null));
+        // The call reads its collation when it runs, so the binder records the input collation of each call:
+        // the default collation, "C", and none for an untyped literal (PostgreSQL 18.6 gives "default", "C", NULL).
+        let input = |i: usize| match &targets[i].expr.kind {
+            ExprKind::FuncCall(f) if f.func == PG_COLLATION_FOR => Some(f.input_collation),
+            _ => None,
+        };
+        assert_eq!(input(0), Some(oids::DEFAULT_COLLATION));
+        assert_eq!(input(1), Some(oids::C_COLLATION));
+        assert_eq!(input(2), Some(0));
         Ok(())
     }
 
