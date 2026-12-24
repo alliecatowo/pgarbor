@@ -132,3 +132,17 @@ fn a_cast_of_a_converted_whole_row_reads_the_converted_row() {
     execute(&mut s, "insert into u1 values ('q', 1)");
     assert_eq!(seen(&mut s, "select a from u where u::text = '(1,q)'"), "1");
 }
+
+#[test]
+fn whole_rows_convert_from_every_level_and_from_either_parent() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "create table q1(a int, b text)");
+    execute(&mut s, "create table q2(b text, d int)");
+    execute(&mut s, "create table ch(e int) inherits (q1, q2)");
+    execute(&mut s, "create table gch() inherits (ch)");
+    execute(&mut s, "insert into gch values (9, 'g', 10, 11)");
+    assert_eq!(seen(&mut s, "select q1::text from q1"), "(9,g)");
+    assert_eq!(seen(&mut s, "select q2::text from q2"), "(g,10)");
+    assert_eq!(seen(&mut s, "select ch::text from ch"), "(9,g,10,11)");
+}
