@@ -30,6 +30,7 @@ pub mod fk_set_opts;
 pub mod identity_opts;
 mod legacy_strings;
 pub mod ir;
+pub mod jumble;
 pub mod locking;
 mod nesting;
 pub mod names;
