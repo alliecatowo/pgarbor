@@ -1800,7 +1800,8 @@ fn node_props(
                     }
                     if let ConflictPlanAction::DoUpdate { where_: Some(w), .. } = &cs.action {
                         let row = st.dml_rows.get(&sc_up.level).map(|r| r.conflict_row(&m.target)).unwrap_or_default();
-                        props.push(prop_text("Conflict Filter", render_one(st, &over_row(w, &row), sc_up)?));
+                        let read = crate::explain_rows::name_whole_rows(over_row(w, &row), row.len() / 2);
+                        props.push(prop_text("Conflict Filter", render_one(st, &read, sc_up)?));
                     }
                 }
             }
