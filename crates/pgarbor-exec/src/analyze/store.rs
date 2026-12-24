@@ -12,7 +12,8 @@ use crate::ddl_driver::LatestCatalog;
 
 /// The statistics of `table` as committed now, with what this transaction wrote.
 pub(crate) fn latest(cx: &ExecContext, table: Oid) -> Result<Option<Arc<RelationStats>>> {
-    stats::read_stats(&LatestCatalog { txn: &*cx.txn }, table)
+    let indexes = cx.se.env.snapshot().indexes_of(table);
+    stats::read_table_stats(&LatestCatalog { txn: &*cx.txn }, table, indexes.iter().map(|i| i.oid))
 }
 
 /// Whether another session changed the statistics of `table` since the statement's snapshot, which the caller
@@ -41,7 +42,15 @@ fn write(cx: &mut ExecContext, table: Oid, create: bool, f: impl FnOnce(&mut Rel
     if old.as_deref() == Some(&new) || (!create && old.is_none() && new == RelationStats::new(table)) {
         return Ok(());
     }
-    let bytes = codec::encode_object(&CatalogObject::Stats(Arc::new(new.clone())))?;
+    let encode = |row: &RelationStats| codec::encode_object(&CatalogObject::Stats(Arc::new(row.clone())));
+    let is_index = |oid| cx.se.env.snapshot().data().indexes.contains_key(&oid);
+    for (index, row) in stats::index_size_rows(old.as_deref(), &new, is_index) {
+        match row {
+            Some(row) => cx.txn.put_fresh(&stats::stats_key(index), &encode(&row)?)?,
+            None => cx.txn.delete_fresh(&stats::stats_key(index))?,
+        }
+    }
+    let bytes = encode(&new)?;
     let stamp = crate::ddl_driver::next_stamp(cx.txn.txn_id());
     cx.txn.put_fresh(&stats::stats_key(table), &bytes)?;
     cx.txn.put_fresh(&stats::own_stats_stamp_key(), &stamp.to_be_bytes())?;

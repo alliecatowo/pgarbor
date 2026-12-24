@@ -203,9 +203,10 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Insert or replace an object (write-through).
-    /// The statistics row of `relation` as the store shows it, which can be newer than `data`.
+    /// The statistics of `relation` as the store shows them, which can be newer than `data`.
     pub(crate) fn stored_stats(&self, relation: Oid) -> Result<Option<std::sync::Arc<crate::model::RelationStats>>> {
-        persist::stats::read_stats(&*self.store, relation)
+        let indexes = self.data.indexes.values().filter(|i| i.table == relation).map(|i| i.oid);
+        persist::stats::read_table_stats(&*self.store, relation, indexes)
     }
 
     pub fn put(&mut self, obj: CatalogObject) -> Result<()> {

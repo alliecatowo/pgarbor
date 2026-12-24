@@ -7,6 +7,10 @@ Planner statistics are written without the schema-change lock and are no change 
   commit, the writing transaction has a random value under `cat:stats:own`, which no commit keeps, and goes on
   reading `cat:stats` as others commit it. `CatalogData::stats_stamp` holds both; `CatalogCache` keys on the
   catalog version and the two stamps; `cat:version` does not change.
+- **Index sizes.** The size of an index is in the row of its table and also in a row of the same kind under the
+  index's own OID, which is the one that counts. Indexes of one table are built at the same time (SHARE lets SHARE
+  through), and the last one to commit replaces the row of the table; the rows of the indexes stay. Loading the
+  catalog puts them into the row of the table.
 - **Who writes.** ANALYZE, VACUUM, TRUNCATE, index builds and the `pg_restore_*_stats` functions, holding the lock
   of the table (`pgarbor-exec/src/analyze/store.rs`): they read the committed row, change it and write it with
   `put_fresh` (no key lock, no 40001). DDL does the same through `CatalogTxn`.

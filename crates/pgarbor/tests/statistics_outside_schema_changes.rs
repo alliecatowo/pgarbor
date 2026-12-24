@@ -233,3 +233,25 @@ fn a_transaction_that_wrote_statistics_sees_those_others_commit() {
     same(b, SIZE, "SELECT 500::int8");
     same(b, COLUMNS, "SELECT 1::int8");
 }
+
+/// PostgreSQL 18.7: indexes built at the same time both keep their size.
+#[test]
+fn indexes_built_at_the_same_time_both_keep_their_size() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    let (a, b) = (&mut a, &mut b);
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y SELECT generate_series(1, 20000)");
+    execute(a, "BEGIN");
+    execute(a, "CREATE INDEX i1 ON y(a)");
+    execute(b, "BEGIN");
+    execute(b, "CREATE INDEX i2 ON y(a)");
+    execute(b, "COMMIT");
+    execute(a, "COMMIT");
+    let sizes = "SELECT reltuples::int8 FROM pg_class WHERE relname IN ('i1', 'i2') ORDER BY relname";
+    same(a, sizes, "VALUES (20000::int8), (20000::int8)");
+    execute(a, "DROP INDEX i2");
+    execute(a, "TRUNCATE y");
+    same(a, sizes, "VALUES (-1::int8)");
+}

@@ -13,6 +13,7 @@ use crate::errors;
 use crate::model::stats::{STATS_EXT_DEPENDENCIES, STATS_EXT_EXPRESSIONS, STATS_EXT_MCV, STATS_EXT_NDISTINCT};
 use crate::model::*;
 use crate::naming;
+use crate::persist::{self, stats::index_size_rows, stats::stats_key};
 use crate::ownership::Written;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -425,6 +426,14 @@ impl CatalogTxn<'_> {
         if old.as_deref() == Some(&new) {
             return Ok(());
         }
+        for (index, row) in index_size_rows(old.as_deref(), &new, |i| self.data.indexes.contains_key(&i)) {
+            match row {
+                Some(row) => persist::put_object_version(&mut *self.store, &CatalogObject::Stats(Arc::new(row)), None)?,
+                None => {
+                    self.store.delete(&stats_key(index))?;
+                }
+            }
+        }
         self.put(CatalogObject::Stats(Arc::new(new)))
     }
 
@@ -450,6 +459,9 @@ impl CatalogTxn<'_> {
 
     /// The index `index` of `table` is gone.
     pub(crate) fn forget_index_stats(&mut self, table: Oid, index: Oid) -> Result<()> {
+        if self.stored_stats(index)?.is_some() {
+            self.remove(ObjKind::Stats, index)?;
+        }
         self.edit_stats(table, |s| s.indexes.retain(|i| i.index != index))
     }
 
