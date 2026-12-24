@@ -6,7 +6,8 @@ pub mod keys;
 pub mod meta;
 
 pub use codec::{
-    delete_description, delete_object, load_data, put_description, put_description_version, put_object, put_object_version,
+    delete_description, delete_object, delete_seclabel, load_data, put_description, put_description_version, put_object,
+    put_object_version, put_seclabel_version,
 };
 pub use meta::{
     allocate_oid, bootstrap, bump_shared_version, bump_version, is_bootstrapped, oid_seed, read_version, CatalogVersion, MemoryOids,

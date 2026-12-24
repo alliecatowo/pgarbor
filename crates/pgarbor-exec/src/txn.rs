@@ -79,6 +79,10 @@ pub trait ExecTxn: KvWrite {
     fn was_rolled_back(&self, _id: u64) -> bool {
         false
     }
+    /// Whether another transaction, a prepared one too, is running under the id `id`.
+    fn is_running_xid(&self, _id: u64) -> bool {
+        false
+    }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
@@ -441,6 +445,14 @@ pub trait ExecTxn: KvWrite {
     /// rows of `tables`. A transaction snapshot that lacks some fails with 40001.
     fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()>;
 
+    /// Like [`ExecTxn::ensure_rewrite_snapshot`], for DDL that reads all rows of `tables`, which are
+    /// locked: PostgreSQL reads them with the latest snapshot whatever the transaction's is. When the
+    /// transaction snapshot has to stay and lacks some, the latest one takes its place until
+    /// [`ExecTxn::end_latest_read`] gets the returned one back.
+    fn begin_table_read(&mut self, _tables: &[RelId]) -> Result<Option<TxnSnapshot>> {
+        Ok(None)
+    }
+
     // Index builds beside writers (`concurrent_index`). The defaults are for adapters whose
     // transaction is the only one.
 
@@ -635,6 +647,9 @@ macro_rules! read_methods {
     }
     fn was_rolled_back(&self, id: u64) -> bool {
         self.txn().was_rolled_back(id)
+    }
+    fn is_running_xid(&self, id: u64) -> bool {
+        self.txn().is_running_xid(id)
     }
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         let s = self.txn().xid_snapshot();
@@ -1075,10 +1090,28 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                return Err(crate::error::catalog_retry());
+                // A restart would not undo what the statement has written under the catalog lock.
+                return Err(match self.txn().holds_key(&pgarbor_catalog::ddl_lock_key()) {
+                    true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
+                    false => crate::error::catalog_retry(),
+                });
             }
         }
         Ok(())
+    }
+
+    fn begin_table_read(&mut self, tables: &[RelId]) -> Result<Option<TxnSnapshot>> {
+        if self.txn().may_renew_snapshot() && renew_snapshot(self)? {
+            return Ok(None);
+        }
+        let mut stale = false;
+        for table in tables {
+            if !self.txn().relation_matches_head(*table)? {
+                self.txn_mut().note_indexed_later(*table);
+                stale = true;
+            }
+        }
+        if stale { self.txn_mut().begin_latest_read() } else { Ok(None) }
     }
 
     fn refresh_snapshot(&mut self) -> Result<()> {

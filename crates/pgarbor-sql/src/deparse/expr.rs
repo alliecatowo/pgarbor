@@ -1050,9 +1050,23 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
             out.push('(');
-            argument(ctx, test, out)?;
             let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
             let name = op_name(ctx, op, Some(tested_type(test)), right)?;
+            // PG `get_sublink_expr`: a row tested for equality is a conjunction of column tests, printed as
+            // the bare column list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
+            match (&test.kind, s.kind == SubLinkKind::Any, &*name) {
+                (ExprKind::Row(r), true, "=") => {
+                    out.push('(');
+                    for (i, field) in r.args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        argument(ctx, field, out)?;
+                    }
+                    out.push(')');
+                }
+                _ => argument(ctx, test, out)?,
+            }
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),
                 (any, name) => {

@@ -229,8 +229,12 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         }
         "obj_description" => {
             if args.len() < 2 {
-                // Deprecated one-argument form: searched every catalog; PGArbor returns NULL.
-                return Ok(Datum::Null);
+                // Deprecated one-argument form: any catalog's object-level row for this oid.
+                let Some(oid) = arg_oid(args, 0) else { return Ok(Datum::Null) };
+                return Ok(match env.snapshot().description_of_object(oid) {
+                    Some(s) => Datum::Text(s.to_string()),
+                    None => Datum::Null,
+                });
             }
             let (Some(oid), Some(cat)) = (arg_oid(args, 0), args[1].as_str()) else { return Ok(Datum::Null) };
             Ok(match catalog_classoid(cat) {
@@ -440,6 +444,9 @@ fn pg_get_expr(env: &CatalogEnv, args: &[Datum]) -> Result<Datum> {
     let snap = env.snapshot();
     if rel != 0 && snap.class_identity(rel).is_none() {
         return Ok(Datum::Null);
+    }
+    if rel != 0 {
+        env.check_expr_relations(text)?;
     }
     // A partition bound holds constants only.
     if !pretty_arg(args, 2) || text.starts_with("FOR VALUES") || text == "DEFAULT" {
@@ -757,6 +764,19 @@ fn type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
             return pgarbor_types::names::format_type(env, oid, -1);
         }
         return qual("pg_catalog", &info.name);
+    }
+    qual(&nsname_or_temp(env, info.namespace), &info.name)
+}
+
+/// A cast's type in its identity: built-in types are always schema-qualified (`pg_catalog.date`), keyword
+/// types keep their keyword (`integer`).
+fn cast_type_identity(env: &CatalogEnv, oid: Oid) -> Result<String> {
+    let Some(info) = env.type_info(oid) else { return Ok(oid.to_string()) };
+    if info.namespace == crate::builtin::PG_CATALOG_NAMESPACE {
+        return pgarbor_types::names::format_type_be_qualified(env, oid);
+    }
+    if info.is_array() {
+        return Ok(format!("{}[]", cast_type_identity(env, info.elem)?));
     }
     qual(&nsname_or_temp(env, info.namespace), &info.name)
 }
@@ -1133,7 +1153,8 @@ fn identify(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Ident>> {
         }
         ObjClass::Cast => {
             let Some(cast) = env.cast_info(addr.oid) else { return Ok(None) };
-            let (source, target) = (type_identity(env, cast.source)?, type_identity(env, cast.target)?);
+            // PG `getObjectIdentity` for a cast formats both types with format_type_be_qualified.
+            let (source, target) = (cast_type_identity(env, cast.source)?, cast_type_identity(env, cast.target)?);
             Ok(Some(Ident {
                 schema: None,
                 name: None,

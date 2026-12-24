@@ -48,7 +48,11 @@ pub const FEATURE_REQUIRED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 // CONTRACT
 /// Feature bits this build understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS;
+pub const KNOWN_FEATURES: u64 =
+    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS;
+/// The directory may hold transactions of two-phase commit: a build that does not know them would let
+/// others write the rows they have locked. Set by the first `PREPARE TRANSACTION`.
+pub const FEATURE_PREPARED_XACTS: u64 = 1 << 35;
 // CONTRACT
 /// Required: some heap row has a header that lists its long values (amendment `exec-toast-values`). Set by
 /// the first commit after such a row was written; never cleared.

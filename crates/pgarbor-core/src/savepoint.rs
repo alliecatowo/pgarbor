@@ -85,6 +85,16 @@ impl Txn {
         tables.insert(table, subxact);
     }
 
+    /// An index of `table` is being built from newer rows than the transaction's snapshot shows, so it
+    /// may not lead to all of those (PG `indcheckxmin`).
+    pub fn note_indexed_later(&mut self, table: RelId) {
+        self.indexed_later.insert(table);
+    }
+
+    pub fn indexed_later(&self) -> impl Iterator<Item = RelId> + '_ {
+        self.indexed_later.iter().copied()
+    }
+
     /// The transaction dropped a temporary relation: no catalog shows any more that it used one. A rollback
     /// to a savepoint does not undo that, as PG's `XACT_FLAGS_ACCESSEDTEMPNAMESPACE` stays.
     pub fn note_temp_drop(&mut self) {

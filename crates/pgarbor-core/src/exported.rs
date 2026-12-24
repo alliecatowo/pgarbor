@@ -80,6 +80,14 @@ impl Txn {
     /// Read what the transaction that exported `id` reads. The caller checked that nothing took a
     /// snapshot yet and that this transaction keeps one snapshot.
     pub fn import_snapshot(&mut self, id: &str) -> Result<()> {
+        // PG ImportSnapshot: the identifier is only upper-case hex digits and dashes, checked before the
+        // file is opened. An empty one opens the export directory itself, which cannot be read (XX000).
+        if id.is_empty() {
+            return Err(PgError::internal("could not read file \"pg_snapshots/\": Success"));
+        }
+        if !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'A'..=b'F' | b'-')) {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\"")));
+        }
         let found = {
             let exported = self.engine.exported.lock();
             let found = exported.get(id).cloned();

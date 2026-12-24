@@ -294,9 +294,14 @@ fn column_fields<'a>(ctx: &ScanContext, relid: Oid, col: &'a Column) -> Result<A
         });
     }
     let info = type_meta(ctx, col.type_id.oid)?;
-    // attmissingval: a one-element array of the column type, when the array type exists.
+    // attmissingval: a one-element array whose element type is the column type (PG `construct_array`).
+    // A column of an array type has no array-of-array type, so its element is parsed from the stored text.
     let missing = match &col.missing_value {
         Some(text) if info.array != 0 => io::input(&ctx.io_ctx(), TypeId::new(info.array, -1), &array_literal(text))?,
+        Some(text) if info.elem != 0 => {
+            let value = io::input(&ctx.io_ctx(), col.type_id, text)?;
+            Datum::array(pgarbor_types::array::Array::from_vec(col.type_id.oid, vec![value]))
+        }
         _ => Datum::Null,
     };
     let acl = d::acl_array(col.acl.as_ref());

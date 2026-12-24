@@ -12,7 +12,7 @@
 //!    * `Gone` -> skip the row (concurrently deleted); returns `None`.
 //!    * `Current(img)` -> old image `img`.
 //!    * `Changed(latest)` (READ COMMITTED) -> EvalPlanQual per [`EpqPolicy`]: if `policy.quals` is `None`
-//!      (joins / FROM) return the 40001 error `could not serialize access due to concurrent update`;
+//!      (joins / FROM) run the plan again ([`rerun_input`]), or return 40001 if it cannot;
 //!      else evaluate every qual over `latest` (`eval::eval_qual`); any false -> skip the row (`None`);
 //!      otherwise rebuild the input row as `latest ++ rowid ++ <extra columns unchanged>` and continue
 //!      with `latest` as the old image (assignments are re-evaluated against it).
@@ -26,6 +26,8 @@
 //!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
+use std::rc::Rc;
+
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -41,6 +43,7 @@ use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::context::ExecContext;
+use crate::recheck::Recheck;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -49,7 +52,7 @@ use crate::tabledesc::TableDesc;
 #[derive(Clone, Debug, Default)]
 pub struct EpqPolicy {
     /// Qualifications to re-check against the latest row version (expressions over a TABLE row,
-    /// `InputRef(attnum-1)`); `None` = EPQ unsupported for this plan shape (joins): 40001.
+    /// `InputRef(attnum-1)`); `None` for joins, which use `again`, else 40001.
     pub quals: Option<Vec<BoundExpr>>,
     /// The writer is a MERGE, which names its change differently in 27000 errors.
     pub merge: bool,
@@ -91,7 +94,28 @@ pub fn update_lock_mode(
     spec: &UpdateSpec,
     old: Option<&[Datum]>,
 ) -> Result<LockMode> {
-    let is_key = |c: i16| td.key_columns().any(|k| k == c) || td.fks_in.iter().any(|f| f.ref_cols.contains(&c));
+    member_lock_mode(ex, td, td, target, spec, old)
+}
+
+/// [`update_lock_mode`] for a row that `mtd` stores, a member of the target `td` (or `td` itself): the keys are
+/// those of the relation that stores the row. `spec` and `old` are in the target's layout.
+pub(crate) fn member_lock_mode(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    old: Option<&[Datum]>,
+) -> Result<LockMode> {
+    let is_key = |c: i16| {
+        let stored = if mtd.oid == td.oid {
+            Some(c)
+        } else {
+            let column = usize::try_from(c - 1).ok().and_then(|i| td.cols.get(i));
+            column.and_then(|column| mtd.col_by_name(&column.name)).map(|column| column.attnum)
+        };
+        stored.is_some_and(|c| mtd.key_columns().any(|k| k == c) || mtd.fks_in.iter().any(|f| f.ref_cols.contains(&c)))
+    };
     if spec.generated.iter().any(|(c, _)| is_key(*c)) {
         return Ok(LockMode::ForUpdate);
     }

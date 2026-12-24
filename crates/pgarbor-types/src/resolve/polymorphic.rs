@@ -370,6 +370,12 @@ pub fn enforce_generic_type_consistency(
     declared: &[Oid],
     ret: Oid,
 ) -> Result<(Vec<Oid>, Oid)> {
+    // Fast track (PG `enforce_generic_type_consistency`): no polymorphic declared argument means
+    // nothing to resolve, and the declared result type stands even when it is a pseudo-type such as
+    // `anyarray` (its input routine then refuses the value when it runs).
+    if !declared.iter().any(|&d| is_polymorphic(d)) {
+        return Ok((declared.to_vec(), ret));
+    }
     let r = analyze(env, actual, declared, true)?
         .ok_or_else(|| PgError::internal("polymorphic resolution failed without an error"))?;
     // Same-pseudo-type positions (allow_poly callers) keep the polymorphic type they were given.
@@ -516,8 +522,10 @@ mod tests {
     #[test]
     fn result_without_input_family() {
         let env = builtin_env();
-        let e = enforce_generic_type_consistency(env, &[oids::INT4], &[oids::INT4], oids::ANYELEMENT).unwrap_err();
-        assert_eq!(e.message, "cannot determine result data type");
+        // PG's fast track: with no polymorphic argument the declared result type is returned unresolved.
+        // CREATE FUNCTION is what refuses such a signature (42P13).
+        let (args, ret) = enforce_generic_type_consistency(env, &[oids::INT4], &[oids::INT4], oids::ANYELEMENT).unwrap();
+        assert_eq!((args, ret), (vec![oids::INT4], oids::ANYELEMENT));
     }
 
     #[test]

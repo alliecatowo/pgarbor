@@ -40,6 +40,10 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_transaction_catalog`].
     transaction_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_shown_catalog`].
+    shown_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_indexed_later`].
+    indexed_later: Vec<Oid>,
     changed_catalog: bool,
     /// Catalogs of other branches; `None` without a database behind the environment.
     branch_catalogs: Option<crate::branch_read::BranchCatalogsRef>,
@@ -165,6 +169,8 @@ impl CatalogEnv {
             pending: Default::default(),
             committed: None,
             transaction_catalog: None,
+            indexed_later: Vec::new(),
+            shown_catalog: None,
             changed_catalog: false,
             branch_catalogs: None,
             record_shapes: Arc::default(),
@@ -348,6 +354,12 @@ impl CatalogEnv {
         self
     }
 
+    /// Tables this transaction indexed from rows newer than its snapshot: their indexes may miss rows it sees.
+    pub fn with_indexed_later(mut self, tables: Vec<Oid>) -> CatalogEnv {
+        self.indexed_later = tables;
+        self
+    }
+
     /// Same env for a transaction whose snapshot is older than the catalog it looks names up in: `catalog` is
     /// the committed one as of that snapshot. `changed`: the transaction itself changed the catalog.
     pub fn with_transaction_catalog(mut self, catalog: Option<CatalogSnapshot>, changed: bool) -> CatalogEnv {
@@ -356,11 +368,22 @@ impl CatalogEnv {
         self
     }
 
+    /// The catalog of the transaction's snapshot with the transaction's own changes, for one that changed
+    /// the catalog after others had.
+    pub fn with_shown_catalog(mut self, catalog: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.shown_catalog = catalog;
+        self
+    }
+
     /// The env that shows catalog tables read as tables: those follow the transaction's snapshot. A
-    /// transaction that changed the catalog sees its changes, and with them what others committed.
+    /// transaction that changed the catalog sees its changes too.
     pub fn as_of_snapshot(&self) -> std::borrow::Cow<'_, CatalogEnv> {
-        match &self.transaction_catalog {
-            Some(catalog) if !self.changed_catalog => {
+        let shown = match self.changed_catalog {
+            true => &self.shown_catalog,
+            false => &self.transaction_catalog,
+        };
+        match shown {
+            Some(catalog) => {
                 std::borrow::Cow::Owned(CatalogEnv { snapshot: catalog.clone(), ..self.clone() })
             }
             _ => std::borrow::Cow::Borrowed(self),
@@ -376,6 +399,10 @@ impl CatalogEnv {
     /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
     /// that snapshot does not, unless its table is as new or this transaction made it.
     pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
+        // Indexed by this transaction from rows newer than its snapshot.
+        if self.indexed_later.contains(&index.table) {
+            return false;
+        }
         self.transaction_catalog.as_ref().is_none_or(|then| {
             then.index(index.oid).is_some()
                 || then.relation(index.table).is_none()

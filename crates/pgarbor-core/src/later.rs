@@ -124,23 +124,35 @@ pub struct LaterCatalog {
     shared: Option<TreeSnapshot>,
     commit_seq: CommitSeq,
     changed: Changed,
+    /// What this transaction has emptied or rewritten itself, which no other has been told of yet.
+    own: BTreeMap<RelId, StorageChange>,
     /// Disjoint key ranges `[low, high)` in key order that are not read from the snapshot.
     ranges: Vec<(Vec<u8>, Vec<u8>, Source)>,
 }
 
 impl LaterCatalog {
-    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed) -> LaterCatalog {
+    pub(crate) fn new(tree: TreeSnapshot, shared: Option<TreeSnapshot>, commit_seq: CommitSeq, changed: Changed, own: BTreeMap<RelId, StorageChange>) -> LaterCatalog {
         // Sequences are not versioned: their state is always the latest.
         let latest = (SpaceId::CATALOG.prefix().to_vec(), SpaceId(SpaceId::SEQUENCES.0 + 1).prefix().to_vec());
         // The versions of the catalog, `cat:version` and so on, are beside it.
         let version = |end: &[u8]| [&SpaceId::BRANCH_META.prefix()[..], end].concat();
         let mut ranges = vec![(latest.0, latest.1, Source::Later), (version(b"cat:"), version(b"cat;"), Source::Later)];
-        for (relid, change) in &changed {
+        let committed = changed.iter().filter(|(relid, _)| !own.contains_key(relid)).map(|(relid, change)| {
             let source = match (change.kind, &change.tree) {
                 (StorageChange::Emptied, _) => Source::Nowhere,
                 (StorageChange::Frozen, Some((tree, shared))) => Source::At(tree.clone(), shared.clone()),
                 (StorageChange::Frozen, None) => Source::Later,
             };
+            (relid, source)
+        });
+        let mine = own.iter().map(|(relid, kind)| {
+            let source = match kind {
+                StorageChange::Emptied => Source::Nowhere,
+                StorageChange::Frozen => Source::Later,
+            };
+            (relid, source)
+        });
+        for (relid, source) in committed.chain(mine) {
             // The rows or entries, and where moved rows are.
             for first in [relid.to_be_bytes().to_vec(), positions_key(*relid)] {
                 let mut end = if first.len() == 4 { [&first[..], &[0xff; 9]].concat() } else { position_key(*relid, u64::MAX) };
@@ -149,11 +161,15 @@ impl LaterCatalog {
             }
         }
         ranges.sort_by(|a, b| a.0.cmp(&b.0));
-        LaterCatalog { tree, shared, commit_seq, changed, ranges }
+        LaterCatalog { tree, shared, commit_seq, changed, own, ranges }
     }
 
     pub(crate) fn commit_seq(&self) -> CommitSeq {
         self.commit_seq
+    }
+
+    pub(crate) fn own(&self) -> &BTreeMap<RelId, StorageChange> {
+        &self.own
     }
 
     pub(crate) fn changed(&self) -> &Changed {

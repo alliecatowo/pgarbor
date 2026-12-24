@@ -390,6 +390,13 @@ pub fn builtin_description(classoid: Oid, objoid: Oid) -> Option<&'static str> {
     })
 }
 
+/// Builtin description of `objoid` in any catalog (the first table row with that object oid).
+pub fn builtin_description_of_object(objoid: Oid) -> Option<&'static str> {
+    [BUILTIN_DESCRIPTIONS, OBJECT_DESCRIPTIONS]
+        .into_iter()
+        .find_map(|table| table.iter().find(|(_, o, _)| *o == objoid).map(|(_, _, d)| *d))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

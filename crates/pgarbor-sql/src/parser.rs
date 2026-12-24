@@ -391,6 +391,9 @@ fn parse_ranges(
 /// Stage the statement in `tokens[start..end]`. PostgreSQL's parser sees the `;` that ends a statement, so
 /// a statement that stops too early is a syntax error at that `;`.
 pub(crate) fn stage_statement(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Result<Staged> {
+    if let Some(err) = cursor::explain_grammar_error(src, tokens, start, end) {
+        return Err(err);
+    }
     if let Some(staged) = cursor::stage_explained(src, tokens, start, end)? {
         return Ok(staged);
     }
@@ -3803,6 +3806,74 @@ fn ctas_column_name_list(toks: &[TokenWithSpan]) -> Option<(usize, usize, Vec<sq
     }
 }
 
+/// gram.y `CREATE TABLE qualified_name '(' OptTableElementList ')' ..`: a parenthesized list that is not a bare
+/// name list is the table-element form, and that form takes no `AS`. Returns the index in `toks` of the first
+/// `AS` after the closing parenthesis (outside parentheses), when the list is not a CTAS name list.
+fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize> {
+    if ctas_column_name_list(toks).is_some() {
+        return None;
+    }
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    let word = |k: usize| tok(k).and_then(bare_word);
+    let start = if word(0).as_deref() == Some("EXPLAIN") {
+        (1..sig.len()).find(|&j| word(j).as_deref() == Some("CREATE"))?
+    } else {
+        0
+    };
+    if word(start).as_deref() != Some("CREATE") {
+        return None;
+    }
+    let mut k = start + 1;
+    while matches!(word(k).as_deref(), Some("GLOBAL" | "LOCAL" | "TEMP" | "TEMPORARY" | "UNLOGGED")) {
+        k += 1;
+    }
+    if word(k).as_deref() != Some("TABLE") {
+        return None;
+    }
+    k += 1;
+    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("NOT") && word(k + 2).as_deref() == Some("EXISTS") {
+        k += 3;
+    }
+    if !matches!(tok(k), Some(Token::Word(_))) {
+        return None;
+    }
+    k += 1;
+    while matches!(tok(k), Some(Token::Period)) && matches!(tok(k + 1), Some(Token::Word(_))) {
+        k += 2;
+    }
+    if !matches!(tok(k), Some(Token::LParen)) {
+        return None;
+    }
+    // The element list ends at the parenthesis that closes the first `(`.
+    let mut depth = 0usize;
+    let mut close = k;
+    loop {
+        match tok(close)? {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        close += 1;
+    }
+    let mut depth = 0usize;
+    for m in close + 1..sig.len() {
+        match tok(m)? {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(m).as_deref() == Some("AS") => return Some(sig[m]),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Stands for the empty target list of `SELECT INTO t FROM ..`, which sqlparser 0.63 reads only before FROM.
 const NO_TARGETS_MARKER: &str = "\0pgarbor no targets\0";
 
@@ -6383,11 +6454,17 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // True when the previous significant token leaves the parenthesis in expression position
     // (`SELECT (VALUES ..)`, `1 + (VALUES ..)`, `IN (VALUES ..)`) rather than in a FROM/JOIN/AS query slot.
     let mut prev_opens_expression = false;
+    // The clause state of each parenthesis level, the outermost one first. A comma is an expression
+    // separator in a target list (`SELECT 1, (VALUES ..)`) or inside a parenthesis that holds expressions,
+    // but a list in FROM (`FROM a, (VALUES ..) v`) is a query slot.
+    let mut levels: Vec<Level> = vec![Level::default()];
     for (i, t) in toks.iter().enumerate() {
         match t.token {
             Token::LParen => {
                 let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
-                let wrap = (quantified || prev_opens_expression)
+                let in_expression = quantified || prev_opens_expression;
+                levels.push(Level { expression: in_expression, target: false });
+                let wrap = in_expression
                     && next_significant(toks, i + 1).is_some_and(|j| {
                         // VALUES is also a column name, `(values)`: a list opens with its first row.
                         bare_word(&toks[j].token).as_deref() == Some("VALUES")
@@ -6407,16 +6484,44 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
                 out.push(t.clone());
+                if levels.len() > 1 {
+                    levels.pop();
+                }
             }
             _ => out.push(t.clone()),
         }
-        if !matches!(t.token, Token::Whitespace(_)) {
-            prev_opens_expression = opens_expression(&t.token);
-            prev = bare_word(&t.token);
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
         }
+        let Some(level) = levels.last_mut() else { continue };
+        if let Some(word) = bare_word(&t.token) {
+            match word.as_str() {
+                "SELECT" => level.target = true,
+                "FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION"
+                | "INTERSECT" | "EXCEPT" | "INTO" | "VALUES" | "RETURNING" => level.target = false,
+                _ => {}
+            }
+        }
+        prev_opens_expression = match t.token {
+            // The parenthesis just opened holds expressions or a query, as decided above.
+            Token::LParen => level.expression,
+            Token::Comma => level.target || level.expression,
+            _ => opens_expression(&t.token),
+        };
+        prev = bare_word(&t.token);
     }
     out
 }
+
+/// What [`values_quantified_operand`] knows about one parenthesis level.
+#[derive(Default)]
+struct Level {
+    /// The parenthesis was opened where an expression is expected, so its contents are expressions.
+    expression: bool,
+    /// A target list is being written at this level (after `SELECT`, before `FROM` and the like).
+    target: bool,
+}
+
 
 /// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
 pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
@@ -8842,6 +8947,17 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+    if let Some(at) = ctas_as_after_element_list(toks) {
+        // The element form is read first, so its own errors come before the `AS` that cannot follow it.
+        let mut head = toks[..at].to_vec();
+        head.push(TokenWithSpan::new(Token::EOF, toks[at].span));
+        parse_ast_tokens(&head, src)?;
+        let near = match &toks[at].token {
+            Token::Word(w) => w.value.clone(),
+            _ => "AS".to_string(),
+        };
+        return Err(diag::syntax_error_near(&near, src.char_pos(toks[at].span.start)));
+    }
     let (toks, ctas_names) = match ctas_column_name_list(toks) {
         Some((from, to, names)) => {
             let kept: Vec<TokenWithSpan> = toks[..from].iter().chain(&toks[to + 1..]).cloned().collect();
@@ -9584,6 +9700,20 @@ mod tests {
     }
 
     #[test]
+    fn explain_refuses_a_body_that_is_not_explainable_at_its_first_word() {
+        // PG ExplainableStmt has no PREPARE or COMMIT: the error is at the word after EXPLAIN [options].
+        for (sql, word, pos) in [
+            ("explain prepare transaction 'x'", "prepare", 9),
+            ("explain commit prepared 'x'", "commit", 9),
+            ("explain analyze verbose commit", "commit", 25),
+        ] {
+            let err = parse_one(sql).expect_err(sql);
+            assert_eq!(err.message, format!("syntax error at or near \"{word}\""), "{sql}");
+            assert_eq!(err.position, Some(pos), "{sql}");
+        }
+    }
+
+    #[test]
     fn expr_text_round_trips() {
         for s in [
             "nextval('s'::regclass)",
@@ -9966,6 +10096,18 @@ mod tests {
         assert_eq!(options("ALTER TABLE t SET (autovacuum_enabled, fillfactor = 32)"), "SET (autovacuum_enabled = true, fillfactor = 32)");
         assert_eq!(options("CREATE INDEX i ON t (a) WITH (nn.fillfactor = 2, fastupdate)"), "\"nn.fillfactor\" = 2, fastupdate = true");
         assert!(parse("CREATE TABLE p1 PARTITION OF p FOR VALUES WITH (MODULUS 4, REMAINDER 0)").is_ok());
+    }
+
+    #[test]
+    fn typed_element_list_takes_no_as_and_fails_at_that_as() {
+        // gram.y: `(a int)` is the table-element form, which cannot be followed by AS (oracle: at or near "as").
+        let err = parse("CREATE TABLE w (a int) AS SELECT 1").err().expect("typed list takes no AS");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        assert_eq!(err.position, Some(24));
+        let err = parse("CREATE TABLE w(a int) WITH (fillfactor=10) AS SELECT 1").err().expect("WITH does not change it");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        // A bare name list is still a CTAS column list.
+        assert!(parse("CREATE TABLE w (a) AS SELECT 1").is_ok());
     }
 
     #[test]

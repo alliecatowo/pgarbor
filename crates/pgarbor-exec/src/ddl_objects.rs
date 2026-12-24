@@ -27,6 +27,7 @@
 //! PG references: `commands/schemacmds.c`, `commands/indexcmds.c`, `commands/sequence.c`,
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::ddl::spec::{
     SelfGrant,
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
@@ -242,9 +243,11 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !cx.txn.lock_relation(spec.table, mode, WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
-    if !concurrently {
-        cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
-    }
+    let read: &[pgarbor_common::Oid] = if concurrently { &[] } else { std::slice::from_ref(&spec.table) };
+    crate::ddl_followup::with_table_rows(cx, read, |cx| create_index(cx, spec, concurrently))
+}
+
+fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> Result<ExecResult> {
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
     evaluate_constant_calls(cx, spec)?;
     if concurrently {
@@ -392,6 +395,13 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
     if spec.materialized && spec.access_method.is_none() {
         if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             spec.to_mut().access_method = Some(name);
+        }
+    }
+    // PG `DefineVirtualRelation` locks the view it replaces.
+    if spec.or_replace && !spec.materialized {
+        let env = cx.se.env.clone();
+        if let Some(ClassRef::Relation(existing)) = env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
+            crate::rel_locks::lock_relation(cx, existing, pgarbor_core::locks::LockMode::AccessExclusive)?;
         }
     }
     let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))
@@ -762,8 +772,12 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         }
     }
     cx.txn.unpin_snapshot();
-    // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
+    // CONCURRENTLY changes rows in place; the plain form swaps in new storage (PG `refresh_by_heap_swap`,
+    // also WITH NO DATA), so the view and its indexes get new files.
     if !concurrently {
+        let mut files = vec![view];
+        files.extend(cx.se.env.snapshot().indexes_of(view).iter().map(|i| i.oid));
+        crate::utility::new_filenodes(cx, files)?;
         crate::analyze::sizes::record_refresh(cx, view, &built)?;
     }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))

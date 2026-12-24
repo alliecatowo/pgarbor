@@ -30,12 +30,13 @@
 //! target table (`with_rowid`) with nothing else (no joins, no `ProjectSet`, no sub-queries as the
 //! scan source) is "simple": the quals to re-check are the scan `filter`, the `index_cond`s (when the scan
 //! is an `IndexScan`) and every `Filter::predicate`, all expressed over the target table row. Anything
-//! else yields `EpqPolicy { quals: None }`.
+//! else yields `EpqPolicy { quals: None }`, with the whole plan to run again ([`Recheck`]) when it reaches the target.
 //! `InputRef` slots in those quals index the scan's output = the table row, so they can be evaluated
 //! directly over a `latest` image.
 //! A target with inheritance members reads an `Append` of such scans, each under a projection to the target's
 //! layout, or the only one that pruning left: `EpqPolicy::members` has the quals of each member.
 //! MERGE tests a changed row, of the target or a member, with its own join condition (`lock_merge_target`).
+use crate::recheck::Recheck;
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
@@ -45,7 +46,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::{
     ConflictPlanAction, InsertSpec, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NodeKind,
-    PlanNode, UpdateSpec,
+    PlanKind, PlanNode, UpdateSpec,
 };
 use pgarbor_plan::explain_fmt::{MergeTuples, ScanCounters};
 use pgarbor_sql::ir::MergeMatchKind;
@@ -287,7 +288,17 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     // It asks for the rights the statement needs: a MERGE whose actions all do nothing only reads.
     let writes = n.merge.as_ref().is_none_or(|m| m.actions.iter().any(|a| !matches!(a.kind, MergePlanActionKind::DoNothing)));
     if writes && !temp_target && !b.cx.se.options.explain_only {
-        b.cx.txn.check_writable(command)?;
+        // PG `ExecCheckXactReadOnly` names the whole statement (`CreateCommandName` of the top plan), so a
+        // data-modifying CTE under a SELECT is refused as `SELECT`.
+        let top = match b.plan.kind {
+            PlanKind::Select => "SELECT",
+            PlanKind::Insert => "INSERT",
+            PlanKind::Update => "UPDATE",
+            PlanKind::Delete => "DELETE",
+            PlanKind::Merge => "MERGE",
+            PlanKind::Populate => command,
+        };
+        b.cx.txn.check_writable(top)?;
     }
     let input = b.child(&n.input)?;
     let mut policy = match n.op {
@@ -850,7 +861,8 @@ fn run_merge(
                         if member != td.oid {
                             let mtd = crate::tabledesc::table_desc(&*ex.cx, member)?;
                             rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
-                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, LockMode::ForUpdate, &mut pinned)? {
+                            let mode = dml_update::member_lock_mode(ex, td, &mtd, target, u, None)?;
+                            let old = match lock_merge_target(ex, td, &mtd, spec, rowid_slot, target_system, input_row, rowid, has_source, mode, &mut pinned)? {
                                 TargetLock::Current(img) => img,
                                 TargetLock::Restart(next) => {
                                     restarted = Some(next);
@@ -1134,9 +1146,9 @@ pub fn epq_policy(input: &PlanNode) -> Result<EpqPolicy> {
         NodeKind::Append(a) => a.children.as_slice(),
         // The only member that is left.
         NodeKind::Project(_) => std::slice::from_ref(scan),
-        _ => return Ok(EpqPolicy::default()),
+        _ => &[],
     };
-    let members = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
+    let members: Vec<_> = children.iter().filter_map(|child| member_quals(child, &filters)).collect();
     Ok(EpqPolicy { members, ..EpqPolicy::default() })
 }
 

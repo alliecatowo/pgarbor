@@ -254,6 +254,43 @@ impl Drop for CursorMark {
 }
 
 impl SessionShared {
+    /// The stand-in for the session of a prepared transaction, which holds its locks and shows it as
+    /// running. It is not registered: no client, no activity row, no signals. Its id is negative.
+    pub(crate) fn detached(id: SessionId, branch: BranchId, branch_name: &str, database_oid: Oid) -> Arc<SessionShared> {
+        Arc::new(SessionShared {
+            id,
+            branch,
+            branch_name: Mutex::new(branch_name.to_string()),
+            database_oid,
+            database_name: String::new(),
+            user: String::new(),
+            authenticated_role: 0,
+            internal: true,
+            application_name: Mutex::new(String::new()),
+            client_addr: None,
+            client_port: None,
+            server_addr: None,
+            server_port: None,
+            backend_start_ms: 0,
+            cancel_key: Vec::new(),
+            interrupts: Interrupts::new(),
+            activity: Mutex::new(Activity {
+                state: BackendState::Idle,
+                query: String::new(),
+                query_start_us: None,
+                xact_start_us: None,
+                state_change_ms: 0,
+                backend_xid: None,
+                xid_commit_seq: None,
+                txn: None,
+                wait: None,
+                copy: None,
+            }),
+            sequences: Mutex::new(SessionSequences::default()),
+            running: Mutex::new(None),
+        })
+    }
+
     pub fn activity(&self) -> Activity {
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }

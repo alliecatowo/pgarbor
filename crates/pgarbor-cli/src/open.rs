@@ -38,12 +38,14 @@ pub struct OpenSpec {
     pub initial_branch: String,
     /// Page size when creating.
     pub page_size: Option<u32>,
+    /// `max_prepared_transactions`.
+    pub max_prepared_transactions: usize,
 }
 
 impl OpenSpec {
     /// Writable open of an existing database, `VerifyLevel::Roots`.
     pub fn existing() -> OpenSpec {
-        OpenSpec { read_only: false, create: false, verify: VerifyLevel::Roots, initial_branch: "main".to_string(), page_size: None }
+        OpenSpec { read_only: false, create: false, verify: VerifyLevel::Roots, initial_branch: "main".to_string(), page_size: None, max_prepared_transactions: 0 }
     }
     pub fn read_only() -> OpenSpec {
         OpenSpec { read_only: true, ..OpenSpec::existing() }
@@ -57,6 +59,7 @@ pub fn open_database(path: &Path, spec: &OpenSpec) -> CliResult<Database> {
         verify: spec.verify,
         page_size: spec.page_size.unwrap_or(8192),
         initial_branch: spec.initial_branch.clone(),
+        max_prepared_transactions: spec.max_prepared_transactions,
         ..pgarbor::OpenOptions::default()
     };
     let result = if spec.create {

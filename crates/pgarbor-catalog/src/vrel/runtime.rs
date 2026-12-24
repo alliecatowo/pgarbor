@@ -203,6 +203,31 @@ impl VirtualRelation for PgLocks {
     }
 }
 
+/// Producer for `pg_prepared_xacts`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgPreparedXacts;
+
+impl VirtualRelation for PgPreparedXacts {
+    fn oid(&self) -> Oid {
+        relid::PG_PREPARED_XACTS
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
+        let mut rows = Vec::new();
+        for p in ctx.session.prepared_xacts()? {
+            let mut b = RowBuilder::new(schema);
+            b.set("transaction", opt_xid(Some(p.transaction)))
+                .set("gid", d::text(&p.gid))
+                .set("prepared", d::opt_tstz(Some(p.prepared)))
+                .set("owner", snap.role_name(p.owner).map_or(Datum::Null, d::text))
+                .set("database", snap.database(p.database).map_or(Datum::Null, |db| d::text(db.name.as_str())));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_prepared_statements`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgPreparedStatements;
@@ -376,6 +401,7 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgStatProgressCopy,
     &PgLocks,
     &PgPreparedStatements,
+    &PgPreparedXacts,
     &PgCursors,
     &PgStatSsl,
     &PgStatGssapi,

@@ -149,6 +149,8 @@ pub enum ListenOp {
 pub struct ListenState {
     pub ops: Vec<ListenOp>,
     pub notifies: Vec<(String, String)>,
+    /// A LISTEN of this session has taken effect (PG `unlistenExitRegistered`).
+    listened: bool,
     /// The open subtransactions, outermost first.
     levels: Vec<Level>,
 }
@@ -219,7 +221,10 @@ impl ListenState {
         self.levels.clear();
         for op in self.ops.drain(..) {
             match op {
-                ListenOp::Listen(c) => hub.listen(pid, &c),
+                ListenOp::Listen(c) => {
+                    self.listened = true;
+                    hub.listen(pid, &c);
+                }
                 ListenOp::Unlisten(c) => hub.unlisten(pid, Some(&c)),
                 ListenOp::UnlistenAll => hub.unlisten(pid, None),
             }
@@ -227,6 +232,12 @@ impl ListenState {
         for (c, p) in self.notifies.drain(..) {
             hub.post(pid, &c, &p);
         }
+    }
+
+    /// Whether `PREPARE TRANSACTION` has to refuse. An UNLISTEN of a session that never listened is
+    /// nothing (PG `Async_Unlisten`).
+    pub fn blocks_prepare(&self) -> bool {
+        !self.notifies.is_empty() || self.ops.iter().any(|op| self.listened || matches!(op, ListenOp::Listen(_)))
     }
 
     /// Drop everything at abort.

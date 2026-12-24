@@ -757,6 +757,11 @@ impl<'a> CatalogTxn<'a> {
         if self.data.descriptions.contains_key(&key) {
             self.set_description(key, None)?;
         }
+        // PG `DeleteSecurityLabel` in `deleteOneObject`.
+        let labels: Vec<_> = self.data.seclabels.keys().filter(|label| label.target == key).cloned().collect();
+        for label in labels {
+            self.set_seclabel(&label, None)?;
+        }
         Ok(true)
     }
 
