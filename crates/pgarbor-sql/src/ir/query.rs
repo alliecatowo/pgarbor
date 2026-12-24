@@ -683,3 +683,6 @@ impl BoundSelect {
         self.target_list.iter().filter(|t| !t.junk)
     }
 }
+
+/// Name of the range entry holding the rows a rule's action reads. No query can write it.
+pub const RULE_ROWS_ALIAS: &str = "*rule_rows*";
