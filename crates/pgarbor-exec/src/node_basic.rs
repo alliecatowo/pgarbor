@@ -177,6 +177,22 @@ impl RowSource for AppendOp {
         Ok(None)
     }
 
+    /// The partitions of a partitionwise aggregation, each with its states.
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        if let (Some(tree), None) = (&self.prune, &self.live) {
+            self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
+        let mut parts = Vec::with_capacity(self.children.len());
+        for (i, child) in self.children.iter_mut().enumerate() {
+            if self.live.as_ref().is_some_and(|live| !live.contains(&i)) {
+                continue;
+            }
+            let Some(of_child) = child.take_partial(ex)? else { return Ok(None) };
+            parts.extend(of_child);
+        }
+        Ok(Some(parts))
+    }
+
     fn read_both_ways(&mut self) -> bool {
         self.children.iter_mut().all(|c| c.read_both_ways())
     }

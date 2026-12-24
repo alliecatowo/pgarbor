@@ -578,8 +578,11 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
 /// partition key, each partition is aggregated by itself and the results are appended (PG
 /// `create_partitionwise_grouping_paths`, `PARTITIONWISE_AGGREGATE_FULL`).
 fn by_partition(st: &mut PlannerState, level: u32, mut node: PlanNode) -> Result<PlanNode> {
-    if !st.ctx.options.enable_partitionwise_aggregate || !splits(st, level, &node) {
+    if !st.ctx.options.enable_partitionwise_aggregate {
         return Ok(node);
+    }
+    if !splits(st, level, &node) {
+        return crate::partial_agg::split(st, level, node);
     }
     let NodeKind::Aggregate(mut aggregate) = node.kind else { return Ok(node) };
     let empty = || PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
@@ -657,7 +660,7 @@ fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
                 .iter()
                 .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == *rt && c.attnum == *attnum))
         };
-        st.partitioned_scans.get(&(level, *rt)).is_some_and(|key| key.iter().all(grouped))
+        st.partitioned_scans.get(&(level, *rt)).is_some_and(|key| !key.is_empty() && key.iter().all(grouped))
     };
     // A sub-query belongs to one node of the plan.
     let sub_queries = a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(|e| {

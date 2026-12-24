@@ -20,7 +20,7 @@ use crate::context::PlannerState;
 use crate::explain::drops_junk;
 use crate::index::unread_attnum;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::{CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::plan::{AggSplit, CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
 use crate::pushdown::is_volatile;
 use crate::relstats::RelEstimate;
 use crate::setrefs::{ensure_out, for_each_expr_mut, Scope};
@@ -341,6 +341,12 @@ impl Cutter<'_, '_> {
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
                 let cut = self.cut_join(node, need, &marks.input)?;
                 (cut, if mode == Mode::Loose { Mode::Small } else { mode })
+            }
+            // The final step of a partitionwise aggregation reads all the states of its parts, not columns of rows.
+            NodeKind::Aggregate(n) if n.split == AggSplit::Final => {
+                let all: Vec<usize> = (0..n.input.width()).collect();
+                self.cut(&mut n.input, &all, Mode::Exact)?;
+                (self.keep(node), mode)
             }
             NodeKind::Aggregate(n) => {
                 let cut = self.cut(&mut n.input, &marks.input.0, Mode::Loose)?;

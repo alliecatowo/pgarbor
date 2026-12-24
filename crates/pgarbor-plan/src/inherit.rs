@@ -340,11 +340,12 @@ pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logical
         return Ok(Rel::of_node(st, node, equal));
     }
     if let Some(rel) = snap.relation(parent.oid) {
-        if let Some(key) = rel.partition_key.as_ref().filter(|k| k.columns.iter().all(|a| *a > 0)) {
-            let grouped_apart = !crate::partitionwise::groups_stay_together(st.ctx.env, rel);
-            if !grouped_apart && tree.iter().all(|m| !snap.is_partitioned(m.table)) {
-                st.partitioned_scans.insert((lp.level, scan.rt_index), key.columns.clone());
-            }
+        if let Some(key) = &rel.partition_key {
+            // No columns: no grouping is done partition by partition as a whole.
+            let by_key = key.columns.iter().all(|a| *a > 0)
+                && crate::partitionwise::groups_stay_together(st.ctx.env, rel)
+                && tree.iter().all(|m| !snap.is_partitioned(m.table));
+            st.partitioned_scans.insert((lp.level, scan.rt_index), if by_key { key.columns.clone() } else { Vec::new() });
         }
     }
     let prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };

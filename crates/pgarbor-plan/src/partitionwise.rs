@@ -350,13 +350,16 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         part.est = est;
         children.push(part);
     }
-    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part.
-    for t in found.iter().filter(|t| !t.nullable) {
-        let Some(key) = snap.relation(t.table.oid).and_then(|r| r.partition_key.as_ref()) else { continue };
+    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part. For the other
+    // tables the parts are aggregated only as far as their states.
+    for t in &found {
         let relation = snap.relation(t.table.oid);
-        if key.columns.iter().all(|a| *a > 0) && !flattened && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel)) {
-            st.partitioned_scans.insert((lp.level, t.scan.rt_index), key.columns.clone());
-        }
+        let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
+        let by_key = !t.nullable
+            && !flattened
+            && key.columns.iter().all(|a| *a > 0)
+            && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel));
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), if by_key { key.columns.clone() } else { Vec::new() });
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
     Ok(Some(inherit::append(st, children, rels, lp.vars.clone(), lp.out.clone())?))

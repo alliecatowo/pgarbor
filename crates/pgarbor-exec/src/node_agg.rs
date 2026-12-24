@@ -546,8 +546,13 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     };
     let place = b.participant.as_ref().map(|p| std::sync::Arc::clone(&p.place));
     let mut merge = Vec::new();
-    if let (AggSplit::Final, NodeKind::Gather(g)) = (n.split, &n.input.kind) {
-        for spec in &g.merge {
+    let merged_by = match &n.input.kind {
+        NodeKind::Gather(g) => g.merge.as_slice(),
+        NodeKind::Append(append) => append.merge.as_slice(),
+        _ => &[],
+    };
+    if n.split == AggSplit::Final {
+        for spec in merged_by {
             if let Some(at) = n.group_keys.iter().position(|k| *k == spec.expr) {
                 merge.push((at, SortKeyRt::from_spec(spec)));
             }
