@@ -139,7 +139,11 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
     match rule.actions.as_slice() {
         [] => s.push_str(" NOTHING;"),
         [one] => {
-            s.push(' ');
+            // A utility command starts its own line, which takes the blank before it (PG
+            // `removeStringInfoSpaces`).
+            if !one.starts_with('\n') {
+                s.push(' ');
+            }
             s.push_str(one);
             s.push(';');
         }

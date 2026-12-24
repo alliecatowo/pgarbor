@@ -61,3 +61,20 @@ fn a_foreign_key_added_over_two_partition_levels_is_validated_in_the_leaves() {
     }
     assert!(s.simple_query("INSERT INTO fk VALUES (2)").is_err());
 }
+
+#[test]
+fn rule_and_domain_texts_as_pg_dump_writes_them() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE r (a int)");
+    execute(&mut s, "CREATE RULE n AS ON DELETE TO r DO NOTIFY gone");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'n'"),
+        text(&["CREATE RULE n AS\n    ON DELETE TO public.r DO\n NOTIFY gone;"])
+    );
+    execute(&mut s, "CREATE DOMAIN pair AS int[] CHECK (VALUE[1] < VALUE[2])");
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'pair_check'"),
+        text(&["CHECK (((VALUE)[1] < (VALUE)[2]))"])
+    );
+}
