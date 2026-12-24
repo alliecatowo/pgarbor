@@ -53,7 +53,12 @@ pub(crate) fn per_row(env: &CatalogEnv, subplans: &[SubPlanDef], e: &BoundExpr) 
                 }
             }
             // PG `cost_qual_eval_walker` charges nothing to convert a row to a row type it inherits from.
-            ExprKind::Cast(c) if TypeEnv::rowtype_inherits(env, c.plan.from.oid, c.plan.to.oid) => 0.0,
+            ExprKind::Cast(c)
+                if matches!(c.plan.steps.as_slice(), [CastStep::RecordCoerce { .. }])
+                    && TypeEnv::rowtype_inherits(env, c.plan.from.oid, c.plan.to.oid) =>
+            {
+                0.0
+            }
             ExprKind::Cast(c) => c
                 .plan
                 .steps
