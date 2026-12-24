@@ -3121,6 +3121,7 @@ pub static BUILTIN_DESCRIPTIONS: &[(u32, u32, &str)] = &[
     (1255, 4547, "for use by pg_upgrade"),
     (1255, 4548, "for use by pg_upgrade"),
     (1255, 4549, "Unicode version used by Postgres"),
+    (1255, 4551, "for use by pg_upgrade (per-attribute versions)"),
     (1255, 4566, "return Oid of the table getting rewritten"),
     (1255, 4567, "return reason code for table getting rewritten"),
     (1255, 4568, "list DDL actions being executed by the current command"),

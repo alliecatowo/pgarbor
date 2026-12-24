@@ -22,12 +22,12 @@ from pathlib import Path
 #: Exact image reference. Never use a tag; the digest *is* the oracle identity.
 PG_IMAGE = (
     "docker.io/library/postgres@sha256:"
-    "74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
+    "ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f"
 )
-PG_IMAGE_DIGEST = "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
+PG_IMAGE_DIGEST = "sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f"
 #: ``SHOW server_version`` must return exactly this (checked by oracle.fingerprint).
-PG_SERVER_VERSION = "18.6 (Debian 18.6-1.pgdg13+2)"
-PG_SERVER_VERSION_NUM = 180006
+PG_SERVER_VERSION = "18.7 (Debian 18.7-1.pgdg13+5)"
+PG_SERVER_VERSION_NUM = 180007
 #: Passed via POSTGRES_INITDB_ARGS when the container data dir is first created.
 PG_INITDB_ARGS = "--encoding=UTF8 --locale-provider=builtin --locale=C.UTF-8"
 #: Server-level GUCs passed as ``-c name=value`` postgres arguments (container CMD).

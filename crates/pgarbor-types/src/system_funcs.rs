@@ -7,10 +7,10 @@
 //! Owned procs (ImplModule::System):
 //! - `pg_typeof(any)` → regtype `Datum::Oid(ctx.arg_types[0].oid)`; `format_type(oid, int4)` →
 //!   `names::format_type` (NULL oid → NULL; unknown oid → `???`); `oidvectortypes`; `pg_basetype`.
-//! - `pgsql_version` (`version()`): exactly `PostgreSQL 18.6 (PGArbor <CARGO_PKG_VERSION>) on
+//! - `pgsql_version` (`version()`): exactly `PostgreSQL 18.7 (PGArbor <CARGO_PKG_VERSION>) on
 //!   <std::env::consts::ARCH>-<std::env::consts::OS>, compiled by rustc, 64-bit`. Tools only parse the
 //!   leading `PostgreSQL 18.6`; this is a documented, intentional difference from the oracle
-//!   (`PostgreSQL 18.6 (Debian 18.6-1.pgdg13+2) on x86_64-pc-linux-gnu, compiled by gcc ...`).
+//!   (`PostgreSQL 18.7 (Debian 18.7-1.pgdg13+5) on x86_64-pc-linux-gnu, compiled by gcc ...`).
 //!   The `server_version` GUC is owned by the pgarbor crate.
 //! - `pg_num_nulls`, `pg_num_nonnulls` (VARIADIC "any"); `pg_column_size(any)` (size of the
 //!   `tuple::encode_value` encoding — documented divergence from PG's varlena sizes);
@@ -298,7 +298,7 @@ fn int4_or_null(v: Option<i32>) -> Datum {
 /// `version()`.
 fn version_sql(_args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Text(format!(
-        "PostgreSQL 18.6 (PGArbor {}) on {}-{}, compiled by rustc, 64-bit",
+        "PostgreSQL 18.7 (PGArbor {}) on {}-{}, compiled by rustc, 64-bit",
         env!("CARGO_PKG_VERSION"),
         std::env::consts::ARCH,
         std::env::consts::OS
@@ -1073,7 +1073,7 @@ mod tests {
     fn version_prefix() {
         let r = with_ctx(&[], |c| version_sql(&[], c)).expect("ok");
         let s = r.as_str().unwrap_or_default();
-        assert!(s.starts_with("PostgreSQL 18.6 (PGArbor"), "{s}");
+        assert!(s.starts_with("PostgreSQL 18.7 (PGArbor"), "{s}");
     }
 
     #[test]

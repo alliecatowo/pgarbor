@@ -38,8 +38,9 @@
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
 //! `old_roles` on objects they do not own, and their default privileges, stay. Permission: the privileges of
-//! `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL `Only roles with
-//! privileges of role "r" may reassign objects owned by it.`). Roles that own nothing are skipped. The objects of
+//! `old_roles` (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role
+//! "r" may reassign objects owned by it.`) and SET ROLE to `new_owner`; schemas, functions, databases
+//! and the objects of `alter_ext_owner` also meet the other conditions of their ALTER ... OWNER TO. Roles that own nothing are skipped. The objects of
 //! `postgres` and of the predefined roles belong to the system: naming such a role is 2BP01.
 //!
 //! ## DROP OWNED BY roles [CASCADE]
@@ -267,13 +268,13 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::EventTrigger(t) => t.owner,
                     ExtObject::Publication(p) => p.owner,
                     ExtObject::Subscription(s) => s.owner,
+                    ExtObject::Statistic(s) => s.owner,
                     ExtObject::ForeignDataWrapper(w) => w.owner,
                     ExtObject::ForeignServer(s) => s.owner,
                     ExtObject::PublicationRel(_)
                     | ExtObject::PublicationSchema(_)
                     | ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
-                    | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
                     | ExtObject::TsParser(_)
                     | ExtObject::TsTemplate(_)
@@ -334,17 +335,11 @@ impl<'a> CatalogTxn<'a> {
                 ExtObject::Extension(_) => ObjClass::Extension,
                 ExtObject::TsConfig(_) => ObjClass::TsConfig,
                 ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                ExtObject::Statistic(_) => ObjClass::Statistic,
                 _ => continue,
             };
             self.alter_ext_owner(&ObjectAddress::new(class, oid), new_owner)?;
         }
-        let statistics: Vec<_> =
-            self.data().statistics_objects().filter(|s| old_roles.contains(&s.owner)).cloned().collect();
-        for mut s in statistics {
-            s.owner = new_owner;
-            self.put_ext(ExtObject::Statistic(s))?;
-        }
-
         for oid in self.large_objects_owned_by(old_roles)? {
             self.set_large_object_owner(oid, new_owner)?;
         }
@@ -473,11 +468,9 @@ impl<'a> CatalogTxn<'a> {
                 return denied(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it."));
             }
         }
+        // As for ALTER ... OWNER TO (18.7 `shdepReassignOwned`).
         if let Some(new) = new_owner {
-            if !graph.has_privs_of_role(cur, new)? {
-                let name = role_name(snap, new)?;
-                return denied(format!("Only roles with privileges of role \"{name}\" may reassign objects to it."));
-            }
+            super::schema::check_can_set_role(snap, &graph, cur, new)?;
         }
         for &old in old_roles {
             if ObjectAddress::new(ObjClass::Role, old).is_pinned() {

@@ -21,7 +21,7 @@ try:
         raise RuntimeError(str(state))
     result = oracle.exec_psql("SELECT current_setting('server_version_num'), 6 * 7;").strip()
     print(result)
-    if result != "180006|42":
+    if result != "180007|42":
         raise RuntimeError("wrong PostgreSQL version or result")
     if "--simulate-failure" in sys.argv:
         raise RuntimeError("simulated post-start failure")

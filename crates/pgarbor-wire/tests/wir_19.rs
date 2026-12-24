@@ -16,7 +16,7 @@ fn server() -> (Server, std::net::SocketAddr) {
 fn startup_reports_server_version_and_simple_query_works() {
     let (server, addr) = server();
     let mut client = WireClient::connect_tcp(addr, "postgres", "postgres", None).expect("connect");
-    assert_eq!(client.parameter_status("server_version"), Some("18.6"));
+    assert_eq!(client.parameter_status("server_version"), Some("18.7"));
     let response = client.simple_query("select 1").expect("query");
     assert!(response.error.is_none());
     server.shutdown().expect("shutdown");

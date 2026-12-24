@@ -224,6 +224,14 @@ def _mask_catalog_key(detail: str, oid_columns: tuple[str, ...]) -> str:
     return _DUPLICATE_KEY_RE.sub(mask, detail)
 
 
+#: The closing report of ANALYZE VERBOSE and VACUUM VERBOSE, and its lines that measure the run:
+#: what it cost in time, buffers and WAL depends on what else the reference server was doing.
+_REPORT_RE = re.compile(r"(?:finished analyzing table|finished vacuuming) ")
+_MEASURED_LINE_RE = re.compile(
+    r"^(?:avg read rate|buffer usage|WAL usage|system usage):.*$", re.MULTILINE)
+_MEASURE_RE = re.compile(r"[0-9]+(?:\.[0-9]+)?")
+
+
 def _redact_volatile(text: Optional[str]) -> Optional[str]:
     if text is None:
         return None
@@ -231,6 +239,8 @@ def _redact_volatile(text: Optional[str]) -> Optional[str]:
     text = _TEMP_SCHEMA_RE.sub(lambda m: f"{m.group(1)}pg_{m.group(2)}_<n>", text)
     text = _DEADLOCK_RE.sub(
         r"Process <pid> waits for \1 on transaction <xid>; blocked by process <pid>.", text)
+    if _REPORT_RE.match(text):
+        text = _MEASURED_LINE_RE.sub(lambda m: _MEASURE_RE.sub("<n>", m.group(0)), text)
     return text
 
 
