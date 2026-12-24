@@ -44,6 +44,7 @@ use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -366,21 +367,28 @@ fn fire_action_on(
     }
 }
 
+/// The copy of `constraint` on the partition `leaf`: its `conparentid` chain passes through one copy
+/// per partitioned level in between. A partitioned referenced table gives the leaf further rows below
+/// that copy, one per referenced partition; those reference another table than `constraint` does.
+fn leaf_copy(snap: &CatalogSnapshot, leaf: Oid, constraint: Oid) -> Option<Oid> {
+    let referenced = snap.constraint(constraint)?.fk.as_ref()?.ref_table;
+    snap.constraints_of(leaf)
+        .into_iter()
+        .filter(|c| c.fk.as_ref().is_some_and(|f| f.ref_table == referenced))
+        .find(|c| {
+            std::iter::successors(snap.constraint(c.parent), |above| snap.constraint(above.parent))
+                .any(|above| above.oid == constraint)
+        })
+        .map(|c| c.oid)
+}
+
 /// Validate an existing foreign key against all rows of `table` (module docs).
 pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> Result<()> {
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
         for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
-            let own = ex
-                .cx
-                .se
-                .env
-                .snapshot()
-                .constraints_of(leaf)
-                .into_iter()
-                .find(|c| c.parent == constraint)
-                .map(|c| c.oid)
+            // Each partition validates its own constraint, the one derived from this one.
+            let own = leaf_copy(ex.cx.se.env.snapshot(), leaf, constraint)
                 .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
             validate_foreign_key(ex, leaf, own)?;
         }
@@ -459,6 +467,14 @@ pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, d
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
         // A NULL never matches a key of the departed partition.
         if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
+            continue;
+        }
+        // A key on the departed table itself still finds its rows there, but a partitioned
+        // referencing table may no longer use them (PG checks every partition's copy of the key).
+        if fk.ref_table == departed {
+            if holds_key(ex, &holders, &fk_td, &fk, &row)? {
+                return Err(missing_parent_error(ex, &fk_td, &fk, &key_vals(&row, &fk.cols)?)?);
+            }
             continue;
         }
         let Err(err) = check_row(ex, &fk_td, &fk, &row, false) else { continue };
