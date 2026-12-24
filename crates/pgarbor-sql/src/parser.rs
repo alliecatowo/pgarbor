@@ -6454,17 +6454,21 @@ fn policy_as_option(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     Err(e)
 }
 
+/// Per MERGE `INSERT` action: its `OVERRIDING` clause, and whether it is `INSERT DEFAULT VALUES`.
+pub(crate) type MergeInsertForms = Vec<(Option<crate::ir::stmt::Overriding>, bool)>;
+
 /// MERGE INSERT actions (gram.y `merge_insert`) that sqlparser 0.63 cannot parse: `THEN INSERT DEFAULT VALUES`
 /// becomes `THEN INSERT VALUES (DEFAULT)` (same effect with the implicit column list: the first column gets its
 /// default, every other column too), and `THEN INSERT [(cols)] OVERRIDING {SYSTEM|USER} VALUE` loses the clause,
 /// which is returned for the binder (one clause per statement; the last one wins).
-fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Option<crate::ir::stmt::Overriding>>) {
+fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, MergeInsertForms) {
     let has_merge = toks.iter().any(|t| bare_word(&t.token).as_deref() == Some("MERGE"));
     if !has_merge {
         return (toks, Vec::new());
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 2);
     let mut overriding_of_insert = Vec::new();
+    let mut default_values_of_insert = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         let is_insert = bare_word(&toks[i].token).as_deref() == Some("INSERT")
@@ -6483,6 +6487,7 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Opti
         }
         out.push(toks[i].clone());
         overriding_of_insert.push(None);
+        default_values_of_insert.push(false);
         let mut k = next_significant(&toks, i + 1);
         // `DEFAULT VALUES`
         if let Some(d) = k {
@@ -6495,6 +6500,9 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Opti
                         out.push(TokenWithSpan::new(Token::LParen, span));
                         out.push(TokenWithSpan::new(Token::make_keyword("DEFAULT"), span));
                         out.push(TokenWithSpan::new(Token::RParen, toks[v].span));
+                        if let Some(last) = default_values_of_insert.last_mut() {
+                            *last = true;
+                        }
                         i = v + 1;
                         continue;
                     }
@@ -6550,13 +6558,13 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Opti
         }
         i = j;
     }
-    (out, overriding_of_insert)
+    (out, overriding_of_insert.into_iter().zip(default_values_of_insert).collect())
 }
 
 /// The `OVERRIDING` of each `INSERT` action of the MERGE that starts at `merge_at` in `text`, in order: the
 /// actions up to the end of that statement, a `;` or the parenthesis that closes around it. Empty if `text`
 /// does not tokenize.
-pub(crate) fn merge_insert_overriding(text: &str, merge_at: sqlparser::tokenizer::Location) -> Vec<Option<crate::ir::stmt::Overriding>> {
+pub(crate) fn merge_insert_overriding(text: &str, merge_at: sqlparser::tokenizer::Location) -> MergeInsertForms {
     let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
     let at = |t: &TokenWithSpan| (t.span.start.line, t.span.start.column);
     let start = (merge_at.line, merge_at.column);
@@ -11027,5 +11035,17 @@ mod grantee_and_index_tests {
         ] {
             assert!(parse(sql).is_ok(), "{sql}");
         }
+    }
+}
+
+#[cfg(test)]
+mod merge_insert_default_values_tests {
+    use super::*;
+
+    #[test]
+    fn merge_insert_default_values_is_reported_per_action() {
+        let text = "MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT DEFAULT VALUES WHEN NOT MATCHED THEN INSERT (a) VALUES (1)";
+        let at = sqlparser::tokenizer::Location { line: 1, column: 1 };
+        assert_eq!(merge_insert_overriding(text, at), vec![(None, true), (None, false)]);
     }
 }

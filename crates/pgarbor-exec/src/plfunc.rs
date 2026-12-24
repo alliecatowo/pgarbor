@@ -163,6 +163,15 @@ pub(crate) fn validate_function(cx: &mut ExecContext, validator: Oid, func: Oid)
     Ok(())
 }
 
+/// Record the name a new PL/pgSQL routine is compiled under. PG `plpgsql_validator` compiles the body under the
+/// creator's search path, and the compiled function keeps that name (`format_procedure`) for every later call in
+/// the session, even one made under a restricted search path (REINDEX, CREATE INDEX).
+pub(crate) fn note_compiled_name(cx: &ExecContext, func: Oid) -> Result<()> {
+    let routine = lookup(cx, func)?;
+    signature(cx, &routine);
+    Ok(())
+}
+
 /// Call the user function that validates the options of a foreign object. No options are an empty array;
 /// the result is ignored.
 pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {

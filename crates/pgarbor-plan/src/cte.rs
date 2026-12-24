@@ -607,6 +607,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         }
     }

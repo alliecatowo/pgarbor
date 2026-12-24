@@ -3,6 +3,9 @@
 //! CONTRACT: everything public in this crate is frozen at `contracts-v1`.
 //! Changes require an amendment ticket under `contracts/amendments/`.
 
+/// The PostgreSQL release PGArbor behaves as: what `SHOW server_version`, `version()` and `pg_config` print.
+pub const PG_VERSION: &str = "18.7";
+
 pub mod block_hook;
 pub mod error;
 pub mod time;

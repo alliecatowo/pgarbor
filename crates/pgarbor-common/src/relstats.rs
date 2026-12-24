@@ -243,6 +243,7 @@ struct Pending {
     seen_relations: HashMap<Oid, Option<RelStats>>,
     seen_functions: HashMap<Oid, Option<FunctionStats>>,
     snapshot: Option<(i64, Arc<Data>)>,
+    seen_slru: Option<[i64; 8]>,
     /// VACUUM and ANALYZE of an autovacuum worker, counted when its transaction has committed.
     maintenance: Vec<(Oid, Maintenance)>,
 }
@@ -640,10 +641,31 @@ impl TxnStats {
             Consistency::Cache => *seen(&mut pending)
                 .entry(oid)
                 .or_insert_with(|| of(&lock(&self.store.data)).get(&(self.scope, oid)).copied()),
+            Consistency::Snapshot => of(self.take_snapshot(&mut pending)).get(&(self.scope, oid)).copied(),
+        }
+    }
+
+    /// The snapshot of `stats_fetch_consistency = snapshot`, which the first read of any statistics
+    /// takes of all of them.
+    fn take_snapshot<'a>(&self, pending: &'a mut Pending) -> &'a Data {
+        let seen_slru = &mut pending.seen_slru;
+        let (_, data) = pending.snapshot.get_or_insert_with(|| {
+            *seen_slru = Some(self.store.server.server().slru_zeroed);
+            (now_us(), Arc::new(lock(&self.store.data).clone()))
+        });
+        data
+    }
+
+    /// `pg_stat_slru.blks_zeroed` as this transaction sees it.
+    pub fn slru_zeroed(&self, consistency: Consistency) -> [i64; 8] {
+        let live = || self.store.server.server().slru_zeroed;
+        let mut pending = lock(&self.pending);
+        match consistency {
+            Consistency::None => live(),
+            Consistency::Cache => *pending.seen_slru.get_or_insert_with(live),
             Consistency::Snapshot => {
-                let (_, data) =
-                    pending.snapshot.get_or_insert_with(|| (now_us(), Arc::new(lock(&self.store.data).clone())));
-                of(data).get(&(self.scope, oid)).copied()
+                self.take_snapshot(&mut pending);
+                pending.seen_slru.unwrap_or_else(live)
             }
         }
     }
@@ -704,6 +726,7 @@ impl TxnStats {
         pending.seen_relations.clear();
         pending.seen_functions.clear();
         pending.snapshot = None;
+        pending.seen_slru = None;
     }
 
     /// `pg_stat_reset()`: everything this database counted starts again at zero.

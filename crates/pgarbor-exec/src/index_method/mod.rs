@@ -18,6 +18,7 @@ pub mod bitmap;
 pub mod brin;
 pub(crate) mod compared;
 pub mod entries;
+pub(crate) mod gist_geo;
 pub mod functions;
 mod jsonpath;
 mod tsquery;
