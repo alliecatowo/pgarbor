@@ -1,5 +1,5 @@
 //! A function scan read more than once keeps its rows. Expected calls are PostgreSQL 18.7's.
-use crate::support::{execute, session};
+use crate::support::{execute, seen, session};
 use pgarbor::{Database, Session};
 
 fn notices(s: &mut Session, sql: &str) -> Vec<String> {
@@ -26,4 +26,21 @@ fn a_function_runs_again_only_for_other_parameters() {
     assert_eq!(notices(&mut s, "SELECT a, (SELECT count(*) FROM sr(8) WHERE t.a > 0) FROM t"), ["sr 8"]);
     let lateral = "SELECT * FROM t t1, LATERAL (SELECT * FROM t t2, sr(t1.a) r OFFSET 0) z";
     assert_eq!(notices(&mut s, lateral), ["sr 1", "sr 2", "sr 3"]);
+}
+
+#[test]
+fn exists_does_not_compute_the_target_list_of_its_sub_query() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE t (a int)",
+        "INSERT INTO t VALUES (1), (2), (3)",
+        "CREATE FUNCTION v(int) RETURNS int LANGUAGE plpgsql AS $$begin raise notice 'v %', $1; return $1; end$$",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(notices(&mut s, "SELECT a, EXISTS(SELECT v(a) FROM t), (SELECT v(a) FROM t LIMIT 1) FROM t"), ["v 1"]);
+    let grouped = "SELECT a, EXISTS(SELECT v(u.a) FROM t u WHERE u.a = t.a GROUP BY u.a ORDER BY v(u.a) LIMIT 2), EXISTS(SELECT 1/0 FROM t) FROM t";
+    assert_eq!(notices(&mut s, grouped), Vec::<String>::new());
+    assert_eq!(seen(&mut s, "SELECT EXISTS(SELECT v(a) FROM t LIMIT 0)"), "f");
 }
