@@ -191,6 +191,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         }
     } else {
         pushdown::reduce_outer_joins(st, &mut plan, &mut Vec::new());
+        plan = crate::one_row::drop_one_rows(st, plan)?;
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;
@@ -660,7 +661,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let (source, _columns) = cte::plan_cte_reference(st, &entry.kind)?;
             source
         }
-        RangeKind::Computed { .. } => return Err(internal("the columns of a merged sub-query are not scanned")),
+        RangeKind::Computed { .. } => ScanSource::OneRow,
         RangeKind::Transition { name, table } => ScanSource::Transition { name: name.clone(), table: table.clone() },
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
@@ -983,7 +984,9 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
                 quals: Vec::new(),
                 with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             };
-            scan_to_plan(st, &sel.range_table, scan)
+            let mut plan = scan_to_plan(st, &sel.range_table, scan)?;
+            crate::placeholder::add_to(&sel.range_table, &mut plan);
+            Ok(plan)
         }
         1 => build_from_item(st, &sel.range_table, &sel.from[0], extras),
         _ => {

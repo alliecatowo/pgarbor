@@ -1038,7 +1038,7 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
         LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
-            let known = rt != 0 && !seen.contains(&rt) && !matches!(scan.source, ScanSource::OneRow);
+            let known = rt != 0 && !seen.contains(&rt);
             seen.push(rt);
             known && lp.level == level
         }

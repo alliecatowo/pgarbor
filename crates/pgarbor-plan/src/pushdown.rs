@@ -113,6 +113,7 @@ pub fn push_down_quals(
     let mut plan = plan;
     let mut ctx: Vec<BoundExpr> = work.clone();
     reduce_outer_joins(st, &mut plan, &mut ctx);
+    let plan = crate::one_row::drop_one_rows(st, plan)?;
     let plan = distribute(plan, work)?;
     Ok(wrap_residual(plan, top))
 }
@@ -353,7 +354,7 @@ pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx:
 
 /// Push `quals` (WHERE-level: each holds for every output row of `plan`) as deep as legal. Quals that
 /// cannot move are returned as a `Filter` above the node.
-fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
+pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
     let LogicalPlan {
         node,
         vars,

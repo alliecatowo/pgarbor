@@ -1401,6 +1401,11 @@ fn values_of(
         let (bare, qualified) = match &v.kind {
             ExprKind::Const(_) => continue,
             ExprKind::Column(c) if c.attnum == 0 && is_values(st, level, c.rt_index) => both_texts(st, v, scope, windows)?,
+            // The value of a merged sub-query, computed in the target list of this node.
+            ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)) => {
+                let known = |c: ColumnRef| out.iter().chain(below).any(|k| k.level == level && matches!(&k.expr.kind, ExprKind::Column(x) if *x == c));
+                both_texts(st, &crate::placeholder::spread(st, level, v.clone(), &known)?, scope, windows)?
+            }
             ExprKind::Column(c) => match scan_term(st, level, c) {
                 Some(term) if !term.simple && computed(v) => (term.bare.clone(), term.qualified.clone()),
                 _ => continue,

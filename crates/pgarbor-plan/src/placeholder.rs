@@ -111,9 +111,11 @@ pub(crate) fn nulled_within(item: &FromItem, rt: u32) -> Option<bool> {
 /// Let the planner know the values that `entries` of the current query level name.
 pub(crate) fn register(st: &mut PlannerState, entries: &[RangeEntry]) -> Result<()> {
     let level = st.current_level();
+    let mut one_rows = false;
     for (rt, entry) in (1u32..).zip(entries) {
         let RangeKind::Computed { exprs, members } = &entry.kind else { continue };
         if exprs.is_empty() {
+            one_rows |= entry.columns.is_empty();
             continue;
         }
         let mut simple = Vec::with_capacity(exprs.len());
@@ -122,6 +124,10 @@ pub(crate) fn register(st: &mut PlannerState, entries: &[RangeEntry]) -> Result<
             simple.push((*attnum, crate::subplan::process_sublinks(st, e)?));
         }
         st.computed.insert((level, rt), Rc::new(Computed { exprs: simple, members: members.clone() }));
+    }
+    if one_rows {
+        st.has_one_rows = true;
+        crate::one_row::note_readers(st, entries)?;
     }
     Ok(())
 }

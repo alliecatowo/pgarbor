@@ -219,6 +219,10 @@ pub struct PlannerState<'a> {
     pub(crate) range_tables: std::collections::HashMap<(u32, u32), Oid>,
     /// What the columns of merged sub-queries stand for, by `(level, rt_index)` ([`crate::placeholder`]).
     pub(crate) computed: std::collections::HashMap<(u32, u32), std::rc::Rc<crate::placeholder::Computed>>,
+    /// Which `LATERAL` entries read which values of merged sub-queries that are computed at one entry: `(level, value, reader)`.
+    pub(crate) value_readers: Vec<(u32, u32, u32)>,
+    /// Some `FROM` clause has the row of a sub-query without one ([`crate::one_row`]).
+    pub(crate) has_one_rows: bool,
     /// Parent query level for resolving correlated references across derived-table boundaries.
     pub level_parents: Vec<Option<u32>>,
     /// Levels of set operations. The binder opens no scope for them: an arm's `levels_up` count skips
@@ -304,6 +308,8 @@ impl<'a> PlannerState<'a> {
             range_names: Vec::new(),
             range_tables: Default::default(),
             computed: Default::default(),
+            value_readers: Vec::new(),
+            has_one_rows: false,
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
