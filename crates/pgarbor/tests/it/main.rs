@@ -189,6 +189,7 @@ mod owner_rights;
 mod hash_join_side;
 mod expression_text;
 mod builtin_schema_acl;
+mod partition_index_rights;
 mod sql_access_paths;
 mod types_input_p16;
 mod time_and_text_output;
