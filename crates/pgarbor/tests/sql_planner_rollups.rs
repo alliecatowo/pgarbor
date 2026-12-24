@@ -48,3 +48,31 @@ fn grouping_sets_are_planned_as_rollups() {
         "Aggregate\n->  Sort\nSort Key: b, c\n->  Seq Scan on t"
     );
 }
+
+/// PostgreSQL 18.6: two targets that are one expression are two grouping keys, and a rollup leaves one of them NULL.
+#[test]
+fn equal_grouping_keys_are_told_apart() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let cases = [
+        ("SELECT g a1, g a2 FROM generate_series(1,3) g GROUP BY a1, ROLLUP(a2) ORDER BY 1,2", "1,1 1,- 2,2 2,- 3,3 3,-"),
+        ("SELECT g a1, g a2, g a3 FROM generate_series(1,2) g GROUP BY a2, ROLLUP(a1) ORDER BY 1,2", "1,1,1 2,2,2 -,1,- -,2,-"),
+        ("SELECT g a1, g a2, g a3 FROM generate_series(1,1) g GROUP BY a3, ROLLUP(a2) ORDER BY 1,2,3", "1,1,1 -,-,1"),
+        ("SELECT g a1, g a2 FROM generate_series(1,2) g GROUP BY a2, ROLLUP(a1) HAVING g IS NOT NULL ORDER BY 1,2", "1,1 2,2 -,1 -,2"),
+        ("SELECT g a1, g a2, count(*) FROM generate_series(1,2) g GROUP BY a2, ROLLUP(a1) HAVING g + count(*) > 2 ORDER BY 1,2", "2,2,1"),
+        ("SELECT g+1 a1, g+1 a2 FROM generate_series(1,2) g GROUP BY a1, ROLLUP(a2) ORDER BY 1,2", "2,2 2,- 3,3 3,-"),
+        ("SELECT g a1, g a2, grouping(g) FROM generate_series(1,2) g GROUP BY ROLLUP(a1, a2) ORDER BY 1,2,3", "1,1,0 1,-,0 2,2,0 2,-,0 -,-,1"),
+        ("SELECT g a1, g a2, count(*) OVER (PARTITION BY g) FROM generate_series(1,2) g GROUP BY a1, ROLLUP(a2) ORDER BY 1,2", "1,1,2 1,-,2 2,2,2 2,-,2"),
+        ("SELECT g a1, g a2 FROM generate_series(1,2) g GROUP BY a1, ROLLUP(a2) HAVING g > 1 ORDER BY 1,2", "2,2 2,-"),
+    ];
+    for (query, expected) in cases {
+        let cell = |d: &Datum| match d {
+            Datum::Null => "-".to_string(),
+            Datum::Int4(v) => v.to_string(),
+            Datum::Int8(v) => v.to_string(),
+            other => panic!("expected an integer: {other:?}"),
+        };
+        let got: Vec<String> = rows(&mut s, query).iter().map(|r| r.iter().map(cell).collect::<Vec<_>>().join(",")).collect();
+        assert_eq!(got.join(" "), expected, "{query}");
+    }
+}

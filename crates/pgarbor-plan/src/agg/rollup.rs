@@ -194,6 +194,12 @@ pub(super) struct Planning<'a> {
     pub ordered_aggregates: bool,
 }
 
+/// The keys of a rollup as the sort below computes them: those that vary, each by what it computes from an input row.
+fn sorted_keys(st: &PlannerState, keys: &[SortKeySpec]) -> Vec<SortKeySpec> {
+    let computed = keys.iter().map(|k| SortKeySpec { expr: key_expr(st, &k.expr).clone(), ..k.clone() });
+    computed.filter(|k| varies(&k.expr)).collect()
+}
+
 impl Planning<'_> {
     fn chain(&self, sets: Vec<Vec<usize>>, order_by: &[SortKeySpec]) -> Chain {
         let groups = sets.iter().map(|s| self.groups_of(s)).collect();
@@ -246,7 +252,7 @@ impl Planning<'_> {
             } else if at == 0 || first_sorted {
                 from.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
             } else {
-                let keys: Vec<SortKeySpec> = chain.keys.iter().filter(|k| varies(key_expr(st, &k.expr))).cloned().collect();
+                let keys = sorted_keys(st, &chain.keys);
                 let sorted = crate::upper::sort_path(st, &self.a.input, below, &keys, 0, None)?;
                 disabled += sorted.disabled.saturating_sub(below.disabled);
                 let sort = Cost { startup: sorted.cost.startup - below.cost.total, total: sorted.cost.total - below.cost.total };
@@ -307,8 +313,7 @@ impl Planning<'_> {
         let order_by: &[SortKeySpec] = if single { &goal.order_by } else { &[] };
         let mut chains: Vec<Chain> = chains.into_iter().map(|c| self.chain(reorder(c, &wanted), order_by)).collect();
         // A key with one value in all rows orders nothing, and no sort has to be given it.
-        let first_keys: Vec<SortKeySpec> =
-            chains.first().map(|c| c.keys.iter().filter(|k| varies(key_expr(st, &k.expr))).cloned().collect()).unwrap_or_default();
+        let first_keys: Vec<SortKeySpec> = chains.first().map(|c| sorted_keys(st, &c.keys)).unwrap_or_default();
 
         let input = crate::upper::paths(st, &self.a.input, goal.ordered(first_keys.clone(), true))?;
         self.input_rows = input.cheapest()?.rows.max(1.0);

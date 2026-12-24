@@ -167,16 +167,24 @@ pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<(
     if sel.group_by.sets.is_none() {
         return Ok(());
     }
-    for &idx in &sel.group_by.exprs {
+    let mut keys: Vec<BoundExpr> = Vec::with_capacity(sel.group_by.exprs.len());
+    let mut by_target = sel.group_by.exprs.clone();
+    by_target.sort_unstable();
+    for idx in by_target {
         let Some(entry) = sel.target_list.get_mut(idx) else { continue };
         let e = &entry.expr;
-        if matches!(e.kind, ExprKind::Column(_)) || e.contains_srf() || calls_volatile(e) || reads_row(e)? {
+        // Two targets that are equal expressions are two keys (PG tells them apart by sort group reference), so
+        // each later one in the target list gets a name of its own. What reads the expression elsewhere takes the
+        // first.
+        let again = keys.contains(e);
+        keys.push(e.clone());
+        if e.contains_srf() || !again && (matches!(e.kind, ExprKind::Column(_)) || calls_volatile(e) || reads_row(e)?) {
             continue;
         }
         let index = u32::try_from(st.fixed_keys.len()).map_err(|_| PgError::internal("too many grouping keys"))?;
         let named = BoundExpr::column(0, FIXED_KEY_RT + index, 1, entry.expr.ty);
         let key = std::mem::replace(&mut entry.expr, named.clone());
-        for w in &mut sel.windows {
+        for w in sel.windows.iter_mut().filter(|_| !again) {
             for e in w.partition_by.iter_mut().chain(w.order_by.iter_mut().map(|k| &mut k.expr)) {
                 if *e == key {
                     *e = named.clone();
@@ -314,11 +322,16 @@ pub fn build_aggregate(
         Some(h) => split_conjuncts(h.clone()),
         None => Vec::new(),
     };
+    // PG pushes a condition below when any of the keys it equals is in every set.
+    let compared: Vec<BoundExpr> = group_exprs
+        .iter()
+        .map(|g| Some(key_expr(st, g)).filter(|k| group_exprs.contains(k)).unwrap_or(g).clone())
+        .collect();
     let mut having: Vec<BoundExpr> = Vec::new();
     let mut below: Vec<BoundExpr> = Vec::new();
     for c in having_conjuncts {
         let tells_apart = crate::same_value::tells_apart(st, &c, &|col| group_exprs.iter().any(|g| is_same_column(g, col)));
-        if tells_apart || !can_push_below(&c, &group_exprs, grouping_sets.as_deref()) {
+        if tells_apart || !can_push_below(&c, &compared, grouping_sets.as_deref()) {
             having.push(c);
         } else if group_exprs.is_empty() || grouping_sets.iter().flatten().any(Vec::is_empty) {
             // The group of all rows is there even without rows, so the condition is tested on the groups as well.
@@ -606,7 +619,13 @@ impl Parts {
             aggs,
             grouping_sets: self.grouping_sets.clone(),
             expected_groups: self.expected_groups.clone(),
-            rollups: self.rollups.clone(),
+            rollups: {
+                let mut rollups = self.rollups.clone();
+                for key in rollups.iter_mut().flat_map(|r| &mut r.keys) {
+                    key.expr = key_expr(st, &key.expr).clone();
+                }
+                rollups
+            },
             dependent: self.dependent.clone(),
             having,
         }));
