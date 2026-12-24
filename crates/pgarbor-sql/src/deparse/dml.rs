@@ -430,33 +430,38 @@ impl<'e> Printer<'e> {
                 }
                 first = false;
                 // A field or element of the column is assigned: PG prints `col.field[i] = value`.
-                if let Some((steps, leaf)) = indirect_target(value) {
-                    let mut target = name.clone();
-                    for step in &steps {
-                        match step {
-                            IndirectStep::Field(field) => {
-                                target.push('.');
-                                target.push_str(&quote_identifier(field)?);
-                            }
-                            IndirectStep::Subscript(items, is_slice) => {
-                                for item in items.iter() {
-                                    target.push('[');
-                                    if let Some(lo) = &item.lower {
-                                        target.push_str(&self.expr(scope, lo)?);
-                                    }
-                                    if *is_slice {
-                                        target.push(':');
-                                        if let Some(hi) = &item.upper {
-                                            target.push_str(&self.expr(scope, hi)?);
+                if let Some(items) = indirect_target(value) {
+                    for (idx, (steps, leaf)) in items.iter().enumerate() {
+                        if idx > 0 {
+                            self.buf.push_str(", ");
+                        }
+                        let mut target = name.clone();
+                        for step in steps {
+                            match step {
+                                IndirectStep::Field(field) => {
+                                    target.push('.');
+                                    target.push_str(&quote_identifier(field)?);
+                                }
+                                IndirectStep::Subscript(items, is_slice) => {
+                                    for item in items.iter() {
+                                        target.push('[');
+                                        if let Some(lo) = &item.lower {
+                                            target.push_str(&self.expr(scope, lo)?);
                                         }
+                                        if *is_slice {
+                                            target.push(':');
+                                            if let Some(hi) = &item.upper {
+                                                target.push_str(&self.expr(scope, hi)?);
+                                            }
+                                        }
+                                        target.push(']');
                                     }
-                                    target.push(']');
                                 }
                             }
                         }
+                        let t = self.expr(scope, leaf)?;
+                        self.buf.push_str(&format!("{target} = {t}"));
                     }
-                    let t = self.expr(scope, leaf)?;
-                    self.buf.push_str(&format!("{target} = {t}"));
                     continue;
                 }
                 let t = self.expr(scope, value)?;
@@ -528,55 +533,61 @@ enum IndirectStep<'a> {
     Subscript(&'a [crate::ir::SubscriptItem], bool),
 }
 
-/// The indirection and the assigned value of an UPDATE target whose value is the `FieldAssign` /
-/// `SubscriptAssign` chain that the binder builds over the column (PG `FieldStore` / `ArrayRef` in a
-/// target list). `None` for any other shape, including a coerced nested value.
-fn indirect_target(value: &BoundExpr) -> Option<(Vec<IndirectStep<'_>>, &BoundExpr)> {
-    let mut steps = Vec::new();
-    // The assigned column of a domain type is coerced to the domain as a whole: the coercion is not printed.
-    let mut value = value;
-    loop {
-        let inner = match &value.kind {
+/// One assignment of an UPDATE target column: its indirection steps and the value assigned.
+type Assigned<'a> = (Vec<IndirectStep<'a>>, &'a BoundExpr);
+
+/// Strips the implicit casts and domain coercions that wrap an assignment chain or its column.
+fn strip_coercions(mut e: &BoundExpr) -> &BoundExpr {
+    while let ExprKind::CoerceToDomain(_) | ExprKind::Cast(_) = &e.kind {
+        e = match &e.kind {
             ExprKind::CoerceToDomain(c) => &c.arg,
             ExprKind::Cast(c) => &c.arg,
             _ => break,
         };
-        if !matches!(inner.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)) {
-            break;
-        }
-        value = inner;
     }
-    let mut cur = value;
-    let mut root_is_column = None;
-    loop {
-        let (step, nested, next) = match &cur.kind {
-            ExprKind::FieldAssign(f) => (IndirectStep::Field(&f.field_name), f.nested, &f.value),
-            ExprKind::SubscriptAssign(s) => {
-                (IndirectStep::Subscript(&s.subscripts, s.is_slice), s.nested, &s.value)
-            }
-            _ => return None,
-        };
-        let container = match &cur.kind {
-            ExprKind::FieldAssign(f) => &f.container,
-            ExprKind::SubscriptAssign(s) => &s.container,
-            _ => return None,
-        };
-        // The column is read through the casts or domain coercions that its type needs (a composite
-        // column of a domain type); the target is still the column itself.
-        let mut root = container;
-        while let ExprKind::CoerceToDomain(_) | ExprKind::Cast(_) = &root.kind {
-            root = match &root.kind {
-                ExprKind::CoerceToDomain(c) => &c.arg,
-                ExprKind::Cast(c) => &c.arg,
-                _ => break,
-            };
+    e
+}
+
+/// The assignments that one UPDATE target column receives, in source order, as `(indirection, value)`
+/// (PG prints each `col.path = value` on its own). Several assignments to one column nest: each one's
+/// container is the column's value as the earlier ones left it, so the chain is flattened down to the
+/// column. A nested link (`a[1].f = v`) carries the rest of its path in its value. `None` for any other
+/// shape, including a coerced nested value that is not an assignment.
+fn indirect_target(value: &BoundExpr) -> Option<Vec<Assigned<'_>>> {
+    let mut items = Vec::new();
+    flatten_links(strip_coercions(value), &mut items)?;
+    Some(items)
+}
+
+fn flatten_links<'a>(link: &'a BoundExpr, items: &mut Vec<Assigned<'a>>) -> Option<()> {
+    let (container, step, mut nested, mut next) = link_parts(link)?;
+    // The container is the column itself, or the value left by an earlier assignment to it.
+    let base = strip_coercions(container);
+    if link_parts(base).is_some() {
+        flatten_links(base, items)?;
+    } else if !matches!(base.kind, ExprKind::Column(_)) {
+        return None;
+    }
+    let mut steps = vec![step];
+    while nested {
+        let inner = strip_coercions(next);
+        let (_, s, n, value) = link_parts(inner)?;
+        steps.push(s);
+        nested = n;
+        next = value;
+    }
+    items.push((steps, next));
+    Some(())
+}
+
+/// The container, step, `nested` flag and value of a `FieldAssign` or `SubscriptAssign`.
+fn link_parts(e: &BoundExpr) -> Option<(&BoundExpr, IndirectStep<'_>, bool, &BoundExpr)> {
+    match &e.kind {
+        ExprKind::FieldAssign(f) => Some((&f.container, IndirectStep::Field(&f.field_name), f.nested, &f.value)),
+        ExprKind::SubscriptAssign(s) => {
+            Some((&s.container, IndirectStep::Subscript(&s.subscripts, s.is_slice), s.nested, &s.value))
         }
-        root_is_column.get_or_insert(matches!(root.kind, ExprKind::Column(_)));
-        steps.push(step);
-        if !nested {
-            return (root_is_column == Some(true)).then_some((steps, next));
-        }
-        cur = next;
+        _ => None,
     }
 }
 

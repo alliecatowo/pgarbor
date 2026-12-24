@@ -512,7 +512,9 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 /// Each column in turn must have the same type on both sides and a comparison for that type, NULL or
 /// not; the column counts are compared only once every shared column is equal. NULL sorts last.
 /// `None` when a side does not name its column types.
-fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result<Option<Ordering>> {
+/// The live column types of both record arguments, when each side names them (an anonymous record
+/// that carries its types, or a composite's declared columns). `None` otherwise.
+fn record_column_types(ctx: &FuncCtx, nx: usize, ny: usize) -> Option<(Vec<TypeId>, Vec<TypeId>)> {
     let env = ctx.env;
     let shape = |i: usize, n: usize| {
         let ty = ctx.arg_type(i);
@@ -522,19 +524,30 @@ fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result
         };
         anon_record::field_types(env, ty).or_else(declared).filter(|t| t.len() == n)
     };
-    let (Some(left), Some(right)) = (shape(0, x.len()), shape(1, y.len())) else { return Ok(None) };
+    Some((shape(0, nx)?.to_vec(), shape(1, ny)?.to_vec()))
+}
+
+/// PG's check that two matching columns have the same type before they are compared.
+fn check_column_types(env: &dyn TypeEnv, l: TypeId, r: TypeId, column: usize) -> Result<()> {
+    if l.oid == r.oid {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {}",
+            names::display_name(env, l.oid),
+            names::display_name(env, r.oid),
+            column + 1
+        ),
+    ))
+}
+
+fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result<Option<Ordering>> {
+    let env = ctx.env;
+    let Some((left, right)) = record_column_types(ctx, x.len(), y.len()) else { return Ok(None) };
     for (column, ((l, r), (a, b))) in left.iter().zip(right.iter()).zip(x.iter().zip(y)).enumerate() {
-        if l.oid != r.oid {
-            return Err(PgError::new(
-                SqlState::DATATYPE_MISMATCH,
-                format!(
-                    "cannot compare dissimilar column types {} and {} at record column {}",
-                    names::display_name(env, l.oid),
-                    names::display_name(env, r.oid),
-                    column + 1
-                ),
-            ));
-        }
+        check_column_types(env, *l, *r, column)?;
         compare::require_comparable(env, l.oid, eq)?;
         let order = match (a.is_null(), b.is_null()) {
             (true, true) => Ordering::Equal,
@@ -687,12 +700,28 @@ fn image_bytes(d: &Datum) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn image_ord_value(a: &Datum, b: &Datum) -> Result<Ordering> {
+/// The column types both sides name, checked column by column before each comparison (PG
+/// `record_image_cmp` and `record_image_eq` compare the tuple descriptors the same way).
+fn image_column_types(ctx: &FuncCtx, x: &[Datum], y: &[Datum]) -> Option<(Vec<TypeId>, Vec<TypeId>)> {
+    record_column_types(ctx, x.len(), y.len())
+}
+
+fn check_image_column(ctx: &FuncCtx, types: Option<&(Vec<TypeId>, Vec<TypeId>)>, column: usize) -> Result<()> {
+    let Some((left, right)) = types else { return Ok(()) };
+    match (left.get(column), right.get(column)) {
+        (Some(l), Some(r)) => check_column_types(ctx.env, *l, *r, column),
+        _ => Ok(()),
+    }
+}
+
+fn image_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     let (x, y) = record_pair(a, b)?;
     if x.len() != y.len() {
         return Err(column_count_error());
     }
-    for (p, q) in x.iter().zip(y.iter()) {
+    let types = image_column_types(ctx, x, y);
+    for (column, (p, q)) in x.iter().zip(y.iter()).enumerate() {
+        check_image_column(ctx, types.as_ref(), column)?;
         match (p.is_null(), q.is_null()) {
             (true, true) => continue,
             (true, false) => return Ok(Ordering::Greater),
@@ -707,9 +736,24 @@ fn image_ord_value(a: &Datum, b: &Datum) -> Result<Ordering> {
     Ok(Ordering::Equal)
 }
 
-fn image_eq_value(a: &Datum, b: &Datum) -> Result<bool> {
+fn image_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     let (x, y) = record_pair(a, b)?;
-    values_image_eq(x, y)
+    if x.len() != y.len() {
+        return Err(column_count_error());
+    }
+    let types = image_column_types(ctx, x, y);
+    for (column, (p, q)) in x.iter().zip(y.iter()).enumerate() {
+        check_image_column(ctx, types.as_ref(), column)?;
+        match (p.is_null(), q.is_null()) {
+            (true, true) => continue,
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => {}
+        }
+        if image_bytes(p)? != image_bytes(q)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Bitwise comparison of two lists of column values (`record_image_eq`): NULL matches only NULL,
@@ -732,39 +776,39 @@ pub fn values_image_eq(x: &[Datum], y: &[Datum]) -> Result<bool> {
     Ok(true)
 }
 
-fn record_image_eq(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_eq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_eq_value(a, b)?))
+    Ok(Datum::Bool(image_eq_value(ctx, a, b)?))
 }
 
-fn record_image_ne(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_ne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(!image_eq_value(a, b)?))
+    Ok(Datum::Bool(!image_eq_value(ctx, a, b)?))
 }
 
-fn record_image_lt(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_lt(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? == Ordering::Less))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? == Ordering::Less))
 }
 
-fn record_image_gt(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_gt(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? == Ordering::Greater))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? == Ordering::Greater))
 }
 
-fn record_image_le(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_le(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? != Ordering::Greater))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? != Ordering::Greater))
 }
 
-fn record_image_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_ge(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? != Ordering::Less))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? != Ordering::Less))
 }
 
-fn btrecordimagecmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn btrecordimagecmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    let v = match image_ord_value(a, b)? {
+    let v = match image_ord_value(ctx, a, b)? {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
