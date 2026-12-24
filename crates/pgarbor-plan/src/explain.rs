@@ -1877,11 +1877,29 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    // A constant stays one above a scan or an inheritance tree (PG `fix_upper_expr`). Above the
-                    // members of a set operation it is a column of theirs, shown in parentheses like any other.
-                    let constant = matches!(e.kind, ExprKind::Const(_))
-                        && !matches!(&d.input.kind, NodeKind::Append(a) if a.rels.is_empty());
-                    items.push(if constant { render_one(st, e, sc_keys)? } else { key_text(st, e, sc_keys)? });
+                    // PG deparses the key as the input has it: in parentheses only when the input passes it up from
+                    // below ([`Known`]), as an `Append` does with what its members compute. A constant stays one
+                    // above a scan or an inheritance tree (PG `fix_upper_expr`); above the members of a set
+                    // operation it is a column of theirs.
+                    // EXPLAIN shows no node for a projection: what it computes is of the node below it.
+                    let mut source: &PlanNode = &d.input;
+                    while let NodeKind::Project(p) = &source.kind {
+                        if p.shown.is_some() {
+                            break;
+                        }
+                        source = &p.input;
+                    }
+                    let constant = matches!(e.kind, ExprKind::Const(_));
+                    let passed_up = match &source.kind {
+                        NodeKind::Append(a) => !constant || a.rels.is_empty(),
+                        _ => false,
+                    };
+                    let mut text = render_one(st, e, sc_keys)?;
+                    let column = matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_));
+                    if passed_up && !column && !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e) {
+                        text = format!("({text})");
+                    }
+                    items.push(text);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));

@@ -531,6 +531,13 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
                 }
                 any |= descend(cx, child, ordered)?;
             }
+            if let NodeKind::Distinct(d) = &node.kind {
+                if matches!(d.input.kind, NodeKind::Gather(_)) {
+                    for prop in node.props.iter_mut().filter(|prop| prop.key == "Group Key") {
+                        passed_up(&mut prop.value);
+                    }
+                }
+            }
             any
         }
     })
@@ -613,6 +620,16 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     final_node.est = Estimate { startup_cost: gather_cost, total_cost: gather_cost + final_cost, ..est };
     *node = final_node;
     Ok(true)
+}
+
+/// The names of keys as a step shows them that gets them passed up from below: what is computed has a pair of
+/// parentheses around its own, which a column does not.
+fn passed_up(value: &mut PropValue) {
+    if let PropValue::List(items) = value {
+        for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('"')) {
+            *item = format!("({item})");
+        }
+    }
 }
 
 /// `Sort` over a subtree that splits: each participant sorts its rows and `Gather Merge` merges them.
