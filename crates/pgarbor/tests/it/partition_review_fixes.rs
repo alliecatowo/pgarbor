@@ -106,3 +106,15 @@ fn copy_without_a_column_list_needs_no_privilege_on_generated_columns() {
     let refused = "0A000 COPY FROM not supported with row-level security";
     assert_eq!(run(&mut s, "COPY gc FROM STDIN"), Err(refused.to_string()));
 }
+
+#[test]
+fn a_rule_computes_new_values_again_for_each_reference() {
+    // PG puts the assigned expression in the place of each NEW reference, also inside generated columns.
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE SEQUENCE s; CREATE TABLE t (x bigint, y bigint GENERATED ALWAYS AS (x + 1) STORED)");
+    ok(&mut s, "CREATE TABLE log (x bigint, y bigint); INSERT INTO t (x) VALUES (0)");
+    ok(&mut s, "CREATE RULE r AS ON UPDATE TO t DO ALSO INSERT INTO log VALUES (new.x, new.y)");
+    ok(&mut s, "UPDATE t SET x = nextval('s')");
+    assert_eq!(ok(&mut s, "SELECT x::text, y::text FROM log"), ["1|3"]);
+}

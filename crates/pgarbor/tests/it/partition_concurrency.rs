@@ -291,3 +291,20 @@ fn a_prepared_statement_holds_locks_on_its_tables_until_the_transaction_ends() {
     run(&mut s, "COMMIT").expect("commit");
     assert_eq!(run(&mut session(&db), locks), texts(&[]));
 }
+
+#[test]
+fn finalize_and_a_newer_reader_of_the_partition_end_in_a_deadlock_error() {
+    // PG `ATExecDetachPartitionFinalize` locks the partition and then waits for the older snapshots, so a
+    // reader that goes on to the partition closes a cycle, which the deadlock detector breaks.
+    let db = database(TWO_PARTITIONS);
+    detach_until_timeout(&db);
+    let mut reader = session(&db);
+    run(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT * FROM p").expect("reader");
+    let finalizing = start(&db, FINALIZE);
+    until_blocked(&mut session(&db));
+    let read = run(&mut reader, "SELECT a::text FROM p1");
+    run(&mut reader, "ROLLBACK").expect("rollback");
+    let finalized = finalizing.join().expect("thread");
+    let failed: Vec<String> = [read.err(), finalized.err()].into_iter().flatten().collect();
+    assert_eq!(failed, vec!["deadlock detected".to_string()]);
+}
