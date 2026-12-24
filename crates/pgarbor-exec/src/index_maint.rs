@@ -649,13 +649,16 @@ fn probe_arbiters(
                 compared::Look::Wait(writer) => return Ok(Probe::Wait(writer)),
                 compared::Look::Conflict(entry, _) => entry,
             };
+            // Before the locks go: until then the version that conflicts is the newest one.
+            if !lock_row {
+                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
+            }
             crate::exclusion::release_all(ex, td)?;
             // No insert follows. The holder of the row may need any of these locks before it ends.
             for key in probed.drain(..) {
                 ex.txn().release_key(&key)?;
             }
             if !lock_row {
-                crate::exclusion::check_newest_visible(ex, td, entry.rowid)?;
                 let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
                 return Ok(Probe::Done(Some(found)));
             }
@@ -696,12 +699,15 @@ fn probe_arbiters(
         };
         // A conflict: no insert follows. The row may be locked by someone who then needs the key, so the
         // row alone is locked, which keeps the key where it is too.
+        // Before the locks go, as above.
+        if !lock_row {
+            crate::exclusion::check_newest_visible(ex, td, rowid)?;
+        }
         crate::exclusion::release_all(ex, td)?;
         if !held {
             ex.txn().release_key(&probe)?;
         }
         if !lock_row {
-            crate::exclusion::check_newest_visible(ex, td, rowid)?;
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         }
         return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe))? {

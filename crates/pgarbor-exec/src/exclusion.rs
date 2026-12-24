@@ -206,7 +206,10 @@ pub(crate) fn check_newest_visible(ex: &mut Executor, td: &TableDesc, rowid: u64
 }
 
 fn check_image_visible(ex: &mut Executor, td: &TableDesc, rowid: u64, image: Option<&Vec<u8>>) -> Result<()> {
-    if !ex.txn().isolation().uses_statement_snapshot() && ex.txn().get(&rowstore::row_key(td.oid, rowid))?.as_ref() != image {
+    // A row that is found in neither view was never seen.
+    if !ex.txn().isolation().uses_statement_snapshot()
+        && (image.is_none() || ex.txn().get(&rowstore::row_key(td.oid, rowid))?.as_ref() != image)
+    {
         return Err(pgarbor_core::error::serialization_concurrent_update());
     }
     Ok(())
@@ -415,6 +418,9 @@ mod tests {
         check_visible(&mut ex, &td, &conflict(b"old")).unwrap();
         // A version from after the snapshot is not visible, whatever became of the row since.
         let error = check_visible(&mut ex, &td, &conflict(b"new")).unwrap_err();
+        assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+        // A row found in neither view was never seen, so its absence does not make it visible.
+        let error = check_newest_visible(&mut ex, &td, 99).unwrap_err();
         assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
         drop(engine);
         let _ = std::fs::remove_file(&path);
