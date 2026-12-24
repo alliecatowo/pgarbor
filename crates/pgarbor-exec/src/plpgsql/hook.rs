@@ -776,7 +776,7 @@ impl Interp {
                     if interp.read_only {
                         return Err(decorate(not_read_only(crate::cursor_commands::name(&command))));
                     }
-                    let hook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32));
+                    let hook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32, RefCell::default()));
                     return crate::cursor_commands::run(cx, &command, text, hook, using).map_err(decorate);
                 }
                 let raws = parse_cached(cx, text).map_err(decorate)?;
@@ -787,7 +787,7 @@ impl Interp {
                     return Ok(SpiResult::default());
                 };
                 // A `$n` beyond the USING values is 42P02.
-                let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32)) as Rc<dyn PlVarHook>;
+                let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32, RefCell::default())) as Rc<dyn PlVarHook>;
                 let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
                 // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
                 if !types.is_empty()
@@ -851,7 +851,7 @@ pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
 }
 
 /// Binds dynamic SQL (EXECUTE), which sees the function's transition tables but not its variables.
-struct DynamicHook(Rc<TransitionTables>, u32);
+struct DynamicHook(Rc<TransitionTables>, u32, RefCell<Option<String>>);
 
 impl PlVarHook for DynamicHook {
     fn resolve(&self, _qualifier: &[String], _name: &str, _pos: Option<u32>) -> Result<Option<BoundExpr>> {
@@ -861,7 +861,12 @@ impl PlVarHook for DynamicHook {
         PlConflict::UseColumn
     }
     fn transition_table(&self, name: &str) -> Option<TransitionTable> {
-        self.0.get(name)
+        let table = self.0.get(name)?;
+        self.2.borrow_mut().get_or_insert_with(|| name.to_string());
+        Some(table)
+    }
+    fn used_transition_table(&self) -> Option<String> {
+        self.2.borrow().clone()
     }
     fn param_count(&self) -> Option<u32> {
         Some(self.1)

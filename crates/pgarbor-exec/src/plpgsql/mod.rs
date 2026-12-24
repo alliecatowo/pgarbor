@@ -310,6 +310,7 @@ fn run_trigger_function(
     cx.txn.set_temp_writes(temp_writes);
     cx.stmt.view = caller_view;
     interp.close_local_cursors();
+    interp.close_cursors_over_transition_tables(cx);
     result?;
     match interp.retval.take() {
         None => Err(PgError::new(SqlState(*b"2F005"), "control reached end of trigger procedure without RETURN")),

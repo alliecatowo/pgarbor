@@ -62,6 +62,7 @@ use pgarbor_sql::ir::{
     AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
     ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn,
     TargetEntry, TargetTable,
+    WcoKind, WCO_SYSTEM_COLUMNS,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -586,13 +587,29 @@ fn unstored_ctid(mut e: BoundExpr) -> Result<BoundExpr> {
     Ok(e)
 }
 
-/// WITH CHECK OPTIONs over the NEW row (`InputRef(attnum-1)`), sub-links planned.
+/// The system columns a check option reads, which follow the row's columns (see `WCO_SYSTEM_COLUMNS`).
+/// `tableoid` is that of the relation that holds the row, which may be a partition or a child of the
+/// target. The others are there for a stored row only.
+fn wco_system_columns(e: BoundExpr, ncols: u32, existing: bool) -> Result<BoundExpr> {
+    e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+        let system = c.levels_up == 0 && c.rt_index == 1 && c.attnum < 0;
+        let k = u32::from(c.attnum.unsigned_abs()).wrapping_sub(1);
+        if system && k < WCO_SYSTEM_COLUMNS && (existing || c.attnum == TABLEOID_ATTNUM) {
+            return Ok(BoundExpr::new(ExprKind::InputRef(ncols + k), x.ty));
+        }
+        Ok(x)
+    })
+}
+
+/// WITH CHECK OPTIONs over the NEW row (`InputRef(attnum-1)`) and its system columns, sub-links planned.
 pub(crate) fn target_wco(st: &mut PlannerState, target: &TargetTable) -> Result<Vec<pgarbor_sql::ir::TargetWco>> {
     let ncols = target.columns.len() as u32;
     let mut out = Vec::with_capacity(target.wco.len());
     for w in target.wco.iter() {
         let e = simplify::simplify_expr(st, unstored_ctid(w.expr.clone())?)?;
-        let e = target_row(subplan::process_sublinks(st, e)?, target)?;
+        let existing = matches!(w.kind, WcoKind::ViewConflict | WcoKind::RlsConflict);
+        let e = target_row(wco_system_columns(subplan::process_sublinks(st, e)?, ncols, existing)?, target)?;
         let e = remap_columns(e, &|cr: &ColumnRef| target_slot(cr, 1, ncols))?;
         out.push(pgarbor_sql::ir::TargetWco { kind: w.kind, relname: w.relname.clone(), polname: w.polname.clone(), expr: e });
     }

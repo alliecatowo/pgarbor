@@ -2712,6 +2712,12 @@ fn collect_expr<'q>(
             d.add_operator(op);
         }
         match &node.kind {
+            // Reading a field of a composite value uses that column (18.6 `find_expr_references_walker`).
+            ExprKind::FieldSelect(f) => {
+                if let Some(dep) = crate::binder::expr_misc::field_dependency(d.env, f.arg.ty.oid, f.field) {
+                    d.add(dep);
+                }
+            }
             ExprKind::Column(c) => {
                 if let Err(err) = add_column_dep(c, stack, d) {
                     failure = Some(err);
