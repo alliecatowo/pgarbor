@@ -409,3 +409,71 @@ fn a_writer_sees_a_replaced_domain_check() {
         assert_eq!(seen(&mut a, "SELECT count(*) FROM t"), "0", "{column}");
     }
 }
+
+/// A routine that looks in `pg_locks` for its own advisory locks sees what one execution would have left.
+#[test]
+fn own_advisory_locks_are_read_as_counted() {
+    let mine = |key: u32| {
+        format!("EXISTS (SELECT FROM pg_locks WHERE locktype = 'advisory' AND objid = {key} AND pid = pg_backend_pid())")
+    };
+    let body = format!(
+        "IF NOT {} THEN PERFORM pg_advisory_lock(8); END IF;
+         IF NOT {} THEN PERFORM pg_advisory_xact_lock(7); END IF;
+         IF {} THEN PERFORM pg_advisory_unlock(9); END IF",
+        mine(8), mine(7), mine(9)
+    );
+    let (db, mut a) = work(&body);
+    execute(&mut a, "SELECT pg_advisory_lock(9)");
+    execute(&mut a, "BEGIN");
+    run_across_a_change(&db, &mut a, CHANGE_S, WORK_THEN_LOCK);
+    let held_now = "SELECT string_agg(objid::text, ',' ORDER BY objid) FROM pg_locks WHERE locktype = 'advisory'";
+    assert_eq!(seen(&mut a, held_now), "7,8");
+    execute(&mut a, "COMMIT");
+    assert_eq!(held(&mut a, "pg_advisory_unlock(8)"), 1);
+}
+
+/// The abandoned attempt released a lock held before, another session got it, and the next attempt fails
+/// without releasing it: PostgreSQL never let go, so it is taken back, at the latest once it is free.
+#[test]
+fn a_lock_released_only_by_the_abandoned_attempt_is_taken_back() {
+    let body = "IF EXISTS (SELECT FROM flag) THEN RAISE EXCEPTION 'boom'; END IF; PERFORM pg_advisory_unlock(8)";
+    let change = format!("{CHANGE_S}; INSERT INTO flag VALUES (1)");
+    for gives_up in [false, true] {
+        let (db, mut a) = work(body);
+        execute(&mut a, "SELECT pg_advisory_lock(8)");
+        if gives_up {
+            execute(&mut a, "SET lock_timeout = '2s'");
+        }
+        let done = AtomicBool::new(false);
+        let (returned, outcome) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|scope| {
+            let (locked, ready) = std::sync::mpsc::channel();
+            let (db, done, change) = (&db, &done, &change);
+            scope.spawn(move || {
+                let mut b = session(db, "main");
+                let mut watcher = session(db, "main");
+                execute(&mut b, "BEGIN");
+                execute(&mut b, change);
+                locked.send(()).expect("statement");
+                let first = waits_for(&mut watcher, done, "locktype = 'relation'");
+                // Granted when the attempt releases it.
+                execute(&mut b, "SELECT pg_advisory_lock(8)");
+                execute(&mut b, "COMMIT");
+                let again = waits_for(&mut watcher, done, "locktype = 'advisory'");
+                if gives_up {
+                    outcome.recv().expect("the statement ends");
+                }
+                execute(&mut b, "SELECT pg_advisory_unlock(8)");
+                assert!(first && again, "{first} {again}");
+            });
+            ready.recv().expect("lock");
+            let error = a.simple_query(WORK_THEN_LOCK).map(|_| ()).expect_err("boom");
+            done.store(true, Ordering::Relaxed);
+            let _ = returned.send(());
+            assert_eq!(error.message, "boom");
+        });
+        // A statement that ends asks again for what is still owed.
+        execute(&mut a, "SELECT 1");
+        assert_eq!(held(&mut a, "pg_advisory_unlock(8)"), 1, "{gives_up}");
+    }
+}

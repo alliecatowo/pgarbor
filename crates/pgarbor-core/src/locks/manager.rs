@@ -787,30 +787,46 @@ impl LockManager {
         }
     }
 
-    /// The statement ended: release what abandoned attempts left over, and take again what they released
-    /// and no call accounted for, waiting for it only if `wait`.
-    pub fn advisory_settle(&self, session: &SessionShared, wait: bool, limits: &WaitLimits) -> Result<()> {
-        let owed = {
+    /// The statement ended, well or not: release what abandoned attempts left over, and take again what they
+    /// released and no call accounted for. PostgreSQL never let go of that, so a statement that gave an attempt
+    /// up waits for it. What cannot be had stays owed, and later statements ask for it without waiting.
+    pub fn advisory_settle(&self, session: &SessionShared, limits: &WaitLimits) -> Result<()> {
+        let (owed, policy) = {
             let mut guard = self.lock();
             let t: &mut LockTable = &mut guard;
-            let Some(balance) = t.advisory.remove(&session.id) else { return Ok(()) };
+            let Some(balance) = t.advisory.get_mut(&session.id) else { return Ok(()) };
+            let policy = if balance.gave_up { WaitPolicy::Block } else { WaitPolicy::NoWait };
+            balance.gave_up = false;
+            balance.calls.clear();
             let mut owed = Vec::new();
-            for ((tag, mode, scope), n) in balance.keys {
-                if n < 0 {
-                    owed.push((tag, mode, scope, n.unsigned_abs()));
-                    continue;
+            let mut spare = Vec::new();
+            balance.keys.retain(|key, n| {
+                if *n < 0 {
+                    owed.push((key.clone(), n.unsigned_abs()));
+                } else {
+                    spare.push((key.clone(), *n));
                 }
+                *n < 0
+            });
+            if owed.is_empty() {
+                t.advisory.remove(&session.id);
+            }
+            for ((tag, mode, scope), n) in spare {
                 for _ in 0..n {
                     release_one_in(t, session.id, scope, &tag, mode);
                 }
                 grant_waiters(t, &tag)?;
             }
-            owed
+            (owed, policy)
         };
-        let policy = if wait { WaitPolicy::Block } else { WaitPolicy::NoWait };
-        for (tag, mode, scope, n) in owed {
+        for (key, n) in owed {
+            let (tag, mode, scope) = &key;
             for _ in 0..n {
-                self.acquire(session, scope, &tag, mode, policy, limits)?;
+                let got = self.acquire(session, *scope, tag, *mode, policy, limits)?;
+                if !matches!(got, AcquireResult::Acquired { .. }) {
+                    break;
+                }
+                self.lock().advisory.entry(session.id).or_default().add(key.clone(), 1);
             }
         }
         Ok(())
@@ -862,12 +878,41 @@ impl LockManager {
     /// Every grant and every waiter as `LockInfo` (pg_locks), ordered by (session, granted desc,
     /// locktype, tag). One consistent copy under the table mutex.
     pub fn snapshot(&self) -> Result<Vec<LockInfo>> {
+        self.snapshot_as(None)
+    }
+
+    /// [`Self::snapshot`] as `viewer` reads it: its advisory locks as PostgreSQL would count them
+    /// (`locks::balance`).
+    pub fn snapshot_as(&self, viewer: Option<SessionId>) -> Result<Vec<LockInfo>> {
         let mut rows: Vec<(LockTag, LockInfo)> = Vec::new();
         {
             let t = self.lock();
+            let balance = viewer.and_then(|viewer| Some((viewer, t.advisory.get(&viewer)?)));
+            // What is owed to the viewer is its own to see, though not held at the moment.
+            for ((tag, mode, scope), n) in balance.iter().flat_map(|(_, b)| &b.keys) {
+                if let (true, Some(viewer)) = (*n < 0, viewer) {
+                    rows.push((
+                        tag.clone(),
+                        LockInfo {
+                            tag: tag_info(tag, tag.locktype()?),
+                            session: viewer,
+                            mode: *mode,
+                            granted: true,
+                            scope: *scope,
+                            wait_start_unix_ms: None,
+                        },
+                    ));
+                }
+            }
             for (tag, e) in &t.entries {
                 let locktype = tag.locktype()?;
                 for g in &e.granted {
+                    let spare = balance
+                        .filter(|(viewer, _)| *viewer == g.session)
+                        .map_or(0, |(_, b)| b.get(&(tag.clone(), g.mode, g.scope)));
+                    if spare > 0 && i64::from(g.count) <= spare {
+                        continue;
+                    }
                     rows.push((
                         tag.clone(),
                         LockInfo {

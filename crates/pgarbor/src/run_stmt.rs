@@ -316,7 +316,7 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.forget_attempts();
         }
-        let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), outcome.is_ok(), limits);
+        let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), limits);
         outcome.and_then(|done| settled.map(|()| done))
     }
 

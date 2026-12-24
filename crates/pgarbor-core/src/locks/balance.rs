@@ -6,7 +6,10 @@
 //!
 //! * above zero, the next lock call is handed one of those instead of taking another;
 //! * below zero, the next unlock call is told it released a lock, as the abandoned one did;
-//! * what remains when the statement ends is released, or taken again.
+//! * what remains when the statement ends is released, or taken again. A lock that cannot be had is still owed
+//!   and is asked for again when a later statement ends.
+//!
+//! The session reads its own locks in `pg_locks` as PostgreSQL would count them.
 //!
 //! A balance never claims a lock that is not held: a lock an attempt took and released is gone, so the next
 //! attempt takes it again and waits like any other request.
@@ -25,6 +28,8 @@ pub struct Balance {
     pub(crate) keys: HashMap<Key, i64>,
     /// What the calls of open attempts did: +1 for a lock, -1 for a release.
     pub(crate) calls: Vec<(Key, i64)>,
+    /// The running statement gave an attempt up: it waits for what that released.
+    pub(crate) gave_up: bool,
 }
 
 impl Balance {
@@ -52,6 +57,7 @@ impl Balance {
 
     /// The calls since `from` did not happen for PostgreSQL, while the locks stay as they are.
     pub(crate) fn rewind(&mut self, from: usize) {
+        self.gave_up = true;
         for (key, delta) in self.calls.split_off(from.min(self.calls.len())) {
             self.add(key, delta);
         }

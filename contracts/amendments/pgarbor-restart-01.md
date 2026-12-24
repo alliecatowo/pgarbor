@@ -20,6 +20,9 @@ Advisory locks are counted by the lock manager (`locks::balance`, new field `Loc
 how many more times the session holds it than PostgreSQL would. A spare one is handed to the next call, a
 release already made answers the next unlock, and `LockManager::advisory_settle` releases or retakes the rest
 when the statement ends. A lock the abandoned attempt took and released is taken again, waiting if need be.
+A release that cannot be taken back (the wait failed) stays owed and is asked for again, without waiting, when a
+later statement ends. A session reads its own advisory locks in `pg_locks` without the spare ones and with the
+owed ones (`LockManager::snapshot_as`).
 Transaction-level advisory locks of an abandoned attempt are released when the statement ends.
 
 `Txn::storage_matches_head`: no TRUNCATE or rewrite of one relation was committed since the snapshot.
