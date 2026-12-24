@@ -886,8 +886,9 @@ impl Interp {
             return self.assign_nulls(cx, targets, &types, &names);
         }
         // PG `exec_stmt_execsql`: several rows are an error for STRICT and DML; the extra check
-        // too_many_rows makes them an error or a warning for any other statement.
-        let too_many = extra_check(cx, "too_many_rows");
+        // too_many_rows makes them an error or a warning for any other statement. EXECUTE (PG
+        // `exec_stmt_dynexecute`) takes the first row unless STRICT, so the extra check does not reach it.
+        let too_many = if dynamic { None } else { extra_check(cx, "too_many_rows") };
         if n > 1 && (strict || is_dml || too_many.is_some()) {
             let sev = if strict || is_dml { Severity::Error } else { too_many.unwrap_or(Severity::Warning) };
             let mut e = PgError::new(sqlstate("P0003"), "query returned more than one row");
