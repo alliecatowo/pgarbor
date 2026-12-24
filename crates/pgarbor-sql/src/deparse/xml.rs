@@ -146,9 +146,20 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             out.push_str(if *indent { " INDENT" } else { " NO INDENT" });
         }
         XmlOp::IsDocument { negated } => {
-            out.push('(');
+            // PG has no XML expression for the negation, only a NOT around the test, and only
+            // `PRETTY_PAREN` puts its argument in parentheses.
+            let (pretty, negated) = (ctx.opts.pretty_paren, *negated);
+            if negated {
+                out.push_str(if pretty { "NOT " } else { "(NOT " });
+            }
+            out.push_str(if pretty { "(" } else { "" });
             list(ctx, &x.args, &[], out)?;
-            out.push_str(if *negated { " IS NOT DOCUMENT" } else { " IS DOCUMENT" });
+            out.push_str(if pretty { ")" } else { "" });
+            out.push_str(" IS DOCUMENT");
+            if negated && !pretty {
+                out.push(')');
+            }
+            return Ok(());
         }
         XmlOp::Table { namespaces, columns } => table(ctx, namespaces, columns, &x.args, out)?,
     }

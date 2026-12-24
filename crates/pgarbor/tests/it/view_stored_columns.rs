@@ -102,3 +102,27 @@ fn a_renamed_with_query_reference_is_stored_with_its_column_list() {
     let pgarbor_types::Datum::Text(text) = &text[0][0] else { panic!("no text") };
     assert!(text.ends_with("SELECT z\n   FROM w q(z);"), "{text}");
 }
+
+/// PostgreSQL 18.6's text: a literal that `XMLELEMENT` and `XMLFOREST` are given stays without a type,
+/// and `IS DOCUMENT` brings no parentheses of its own.
+#[test]
+fn xml_literals_and_is_document_print_as_postgres_prints_them() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(
+        &mut s,
+        "CREATE VIEW v AS SELECT xmlelement(name a, xmlattributes('k' AS k), 'x'::text, 'y'), 'q' IS NOT DOCUMENT AS n, \
+         (xml '<a/>' IS DOCUMENT) OR false AS o, xmlforest('z' AS f, NULL AS g)",
+    );
+    for (pretty, n, o) in [
+        (false, "(NOT 'q'::xml IS DOCUMENT)", "('<a/>'::xml IS DOCUMENT OR false)"),
+        (true, "NOT ('q'::xml) IS DOCUMENT", "('<a/>'::xml) IS DOCUMENT OR false"),
+    ] {
+        let text = crate::support::rows(&mut s, &format!("SELECT pg_get_viewdef('v', {pretty})"));
+        let expected = format!(
+            " SELECT XMLELEMENT(NAME a, XMLATTRIBUTES('k' AS k), 'x'::text, 'y') AS \"xmlelement\",\n    {n} AS n,\n    \
+             {o} AS o,\n    XMLFOREST('z' AS f, NULL::unknown AS g) AS \"xmlforest\";"
+        );
+        assert_eq!(text, [[pgarbor_types::Datum::Text(expected)]]);
+    }
+}

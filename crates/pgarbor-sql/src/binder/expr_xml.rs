@@ -57,6 +57,16 @@ fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Resu
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 
+/// A value XML is made of. PG leaves a string literal of `XMLELEMENT` and `XMLFOREST` of type `unknown`,
+/// which is why a stored view writes it without a type.
+fn content(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
+    let arg = bind_arg(b, e, ec)?;
+    if arg.is_unknown() && matches!(&arg.expr.kind, ExprKind::Const(_)) {
+        return Ok((arg.expr, arg.pos));
+    }
+    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
+}
+
 /// An argument of any type, with its cursor position.
 fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
     let arg = bind_arg(b, e, ec)?;
@@ -170,7 +180,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
             }
             let mut attributes: Vec<String> = Vec::with_capacity(count);
             for (i, a) in args.iter().enumerate() {
-                let (value, pos) = any(b, a, ec)?;
+                let (value, pos) = content(b, a, ec)?;
                 if i < count {
                     let name = value_name(field(3 + i)?, a, "attribute").map_err(|e| diag::with_position(e, pos))?;
                     if attributes.contains(&name) {
@@ -187,7 +197,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
         "xmlforest" => {
             let mut names = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                let (value, pos) = any(b, a, ec)?;
+                let (value, pos) = content(b, a, ec)?;
                 names.push(value_name(field(1 + i)?, a, "element").map_err(|e| diag::with_position(e, pos))?);
                 bound.push(value);
             }
