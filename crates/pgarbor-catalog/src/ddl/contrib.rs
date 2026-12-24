@@ -479,6 +479,7 @@ impl Installing {
             typmods: Vec::new(),
             array_dims: dims,
             interval_range: None,
+            deferred_typmod: None,
         }
     }
 }
@@ -654,7 +655,11 @@ impl<'a> CatalogTxn<'a> {
     pub fn adopt_script_objects(&mut self, plan: &ExtensionPlan, before: &CatalogSnapshot) -> Result<()> {
         let snap = self.snapshot()?;
         let functions = snap.data().functions.keys().filter(|o| before.function(**o).is_none()).map(|o| ObjectAddress::proc(*o));
-        let types = snap.data().types.keys().filter(|o| before.type_obj(**o).is_none()).map(|o| ObjectAddress::type_(*o));
+        // A type's array type is created with it, so it is a member too (PG `recordDependencyOnCurrentExtension`).
+        let types = snap.data().types.iter().filter(|(o, _)| before.type_obj(**o).is_none()).flat_map(|(o, t)| {
+            let array = (t.array_type != 0).then_some(t.array_type);
+            std::iter::once(*o).chain(array).map(ObjectAddress::type_)
+        });
         let created: Vec<ObjectAddress> = functions.chain(types).collect();
         let mut extension = snap
             .user_extensions()
@@ -778,11 +783,10 @@ impl<'a> CatalogTxn<'a> {
             x.own.push((t.name, member.ok_or_else(missing)?.oid));
         }
         if all.parallel && !old.parallel {
-            for m in extension.members.iter().filter(|m| m.class == ObjClass::Proc) {
-                let Some(name) = snap.function(m.oid).map(|f| f.name.as_str()) else { continue };
-                if let Some(spec) = old.functions.iter().find(|f| f.name == name) {
-                    self.alter_function_attrs(m.oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
-                }
+            // The script names each function, so one that was renamed or moved away fails the update.
+            for spec in &old.functions {
+                let oid = self.script_function(&x, spec, &snap)?;
+                self.alter_function_attrs(oid, &FunctionChanges { parallel: Some(spec.parallel), ..FunctionChanges::default() })?;
             }
         }
         self.install_contents(&mut x, &add, &all)?;
@@ -818,6 +822,26 @@ impl<'a> CatalogTxn<'a> {
         extension.members.retain(|m| m.class != ObjClass::Operator || !gone.contains(&m.oid));
         self.put_ext(ExtObject::Extension(extension))?;
         self.drop_operators(false, &targets, false)
+    }
+
+    /// The function of the extension's schema that an update script names as `spec` declares it: by name
+    /// and input types.
+    fn script_function(&mut self, x: &Installing, spec: &FunctionSpec, snap: &CatalogSnapshot) -> Result<Oid> {
+        let input = |mode: &ArgMode| !matches!(mode, ArgMode::Out | ArgMode::Table);
+        let declared = spec.args.iter().filter(|(_, _, mode)| !matches!(mode, b'o' | b't'));
+        let declared = declared.map(|(ty, _, _)| self.script_type(x, ty)).collect::<Result<Vec<_>>>()?;
+        let found = snap.data().functions.values().find(|f| {
+            f.namespace == x.namespace
+                && f.name == spec.name
+                && f.args.iter().filter(|a| input(&a.mode)).map(|a| a.type_oid).eq(declared.iter().copied())
+        });
+        match found {
+            Some(f) => Ok(f.oid),
+            None => {
+                let signature = super::function::funcname_signature(&self.env()?, spec.name, &declared)?;
+                Err(crate::errors::function_does_not_exist(&signature))
+            }
+        }
     }
 
     /// Make the objects `add`, which belong to `all`.

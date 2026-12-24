@@ -1,7 +1,7 @@
 //! How one table is read ([`Wanted`]), how many rows a `LIMIT` leaves ([`Share`]), and what is equal in the rows of a part
 //! of a query, which says when an order needs no sort ([`Equal`]).
 
-use pgarbor_common::FIRST_NORMAL_OID;
+use pgarbor_common::{Oid, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::catalog_data::Volatility;
@@ -121,11 +121,20 @@ pub(crate) fn gives(have: &SortKeySpec, want: &SortKeySpec) -> bool {
 /// equivalence classes).
 #[derive(Debug, Default)]
 pub(crate) struct Equal {
-    /// Members of each class, and whether a constant is among them.
-    classes: Vec<(Vec<BoundExpr>, bool)>,
+    classes: Vec<Class>,
     /// An expression without columns has one value. In the rows of a set operation `1` stands for a column whose value is 1
     /// only in the rows of its first input, and a grouping set leaves NULL in it.
     constants: bool,
+}
+
+/// Values that are equal under one collation. Another collation may tell them apart.
+#[derive(Debug)]
+struct Class {
+    members: Vec<BoundExpr>,
+    /// A constant is among them.
+    constant: bool,
+    /// The input collation of the equalities (PG `ec_collation`).
+    collation: Oid,
 }
 
 /// Whether an expression of the level of `plan` can have other values than it says.
@@ -153,6 +162,13 @@ fn same_in_all_rows(e: &BoundExpr) -> bool {
     })
 }
 
+impl Class {
+    /// Whether `e` is a member, with the collation that the class compares by.
+    fn holds(&self, e: &BoundExpr) -> bool {
+        e.collation == self.collation && self.members.contains(strip_relabel(e))
+    }
+}
+
 impl Equal {
     pub fn in_rows_of(plan: &LogicalPlan) -> Equal {
         let mut quals = Vec::new();
@@ -175,40 +191,41 @@ impl Equal {
         if o.op.name != "=" || o.op.op >= FIRST_NORMAL_OID || q.volatility() == Volatility::Volatile {
             return;
         }
-        let mut class = (Vec::new(), false);
+        let mut class = Class { members: Vec::new(), constant: false, collation: o.op.collation };
         for e in [l, r] {
             if same_in_all_rows(e) {
-                class.1 = true;
+                class.constant = true;
             } else {
-                class.0.push(e.clone());
+                class.members.push(e.clone());
             }
         }
         // A column is the same under a type that stores it the same way.
-        class.0.iter_mut().for_each(|e| *e = strip_relabel(e).clone());
-        if class.0.is_empty() {
+        class.members.iter_mut().for_each(|e| *e = strip_relabel(e).clone());
+        if class.members.is_empty() {
             return;
         }
-        // Classes with a member in common are one.
-        let (joined, apart): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.classes).into_iter().partition(|(members, _)| members.iter().any(|m| class.0.contains(m)));
-        for (members, constant) in joined {
-            class.0.extend(members);
-            class.1 |= constant;
+        // Classes of one collation with a member in common are one.
+        let (joined, apart): (Vec<_>, Vec<_>) = std::mem::take(&mut self.classes)
+            .into_iter()
+            .partition(|c| c.collation == class.collation && c.members.iter().any(|m| class.members.contains(m)));
+        for c in joined {
+            class.members.extend(c.members);
+            class.constant |= c.constant;
         }
         self.classes = apart;
         self.classes.push(class);
     }
 
-    fn class_of(&self, e: &BoundExpr) -> Option<&(Vec<BoundExpr>, bool)> {
-        self.classes.iter().find(|(members, _)| members.contains(strip_relabel(e)))
+    fn class_of(&self, e: &BoundExpr) -> Option<&Class> {
+        self.classes.iter().find(|c| c.holds(e))
     }
 
     /// Whether `e` says nothing about the order of rows that `before` already decide.
     fn adds_nothing<'e>(&self, e: &BoundExpr, before: impl IntoIterator<Item = &'e BoundExpr>) -> bool {
         let class = self.class_of(e);
         self.constants && same_in_all_rows(e) && e.volatility() != Volatility::Volatile && !e.contains_srf()
-            || class.is_some_and(|(_, constant)| *constant)
-            || before.into_iter().any(|b| b == e || class.is_some_and(|(members, _)| members.contains(strip_relabel(b))))
+            || class.is_some_and(|c| c.constant)
+            || before.into_iter().any(|b| (b == e && b.collation == e.collation) || class.is_some_and(|c| c.holds(b)))
     }
 
     /// Whether rows sorted by `before` are sorted by `e` as well (PG `pathkey_is_redundant`).
@@ -283,7 +300,7 @@ impl Equal {
         plain
             && (a.descending, a.nulls_first) == (b.descending, b.nulls_first)
             && a.expr.collation == b.expr.collation
-            && self.class_of(&a.expr).is_some_and(|(members, _)| members.contains(&b.expr))
+            && self.class_of(&a.expr).is_some_and(|c| c.holds(&b.expr))
     }
 
     /// The part of the order `have` that the steps above can use, in terms of the keys they want (PG

@@ -27,6 +27,7 @@
 //! PG references: `commands/schemacmds.c`, `commands/indexcmds.c`, `commands/sequence.c`,
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::ddl::spec::{
     SelfGrant,
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
@@ -48,6 +49,10 @@ use pgarbor_sql::RawStatement;
 
 use crate::context::{ExecContext, ParameterRights};
 use crate::ddl_driver::{run_ddl, LatestCatalog};
+use crate::runtime::{Executor, Runtime};
+use pgarbor_types::catalog_data::Volatility;
+use pgarbor_sql::ir::{BoolExpr, BoolOp, BoundExpr, CaseExpr, ExprKind};
+use pgarbor_types::Datum;
 use crate::error::is_catalog_retry;
 use crate::ddl_followup::run_followups;
 use crate::result::ExecResult;
@@ -112,6 +117,40 @@ fn schema_lost_wait(cx: &ExecContext, name: &str, owner: Oid, retry: PgError) ->
     }
 }
 
+/// An object a new or altered object will depend on. It was looked up before the statement waited for the
+/// catalog lock.
+pub(crate) enum Reference {
+    Schema(Oid),
+    Type(Oid),
+    Function(Oid),
+    /// A foreign-data wrapper, or another object of the extensibility kinds.
+    Wrapper(Oid),
+}
+
+/// PG `dependencyLockAndCheckObject`: a referenced object that another transaction dropped while the statement
+/// waited is reported as such, and not looked up anew. Any other error passes through.
+pub(crate) fn reference_lost_wait(cx: &ExecContext, refs: &[Reference], err: PgError) -> PgError {
+    if !is_catalog_retry(&err) {
+        return err;
+    }
+    let latest = match pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn }) {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let seen = cx.se.env.snapshot().data();
+    // Only an object the statement saw can have been dropped: builtins are in neither.
+    let gone = refs.iter().find_map(|r| match r {
+        Reference::Schema(o) => (seen.namespaces.contains_key(o) && !latest.namespaces.contains_key(o)).then_some("schema"),
+        Reference::Type(o) => (seen.types.contains_key(o) && !latest.types.contains_key(o)).then_some("type"),
+        Reference::Function(o) => (seen.functions.contains_key(o) && !latest.functions.contains_key(o)).then_some("function"),
+        Reference::Wrapper(o) => (seen.ext.contains_key(o) && !latest.ext.contains_key(o)).then_some("foreign-data wrapper"),
+    });
+    match gone {
+        Some(what) => PgError::new(SqlState::UNDEFINED_OBJECT, format!("referenced {what} was concurrently dropped")),
+        None => err,
+    }
+}
+
 /// The system catalog whose unique name index a `CREATE` collides on.
 #[derive(Clone, Copy)]
 pub(crate) enum NameIndex {
@@ -123,6 +162,10 @@ pub(crate) enum NameIndex {
 /// another transaction committed while this statement waited for the catalog lock is a 23505 on the
 /// catalog's name index, `IF NOT EXISTS` and `OR REPLACE` included. Any other error passes through.
 pub(crate) fn name_lost_wait(cx: &ExecContext, index: NameIndex, namespace: Oid, name: &str, err: PgError) -> PgError {
+    if !is_catalog_retry(&err) {
+        return err;
+    }
+    let err = reference_lost_wait(cx, &[Reference::Schema(namespace)], err);
     if !is_catalog_retry(&err) {
         return err;
     }
@@ -200,14 +243,145 @@ pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecR
     if !cx.txn.lock_relation(spec.table, mode, WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
-    if !concurrently {
-        cx.txn.ensure_rewrite_snapshot(&[spec.table])?;
-    }
+    let read: &[pgarbor_common::Oid] = if concurrently { &[] } else { std::slice::from_ref(&spec.table) };
+    crate::ddl_followup::with_table_rows(cx, read, |cx| create_index(cx, spec, concurrently))
+}
+
+fn create_index(cx: &mut ExecContext, spec: &IndexSpec, concurrently: bool) -> Result<ExecResult> {
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
+    evaluate_constant_calls(cx, spec)?;
     if concurrently {
         return crate::concurrent_index::create(cx, spec);
     }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
+}
+
+/// PG simplifies the expressions and the predicate of an index while the index is created
+/// (`RelationGetIndexPredicate`), which evaluates what is constant in them, calls of IMMUTABLE functions
+/// included, whether or not the table has rows. As in `build_index`, the functions run as the table's owner,
+/// under `pg_catalog, pg_temp`, in a security-restricted operation.
+fn evaluate_constant_calls(cx: &mut ExecContext, spec: &IndexSpec) -> Result<()> {
+    let mut bound = Vec::new();
+    for stored in spec.keys.iter().filter_map(|k| k.expr.as_ref()).chain(spec.predicate.as_ref()) {
+        bound.push(crate::ddl_table::bind_altered(cx, spec.table, stored)?.0);
+    }
+    // A mutable function is what the statement fails on (`CheckMutability`), before anything is evaluated.
+    if bound.is_empty() || bound.iter().any(|e| e.volatility() != Volatility::Immutable) {
+        return Ok(());
+    }
+    let env = &cx.se.env;
+    let owner = env.snapshot().relation(spec.table).map_or_else(|| env.current_user(), |r| r.owner);
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        bound.iter().try_for_each(|e| fold_part(&mut ex, e, false))
+    })
+}
+
+/// What PG `eval_const_expressions` folds, walked in the order PG simplifies it, so that only the parts PG
+/// folds are evaluated. `case_bound`: the innermost simple `CASE` has a constant operand, which is the value
+/// of its `CaseTestValue` (on `rt.case_stack`).
+fn fold_part(ex: &mut Executor, e: &BoundExpr, case_bound: bool) -> Result<()> {
+    if !varies(e, case_bound) {
+        return crate::eval::eval(ex, e, &[]).map(drop);
+    }
+    match &e.kind {
+        ExprKind::Case(case) => fold_case(ex, case, case_bound),
+        ExprKind::Bool(b) if b.op != BoolOp::Not => fold_connective(ex, b, case_bound).map(drop),
+        ExprKind::Coalesce(args) => {
+            // PG drops the NULL constants and ends the list at the first non-NULL constant.
+            for arg in args {
+                if varies(arg, case_bound) {
+                    fold_part(ex, arg, case_bound)?;
+                } else if !matches!(crate::eval::eval(ex, arg, &[])?, Datum::Null) {
+                    break;
+                }
+            }
+            Ok(())
+        }
+        _ => {
+            let mut result = Ok(());
+            e.for_each_child(&mut |child| {
+                if result.is_ok() {
+                    result = fold_part(ex, child, case_bound);
+                }
+            });
+            result
+        }
+    }
+}
+
+/// Whether `e` depends on a row, or is not folded by PG at all, given whether `CaseTestValue` is a constant.
+/// A domain coercion is never folded (`CoerceToDomain`: its checks run at execution).
+fn varies(e: &BoundExpr, case_bound: bool) -> bool {
+    e.volatility() != Volatility::Immutable
+        || e.any(&mut |n| match &n.kind {
+            ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_) | ExprKind::CoerceToDomain(_) => true,
+            ExprKind::CaseTestValue => !case_bound,
+            _ => false,
+        })
+}
+
+/// PG `simplify_or_arguments` / `simplify_and_arguments`: a nested connective of the same kind is flattened,
+/// and the first constant that decides the result (TRUE in OR, FALSE in AND) ends the list. `Ok(true)`: decided.
+fn fold_connective(ex: &mut Executor, b: &BoolExpr, case_bound: bool) -> Result<bool> {
+    let decides = b.op == BoolOp::Or;
+    for arg in &b.args {
+        match &arg.kind {
+            ExprKind::Bool(inner) if inner.op == b.op => {
+                if fold_connective(ex, inner, case_bound)? {
+                    return Ok(true);
+                }
+            }
+            _ if varies(arg, case_bound) => fold_part(ex, arg, case_bound)?,
+            _ => {
+                if matches!(crate::eval::eval(ex, arg, &[])?, Datum::Bool(v) if v == decides) {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// PG `eval_const_expressions_mutator` for CASE. A constant operand becomes the `CaseTestValue` of every arm.
+fn fold_case(ex: &mut Executor, case: &CaseExpr, case_bound: bool) -> Result<()> {
+    let mut operand = None;
+    if let Some(arg) = &case.arg {
+        if varies(arg, case_bound) {
+            fold_part(ex, arg, case_bound)?;
+        } else {
+            operand = Some(crate::eval::eval(ex, arg, &[])?);
+        }
+    }
+    let bound = operand.is_some();
+    if let Some(value) = operand {
+        ex.rt.case_stack.push(value);
+    }
+    let outcome = fold_arms(ex, case, bound);
+    if bound {
+        ex.rt.case_stack.pop();
+    }
+    outcome
+}
+
+fn fold_arms(ex: &mut Executor, case: &CaseExpr, bound: bool) -> Result<()> {
+    for arm in &case.arms {
+        if !varies(&arm.cond, bound) {
+            // A constant condition: FALSE and NULL drop the arm unfolded; TRUE makes its result the CASE's
+            // default, and the arms and the default after it are never reached.
+            if matches!(crate::eval::eval(ex, &arm.cond, &[])?, Datum::Bool(true)) {
+                return fold_part(ex, &arm.result, bound);
+            }
+            continue;
+        }
+        fold_part(ex, &arm.cond, bound)?;
+        fold_part(ex, &arm.result, bound)?;
+    }
+    match &case.default {
+        Some(default) => fold_part(ex, default, bound),
+        None => Ok(()),
+    }
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {
@@ -221,6 +395,13 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
     if spec.materialized && spec.access_method.is_none() {
         if let Some(name) = cx.se.guc.get("default_table_access_method").filter(|n| n != "heap") {
             spec.to_mut().access_method = Some(name);
+        }
+    }
+    // PG `DefineVirtualRelation` locks the view it replaces.
+    if spec.or_replace && !spec.materialized {
+        let env = cx.se.env.clone();
+        if let Some(ClassRef::Relation(existing)) = env.snapshot().class_in_namespace(spec.namespace, &spec.name) {
+            crate::rel_locks::lock_relation(cx, existing, pgarbor_core::locks::LockMode::AccessExclusive)?;
         }
     }
     let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))
@@ -248,6 +429,7 @@ pub fn exec_create_enum(cx: &mut ExecContext, spec: &CreateEnumSpec) -> Result<E
 pub fn exec_create_domain(cx: &mut ExecContext, spec: &CreateDomainSpec) -> Result<ExecResult> {
     ddl_command(cx, "CREATE DOMAIN", |ddl| ddl.create_domain(spec))
         .map_err(|e| name_lost_wait(cx, NameIndex::Type, spec.namespace, &spec.name, e))
+        .map_err(|e| reference_lost_wait(cx, &[Reference::Type(spec.base.oid)], e))
 }
 
 pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -> Result<ExecResult> {
@@ -274,7 +456,8 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         }
         made = ddl.create_function(&function, f.or_replace)?;
         Ok(made)
-    })?;
+    })
+    .map_err(|e| reference_lost_wait(cx, &function_references(&f.function), e))?;
     if f.or_replace {
         cx.se.services.forget_plpgsql_analyses(made);
     }
@@ -282,6 +465,20 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
         crate::plfunc::validate_function(cx, validator, made)?;
     }
     Ok(result)
+}
+
+/// The schema, the types and the objects of a SQL-standard body that a function depends on.
+fn function_references(function: &pgarbor_catalog::model::Function) -> Vec<Reference> {
+    let mut refs = vec![Reference::Schema(function.namespace), Reference::Type(function.ret)];
+    refs.extend(function.args.iter().map(|a| Reference::Type(a.type_oid)));
+    let body = function.sql_body.iter().flat_map(|body| &body.depends_on);
+    refs.extend(function.depends_on.iter().chain(body).filter_map(|on| match on.class {
+        pgarbor_catalog::model::ObjClass::Type => Some(Reference::Type(on.oid)),
+        pgarbor_catalog::model::ObjClass::Proc => Some(Reference::Function(on.oid)),
+        pgarbor_catalog::model::ObjClass::Namespace => Some(Reference::Schema(on.oid)),
+        _ => None,
+    }));
+    refs
 }
 
 /// PG `check_default_text_search_config` at CREATE FUNCTION (`PGC_S_TEST`): a configuration that does not exist
@@ -575,8 +772,12 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         }
     }
     cx.txn.unpin_snapshot();
-    // CONCURRENTLY changes rows in place; the plain form swaps in new storage.
+    // CONCURRENTLY changes rows in place; the plain form swaps in new storage (PG `refresh_by_heap_swap`,
+    // also WITH NO DATA), so the view and its indexes get new files.
     if !concurrently {
+        let mut files = vec![view];
+        files.extend(cx.se.env.snapshot().indexes_of(view).iter().map(|i| i.oid));
+        crate::utility::new_filenodes(cx, files)?;
         crate::analyze::sizes::record_refresh(cx, view, &built)?;
     }
     Ok(ExecResult::command("REFRESH MATERIALIZED VIEW"))

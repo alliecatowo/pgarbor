@@ -395,8 +395,14 @@ fn correct(
         let mut rt = Runtime::default();
         let mut ex = Executor::new(&mut rt, cx);
         let (mut again, mut wait_for) = (Vec::new(), None);
-        for (rowid, mut keys) in batch {
-            match correct_row(&mut ex, &td, &idx, rowid, &mut keys)? {
+        let mut written = Written::default();
+        let mut batch = batch.into_iter();
+        while let Some((rowid, mut keys)) = batch.next() {
+            match correct_row(&mut ex, &td, &idx, rowid, &mut keys, &mut written)? {
+                Outcome::Deferred => {
+                    again.push((rowid, keys));
+                    again.extend(batch.by_ref());
+                }
                 Outcome::Right => {}
                 Outcome::Corrected if locked.contains(&rowid) => {}
                 Outcome::Corrected => again.push((rowid, keys)),
@@ -410,6 +416,15 @@ fn correct(
     })
 }
 
+/// The corrections queued for this commit. No read sees them, so a row whose check or change depends on
+/// one of them waits for the next.
+#[derive(Default)]
+struct Written {
+    keys: BTreeSet<Vec<u8>>,
+    /// One of them claims a key of a compared unique index, and an equal key may have other bytes.
+    compared_claim: bool,
+}
+
 enum Outcome {
     /// The entries of the row are right as of the snapshot, and its writers keep them so.
     Right,
@@ -417,19 +432,35 @@ enum Outcome {
     Corrected,
     /// Wait for the transaction that holds this key.
     Unsettled(Vec<u8>),
+    /// Look again after the corrections queued so far are committed.
+    Deferred,
 }
 
-fn correct_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, keys: &mut BTreeSet<Vec<u8>>) -> Result<Outcome> {
+fn correct_row(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    rowid: u64,
+    keys: &mut BTreeSet<Vec<u8>>,
+    written: &mut Written,
+) -> Result<Outcome> {
     let at = row_key(td.oid, rowid);
     let row = rowstore::get_row(ex, td, rowid)?;
     let entries = match &row {
         Some(row) => index_unfinished::row_entries(ex, idx, rowid, row)?,
         None => Vec::new(),
     };
+    let claims_compared = idx.unique && !idx.deferrable && idx.is_compared();
+    if (claims_compared && written.compared_claim)
+        || keys.iter().chain(entries.iter().map(|e| &e.key)).any(|key| written.keys.contains(key))
+    {
+        return Ok(Outcome::Deferred);
+    }
     let mut outcome = Outcome::Right;
     for key in keys.iter().filter(|key| entries.iter().all(|e| e.key != **key)) {
         if stored(ex, idx, rowid, key)?.is_some() {
             ex.txn().write_if_unchanged(key, None, &[&at, key])?;
+            written.keys.insert(key.clone());
             outcome = Outcome::Corrected;
         }
     }
@@ -453,6 +484,8 @@ fn correct_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, k
             index_unfinished::check_compared(ex, td, idx, rowid, row)?;
         }
         ex.txn().write_if_unchanged(&e.key, Some(&e.value), &[&at])?;
+        written.keys.insert(e.key.clone());
+        written.compared_claim |= claims_compared;
         keys.insert(e.key);
         outcome = Outcome::Corrected;
     }

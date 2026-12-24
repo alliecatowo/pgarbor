@@ -86,6 +86,11 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
         return Err(PgError::internal("CREATE TABLE AS requires a plan"));
     }
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
+    // PG creates the table, which checks CREATE on its schema (an error without a position), before the query
+    // runs. An existing name was refused or skipped by the binder, so only a free name gets the check.
+    if !existed {
+        cx.se.env.check_schema_create(spec.namespace)?;
+    }
     // The query runs before the table exists, so it cannot see the table it creates (PG runs the query on the
     // snapshot taken before the command's own catalog changes). Its rows are spooled and inserted afterwards.
     let spooled = match plan {
@@ -160,7 +165,8 @@ fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> 
     let pgarbor_sql::ir::BoundStatement::Query(query) = inner else {
         return Err(not_select());
     };
-    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+    let bctx = crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx));
+    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns_in(&bctx, &query, &aliases)?;
     ctas.query = query;
     ctas.from_execute = true;
     let statement = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
@@ -355,6 +361,12 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             }
         }
 
+        // The rows that were there are gone, as with a new heap (PG `pgstat_count_truncate`).
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.truncated(subxact, relation);
+        }
+
         let distinct = concurrently.then(HashSet::new);
         // A plain REFRESH builds the indexes after the rows are in, as PG's rebuild of the new heap
         // does, so duplicates are reported by the index build. CONCURRENTLY keeps them as it goes.
@@ -484,17 +496,17 @@ fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
 
 /// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
 /// file past it. A record is a `u32` length and the row's storage encoding.
-struct RowSpool {
+pub(crate) struct RowSpool {
     file: BufReader<SpooledTempFile>,
     unread: u64,
 }
 
 impl RowSpool {
-    fn new(memory: usize) -> Self {
+    pub(crate) fn new(memory: usize) -> Self {
         RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
     }
 
-    fn push(&mut self, row: &[Datum]) -> Result<()> {
+    pub(crate) fn push(&mut self, row: &[Datum]) -> Result<()> {
         let bytes = tuple::encode_row(row)?;
         let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
         let file = self.file.get_mut();
@@ -504,12 +516,12 @@ impl RowSpool {
     }
 
     /// End writing: reading starts at the first row.
-    fn rewind(&mut self) -> Result<()> {
+    pub(crate) fn rewind(&mut self) -> Result<()> {
         self.file.rewind().map_err(spool_error)
     }
 
     /// The next `max` rows at most; empty after the last one.
-    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+    pub(crate) fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
         let mut rows = Vec::new();
         let mut bytes = Vec::new();
         while self.unread > 0 && rows.len() < max {

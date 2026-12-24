@@ -1,0 +1,771 @@
+//! Two-phase commit (PG `twophase.c`; amendment `pgarbor-core-two-phase`).
+//!
+//! `PREPARE TRANSACTION` stores everything a commit needs in the directory of the file and hands the
+//! transaction's locks to a stand-in session. Nothing of the transaction is in a tree until `COMMIT
+//! PREPARED`, which builds a transaction from the record and commits it as any other; the same storage
+//! transaction removes the record. A restart therefore changes nothing but who holds the memory.
+use std::ops::Bound;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use pgarbor_branches::directory;
+use pgarbor_common::{BranchId, Oid, PgError, RelId, Result, SqlState, TxnId};
+
+use crate::engine::Engine;
+use crate::later::StorageChange;
+use crate::locks::{LockMode, LockTag};
+use crate::rowmarks::{EndedRun, Marked, StorageKey};
+use crate::session::SessionShared;
+use crate::ssi::{KeyRange, PreparedReads};
+use crate::txn::{GuardedWrite, Txn};
+use crate::types::{IsolationLevel, SessionId, SubXactId, TxnKind, TxnOptions};
+use crate::versions::{NewStorage, TxnVersions};
+
+const FORMAT: u8 = 1;
+
+/// What `pg_prepared_xacts` shows of a prepared transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedInfo {
+    pub gid: String,
+    pub xid: u64,
+    /// When it was prepared, microseconds since the Unix epoch.
+    pub prepared_unix_us: u64,
+    /// The role that prepared it.
+    pub owner: Oid,
+    pub database: Oid,
+    pub branch: BranchId,
+}
+
+#[derive(Debug)]
+struct Record {
+    info: PreparedInfo,
+    id: TxnId,
+    generation: u64,
+    isolation: IsolationLevel,
+    locks: Vec<(LockTag, LockMode, SubXactId)>,
+    overlay: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    guarded: Vec<GuardedWrite>,
+    versions: TxnVersions,
+    marks: Vec<Marked>,
+    announced: Vec<(LockTag, SubXactId, u64, Vec<u8>)>,
+    storage_changes: Vec<(SubXactId, RelId, StorageChange)>,
+    /// `(table, next row id, next slot)`.
+    counters: Vec<(RelId, u64, u64)>,
+    next_oid: Option<Oid>,
+    /// Of a SERIALIZABLE transaction.
+    conflicts: PreparedReads,
+}
+
+#[derive(Debug)]
+struct Held {
+    record: Arc<Record>,
+    session: Arc<SessionShared>,
+    busy: bool,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// By identifier; `None` while `PREPARE TRANSACTION` is still storing it.
+    held: BTreeMap<String, Option<Held>>,
+    /// Stand-in sessions made so far.
+    sessions: i32,
+}
+
+/// The prepared transactions of an engine.
+#[derive(Debug, Default)]
+pub(crate) struct Prepared(Mutex<Inner>);
+
+impl Prepared {
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn session(&self, id: SessionId) -> Option<Arc<SessionShared>> {
+        let inner = self.lock();
+        inner.held.values().flatten().find(|h| h.session.id == id).map(|h| Arc::clone(&h.session))
+    }
+
+    fn sessions(&self) -> Vec<Arc<SessionShared>> {
+        self.lock().held.values().flatten().map(|h| Arc::clone(&h.session)).collect()
+    }
+
+    fn stand_in(&self, branch: BranchId, branch_name: &str, database: Oid) -> Arc<SessionShared> {
+        let mut inner = self.lock();
+        inner.sessions = inner.sessions.saturating_add(1);
+        SessionShared::detached(SessionId(-inner.sessions), branch, branch_name, database)
+    }
+}
+
+/// Keeps an identifier taken while its transaction is being stored.
+struct Reservation<'e> {
+    prepared: &'e Prepared,
+    gid: &'e str,
+    kept: bool,
+}
+
+impl Drop for Reservation<'_> {
+    fn drop(&mut self) {
+        if !self.kept {
+            self.prepared.lock().held.remove(self.gid);
+        }
+    }
+}
+
+fn publish(session: &SessionShared, record: &Record) {
+    session.update_activity(|a| {
+        a.txn = Some(record.id);
+        a.backend_xid = Some(TxnId(record.info.xid));
+    });
+    let running = crate::session::Running { txn: record.id, snapshot: None, cursors: Default::default() };
+    *session.running() = Some(running);
+}
+
+impl Txn {
+    /// `PREPARE TRANSACTION gid` by the role `owner`, with room for `max` prepared transactions. On
+    /// success the transaction is over for its session but neither committed nor rolled back. On an error
+    /// it is rolled back.
+    pub fn prepare_two_phase(mut self, gid: &str, owner: Oid, max: usize) -> Result<()> {
+        let engine = Arc::clone(&self.engine);
+        {
+            let mut inner = engine.prepared.lock();
+            if inner.held.contains_key(gid) {
+                let message = format!("transaction identifier \"{gid}\" is already in use");
+                return Err(PgError::new(SqlState(*b"42710"), message));
+            }
+            if inner.held.len() >= max {
+                return Err(PgError::new(SqlState(*b"53200"), "maximum number of prepared transactions reached")
+                    .with_hint(format!("Increase \"max_prepared_transactions\" (currently {max}).")));
+            }
+            inner.held.insert(gid.to_string(), None);
+        }
+        let mut reservation = Reservation { prepared: &engine.prepared, gid, kept: false };
+        if !self.database_ops.is_empty() {
+            return Err(PgError::internal("a transaction with database operations cannot be prepared"));
+        }
+        let locks = engine.locks().transaction_locks(self.session.id, self.id);
+        if locks.iter().any(|(tag, ..)| engine.locks().holds_for_session(self.session.id, tag)) {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot PREPARE while holding both session-level and transaction-level locks on the same object",
+            ));
+        }
+        // The last point at which the serializability check may still refuse the transaction.
+        if engine.ssi().is_active() {
+            engine.ssi().pre_commit(&self)?;
+        }
+        let xid = self.request_xid().0;
+        let mut guarded = std::mem::take(&mut self.guarded);
+        for write in &mut guarded {
+            if let Some(snapshot) = &self.snapshot {
+                let base = write.unchanged.iter().map(|k| snapshot.base_get(k)).collect::<Result<Vec<_>>>()?;
+                write.base = Some(base);
+            }
+        }
+        let own = &self.versions.own;
+        let record = Arc::new(Record {
+            info: PreparedInfo {
+                gid: gid.to_string(),
+                xid,
+                prepared_unix_us: crate::twophase::now_us(),
+                owner,
+                database: self.database,
+                branch: self.branch,
+            },
+            id: self.id,
+            generation: self.generation,
+            isolation: self.isolation,
+            locks,
+            overlay: self.overlay.committed_entries().into_iter().collect(),
+            guarded,
+            marks: engine.row_marks().marks_of(&|x| own.contains(&x)),
+            announced: engine.announcements.of(self.id),
+            storage_changes: std::mem::take(&mut self.storage_changes),
+            counters: engine.ids().counters(self.branch, self.database),
+            next_oid: engine.ids().next_oid_of(self.branch, self.database),
+            versions: std::mem::take(&mut self.versions),
+            conflicts: engine.ssi().prepared_reads(self.id),
+        });
+        let bytes = encode(&record)?;
+        if let Err(e) = store(&engine, &self.branch, &self.branch_name, self.generation, gid, Some(&bytes)) {
+            // The rollback that follows discards what the transaction wrote.
+            if let Ok(record) = decode(gid, &bytes) {
+                self.versions = record.versions;
+            }
+            return Err(e);
+        }
+        // Durable. The stand-in takes over before this session stops running the transaction, so that no
+        // snapshot sees it finished and no other transaction gets one of its locks.
+        let session = engine.prepared.stand_in(self.branch, &self.branch_name, self.database);
+        publish(&session, &record);
+        let adopted = engine.locks().adopt_locks(Some(self.session.id), session.id, self.id, &record.locks);
+        engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false }));
+        reservation.kept = true;
+        self.finished = true;
+        self.stop_running();
+        engine.storage_changes.remove_reader(self.id);
+        engine.sessions().reopen(self.id);
+        self.session.update_activity(|a| {
+            a.xact_start_us = None;
+            a.txn = None;
+            a.backend_xid = None;
+            a.xid_commit_seq = None;
+            a.wait = None;
+        });
+        adopted
+    }
+}
+
+fn now_us() -> u64 {
+    pgarbor_common::time::SystemTime::now()
+        .duration_since(pgarbor_common::time::UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+/// Write (`Some`) or remove the record of `gid` in one storage transaction.
+fn store(engine: &Engine, branch: &BranchId, name: &str, generation: u64, gid: &str, record: Option<&[u8]>) -> Result<()> {
+    if engine.is_read_only() {
+        return Err(PgError::new(SqlState(*b"25006"), "cannot write to a read-only database"));
+    }
+    let mut w = engine.container().begin_write()?;
+    let dir = w.directory_root();
+    let written = (|| {
+        let mut t = w.tree(dir);
+        match record {
+            Some(record) => {
+                // Looked up under the writer: the branch cannot be deleted or reset between this and the commit.
+                let found = directory::load_record(&t, branch)?;
+                if !found.is_some_and(|r| r.is_active() && r.generation == generation) {
+                    return Err(crate::error::branch_changed_under_transaction(name));
+                }
+                directory::store_prepared(&mut t, gid, record)?;
+                directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
+            }
+            None => directory::remove_prepared(&mut t, gid)?,
+        }
+        Ok(t.root())
+    })();
+    w.require_feature(pgarbor_storage::FEATURE_PREPARED_XACTS);
+    match written {
+        Ok(root) => w.set_directory_root(root),
+        Err(e) => {
+            w.abort();
+            return Err(e);
+        }
+    }
+    w.commit()?;
+    Ok(())
+}
+
+impl Engine {
+    /// The prepared transactions, of every branch, in identifier order.
+    pub fn prepared_transactions(&self) -> Vec<PreparedInfo> {
+        self.prepared.lock().held.values().flatten().map(|h| h.record.info.clone()).collect()
+    }
+
+    pub fn prepared_transaction(&self, gid: &str) -> Option<PreparedInfo> {
+        let inner = self.prepared.lock();
+        inner.held.get(gid).and_then(Option::as_ref).map(|h| h.record.info.clone())
+    }
+
+    /// The registered sessions and the stand-ins of prepared transactions: whoever may be running one.
+    pub(crate) fn transaction_sessions(&self) -> Vec<Arc<SessionShared>> {
+        // Stand-ins first: a transaction being prepared is in one of the two lists at any time.
+        let mut all = self.prepared.sessions();
+        all.extend(self.sessions().all());
+        all
+    }
+
+    /// `COMMIT PREPARED` (`commit`) or `ROLLBACK PREPARED`. The caller checks who may do it. A failed
+    /// attempt leaves the transaction prepared.
+    pub fn finish_prepared(self: &Arc<Self>, gid: &str, commit: bool) -> Result<()> {
+        let (record, session) = {
+            let mut inner = self.prepared.lock();
+            let Some(Some(held)) = inner.held.get_mut(gid) else {
+                let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
+                return Err(PgError::new(SqlState::UNDEFINED_OBJECT, message));
+            };
+            if held.busy {
+                let message = format!("prepared transaction with identifier \"{gid}\" is busy");
+                return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message));
+            }
+            held.busy = true;
+            (Arc::clone(&held.record), Arc::clone(&held.session))
+        };
+        let done = self.resolve(&record, &session, commit);
+        let mut inner = self.prepared.lock();
+        match &done {
+            Ok(()) => {
+                inner.held.remove(gid);
+            }
+            Err(_) => {
+                if let Some(Some(held)) = inner.held.get_mut(gid) {
+                    held.busy = false;
+                }
+            }
+        }
+        done
+    }
+
+    fn resolve(self: &Arc<Self>, record: &Record, session: &Arc<SessionShared>, commit: bool) -> Result<()> {
+        let gid = &record.info.gid;
+        if !commit {
+            // Removed first: once the locks go, nothing may bring the transaction back.
+            store(self, &record.info.branch, "", record.generation, gid, None)?;
+        }
+        let opts = TxnOptions { kind: TxnKind::Explicit, isolation: record.isolation, ..Default::default() };
+        // The record is decoded anew: a commit changes what it is given, and may have to be tried again.
+        let fresh = decode(gid, &encode(record)?)?;
+        let mut txn = Txn::prepare(Arc::clone(self), Arc::clone(session), &opts)?;
+        txn.id = fresh.id;
+        txn.xid = Some(TxnId(fresh.info.xid));
+        txn.generation = fresh.generation;
+        txn.read_only = false;
+        txn.wrote = true;
+        txn.prepared_gid = Some(gid.clone());
+        for (key, value) in &fresh.overlay {
+            match value {
+                Some(value) => txn.overlay.put(key, value)?,
+                None => txn.overlay.delete(key)?,
+            }
+        }
+        txn.guarded = fresh.guarded;
+        txn.versions = fresh.versions;
+        txn.storage_changes = fresh.storage_changes;
+        txn.announced_keys = fresh.announced.into_iter().map(|(tag, ..)| tag).collect();
+        if commit {
+            txn.commit().map(|_| ())
+        } else {
+            txn.rollback()
+        }
+    }
+
+    /// Take up the transactions that were prepared when the file was last open.
+    pub(crate) fn restore_prepared(&self) -> Result<()> {
+        let stored = directory::prepared_records(&self.container().snapshot().directory())?;
+        for (gid, bytes) in stored {
+            let record = Arc::new(decode(&gid, &bytes)?);
+            let (branch, database) = (record.info.branch, record.info.database);
+            let head = self.branch_head(&branch, database)?;
+            let session = self.prepared.stand_in(branch, &head.record.name, database);
+            publish(&session, &record);
+            if record.isolation == IsolationLevel::Serializable {
+                let state = decode(&gid, &bytes)?.conflicts;
+                self.ssi().restore(record.id, (branch, database), self.container().commit_seq().0, state);
+            }
+            self.locks().adopt_locks(None, session.id, record.id, &record.locks)?;
+            for (tag, subxact, item, value) in &record.announced {
+                self.announcements.add(tag.clone(), record.id, *subxact, *item, value.clone());
+            }
+            let own = |x: u64| record.versions.own.contains(&x);
+            for mark in &record.marks {
+                for slot in mark.first..=mark.last {
+                    match mark.ended {
+                        Some(cid) => {
+                            self.row_marks().end_version(mark.key, slot, 0, mark.xid, cid, mark.mode);
+                        }
+                        None => self.row_marks().lock_version(mark.key, slot, 0, mark.xid, &own, mark.mode),
+                    }
+                }
+            }
+            for &(relid, rowid, slot) in &record.counters {
+                self.ids().reserve_counters(&head.tree, (branch, database, relid), rowid, slot)?;
+            }
+            if let Some(next) = record.next_oid {
+                self.ids().reserve_oid(branch, database, next);
+            }
+            for new in record.versions.storages.values() {
+                self.ids().reserve_storage_id(new.id);
+            }
+            let ids = record.versions.own.iter().copied().chain([record.id.0, record.info.xid]);
+            let next = ids.max().unwrap_or(0).saturating_add(1);
+            self.next_txn.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
+            let held = Held { record, session, busy: false };
+            self.prepared.lock().held.insert(gid, Some(held));
+        }
+        Ok(())
+    }
+}
+
+// The record, little-endian, in field order. It starts with the format byte, the branch and the database
+// (`pgarbor_branches::directory::require_no_prepared` reads the branch).
+
+struct Out(Vec<u8>);
+
+impl Out {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn len(&mut self, v: usize) -> Result<()> {
+        let v = u32::try_from(v).map_err(|_| {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "two-phase state file maximum length exceeded")
+        })?;
+        self.u32(v);
+        Ok(())
+    }
+    fn bytes(&mut self, v: &[u8]) -> Result<()> {
+        self.len(v.len())?;
+        self.0.extend_from_slice(v);
+        Ok(())
+    }
+    fn optional(&mut self, v: Option<&[u8]>) -> Result<()> {
+        self.u8(u8::from(v.is_some()));
+        v.map_or(Ok(()), |v| self.bytes(v))
+    }
+    fn bound(&mut self, bound: &Bound<Vec<u8>>) -> Result<()> {
+        match bound {
+            Bound::Unbounded => self.u8(0),
+            Bound::Included(key) => {
+                self.u8(1);
+                self.bytes(key)?;
+            }
+            Bound::Excluded(key) => {
+                self.u8(2);
+                self.bytes(key)?;
+            }
+        }
+        Ok(())
+    }
+    fn tag(&mut self, tag: &LockTag) -> Result<()> {
+        match tag {
+            LockTag::Relation { branch, database, relid } => {
+                self.u8(0);
+                self.0.extend_from_slice(&branch.0);
+                self.u32(*database);
+                self.u32(*relid);
+            }
+            LockTag::Key { branch, database, key } => {
+                self.u8(1);
+                self.0.extend_from_slice(&branch.0);
+                self.u32(*database);
+                self.bytes(key)?;
+            }
+            LockTag::Advisory { branch, database, key1, key2, field4 } => {
+                self.u8(2);
+                self.0.extend_from_slice(&branch.0);
+                self.u32(*database);
+                self.u32(*key1);
+                self.u32(*key2);
+                self.u32(u32::from(*field4));
+            }
+            LockTag::Object { branch, database, classid, objid, objsubid } => {
+                self.u8(3);
+                self.0.extend_from_slice(&branch.0);
+                self.u32(*database);
+                self.u32(*classid);
+                self.u32(*objid);
+                self.u32(*objsubid as u32);
+            }
+            LockTag::VirtualTransaction { .. } => {
+                return Err(PgError::internal("a transaction's own lock cannot be stored"));
+            }
+        }
+        Ok(())
+    }
+    fn mode(&mut self, mode: LockMode) {
+        let at = MODES.iter().position(|m| *m == mode).unwrap_or(0);
+        self.u8(at as u8);
+    }
+    fn storage_key(&mut self, key: &StorageKey) {
+        self.0.extend_from_slice(&key.branch.0);
+        self.u32(key.database);
+        self.u32(key.relid);
+        self.u64(key.storage);
+    }
+    fn runs(&mut self, runs: &[EndedRun]) -> Result<()> {
+        self.len(runs.len())?;
+        for run in runs {
+            self.u64(run.xid);
+            self.storage_key(&run.key);
+            self.u64(run.first);
+            self.u64(run.last);
+        }
+        Ok(())
+    }
+}
+
+const MODES: [LockMode; 12] = [
+    LockMode::AccessShare,
+    LockMode::RowShare,
+    LockMode::RowExclusive,
+    LockMode::ShareUpdateExclusive,
+    LockMode::Share,
+    LockMode::ShareRowExclusive,
+    LockMode::Exclusive,
+    LockMode::AccessExclusive,
+    LockMode::ForKeyShare,
+    LockMode::ForShare,
+    LockMode::ForNoKeyUpdate,
+    LockMode::ForUpdate,
+];
+
+fn corrupted() -> PgError {
+    PgError::corruption("corrupted record of a prepared transaction")
+}
+
+struct In<'a>(&'a [u8]);
+
+impl<'a> In<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(n).ok_or_else(corrupted)?;
+        self.0 = rest;
+        Ok(head)
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(*self.take(1)?.first().ok_or_else(corrupted)?)
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().map_err(|_| corrupted())?))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().map_err(|_| corrupted())?))
+    }
+    fn many<T>(&mut self, mut one: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.u32()?;
+        let mut out = Vec::new();
+        for _ in 0..n {
+            out.push(one(self)?);
+        }
+        Ok(out)
+    }
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.take(n)?.to_vec())
+    }
+    fn bound(&mut self) -> Result<Bound<Vec<u8>>> {
+        match self.u8()? {
+            0 => Ok(Bound::Unbounded),
+            1 => Ok(Bound::Included(self.bytes()?)),
+            2 => Ok(Bound::Excluded(self.bytes()?)),
+            _ => Err(corrupted()),
+        }
+    }
+    fn optional(&mut self) -> Result<Option<Vec<u8>>> {
+        match self.u8()? {
+            0 => Ok(None),
+            _ => self.bytes().map(Some),
+        }
+    }
+    fn branch(&mut self) -> Result<BranchId> {
+        Ok(BranchId(self.take(16)?.try_into().map_err(|_| corrupted())?))
+    }
+    fn tag(&mut self) -> Result<LockTag> {
+        let kind = self.u8()?;
+        let (branch, database) = (self.branch()?, self.u32()?);
+        Ok(match kind {
+            0 => LockTag::Relation { branch, database, relid: self.u32()? },
+            1 => LockTag::Key { branch, database, key: self.bytes()? },
+            2 => {
+                let (key1, key2) = (self.u32()?, self.u32()?);
+                let field4 = u16::try_from(self.u32()?).map_err(|_| corrupted())?;
+                LockTag::Advisory { branch, database, key1, key2, field4 }
+            }
+            3 => {
+                let (classid, objid) = (self.u32()?, self.u32()?);
+                LockTag::Object { branch, database, classid, objid, objsubid: self.u32()? as i32 }
+            }
+            _ => return Err(corrupted()),
+        })
+    }
+    fn mode(&mut self) -> Result<LockMode> {
+        MODES.get(usize::from(self.u8()?)).copied().ok_or_else(corrupted)
+    }
+    fn storage_key(&mut self) -> Result<StorageKey> {
+        Ok(StorageKey { branch: self.branch()?, database: self.u32()?, relid: self.u32()?, storage: self.u64()? })
+    }
+    fn runs(&mut self) -> Result<Vec<EndedRun>> {
+        self.many(|r| Ok(EndedRun { xid: r.u64()?, key: r.storage_key()?, first: r.u64()?, last: r.u64()? }))
+    }
+}
+
+fn isolation_code(level: IsolationLevel) -> u8 {
+    match level {
+        IsolationLevel::ReadUncommitted => 0,
+        IsolationLevel::ReadCommitted => 1,
+        IsolationLevel::RepeatableRead => 2,
+        IsolationLevel::Serializable => 3,
+    }
+}
+
+fn encode(r: &Record) -> Result<Vec<u8>> {
+    let mut o = Out(vec![FORMAT]);
+    o.0.extend_from_slice(&r.info.branch.0);
+    o.u32(r.info.database);
+    o.u32(r.info.owner);
+    o.u64(r.info.xid);
+    o.u64(r.info.prepared_unix_us);
+    o.u64(r.id.0);
+    o.u64(r.generation);
+    o.u8(isolation_code(r.isolation));
+    o.len(r.locks.len())?;
+    for (tag, mode, subxact) in &r.locks {
+        o.tag(tag)?;
+        o.mode(*mode);
+        o.u32(subxact.0);
+    }
+    o.len(r.overlay.len())?;
+    for (key, value) in &r.overlay {
+        o.bytes(key)?;
+        o.optional(value.as_deref())?;
+    }
+    o.len(r.guarded.len())?;
+    for write in &r.guarded {
+        o.bytes(&write.key)?;
+        o.optional(write.value.as_deref())?;
+        let base = write.base.as_deref().unwrap_or_default();
+        o.len(base.len())?;
+        for (key, before) in write.unchanged.iter().zip(base) {
+            o.bytes(key)?;
+            o.optional(before.as_deref())?;
+        }
+    }
+    let v = &r.versions;
+    o.u32(v.command);
+    o.len(v.sub_xids.len())?;
+    for (subxact, xid) in &v.sub_xids {
+        o.u32(*subxact);
+        o.u64(*xid);
+    }
+    o.len(v.own.len())?;
+    v.own.iter().for_each(|x| o.u64(*x));
+    o.runs(&v.ended)?;
+    o.runs(&v.moved_away)?;
+    o.runs(&v.rekeyed)?;
+    o.len(v.storages.len())?;
+    for (relid, new) in &v.storages {
+        o.u32(*relid);
+        o.u64(new.id);
+        o.u64(new.next);
+    }
+    o.len(v.moved.len())?;
+    v.moved.iter().for_each(|relid| o.u32(*relid));
+    o.len(r.marks.len())?;
+    for m in &r.marks {
+        o.storage_key(&m.key);
+        o.u64(m.first);
+        o.u64(m.last);
+        o.u64(m.xid);
+        o.mode(m.mode);
+        o.u8(u8::from(m.ended.is_some()));
+        o.u32(m.ended.unwrap_or(0));
+    }
+    o.len(r.announced.len())?;
+    for (tag, subxact, item, value) in &r.announced {
+        o.tag(tag)?;
+        o.u32(subxact.0);
+        o.u64(*item);
+        o.bytes(value)?;
+    }
+    o.len(r.storage_changes.len())?;
+    for (subxact, relid, change) in &r.storage_changes {
+        o.u32(subxact.0);
+        o.u32(*relid);
+        o.u8(u8::from(*change == StorageChange::Frozen));
+    }
+    o.len(r.counters.len())?;
+    for (relid, rowid, slot) in &r.counters {
+        o.u32(*relid);
+        o.u64(*rowid);
+        o.u64(*slot);
+    }
+    o.u32(r.next_oid.unwrap_or(0));
+    let c = &r.conflicts;
+    o.len(c.reads.len())?;
+    for range in &c.reads {
+        o.bound(&range.lo)?;
+        o.bound(&range.hi)?;
+    }
+    o.len(c.writes.len())?;
+    for key in &c.writes {
+        o.bytes(key)?;
+    }
+    o.len(c.searched.len())?;
+    c.searched.iter().for_each(|index| o.u32(*index));
+    o.len(c.keyed.len())?;
+    c.keyed.iter().for_each(|index| o.u32(*index));
+    Ok(o.0)
+}
+
+fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
+    let mut i = In(bytes);
+    if i.u8()? != FORMAT {
+        return Err(corrupted());
+    }
+    let (branch, database, owner) = (i.branch()?, i.u32()?, i.u32()?);
+    let (xid, prepared_unix_us) = (i.u64()?, i.u64()?);
+    let info = PreparedInfo { gid: gid.to_string(), xid, prepared_unix_us, owner, database, branch };
+    let (id, generation) = (TxnId(i.u64()?), i.u64()?);
+    let isolation = match i.u8()? {
+        0 => IsolationLevel::ReadUncommitted,
+        1 => IsolationLevel::ReadCommitted,
+        2 => IsolationLevel::RepeatableRead,
+        3 => IsolationLevel::Serializable,
+        _ => return Err(corrupted()),
+    };
+    let locks = i.many(|r| Ok((r.tag()?, r.mode()?, SubXactId(r.u32()?))))?;
+    let overlay = i.many(|r| Ok((r.bytes()?, r.optional()?)))?;
+    let guarded = i.many(|r| {
+        let (key, value) = (r.bytes()?, r.optional()?);
+        let (unchanged, base): (Vec<_>, Vec<_>) = r.many(|r| Ok((r.bytes()?, r.optional()?)))?.into_iter().unzip();
+        Ok(GuardedWrite { key, value, unchanged, base: Some(base) })
+    })?;
+    let versions = TxnVersions {
+        command: i.u32()?,
+        sub_xids: i.many(|r| Ok((r.u32()?, r.u64()?)))?.into_iter().collect::<BTreeMap<_, _>>(),
+        own: i.many(In::u64)?.into_iter().collect::<BTreeSet<_>>(),
+        ended: i.runs()?,
+        moved_away: i.runs()?,
+        rekeyed: i.runs()?,
+        storages: i
+            .many(|r| Ok((r.u32()?, NewStorage { id: r.u64()?, next: r.u64()? })))?
+            .into_iter()
+            .collect(),
+        moved: i.many(In::u32)?.into_iter().collect(),
+        command_used: false,
+        combos: HashMap::new(),
+    };
+    let marks = i.many(|r| {
+        let (key, first, last, xid, mode) = (r.storage_key()?, r.u64()?, r.u64()?, r.u64()?, r.mode()?);
+        let (ended, cid) = (r.u8()? != 0, r.u32()?);
+        Ok(Marked { key, first, last, xid, mode, ended: ended.then_some(cid) })
+    })?;
+    let announced = i.many(|r| Ok((r.tag()?, SubXactId(r.u32()?), r.u64()?, r.bytes()?)))?;
+    let storage_changes = i.many(|r| {
+        let (subxact, relid) = (SubXactId(r.u32()?), r.u32()?);
+        let change = if r.u8()? == 0 { StorageChange::Emptied } else { StorageChange::Frozen };
+        Ok((subxact, relid, change))
+    })?;
+    let counters = i.many(|r| Ok((r.u32()?, r.u64()?, r.u64()?)))?;
+    let next_oid = Some(i.u32()?).filter(|o| *o != 0);
+    let conflicts = PreparedReads {
+        reads: i.many(|r| Ok(KeyRange { lo: r.bound()?, hi: r.bound()? }))?,
+        writes: i.many(In::bytes)?.into_iter().collect(),
+        searched: i.many(In::u32)?,
+        keyed: i.many(In::u32)?,
+    };
+    if !i.0.is_empty() {
+        return Err(corrupted());
+    }
+    Ok(Record {
+        info,
+        id,
+        generation,
+        isolation,
+        locks,
+        overlay,
+        guarded,
+        versions,
+        marks,
+        announced,
+        storage_changes,
+        counters,
+        next_oid,
+        conflicts,
+    })
+}

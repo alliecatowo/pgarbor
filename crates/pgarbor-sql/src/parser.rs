@@ -194,8 +194,13 @@ mod copy_stmt;
 /// Errors: 42601 syntax errors / unterminated literals (see `syntax_error`), 0A000 for recognized
 /// but unsupported statements (`classify`), 54001 nesting too deep.
 pub fn parse(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_in(UTF8, sql)
+}
+
+/// [`parse`] for text in a database with `encoding`, whose `E''` escapes stand for bytes of it.
+pub fn parse_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let src = Arc::new(SourceMap::new(sql));
+        let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
         let tokens = tokenize_batch(sql, &src)?;
         parse_ranges(src, &tokens, split_statements(&tokens))
     })
@@ -259,8 +264,13 @@ pub(crate) fn tokenize_client(
 /// The statements of a stored SQL-standard routine body (`RETURN expr` or `BEGIN ATOMIC ... END`,
 /// written by `deparse_routine_body`), ready to bind.
 pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
+    parse_routine_body_in(UTF8, sql)
+}
+
+/// [`parse_routine_body`] in a database with `encoding`.
+pub fn parse_routine_body_in(encoding: i32, sql: &str) -> Result<Vec<RawStatement>> {
     borrowed(|| {
-        let (body, src) = parse_routine_body_form(sql)?;
+        let (body, src) = parse_routine_body_form(encoding, sql)?;
         Ok(match body {
             RoutineBody::Return(stmt) => vec![stmt.to_raw(&src)],
             RoutineBody::Atomic(stmts) => stmts.iter().map(|s| s.to_raw(&src)).collect(),
@@ -269,8 +279,8 @@ pub fn parse_routine_body(sql: &str) -> Result<Vec<RawStatement>> {
 }
 
 /// [`parse_routine_body`] keeping which form the body has.
-pub(crate) fn parse_routine_body_form(sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
-    let src = Arc::new(SourceMap::new(sql));
+pub(crate) fn parse_routine_body_form(encoding: i32, sql: &str) -> Result<(RoutineBody, Arc<SourceMap>)> {
+    let src = Arc::new(SourceMap::new(sql).with_encoding(encoding));
     let tokens = tokenize_batch(sql, &src)?;
     let body = crate::parser_extra::routine::routine_body(&tokens, &src)?;
     Ok((body, src))
@@ -288,13 +298,17 @@ fn decode_masked_strings(tokens: &mut [TokenWithSpan], masked: &str, src: &Sourc
         if masked.get(start..end) != Some(source) {
             let body = source.get(2..source.len().saturating_sub(1)).unwrap_or_default();
             // PostgreSQL gives no position for bytes that are not text in the encoding.
-            let value = decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))).map_err(|mut e| {
-                if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE {
-                    e.position = None;
+            match decode_escape_string(body, src.encoding(), Some(src.pos_of_byte(start))) {
+                Ok(value) => t.token = Token::EscapedStringLiteral(value),
+                Err(mut e) if e.sqlstate == pgarbor_common::SqlState::CHARACTER_NOT_IN_REPERTOIRE => {
+                    // A continuation may hold the rest of a character: the binder decodes the literal whole.
+                    if crate::legacy_strings::continuation(src.text().as_bytes(), end).is_none() {
+                        e.position = None;
+                        return Err(e);
+                    }
                 }
-                e
-            })?;
-            t.token = Token::EscapedStringLiteral(value);
+                Err(e) => return Err(e),
+            }
         }
     }
     Ok(())
@@ -377,6 +391,9 @@ fn parse_ranges(
 /// Stage the statement in `tokens[start..end]`. PostgreSQL's parser sees the `;` that ends a statement, so
 /// a statement that stops too early is a syntax error at that `;`.
 pub(crate) fn stage_statement(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Result<Staged> {
+    if let Some(err) = cursor::explain_grammar_error(src, tokens, start, end) {
+        return Err(err);
+    }
     if let Some(staged) = cursor::stage_explained(src, tokens, start, end)? {
         return Ok(staged);
     }
@@ -1064,7 +1081,8 @@ fn gs_expand(s: &[TokenWithSpan], from: usize, to: usize, out: &mut Vec<Vec<Toke
 /// `FROM ((((a JOIN b ..) JOIN c ..) JOIN d ..) JOIN e ..)`: parentheses around the left side of a join say what the
 /// grammar does without them, and PG builds the same tree. sqlparser 0.63 reads every one of them as a sub-query first and
 /// goes through all inside it again, so a deep nest takes time that grows with its square. They are left out here when
-/// there are many. A pair is such a side when a join follows it and it holds a join itself.
+/// there are many. A pair is such a side when a join follows it and it holds a join itself and is not a query, whose
+/// parentheses are its own (gram.y `select_with_parens`).
 fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     /// Nests up to this deep cost nothing to read again.
     const FEW: usize = 16;
@@ -1081,24 +1099,26 @@ fn unwrap_left_joins(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
             k += 1;
             continue;
         }
-        // The pairs still open, with whether a join has been seen directly inside, up to the end of the first one.
-        let mut open: Vec<(usize, bool)> = Vec::new();
+        // The pairs still open, with whether a join and a SELECT have been seen directly inside, up to the end
+        // of the first one.
+        let mut open: Vec<(usize, bool, bool)> = Vec::new();
         let leading = (first..sig.len()).find(|&j| !is(j, &Token::LParen)).unwrap_or(sig.len());
         k = first;
         while k < sig.len() {
             if is(k, &Token::LParen) {
-                open.push((k, false));
+                open.push((k, false, false));
             } else if is(k, &Token::RParen) {
-                let Some((start, joined)) = open.pop() else { break };
+                let Some((start, joined, query)) = open.pop() else { break };
                 let join = matches!(word(k + 1).as_deref(), Some("JOIN" | "CROSS" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "NATURAL"));
-                if start < leading && joined && join {
+                if start < leading && joined && !query && join {
                     dropped.extend([sig[start], sig[k]]);
                 }
                 if open.is_empty() {
                     break;
                 }
-            } else if let Some((_, joined)) = open.last_mut() {
+            } else if let Some((_, joined, query)) = open.last_mut() {
                 *joined |= word(k).as_deref() == Some("JOIN");
+                *query |= word(k).as_deref() == Some("SELECT");
             }
             k += 1;
         }
@@ -3109,6 +3129,11 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(close) = closing_paren(toks, sig[k]) else { break };
+        // An empty entry in a list (`f(, int)`) is a syntax error: leave the text as written.
+        if has_empty_entry(&toks[sig[k] + 1..close]) {
+            k = sig.partition_point(|&i| i <= close);
+            continue;
+        }
         out.extend_from_slice(&toks[copied..=sig[k]]);
         let mut kept = 0;
         let mut depth = 0usize;
@@ -3139,6 +3164,33 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     }
     out.extend_from_slice(&toks[copied..]);
     out
+}
+
+/// True when a comma-delimited argument list has an empty entry and more than one entry. `f()` has
+/// one entry with no tokens and is allowed; `f(, int)` and `f(int,)` are not.
+fn has_empty_entry(list: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    let mut entries = 1usize;
+    let mut empty = true;
+    let mut any_empty = false;
+    for t in list {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                any_empty |= empty;
+                entries += 1;
+                empty = true;
+                continue;
+            }
+            _ => {}
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            empty = false;
+        }
+    }
+    any_empty |= empty;
+    entries > 1 && any_empty
 }
 
 /// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
@@ -3412,7 +3464,19 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
     let mut tablespace: Option<String> = None;
-    let mut n = 0;
+    // The relation name is not a clause: `public.tablespace` names a table called tablespace, so the scan
+    // starts after the name, which is one identifier or several joined by dots.
+    let is_name = |n: usize| sig.get(n).is_some_and(|&j| ident_text(&toks[j].token).is_some());
+    let mut n = if is_table { k + 1 } else { k + 2 };
+    if words.get(n).map(String::as_str) == Some("IF") {
+        n += 3;
+    }
+    if is_name(n) {
+        n += 1;
+        while sig.get(n).is_some_and(|&j| matches!(toks[j].token, Token::Period)) && is_name(n + 1) {
+            n += 2;
+        }
+    }
     while n < sig.len() {
         let i = sig[n];
         match &toks[i].token {
@@ -3506,6 +3570,14 @@ fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<
                 let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
                     return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
                 };
+                // The grammar puts TABLESPACE after INCLUDE and WITH and before WHERE: anything else after it is
+                // a syntax error at that token, as PostgreSQL reports it.
+                if let Some(&after) = sig.get(k + 2) {
+                    let ends = matches!(toks[after].token, Token::SemiColon) || word(k + 2).as_deref() == Some("WHERE");
+                    if !ends {
+                        return Err(unexpected_token(&toks, after, src));
+                    }
+                }
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
                 insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
@@ -3732,6 +3804,74 @@ fn ctas_column_name_list(toks: &[TokenWithSpan]) -> Option<(usize, usize, Vec<sq
     } else {
         None
     }
+}
+
+/// gram.y `CREATE TABLE qualified_name '(' OptTableElementList ')' ..`: a parenthesized list that is not a bare
+/// name list is the table-element form, and that form takes no `AS`. Returns the index in `toks` of the first
+/// `AS` after the closing parenthesis (outside parentheses), when the list is not a CTAS name list.
+fn ctas_as_after_element_list(toks: &[TokenWithSpan]) -> Option<usize> {
+    if ctas_column_name_list(toks).is_some() {
+        return None;
+    }
+    let sig: Vec<usize> =
+        (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF)).collect();
+    let tok = |k: usize| sig.get(k).map(|&i| &toks[i].token);
+    let word = |k: usize| tok(k).and_then(bare_word);
+    let start = if word(0).as_deref() == Some("EXPLAIN") {
+        (1..sig.len()).find(|&j| word(j).as_deref() == Some("CREATE"))?
+    } else {
+        0
+    };
+    if word(start).as_deref() != Some("CREATE") {
+        return None;
+    }
+    let mut k = start + 1;
+    while matches!(word(k).as_deref(), Some("GLOBAL" | "LOCAL" | "TEMP" | "TEMPORARY" | "UNLOGGED")) {
+        k += 1;
+    }
+    if word(k).as_deref() != Some("TABLE") {
+        return None;
+    }
+    k += 1;
+    if word(k).as_deref() == Some("IF") && word(k + 1).as_deref() == Some("NOT") && word(k + 2).as_deref() == Some("EXISTS") {
+        k += 3;
+    }
+    if !matches!(tok(k), Some(Token::Word(_))) {
+        return None;
+    }
+    k += 1;
+    while matches!(tok(k), Some(Token::Period)) && matches!(tok(k + 1), Some(Token::Word(_))) {
+        k += 2;
+    }
+    if !matches!(tok(k), Some(Token::LParen)) {
+        return None;
+    }
+    // The element list ends at the parenthesis that closes the first `(`.
+    let mut depth = 0usize;
+    let mut close = k;
+    loop {
+        match tok(close)? {
+            Token::LParen => depth += 1,
+            Token::RParen => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        close += 1;
+    }
+    let mut depth = 0usize;
+    for m in close + 1..sig.len() {
+        match tok(m)? {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(m).as_deref() == Some("AS") => return Some(sig[m]),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Stands for the empty target list of `SELECT INTO t FROM ..`, which sqlparser 0.63 reads only before FROM.
@@ -5553,7 +5693,14 @@ fn conflict_element(
     // ordering, which analysis checks.
     let expr_end = first + parser.index().min(elem_toks_len);
     let mut opclass = String::new();
-    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC" | "NULLS")) {
+    // gram.y reads `NULLS` as the ordering only before `FIRST` or `LAST`; elsewhere it is a plain name.
+    let nulls_order = |parser: &sqlparser::parser::Parser| {
+        matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::NULLS)
+            && matches!(&parser.peek_nth_token(1).token, Token::Word(w) if matches!(w.keyword, Keyword::FIRST | Keyword::LAST))
+    };
+    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC"))
+        && !nulls_order(&parser)
+    {
         if let Ok(name) = parser.parse_object_name(false) {
             opclass = name.to_string();
         }
@@ -5562,10 +5709,20 @@ fn conflict_element(
     if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
         order = "ASC/DESC";
     }
-    if parser.parse_keyword(Keyword::NULLS) && parser.parse_one_of_keywords(&[Keyword::FIRST, Keyword::LAST]).is_some()
-        && order.is_empty()
-    {
-        order = "NULLS FIRST/LAST";
+    if nulls_order(&parser) {
+        parser.next_token();
+        parser.next_token();
+        if order.is_empty() {
+            order = "NULLS FIRST/LAST";
+        }
+    }
+    let next = parser.peek_token();
+    if matches!(&next.token, Token::Word(w) if w.keyword == Keyword::NULLS) {
+        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", next.token));
+        return Err(match src.char_pos(next.span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        });
     }
     if !matches!(parser.peek_token().token, Token::EOF) {
         let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with operator class parameters");
@@ -6297,11 +6454,17 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     // True when the previous significant token leaves the parenthesis in expression position
     // (`SELECT (VALUES ..)`, `1 + (VALUES ..)`, `IN (VALUES ..)`) rather than in a FROM/JOIN/AS query slot.
     let mut prev_opens_expression = false;
+    // The clause state of each parenthesis level, the outermost one first. A comma is an expression
+    // separator in a target list (`SELECT 1, (VALUES ..)`) or inside a parenthesis that holds expressions,
+    // but a list in FROM (`FROM a, (VALUES ..) v`) is a query slot.
+    let mut levels: Vec<Level> = vec![Level::default()];
     for (i, t) in toks.iter().enumerate() {
         match t.token {
             Token::LParen => {
                 let quantified = matches!(prev.as_deref(), Some("ANY" | "ALL" | "SOME"));
-                let wrap = (quantified || prev_opens_expression)
+                let in_expression = quantified || prev_opens_expression;
+                levels.push(Level { expression: in_expression, target: false });
+                let wrap = in_expression
                     && next_significant(toks, i + 1).is_some_and(|j| {
                         // VALUES is also a column name, `(values)`: a list opens with its first row.
                         bare_word(&toks[j].token).as_deref() == Some("VALUES")
@@ -6321,16 +6484,44 @@ fn values_quantified_operand(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                     out.push(TokenWithSpan::new(Token::RParen, t.span));
                 }
                 out.push(t.clone());
+                if levels.len() > 1 {
+                    levels.pop();
+                }
             }
             _ => out.push(t.clone()),
         }
-        if !matches!(t.token, Token::Whitespace(_)) {
-            prev_opens_expression = opens_expression(&t.token);
-            prev = bare_word(&t.token);
+        if matches!(t.token, Token::Whitespace(_)) {
+            continue;
         }
+        let Some(level) = levels.last_mut() else { continue };
+        if let Some(word) = bare_word(&t.token) {
+            match word.as_str() {
+                "SELECT" => level.target = true,
+                "FROM" | "WHERE" | "GROUP" | "HAVING" | "WINDOW" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "UNION"
+                | "INTERSECT" | "EXCEPT" | "INTO" | "VALUES" | "RETURNING" => level.target = false,
+                _ => {}
+            }
+        }
+        prev_opens_expression = match t.token {
+            // The parenthesis just opened holds expressions or a query, as decided above.
+            Token::LParen => level.expression,
+            Token::Comma => level.target || level.expression,
+            _ => opens_expression(&t.token),
+        };
+        prev = bare_word(&t.token);
     }
     out
 }
+
+/// What [`values_quantified_operand`] knows about one parenthesis level.
+#[derive(Default)]
+struct Level {
+    /// The parenthesis was opened where an expression is expected, so its contents are expressions.
+    expression: bool,
+    /// A target list is being written at this level (after `SELECT`, before `FROM` and the like).
+    target: bool,
+}
+
 
 /// Name of the placeholder table that [`mark_empty_select_list`] adds; [`nesting::limit`] takes it away.
 pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
@@ -6340,7 +6531,7 @@ pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
 fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
     let mut out = Vec::with_capacity(toks.len());
-    // Whether a SELECT was seen at each level of parentheses: `AS SELECT` after one is a column label.
+    // Whether a SELECT or RETURNING was seen at each level of parentheses: `AS SELECT` after one is a column label.
     let mut selects = vec![false];
     let mut first = None;
     let (mut previous, mut marked) = (None, None);
@@ -6377,6 +6568,10 @@ fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 *top = true;
             }
             marked = Some(i);
+        } else if word(Some(i)).as_deref() == Some("RETURNING") {
+            if let Some(top) = selects.last_mut() {
+                *top = true;
+            }
         } else if word(Some(i)).as_deref() == Some("ALL") && previous.is_some() && previous == marked {
             marked = Some(i);
         }
@@ -8164,6 +8359,14 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
             let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if word(j).as_deref() == Some("NO") && word(at).as_deref() != Some("INHERIT") {
+                // gram.y takes `NO` only in `NO INHERIT`: `NO DEFERRABLE` fails at the word after `NO`.
+                let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
+                    Some(written) => format!("syntax error at or near \"{written}\""),
+                    None => "syntax error at end of input".to_owned(),
+                };
+                return Err(PgError::syntax(msg, pos(at)));
+            }
             if not && word(at).as_deref() == Some("VALID") {
                 let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
                 return Err(match pos(j) {
@@ -8744,6 +8947,17 @@ fn cast_collate_as_nested(toks: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> 
 
 /// The sqlparser parse of one chunk (see [`parse_ast_chunk`]).
 pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Statement> {
+    if let Some(at) = ctas_as_after_element_list(toks) {
+        // The element form is read first, so its own errors come before the `AS` that cannot follow it.
+        let mut head = toks[..at].to_vec();
+        head.push(TokenWithSpan::new(Token::EOF, toks[at].span));
+        parse_ast_tokens(&head, src)?;
+        let near = match &toks[at].token {
+            Token::Word(w) => w.value.clone(),
+            _ => "AS".to_string(),
+        };
+        return Err(diag::syntax_error_near(&near, src.char_pos(toks[at].span.start)));
+    }
     let (toks, ctas_names) = match ctas_column_name_list(toks) {
         Some((from, to, names)) => {
             let kept: Vec<TokenWithSpan> = toks[..from].iter().chain(&toks[to + 1..]).cloned().collect();
@@ -9486,6 +9700,20 @@ mod tests {
     }
 
     #[test]
+    fn explain_refuses_a_body_that_is_not_explainable_at_its_first_word() {
+        // PG ExplainableStmt has no PREPARE or COMMIT: the error is at the word after EXPLAIN [options].
+        for (sql, word, pos) in [
+            ("explain prepare transaction 'x'", "prepare", 9),
+            ("explain commit prepared 'x'", "commit", 9),
+            ("explain analyze verbose commit", "commit", 25),
+        ] {
+            let err = parse_one(sql).expect_err(sql);
+            assert_eq!(err.message, format!("syntax error at or near \"{word}\""), "{sql}");
+            assert_eq!(err.position, Some(pos), "{sql}");
+        }
+    }
+
+    #[test]
     fn expr_text_round_trips() {
         for s in [
             "nextval('s'::regclass)",
@@ -9871,6 +10099,18 @@ mod tests {
     }
 
     #[test]
+    fn typed_element_list_takes_no_as_and_fails_at_that_as() {
+        // gram.y: `(a int)` is the table-element form, which cannot be followed by AS (oracle: at or near "as").
+        let err = parse("CREATE TABLE w (a int) AS SELECT 1").err().expect("typed list takes no AS");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        assert_eq!(err.position, Some(24));
+        let err = parse("CREATE TABLE w(a int) WITH (fillfactor=10) AS SELECT 1").err().expect("WITH does not change it");
+        assert_eq!(err.message, "syntax error at or near \"AS\"");
+        // A bare name list is still a CTAS column list.
+        assert!(parse("CREATE TABLE w (a) AS SELECT 1").is_ok());
+    }
+
+    #[test]
     fn ctas_with_column_name_list_parses_as_untyped_columns() {
         let stmt = parse("CREATE TEMP TABLE temptest (col) ON COMMIT DELETE ROWS AS SELECT 1").expect("parse");
         assert!(matches!(stmt[0].as_ast(), Some(Statement::CreateTable(ct)) if ct.columns.len() == 1 && ct.query.is_some()));
@@ -9920,6 +10160,17 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn empty_routine_signature_entry_is_a_syntax_error() {
+        // PG gram.y: `func_args` takes no empty entries; only `f()` names a routine with no arguments.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(, int) TO r"), syntax(","));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f() TO r").is_ok());
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT x int, int) TO r").is_ok());
     }
 
     #[test]
@@ -9978,6 +10229,19 @@ mod tests {
     }
 
     #[test]
+    fn a_query_at_the_bottom_of_a_deep_join_keeps_its_parentheses() {
+        let sql = format!(
+            "SELECT 1 FROM {}(SELECT a.id FROM a JOIN b USING (id)) JOIN c ON true){}",
+            "(".repeat(17),
+            " JOIN d ON true)".repeat(16)
+        );
+        let toks = Tokenizer::new(&PostgreSqlDialect {}, &sql).tokenize_with_location().expect("tokenizes");
+        let kept: String = unwrap_left_joins(toks).iter().map(|t| t.token.to_string()).collect();
+        assert!(kept.contains("(SELECT a.id FROM a JOIN b USING (id)) JOIN c"), "{kept}");
+        parse(&sql).expect("parses");
+    }
+
+    #[test]
     fn pg_lexical_forms_are_normalized() {
         let norm = |sql: &str| -> String {
             let toks = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokenizes");
@@ -10006,6 +10270,11 @@ mod tests {
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
         let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
+        // PostgreSQL 18.6: `NO` is only `NO INHERIT`; the error names the word after it.
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO DEFERRABLE").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at or near \"DEFERRABLE\""));
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at end of input"));
     }
 
     #[test]

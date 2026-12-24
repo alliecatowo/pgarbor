@@ -153,6 +153,11 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
     crate::rel_locks::lock_dropped(cx, before.snapshot(), &outcome.dropped)?;
+    let temp = before.existing_temp_namespace();
+    let was_temp = |oid| before.snapshot().relation(oid).is_some_and(|r| Some(r.namespace) == temp);
+    if outcome.dropped.iter().any(|a| a.class == pgarbor_catalog::model::ObjClass::Relation && was_temp(a.oid)) {
+        cx.txn.note_temp_drop();
+    }
     run_followups(cx, &outcome.follow_ups, None, &[])?;
     Ok(ExecResult::command(tag))
 }
@@ -181,6 +186,7 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
             // The table's lock came first, so nothing can have changed below it.
             ex.txn().lock_more(idx.oid, LockMode::AccessExclusive)?;
             delete_relation_data(&mut ex, idx.oid)?;
+            ex.txn().pending_list(idx.oid, &mut |list| *list = Default::default());
             ex.txn().note_storage_change(idx.oid, StorageChange::Emptied);
             // An empty BRIN index still knows the size of its ranges.
             if idx.method == IndexMethod::Brin && idx.valid {
@@ -210,6 +216,11 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             continue;
         }
         let name = relation_name(snap, oid)?;
+        // PG `truncate_check_rel`: a foreign child or partition cannot be emptied without its wrapper, and the
+        // statement keeps every row.
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
         // Inheritance and partition descendants are not checked (PG `ExecuteTruncate`).
         if t.named.contains(&oid) {
@@ -267,6 +278,19 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
     truncate_storage(cx, snap, &rels)?;
+    // PG `reindex_relation`, which gives every truncated table with storage new indexes, takes SHARE on it.
+    for &oid in &rels {
+        if snap.relation(oid).is_some_and(|r| matches!(r.kind, RelKind::Table)) {
+            crate::rel_locks::lock_relation(cx, oid, LockMode::Share)?;
+        }
+    }
+    // PG `ExecuteTruncateGuts` gives each truncated table and its indexes a new file (RelationSetNewRelfilenumber).
+    let mut files = Vec::new();
+    for &oid in &rels {
+        files.push(oid);
+        files.extend(snap.indexes_of(oid).iter().map(|i| i.oid));
+    }
+    crate::utility::new_filenodes(cx, files)?;
     for &oid in &rels {
         let (_, subxact) = cx.txn.writer_id();
         if let Some(stats) = cx.txn.stats() {

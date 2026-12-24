@@ -609,3 +609,45 @@ fn dump_import_recreates_types_and_views_in_dependency_order() {
     let report=json_ok(c.run(&["--json","exec",path(&dest),"-c","SELECT n, p::text, r::text FROM kept, t, late AS l(m)"]));
     assert_eq!(report["statements"][0]["rows"],json!([[1,"(b,3)","[1,2)"]]));
 }
+
+/// PostgreSQL's pg_dump writes extended statistics after the relations they describe, so a statistics object
+/// on a materialized view restores once the view exists.
+#[test]
+fn dump_import_restores_statistics_on_a_materialized_view() {
+    let c=Cli::new();c.init();
+    json_ok(c.sql("main",concat!(
+        "CREATE TABLE base(a int, b int); INSERT INTO base VALUES (1, 1), (1, 2);",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a, b FROM base WITH DATA;",
+        "CREATE STATISTICS mv_stat (ndistinct) ON a, b FROM mv;"
+    )));
+    let dump=c.dir.path().join("matview_stats.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let dest=c.dir.path().join("restored.pga");
+    ok(c.run(&["import",path(&dump),"--db",path(&dest),"--create","--single-transaction"]));
+    let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
+    assert_eq!(rows("SELECT stxname FROM pg_statistic_ext"),json!([["mv_stat"]]));
+}
+
+/// A `\.` outside a COPY block is a backslash command like any other, so restricted mode refuses it.
+#[test]
+fn restricted_mode_refuses_a_stray_copy_terminator() {
+    let c=Cli::new(); c.init();
+    let refused=c.input(&["import","-","--db",path(&c.db)],"\\restrict k\n\\.\nCREATE TABLE late();\n");
+    code(&refused,1);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("backslash commands are restricted; only \\unrestrict is allowed"));
+    sqlstate(c.sql("main","SELECT FROM late"),"42P01");
+}
+
+/// A data-only dump does not recreate tablespaces, so an unused one does not block it.
+#[test]
+fn a_data_only_dump_ignores_an_unused_tablespace() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE d(a int); INSERT INTO d VALUES (7)"));
+    // An in-place tablespace needs the setting in the same session as the statement, so a script runs both.
+    let script=c.dir.path().join("tablespace.sql");
+    std::fs::write(&script,"SET allow_in_place_tablespaces = on;\nCREATE TABLESPACE unused LOCATION '';\n").unwrap();
+    ok(c.run(&["import",path(&script),"--db",path(&c.db)]));
+    let dump=c.dir.path().join("data.sql");
+    ok(c.run(&["dump",path(&c.db),"--data-only","--output",path(&dump)]));
+    assert!(std::fs::read_to_string(&dump).unwrap().contains("7"));
+}

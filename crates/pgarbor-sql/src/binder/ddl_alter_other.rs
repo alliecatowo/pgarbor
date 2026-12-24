@@ -73,6 +73,11 @@ pub fn bind_alter_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundStatem
         return Err(diag::syntax_error_near(&qn.display(), qn.pos));
     }
     let schema_name = qn.name.clone();
+    // PG resolves the new owner before it looks the schema up, so a missing role is reported first.
+    let owner_first = match operations.as_slice() {
+        [AlterSchemaOperation::OwnerTo { owner }] => Some(owner_role(b, owner)?),
+        _ => None,
+    };
     if env.lookup_namespace(&schema_name).is_none() {
         if if_exists {
             return Ok(noop("ALTER SCHEMA", errors::schema_does_not_exist_skipping(&schema_name)));
@@ -94,8 +99,10 @@ pub fn bind_alter_schema(b: &mut Binder, stmt: &Statement) -> Result<BoundStatem
             }
             Ok(alter(AlterAction::RenameSchema { old: schema_name, new: nq.name }))
         }
-        AlterSchemaOperation::OwnerTo { owner } => {
-            let new_owner = owner_role(b, owner)?;
+        AlterSchemaOperation::OwnerTo { .. } => {
+            let Some(new_owner) = owner_first else {
+                return Err(PgError::internal("ALTER SCHEMA OWNER TO without its resolved owner"));
+            };
             Ok(alter(AlterAction::SchemaOwner { name: schema_name, new_owner }))
         }
         AlterSchemaOperation::SetDefaultCollate { .. } => Err(unsupported("ALTER SCHEMA ... SET DEFAULT COLLATE")),

@@ -74,6 +74,20 @@ use crate::plan::{
     Prop, PropValue, ScanDirection, SetOpCmd, ShownProject, TableRef, TidTest,
 };
 
+/// The index in the actuals of the first node of each sub-plan, and then of the first CTE.
+fn first_nodes(plan: &Plan) -> Vec<usize> {
+    fn nodes(node: &PlanNode) -> usize {
+        1 + node.children().into_iter().map(nodes).sum::<usize>()
+    }
+    let mut next = nodes(&plan.root);
+    let mut first = vec![next];
+    for sub in &plan.subplans {
+        next += nodes(&sub.plan);
+        first.push(next);
+    }
+    first
+}
+
 /// Actual execution statistics for `EXPLAIN ANALYZE`, provided by the executor, per plan node in
 /// pre-order (root = 0).
 // CONTRACT
@@ -520,6 +534,7 @@ fn build_and_emit(
         actual,
         want_labels: options.format == ExplainFormat::Text,
         next_index: 0,
+        first_nodes: actual.map(|_| first_nodes(plan)).unwrap_or_default(),
         hidden: None,
         aware: Vec::new(),
         printed: vec![false; plan.subplans.len()],
@@ -649,6 +664,8 @@ struct Builder<'a> {
     want_labels: bool,
     /// Index of the next node in the actuals: pre-order over the main tree, each sub-plan and each CTE.
     next_index: usize,
+    /// Where each sub-plan starts in the actuals (`first_nodes`); empty without them.
+    first_nodes: Vec<usize>,
     /// The nodes right above the next one that are not shown.
     hidden: Option<Hidden>,
     /// The nodes the participants of a `Gather` shown above them share the work of.
@@ -750,12 +767,9 @@ impl<'a> Builder<'a> {
         block.map(Some)
     }
 
-    /// Index in the actuals of the first node of sub-plan `id`.
+    /// Index in the actuals of the first node of sub-plan `id`; one past the last sub-plan for the CTEs.
     fn first_node(&self, id: usize) -> usize {
-        fn nodes(node: &PlanNode) -> usize {
-            1 + node.children().into_iter().map(nodes).sum::<usize>()
-        }
-        nodes(&self.plan.root) + self.plan.subplans.iter().take(id).map(|s| nodes(&s.plan)).sum::<usize>()
+        self.first_nodes.get(id).copied().unwrap_or(0)
     }
 
     /// The actuals of the node that comes next in their order.

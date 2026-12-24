@@ -155,6 +155,11 @@ pub(super) fn lookup_routine(
 /// Bind `ALTER FUNCTION | PROCEDURE | ROUTINE`. The completion tag follows the written keyword.
 pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<BoundStatement> {
     let name = b.qual(&ar.name)?;
+    // PG resolves the new owner before it looks the routine up, so a missing role is reported first.
+    let owner_first = match &ar.action {
+        AlterRoutineAction::OwnerTo(role) => Some(ident_role(b, role)?),
+        _ => None,
+    };
     let func = lookup_routine(b, ar.kind, &name, ar.args.as_deref())?.oid;
     if matches!(ar.action, AlterRoutineAction::Options(_) | AlterRoutineAction::DependsOnExtension { .. }) {
         let written = Written { word: Some(kind_word(ar.kind)), name: &name.display() };
@@ -165,8 +170,10 @@ pub fn bind_alter_routine(b: &mut Binder<'_>, ar: &AlterRoutine) -> Result<Bound
         AlterRoutineAction::RenameTo(new_name) => {
             AlterAction::RenameFunction { func: user_routine(b, func)?, new_name: b.ident(new_name) }
         }
-        AlterRoutineAction::OwnerTo(role) => {
-            let new_owner = ident_role(b, role)?;
+        AlterRoutineAction::OwnerTo(_) => {
+            let Some(new_owner) = owner_first else {
+                return Err(PgError::internal("ALTER ROUTINE OWNER TO without its resolved owner"));
+            };
             AlterAction::FunctionOwner { func: user_routine(b, func)?, new_owner }
         }
         AlterRoutineAction::SetSchema(schema) => {

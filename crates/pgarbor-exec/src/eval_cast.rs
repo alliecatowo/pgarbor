@@ -401,7 +401,8 @@ pub fn eval_subscript(ex: &mut Executor, s: &SubscriptExpr, result_type: TypeId,
             let key = item.lower.as_ref().ok_or_else(|| PgError::internal("jsonb subscript without a key"))?;
             keys.push(eval(ex, key, row)?);
         }
-        return pgarbor_types::json::ops::jsonb_subscript(j, &keys);
+        let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+        return pgarbor_types::json::ops::jsonb_subscript(encoding, j, &keys);
     }
     // Every subscript is evaluated, even after one that is NULL.
     let mut subs: Vec<Option<Subscript>> = Vec::with_capacity(s.subscripts.len());
@@ -541,7 +542,8 @@ fn assign_jsonb(ex: &mut Executor, s: &SubscriptAssignExpr, container: Datum, ro
         other => return Err(type_mismatch("jsonb", other)),
     };
     let first_is_integer = s.subscripts.first().and_then(|i| i.lower.as_ref()).is_some_and(|e| e.ty == TypeId::INT4);
-    Ok(Datum::Jsonb(jsonb_set_element(container, &path, first_is_integer, &value)?))
+    let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
+    Ok(Datum::Jsonb(jsonb_set_element(encoding, container, &path, first_is_integer, &value)?))
 }
 
 /// Component-wise update of a fixed-length geometric value (see [`eval_subscript_assign`]).

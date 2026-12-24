@@ -83,6 +83,7 @@ pub struct Portal {
     /// The statement's cursor command, when it is one.
     pub(crate) cursor: Option<Rc<SimpleStatement>>,
     pub statement: Option<BoundStatement>,
+    pub(crate) views: Vec<pgarbor_common::Oid>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
     pub result_formats: Vec<FormatCode>,
@@ -312,6 +313,7 @@ impl Session {
             text: ps.text.clone(),
             cursor: ps.cursor.clone(),
             statement: ps.bound.clone(),
+            views: ps.views.clone(),
             plan,
             params,
             result_formats,
@@ -497,6 +499,8 @@ impl Session {
     ) -> Result<PlanStream> {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
+        // Bind took no lock that lasts: each execution holds the views to the end of the transaction.
+        self.lock_views(&portal.views)?;
         let env = self.refresh_env()?;
         self.replan_portal(portal, &env)?;
         let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
@@ -568,6 +572,11 @@ impl Session {
         let on_row = self.portals.get(name).is_some_and(|p| {
             matches!(p.state, PortalState::Streaming(_) | PortalState::Buffered { .. })
         });
+        // PG PerformPortalFetch: a zero-count MOVE (no destination) moves nothing and reports whether
+        // the portal is on a row, so it never scans backward even without SCROLL.
+        if moving && matches!(direction, Direction::Scan(0) | Direction::Relative(0)) {
+            return Ok(StatementResult::Command { tag: format!("MOVE {}", u8::from(on_row)) });
+        }
         // Rows to step over, then rows to return (`None`: all of them).
         let (skip, take) = match direction {
             Direction::Scan(0) | Direction::Relative(0) if !on_row => (0, Some(0)),
@@ -898,7 +907,7 @@ impl PortalStore {
 impl Session {
     /// Run `f` for a cursor whose rows are read only now, under the limits of a statement of its own.
     fn read_on<R>(&mut self, f: impl FnOnce(&mut pgarbor_exec::ExecContext) -> Result<R>) -> Result<R> {
-        let limits = crate::guc_derive::wait_limits(&self.guc, std::time::Instant::now())?;
+        let limits = crate::guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         let run = self.read_within(limits, f);
         self.handle.shared().interrupts.end_statement();

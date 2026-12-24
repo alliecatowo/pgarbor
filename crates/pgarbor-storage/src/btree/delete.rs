@@ -1,7 +1,7 @@
 //! Copy-on-write delete with rebalancing (STORE-08). Lease STO-09 (sonnet).
 use crate::btree::node::{
     decode_node, node_capacity, underflow_threshold, write_node, InternalEntry, InternalNode, LeafEntry, LeafNode,
-    InternalView, LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
+    InternalView, LeafValue, LeafValueRef, LeafView, Node, leaf_splice, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
 };
 use crate::btree::overflow::release_overflow;
 use crate::format::consts::PageKind;
@@ -53,27 +53,37 @@ pub struct RangeDeleteResult {
 /// Errors: structural corruption → XX001 (checks as in `read::get`).
 /// Example: tree {a,b,c}; delete(b"b") → existed; get(b"b") == None; delete(b"zz") → !existed.
 pub fn delete(sink: &mut dyn PageSink, root: PageId, key: &[u8]) -> Result<DeleteResult> {
-    if root.is_none() {
-        return Ok(DeleteResult { root, existed: false });
+    let (root, removed) = delete_sorted(sink, root, &[key])?;
+    Ok(DeleteResult { root, existed: removed > 0 })
+}
+
+/// Delete strictly ascending `keys`, returning the new root and how many of them existed. One
+/// descent takes every key that falls in the same leaf, so each leaf is changed, and rebalanced,
+/// once for all of them.
+pub(crate) fn delete_sorted(sink: &mut dyn PageSink, mut root: PageId, keys: &[&[u8]]) -> Result<(PageId, u64)> {
+    let (mut done, mut removed) = (0, 0u64);
+    while done < keys.len() && !root.is_none() {
+        let mut tally = Tally { consumed: 0, removed: 0 };
+        let out = del_rec(sink, root, &keys[done..], None, None, 0, &mut tally)?;
+        // Every descent consumes at least the key it followed.
+        done += tally.consumed.max(1);
+        removed += tally.removed;
+        root = match out {
+            None => root,
+            Some(Deleted::Written(id)) => id,
+            Some(Deleted::Rewrite(Node::Leaf(l))) if l.entries.is_empty() => {
+                sink.release_page(root)?;
+                PageId::NONE
+            }
+            Some(Deleted::Rewrite(Node::Internal(n))) if n.entries.is_empty() => {
+                // The only remaining child was already written by the rebalance step.
+                sink.release_page(root)?;
+                n.first_child
+            }
+            Some(Deleted::Rewrite(node)) => write_node(sink, root, &node)?,
+        };
     }
-    let out = match del_rec(sink, root, key, None, 0)? {
-        None => return Ok(DeleteResult { root, existed: false }),
-        Some(None) => return Ok(DeleteResult { root, existed: true }),
-        Some(Some(node)) => node,
-    };
-    let new_root = match out {
-        Node::Leaf(l) if l.entries.is_empty() => {
-            sink.release_page(root)?;
-            PageId::NONE
-        }
-        Node::Internal(n) if n.entries.is_empty() => {
-            // The only remaining child was already written by the rebalance step.
-            sink.release_page(root)?;
-            n.first_child
-        }
-        node => write_node(sink, root, &node)?,
-    };
-    Ok(DeleteResult { root: new_root, existed: true })
+    Ok((root, removed))
 }
 
 // CONTRACT
@@ -116,16 +126,28 @@ pub fn delete_range(
             Some(k) => k.clone(),
             None => break,
         };
-        for k in &keys {
-            let r = delete(sink, root, k)?;
-            root = r.root;
-            if r.existed {
-                deleted += 1;
-            }
-        }
+        let batch: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
+        let (next, removed) = delete_sorted(sink, root, &batch)?;
+        root = next;
+        deleted += removed;
         cursor = Bound::Excluded(last);
     }
     Ok(RangeDeleteResult { root, deleted })
+}
+
+/// What deleting from one subtree left to do in its parent.
+enum Deleted {
+    /// The subtree's node is written, under this id.
+    Written(PageId),
+    /// The node is changed and not written yet: the parent writes or rebalances it.
+    Rewrite(Node),
+}
+
+/// How far one descent got through the keys it was given.
+struct Tally {
+    /// Leading keys that belong to the leaf reached, present or not.
+    consumed: usize,
+    removed: u64,
 }
 
 /// Maximum descent depth before declaring a cycle (same bound as `read::get`).
@@ -149,10 +171,13 @@ fn is_underflow(n: &Node, ps: u32) -> bool {
 fn del_rec(
     sink: &mut dyn PageSink,
     page: PageId,
-    key: &[u8],
+    keys: &[&[u8]],
+    limit: Option<&[u8]>,
     expect_level: Option<u16>,
     depth: usize,
-) -> Result<Option<Option<Node>>> {
+    tally: &mut Tally,
+) -> Result<Option<Deleted>> {
+    let Some(&key) = keys.first() else { return Ok(None) };
     if depth > MAX_DEPTH {
         return Err(error::invalid_page(page, "b-tree too deep, possible cycle"));
     }
@@ -161,37 +186,84 @@ fn del_rec(
         _ => Ok(()),
     };
     let pg = sink.read_page(page)?;
+    let thr = underflow_threshold(sink.page_size());
     if pg.kind != PageKind::Internal {
+        // The keys below `limit`, the separator above this leaf, are all its own.
+        let own = keys.partition_point(|k| limit.is_none_or(|l| *k < l)).max(1);
+        tally.consumed = own;
+        if own == 1 && pg.kind == PageKind::Leaf && expect_level.is_none_or(|e| e == 0) {
+            let view = LeafView::parse(pg.id, &pg.payload)?;
+            let Ok(i) = view.search(key) else { return Ok(None) };
+            let cap = node_capacity(sink.page_size());
+            // A leaf that stays full enough is changed on the page bytes.
+            if let Some(payload) = leaf_splice(&pg.payload, view.spans(), i, true, None, cap)
+                && view.len() > 1
+                && payload.len() >= thr
+            {
+                if let LeafValueRef::Overflow { first, len } = view.value(i) {
+                    release_overflow(sink, first, len)?;
+                }
+                drop(pg);
+                tally.removed = 1;
+                return Ok(Some(Deleted::Written(sink.cow_write(page, PageKind::Leaf, payload)?)));
+            }
+        }
         let mut node = decode_node(&pg)?;
         check_level(node_level(&node))?;
         let Node::Leaf(l) = &mut node else { return Err(error::invalid_page(page, "expected a b-tree leaf")) };
-        let Ok(i) = l.search(key) else { return Ok(None) };
-        let e = l.entries.remove(i);
-        if let LeafValue::Overflow { first, len } = e.value {
-            release_overflow(sink, first, len)?;
+        let mut wanted = keys[..own].iter().peekable();
+        let mut gone: Vec<LeafValue> = Vec::new();
+        let mut kept = Vec::with_capacity(l.entries.len());
+        for e in std::mem::take(&mut l.entries) {
+            while wanted.next_if(|k| **k < e.key.as_slice()).is_some() {}
+            if wanted.next_if(|k| **k == e.key.as_slice()).is_some() {
+                gone.push(e.value);
+            } else {
+                kept.push(e);
+            }
         }
-        return Ok(Some(Some(node)));
+        if gone.is_empty() {
+            return Ok(None);
+        }
+        l.entries = kept;
+        tally.removed = gone.len() as u64;
+        for value in gone {
+            if let LeafValue::Overflow { first, len } = value {
+                release_overflow(sink, first, len)?;
+            }
+        }
+        return Ok(Some(Deleted::Rewrite(node)));
     }
     // Most deletes leave the internal nodes as they are, so they are searched in place and only
-    // decoded (every separator copied) when a child changes.
+    // decoded (every separator copied) when one of them underflows or must be rebalanced.
     let view = InternalView::parse(pg.id, &pg.payload)?;
     check_level(view.level())?;
     let i = view.child_index(key);
     let cp = view.child(i);
     let child_level = view.level().checked_sub(1).ok_or_else(|| error::invalid_page(page, "internal node with level 0"))?;
-    let Some(out) = del_rec(sink, cp, key, Some(child_level), depth + 1)? else { return Ok(None) };
-    let Some(child) = out else { return Ok(Some(None)) };
-    let underflow = is_underflow(&child, sink.page_size());
-    let written = if underflow { None } else { Some(write_node(sink, cp, &child)?) };
+    let below = if i < view.len() { Some(view.key(i)) } else { limit };
+    let Some(out) = del_rec(sink, cp, keys, below, Some(child_level), depth + 1, tally)? else { return Ok(None) };
+    let (written, child) = match out {
+        Deleted::Written(id) => (Some(id), None),
+        Deleted::Rewrite(child) if is_underflow(&child, sink.page_size()) => (None, Some(child)),
+        Deleted::Rewrite(child) => (Some(write_node(sink, cp, &child)?), None),
+    };
     if written == Some(cp) {
-        return Ok(Some(None));
+        return Ok(Some(Deleted::Written(page)));
+    }
+    if let Some(nid) = written
+        && pg.payload.len() >= thr
+    {
+        let payload = view.with_child(i, nid);
+        return Ok(Some(Deleted::Written(sink.cow_write(page, PageKind::Internal, payload)?)));
     }
     let mut n = view.to_owned_node();
-    match written {
-        Some(nid) => n.set_child(i, nid),
-        None => rebalance(sink, &mut n, i, cp, child)?,
+    match (written, child) {
+        (Some(nid), _) => n.set_child(i, nid),
+        (None, Some(child)) => rebalance(sink, &mut n, i, cp, child)?,
+        (None, None) => return Err(PgError::internal("b-tree delete: child neither written nor returned")),
     }
-    Ok(Some(Some(Node::Internal(n))))
+    Ok(Some(Deleted::Rewrite(Node::Internal(n))))
 }
 
 /// Pick the split index. Entries have encoded sizes `sizes`; `skip` is 0 for leaves (the entry at
@@ -492,6 +564,29 @@ mod tests {
         for (k, v) in model.iter().step_by(7) {
             assert_eq!(get(sink, root, k).unwrap().as_deref(), Some(v.as_slice()));
         }
+    }
+
+    #[test]
+    fn deleting_sorted_keys_takes_each_leaf_once() {
+        let mut s = MemSink::new();
+        let mut root = PageId::NONE;
+        let key = |i: u32| format!("k{i:06}").into_bytes();
+        for i in 0..20_000u32 {
+            let value = if i % 997 == 0 { vec![7u8; 20_000] } else { i.to_le_bytes().to_vec() };
+            root = put(&mut s, root, &key(i), &value).unwrap().root;
+        }
+        s.commit();
+        // Every other key, some absent ones, and one long run that empties whole leaves.
+        let gone: Vec<Vec<u8>> = (0..25_000u32).filter(|i| i % 2 == 0 || (3_000..15_000).contains(i)).map(key).collect();
+        let keys: Vec<&[u8]> = gone.iter().map(Vec::as_slice).collect();
+        let (root, removed) = delete_sorted(&mut s, root, &keys).unwrap();
+        let left: Vec<Vec<u8>> = (0..20_000u32).filter(|i| i % 2 == 1 && !(3_000..15_000).contains(i)).map(key).collect();
+        assert_eq!(removed, 20_000 - left.len() as u64);
+        let found: Vec<Vec<u8>> =
+            RangeIter::new(&s, root, Bound::Unbounded, Bound::Unbounded).unwrap().map(|p| p.unwrap().0).collect();
+        assert_eq!(found, left);
+        let keys: Vec<&[u8]> = left.iter().map(Vec::as_slice).collect();
+        assert_eq!(delete_sorted(&mut s, root, &keys).unwrap(), (PageId::NONE, left.len() as u64));
     }
 
     #[test]

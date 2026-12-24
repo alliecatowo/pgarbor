@@ -5,6 +5,7 @@ use pgarbor_catalog::model::{acl_mode, ArgMode, FuncKind, FuncVolatility, Functi
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, Volatility};
 use pgarbor_types::cast::CastStep;
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{oids, TypeId};
 
 use super::coerce;
@@ -16,7 +17,7 @@ use super::scope::shift_levels;
 use crate::ir::{
     BoundExpr, BoundQuery, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
 };
-use crate::parser::{parse, parse_routine_body};
+use crate::parser::{parse_in, parse_routine_body_in};
 use crate::source::SourceMap;
 
 pub(super) const LANG_SQL: Oid = 14;
@@ -133,8 +134,8 @@ fn analyze_body(b: &mut Binder, f: &Function, call: &FuncCallExpr, purpose: Purp
 /// The body of `f` if it is one statement, with the argument types of `call`.
 fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Result<Option<BoundStatement>> {
     let statements = match &f.sql_body {
-        Some(body) => parse_routine_body(&body.sql)?,
-        None => parse(&f.body)?,
+        Some(body) => parse_routine_body_in(TypeEnv::database_text(b.env).encoding, &body.sql)?,
+        None => parse_in(TypeEnv::database_text(b.env).encoding, &f.body)?,
     };
     let [statement] = statements.as_slice() else { return Ok(None) };
     if !is_analyzed(&statement.parsed) {
@@ -151,7 +152,9 @@ fn analyze_statement(b: &mut Binder, f: &Function, call: &FuncCallExpr) -> Resul
         (env.enter_stored(&body.sql, &body.depends_on), env.enter_stored_casts(body))
     });
     // PG gives a call whose arguments conflict no collation: its parameters have that of their type.
-    let collation = if call.input_collation == oids::INDETERMINATE_COLLATION { 0 } else { call.input_collation };
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let none = f.sql_body.is_some() || call.input_collation == oids::INDETERMINATE_COLLATION;
+    let collation = if none { 0 } else { call.input_collation };
     bind_called_statement(b, &actual, statement, false, collation).map(Some)
 }
 
@@ -215,8 +218,10 @@ pub fn inlined_body(
     let mut b = Binder::new(ctx, &source);
     let Some(value) = body_value(&mut b, f, call, purpose)? else { return Ok(None) };
     // PG `check_sql_fn_retval`: a result that is still a pseudo-type (`anyarray` when the argument is `anyarray`)
-    // is not a value a SQL function can return. `void` is: a body that returns it stands in for the call.
-    if result.oid != oids::VOID && pgarbor_types::TypeEnv::type_info(b.env, result.oid).is_some_and(|t| t.is_pseudo()) {
+    // is not a value a SQL function can return. `void` and `record` are pseudo-types it does accept.
+    if ![oids::VOID, oids::RECORD].contains(&result.oid)
+        && pgarbor_types::TypeEnv::type_info(b.env, result.oid).is_some_and(|t| t.is_pseudo())
+    {
         let name = pgarbor_types::names::display_name(b.env, result.oid);
         let e = PgError::new(SqlState(*b"42P13"), format!("return type {name} is not supported for SQL functions"));
         return Err(body_error(e, f, purpose));

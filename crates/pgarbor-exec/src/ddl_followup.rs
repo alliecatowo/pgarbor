@@ -57,6 +57,9 @@ use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
 
+/// PG `AT_REWRITE_ACCESS_METHOD`.
+const REWRITE_ACCESS_METHOD: i32 = 8;
+
 /// How a column of a rewritten table obtains its new value (module docs).
 // CONTRACT
 #[derive(Clone, Debug)]
@@ -70,6 +73,24 @@ pub enum ColumnRewrite {
     FromDefault { attnum: i16 },
     /// STORED generated column added/changed: evaluate its generation expression.
     Generated { attnum: i16 },
+}
+
+/// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
+/// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both. A rewrite that
+/// changes no column is AT_REWRITE_ALTER_PERSISTENCE (1).
+fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
+    if rewrites.is_empty() {
+        return 1;
+    }
+    let reason = rewrites.iter().fold(0, |reason, r| {
+        reason
+            | match r {
+                ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. } => 2,
+                ColumnRewrite::Using { .. } => 4,
+                ColumnRewrite::OldRows(_) => 0,
+            }
+    });
+    if reason == 0 { 4 } else { reason }
 }
 
 /// Execute `follow_ups` in order (module docs). `rewrites` applies to every `RewriteTable` among them
@@ -98,9 +119,45 @@ pub(crate) fn run_followups_by_table(
     let mut scanned: Vec<Oid> = follow_ups.iter().filter_map(scanned_table).collect();
     scanned.sort_unstable();
     scanned.dedup();
-    if !scanned.is_empty() {
-        cx.txn.ensure_rewrite_snapshot(&scanned)?;
+    // Composite values are changed in place: the latest rows would then show as this transaction's own.
+    let changed_in_place: Vec<Oid> = (follow_ups.iter())
+        .filter_map(|f| match f {
+            FollowUp::ConformComposite { table, .. } => Some(*table),
+            _ => None,
+        })
+        .collect();
+    if !changed_in_place.is_empty() {
+        cx.txn.ensure_rewrite_snapshot(&changed_in_place)?;
     }
+    with_table_rows(cx, &scanned, |cx| run_followups_on_rows(cx, follow_ups, rewrites))
+}
+
+/// Run `work`, which reads all rows of `tables` and of their partitions and children.
+pub(crate) fn with_table_rows<T>(
+    cx: &mut ExecContext,
+    tables: &[Oid],
+    work: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let snap = cx.se.env.snapshot();
+    let mut all: Vec<Oid> = tables.iter().flat_map(|t| snap.inheritance_tree(*t)).chain(tables.iter().copied()).collect();
+    all.sort_unstable();
+    all.dedup();
+    let prior = match all.is_empty() {
+        true => None,
+        false => cx.txn.begin_table_read(&all)?,
+    };
+    let result = work(cx);
+    if let Some(prior) = prior {
+        cx.txn.end_latest_read(prior);
+    }
+    result
+}
+
+fn run_followups_on_rows(
+    cx: &mut ExecContext,
+    follow_ups: &[FollowUp],
+    rewrites: &[(Oid, ColumnRewrite)],
+) -> Result<()> {
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -111,15 +168,24 @@ pub(crate) fn run_followups_by_table(
     for fu in follow_ups.iter().filter(creates) {
         with_executor(&mut *cx, |ex| run_one(ex, fu))?;
     }
-    for fu in follow_ups.iter().filter(|f| !creates(f)) {
+    // PG `ATRewriteTables` passes over a relation without storage: a foreign child or partition is neither
+    // rewritten nor scanned.
+    let foreign = |f: &&FollowUp| {
+        scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
+    };
+    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
                 ctas::populate_matview(&mut *cx, *relation)?;
             }
-            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are.
+            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are. A table that is
+            // rewritten as well gets one event, with the reasons together.
             FollowUp::RewriteAccessMethod { table } => {
-                crate::event_trigger::table_rewrite(&mut *cx, *table, 8)?;
+                if !follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table)) {
+                    crate::event_trigger::table_rewrite(&mut *cx, *table, REWRITE_ACCESS_METHOD)?;
+                }
             }
             FollowUp::RewriteTable { table } => {
                 if rewritten.contains(table) {
@@ -128,10 +194,11 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                // PG's AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
-                // else AT_REWRITE_COLUMN_REWRITE (4): the only other rewrites planned here change a type.
-                let defaults = rw.iter().any(|r| matches!(r, ColumnRewrite::FromDefault { .. } | ColumnRewrite::Generated { .. }));
-                crate::event_trigger::table_rewrite(&mut *cx, *table, if defaults { 2 } else { 4 })?;
+                let mut reason = rewrite_reason(&rw);
+                if follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteAccessMethod { table: t } if t == table)) {
+                    reason |= REWRITE_ACCESS_METHOD;
+                }
+                crate::event_trigger::table_rewrite(&mut *cx, *table, reason)?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;

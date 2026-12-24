@@ -317,8 +317,10 @@ fn make_names(rt: &[RangeEntry], alias: impl Fn(&RangeEntry) -> String, enclosin
     out
 }
 
-/// Column names of a range-table entry by attnum (dropped columns become empty strings).
-fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<String> {
+/// Column names of a range-table entry by attnum (dropped columns become empty strings). A column that a
+/// `USING` join of the level shows (`shown`) keeps the name the join was written with, as PG `set_using_names`
+/// does; the others follow the relation's current names.
+fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry, shown: &[bool]) -> Vec<String> {
     let relation = match &entry.kind {
         RangeKind::Relation { oid, .. } => env.snapshot().relation(*oid),
         _ => None,
@@ -330,11 +332,57 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
         .map(|(i, c)| {
             if c.dropped {
                 String::new()
+            } else if shown.get(i).copied().unwrap_or(false) {
+                c.name.clone()
             } else {
                 relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
             }
         })
         .collect()
+}
+
+/// Per range-table entry and attnum: whether a `USING` join of this FROM list names the column (PG
+/// `set_using_names`: the inputs of the join show the merged column under the name written in the `USING` list).
+fn using_shown(from: &[FromItem], rt: &[RangeEntry]) -> Vec<Vec<bool>> {
+    let mut shown: Vec<Vec<bool>> = rt.iter().map(|e| vec![false; e.columns.len()]).collect();
+    for item in from {
+        mark_using(item, rt, &mut shown);
+    }
+    shown
+}
+
+fn mark_using(item: &FromItem, rt: &[RangeEntry], shown: &mut [Vec<bool>]) {
+    let FromItem::Join(join) = item else { return };
+    mark_using(&join.left, rt, shown);
+    mark_using(&join.right, rt, shown);
+    if join.using.is_empty() {
+        return;
+    }
+    for side in [&join.left, &join.right] {
+        let mut leaves = Vec::new();
+        collect_range_leaves(side, &mut leaves);
+        for idx in leaves {
+            let Some(i) = (idx as usize).checked_sub(1) else { continue };
+            let (Some(entry), Some(marks)) = (rt.get(i), shown.get_mut(i)) else { continue };
+            for (j, col) in entry.columns.iter().enumerate() {
+                if !col.dropped && join.using.iter().any(|(name, _)| *name == col.name) {
+                    if let Some(m) = marks.get_mut(j) {
+                        *m = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_range_leaves(item: &FromItem, out: &mut Vec<u32>) {
+    match item {
+        FromItem::Range(idx) => out.push(*idx),
+        FromItem::Join(j) => {
+            collect_range_leaves(&j.left, out);
+            collect_range_leaves(&j.right, out);
+        }
+    }
 }
 
 /// Plain set operation without ORDER BY / LIMIT / OFFSET / locking / WITH: PG `SetOperationStmt`.
@@ -751,7 +799,12 @@ impl<'e> Printer<'e> {
             QueryBody::SetOp(_) => 2,
         };
         let names = make_names(rt, |e| entry_alias(self.env, e), enclosing);
-        let cols: Vec<Vec<String>> = rt.iter().map(|e| entry_cols(self.env, e)).collect();
+        let shown = match &q.body {
+            QueryBody::Select(sel) => using_shown(&sel.from, rt),
+            _ => Vec::new(),
+        };
+        let cols: Vec<Vec<String>> =
+            rt.iter().enumerate().map(|(i, e)| entry_cols(self.env, e, shown.get(i).map_or(&[][..], |s| &s[..]))).collect();
         let scope = ScopeNamer {
             outer,
             names,
@@ -1186,8 +1239,34 @@ impl<'e> Printer<'e> {
                     quote_identifier(&now)?
                 };
                 self.buf.push_str(&rel);
-                if refname != current_name(self.env, *oid, name) {
+                // PG `get_rte_alias`: a relation whose columns show other names than it has now needs the
+                // column alias list, which keeps those names for the references above it.
+                let shown_names = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                let relation = self.env.snapshot().relation(*oid);
+                // The list follows the relation's columns as they are now (PG `set_relation_column_names`): a
+                // column shows the name the query has for it, one added since its own, made distinct from
+                // those before it.
+                let renamed: Option<Vec<String>> = relation.and_then(|r| {
+                    let mut list: Vec<String> = Vec::new();
+                    let mut differs = false;
+                    for (j, column) in r.columns.iter().enumerate().filter(|(_, c)| !c.dropped) {
+                        let wanted = shown_names.get(j).cloned().unwrap_or_else(|| column.name.to_string());
+                        let mut shown = wanted.clone();
+                        let mut n = 0u32;
+                        while list.contains(&shown) {
+                            n += 1;
+                            shown = format!("{wanted}_{n}");
+                        }
+                        differs |= column.name != *shown;
+                        list.push(shown);
+                    }
+                    differs.then_some(list)
+                });
+                if refname != current_name(self.env, *oid, name) || renamed.is_some() {
                     self.push_alias(&refname)?;
+                }
+                if let Some(cols) = &renamed {
+                    self.push_col_list(cols)?;
                 }
                 if let Some(s) = sample {
                     let percent = self.expr(scope, &s.percent)?;
@@ -1536,6 +1615,8 @@ impl<'e> Printer<'e> {
                 }
                 let text = match sel {
                     Some(s) => self.order_ref_text(s, scope, k.target_idx, result_names)?,
+                    // A VALUES list sorts by its own column, which has the name `columnN` (PG `*VALUES*` RTE).
+                    None if matches!(q.body, QueryBody::Values(_)) => format!("column{}", k.target_idx + 1),
                     None => (k.target_idx + 1).to_string(),
                 };
                 self.buf.push_str(&text);
@@ -2097,6 +2178,11 @@ fn collect_query<'q>(
     let pushed = match &q.body {
         QueryBody::Select(s) => {
             stack.push(&s.range_table[..]);
+            true
+        }
+        // A VALUES query is a level of its own (PG's `*VALUES*` query), with no range table to read.
+        QueryBody::Values(_) => {
+            stack.push(&[]);
             true
         }
         _ => false,
@@ -2806,5 +2892,24 @@ mod tests {
             " WITH q AS (\n         SELECT 1 AS a\n        )\n SELECT a\n   FROM q;"
         );
         Ok(())
+    }
+
+    /// PG `set_using_names`: the input columns a USING join names keep the names it was written with;
+    /// columns that no USING list names are not marked.
+    #[test]
+    fn using_join_marks_only_the_named_input_columns() {
+        let left = rel_entry(16400, "a", &["k2", "x"]);
+        let right = rel_entry(16401, "b", &["k", "y"]);
+        let rt = vec![left, right];
+        let join = JoinItem {
+            kind: JoinKind::Inner,
+            left: FromItem::Range(1),
+            right: FromItem::Range(2),
+            quals: None,
+            using: vec![("k".to_string(), BoundExpr::new(ExprKind::Const(Datum::Null), TypeId::TEXT))],
+            using_alias: None,
+        };
+        let shown = using_shown(&[FromItem::Join(Box::new(join))], &rt);
+        assert_eq!(shown, vec![vec![false, false], vec![true, false]]);
     }
 }

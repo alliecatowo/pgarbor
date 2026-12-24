@@ -313,10 +313,11 @@ impl CatalogEnv {
             }
         }
         let key = format!("{template} {options:?}");
+        let ctype = TypeEnv::database_text(self).ctype;
         if let Some(found) = CACHE.lock().ok().and_then(|cache| cache.as_ref()?.get(&key).cloned()) {
             return Ok(found);
         }
-        let built = Arc::new(Dictionary::build(kind, options, &|name| {
+        let built = Arc::new(Dictionary::build(ctype, kind, options, &|name| {
             let dict = self.resolve_ts_dict(&qualified_name(name)?)?;
             let kind = self.ts_template_kind(dict.template)?;
             if kind == Template::Thesaurus {
@@ -326,7 +327,7 @@ impl CatalogEnv {
                 Some(text) => tslex::deserialize_options(text)?,
                 None => Vec::new(),
             };
-            Dictionary::build(kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
+            Dictionary::build(ctype, kind, &options, &|_| Err(PgError::internal("unexpected subdictionary")))
         })?);
         if kind != Template::Thesaurus {
             if let Ok(mut cache) = CACHE.lock() {

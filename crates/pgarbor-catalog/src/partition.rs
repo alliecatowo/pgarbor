@@ -79,7 +79,8 @@ pub enum ResolvedBound {
     Hash { modulus: u32, remainder: u32 },
 }
 
-fn io_config() -> IoConfig {
+/// The settings the stored bound values are read and written with.
+pub fn io_config() -> IoConfig {
     IoConfig::default()
 }
 
@@ -193,42 +194,66 @@ impl PartitionBound {
 
     /// Text of the bound as PostgreSQL prints it for a session: every value is converted to
     /// its key type's datum and printed again with the session's output settings (DateStyle,
-    /// ...), because PostgreSQL keeps the datum and not the text it was written with.
-    pub fn to_sql_in(&self, env: &dyn TypeEnv, key_types: &[TypeId], out: &IoConfig) -> Result<String> {
+    /// ...), because PostgreSQL keeps the datum and not the text it was written with. A value
+    /// that its type no longer reads (a `regclass` of a dropped table) keeps the stored text:
+    /// a scan of `pg_class` must not fail on it.
+    pub fn to_sql_in(&self, env: &dyn TypeEnv, key_types: &[TypeId], out: &IoConfig) -> String {
         let ty = |i: usize| key_types.get(i).copied().unwrap_or(TypeId::TEXT);
-        let shown = |i: usize, s: &str| -> Result<String> {
+        let shown = |i: usize, s: &str| -> String {
             let cfg = io_config();
-            let datum = io::input(&IoCtx::new(env, &cfg), ty(i), s)?;
-            let text = io::output(&IoCtx::new(env, out), ty(i), &datum)?;
-            Ok(value_sql(ty(i), &text))
+            let text = io::input(&IoCtx::new(env, &cfg), ty(i), s)
+                .and_then(|datum| io::output(&IoCtx::new(env, out), ty(i), &datum));
+            value_sql(ty(i), text.as_deref().unwrap_or(s))
         };
-        Ok(match self {
+        match self {
             PartitionBound::List(vals) => {
-                let mut items = Vec::with_capacity(vals.len());
-                for v in vals {
-                    items.push(match v {
-                        None => "NULL".to_string(),
-                        Some(s) => shown(0, s)?,
-                    });
-                }
+                let items: Vec<String> = vals.iter().map(|v| v.as_ref().map_or_else(|| "NULL".to_string(), |s| shown(0, s))).collect();
                 format!("FOR VALUES IN ({})", items.join(", "))
             }
             PartitionBound::Range { lower, upper } => {
-                let fmt = |vals: &[RangeValue]| -> Result<String> {
-                    let mut items = Vec::with_capacity(vals.len());
-                    for (i, v) in vals.iter().enumerate() {
-                        items.push(match v {
+                let fmt = |vals: &[RangeValue]| -> String {
+                    let items: Vec<String> = vals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
                             RangeValue::MinValue => "MINVALUE".to_string(),
                             RangeValue::MaxValue => "MAXVALUE".to_string(),
-                            RangeValue::Value(s) => shown(i, s)?,
-                        });
-                    }
-                    Ok(items.join(", "))
+                            RangeValue::Value(s) => shown(i, s),
+                        })
+                        .collect();
+                    items.join(", ")
                 };
-                format!("FOR VALUES FROM ({}) TO ({})", fmt(lower)?, fmt(upper)?)
+                format!("FOR VALUES FROM ({}) TO ({})", fmt(lower), fmt(upper))
             }
             PartitionBound::Default | PartitionBound::Hash { .. } => self.to_sql(key_types),
-        })
+        }
+    }
+
+    /// Replace each value by what `change` gives for it and its key column, if it gives one.
+    /// Returns whether any value changed.
+    pub fn change_values(&mut self, mut change: impl FnMut(usize, &str) -> Result<Option<String>>) -> Result<bool> {
+        let mut changed = false;
+        let mut apply = |i: usize, s: &mut String| -> Result<()> {
+            if let Some(new) = change(i, s)? {
+                *s = new;
+                changed = true;
+            }
+            Ok(())
+        };
+        match self {
+            PartitionBound::List(vals) => vals.iter_mut().flatten().try_for_each(|s| apply(0, s))?,
+            PartitionBound::Range { lower, upper } => {
+                for vals in [lower, upper] {
+                    for (i, v) in vals.iter_mut().enumerate() {
+                        if let RangeValue::Value(s) = v {
+                            apply(i, s)?;
+                        }
+                    }
+                }
+            }
+            PartitionBound::Default | PartitionBound::Hash { .. } => {}
+        }
+        Ok(changed)
     }
 
     /// Convert the text values to datums of `key_types`.

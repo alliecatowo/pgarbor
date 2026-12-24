@@ -432,7 +432,12 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         }
         return Ok(bytes(total));
     }
-    // What other databases keep in `pg_default` is not counted, as `pg_database_size` cannot tell it.
+    // PG adds up every database, and another one's size cannot be told here.
+    let others = snap.data().databases.values().map(|d| d.oid);
+    let mut others = others.filter(|&oid| oid != current && oid >= pgarbor_common::FIRST_NORMAL_OID);
+    if space.oid == builtin::DEFAULT_TABLESPACE && others.next().is_some() {
+        return Err(PgError::unimplemented("CAT-49", "size of a tablespace that another database uses"));
+    }
     if space.oid >= pgarbor_common::FIRST_NORMAL_OID {
         let elsewhere = crate::tablespace::databases_in(ex.cx, space.oid)?;
         if elsewhere.iter().any(|d| d.as_oid() != Some(current)) {
@@ -445,9 +450,12 @@ fn tablespace_size(ex: &mut Executor, args: &[Datum]) -> Result<Datum> {
         if r.tablespace == 0 && !data.indexes.values().any(|i| i.table == r.oid && i.tablespace != 0) {
             continue;
         }
+        // The init forks of an unlogged relation are counted in `database_pages`, so they move with it.
         let pages = table_pages(ex, r.oid, Indexes::All)?;
-        let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()));
-        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n)));
+        let init = init_fork(&ex.cx.se.env, r.oid) + toast_init_fork(ex, r.oid)?;
+        let table = (r.tablespace, u64::from(pages.heap) + u64::from(pages.toast_total()) + init);
+        let env = &ex.cx.se.env;
+        let indexes = pages.indexes.iter().map(|(i, n)| (data.indexes.get(i).map_or(0, |i| i.tablespace), u64::from(*n) + init_fork(env, *i)));
         for (at, pages) in std::iter::once(table).chain(indexes) {
             if space.oid == home && at != 0 {
                 total = total.saturating_sub(pages);

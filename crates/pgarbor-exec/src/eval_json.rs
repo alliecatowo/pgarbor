@@ -39,7 +39,7 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),
             Datum::Jsonb(j) => Item::owned(j.clone()),
-            Datum::Json(s) => Item::owned(parse::parse_jsonb(s)?),
+            Datum::Json(s) => Item::owned(parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, s)?),
             Datum::Text(s) => Item::owned(Jsonb::String(s.clone())),
             other => match Dt::from_datum(other, &zone)? {
                 Some(dt) => Item::Datetime(dt),
@@ -137,7 +137,8 @@ fn apply(
         let ctype = ex.se().io_ctx().env.database_text().ctype;
         let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
-        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise).and_then(|mut found| {
+        let encoding = ex.se().io_ctx().env.database_text().encoding;
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|mut found| {
             warnings.append(&mut found.warnings);
             select(e, path.strict, found)
         })
@@ -355,7 +356,7 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
     {
         let json = match eval(ex, &c.arg, row)? {
             Datum::Jsonb(j) => j,
-            Datum::Json(s) => parse::parse_jsonb(&s)?,
+            Datum::Json(s) => parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, &s)?,
             _ => return finish(ex, e, Datum::Null, row),
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
@@ -417,7 +418,8 @@ fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: 
     let vars = Vars { named: vars.clone() };
     let ctype = ex.se().io_ctx().env.database_text().ctype;
     let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
-    let mut found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, !raise)?;
+    let encoding = ex.se().io_ctx().env.database_text().encoding;
+    let mut found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
     for warning in found.warnings.drain(..) {
         ex.cx.notice(warning);
     }

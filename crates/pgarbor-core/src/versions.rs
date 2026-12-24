@@ -16,30 +16,30 @@ pub(crate) type Storages = BTreeMap<RelId, NewStorage>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NewStorage {
-    id: u64,
-    next: u64,
+    pub(crate) id: u64,
+    pub(crate) next: u64,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct TxnVersions {
     /// PG `currentCommandId`.
-    command: u32,
-    command_used: bool,
+    pub(crate) command: u32,
+    pub(crate) command_used: bool,
     /// Ids of the subtransactions that wrote, by subxact.
-    sub_xids: BTreeMap<u32, u64>,
+    pub(crate) sub_xids: BTreeMap<u32, u64>,
     /// Every id this transaction stamped or marked rows with, rolled-back subtransactions included.
-    own: BTreeSet<u64>,
+    pub(crate) own: BTreeSet<u64>,
     /// PG combo command ids: (inserting, deleting command) of versions this transaction both wrote and
     /// ended, which have room for one number only.
-    combos: HashMap<(u32, u32), u32>,
-    ended: Vec<EndedRun>,
+    pub(crate) combos: HashMap<(u32, u32), u32>,
+    pub(crate) ended: Vec<EndedRun>,
     /// Row ids of rows this transaction moved to another partition.
-    moved_away: Vec<EndedRun>,
+    pub(crate) moved_away: Vec<EndedRun>,
     /// Row ids of rows this transaction gave a version that FOR KEY SHARE of an older one conflicts with.
-    rekeyed: Vec<EndedRun>,
-    storages: Storages,
+    pub(crate) rekeyed: Vec<EndedRun>,
+    pub(crate) storages: Storages,
     /// Tables that hold slots their row ids do not tell.
-    moved: BTreeSet<RelId>,
+    pub(crate) moved: BTreeSet<RelId>,
 }
 
 impl TxnVersions {
@@ -369,7 +369,7 @@ impl Txn {
             marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
         }
         marks.prune(|| {
-            let sessions = self.engine.sessions().all();
+            let sessions = self.engine.transaction_sessions();
             let others = sessions.iter().filter(|s| s.id != self.session.id);
             others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX)
         });

@@ -35,7 +35,7 @@
 //!   cloning and destruction on a 2 MiB stack (amendment pgarbor-types-05-json-depth-safety).
 //! - Error ordering follows PG: each token is lexed when the previous one is consumed, a scalar's semantic
 //!   action (number conversion) runs after the following token is lexed, and the top-level end check is last.
-use super::{Jsonb, jsonb_key_cmp};
+use super::{jsonb_key_cmp_in, Jsonb};
 use crate::numeric::io::parse_numeric;
 use crate::text::encoding::{name_of, unicode_to_server, UTF8};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -149,7 +149,7 @@ trait Builder {
     fn number(lit: &str) -> Result<Self::Value>;
     fn string(s: String) -> Self::Value;
     fn array(items: Vec<Self::Value>) -> Self::Value;
-    fn object(pairs: Vec<(String, Self::Value)>) -> Self::Value;
+    fn object(encoding: i32, pairs: Vec<(String, Self::Value)>) -> Self::Value;
 }
 
 /// `json_in`: syntax check only.
@@ -165,7 +165,7 @@ impl Builder for ValidateBuilder {
     }
     fn string(_s: String) {}
     fn array(_items: Vec<()>) {}
-    fn object(_pairs: Vec<(String, ())>) {}
+    fn object(_encoding: i32, _pairs: Vec<(String, ())>) {}
 }
 
 /// Order- and duplicate-preserving tree for json functions.
@@ -189,7 +189,7 @@ impl Builder for ValueBuilder {
     fn array(items: Vec<JsonValue>) -> JsonValue {
         JsonValue::Array(items)
     }
-    fn object(pairs: Vec<(String, JsonValue)>) -> JsonValue {
+    fn object(_encoding: i32, pairs: Vec<(String, JsonValue)>) -> JsonValue {
         JsonValue::Object(pairs)
     }
 }
@@ -215,14 +215,14 @@ impl Builder for JsonbBuilder {
     fn array(items: Vec<Jsonb>) -> Jsonb {
         Jsonb::Array(items)
     }
-    fn object(pairs: Vec<(String, Jsonb)>) -> Jsonb {
-        normalize_object(pairs)
+    fn object(encoding: i32, pairs: Vec<(String, Jsonb)>) -> Jsonb {
+        normalize_object(encoding, pairs)
     }
 }
 
 /// jsonb object normalization: stable sort by jsonb key order, then the LAST duplicate wins.
-fn normalize_object(mut pairs: Vec<(String, Jsonb)>) -> Jsonb {
-    pairs.sort_by(|a, b| jsonb_key_cmp(&a.0, &b.0));
+fn normalize_object(encoding: i32, mut pairs: Vec<(String, Jsonb)>) -> Jsonb {
+    pairs.sort_by(|a, b| jsonb_key_cmp_in(encoding, &a.0, &b.0));
     let mut out: Vec<(String, Jsonb)> = Vec::with_capacity(pairs.len());
     for (k, v) in pairs {
         if let Some(last) = out.last_mut() {
@@ -245,7 +245,7 @@ fn syntax_error(detail: String) -> PgError {
 }
 
 /// PG's default `max_stack_depth`, in kB, for entry points that have no session.
-const DEFAULT_STACK_DEPTH_KB: u32 = 2048;
+pub(crate) const DEFAULT_STACK_DEPTH_KB: u32 = 2048;
 
 fn depth_error(stack_kb: u32) -> PgError {
     PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(format!(
@@ -690,7 +690,7 @@ fn run<B: Builder>(encoding: i32, stack_kb: u32, src: &str) -> Result<B::Value> 
                     }
                     Kind::ObjEnd => {
                         sc.advance()?;
-                        B::object(Vec::new())
+                        B::object(encoding, Vec::new())
                     }
                     _ => return Err(sc.report(Ctx::ObjectStart)),
                 }
@@ -768,7 +768,7 @@ fn run<B: Builder>(encoding: i32, stack_kb: u32, src: &str) -> Result<B::Value> 
                     let Some(Frame::Object(pairs, _)) = stack.pop() else {
                         return Err(PgError::internal("json parser frame stack corrupted"));
                     };
-                    done = B::object(pairs);
+                    done = B::object(encoding, pairs);
                 }
             }
         }

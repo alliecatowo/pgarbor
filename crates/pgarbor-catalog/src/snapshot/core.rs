@@ -548,4 +548,17 @@ impl CatalogSnapshot {
             .map(|s| s.as_str())
             .or_else(|| if key.objsubid == 0 { builtin::builtin_description(key.classoid, key.objoid) } else { None })
     }
+
+    /// The object-level description of `objoid` in any catalog, as the one-argument `obj_description`
+    /// reads it (`select description from pg_description where objoid = $1 and objsubid = 0`).
+    /// Persisted rows come first; the builtin tables are the fallback.
+    pub fn description_of_object(&self, objoid: Oid) -> Option<&str> {
+        self.inner
+            .data
+            .descriptions
+            .iter()
+            .find(|(k, _)| k.objoid == objoid && k.objsubid == 0)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| builtin::builtin_description_of_object(objoid))
+    }
 }

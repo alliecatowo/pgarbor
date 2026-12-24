@@ -61,6 +61,7 @@ fn keys_of(ex: &mut Executor, idx: &IndexDesc, row: &[Datum]) -> Result<Option<V
     if !index_key::row_in_index(ex, idx, row)? {
         return Ok(None);
     }
+    idx.check_usable()?;
     index_key::index_values(ex, idx, row).map(Some)
 }
 
@@ -169,6 +170,16 @@ pub fn everything(ex: &mut Executor, idx: &IndexDesc) -> Result<Bitmap> {
     let with = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(false), op: None }])?;
     let without = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(true), op: None }])?;
     Ok(with.union(&without))
+}
+
+/// An index-only scan of `idx` begins. Returns whether it reads every entry whatever it looks for: its
+/// conditions are then what a SERIALIZABLE transaction has read, and the scan of the entries counts for nothing.
+pub(crate) fn note_entry_scan(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<bool> {
+    let every = serializable::reads_every_entry(idx);
+    if every {
+        serializable::note_search(ex, idx, conds)?;
+    }
+    Ok(every)
 }
 
 /// Rows that pass every condition. Without conditions the search is a planner error.

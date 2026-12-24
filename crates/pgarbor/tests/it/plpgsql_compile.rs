@@ -96,3 +96,16 @@ fn names_that_are_also_keywords_and_every_kind_of_variable_compile() {
     }
     assert_eq!(support::seen(&mut s, "SELECT * FROM t"), "0|INSERT");
 }
+
+#[test]
+fn a_collation_of_another_database_is_refused() {
+    let (_db, mut s) = setup();
+    let e = s.simple_query("DO $$ DECLARE x text COLLATE otherdb.pg_catalog.\"C\"; BEGIN END $$").expect_err("other database");
+    assert_eq!(e.sqlstate.code(), "0A000");
+    assert_eq!(e.message, "cross-database references are not implemented: otherdb.pg_catalog.C");
+    let current = match &rows(&mut s, "SELECT current_database()")[0][0] {
+        pgarbor_types::Datum::Text(name) => name.to_string(),
+        other => panic!("not a name: {other:?}"),
+    };
+    execute(&mut s, &format!("DO $$ DECLARE x text COLLATE \"{current}\".pg_catalog.\"C\"; BEGIN END $$"));
+}

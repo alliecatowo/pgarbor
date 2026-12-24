@@ -53,6 +53,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::range::period;
 use pgarbor_types::text::collate::with_collation;
+use pgarbor_types::record::values_image_eq;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
@@ -113,7 +114,7 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
             continue;
         }
         let new_key = match new {
-            Some(new) if !pk_cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) if !pk_cols_changed(&fk.ref_cols, old, new)? => continue,
             Some(new) => Some(key_vals(new, &fk.ref_cols)?),
             None => None,
         };
@@ -518,24 +519,11 @@ fn cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum
     Ok(false)
 }
 
-/// The referenced key changed (PG `ri_KeysEqual` on the PK side): a bytewise comparison, so a value
-/// that only compares equal (`-0` and `0` floats) still counts as changed and propagates.
-fn pk_cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
-    if cols_changed(env, td, attnums, old, new)? {
-        return Ok(true);
-    }
-    for a in attnums {
-        let (o, n) = (col_val(old, *a)?, col_val(new, *a)?);
-        let same_bits = match (&o, &n) {
-            (Datum::Float8(x), Datum::Float8(y)) => x.to_bits() == y.to_bits(),
-            (Datum::Float4(x), Datum::Float4(y)) => x.to_bits() == y.to_bits(),
-            _ => true,
-        };
-        if !same_bits {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The referenced key changed (PG `ri_KeysEqual` on the PK side, `datum_image_eq`): a value that only
+/// compares equal (`1.0` and `1.00`, `1 day` and `24 hours`) still counts as changed and propagates.
+fn pk_cols_changed(attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
+    let key = |row: &[Datum]| attnums.iter().map(|a| col_val(row, *a)).collect::<Result<Vec<_>>>();
+    Ok(!values_image_eq(&key(old)?, &key(new)?)?)
 }
 
 /// The new key of a referencing row is not implied by its old one (PG `ri_KeysEqual`): a period that only
@@ -953,6 +941,10 @@ fn referenced_row_exists(
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // PG looks the key up in the partition it routes to alone.
+    if found.is_some() || !partitioned {
+        crate::stat_counts::index_probe(ex, idx.oid, found.is_some());
+    }
     // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
     // it waits, and one that committed since the snapshot is a serialization failure.
     let found = match partitioned && !renews {
@@ -1026,7 +1018,9 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
         })?;
         let probe = reorder(old_key, &index_order(idx, &side.ref_cols)?)?;
         lock_checked_table(ex, side_td.oid, LockMode::RowShare)?;
-        if with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some() {
+        let found = with_latest_read(ex, |ex| index_maint::lookup_unique(ex, idx, &probe))?.is_some();
+        crate::stat_counts::index_probe(ex, idx.oid, found);
+        if found {
             return Ok(());
         }
     }
@@ -1060,6 +1054,7 @@ fn referencing_rowids(ex: &mut Executor, idx: &IndexDesc, n: usize, key: &[Datum
         .key_cols
         .get(..n)
         .ok_or_else(|| PgError::internal("index key description is shorter than the foreign key"))?;
+    idx.check_usable()?;
     let mut prefix = index_prefix(idx.oid).to_vec();
     let enc = keycodec::encode_key_vec(&ex.cx.se.env, cols, key)?;
     prefix.extend_from_slice(&enc);
@@ -1101,11 +1096,16 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
     let fk_types = col_types(fk_td, &fk.cols)?;
     let mut found: Vec<u64> = Vec::new();
     if let Some(idx) = fk_td.indexes.iter().find(|i| index_leads_with(i, &fk.cols)) {
-        for rowid in referencing_rowids(ex, idx, fk.cols.len(), fk_key)? {
+        let rowids = referencing_rowids(ex, idx, fk.cols.len(), fk_key)?;
+        let counter = crate::stat_counts::reads(ex, idx.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
+        for rowid in rowids {
             if found.len() >= limit {
                 break;
             }
+            crate::stat_counts::add(&counter, |c| &c.returned);
             if let Some(row) = rowstore::get_row(ex, fk_td, rowid)? {
+                crate::stat_counts::add(&counter, |c| &c.fetched);
                 if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                     found.push(rowid);
                 }
@@ -1113,10 +1113,13 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
         }
     } else {
         let mut cursor = HeapCursor::new(fk_td.oid);
+        let counter = crate::stat_counts::reads(ex, fk_td.oid);
+        crate::stat_counts::add(&counter, |c| &c.scans);
         while found.len() < limit {
             let Some((rowid, row)) = cursor.next(ex, fk_td, None)? else {
                 break;
             };
+            crate::stat_counts::add(&counter, |c| &c.returned);
             if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
                 found.push(rowid);
             }
@@ -1292,7 +1295,7 @@ fn change_referencing_row(
             return Err(PgError::internal("unexpected referential action in cascade"));
         }
     };
-    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed)? {
+    if let Some((moved_to, stored)) = update_or_move(ex, declared, fk_td, rowid, &img, row, changed, changed)? {
         let old = crate::partition::convert_row(fk_td, declared, &img);
         let new = crate::partition::convert_row(moved_to.as_deref().unwrap_or(fk_td), declared, &stored);
         crate::triggers::record_change(ex.cx, declared, TriggerEvent::Update, Some(&old), Some(&new));
@@ -1428,6 +1431,7 @@ mod tests {
         };
         let idx = IndexDesc {
             valid: true,
+            stale: false,
             exclusion: Vec::new(),
             without_overlaps: false,
             oid: 4000,

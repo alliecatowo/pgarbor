@@ -6,7 +6,7 @@
 //! Counts of reads and of function calls stand however the transaction ends. The store lives in
 //! memory: a database opened again starts counting anew.
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::time::{SystemTime, UNIX_EPOCH};
@@ -187,6 +187,8 @@ fn now_us() -> i64 {
 /// The statistics of one transaction.
 #[derive(Debug)]
 pub struct TxnStats {
+    /// `track_counts` is off: what happens to relations is not counted.
+    off: AtomicBool,
     store: Arc<StatsStore>,
     scope: StatScope,
     pending: Mutex<Pending>,
@@ -198,18 +200,34 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl TxnStats {
     pub fn new(store: Arc<StatsStore>, scope: StatScope) -> TxnStats {
-        TxnStats { store, scope, pending: Mutex::default() }
+        TxnStats { store, scope, pending: Mutex::default(), off: AtomicBool::new(false) }
     }
 
     // ---- counting ------------------------------------------------------------------------------
 
+    /// Whether `track_counts` is on for what runs from here on.
+    pub fn set_counting(&self, on: bool) {
+        self.off.store(!on, Ordering::Relaxed);
+    }
+
+    fn counting(&self) -> bool {
+        !self.off.load(Ordering::Relaxed)
+    }
+
     /// The read counter of a relation.
     pub fn reads(&self, rel: Oid) -> Arc<ScanCounter> {
+        if !self.counting() {
+            // Counted into nothing.
+            return Arc::default();
+        }
         Arc::clone(lock(&self.pending).reads.entry(rel).or_default())
     }
 
     /// Rows inserted, updated and deleted by subtransaction `subxact`.
     pub fn changed(&self, subxact: u32, rel: Oid, inserted: i64, updated: i64, deleted: i64) {
+        if !self.counting() {
+            return;
+        }
         let mut pending = lock(&self.pending);
         let changes = pending.changes.entry(rel).or_default().level(subxact);
         changes.inserted += inserted;
@@ -218,6 +236,9 @@ impl TxnStats {
     }
 
     pub fn truncated(&self, subxact: u32, rel: Oid) {
+        if !self.counting() {
+            return;
+        }
         let mut pending = lock(&self.pending);
         let changes = pending.changes.entry(rel).or_default().level(subxact);
         let before = changes.truncated.unwrap_or((changes.inserted, changes.updated, changes.deleted));
@@ -341,6 +362,9 @@ impl TxnStats {
 
     /// VACUUM of a relation that now holds `live` rows. Not transactional.
     pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        if !self.counting() {
+            return;
+        }
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.live_tuples = live;
@@ -353,6 +377,9 @@ impl TxnStats {
 
     /// VACUUM of a TOAST relation, whose rows are not counted.
     pub fn vacuum_counted(&self, rel: Oid, elapsed_us: i64) {
+        if !self.counting() {
+            return;
+        }
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.ins_since_vacuum = 0;
@@ -363,6 +390,9 @@ impl TxnStats {
 
     /// ANALYZE of a relation with `live` rows. Not transactional.
     pub fn analyzed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        if !self.counting() {
+            return;
+        }
         let mut data = lock(&self.store.data);
         let s = data.relations.entry((self.scope, rel)).or_default();
         s.live_tuples = live;

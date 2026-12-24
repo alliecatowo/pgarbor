@@ -108,16 +108,17 @@ fn lock_member(
     policy: &EpqPolicy,
     input: &[Datum],
     rowid: u64,
+    mode: LockMode,
 ) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
     ex.txn().write_xid();
-    match rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+    match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)
         .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?
     {
         RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
         RowLock::Current(img) => Ok(Some((img, None))),
         RowLock::NotAvailable => Err(error::row_lock_not_available(&mtd.name)),
         RowLock::Changed(latest) => {
-            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, LockMode::ForUpdate)?;
+            let again = changed_input(ex, td, mtd, policy, &latest, input, rowid, mode)?;
             Ok(again.map(|row| (latest, Some(row))))
         }
     }
@@ -138,7 +139,8 @@ pub fn update_member(
 ) -> Result<Option<(Oid, Vec<Datum>, Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     rowstore::check_not_self_modified(ex, member, rowid, "updated")?;
-    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    let mode = dml_update::member_lock_mode(ex, td, &mtd, target, spec, Some(input))?;
+    let Some((old_member, changed)) = lock_member(ex, td, &mtd, policy, input, rowid, mode)? else { return Ok(None) };
     update_locked_member(ex, td, target, spec, changed.as_deref().unwrap_or(input), &mtd, rowid, old_member, None)
 }
 
@@ -164,6 +166,8 @@ pub fn update_locked_member(
     }
     let mut new_member = old_member.clone();
     let mut modified: Vec<i16> = Vec::new();
+    let new_values = dml_update::computed_attnums(&spec.assignments, &[]);
+    let mut computed = dml_update::computed_attnums(&[], &mtd.stored_generated);
     for (i, c) in td.cols.iter().enumerate() {
         if c.dropped {
             continue;
@@ -176,9 +180,12 @@ pub fn update_locked_member(
             if spec.assignments.iter().any(|(a, _)| *a == c.attnum) {
                 modified.push(mc.attnum);
             }
+            if new_values.contains(&c.attnum) {
+                computed.push(mc.attnum);
+            }
         }
     }
-    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified)? else {
+    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified, &computed)? else {
         return Ok(None);
     };
     let (after, row) = match &leaf {
@@ -201,6 +208,7 @@ pub(crate) fn update_or_move(
     old: &[Datum],
     new: Vec<Datum>,
     modified: &[i16],
+    computed: &[i16],
 ) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
@@ -213,6 +221,9 @@ pub(crate) fn update_or_move(
         }
         // Cross-partition UPDATE: delete here, insert through the target's routing.
         let queued = ex.cx.stmt.after.len();
+        // A move deletes the row, which takes the strongest lock.
+        rowstore::lock_row(ex, mtd, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+            .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "deleting"))?;
         if !dml_delete::apply_delete(ex, mtd, rowid, old, "deleted")? {
             return Ok(None);
         }
@@ -229,7 +240,7 @@ pub(crate) fn update_or_move(
     }
     let written = dml_update::written_columns(ex.cx, mtd, modified);
     let stored =
-        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated")?;
+        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, computed, "updated")?;
     Ok(Some((None, stored)))
 }
 
@@ -244,7 +255,8 @@ pub fn delete_member(
 ) -> Result<Option<(Oid, Vec<Datum>)>> {
     let mtd = table_desc(&*ex.cx, member)?;
     dml_delete::check_before_delete(ex, &mtd, rowid, "deleted")?;
-    let Some((old_member, _)) = lock_member(ex, td, &mtd, policy, input, rowid)? else { return Ok(None) };
+    let lock = lock_member(ex, td, &mtd, policy, input, rowid, LockMode::ForUpdate)?;
+    let Some((old_member, _)) = lock else { return Ok(None) };
     delete_locked_member(ex, td, &mtd, rowid, &old_member, None)
 }
 

@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, CopyProgressRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -286,6 +286,20 @@ impl EngineServices for SessionServices<'_> {
         let engine: &Engine = self.db.engine();
         let rows = diag::lock_rows(engine, Some(self.shared.branch))?;
         rows.into_iter().map(lock_from_diag).collect()
+    }
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        // timestamptz counts from 2000-01-01.
+        const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
+        let here = self.shared.branch;
+        let all = self.db.engine().prepared_transactions();
+        let rows = all.into_iter().filter(|p| p.branch == here).map(|p| PreparedXactRow {
+            transaction: p.xid,
+            gid: p.gid,
+            prepared: i64::try_from(p.prepared_unix_us).unwrap_or(i64::MAX).saturating_sub(PG_EPOCH_UNIX_US),
+            owner: p.owner,
+            database: p.database,
+        });
+        Ok(rows.collect())
     }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         let mut rows = Vec::new();

@@ -61,9 +61,12 @@ pub fn parse_timezone_setting(value: &str) -> Result<TimeZoneSetting> {
         // PostgreSQL keeps a POSIX string upper-cased, abbreviation included.
         return Ok(TimeZoneSetting::Fixed { name: value.to_ascii_uppercase(), secs_east: east as i32 });
     }
-    let canonical = zone::canonical_name(value);
+    // PG pg_tzset: a leading colon asks for a zone file by name (tzload skips the colon), and such a
+    // name never falls back to a POSIX rule.
+    let file_name = value.strip_prefix(':');
+    let canonical = zone::canonical_name(file_name.unwrap_or(value));
     // A POSIX TZ string that is not a file name: `<-07>+07`, `PST8PDT`, `CST7CDT,M4.1.0,M10.5.0`.
-    if canonical.is_none() {
+    if canonical.is_none() && file_name.is_none() {
         let upper = value.to_ascii_uppercase();
         if let Some(rules) = Zone::posix(&upper) {
             return Ok(match rules.fixed_east() {
@@ -854,6 +857,11 @@ mod tests {
     fn posix_numeric_and_interval_settings() {
         assert_eq!(parse_timezone_setting("+05:30").expect("posix"), fixed("+05:30", -19800));
         assert_eq!(parse_timezone_setting("UTC+3").expect("posix"), fixed("UTC+3", -10800));
+        // a colon-prefixed name is a zone file only: the file's own name is the canonical one
+        assert_eq!(parse_timezone_setting(":UTC").expect("file"), TimeZoneSetting::Named("UTC".into()));
+        assert!(parse_timezone_setting(":UTC+3").is_err());
+        assert!(parse_timezone_setting("::UTC").is_err());
+        assert!(parse_timezone_setting(":").is_err());
         assert_eq!(parse_timezone_setting("UTC-3").expect("posix"), fixed("UTC-3", 10800));
         assert_eq!(parse_timezone_setting("-8").expect("numeric"), fixed("<-08>+08", -28800));
         assert_eq!(parse_timezone_setting("8").expect("numeric"), fixed("<+08>-08", 28800));
@@ -968,9 +976,12 @@ mod dyn_abbrev_tests {
     #[test]
     fn session_zone_knows_its_lmt_as_a_fixed_offset() {
         // America/Los_Angeles LMT is -07:52:58 and was used once, so the abbreviation is fixed (PG isfixed).
-        let pst = TimeZoneSetting::Named("PST8PDT".to_string());
-        assert_eq!(session_abbrev(&pst, "lmt").unwrap(), SessionAbbrev::Fixed(-28_378));
-        assert_eq!(session_abbrev(&pst, "zzz").unwrap(), SessionAbbrev::Unknown);
+        let pacific = TimeZoneSetting::Named("America/Los_Angeles".to_string());
+        assert_eq!(session_abbrev(&pacific, "lmt").unwrap(), SessionAbbrev::Fixed(-28_378));
+        assert_eq!(session_abbrev(&pacific, "zzz").unwrap(), SessionAbbrev::Unknown);
+        // PST8PDT is a POSIX string to PostgreSQL 18.6, which knows no LMT for it.
+        let posix = TimeZoneSetting::Named("PST8PDT".to_string());
+        assert_eq!(session_abbrev(&posix, "lmt").unwrap(), SessionAbbrev::Unknown);
     }
 
     #[test]

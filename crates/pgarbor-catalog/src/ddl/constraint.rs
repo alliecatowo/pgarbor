@@ -506,12 +506,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
-            ));
-        }
         let snap = self.snapshot()?;
         let env = self.env()?;
         // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
@@ -575,6 +569,13 @@ impl<'a> CatalogTxn<'a> {
                 )));
             }
             columns.push(column.name.clone());
+        }
+        // PG checks the index in the parser (above) before ATExecAddIndexConstraint refuses partitioned tables.
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
         }
         let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
         self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
@@ -1655,6 +1656,13 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
+        self.validate_constraint_of(&rel, name)
+    }
+
+    /// [`Self::validate_constraint`] of a relation that may take the command: the command itself refuses a
+    /// foreign table, while its recursion from a parent reaches one.
+    pub(crate) fn validate_constraint_of(&mut self, rel: &Relation, name: &str) -> Result<()> {
+        let table = rel.oid;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -2242,6 +2250,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

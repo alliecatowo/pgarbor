@@ -392,16 +392,9 @@ fn position(name: &str) -> Option<usize> {
 }
 
 /// Names a PostgreSQL installation's zone directory links to another zone: the server's local time
-/// (UTC here), the rules POSIX strings default to, and the four US DST zones that tzdata 2024b made links
-/// (so their history is that of the city zone, e.g. `PST8PDT` has the LMT of Los Angeles).
-const LINKS: [(&str, &str); 6] = [
-    ("localtime", "UTC"),
-    ("posixrules", "America/New_York"),
-    ("EST5EDT", "America/New_York"),
-    ("CST6CDT", "America/Chicago"),
-    ("MST7MDT", "America/Denver"),
-    ("PST8PDT", "America/Los_Angeles"),
-];
+/// (UTC here) and the rules POSIX strings default to. The pinned server reads the system's zone directory,
+/// which has no `PST8PDT` or `EST5EDT`: those are POSIX strings to it.
+const LINKS: [(&str, &str); 2] = [("localtime", "UTC"), ("posixrules", "America/New_York")];
 
 fn link(name: &str) -> Option<&'static (&'static str, &'static str)> {
     LINKS.iter().find(|(alias, _)| alias.eq_ignore_ascii_case(name))

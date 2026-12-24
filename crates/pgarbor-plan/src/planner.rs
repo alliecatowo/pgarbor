@@ -43,6 +43,7 @@
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
 use pgarbor_common::{PgError, Result};
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
 use pgarbor_types::TypeId;
 
@@ -761,9 +762,16 @@ fn push_into_subquery(
     // Of the rest, a comparison with the result of a window function that only rises or falls along its
     // partition also says where the window can stop (PG `check_and_push_window_quals`).
     let mut run = Vec::new();
-    if let Some(project) = windowed(child) {
+    if let Some((project, keys)) = windowed(child) {
         quals.retain(|q| {
-            let safe = (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
+            // Below `DISTINCT ON`, only a column it keeps apart may be filtered on.
+            let distinct_on = keys.is_some_and(|keys| {
+                q.any(&mut |e| {
+                    matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.1
+                        && !keys.iter().any(|k| i32::from(*k as i16) + 1 == i32::from(c.attnum)))
+                })
+            });
+            let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
             match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
                 Some((condition, keep)) => {
                     run.push(condition);
@@ -780,27 +788,50 @@ fn push_into_subquery(
     if !down.is_empty() {
         put_into(st, &mut restricted, &down)?;
     }
-    for condition in run {
+    for mut condition in run {
+        // The condition goes one query level down, so what it compares the window function with reads from around this
+        // query one level further out. The function itself is already the sub-select's own.
+        if let ExprKind::Op(o) = &mut condition.kind {
+            for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
+                walk_expr(arg, 0, &mut |e, depth| {
+                    if let ExprKind::Column(c) = &mut e.kind {
+                        if c.levels_up >= depth.max(1) {
+                            c.levels_up += 1;
+                        }
+                    }
+                    Ok(false)
+                })?;
+            }
+        }
         window::attach_run_condition(&mut restricted, condition);
     }
     Ok(Some(restricted))
 }
 
 /// The projection of the sub-select `node`, if it can have windows below it that stop early: not above grouping sets, and
-/// not for a set operation.
-fn windowed(node: &LogicalPlan) -> Option<&LogicalProject> {
-    let project = match &node.node {
-        LogicalNode::Sort(sort) => return windowed(&sort.input),
-        LogicalNode::Distinct(distinct) => return windowed(&distinct.input),
-        LogicalNode::Project(project) => project,
-        _ => return None,
+/// not for a set operation. With it the keys of a `DISTINCT ON` above the projection.
+fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
+    let mut node = node;
+    let mut keys = None;
+    let project = loop {
+        match &node.node {
+            LogicalNode::Sort(sort) => node = &sort.input,
+            LogicalNode::Distinct(distinct) => {
+                if distinct.on {
+                    keys = Some(distinct.key_slots.as_slice());
+                }
+                node = &distinct.input;
+            }
+            LogicalNode::Project(project) => break project,
+            _ => return None,
+        }
     };
     let mut below = &project.input;
     while let LogicalNode::Window(window) = &below.node {
         below = &window.input;
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
-    (!sets).then_some(project)
+    (!sets).then_some((project, keys))
 }
 
 /// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.

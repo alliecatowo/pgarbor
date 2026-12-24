@@ -174,16 +174,20 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             ids.insert(required(&row, slot)?.to_owned(), view.to_owned());
         }
     }
+    // (The internal dependency of a view's `_RETURN` rule on its view is left out below.)
     // The relation that each column default belongs to. A view's default depends on that view itself.
     let default_owner: HashMap<String, String> = text_rows(s, "SELECT oid, adrelid FROM pg_attrdef")?
         .into_iter().map(|r| Ok((required(&r, 0)?.to_owned(), required(&r, 1)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut needs: HashMap<String, Vec<String>> = HashMap::new();
-    for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247)")? {
+    for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247) AND deptype <> 'i'")? {
         let (class, object, referenced) = (required(&row, 0)?, required(&row, 1)?, required(&row, 2)?);
         let Some(view) = ids.get(referenced) else { continue };
         if matches!(class, "1259" | "2618") && is_view(object) {
             if view != object {
                 needs.entry(object.to_owned()).or_default().push(view.clone());
+            } else {
+                // The view's definition reads the view itself. A plain CREATE VIEW cannot recreate it.
+                blockers.push(format!("view oid {object} (view): its definition reads the view itself"));
             }
         } else if matches!(class, "1255" | "2606") || (class == "2604" && default_owner.get(object).is_none_or(|owner| owner != referenced))
             || (class == "1259" && kinds.get(object).is_some_and(|k| k == "r")) {

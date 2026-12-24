@@ -300,17 +300,30 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
 /// `record_send`.
 #[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
-    if ty.oid == oids::RECORD {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "output of anonymous composite types requires field types",
-        ));
-    }
     let vals = record_values(d)?;
+    if ty.oid == oids::RECORD {
+        // An anonymous row carries its field types in its registered shape (`ROW(1, 'x')`), an unknown
+        // field included: PG sends it with unknown's own send routine.
+        let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
+        let Some(fields) = shape else {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "output of anonymous composite types requires field types",
+            ));
+        };
+        let pairs: Vec<(usize, TypeId)> = fields.iter().copied().enumerate().collect();
+        return send_fields(ctx, &pairs, &vals);
+    }
     let pairs = named_fields(ctx.env, ty.oid, vals.len())?;
+    send_fields(ctx, &pairs, &vals)
+}
+
+/// The binary body of `record_send`: the field count, then per field its type OID and its bytes
+/// (length -1 for NULL). `pairs` gives (position in `vals`, field type) in order.
+fn send_fields(ctx: &IoCtx, pairs: &[(usize, TypeId)], vals: &[Datum]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&(pairs.len() as i32).to_be_bytes());
-    for (idx, tid) in pairs {
+    for &(idx, tid) in pairs {
         out.extend_from_slice(&tid.oid.to_be_bytes());
         let v = &vals[idx];
         if v.is_null() {

@@ -42,7 +42,7 @@ use pgarbor_types::physical::{
 use pgarbor_types::Datum;
 
 use crate::context::ExecContext;
-use crate::rowstore::HeapCursor;
+use crate::rowstore::{row_key, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, IndexDesc, TableDesc};
 use crate::toast::columns_as_written;
@@ -256,27 +256,19 @@ struct IndexSpace {
     pages: u32,
     /// Dead entries of the table when the index was built, which it never had.
     missing: u64,
-    /// GIN: the entries of rows with a row id from here on are on the pending list (see
-    /// [`pending_from`]). Zero for an index that is not GIN, and for one that was never built.
-    pending_from: u64,
 }
 
 impl IndexSpace {
     fn read(cx: &ExecContext, index: Oid) -> Result<IndexSpace> {
         let Some(value) = cx.txn.get(&relation_key(index))? else { return Ok(IndexSpace::default()) };
         let mut n = Numbers(&value);
-        let pages = n.next_u32()?;
-        let missing = n.next()?;
-        // Records written before the pending list have no third number.
-        let pending_from = if n.0.is_empty() { 0 } else { n.next()? };
-        let space = IndexSpace { pages, missing, pending_from };
+        let space = IndexSpace { pages: n.next_u32()?, missing: n.next()? };
         n.end()?;
         Ok(space)
     }
 
     fn write(self, cx: &mut ExecContext, index: Oid) -> Result<()> {
-        let value = encode([self.pages.into(), self.missing, self.pending_from]);
-        put_or_delete(cx, &relation_key(index), (self != IndexSpace::default()).then_some(value))
+        put_or_delete(cx, &relation_key(index), (self != IndexSpace::default()).then(|| encode([self.pages.into(), self.missing])))
     }
 }
 
@@ -823,30 +815,52 @@ pub(crate) fn survey(
 }
 
 /// Tells how often a scan of an index alone would visit the heap in PostgreSQL (`Heap Fetches`).
-pub(crate) struct Visibility(Option<HeapSpace>);
+pub(crate) enum Visibility {
+    /// No VACUUM has marked a page all-visible, and there is no dead row.
+    Nothing,
+    /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
+    Below(u64),
+    /// What changed since is known from the pages of all rows.
+    Surveyed(Box<HeapSpace>),
+}
 
 impl Visibility {
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
-        let vacuumed = ex.se().env.snapshot().relation_stats(td.oid).is_some_and(|s| s.visible_below > 0);
+        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
-            if !vacuumed && DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
-                return Ok(Visibility(None));
+            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+                if below == 0 {
+                    return Ok(Visibility::Nothing);
+                }
+                // One probe for a row newer than the VACUUM spares reading all of them.
+                let (first, last) = (row_key(td.oid, below), row_key(td.oid, u64::MAX));
+                if kv_scan_vec(&*ex.cx.txn, Bound::Included(&first), Bound::Included(&last), 1)?.is_empty() {
+                    return Ok(Visibility::Below(below));
+                }
             }
             let marked = ex.txn().dead_entries_marked_before(index);
-            Ok(Visibility(Some(survey(ex, td, marked, |_, _| {})?)))
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _| {})?)))
         })
     }
 
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
-        self.0.as_ref().is_some_and(|space| space.is_visible(rowid))
+        match self {
+            Visibility::Nothing => false,
+            Visibility::Below(below) => rowid < *below,
+            Visibility::Surveyed(space) => space.is_visible(rowid),
+        }
     }
 
     /// Entries of dead row versions in `idx` that no scan has marked. Which part of the index they are in is not
     /// known, nor which rows a partial index had.
     pub(crate) fn dead_entries(&self, ex: &mut Executor, idx: &IndexDesc) -> Result<u64> {
-        let Some(space) = self.0.as_ref().filter(|_| idx.predicate.is_none()) else { return Ok(0) };
+        // Without a survey there is no dead row.
+        let Visibility::Surveyed(space) = self else { return Ok(0) };
+        if idx.predicate.is_some() {
+            return Ok(0);
+        }
         let marked = space.found.dead_entries.saturating_sub(space.found.recent_entries);
         // Those the index never had are the oldest.
         let missing = ex.untracked(|ex| IndexSpace::read(ex.cx, idx.oid))?.missing.saturating_sub(marked);
@@ -1093,11 +1107,11 @@ impl Vacuumed {
         }
         put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
         if self.main {
-            let horizon = if indexes.is_empty() { 0 } else { flush_horizon(cx, self.table)? };
             for &(index, pages, needed) in indexes {
+                // VACUUM merges a GIN index's pending list.
+                cx.txn.pending_list(index, &mut |list| *list = Default::default());
                 let missing = if self.keep_entries { IndexSpace::read(cx, index)?.missing } else { 0 };
-                let pages = if pages > needed { pages } else { 0 };
-                IndexSpace { pages, missing, pending_from: horizon }.write(cx, index)?;
+                IndexSpace { pages: if pages > needed { pages } else { 0 }, missing }.write(cx, index)?;
             }
         }
         Ok(())
@@ -1150,6 +1164,13 @@ pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Resul
     crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
 }
 
+/// Whether rows of `table` were removed or VACUUM has mapped it since its storage was new.
+pub(crate) fn has_records(cx: &ExecContext, table: Oid) -> Result<bool> {
+    let (start, end) = record_range(table);
+    let mut records = cx.txn.scan(Bound::Included(&start), end.as_ref().map(Vec::as_slice))?;
+    Ok(records.next().transpose()?.is_some())
+}
+
 /// The dead entries the size of an index of `table` counts now: those of rows that are dead for every
 /// session. An index built now has none of them, and has entries for the rows somebody can still see.
 pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
@@ -1166,27 +1187,8 @@ pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
 }
 
 /// `index` was just built from the live rows, in `pages` pages, when the table had `missing` dead entries.
-pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, table: Oid, pages: u32, missing: u64) -> Result<()> {
-    // The rows the build put in the index are in its tree, not on the pending list.
-    let pending_from = flush_horizon(cx, table)?;
-    IndexSpace { pages, missing, pending_from }.write(cx, index)
-}
-
-/// The row id a row gets after every row the table holds now: the rows from there on are not yet
-/// merged into a GIN index.
-pub(crate) fn flush_horizon(cx: &ExecContext, table: Oid) -> Result<u64> {
-    Ok(pgarbor_core::alloc::max_rowid(&*cx.txn, table)?.map_or(1, |max| max.saturating_add(1)))
-}
-
-/// The row ids from which a GIN index's entries are on its pending list.
-pub(crate) fn pending_from(cx: &ExecContext, index: Oid) -> Result<u64> {
-    Ok(IndexSpace::read(cx, index)?.pending_from)
-}
-
-/// Merge the pending list of `index` up to `horizon`: rows from there on are the new pending list.
-pub(crate) fn set_pending_from(cx: &mut ExecContext, index: Oid, horizon: u64) -> Result<()> {
-    let space = IndexSpace { pending_from: horizon, ..IndexSpace::read(cx, index)? };
-    space.write(cx, index)
+pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing: u64) -> Result<()> {
+    IndexSpace { pages, missing }.write(cx, index)
 }
 
 fn fillfactor(options: &[String]) -> u32 {

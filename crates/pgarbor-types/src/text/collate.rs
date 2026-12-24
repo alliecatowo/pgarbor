@@ -278,7 +278,11 @@ pub(crate) fn nondeterministic(env: &dyn TypeEnv) -> Result<Option<&TextCollatio
 /// collation, so that equal strings hash alike.
 pub(crate) fn hash_input<'s>(env: &dyn TypeEnv, s: &'s str) -> Result<std::borrow::Cow<'s, [u8]>> {
     match env.text_order() {
-        TextOrder::Icu(c) if !c.deterministic => Ok(c.sort_key(s).into()),
+        TextOrder::Icu(c) if !c.deterministic => {
+            let mut key: Vec<u8> = c.sort_key(s);
+            key.push(0);
+            Ok(key.into())
+        }
         TextOrder::Indeterminate => Err(indeterminate("string hashing")),
         _ => Ok(super::encoding::server_bytes(env.database_text().encoding, s)),
     }

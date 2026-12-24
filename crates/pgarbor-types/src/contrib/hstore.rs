@@ -324,6 +324,11 @@ fn from_arrays(args: &[Datum]) -> Result<Datum> {
     Ok(out.datum())
 }
 
+/// The JSON of an hstore is one flat object, so no session's `max_stack_depth` can matter here.
+fn to_jsonb(encoding: i32, h: &Hstore, loose: bool) -> Result<Datum> {
+    json::parse::parse_jsonb_in(encoding, json::parse::DEFAULT_STACK_DEPTH_KB, &to_json(h, loose)).map(Datum::Jsonb)
+}
+
 /// The JSON text of `h`. `loose` writes `t`/`f` as booleans and number-like values as numbers.
 fn to_json(h: &Hstore, loose: bool) -> String {
     let members: Vec<String> = h
@@ -430,8 +435,8 @@ pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option
         }
         "hstore_to_json" => Datum::Json(to_json(&h, false)),
         "hstore_to_json_loose" => Datum::Json(to_json(&h, true)),
-        "hstore_to_jsonb" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, false))?),
-        "hstore_to_jsonb_loose" => Datum::Jsonb(json::parse::parse_jsonb(&to_json(&h, true))?),
+        "hstore_to_jsonb" => to_jsonb(encoding, &h, false)?,
+        "hstore_to_jsonb_loose" => to_jsonb(encoding, &h, true)?,
         _ => return Ok(None),
     };
     scalar(out)

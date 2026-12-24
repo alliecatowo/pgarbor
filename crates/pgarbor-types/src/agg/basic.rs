@@ -887,6 +887,15 @@ struct BitStringAgg {
 }
 
 impl AggState for BitStringAgg {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, ctx: &FuncCtx) -> Result<()> {
+        match &super::same::<Self>(other)?.cur {
+            Some(v) => self.transition(std::slice::from_ref(v), ctx),
+            None => Ok(()),
+        }
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         let a = one_arg("bit_and", args)?;
         if a.is_null() {

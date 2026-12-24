@@ -376,12 +376,19 @@ pub struct BuiltinRelationAcl {
     pub acl: Option<Acl>,
     /// The columns that have an ACL, by attribute number.
     pub columns: Vec<(i16, Acl)>,
+    /// `reltablespace` (stored form: 0 = the database's default) when an ALTER ... SET TABLESPACE moved the
+    /// built-in table (information_schema tables only); `None` while it is the one from initdb.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tablespace: Option<Oid>,
 }
 
 impl BuiltinRelationAcl {
-    /// Replace the ACLs that `relation` has from initdb.
+    /// Replace the ACLs that `relation` has from initdb, and its tablespace if it was moved.
     pub fn apply_to(&self, relation: &mut Relation) {
         relation.acl = self.acl.clone();
+        if let Some(space) = self.tablespace {
+            relation.tablespace = space;
+        }
         for column in &mut relation.columns {
             column.acl = None;
         }

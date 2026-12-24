@@ -112,6 +112,9 @@ pub struct Engine {
     pub(crate) stats: Arc<pgarbor_common::relstats::StatsStore>,
     /// See [`crate::txn::Txn::mark_dead_entries`].
     pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
+    pub(crate) prepared: crate::twophase::Prepared,
+    /// See [`crate::txn::Txn::pending_list`].
+    pub(crate) pending_lists: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), crate::PendingList>>,
     pub(crate) exported: crate::exported::ExportedSnapshots,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
@@ -145,6 +148,7 @@ impl Engine {
             storage_changes: Default::default(),
             stats: Default::default(),
             dead_entry_marks: Default::default(),
+            pending_lists: Default::default(),
             exported: Default::default(),
             sessions: SessionRegistry::new(),
             sequences: SequenceStore::new(),
@@ -153,6 +157,7 @@ impl Engine {
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
             aborted: crate::aborted::AbortedXids::new(),
+            prepared: Default::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -206,6 +211,7 @@ impl Engine {
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
+        engine.restore_prepared()?;
         Ok(Arc::new(engine))
     }
 

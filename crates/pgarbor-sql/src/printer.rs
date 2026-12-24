@@ -41,12 +41,38 @@ impl DefinitionPrinter for SqlPrinter {
         print_as(&env.with_full_privileges(), env, owner, &stored, style).map_err(unplaced)
     }
 
+    fn check_relations(&self, text: &str) -> Result<()> {
+        if reads_new_row(text)? {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+                "expression contains variables of more than one relation",
+            ));
+        }
+        Ok(())
+    }
+
     fn print_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule, style: PrintStyle) -> Result<Rule> {
         // The executable texts are written for an empty search_path.
         let reader = env.with_full_privileges();
         let reader = reader.with_current_user(reader.current_user(), &SearchPath { items: Vec::new() })?;
         reprint_rule(&reader, env, table, rule, options(style)).map_err(unplaced)
     }
+}
+
+/// Whether `text` reads a column of the `new` row of a trigger condition. PG gives that row its own range
+/// table entry (varno 2), so `pg_get_expr` over a relation cannot show it. Only an unquoted `new` followed by
+/// a dot names the row; a quoted or bare `new` is a column of the relation.
+fn reads_new_row(text: &str) -> Result<bool> {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text)
+        .tokenize()
+        .map_err(|e| PgError::internal(format!("stored expression does not tokenize: {e}")))?;
+    let significant: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+    Ok(significant.windows(2).any(|w| {
+        matches!(w[0], Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("new"))
+            && matches!(w[1], Token::Period)
+    }))
 }
 
 /// A position in stored text says nothing about the statement that asked.

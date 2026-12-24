@@ -1,8 +1,7 @@
 //! Index maintenance functions callable from SQL: `brin_summarize_new_values`, `brin_summarize_range`,
 //! `brin_desummarize_range`, `gin_clean_pending_list` (brin.c, ginfast.c).
 //!
-//! `gin_clean_pending_list` reports the pages the list of an index with `fastupdate` on would take
-//! (`entries::pending_pages`).
+//! `gin_clean_pending_list` returns the pages of the pending list ([`pgarbor_core::PendingList`]) and empties it.
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
@@ -14,7 +13,6 @@ use pgarbor_types::Datum;
 
 use super::brin::{self, Ranges};
 use super::entries;
-use crate::heap_space;
 use crate::runtime::Executor;
 use crate::tabledesc::{table_desc, TableDesc};
 
@@ -47,14 +45,7 @@ pub fn call(ex: &mut Executor, name: &str, index: Oid, block: Option<i64>) -> Re
         }
         "gin_clean_pending_list" => {
             let Some((td, i)) = open(ex, index, IndexMethod::Gin)? else { return Ok(Datum::Int8(0)) };
-            let idx = &td.indexes[i];
-            if !bool_option(&idx.options, "fastupdate", true) {
-                return Ok(Datum::Int8(0));
-            }
-            let from = heap_space::pending_from(&ex.cx, idx.oid)?;
-            let pages = entries::pending_pages(ex, idx, from)?;
-            let horizon = heap_space::flush_horizon(&ex.cx, td.oid)?;
-            heap_space::set_pending_from(&mut ex.cx, idx.oid, horizon)?;
+            let pages = entries::clean_pending(ex, td.indexes[i].oid);
             Ok(Datum::Int8(i64::try_from(pages).unwrap_or(i64::MAX)))
         }
         _ => Err(PgError::internal(format!("{name} is not an index maintenance function"))),

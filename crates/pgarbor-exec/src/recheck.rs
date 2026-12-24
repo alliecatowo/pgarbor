@@ -107,6 +107,7 @@ impl Recheck {
             NodeKind::Result(r) => Recheck::Result { exprs: r.exprs.clone(), filter: r.one_time_filter.clone() },
             NodeKind::Sort(n) => Recheck::of(&n.input),
             NodeKind::Materialize(n) => Recheck::of(&n.input),
+            NodeKind::Memoize(n) => Recheck::of(&n.input),
             NodeKind::LockRows(n) => Recheck::of(&n.input),
             NodeKind::NestedLoop(n) => {
                 join(n.join_type, &n.outer, &n.inner, Some(n.inner_params.clone()), Vec::new(), &n.qual)

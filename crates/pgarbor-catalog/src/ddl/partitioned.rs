@@ -434,6 +434,10 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let from = snap.relation(key.table).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", key.table))?;
         let to = snap.relation(partition).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", partition))?;
+        // PG `CloneFkReferencing`.
+        if to.kind == RelKind::ForeignTable {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "foreign key constraints are not supported on foreign tables"));
+        }
         let remap = |attnums: &[i16]| -> Result<Vec<i16>> {
             attnums
                 .iter()

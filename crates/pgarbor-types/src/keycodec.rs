@@ -726,8 +726,11 @@ fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u
         out.push(0x00);
         return Ok(());
     };
-    let subtype = range_info(env, r.type_oid)?.subtype;
+    let info = range_info(env, r.type_oid)?;
+    let subtype = info.subtype;
     out.push(0x01);
+    // The bounds are ordered by the collation of the range type, whatever that of the column.
+    with_collation(env, info.collation, |env| {
     match &lower.value {
         None => out.push(0x00),
         Some(v) => {
@@ -744,7 +747,8 @@ fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u
             out.push(u8::from(upper.inclusive));
         }
     }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn put_record(

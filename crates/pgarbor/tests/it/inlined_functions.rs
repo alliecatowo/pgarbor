@@ -273,3 +273,19 @@ fn a_body_compares_with_the_collation_of_the_call() {
         "  Output: (t = 'ABC'::text), eqv(t, 'ABC'::text), ((t || 'x'::text) = 'ABCX'::text), ((u || 'x'::text) = 'ABCX'::text), t"
     );
 }
+
+#[test]
+fn void_and_record_results_are_not_refused_as_pseudo_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE FUNCTION v1() RETURNS void LANGUAGE sql AS 'SELECT pg_sleep(0)'",
+        "CREATE FUNCTION v2(k int) RETURNS void LANGUAGE sql AS 'SELECT pg_advisory_xact_lock(k)'",
+        "CREATE FUNCTION r1() RETURNS record LANGUAGE sql AS 'SELECT 1, 2'",
+    ] {
+        execute(&mut s, sql);
+    }
+    assert_eq!(rows(&mut s, "SELECT v1()").len(), 1);
+    assert_eq!(rows(&mut s, "SELECT v2(1)").len(), 1);
+    assert_eq!(rows(&mut s, "SELECT r1()::text"), vec![vec![Datum::Text("(1,2)".into())]]);
+}

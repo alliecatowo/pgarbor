@@ -110,6 +110,24 @@ impl TxnSnapshot {
     }
 }
 
+/// See [`Txn::with_own_writes`].
+pub struct OwnView<'a> {
+    view: &'a TxnSnapshot,
+    overlay: &'a crate::overlay::Overlay,
+}
+
+impl KvRead for OwnView<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let at = Bound::Included(key);
+        Ok(self.scan(at, at)?.next().transpose()?.map(|(_, value)| value))
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan(lower, upper)?;
+        Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
+    }
+}
+
 /// The committed rows as of the snapshot, the catalog's too.
 impl KvRead for TxnSnapshot {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -146,6 +164,8 @@ pub(crate) struct GuardedWrite {
     pub key: Vec<u8>,
     pub value: Option<Vec<u8>>,
     pub unchanged: Vec<Vec<u8>>,
+    /// What the keys of `unchanged` held, once a prepared transaction no longer has its snapshot.
+    pub base: Option<Vec<Option<Vec<u8>>>>,
 }
 
 /// The parts of PG's `pg_snapshot`: ids below `xmin` are finished, ids from `xmax` on are not yet
@@ -270,8 +290,14 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// Tables this transaction indexed with rows its snapshot does not have ([`Txn::note_indexed_later`]).
+    pub(crate) indexed_later: std::collections::BTreeSet<RelId>,
+    /// See [`Txn::note_temp_drop`].
+    pub(crate) dropped_temp: bool,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
+    /// Format features of the data written ([`Txn::require_feature`]).
+    pub(crate) features: u64,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -290,6 +316,8 @@ pub struct Txn {
     pub(crate) started_unix_us: u64,
     /// Snapshots exported so far ([`Txn::export_snapshot`]).
     pub(crate) exported_snapshots: u32,
+    /// The identifier under which `PREPARE TRANSACTION` stored this one: `COMMIT PREPARED` is committing it.
+    pub(crate) prepared_gid: Option<String>,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
     /// What the transaction counted for the cumulative statistics.
@@ -317,7 +345,7 @@ impl Txn {
     }
 
     /// Let other sessions see this transaction as the one its session is in.
-    fn start_running(&self) {
+    pub(crate) fn start_running(&self) {
         self.session.update_activity(|a| {
             a.xact_start_us = Some(self.started_unix_us);
             a.txn = Some(self.id);
@@ -331,7 +359,7 @@ impl Txn {
 
     /// The end of [`Txn::start_running`]. It comes before the locks go, so that whoever waits for this
     /// transaction either sees it over or is woken by the release of its locks.
-    fn stop_running(&self) {
+    pub(crate) fn stop_running(&self) {
         let mut running = self.session.running();
         if running.as_ref().is_some_and(|r| r.txn == self.id) {
             *running = None;
@@ -354,7 +382,7 @@ impl Txn {
         });
     }
 
-    fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
+    pub(crate) fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
         let head = engine.branch_head(&session.branch, session.database_oid)?;
         if !head.record.is_active() {
             return Err(pgarbor_branches::error::branch_deleted(&head.record.name, &head.record.id));
@@ -383,6 +411,7 @@ impl Txn {
             snapshot: None,
             passing: false,
             pinned_snapshot: None,
+            indexed_later: Default::default(),
             statements: 0,
             database_ops: Vec::new(),
             detached_sequences: None,
@@ -393,6 +422,8 @@ impl Txn {
             savepoints: Vec::new(),
             new_storage: Default::default(),
             storage_changes: Vec::new(),
+            dropped_temp: false,
+            features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
@@ -403,6 +434,7 @@ impl Txn {
             versions: TxnVersions::default(),
             started_unix_us: now,
             exported_snapshots: 0,
+            prepared_gid: None,
             finished: false,
         })
     }
@@ -494,7 +526,8 @@ impl Txn {
     }
 
     fn wait_for_transaction(&mut self, session: SessionId, txn: TxnId) -> Result<()> {
-        let Some(holder) = self.engine.sessions().get(session) else { return Ok(()) };
+        let holder = self.engine.sessions().get(session).or_else(|| self.engine.prepared.session(session));
+        let Some(holder) = holder else { return Ok(()) };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
         self.engine.locks().wait_for_transaction(&self.session, scope, &holder, txn, &self.limits)
     }
@@ -511,8 +544,7 @@ impl Txn {
         self.guarded.push(GuardedWrite {
             key: key.to_vec(),
             value: value.map(<[u8]>::to_vec),
-            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(),
-        });
+            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(), base: None });
         self.wrote = true;
         self.request_xid();
         Ok(())
@@ -555,6 +587,11 @@ impl Txn {
                     others.len(),
                 ));
             }
+            let message = "source database is being accessed by other users".to_string();
+            if let Err(e) = self.require_none_prepared(template, message) {
+                self.reopen_database(template);
+                return Err(e);
+            }
         }
         self.database_ops.push(DatabaseOp::Create { oid, source });
         Ok(())
@@ -574,14 +611,29 @@ impl Txn {
             }
             self.engine.terminate_sessions(&others);
         }
+        if let Err(e) = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")) {
+            self.reopen_database(oid);
+            return Err(e);
+        }
         self.database_ops.push(DatabaseOp::Drop { oid });
         Ok(())
+    }
+
+    /// 55006 when prepared transactions have still to commit into database `oid`.
+    fn require_none_prepared(&self, oid: Oid, message: String) -> Result<()> {
+        let here = |p: &crate::twophase::PreparedInfo| p.branch == self.branch && p.database == oid;
+        let detail = match self.engine.prepared_transactions().iter().filter(|p| here(p)).count() {
+            0 => return Ok(()),
+            1 => "There is 1 prepared transaction using the database.".to_string(),
+            n => format!("There are {n} prepared transactions using the database."),
+        };
+        Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail))
     }
 
     /// 55006 when another session is connected to database `oid`, called `name`.
     pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
         match self.other_database_sessions(oid).len() {
-            0 => Ok(()),
+            0 => self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")),
             others => Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others)),
         }
     }
@@ -660,6 +712,11 @@ impl Txn {
         self.xid
     }
     /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
+    /// Whether a session or a prepared transaction is running under the id `id`.
+    pub fn is_running_xid(&self, id: u64) -> bool {
+        let sessions = self.engine.transaction_sessions();
+        sessions.iter().any(|s| s.activity().backend_xid.is_some_and(|x| x.0 == id))
+    }
     pub fn was_rolled_back(&self, id: u64) -> bool {
         self.engine.aborted.contains(id)
     }
@@ -779,7 +836,7 @@ impl Txn {
         if temporary {
             return own;
         }
-        let sessions = self.engine.sessions().all();
+        let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
         others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
     }
@@ -806,13 +863,18 @@ impl Txn {
         later
     }
 
+    /// Read and change the pending list of GIN index `index`. It takes effect at once, for every session.
+    pub fn pending_list<R>(&self, index: Oid, change: impl FnOnce(&mut crate::PendingList) -> R) -> R {
+        let mut lists = self.engine.pending_lists.lock().unwrap_or_else(|e| e.into_inner());
+        change(lists.entry((self.branch, self.database, index)).or_default())
+    }
+
     /// The ids in flight for a reader of the data as of `seen`.
     fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
-            .sessions()
-            .all()
+            .transaction_sessions()
             .iter()
             .filter(|s| s.id != self.session.id)
             .filter_map(|s| {
@@ -870,12 +932,21 @@ impl Txn {
             head => head?,
         };
         let seq = head.snapshot.commit_seq();
+        // Rows this transaction emptied or rewrote are its own: whatever its snapshot had of them is gone.
+        let own: std::collections::BTreeMap<_, _> = (self.storage_changes.iter())
+            .filter(|(_, _, change)| *change == crate::later::StorageChange::Emptied)
+            .map(|(_, relid, change)| (*relid, *change))
+            .collect();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
-        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+        if seq == snapshot.commit_seq {
             return Ok(());
         }
+        // A commit shows its head before it records what it did to storage, so the same head can have more to tell.
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
-        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
+        if snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.changed() == changed && *l.own() == own) {
+            return Ok(());
+        }
+        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed, own)));
         Ok(())
     }
 
@@ -884,6 +955,11 @@ impl Txn {
     pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
         let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
         Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
+    pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
+        OwnView { view, overlay: &self.overlay }
     }
 
     /// Whether this transaction has written `key`.
@@ -1292,10 +1368,11 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         self.stop_running();
-        self.engine.storage_changes.remove_reader(self.id);
+        // In this order: an importer that still finds the snapshot registers while the changes are kept.
         if self.has_exported_snapshots() {
             self.engine.exported.forget(self.id);
         }
+        self.engine.storage_changes.remove_reader(self.id);
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.engine.sessions().reopen(self.id);
         self.finished = true;
@@ -1342,7 +1419,8 @@ impl Drop for Txn {
     /// A transaction dropped without commit/rollback is rolled back (connection loss, panic
     /// unwinding in the caller). Errors are ignored.
     fn drop(&mut self) {
-        if !self.finished {
+        // One that `COMMIT PREPARED` rebuilt and could not use leaves its locks to the prepared one.
+        if !self.finished && self.prepared_gid.is_none() {
             crate::ssi::finish_txn(&*self, false);
             self.record_rolled_back();
             let _ = self.release_all();
@@ -1400,5 +1478,28 @@ mod paired_snapshot_tests {
         assert!(writer.is_none());
         assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
         assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
+    }
+
+    /// A commit shows its head, then records its storage changes: a statement between the two saw neither
+    /// a truncate, and the next one has to.
+    #[test]
+    fn a_change_recorded_after_its_head_was_read_still_counts() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("late-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let keeps = TxnOptions { isolation: IsolationLevel::RepeatableRead, ..TxnOptions::default() };
+        let mut reader = engine.begin(&reader_session, &keeps).unwrap();
+        reader.begin_statement().unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.commit().unwrap();
+        reader.begin_statement().unwrap();
+        let seq = engine.container().snapshot().commit_seq();
+        let change = (SubXactId::TOP, 16400, crate::later::StorageChange::Emptied);
+        engine.storage_changes.publish(reader.branch, reader.database, seq, &[change], || None);
+        reader.begin_statement().unwrap();
+        let later = reader.snapshot.as_ref().and_then(|s| s.later.as_ref()).unwrap();
+        assert_eq!(later.changed().len(), 1);
     }
 }

@@ -496,6 +496,94 @@ fn span_u32(v: usize, id: PageId, i: usize) -> Result<u32> {
     u32::try_from(v).map_err(|_| cell_oob(id, i))
 }
 
+/// A leaf payload with cell `i` removed (`replace`) and/or `add` put at position `i`, copied from
+/// the old bytes without decoding the entries. `spans` are those of `payload`. `None` when the
+/// cells do not lie one after another in slot order (as `LeafNode::encode` writes them) or the
+/// result does not fit; the caller then goes through the owned node.
+pub(crate) fn leaf_splice(
+    payload: &[u8],
+    spans: &[LeafSpan],
+    i: usize,
+    replace: bool,
+    add: Option<(&[u8], &LeafValue)>,
+    cap: usize,
+) -> Option<Vec<u8>> {
+    let n = spans.len();
+    let slots_end = LEAF_HEADER_LEN + n * SLOT_LEN;
+    let mut ends: usize = slots_end;
+    // Start of cell `i` and of the first cell kept after it.
+    let (mut cut, mut resume) = (None, None);
+    for (at, s) in spans.iter().enumerate() {
+        if s.key_start as usize != ends + LEAF_CELL_OVERHEAD {
+            return None;
+        }
+        if at == i {
+            cut = Some(ends);
+        }
+        if at == i + usize::from(replace) {
+            resume = Some(ends);
+        }
+        ends = s.val_start as usize + if s.vtag == VTAG_OVERFLOW { OVERFLOW_REF_LEN } else { s.vlen as usize };
+    }
+    let cut = cut.unwrap_or(ends);
+    let resume = resume.unwrap_or(ends);
+    if i > n || (replace && i == n) || ends != payload.len() {
+        return None;
+    }
+    let added = match add {
+        None => 0,
+        Some((key, value)) => LEAF_CELL_OVERHEAD + key.len() + value.stored_len(),
+    };
+    let count = n - usize::from(replace) + usize::from(add.is_some());
+    let new_slots_end = LEAF_HEADER_LEN + count * SLOT_LEN;
+    let total = new_slots_end + (cut - slots_end) + added + (ends - resume);
+    if total > cap || total > usize::from(u16::MAX) {
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    out.extend_from_slice(&u16::try_from(count).ok()?.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    let mut slot = |at: usize, out: &mut Vec<u8>| -> Option<()> {
+        out.extend_from_slice(&u16::try_from(at).ok()?.to_le_bytes());
+        Some(())
+    };
+    let start = |at: usize| spans[at].key_start as usize - LEAF_CELL_OVERHEAD;
+    for at in 0..i {
+        slot(start(at) - slots_end + new_slots_end, &mut out)?;
+    }
+    let new_cut = new_slots_end + (cut - slots_end);
+    if add.is_some() {
+        slot(new_cut, &mut out)?;
+    }
+    for at in i + usize::from(replace)..n {
+        slot(start(at) - resume + new_cut + added, &mut out)?;
+    }
+    out.extend_from_slice(&payload[slots_end..cut]);
+    if let Some((key, value)) = add {
+        out.extend_from_slice(&u16::try_from(key.len()).ok()?.to_le_bytes());
+        match value {
+            LeafValue::Inline(v) => {
+                out.push(VTAG_INLINE);
+                out.extend_from_slice(&u32::try_from(v.len()).ok()?.to_le_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(v);
+            }
+            LeafValue::Overflow { first, len } => {
+                if first.is_none() {
+                    return None;
+                }
+                out.push(VTAG_OVERFLOW);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(key);
+                out.extend_from_slice(&first.0.to_le_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(&payload[resume..]);
+    debug_assert_eq!(out.len(), total);
+    Some(out)
+}
+
 // CONTRACT
 /// Borrowed value reference from a leaf view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -616,6 +704,17 @@ impl<'a> InternalView<'a> {
     pub fn children(&self) -> Vec<PageId> {
         (0..self.num_children()).map(|i| self.child(i)).collect()
     }
+    /// The payload with child `i` pointing at `id`; nothing else changes.
+    pub(crate) fn with_child(&self, i: usize, id: PageId) -> Vec<u8> {
+        let mut out = self.payload.to_vec();
+        // Child 0 is in the header; child `i` is in cell `i - 1`, before its key.
+        let at = match i {
+            0 => 4,
+            _ => self.spans[i - 1].key_start as usize - INTERNAL_CELL_OVERHEAD + 2,
+        };
+        out[at..at + 8].copy_from_slice(&id.0.to_le_bytes());
+        out
+    }
     pub fn to_owned_node(&self) -> InternalNode {
         InternalNode {
             level: self.level,
@@ -628,6 +727,39 @@ impl<'a> InternalView<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn splicing_a_leaf_equals_encoding_it() {
+        let mut rng = Lcg(7);
+        let mut node = LeafNode { entries: Vec::new() };
+        let cap = node_capacity(PS);
+        for round in 0..4000u64 {
+            let payload = node.encode(PS).unwrap();
+            let view = LeafView::parse(PageId(1), &payload).unwrap();
+            let len = rng.below(4) as usize + 1;
+            let key = rng.bytes(len);
+            let value = if rng.below(8) == 0 {
+                LeafValue::Overflow { first: PageId(round + 1), len: 9000 }
+            } else {
+                let len = rng.below(60) as usize;
+                LeafValue::Inline(rng.bytes(len))
+            };
+            let full = node.entries.len() > 40;
+            let (i, replace, add) = match view.search(&key) {
+                Ok(i) => (i, true, (!full).then_some((key.as_slice(), &value))),
+                Err(i) if full => (i.min(node.entries.len() - 1), true, None),
+                Err(i) => (i, false, Some((key.as_slice(), &value))),
+            };
+            let spliced = leaf_splice(&payload, view.spans(), i, replace, add, cap).unwrap();
+            if replace {
+                node.entries.remove(i);
+            }
+            if let Some((k, v)) = add {
+                node.entries.insert(i, entry(k, v.clone()));
+            }
+            assert_eq!(spliced, node.encode(PS).unwrap(), "round {round}");
+        }
+    }
+
     #[test]
     fn size_rules_hold() {
         for ps in [4096u32, 8192, 16384, 32768, 65536] {

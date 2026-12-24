@@ -12,7 +12,7 @@
 //!    * `Gone` -> skip the row (concurrently deleted); returns `None`.
 //!    * `Current(img)` -> old image `img`.
 //!    * `Changed(latest)` (READ COMMITTED) -> EvalPlanQual per [`EpqPolicy`]: if `policy.quals` is `None`
-//!      (joins / FROM) return the 40001 error `could not serialize access due to concurrent update`;
+//!      (joins / FROM) run the plan again ([`rerun_input`]), or return 40001 if it cannot;
 //!      else evaluate every qual over `latest` (`eval::eval_qual`); any false -> skip the row (`None`);
 //!      otherwise rebuild the input row as `latest ++ rowid ++ <extra columns unchanged>` and continue
 //!      with `latest` as the old image (assignments are re-evaluated against it).
@@ -26,6 +26,8 @@
 //!    `index_maint::update_entries(.., modified_cols)` -> `after::queue_row_events`. Returns the new image.
 //! A target row matched by SEVERAL input rows is updated once (first match): the caller
 //! (`modify`) dedups by rowid before calling.
+use std::rc::Rc;
+
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -41,6 +43,7 @@ use crate::after;
 use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::context::ExecContext;
+use crate::recheck::Recheck;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 
@@ -49,7 +52,7 @@ use crate::tabledesc::TableDesc;
 #[derive(Clone, Debug, Default)]
 pub struct EpqPolicy {
     /// Qualifications to re-check against the latest row version (expressions over a TABLE row,
-    /// `InputRef(attnum-1)`); `None` = EPQ unsupported for this plan shape (joins): 40001.
+    /// `InputRef(attnum-1)`); `None` for joins, which use `again`, else 40001.
     pub quals: Option<Vec<BoundExpr>>,
     /// The writer is a MERGE, which names its change differently in 27000 errors.
     pub merge: bool,
@@ -91,7 +94,28 @@ pub fn update_lock_mode(
     spec: &UpdateSpec,
     old: Option<&[Datum]>,
 ) -> Result<LockMode> {
-    let is_key = |c: i16| td.key_columns().any(|k| k == c) || td.fks_in.iter().any(|f| f.ref_cols.contains(&c));
+    member_lock_mode(ex, td, td, target, spec, old)
+}
+
+/// [`update_lock_mode`] for a row that `mtd` stores, a member of the target `td` (or `td` itself): the keys are
+/// those of the relation that stores the row. `spec` and `old` are in the target's layout.
+pub(crate) fn member_lock_mode(
+    ex: &mut Executor,
+    td: &TableDesc,
+    mtd: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    old: Option<&[Datum]>,
+) -> Result<LockMode> {
+    let is_key = |c: i16| {
+        let stored = if mtd.oid == td.oid {
+            Some(c)
+        } else {
+            let column = usize::try_from(c - 1).ok().and_then(|i| td.cols.get(i));
+            column.and_then(|column| mtd.col_by_name(&column.name)).map(|column| column.attnum)
+        };
+        stored.is_some_and(|c| mtd.key_columns().any(|k| k == c) || mtd.fks_in.iter().any(|f| f.ref_cols.contains(&c)))
+    };
     if spec.generated.iter().any(|(c, _)| is_key(*c)) {
         return Ok(LockMode::ForUpdate);
     }
@@ -174,6 +198,35 @@ pub fn update_one(
     update_locked(ex, td, target, spec, eval_row, rowid, old_row, change)
 }
 
+/// The columns among `assignments` and `generated` whose new value is never the old one carried over.
+pub(crate) fn computed_attnums(assignments: &[(i16, BoundExpr)], generated: &[(i16, BoundExpr)]) -> Vec<i16> {
+    let new = assignments.iter().chain(generated).filter(|(attnum, expr)| !may_carry(expr, *attnum));
+    new.map(|(attnum, _)| *attnum).collect()
+}
+
+/// Whether `expr` over the old row may return the stored value of column `attnum` itself. PostgreSQL
+/// keeps a value stored out of line only when the new row holds the old one's pointer.
+fn may_carry(expr: &BoundExpr, attnum: i16) -> bool {
+    use pgarbor_types::cast::CastStep;
+    let carries = |e: &BoundExpr| may_carry(e, attnum);
+    match &expr.kind {
+        ExprKind::InputRef(slot) => i64::from(*slot) + 1 == i64::from(attnum),
+        ExprKind::Case(case) => case.arms.iter().any(|a| carries(&a.result)) || case.default.as_deref().is_some_and(carries),
+        ExprKind::Coalesce(args) => args.iter().any(carries),
+        ExprKind::MinMax(m) => m.args.iter().any(carries),
+        ExprKind::NullIf(n) => carries(&n.left),
+        ExprKind::Cast(c) => {
+            let passes = |s: &CastStep| matches!(s, CastStep::Relabel | CastStep::Typmod { .. } | CastStep::DomainCheck { .. });
+            c.plan.steps.iter().all(passes) && carries(&c.arg)
+        }
+        ExprKind::CoerceToDomain(c) => carries(&c.arg),
+        ExprKind::Collate(c) => carries(&c.arg),
+        // A subquery may read the value from the row itself.
+        ExprKind::SubLink(_) | ExprKind::SubPlan(_) => true,
+        _ => false,
+    }
+}
+
 /// The input row over again for the version `latest` of its target row: that image, then the input's
 /// rowid, system columns (`system`) and extra FROM slots.
 pub(crate) fn latest_input(
@@ -207,7 +260,8 @@ pub fn update_locked(
 ) -> Result<Option<(Vec<Datum>, Vec<Datum>)>> {
     let new_row = build_new_row(ex, td, target, spec, &old_row, input)?;
     let assigned = trigger_columns(spec);
-    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), change, false)?;
+    let computed = computed_attnums(&spec.assignments, &spec.generated);
+    let stored = update_in_place(ex, td, rowid, &old_row, new_row, Some(&assigned), &computed, change, false)?;
     Ok(stored.map(|stored| (old_row, stored)))
 }
 
@@ -263,8 +317,9 @@ pub fn apply_update(
     old_row: &[Datum],
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
+    computed: &[i16],
 ) -> Result<Option<Vec<Datum>>> {
-    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, "updated", true)
+    update_in_place(ex, td, rowid, old_row, new_row, modified_cols, computed, "updated", true)
 }
 
 /// BEFORE ROW triggers, stored generated columns (computed once, over what the triggers left: PG
@@ -277,6 +332,7 @@ fn update_in_place(
     old_row: &[Datum],
     new_row: Vec<Datum>,
     assigned: Option<&[i16]>,
+    computed: &[i16],
     change: &str,
     on_conflict: bool,
 ) -> Result<Option<Vec<Datum>>> {
@@ -300,7 +356,7 @@ fn update_in_place(
     if crate::modify::written_by_statement(ex, td.oid, rowid, change)? {
         return Ok(None);
     }
-    store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, change).map(Some)
+    store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, computed, change).map(Some)
 }
 
 /// The columns an UPDATE assigning `assigned` may have changed, for index maintenance: those and the
@@ -325,6 +381,7 @@ pub(crate) fn store_update(
     new_row: Vec<Datum>,
     modified_cols: Option<&[i16]>,
     updated: &[i16],
+    computed: &[i16],
     change: &str,
 ) -> Result<Vec<Datum>> {
     // A partition's new row must stay inside its bound (PG `ExecUpdateAct`: before the constraints).
@@ -335,7 +392,7 @@ pub(crate) fn store_update(
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     let update = crate::heap_space::Update::of(ex, td, old_row, &new_row)?;
     let mode = if td.key_changed(old_row, &new_row) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
-    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement())?;
+    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(), computed)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);

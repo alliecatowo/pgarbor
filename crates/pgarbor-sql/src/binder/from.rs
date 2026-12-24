@@ -791,7 +791,12 @@ fn bind_function_factor(
                 None => return Err(required_record_error(pos)),
             };
             let col_name = b.ident(&d.name);
-            let ty = types::resolve_data_type(b, dt, None)?.id;
+            let ty = types::resolve_data_type(b, dt, types::custom_type_pos(b, dt))?.id;
+            // PG `BuildDescForRelation` -> `CheckAttributeType`: a column of a pseudo-type is refused (no position).
+            if pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
+                let shown = b.type_name(ty);
+                return Err(pgarbor_catalog::errors::column_has_pseudo_type(&col_name, &shown));
+            }
             cols.push(RangeColumn { name: col_name, ty, dropped: false });
         }
         describe_json_record(b, &item_name, &mut call, &cols)?;

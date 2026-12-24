@@ -772,6 +772,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
     let mut recursive: Vec<Oid> = Vec::new();
+    let mut names = Vec::with_capacity(lock.tables.len());
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -805,6 +806,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         match rel.kind {
             RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
                 tables.push(rel.oid);
+                names.push((qn.schema.clone(), qn.name.clone()));
                 if rel.kind == RelKind::View {
                     // Expanding the query records which relations it reads with their children.
                     b.inherited.clear();
@@ -821,7 +823,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, recursive, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, names, recursive, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -836,7 +838,7 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
     }
     match extra {
         Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
-            bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
+            bind_reindex(b, *kind, options, name.as_ref(), *concurrently).map_err(|error| tablespace_first(b, options, error))
         }
         Some(ExtraStatement::Cluster { table, index, verbose }) => {
             bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
@@ -1124,6 +1126,22 @@ fn may_reindex_all(env: &CatalogEnv, owner: Option<Oid>) -> Result<bool> {
         })
 }
 
+/// PG `ExecReindex` looks the tablespace up before the name of the target, so its error comes before
+/// `error` of the target. A statement without one of those looks it up when it runs, after the event triggers.
+fn tablespace_first(b: &Binder, options: &[MaintenanceOption], error: PgError) -> PgError {
+    let Ok(Some(name)) = reindex_options(options).map(|o| o.tablespace) else { return error };
+    let (snap, database) = (b.env.snapshot(), b.env.database());
+    let Some(space) = snap.tablespace_by_name(&name) else { return pgarbor_catalog::errors::tablespace_does_not_exist(&name) };
+    if space.oid == snap.default_tablespace_of(database) {
+        return error;
+    }
+    match snap.may_create_in_tablespace(space, database, b.env.current_user()) {
+        Ok(true) => error,
+        Ok(false) => pgarbor_catalog::errors::permission_denied_for("tablespace", &name),
+        Err(e) => e,
+    }
+}
+
 /// REINDEX {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM}. Accepted with no physical effect.
 fn bind_reindex(
     b: &mut Binder,
@@ -1133,15 +1151,8 @@ fn bind_reindex(
     concurrently: bool,
 ) -> Result<BoundStatement> {
     let opts = reindex_options(options)?;
-    if let Some(name) = &opts.tablespace {
-        use pgarbor_catalog::errors;
-        let (snap, database) = (b.env.snapshot(), b.env.database());
-        let space = snap.tablespace_by_name(name).ok_or_else(|| errors::tablespace_does_not_exist(name))?;
-        let is_default = space.oid == snap.default_tablespace_of(database);
-        if !is_default && !snap.may_create_in_tablespace(space, database, b.env.current_user())? {
-            return Err(errors::permission_denied_for("tablespace", name));
-        }
-    }
+    // The tablespace is looked up and its CREATE right checked when the command runs (PG `ExecReindex`), after
+    // the event triggers for the command have fired.
     let tablespace = opts.tablespace.clone();
     let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.

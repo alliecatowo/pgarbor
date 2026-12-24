@@ -4122,7 +4122,7 @@ mod tests {
     #[test]
     fn security_label_grammar() {
         let provider = |sql: &str| match ok(sql) {
-            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider, .. }) => provider.map(|p| p.value),
             other => panic!("{sql}: {other:?}"),
         };
         assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);

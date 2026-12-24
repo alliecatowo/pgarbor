@@ -146,7 +146,7 @@ fn stored(header: &RowHeader, rowid: u64, values: &[LongValue], tuple: &[u8]) ->
 pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     // Encode first so that a malformed row burns no row id.
     let tuple = encode_row(td, row)?;
-    let values = toast::long_values(ex, td, row, tuple.len(), None)?;
+    let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
     let (rowid, slot, moved) = ex.txn().alloc_rows(td.oid, 1)?.row(0);
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
@@ -186,7 +186,7 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         }
         let (rowid, slot, moved) = new.row(i);
         let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
-        let long = toast::long_values(ex, td, &rows[i], value.len(), None)?;
+        let long = toast::long_values(ex, td, &rows[i], value.len(), None, &[])?;
         ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &long, value))?;
         row_order::place(ex.cx, td.oid, rowid, &header)?;
         ids.push(rowid);
@@ -261,7 +261,7 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     let anywhere = Placement { per_page: pgarbor_types::tid::OFFSETS_PER_BLOCK, heap_only: false };
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere)
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
 }
 
 /// Where an UPDATE may put the new version.
@@ -291,11 +291,12 @@ pub(crate) fn write_row_locked(
     row: &[Datum],
     mode: LockMode,
     placement: Placement,
+    computed: &[i16],
 ) -> Result<()> {
     let tuple = encode_row(td, row)?;
     let old = current_version(ex, td.oid, rowid)?;
     let key = row_key(td.oid, rowid);
-    let values = toast::long_values(ex, td, row, tuple.len(), Some(&key))?;
+    let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
     let cid = ex.output_command()?;
     let page = old.map(|old| placement.page(old.slot));
     let slot = match page.clone() {
@@ -349,7 +350,7 @@ pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, at: &RowHeader
     let header = RowHeader { xmin, cid, xmax: 0, ..*at };
     let tuple = encode_row(td, row)?;
     // The new TOAST table gets the values anew.
-    let values = toast::long_values(ex, td, row, tuple.len(), None)?;
+    let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
     ex.rt.versions.wrote(td.oid, rowid, header);
     Ok(())
@@ -443,7 +444,7 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
 pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &RowHeader, row: &[Datum]) -> Result<()> {
     let tuple = encode_row(td, row)?;
     let key = row_key(td.oid, rowid);
-    let values = toast::long_values(ex, td, row, tuple.len(), Some(&key))?;
+    let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), &[])?;
     ex.txn().put(&key, &stored(version, rowid, &values, &tuple))?;
     ex.rt.versions.wrote(td.oid, rowid, *version);
     Ok(())
@@ -833,18 +834,30 @@ impl HeapCursor {
             }
             return Ok(self.buf.pop_front());
         }
-        while self.buf.is_empty() && !self.exhausted {
-            self.refill(ex)?;
+        if self.moved.is_none() {
+            while self.buf.is_empty() && !self.exhausted {
+                self.refill(ex)?;
+            }
+            return Ok(self.buf.pop_front());
         }
-        let in_place = self.buf.front().map(|row| row.version.slot);
-        Ok(match &mut self.moved {
-            Some(moved) => match (moved.peek(ex, self.relid, self.query)?.map(|row| row.version.slot), in_place) {
-                (Some(slot), Some(other)) if slot > other => self.buf.pop_front(),
-                (Some(_), _) => moved.pop(),
-                (None, _) => self.buf.pop_front(),
-            },
-            None => self.buf.pop_front(),
-        })
+        let (relid, query) = (self.relid, self.query);
+        loop {
+            let Some(moved) = &mut self.moved else { return Ok(None) };
+            let next = moved.peek(ex, relid, query)?.map(|row| row.version.slot);
+            match (self.buf.front().map(|row| row.version.slot), next) {
+                (Some(in_place), Some(slot)) if slot <= in_place => return Ok(moved.pop()),
+                (Some(in_place), _) => {
+                    moved.passed(in_place);
+                    return Ok(self.buf.pop_front());
+                }
+                // Read on only if a row in place may come first.
+                (None, Some(slot)) if self.exhausted || moved.none_in_place_below(ex, relid, query, slot)? => {
+                    return Ok(moved.pop());
+                }
+                (None, None) if self.exhausted => return Ok(None),
+                (None, _) => self.refill(ex)?,
+            }
+        }
     }
 
     /// Fetch the next batch into `buf`.

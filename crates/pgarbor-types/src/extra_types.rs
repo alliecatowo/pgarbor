@@ -37,6 +37,9 @@ use crate::registry::{self, TypeInfo};
 use crate::tsearch::{TsQuery, TsVector};
 use pgarbor_common::{PgError, Result, SqlState};
 
+/// PG `MAXSTRPOS` (ts_type.h): the largest lexeme count a tsvector can hold.
+const MAX_STRPOS: i32 = (1 << 20) - 1;
+
 /// Lease ID used in every `unimplemented` error of this module.
 const LEASE: &str = "TYP-42";
 
@@ -195,7 +198,11 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"))
         }
         "tsvectorrecv" => {
-            pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))?;
+            // PG tsvector_recv: the lexeme count must fit a WordEntry position (MAXSTRPOS); an elog, so XX000.
+            let count = i32::from_be_bytes(pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))?);
+            if !(0..=MAX_STRPOS).contains(&count) {
+                return Err(PgError::internal("invalid size of tsvector"));
+            }
             let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
             // No text form has one, so the value could not be read back.
             if vector.lexemes().iter().any(|l| l.word.is_empty()) {
@@ -1069,6 +1076,15 @@ mod tests {
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(registry::builtin_env(), &cfg);
         f(&ctx)
+    }
+
+    #[test]
+    fn tsvector_recv_refuses_a_negative_lexeme_count_as_an_internal_error() {
+        // PG tsvector_recv: `invalid size of tsvector` is an elog, so SQLSTATE XX000.
+        let neg = (-1i32).to_be_bytes();
+        let e = with_ctx(|ctx| err_of(recv(ctx, TypeId::of(3614), &neg)));
+        assert_eq!(e.sqlstate.code(), "XX000");
+        assert_eq!(e.message, "invalid size of tsvector");
     }
 
     fn err_of<T: std::fmt::Debug>(r: Result<T>) -> PgError {

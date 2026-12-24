@@ -1,6 +1,7 @@
 //! `pg_get_object_address(type, names, args)` (PG `objectaddress.c`): check the shape of the two
 //! lists for the object type, then look the object up as the statements naming it do.
 
+use crate::ddl::seclabel::SEQUENCE_COLUMNS;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::ProcKind;
 use pgarbor_types::names::{display_name, parse_type_string};
@@ -11,7 +12,7 @@ use super::info::{resolve_relation_text, OBJECT_TYPE_WORDS};
 use crate::ddl::ext_spec::QName;
 use crate::env::CatalogEnv;
 use crate::errors;
-use crate::model::{ObjClass, ObjectAddress, RelKind};
+use crate::model::{SYSTEM_COLUMNS, ObjClass, ObjectAddress, RelKind};
 
 /// Words of `pg_get_object_address` that name something PostgreSQL has no address for.
 const UNSUPPORTED_WORDS: &[&str] = &[
@@ -90,6 +91,15 @@ fn column(env: &CatalogEnv, names: &[String]) -> Result<(Oid, i16)> {
         .relation(oid)
         .and_then(|r| r.columns.iter().position(|c| !c.dropped && c.name == *column))
         .and_then(|at| i16::try_from(at + 1).ok());
+    // As in `pg_attribute`: a relation with storage has the system columns too, and a sequence has its own.
+    let kind = env.snapshot().class_identity(oid).map(|(_, _, kind)| kind);
+    let system = kind.filter(|k| k.has_system_columns() || k.has_storage());
+    let number = number
+        .or_else(|| system.and_then(|_| SYSTEM_COLUMNS.iter().find(|(_, name)| name == column).map(|(n, _)| *n)))
+        .or_else(|| {
+            let at = SEQUENCE_COLUMNS.iter().position(|name| kind == Some(RelKind::Sequence) && *name == column.as_str())?;
+            i16::try_from(at + 1).ok()
+        });
     number.map(|n| (oid, n)).ok_or_else(|| {
         PgError::new(
             SqlState::UNDEFINED_COLUMN,

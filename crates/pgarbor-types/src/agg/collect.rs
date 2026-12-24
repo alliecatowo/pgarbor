@@ -515,11 +515,11 @@ impl AggState for JsonbObjectAgg {
         Ok(())
     }
 
-    fn finalize(&self, _ctx: &FuncCtx) -> Result<Datum> {
+    fn finalize(&self, ctx: &FuncCtx) -> Result<Datum> {
         if !self.started {
             return Ok(Datum::Null);
         }
-        Ok(Datum::Jsonb(Jsonb::object_from_pairs(self.pairs.clone())))
+        Ok(Datum::Jsonb(Jsonb::object_from_pairs_in(ctx.env.database_text().encoding, self.pairs.clone())))
     }
 }
 

@@ -121,6 +121,52 @@ impl IdAllocator {
 
 /// Next row id for `relid` in the txn's branch/database (seeding as in the module docs, using
 /// `txn.engine().branch_head(..)` — the latest head, not the txn snapshot).
+impl IdAllocator {
+    /// `(table, next row id, next slot)` of the tables of one database whose counters are loaded.
+    pub(crate) fn counters(&self, branch: BranchId, database: Oid) -> Vec<(RelId, u64, u64)> {
+        let tables = self.tables();
+        let of = tables.iter().filter(|(k, _)| k.0 == branch && k.1 == database);
+        of.map(|(k, c)| (k.2, c.rowid, c.slot)).collect()
+    }
+
+    pub(crate) fn next_oid_of(&self, branch: BranchId, database: Oid) -> Option<Oid> {
+        self.oids.lock().unwrap_or_else(|e| e.into_inner()).get(&(branch, database)).copied()
+    }
+
+    /// Never hand out again what a prepared transaction of an earlier run may have used: its rows are not
+    /// in the tree the counters are otherwise read from.
+    pub(crate) fn reserve_counters(&self, head: &dyn KvRead, table: TableKey, rowid: u64, slot: u64) -> Result<()> {
+        let relid = table.2;
+        let mut tables = self.tables();
+        let c = match tables.entry(table) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let stored = match max_rowid(head, relid)? {
+                    None => 1,
+                    Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+                };
+                let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, free: FreeSlots::default() })
+            }
+        };
+        c.rowid = c.rowid.max(rowid);
+        c.slot = c.slot.max(slot);
+        // Freed slots may be among those it took; they are found again by the next VACUUM.
+        c.free = FreeSlots::default();
+        Ok(())
+    }
+
+    pub(crate) fn reserve_oid(&self, branch: BranchId, database: Oid, next: Oid) {
+        let mut oids = self.oids.lock().unwrap_or_else(|e| e.into_inner());
+        let known = oids.entry((branch, database)).or_insert(next);
+        *known = next.max(*known);
+    }
+
+    pub(crate) fn reserve_storage_id(&self, id: u64) {
+        self.storages.fetch_max(id, Ordering::Relaxed);
+    }
+}
+
 pub fn next_rowid(txn: &Txn, relid: RelId) -> Result<u64> {
     Ok(next_rowids(txn, relid, 1)?.start)
 }

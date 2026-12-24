@@ -25,6 +25,7 @@
 //! * [`limit_paths`]: the input is planned for the part of its rows that is read, and a sort keeps no more than these.
 //! * [`distinct_paths`]: sorted input (`Unique`), or a hash table (`HashAggregate`) for plain DISTINCT of hashable types.
 //!   The keys are sorted in the sequence of the ORDER BY, so that another sort is not needed.
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_sql::ir::ExprKind;
@@ -96,10 +97,18 @@ fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (
     }
     let mut lower = p.input.vars.clone();
     let mut lower_out = vec![None; lower.len()];
+    // One lower slot per target: ORDER BY and DISTINCT ON naming the same target share its value, so a
+    // volatile key is computed once per row (PG `make_sort_input_target` keys on the sort group).
+    let mut slot_for: HashMap<usize, usize> = HashMap::new();
     let mut slot_of = |i: usize| {
+        if let Some(&slot) = slot_for.get(&i) {
+            return slot;
+        }
         lower.push(p.exprs[i].clone());
         lower_out.push(projected.out.get(i).cloned());
-        lower.len() - 1
+        let slot = lower.len() - 1;
+        slot_for.insert(i, slot);
+        slot
     };
     let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
     let distinct = match &sel.distinct {

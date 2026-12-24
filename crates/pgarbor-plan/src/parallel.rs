@@ -11,6 +11,7 @@
 use pgarbor_catalog::model::relation::Persistence;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::catalog_data::proc_costs::builtin_parallel;
 use pgarbor_types::catalog_data::Volatility;
 
@@ -100,6 +101,7 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         || writes_or_locks(&plan.root)
         || !plan.ctes.is_empty()
         || plan.deps.functions.iter().any(|f| parallel_class(st, *f) == b'u')
+        || unsafe_anywhere(st, plan)
     {
         return Ok(());
     }
@@ -142,6 +144,68 @@ fn parallel_class(st: &PlannerState<'_>, function: Oid) -> u8 {
     }
 }
 
+/// `proparallel` as `max_parallel_hazard` ranks it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Hazard {
+    Safe,
+    Restricted,
+    Unsafe,
+}
+
+fn function_hazard(st: &PlannerState<'_>, function: Oid) -> Hazard {
+    match parallel_class(st, function) {
+        b's' => Hazard::Safe,
+        b'r' => Hazard::Restricted,
+        _ => Hazard::Unsafe,
+    }
+}
+
+fn cast_hazard(st: &PlannerState<'_>, steps: &[CastStep]) -> Hazard {
+    let step = |step: &CastStep| match step {
+        CastStep::Func { proc, .. } => function_hazard(st, *proc),
+        CastStep::ArrayCoerce { elem_plan } => cast_hazard(st, &elem_plan.steps),
+        CastStep::DomainCheck { .. } => Hazard::Restricted,
+        _ => Hazard::Safe,
+    };
+    steps.iter().map(step).max().unwrap_or(Hazard::Safe)
+}
+
+/// The hazard of what this node of an expression calls itself (`check_functions_in_node`), without its arguments.
+fn node_hazard(st: &PlannerState<'_>, x: &BoundExpr) -> Hazard {
+    let op = |proc: Oid| function_hazard(st, proc);
+    match &x.kind {
+        ExprKind::FuncCall(f) => op(f.func),
+        ExprKind::Op(o) => op(o.op.proc),
+        ExprKind::DistinctFrom(d) => op(d.eq.proc),
+        ExprKind::NullIf(n) => op(n.eq.proc),
+        ExprKind::ScalarArrayOp(a) => op(a.op.proc),
+        ExprKind::RowCompare(r) => r.ops.iter().map(|o| op(o.proc)).max().unwrap_or(Hazard::Safe),
+        ExprKind::Cast(c) => cast_hazard(st, &c.plan.steps),
+        // The domain's constraints are not looked into (clauses.c).
+        ExprKind::CoerceToDomain(_) => Hazard::Restricted,
+        _ => Hazard::Safe,
+    }
+}
+
+/// Whether some expression of the plan calls a parallel unsafe function, which rules out any `Gather`.
+fn unsafe_anywhere(st: &PlannerState<'_>, plan: &Plan) -> bool {
+    let mut nodes: Vec<&PlanNode> = vec![&plan.root];
+    nodes.extend(plan.subplans.iter().map(|def| &def.plan));
+    let mut found = false;
+    while let Some(node) = nodes.pop() {
+        let mut exprs = Vec::new();
+        crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+        for e in exprs {
+            e.walk(&mut |x: &BoundExpr| {
+                found |= node_hazard(st, x) == Hazard::Unsafe;
+                !found
+            });
+        }
+        nodes.extend(node.children());
+    }
+    found
+}
+
 /// Whether `e` can be computed by any participant: no sub-plan, and only parallel safe functions.
 fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
     let mut safe = true;
@@ -151,8 +215,7 @@ fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
             ExprKind::SubPlan(call) => cx.subplans.iter().find(|def| def.id == call.plan_id).is_some_and(|def| {
                 def.volatility != Volatility::Volatile && runs_in_worker(cx, &def.plan)
             }),
-            ExprKind::FuncCall(f) => parallel_class(cx.st, f.func) == b's',
-            _ => true,
+            _ => node_hazard(cx.st, x) == Hazard::Safe,
         };
         safe
     });

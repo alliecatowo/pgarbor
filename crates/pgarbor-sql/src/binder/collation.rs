@@ -302,7 +302,7 @@ impl Assign<'_, '_> {
         }
         let state = match &mut e.kind {
             ExprKind::Param(number) if own != 0 => State::implicit(
-                super::plhook::param_collation(self.b.src, *number).unwrap_or_else(|| {
+                super::plhook::param_collation(self.b.src, *number, self.b.env).unwrap_or_else(|| {
                     match super::plhook::call_collation(self.b.src) {
                         0 => own,
                         call => call,

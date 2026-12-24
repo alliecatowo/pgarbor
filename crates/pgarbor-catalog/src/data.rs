@@ -23,6 +23,8 @@ pub struct CatalogData {
     pub memberships: BTreeMap<Oid, RoleMembership>,
     pub databases: BTreeMap<Oid, Database>,
     pub descriptions: BTreeMap<DescriptionKey, String>,
+    /// Security labels by object and provider (amendment pgarbor-catalog-seclabel).
+    pub seclabels: BTreeMap<SecLabelKey, String>,
     pub triggers: BTreeMap<Oid, crate::model::object::Trigger>,
     /// Extensibility objects (operators, aggregate definitions, operator families/classes, casts,
     /// conversions, collations, extensions), amendment pgarbor-catalog-09.
@@ -109,7 +111,7 @@ impl CatalogData {
             ObjKind::Stats => self.stats.remove(&oid).is_some(),
             ObjKind::Tablespace => self.tablespaces.remove(&oid).is_some(),
             ObjKind::ParameterAcl => self.parameter_acls.remove(&oid).is_some(),
-            ObjKind::Description => false,
+            ObjKind::Description | ObjKind::SecLabel => false,
         }
     }
 
@@ -131,7 +133,7 @@ impl CatalogData {
             ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
             ObjKind::Tablespace => CatalogObject::Tablespace(self.tablespaces.get(&oid)?.clone()),
             ObjKind::ParameterAcl => CatalogObject::ParameterAcl(self.parameter_acls.get(&oid)?.clone()),
-            ObjKind::Description => return None,
+            ObjKind::Description | ObjKind::SecLabel => return None,
         })
     }
 

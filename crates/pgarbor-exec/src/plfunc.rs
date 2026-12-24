@@ -542,7 +542,7 @@ pub fn call_sql_function(
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
     let stmts = match &f.sql_body {
-        Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
+        Some(body) => pgarbor_sql::parse_routine_body_in(cx.se.io_ctx().env.database_text().encoding, &body.sql),
         None => spi::parse_in_session(cx, &f.body),
     }
     .map_err(|e| sql_fn_context(e, f, 0, None))?;
@@ -552,6 +552,8 @@ pub fn call_sql_function(
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let collation = if f.sql_body.is_some() { 0 } else { collation };
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
     let n = stmts.len();
     let mut inline = false;

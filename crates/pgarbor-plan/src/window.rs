@@ -25,6 +25,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use std::rc::Rc;
 
 use std::cmp::Reverse;
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use pgarbor_sql::ir::{
     BoundExpr, BoundSelect, DistinctSpec, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, SortExpr, SortKey,
     WindowDef, WindowFunc,
@@ -424,15 +425,13 @@ pub(crate) fn run_condition(
     let own = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt_index);
     [(left, right, true), (right, left, false)].into_iter().find_map(|(column, other, func_left)| {
         let ExprKind::Column(c) = &column.kind else { return None };
-        // A column of a query around stays where it is: inside the sub-select it would be one level further out.
-        let reads = |e: &BoundExpr| matches!(e.kind, ExprKind::Column(_) | ExprKind::WindowFunc(_) | ExprKind::Aggref(_));
-        if !own(column) || other.any(&mut |e| reads(e)) {
+        if !own(column) || other.any(&mut |e| own(e) || matches!(e.kind, ExprKind::WindowFunc(_) | ExprKind::Aggref(_))) {
             return None;
         }
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;
         let ExprKind::WindowFunc(f) = &value.kind else { return None };
         // PG `check_output_expressions` and `find_window_run_conditions`.
-        if crate::cte::expr_volatile(value) || value.contains_sublink() {
+        if crate::cte::expr_volatile(value) || value.contains_sublink() || correlated_sublink(other) {
             return None;
         }
         let mut node = input;
@@ -465,6 +464,17 @@ pub(crate) fn run_condition(
         let kind = ExprKind::Op(Box::new(OpExpr { op, args }));
         Some((BoundExpr { kind, ty: q.ty, collation: q.collation }, keep))
     })
+}
+
+/// Whether a sub-select of `e` reads a column from outside itself (PG would make it a `SubPlan`, which
+/// keeps a condition from being pushed down).
+fn correlated_sublink(e: &BoundExpr) -> bool {
+    let mut found = false;
+    let walked = walk_expr(&mut e.clone(), 0, &mut |x, depth| {
+        found |= depth > 0 && matches!(&x.kind, ExprKind::Column(c) if c.levels_up >= depth);
+        Ok(false)
+    });
+    found || walked.is_err()
 }
 
 /// Give `condition` to the window of the sub-select `plan` whose function it compares.
@@ -631,7 +641,7 @@ impl Window {
                 let mut c = c.clone();
                 if let ExprKind::Op(o) = &mut c.kind {
                     for arg in o.args.iter_mut().filter(|a| !matches!(a.kind, ExprKind::WindowFunc(_))) {
-                        *arg = subplan::process_parts_over(st, &vars, arg.clone())?;
+                        *arg = subplan::process_sublinks_over(st, &vars, arg.clone())?;
                     }
                 }
                 all.push(c);

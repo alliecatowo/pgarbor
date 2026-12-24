@@ -162,3 +162,25 @@ fn a_join_shows_that_its_inner_rows_are_unique() {
     assert!(!plan("", unique).contains("Inner Unique"));
     assert!(!plan(", VERBOSE", other).contains("Inner Unique"));
 }
+
+/// `<>` estimates one minus the `=` estimate, which leaves out the NULLs of both inputs, so either order of
+/// the inputs estimates the same rows: PostgreSQL 18.6 gives 985800 for both.
+#[test]
+fn a_not_equal_join_estimates_the_same_in_either_order() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TABLE na(k int); CREATE TABLE nb(k int);
+         INSERT INTO na SELECT g % 7 FROM generate_series(1, 1000) g;
+         INSERT INTO nb SELECT CASE WHEN g % 10 = 0 THEN g % 5 ELSE NULL END FROM generate_series(1, 1000) g;
+         ANALYZE na; ANALYZE nb",
+    )
+    .expect("setup");
+    for query in ["SELECT * FROM na a JOIN nb b ON a.k <> b.k", "SELECT * FROM nb b JOIN na a ON a.k <> b.k"] {
+        let first = match &rows(&mut s, &format!("EXPLAIN {query}"))[0][0] {
+            Datum::Text(line) => line.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert!(first.contains("rows=985800 "), "{query}: {first}");
+    }
+}

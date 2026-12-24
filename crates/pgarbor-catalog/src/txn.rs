@@ -320,13 +320,49 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// Delete every description attached to `(classoid, objoid)` (all sub-ids).
+    /// Delete every description attached to `(classoid, objoid)` (all sub-ids), and every security
+    /// label of the object (PG deletes both with the object: `deleteSharedDependencyRecords` and
+    /// `DeleteSecurityLabel`).
     pub fn clear_descriptions(&mut self, classoid: Oid, objoid: Oid) -> Result<()> {
         let keys: Vec<DescriptionKey> =
             self.data.descriptions.keys().filter(|k| k.classoid == classoid && k.objoid == objoid).copied().collect();
         for k in keys {
             self.set_description(k, None)?;
         }
+        let labels: Vec<SecLabelKey> = self
+            .data
+            .seclabels
+            .keys()
+            .filter(|k| k.target.classoid == classoid && k.target.objoid == objoid)
+            .cloned()
+            .collect();
+        for k in labels {
+            self.set_seclabel(&k, None)?;
+        }
+        Ok(())
+    }
+
+    /// Set (or with `None` delete) the security label of one provider on one object
+    /// (PG `SetSecurityLabel`: an existing label of the same provider is replaced).
+    pub fn set_seclabel(&mut self, key: &SecLabelKey, label: Option<&str>) -> Result<()> {
+        match label {
+            Some(l) => {
+                persist::put_seclabel_version(&mut *self.store, key, l, self.version)?;
+                match self.version {
+                    Some(version) => self.data.versions.seclabels.insert(key.clone(), version),
+                    None => self.data.versions.seclabels.remove(key),
+                };
+                self.data.seclabels.insert(key.clone(), l.to_string());
+            }
+            None => {
+                persist::delete_seclabel(&mut *self.store, key)?;
+                self.data.seclabels.remove(key);
+                self.data.versions.seclabels.remove(key);
+            }
+        }
+        self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::seclabel_key(key));
+        self.dirty = true;
+        self.changed = true;
         Ok(())
     }
 
@@ -358,7 +394,8 @@ impl<'a> CatalogTxn<'a> {
         }
         apply(&mut r)?;
         let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
-        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
+        let tablespace = Some(r.tablespace).filter(|space| *space != builtin.tablespace);
+        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns, tablespace };
         self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
     }
 
@@ -525,7 +562,7 @@ impl<'a> CatalogTxn<'a> {
 }
 
 /// The inheritance and partition parents of a relation.
-fn parents(rel: &Relation) -> Vec<Oid> {
+pub(crate) fn parents(rel: &Relation) -> Vec<Oid> {
     rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
 }
 

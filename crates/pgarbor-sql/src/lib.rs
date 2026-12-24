@@ -59,5 +59,5 @@ pub mod view_trailer_opts;
 
 pub use binder::{bind, bind_keeping_notices, BindContext, BindOutput, BindSession};
 pub use ir::{BoundExpr, BoundQuery, BoundStatement, ExprKind};
-pub use parser::{parse, parse_client, Lexing, parse_expr_text, parse_one, parse_routine_body, Parsed, RawStatement};
+pub use parser::{parse, parse_client, Lexing, parse_expr_text, parse_one, parse_in, parse_routine_body, parse_routine_body_in, Parsed, RawStatement};
 pub use source::SourceMap;

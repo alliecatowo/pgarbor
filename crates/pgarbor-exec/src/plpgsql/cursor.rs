@@ -1,5 +1,6 @@
 //! PL/pgSQL cursors: OPEN / FETCH / MOVE / CLOSE and FOR over a bound cursor (PG `exec_stmt_open`,
 //! `exec_stmt_fetch`, `exec_stmt_close`, `exec_stmt_forc`) over [`crate::cursors`] portals.
+use pgarbor_types::text::format::quote_identifier;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -103,9 +104,10 @@ impl Interp {
             .map(|(k, v)| {
                 let text = v.clone().unwrap_or_default();
                 let sep = if text.contains("--") { "\n" } else { " " };
-                format!("{text}{sep}AS {}", decl.args[k].0)
+                // PG `read_cursor_args` quotes the name as an identifier.
+                Ok(format!("{text}{sep}AS {}", quote_identifier(&decl.args[k].0)?))
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let mut evaluated = Vec::new();
         if !list.is_empty() {
             let offset = args.map_or(0, |a| a.offset);

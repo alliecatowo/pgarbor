@@ -248,8 +248,8 @@ fn fixed_receive_size(symbol: &str, len: usize) -> Option<usize> {
         | "regprocedurerecv" | "regoperrecv" | "regoperatorrecv" | "regclassrecv" | "regtyperecv"
         | "regconfigrecv" | "regdictionaryrecv" | "regrolerecv" | "regnamespacerecv" | "regcollationrecv" => 4,
         "tidrecv" | "macaddr_recv" => 6,
-        // Six bytes, or eight when the message holds exactly eight.
-        "macaddr8_recv" => if len == 8 { 8 } else { 6 },
+        // Six bytes only when the whole message is six bytes (PG `macaddr8_recv`: `buf->len == 6`).
+        "macaddr8_recv" => if len == 6 { 6 } else { 8 },
         "int8recv" | "float8recv" | "xid8recv" | "time_recv" | "timestamp_recv" | "timestamptz_recv"
         | "cash_recv" | "pg_lsn_recv" => 8,
         "timetz_recv" => 12,
@@ -361,5 +361,15 @@ mod binary_length_tests {
         assert_eq!(super::fixed::<2>(&[1]).unwrap_err().message, "insufficient data left in message");
         assert_eq!(super::fixed::<2>(&[1, 2, 3]).unwrap_err().message, "incorrect binary data format");
         assert_eq!(super::bytes::<1>(&[]).unwrap_err().message, "no data left in message");
+    }
+
+    #[test]
+    fn macaddr8_width_is_six_only_for_a_six_byte_message() {
+        // PG macaddr8_recv reads 6 bytes when the message is 6 long, otherwise 8: 7 bytes runs out.
+        let width = |len: usize| super::fixed_receive_size("macaddr8_recv", len);
+        assert_eq!(width(6), Some(6));
+        assert_eq!(width(7), Some(8));
+        assert_eq!(width(8), Some(8));
+        assert_eq!(width(9), Some(8));
     }
 }

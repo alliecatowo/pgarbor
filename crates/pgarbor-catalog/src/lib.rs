@@ -61,6 +61,7 @@ pub mod printer;
 pub mod resolve;
 pub mod row_security;
 pub mod row_versions;
+pub mod seclabel;
 pub mod search_path;
 pub mod session;
 pub mod snapshot;

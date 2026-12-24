@@ -940,9 +940,8 @@ impl AggregateOp {
                 Some(&at) => {
                     for ((c, into), from) in self.calls.iter().zip(&mut table.groups[at].insts).zip(group.insts) {
                         if let (GroupState::Builtin(a), GroupState::Builtin(b)) = (&mut into.state, &from.state) {
-                            if let Some(partial) = b.partial() {
-                                with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
-                            }
+                            let partial = b.partial().ok_or_else(|| PgError::internal("this aggregate state cannot be combined"))?;
+                            with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| a.combine(partial, fc))?;
                         }
                     }
                 }
