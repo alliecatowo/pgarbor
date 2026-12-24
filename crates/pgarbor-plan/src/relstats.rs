@@ -12,7 +12,7 @@ use pgarbor_catalog::model::stats::{
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
 use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
@@ -30,6 +30,7 @@ const DEFAULT_PAGES: f64 = 10.0;
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+const DEFAULT_EQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
     /// How often the scan is repeated, each time for other values of an outer row.
@@ -108,7 +109,7 @@ impl<'a> RelEstimate<'a> {
         };
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
-        let extended = extended::Extended::load(env, table, stats);
+        let extended = extended::Extended::load(st.ctx, table, stats);
         Ok(Some(RelEstimate { extended, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
     }
 
@@ -255,16 +256,7 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => match &strip_relabel(&s.left).kind {
-                ExprKind::Column(c) => match &s.right.kind {
-                    ExprKind::Array(a) => a.elements.iter().map(|v| self.equal(c.attnum, self.value(v))).sum(),
-                    _ => match self.value(&s.right) {
-                        Some(Datum::Array(a)) => a.items.iter().map(|v| self.equal(c.attnum, Some(v))).sum(),
-                        _ => self.equal(c.attnum, None) * UNKNOWN_ARRAY_LENGTH,
-                    },
-                },
-                _ => cost::sel_of(e),
-            },
+            ExprKind::ScalarArrayOp(s) => self.array_selectivity(s).unwrap_or_else(|| cost::sel_of(e)),
             // `V` is `V = true` (`boolvarsel`).
             ExprKind::Column(c) => match self.column(c.attnum) {
                 Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
@@ -291,6 +283,65 @@ impl<'a> RelEstimate<'a> {
             },
         };
         sel.clamp(0.0, 1.0)
+    }
+
+    /// `scalararraysel` of a column compared with the elements of an array.
+    fn array_selectivity(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let column = match &strip_relabel(&s.left).kind {
+            ExprKind::Column(c) => Some(c.attnum),
+            _ => None,
+        };
+        let op = s.op.name.as_str();
+        if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
+            return None;
+        }
+        let elements: Vec<Option<&Datum>> = match &s.right.kind {
+            ExprKind::Array(a) => a.elements.iter().map(|v| self.value(v)).collect(),
+            _ => match self.value(&s.right) {
+                Some(Datum::Array(a)) => a.items.iter().map(Some).collect(),
+                _ => Vec::new(),
+            },
+        };
+        let each = |value: Option<&Datum>| {
+            let Some(attnum) = column else {
+                return match op {
+                    "=" => DEFAULT_EQ_SEL,
+                    "<>" => 1.0 - DEFAULT_EQ_SEL,
+                    _ => DEFAULT_INEQ_SEL,
+                };
+            };
+            match op {
+                "=" => self.equal(attnum, value),
+                "<>" => 1.0 - self.equal(attnum, value) - self.column(attnum).map_or(0.0, |x| f64::from(x.null_frac)),
+                _ => match value {
+                    Some(v) if v.is_null() => 0.0,
+                    Some(v) => self.against(attnum, op, v).unwrap_or(DEFAULT_INEQ_SEL),
+                    None => DEFAULT_INEQ_SEL,
+                },
+            }
+        };
+        let shares: Vec<f64> = if elements.is_empty() {
+            if matches!(self.value(&s.right), Some(Datum::Array(_) | Datum::Null)) {
+                Vec::new()
+            } else {
+                vec![each(None); UNKNOWN_ARRAY_LENGTH as usize]
+            }
+        } else {
+            elements.into_iter().map(each).collect()
+        };
+        let (mut sel, mut disjoint) = if s.use_or { (0.0, 0.0) } else { (1.0, 1.0) };
+        for share in shares {
+            if s.use_or {
+                sel = sel + share - sel * share;
+                disjoint += share;
+            } else {
+                sel *= share;
+                disjoint += share - 1.0;
+            }
+        }
+        // Equalities with distinct constants cannot both hold, so their shares add up.
+        let exclusive = if s.use_or { op == "=" } else { op == "<>" };
+        Some(if exclusive && (0.0..=1.0).contains(&disjoint) { disjoint } else { sel })
     }
 
     /// Selectivity of a test of a boolean column (`booltestsel`).
@@ -504,6 +555,11 @@ impl<'a> RelEstimate<'a> {
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
     pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
         self.inequality(&ColumnTest { attnum, op, value })
+    }
+
+    fn against(&self, attnum: i16, op: &str, value: &Datum) -> Option<f64> {
+        let value = BoundExpr::new(ExprKind::Const(value.clone()), pgarbor_types::TypeId::UNKNOWN);
+        self.compared(attnum, op, &value)
     }
 
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.

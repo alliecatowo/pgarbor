@@ -20,7 +20,9 @@ use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeId};
 
 use super::{column_test, order, RelEstimate};
+use crate::context::PlanContext;
 use crate::index::strip_collate;
+use crate::simplify::simplify_node;
 
 /// Number of the first expression; the next ones count down from it, past every system column.
 const EXPRESSION: i16 = -1000;
@@ -61,7 +63,8 @@ fn at_rel_zero(e: &BoundExpr) -> Option<BoundExpr> {
 }
 
 /// The stored expression bound over `table`; `None` if it no longer binds.
-fn bind(env: &CatalogEnv, stored: &StoredExpr, table: Oid) -> Option<BoundExpr> {
+fn bind(plan: &PlanContext<'_>, stored: &StoredExpr, table: Oid) -> Option<BoundExpr> {
+    let env = plan.env;
     let ctx = BindContext {
         env,
         session: BindSession { database: String::new() },
@@ -73,19 +76,20 @@ fn bind(env: &CatalogEnv, stored: &StoredExpr, table: Oid) -> Option<BoundExpr> 
     let src = SourceMap::new(&stored.sql);
     let mut binder = Binder::new(&ctx, &src);
     let bound = bind_stored_expr(&mut binder, stored, table, ExprCtx::index_expr()).ok()?;
-    at_rel_zero(&bound)
+    // Constants are folded as in the conditions they are compared with.
+    at_rel_zero(&bound.transform(&mut |e| simplify_node(plan, e)).ok()?)
 }
 
 impl<'a> Extended<'a> {
-    pub fn load(env: &CatalogEnv, table: Oid, stats: Option<&'a RelationStats>) -> Extended<'a> {
+    pub fn load(plan: &PlanContext<'_>, table: Oid, stats: Option<&'a RelationStats>) -> Extended<'a> {
         let mut out = Extended::default();
         let Some(stats) = stats else { return out };
         for data in stats.extended.iter().filter(|e| !e.inherited) {
-            let Some(object) = env.snapshot().statistic_ext(data.statistic) else { continue };
+            let Some(object) = plan.env.snapshot().statistic_ext(data.statistic) else { continue };
             let mut dims = object.keys.clone();
             for (i, stored) in object.exprs.iter().enumerate() {
                 let found = data.exprs.as_ref().and_then(|all| all.get(i)).and_then(Option::as_ref);
-                let Some(bound) = bind(env, stored, table) else {
+                let Some(bound) = bind(plan, stored, table) else {
                     dims.push(0);
                     continue;
                 };
