@@ -86,6 +86,55 @@ fn constant_end(sig: &[&TokenWithSpan], at: usize) -> Option<usize> {
     }
 }
 
+/// gram.y `common_table_expr`: a CYCLE clause follows the parenthesized body of a CTE, or the SEARCH clause that
+/// follows that body (`SEARCH BREADTH FIRST BY cols SET col`). Anywhere else `cycle` is an ordinary name, as in
+/// `ALTER ROLE cycle IN DATABASE d SET ...`.
+fn cte_cycle_clause(sig: &[&TokenWithSpan], i: usize, word: &dyn Fn(usize) -> String) -> bool {
+    // `k` closes the body of a CTE: `name [(cols)] AS [[NOT] MATERIALIZED] ( ... )`.
+    let closes_cte_body = |k: usize| -> bool {
+        if !matches!(sig.get(k).map(|t| &t.token), Some(Token::RParen)) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let open = (0..k).rev().find(|&j| match sig[j].token {
+            Token::RParen => {
+                depth += 1;
+                false
+            }
+            Token::LParen if depth == 0 => true,
+            Token::LParen => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        let Some(open) = open else { return false };
+        match word(open.saturating_sub(1)).as_str() {
+            _ if open == 0 => false,
+            "AS" => true,
+            "MATERIALIZED" => open >= 2 && (word(open - 2) == "AS" || (word(open - 2) == "NOT" && open >= 3 && word(open - 3) == "AS")),
+            _ => false,
+        }
+    };
+    if i == 0 {
+        return false;
+    }
+    if closes_cte_body(i - 1) {
+        return true;
+    }
+    if i < 2 || word(i - 2) != "SET" || word(i - 1).is_empty() {
+        return false;
+    }
+    let search = (0..i).rev().find(|&j| word(j) == "SEARCH");
+    search.is_some_and(|s| {
+        s >= 1
+            && matches!(word(s + 1).as_str(), "BREADTH" | "DEPTH")
+            && word(s + 2) == "FIRST"
+            && word(s + 3) == "BY"
+            && closes_cte_body(s - 1)
+    })
+}
+
 pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     numeric_junk(toks, src)?;
     param_junk(toks, src)?;
@@ -187,7 +236,7 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
     // gram.y `opt_cycle_clause`: `SET mark TO AexprConst DEFAULT AexprConst`, where a constant is a
     // literal or `typename 'string'`, never a cast, a sign or a parenthesis.
     for i in 0..sig.len() {
-        if word(i) != "CYCLE" {
+        if word(i) != "CYCLE" || !cte_cycle_clause(&sig, i, &word) {
             continue;
         }
         let Some(set) = (i + 2..sig.len()).find(|&k| word(k) == "SET") else { continue };
@@ -686,6 +735,20 @@ mod tests {
         let e = parse(sql).expect_err(sql);
         assert_eq!(e.sqlstate.code(), "42601", "{sql}");
         (e.message.clone(), e.position)
+    }
+
+    /// `cycle` is a plain name outside a CTE, so a SET without DEFAULT after it is not a CYCLE clause. A CYCLE
+    /// clause on a CTE body still needs its DEFAULT, and the error is at the token that should have been DEFAULT.
+    #[test]
+    fn cycle_is_a_clause_only_after_a_cte_body() {
+        for sql in [
+            "CREATE FUNCTION cycle2(cycle int) RETURNS int LANGUAGE sql SET work_mem TO '4MB' AS 'select 1'",
+            "ALTER ROLE cycle IN DATABASE postgres SET work_mem TO '4MB'",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+        let (_, pos) = reject("WITH RECURSIVE t(n) AS (SELECT 1) CYCLE n SET c TO '4MB' SELECT 1");
+        assert_eq!(pos, Some(58));
     }
 
     /// `OWNER TO RoleSpec`: `none` is a grammar error (42939, positioned at the name, no DETAIL) however
