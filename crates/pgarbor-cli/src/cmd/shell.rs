@@ -187,7 +187,14 @@ fn run_sources_with(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, bran
     }
     if args.single_transaction {
         let end = if status != Exit::OK && stops_on_error(settings) { "ROLLBACK" } else { "COMMIT" };
-        if !transaction_step(ctx, session, end) && stops_on_error(settings) {
+        // Without a connection the step cannot be sent, and it counts as failed.
+        let sent = if settings.disconnected {
+            let _ = writeln!(ctx.err, "{}", shell_meta::NOT_CONNECTED);
+            false
+        } else {
+            transaction_step(ctx, session, end)
+        };
+        if !sent && stops_on_error(settings) {
             return Exit(3);
         }
     }
@@ -197,6 +204,7 @@ fn run_sources_with(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, bran
 /// One `-c` action: a backslash command or a query string, sent as one query as psql sends it.
 fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str) -> Exit {
     ctx.failed = false;
+    let failed_before = settings.connect_failed;
     // psql keeps the previous query per input source, and each -c is its own source: a bare `\g` sends nothing.
     settings.previous_query = None;
     if settings.echo_all {
@@ -218,7 +226,8 @@ fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut Shell
             e.render(ctx);
             Exit::FAILURE
         }
-        Ok(()) if ctx.failed => Exit::FAILURE,
+        // A `\c` that fails in a file this action included also fails the action.
+        Ok(()) if ctx.failed || (settings.connect_failed && !failed_before) => Exit::FAILURE,
         Ok(()) => Exit::OK,
     }
 }

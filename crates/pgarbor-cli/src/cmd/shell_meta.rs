@@ -748,18 +748,16 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetti
         }
         Err(error) => {
             CliError::from(error).render(ctx);
-            // As in psql: a script ends when `\c` cannot connect, and nothing after it runs on the old
-            // connection. A `\c` typed at a prompt keeps the connection it has.
+            // As in psql: a script ends when `\c` cannot connect, and nothing after it (not the next `-c`
+            // or `-f` either) runs on the old connection. A `\c` typed at a prompt keeps the connection it has.
             if !settings.interactive || settings.reads_a_file() {
                 ctx.failed = true;
                 settings.connect_failed = true;
-                if settings.interactive {
-                    // The session stays at its prompt with no connection, so its transaction ends.
-                    if session.txn_status() != pgarbor::TxnStatus::Idle {
-                        session.simple_query_raw("rollback");
-                    }
-                    settings.disconnected = true;
+                // The connection is gone, and its transaction with it.
+                if session.txn_status() != pgarbor::TxnStatus::Idle {
+                    session.simple_query_raw("rollback");
                 }
+                settings.disconnected = true;
             }
         }
     }

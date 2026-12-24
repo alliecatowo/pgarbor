@@ -374,6 +374,31 @@ fn a_failed_connect_given_to_c_exits_one() {
     }
 }
 
+/// psql 18.6 has no connection after a `\c` in a script fails, so later `-c` and `-f` actions run nothing:
+/// a query prints "not connected" and fails (status 1 for `-c`, 2 for a file); `\echo` still works.
+#[test]
+fn a_failed_connect_leaves_the_later_actions_without_a_connection() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    std::fs::write(&script, "select 99 as after;\n\\echo more\n").unwrap();
+    let run = |actions: &[&str]| {
+        let mut args = vec!["shell", path(&c.db), "-c", "\\c no_such_branch"];
+        args.extend_from_slice(actions);
+        let out = c.run(&args);
+        (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    for (actions, status) in [(["-c", "select 99"], 1), (["-f", path(&script)], 2)] {
+        let (code, out, err) = run(&actions);
+        assert_eq!(code, Some(status), "{err}");
+        assert!(err.contains("You are currently not connected to a database."), "{err}");
+        assert!(!out.contains("99") && !out.contains("more"), "{out}");
+    }
+    let (code, out, err) = run(&["-c", "\\echo still"]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(out.contains("still"), "{out}");
+}
+
 /// At a prompt psql ends an included file whose `\c` fails, and is left without a connection.
 #[cfg(unix)]
 #[test]
