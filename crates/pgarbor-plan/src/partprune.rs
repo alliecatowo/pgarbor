@@ -117,14 +117,87 @@ impl PruneTree {
         Ok(())
     }
 
-    /// Forget the start steps and the children not in `kept`, and number the others anew.
-    /// The `count` children of a node whose members are all children are read from the last to the first.
+    /// The `count` children of the node are read from the last to the first.
     pub(crate) fn reverse(&mut self, count: usize) {
         for (_, member) in &mut self.members {
-            if let PruneMember::Child(at) = member {
-                *at = count.saturating_sub(*at + 1);
+            match member {
+                PruneMember::Child(at) => *at = count.saturating_sub(*at + 1),
+                PruneMember::Below(tree) => tree.reverse(count),
             }
         }
+    }
+
+    /// Put in place of each child what `by` has for it.
+    pub(crate) fn replace_children(&mut self, by: &[PruneMember]) {
+        for (_, member) in &mut self.members {
+            match member {
+                PruneMember::Child(at) => {
+                    if let Some(new) = by.get(*at) {
+                        *member = new.clone();
+                    }
+                }
+                PruneMember::Below(tree) => tree.replace_children(by),
+            }
+        }
+    }
+
+    /// The children that are read through this level and those below.
+    pub(crate) fn children(&self, out: &mut Vec<usize>) {
+        for (_, member) in &self.members {
+            match member {
+                PruneMember::Child(at) => out.push(*at),
+                PruneMember::Below(tree) => tree.children(out),
+            }
+        }
+    }
+
+    /// Change the number of every child.
+    pub(crate) fn renumber(&mut self, to: &dyn Fn(usize) -> usize) {
+        for (_, member) in &mut self.members {
+            match member {
+                PruneMember::Child(at) => *at = to(*at),
+                PruneMember::Below(tree) => tree.renumber(to),
+            }
+        }
+    }
+
+    /// Make one child of the node of each run of `counts` children, numbered in their order. Gives, for the runs of
+    /// several, the tree of the node of their own.
+    pub(crate) fn group(&mut self, counts: &[usize]) -> Vec<Option<Box<PruneTree>>> {
+        let mut runs = Vec::with_capacity(counts.len());
+        let mut place = Vec::new();
+        let mut next = 0;
+        let mut start = 0;
+        for &count in counts {
+            runs.push((start, count, next));
+            place.extend(std::iter::repeat_n(next, count));
+            start += count;
+            next += usize::from(count > 0);
+        }
+        let mut own: Vec<Option<Box<PruneTree>>> = counts.iter().map(|_| None).collect();
+        for (_, member) in &mut self.members {
+            let mut read = Vec::new();
+            match member {
+                PruneMember::Child(at) => read.push(*at),
+                PruneMember::Below(tree) => tree.children(&mut read),
+            }
+            let Some(first) = read.iter().copied().min() else { continue };
+            let run = runs.iter().position(|(start, count, _)| (*start..start + count).contains(&first));
+            let Some((run, &(start, count, to))) = run.and_then(|r| Some((r, runs.get(r)?))) else { continue };
+            match member {
+                PruneMember::Below(tree) if count > 1 => {
+                    let mut tree = tree.clone();
+                    tree.renumber(&|at| at - start.min(at));
+                    if let Some(slot) = own.get_mut(run) {
+                        *slot = Some(tree);
+                    }
+                    *member = PruneMember::Child(to);
+                }
+                PruneMember::Below(tree) => tree.renumber(&|at| place.get(at).copied().unwrap_or(at)),
+                PruneMember::Child(at) => *at = to,
+            }
+        }
+        own
     }
 
     /// Number the children from `by` on: they come after those of others.

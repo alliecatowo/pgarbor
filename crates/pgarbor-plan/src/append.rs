@@ -140,8 +140,8 @@ pub(crate) fn append(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKey
         parts.extend(flat.iter().cloned());
     }
     // The pruning of inputs whose parts become parts of this node goes with them.
-    let shape = match combined_pruning(&inputs) {
-        Some(prune) if shape.prune.is_none() => Rc::new(Shape {
+    let shape = match combined_pruning(&inputs, shape.prune.as_deref()) {
+        Some(prune) => Rc::new(Shape {
             vars: shape.vars.clone(),
             out: shape.out.clone(),
             rels: shape.rels.clone(),
@@ -153,25 +153,38 @@ pub(crate) fn append(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKey
     node(st, &inputs, parts, keys.clone(), keys, (cost, rows), &shape)
 }
 
-/// One tree for the parts that `inputs` give to a node, if any of them has run-time pruning (PG gives an `Append`
-/// one list of pruning hierarchies). A step-less root leaves every entry to its own steps, and a part without any always
-/// stays.
-fn combined_pruning(inputs: &[Rc<Path>]) -> Option<Box<PruneTree>> {
-    let bounds = inputs.iter().find_map(|input| input.prune.as_ref())?.bounds.clone();
-    let mut members = Vec::new();
-    let mut at = 0;
-    for input in inputs {
-        match &input.prune {
-            Some(tree) if !input.parts.is_empty() => {
-                let mut tree = PruneTree::clone(tree);
-                tree.shift(at);
-                members.push((0, PruneMember::Below(Box::new(tree))));
-            }
-            _ => members.extend((at..at + input.parts.len().max(1)).map(|i| (0, PruneMember::Child(i)))),
-        }
-        at += input.parts.len().max(1);
+/// The tree for the parts that `inputs` give to a node, which counts them instead of the inputs, if that differs from
+/// `own`, the node's own pruning. PG gives an `Append` one list of pruning hierarchies: a step-less level leaves every
+/// entry to its own steps, and a part without any always stays.
+fn combined_pruning(inputs: &[Rc<Path>], own: Option<&PruneTree>) -> Option<Box<PruneTree>> {
+    if inputs.iter().all(|input| input.parts.len() <= 1) {
+        return None;
     }
-    Some(Box::new(PruneTree { bounds, start: Vec::new(), scan: Vec::new(), members }))
+    let bounds = own.or_else(|| inputs.iter().find_map(|input| input.prune.as_deref()))?.bounds.clone();
+    let level = |members| Box::new(PruneTree { bounds: bounds.clone(), start: Vec::new(), scan: Vec::new(), members });
+    let mut at = 0;
+    let mut given = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let count = input.parts.len().max(1);
+        given.push(match &input.prune {
+            Some(tree) if !input.parts.is_empty() => {
+                let mut tree = tree.clone().as_ref().clone();
+                tree.shift(at);
+                PruneMember::Below(Box::new(tree))
+            }
+            _ if count == 1 => PruneMember::Child(at),
+            _ => PruneMember::Below(level((at..at + count).map(|i| (0, PruneMember::Child(i))).collect())),
+        });
+        at += count;
+    }
+    Some(match own {
+        Some(own) => {
+            let mut tree = Box::new(own.clone());
+            tree.replace_children(&given);
+            tree
+        }
+        None => level(given.into_iter().map(|member| (0, member)).collect()),
+    })
 }
 
 /// An `Append` of inputs that are each sorted by `keys` and follow each other in that order.
