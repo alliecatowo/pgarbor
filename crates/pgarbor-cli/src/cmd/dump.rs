@@ -865,6 +865,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         moves.push_str(&format!("ALTER {keyword} {} SET TABLESPACE {target};\n",qualified_name(required(r,1)?,required(r,2)?)?));
     }}
     let view_defaults=if args.data_only {String::new()} else {view_column_defaults(s,&relations)?};
+    // The operators are created after the tables, so a column expression that uses a user-defined operator cannot
+    // be created before it. The dump refuses that, rather than write a table that the restore rejects.
+    if !args.data_only {for r in text_rows(s,"SELECT n.nspname, c.relname, o.oprname FROM pg_depend d JOIN pg_attrdef a ON a.oid=d.objid JOIN pg_class c ON c.oid=a.adrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_operator o ON o.oid=d.refobjid WHERE d.classid=2604 AND d.refclassid=2617 AND o.oid>=16384 ORDER BY 1, 2, 3")? {
+        blockers.push(format!("{} (table): an expression uses the user-defined operator {}",qualified_name(required(&r,0)?,required(&r,1)?)?,required(&r,2)?));
+    }}
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
