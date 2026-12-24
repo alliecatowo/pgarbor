@@ -10,6 +10,8 @@ mod tailoring;
 pub mod format;
 pub mod encoding;
 mod encoding_data;
+mod encoding_mb;
+mod encoding_mb_data;
 pub mod funcs;
 mod unicode;
 mod unicode_data;

@@ -1,9 +1,10 @@
 //! Encoding conversion functions (`convert`, `convert_from`, `convert_to`,
 //! `length(bytea, name)`), after the rules of `mbutils.c`.
 //!
-//! UTF8, SQL_ASCII and the single-byte encodings are complete, also as the encoding of a database. For
-//! the multibyte East Asian encodings only ASCII input is handled (it is identical in all of them);
-//! anything else is 0A000.
+//! UTF8, SQL_ASCII and the single-byte encodings are complete, also as the encoding of a database. The
+//! multibyte East Asian encodings are verified and converted to and from UTF8 by [`encoding_mb`] (EUC_JP,
+//! EUC_CN, EUC_KR, EUC_TW, SJIS, BIG5, GBK, UHC, JOHAB); as the encoding of a database, or for EUC_JIS_2004,
+//! SHIFT_JIS_2004 and GB18030 conversions, they are 0A000.
 //!
 //! Values are Rust strings whatever the encoding of the database is:
 //!
@@ -19,6 +20,7 @@ use std::borrow::Cow;
 use pgarbor_common::{PgError, Result, SqlState};
 
 use super::encoding_data::{DIRECT, TO_UNICODE};
+use super::encoding_mb;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TypeEnv};
 use crate::datum::Datum;
@@ -75,6 +77,7 @@ fn invalid_sequence(encoding: i32, rest: &[u8]) -> PgError {
         Some(b) if encoding == UTF8 && b & 0xe0 == 0xc0 => 2,
         Some(b) if encoding == UTF8 && b & 0xf0 == 0xe0 => 3,
         Some(b) if encoding == UTF8 && b & 0xf8 == 0xf0 => 4,
+        Some(_) if encoding_mb::is_multibyte(encoding) => encoding_mb::mblen(encoding, rest),
         _ => 1,
     };
     PgError::new(
@@ -291,6 +294,9 @@ fn verify(bytes: &[u8], encoding: i32) -> Result<usize> {
     if encoding == SQL_ASCII || single_byte(encoding).is_some() || bytes.is_ascii() {
         return Ok(bytes.len());
     }
+    if encoding_mb::is_multibyte(encoding) {
+        return encoding_mb::check(encoding, bytes).map_err(bad_from);
+    }
     Err(multibyte_unsupported(encoding))
 }
 
@@ -327,6 +333,9 @@ fn transcode(bytes: &[u8], from: i32, to: i32) -> Result<Vec<u8>> {
     if bytes.is_ascii() {
         return Ok(bytes.to_vec());
     }
+    if encoding_mb::is_multibyte(other) {
+        return transcode_multibyte(bytes, from, to, other);
+    }
     let table = single_byte(other).ok_or_else(|| multibyte_unsupported(other))?;
     if from == UTF8 {
         let s = std::str::from_utf8(bytes).map_err(|_| invalid_sequence(UTF8, bytes))?;
@@ -355,6 +364,45 @@ fn transcode(bytes: &[u8], from: i32, to: i32) -> Result<Vec<u8>> {
         }
         Ok(out.into_bytes())
     }
+}
+
+/// Converts bytes verified as `from` (UTF-8 or the multibyte encoding `other`) to `to` through the table of
+/// `other`. A character the table does not have is 22P05 (PG `pg_do_encoding_conversion`).
+fn transcode_multibyte(bytes: &[u8], from: i32, to: i32, other: i32) -> Result<Vec<u8>> {
+    if !encoding_mb::has_table(other) {
+        return Err(multibyte_unsupported(other));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    if from == UTF8 {
+        let s = std::str::from_utf8(bytes).map_err(|_| invalid_sequence(UTF8, bytes))?;
+        for c in s.chars() {
+            if c.is_ascii() {
+                out.push(c as u8);
+                continue;
+            }
+            let code = encoding_mb::from_unicode(other, u32::from(c));
+            let code = code.ok_or_else(|| untranslatable(c.encode_utf8(&mut [0; 4]).as_bytes(), from, to))?;
+            // A multibyte character starts with a byte of 0x80 or more, so no leading zero is dropped by mistake.
+            out.extend(code.to_be_bytes().into_iter().skip_while(|&b| b == 0));
+        }
+        return Ok(out);
+    }
+    let mut at = 0;
+    while at < bytes.len() {
+        let len = if bytes[at] < 0x80 { 1 } else { encoding_mb::mblen(other, &bytes[at..]) };
+        let ch = bytes.get(at..at + len).ok_or_else(|| invalid_sequence(other, &bytes[at..]))?;
+        let mut buf = [0u8; 4];
+        let c = if len == 1 && ch[0] < 0x80 {
+            char::from(ch[0])
+        } else {
+            let key = ch.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b));
+            let code = encoding_mb::to_unicode(other, key).and_then(char::from_u32);
+            code.ok_or_else(|| untranslatable(ch, from, to))?
+        };
+        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        at += len;
+    }
+    Ok(out)
 }
 
 fn bytes_arg(args: &[Datum], i: usize) -> Result<&[u8]> {
