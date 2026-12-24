@@ -1434,8 +1434,8 @@ fn resolve_zone_name(name: &str, ctx: &FuncCtx) -> Result<NamedZone> {
     match tz::lookup_zone_in(&ctx.io.time_zone, &lower)? {
         Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
         Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
-        // A POSIX rule keeps its case (`M3.2.0` is a month rule only with the capital M): PG looks the
-        // name up as written once no abbreviation or zone name matches it.
+        // Abbreviations and zone names match in any case. A POSIX rule is looked up as written once
+        // no name matches it; its J and M markers are read in either case.
         Err(_) => match tz::lookup_zone_in(&ctx.io.time_zone, name)? {
             Ok(ZoneSpec::Fixed { secs_east, .. }) => Ok(NamedZone::Fixed(secs_east)),
             Ok(ZoneSpec::Region(word)) => Ok(NamedZone::Region(word)),
