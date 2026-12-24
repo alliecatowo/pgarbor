@@ -6,6 +6,7 @@
 //! its typical width. Where a column has no statistics the defaults of [`crate::cost`] hold.
 use std::cmp::Ordering;
 
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_catalog::model::stats::{
     ColumnStats, RelationStats, index_pages, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCELEM, KIND_MCV,
 };
@@ -65,36 +66,34 @@ struct ColumnTest<'e> {
     value: &'e BoundExpr,
 }
 
-/// Pages and rows of `rel`, last counted as `stats` say, now that `now` has been written, and the rows its
-/// indexes have entries of if there are more. Rows are never taken off: deleted ones leave their pages.
-fn grown(env: &CatalogEnv, rel: &Relation, stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
+/// Pages and rows of a relation, last counted as `stats` say, now that `now` has been written, and the rows
+/// its indexes have entries of if there are more. PostgreSQL takes its current number of pages and the
+/// density it had when counted.
+fn grown(stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
     let (pages, tuples) = (f64::from(stats.pages.max(0)), f64::from(stats.tuples));
     let Some(then) = stats.counted_at else { return (pages, tuples, None) };
-    let inserted = now.rows.saturating_sub(then.rows) as f64;
-    let versions = match now.versions.checked_sub(then.versions) {
-        Some(n) => n as f64,
-        // The table was rewritten: only its rows were left.
-        None => now.versions as f64 - tuples,
+    let now_pages = match now.versions.checked_sub(then.versions) {
+        Some(_) => pages + pages_of(now.versions).saturating_sub(pages_of(then.versions)) as f64,
+        // The table was rewritten.
+        None => pages_of(now.versions) as f64,
     };
-    // An update puts a second version next to the row. Later ones find that space free again.
-    let added = versions.min(tuples + 2.0 * inserted);
-    if added <= 0.0 {
-        return (pages, tuples, None);
+    let inserted = now.rows.saturating_sub(then.rows);
+    let entries = (inserted > 0).then(|| tuples + rows_of(inserted, per_page));
+    if now_pages == pages {
+        return (pages, tuples, entries);
     }
-    let width: usize = rel
-        .columns
-        .iter()
-        .filter(|c| c.is_visible())
-        .map(|c| match stats.column(c.attnum, false).map(|s| usize::try_from(s.width)) {
-            Some(Ok(known)) if known > 0 => known,
-            _ => typical_width(env, c.type_id),
-        })
-        .sum();
-    // The last page may have room.
-    let filled = (pages - 1.0).max(0.0) + added / f64::from(rows_of_width(width));
-    let now_pages = filled.ceil().max(pages);
     let density = if pages > 0.0 { tuples / pages } else { per_page };
-    (now_pages, (density * now_pages).round_ties_even(), Some(tuples + inserted))
+    (now_pages, (density * now_pages).round_ties_even(), entries)
+}
+
+/// Pages up to slot `slot`, which the counters of rows and versions give.
+fn pages_of(slot: u64) -> u64 {
+    slot.div_ceil(ROWS_PER_BLOCK)
+}
+
+/// The counters number slots, of which a page fills only the first ones.
+fn rows_of(slots: u64, per_page: f64) -> f64 {
+    (slots as f64 * (per_page / ROWS_PER_BLOCK as f64).min(1.0)).round_ties_even()
 }
 
 impl<'a> RelEstimate<'a> {
@@ -107,13 +106,11 @@ impl<'a> RelEstimate<'a> {
         let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
         let counted = stats.filter(|s| s.tuples >= 0.0);
         let (pages, tuples, entries) = match (counted, written) {
-            (Some(s), Some(now)) => grown(env, rel, s, now, per_page),
+            (Some(s), Some(now)) => grown(s, now, per_page),
             (Some(s), None) => (f64::from(s.pages.max(0)), f64::from(s.tuples), None),
             (None, Some(now)) => {
-                // Pages of old row versions are used again.
-                let versions = now.versions.min(now.rows.saturating_mul(2)) as f64;
-                let pages = (versions / per_page).ceil().max(DEFAULT_PAGES);
-                (pages, pages * per_page, Some(now.rows.min(now.versions) as f64))
+                let pages = (pages_of(now.versions) as f64).max(DEFAULT_PAGES);
+                (pages, pages * per_page, Some(rows_of(now.rows.min(now.versions), per_page)))
             }
             (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page, None),
         };

@@ -620,7 +620,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
                 None => None,
             };
             let (Some(idx), Some(interval)) = (btree, interval) else {
-                rowstore::renumber_rows(ex, td.oid)?;
+                rowstore::renumber_rows(ex, td.oid, None)?;
                 return Ok(found);
             };
             btree_order(ex, idx, &interval)?

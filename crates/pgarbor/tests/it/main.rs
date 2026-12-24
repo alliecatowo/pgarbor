@@ -126,6 +126,7 @@ mod catalog_ddl_p17;
 mod copy_freeze;
 mod copy_error_context;
 mod row_versions;
+mod page_room;
 mod row_order_pages;
 mod citext_old_fold;
 mod timezone_views;

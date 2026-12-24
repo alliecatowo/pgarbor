@@ -1141,6 +1141,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

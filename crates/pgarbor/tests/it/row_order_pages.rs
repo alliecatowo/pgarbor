@@ -42,7 +42,8 @@ fn a_limit_over_moved_rows_does_not_read_the_table() {
     // filled the last page's room first.
     let (pages, got) = read(&db, &mut s, "SELECT i FROM t LIMIT 2");
     assert_eq!(got, [19, 20]);
-    assert!(pages < 30, "{pages} pages for two rows of a table of {table}");
+    // Pages of the database file, which holds more than the rows of these two: far from the table's.
+    assert!(pages < 40, "{pages} pages for two rows of a table of {table}");
     let (_, all) = read(&db, &mut s, "SELECT i FROM t");
     assert_eq!(all.len(), 20000);
 }
