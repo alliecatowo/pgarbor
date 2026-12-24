@@ -132,12 +132,18 @@ fn security_restricted_operations_create_no_temporary_types() {
         ("create domain pg_temp.b as int", "cannot create a type in a temporary schema"),
         ("create type pg_temp.c as range (subtype = int)", "cannot create a type in a temporary schema"),
         ("create type pg_temp.d as (x int)", "cannot create temporary table"),
+        ("create view pg_temp.v as select 1 as x", "cannot create temporary table"),
+        ("create sequence pg_temp.s", "cannot create temporary table"),
+        ("alter table pg_temp.keep add column n serial", "cannot create temporary table"),
     ];
     for (i, (ddl, message)) in cases.iter().enumerate() {
         execute(&mut s, &format!("CREATE FUNCTION f{i}(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{ddl}'; RETURN $1; END $$"));
         let refused = format!("42501 {message} within security-restricted operation");
         check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
     }
+    // An index brings no type, and a shell type is allowed.
+    execute(&mut s, "CREATE FUNCTION g(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN CREATE INDEX ON pg_temp.keep(i); CREATE TYPE pg_temp.shell; RETURN $1; END $$");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT g(i) FROM t");
 }
 
 /// CVE-2026-120148: no extended statistics on anonymous records.

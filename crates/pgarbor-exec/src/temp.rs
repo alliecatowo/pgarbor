@@ -6,7 +6,7 @@ use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, RelKind};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, TypeDef};
 use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -22,25 +22,28 @@ pub(crate) fn check_temp_creation(cx: &ExecContext, persistence: Persistence) ->
     Ok(())
 }
 
-/// A temporary type shadows a permanent one like a temporary table does, so maintenance code running
-/// another user's functions may not create one either (18.7 `typecmds.c`). The error undoes the
-/// statement that made it.
+/// A temporary relation or type shadows a permanent type of the same name for the rest of the session, so
+/// maintenance code running another user's functions may create neither (18.7 `DefineRelation`,
+/// `typecmds.c`). An index has no type and a shell type is allowed. The error undoes the statement.
 pub(crate) fn check_restricted_types(snapshot: &CatalogSnapshot, created: &[ObjectAddress]) -> Result<()> {
     let temporary = |namespace: Oid| snapshot.namespace(namespace).is_some_and(|n| n.name.starts_with("pg_temp"));
-    for object in created {
-        let what = match object.class {
-            ObjClass::Relation => match snapshot.relation(object.oid) {
-                Some(r) if r.kind == RelKind::CompositeType && temporary(r.namespace) => "temporary table",
-                _ => continue,
-            },
-            ObjClass::Type => match snapshot.type_obj(object.oid) {
-                Some(t) if temporary(t.namespace) => "a type in a temporary schema",
-                _ => continue,
-            },
-            _ => continue,
-        };
+    let refuse = |what: &str| {
         let message = format!("cannot create {what} within security-restricted operation");
-        return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message))
+    };
+    // A relation is named before the row type it brings.
+    for object in created.iter().filter(|o| o.class == ObjClass::Relation) {
+        // Sequences and indexes are not among `relation`s; indexes are allowed.
+        let relation = snapshot.relation(object.oid).map(|r| r.namespace);
+        if relation.or_else(|| snapshot.sequence(object.oid).map(|q| q.namespace)).is_some_and(temporary) {
+            return refuse("temporary table");
+        }
+    }
+    for object in created.iter().filter(|o| o.class == ObjClass::Type) {
+        let found = snapshot.type_obj(object.oid).is_some_and(|t| !matches!(t.def, TypeDef::Shell) && temporary(t.namespace));
+        if found {
+            return refuse("a type in a temporary schema");
+        }
     }
     Ok(())
 }
