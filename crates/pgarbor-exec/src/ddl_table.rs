@@ -136,7 +136,7 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
             _ => commands.extend(tables.iter().map(|&table| (table, cmd))),
         }
     }
-    crate::ddl_order::not_null_first(&mut commands);
+    crate::ddl_order::in_pass_order(&mut commands)?;
     for &table in &tables {
         crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
     }
