@@ -7,7 +7,7 @@
 //! registries, so a typmod looked up in the wrong one is unknown rather than another shape.
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, LazyLock, PoisonError, RwLock, RwLockReadGuard};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock, RwLockReadGuard};
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -37,9 +37,9 @@ struct Descriptor {
 /// Field types and, for a named shape, column names.
 type ShapeKey = (Arc<[TypeId]>, Option<Arc<[String]>>);
 
-/// The record descriptors of one session.
+/// The record descriptors of one session, and the warnings that reading its records raised.
 #[derive(Debug, Default)]
-pub struct RecordShapes(RwLock<Shapes>);
+pub struct RecordShapes(RwLock<Shapes>, Mutex<Vec<PgError>>);
 
 #[derive(Debug, Default)]
 struct Shapes {
@@ -53,6 +53,16 @@ impl RecordShapes {
     pub fn process() -> &'static RecordShapes {
         static SHAPES: LazyLock<RecordShapes> = LazyLock::new(Default::default);
         &SHAPES
+    }
+
+    /// Keeps a warning until the session next collects its messages: type input and output have no
+    /// other way to the client.
+    pub fn warn(&self, warning: PgError) {
+        self.1.lock().unwrap_or_else(PoisonError::into_inner).push(warning);
+    }
+
+    pub fn take_warnings(&self) -> Vec<PgError> {
+        std::mem::take(&mut *self.1.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Intern resolved field types. Field typmods do not affect comparison, except the typmod of a

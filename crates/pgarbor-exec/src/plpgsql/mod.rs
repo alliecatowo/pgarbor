@@ -138,12 +138,12 @@ pub fn call_function(
             in_idx += 1;
         }
         let name = if a.name.is_empty() { format!("${}", pos + 1) } else { a.name.clone() };
-        if let Err(e) = crate::record_check::check_value(cx, ty.oid, &value) {
-            return Err(e.with_context_line(format!(
+        let value = crate::record_check::readable(cx, ty.oid, value).map_err(|e| {
+            e.with_context_line(format!(
                 "PL/pgSQL function {} while storing call arguments into local variables",
                 interp.sig
-            )));
-        }
+            ))
+        })?;
         let idx = interp.declare_var(cx, &name, ty, value)?;
         // `$n` names the n-th parameter, OUT parameters included.
         interp.param_slots.push(idx);
@@ -326,8 +326,8 @@ fn run_trigger_function(
         Some((Datum::Record(values), ty)) => {
             let var_fields = interp.retval_fields.take();
             let value = Datum::Record(values);
-            crate::record_check::check_value(cx, ty.oid, &value)
-                .and_then(|()| match value {
+            crate::record_check::readable(cx, ty.oid, value)
+                .and_then(|value| match value {
                     Datum::Record(values) => returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref()),
                     _ => Err(PgError::internal("trigger function returned a scalar")),
                 })

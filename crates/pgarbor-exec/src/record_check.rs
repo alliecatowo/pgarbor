@@ -7,13 +7,14 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::context::ExecContext;
 
-/// `value` as composite type `type_oid`; anything but a record passes.
-pub(crate) fn check_value(cx: &ExecContext, type_oid: Oid, value: &Datum) -> Result<()> {
+/// `value` as composite type `type_oid` now reads it; anything but a record passes.
+pub(crate) fn readable(cx: &ExecContext, type_oid: Oid, value: Datum) -> Result<Datum> {
     let Datum::Record(fields) = value else {
-        return Ok(());
+        return Ok(value);
     };
     let io = cx.se.io_ctx();
-    pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, type_oid, fields)
+    let reread = pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, type_oid, &fields)?;
+    Ok(Datum::Record(reread.unwrap_or(fields)))
 }
 
 /// A field selection was planned with the attribute's type of then (PG `ExecEvalFieldSelect`).

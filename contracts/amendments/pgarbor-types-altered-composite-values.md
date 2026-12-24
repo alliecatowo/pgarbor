@@ -7,7 +7,7 @@ and refuses to deform a stale one (22P07). `composite_type_mismatch` downgrades 
 
 `IoConfig` gains `composite_mismatch: CompositeMismatch` (`Error` default, `Warn`, `Disabled`).
 `record_version::check_fields` is called by `record_out`, `record_send`, field selection and the
-places PL/pgSQL takes a composite value in.
+places PL/pgSQL takes a composite value in. It gives back the fields to use under `warn`.
 
 ## What a value knows about its type
 
@@ -21,8 +21,9 @@ longer fits the attribute's type. Added and dropped attributes keep earlier valu
 - `using outdated tuple descriptor when deforming row type` is never raised.
 - `pg_attribute.attoptions` holds no `pg_attver`, and `binary_upgrade_set_next_attribute_versions`
   stays unimplemented.
-- `composite_type_mismatch = warn` returns 0A000 on a mismatch: typed values cannot be read as
-  another type, which is what PostgreSQL does after its warning.
+- Under `composite_type_mismatch = warn` a stale value is read again from its PostgreSQL layout.
+  That covers bool, the integer and float types, text and bytea. It is 0A000 after the warning for
+  other field types, and where PostgreSQL reads past the value or returns bytes that are not text.
 
 Building versions means a version per attribute in the catalog's `Column` (absent = 0) and one in
 `Datum::Record`, where "unknown" is never reported, so that older values are not refused.

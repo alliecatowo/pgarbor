@@ -31,6 +31,7 @@ use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
+use pgarbor_types::context::TypeEnv as _;
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
 
@@ -504,11 +505,18 @@ impl<'a> SessionEnv<'a> {
 
     /// Queue a NOTICE/WARNING for the client.
     pub fn notice(&self, n: PgError) {
+        self.collect_type_warnings();
         self.notices.borrow_mut().push(n);
+    }
+
+    /// Warnings of type input and output come before what is raised after them.
+    fn collect_type_warnings(&self) {
+        self.notices.borrow_mut().extend(self.env.record_shapes().take_warnings());
     }
 
     /// Drain queued notices.
     pub fn take_notices(&self) -> Vec<PgError> {
+        self.collect_type_warnings();
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 

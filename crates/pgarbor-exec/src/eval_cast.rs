@@ -373,7 +373,8 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, result_type: TypeId
             let index = usize::try_from(idx).map_err(|_| PgError::internal("invalid composite field number"))?;
             crate::record_check::check_field_type(&ex.cx, f.arg.ty.oid, index, result_type)?;
             let io = ex.cx.se.io_ctx();
-            pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
+            let reread = pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
+            let fields = reread.unwrap_or(fields);
             if let Some(value) = fields.get(index) {
                 return Ok(value.clone());
             }

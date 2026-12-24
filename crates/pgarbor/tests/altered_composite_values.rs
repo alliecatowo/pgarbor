@@ -52,3 +52,24 @@ fn a_domain_check_cannot_alter_the_table_whose_statistics_are_restored() {
         "55006 cannot ALTER TABLE \"r\" because it is being used by active queries in this session"
     );
 }
+
+/// Expected rows are what PostgreSQL 18.7 prints after its warning.
+#[test]
+fn a_stale_value_is_read_as_the_new_types_under_warn() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET composite_type_mismatch = warn");
+    for (n, (attributes, row, change, expected)) in [
+        ("a int, b int", "1, 2", "ALTER ATTRIBUTE a TYPE float4", "(1e-45,2)"),
+        ("a text, b int", "'abc', 7", "ALTER ATTRIBUTE a TYPE int", "(1667391753,7)"),
+        ("a text, b int", "'abc', 7", "ALTER ATTRIBUTE a TYPE bytea", "(\"\\\\x616263\",7)"),
+        ("a text, b int8", "'abcdefg', 3", "ALTER ATTRIBUTE a TYPE int8", "(7450754115369591057,3)"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        execute(&mut s, &format!("CREATE TYPE t{n} AS ({attributes})"));
+        execute(&mut s, &format!("CREATE FUNCTION f{n}() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r t{n}; BEGIN r := ROW({row})::t{n}; ALTER TYPE t{n} {change}; RETURN r::text; END $$"));
+        assert_eq!(seen(&mut s, &format!("SELECT f{n}()")), expected);
+    }
+}
