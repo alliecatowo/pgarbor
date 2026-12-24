@@ -4786,6 +4786,12 @@ fn trim_list_forms(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                 _ => {}
             }
         }
+        // One operand: `TRIM([where] x)`, which sqlparser reads, so the call stays the SQL syntax.
+        if let (Some(from), true, false) = (first, from_first, has_comma) {
+            out.extend_from_slice(&toks[i..from]);
+            i = from + 1;
+            continue;
+        }
         let rewrite = from_first || (where_word.is_some() && has_comma && !has_from);
         let (Some(close), Some(first), true) = (close, first, rewrite) else {
             out.push(toks[i].clone());
@@ -5740,7 +5746,8 @@ fn mark_conflict_expressions(toks: &[TokenWithSpan], src: &SourceMap) -> Result<
 
 /// `substring(string SIMILAR pattern ESCAPE escape)` (gram.y `substr_list`) is the three-argument call
 /// `substring(string, pattern, escape)`: inside a `substring(..)` call, a depth-1 `SIMILAR` (not
-/// `SIMILAR TO`) and the `ESCAPE` after it become commas, which sqlparser 0.63 can read.
+/// `SIMILAR TO`) and the `ESCAPE` after it become `FROM` and `FOR`, the same call to PostgreSQL, which
+/// sqlparser 0.63 can read.
 fn substring_similar_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut out: Vec<TokenWithSpan> = toks.to_vec();
     let mut i = 0usize;
@@ -5772,11 +5779,11 @@ fn substring_similar_args(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
                         let next_is_to = next_significant(toks, k + 1)
                             .is_some_and(|n| bare_word(&toks[n].token).as_deref() == Some("TO"));
                         if !next_is_to {
-                            out[k].token = Token::Comma;
+                            out[k].token = Token::make_keyword("FROM");
                             after_similar = true;
                         }
                     } else if after_similar && w.as_deref() == Some("ESCAPE") {
-                        out[k].token = Token::Comma;
+                        out[k].token = Token::make_keyword("FOR");
                         after_similar = false;
                     }
                 }

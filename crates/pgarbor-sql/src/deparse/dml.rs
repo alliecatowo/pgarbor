@@ -10,6 +10,7 @@
 //! stored text does not change when the routine is renamed.
 use super::*;
 use pgarbor_catalog::model::StoredCast;
+use crate::deparse::join_alias::join_names;
 use crate::ir::{
     ArbiterSpec, Assignment, BoundCte, BoundDelete, BoundInsert, BoundMerge, BoundOnConflict, BoundStatement,
     BoundUpdate, ConflictAction, InsertSource, MergeActionKind, MergeMatchKind, Overriding, TargetEntry,
@@ -98,16 +99,16 @@ impl<'e> Printer<'e> {
         match stmt {
             BoundStatement::Query(q) => self.query_def(q, outer, enclosing, true, None, false),
             BoundStatement::Insert(i) => {
-                self.dml(&i.range_table, &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
+                self.dml(&i.range_table, &[], &i.ctes, outer, enclosing, 0, |p, scope, enc| p.insert_def(i, scope, enc))
             }
             BoundStatement::Update(u) => {
-                self.dml(&u.range_table, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
+                self.dml(&u.range_table, &u.from, &u.ctes, outer, enclosing, 0, |p, scope, enc| p.update_def(u, scope, enc))
             }
             BoundStatement::Delete(d) => {
-                self.dml(&d.range_table, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
+                self.dml(&d.range_table, &d.using, &d.ctes, outer, enclosing, 0, |p, scope, enc| p.delete_def(d, scope, enc))
             }
             BoundStatement::Merge(m) => self
-                .dml(&m.range_table, &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
+                .dml(&m.range_table, std::slice::from_ref(&m.source), &m.ctes, outer, enclosing, m.action_rt, |p, scope, enc| p.merge_def(m, scope, enc)),
             BoundStatement::Notify { channel, payload } => {
                 // `get_utility_query_def`
                 self.keyword("", 0, PRETTYINDENT_STD, 1);
@@ -127,6 +128,7 @@ impl<'e> Printer<'e> {
     fn dml(
         &mut self,
         range_table: &[RangeEntry],
+        from: &[FromItem],
         ctes: &[BoundCte],
         outer: Option<&dyn ColumnNamer>,
         enclosing: &[String],
@@ -134,15 +136,20 @@ impl<'e> Printer<'e> {
         body: impl FnOnce(&mut Self, &ScopeNamer<'_>, &[String]) -> Result<()>,
     ) -> Result<()> {
         let saved_level = self.level;
+        let cols: Vec<Vec<String>> = range_table.iter().map(|e| entry_cols(self.env, e)).collect();
+        let mut joins = join_names(from, range_table, &cols);
+        let names = make_names_with_joins(range_table, |e| entry_alias(self.env, e), enclosing, &mut joins);
         let scope = ScopeNamer {
             outer,
-            names: make_names(range_table, |e| entry_alias(self.env, e), enclosing),
-            cols: range_table.iter().map(|e| entry_cols(self.env, e)).collect(),
+            names,
+            cols,
             qualify: true,
             transparent: false,
             has_range_table: true,
             merge_action_rt,
             merged: Vec::new(),
+            joins,
+            inside: Default::default(),
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -490,6 +497,8 @@ impl<'e> Printer<'e> {
                     has_range_table: true,
                     merge_action_rt: 0,
             merged: Vec::new(),
+                    joins: Vec::new(),
+                    inside: Default::default(),
                 };
                 self.buf.push('(');
                 for (i, element) in elements.iter().enumerate() {

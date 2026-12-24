@@ -748,7 +748,11 @@ fn bind_overlaps(
     for e in lhs.iter().chain(rhs.iter()) {
         args.push(bind_operand(b, e, ec)?);
     }
-    expr_func::call_function_by_name(b, "overlaps", args, op_pos, ec)
+    let mut call = expr_func::call_function_by_name(b, "overlaps", args, op_pos, ec)?;
+    if let ExprKind::FuncCall(f) = &mut call.kind {
+        f.sql_normalize = true;
+    }
+    Ok(call)
 }
 
 /// `UnaryOp` including `NOT`.

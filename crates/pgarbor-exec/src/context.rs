@@ -117,6 +117,11 @@ pub trait GucAccess {
     fn define_placeholder(&self, _name: &str) -> Result<()> {
         Ok(())
     }
+    /// A library that owns the settings `prefix.*` was loaded (guc.c `MarkGUCPrefixReserved`): custom
+    /// parameters under it are removed and no more can be made. Returns a warning for each removed one.
+    fn reserve_prefix(&self, _prefix: &str) -> Vec<PgError> {
+        Vec::new()
+    }
     /// `SET name = values` in a routine's attribute list: validate it and return the `name=value` entry
     /// PG stores in `proconfig` (canonical name, list values flattened).
     fn routine_setting(&self, name: &str, values: &[String]) -> Result<String> {

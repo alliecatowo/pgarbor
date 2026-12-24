@@ -588,6 +588,8 @@ impl<'a> CatalogTxn<'a> {
             superuser_config: Vec::new(),
             icu_rules: settings.icu_rules,
             coll_version,
+            frozen_xid: 0,
+            catalog_frozen_xid: 0,
             tablespace,
         }))?;
         Ok((oid, (!pristine).then_some(template_oid)))

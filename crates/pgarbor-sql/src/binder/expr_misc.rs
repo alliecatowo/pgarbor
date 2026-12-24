@@ -816,6 +816,9 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
                     .collect());
             }
         }
+        if let Some(fields) = super::record_fields::fields_of(b, arg) {
+            return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
+        }
         if let Some(fields) = super::record_shape::record_fields(b, arg) {
             return Ok(fields
                 .into_iter()
