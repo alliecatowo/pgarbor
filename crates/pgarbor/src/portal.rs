@@ -572,6 +572,11 @@ impl Session {
         let on_row = self.portals.get(name).is_some_and(|p| {
             matches!(p.state, PortalState::Streaming(_) | PortalState::Buffered { .. })
         });
+        // PG PerformPortalFetch: a zero-count MOVE (no destination) moves nothing and reports whether
+        // the portal is on a row, so it never scans backward even without SCROLL.
+        if moving && matches!(direction, Direction::Scan(0) | Direction::Relative(0)) {
+            return Ok(StatementResult::Command { tag: format!("MOVE {}", u8::from(on_row)) });
+        }
         // Rows to step over, then rows to return (`None`: all of them).
         let (skip, take) = match direction {
             Direction::Scan(0) | Direction::Relative(0) if !on_row => (0, Some(0)),

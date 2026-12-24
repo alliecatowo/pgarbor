@@ -525,6 +525,45 @@ impl Interp {
         Ok((r, simple))
     }
 
+    /// Evaluate a select list of PL/pgSQL expressions in one query (`SELECT <list>`, PG `read_cursor_args`):
+    /// one value and type per column, in order. Errors name the whole list as the expression.
+    pub fn eval_select_list(&mut self, cx: &mut ExecContext, e: &PlSql) -> Result<Vec<(Datum, TypeId)>> {
+        let text = format!("SELECT {}", e.text);
+        let label = format!("PL/pgSQL expression \"{}\"", e.text);
+        let qt = e.text.clone();
+        let decorate_label = label.clone();
+        let decorate = move |mut err: PgError, add: bool| -> PgError {
+            if let Some(p) = err.position.take() {
+                err.internal_position = Some(p.saturating_sub(7).max(1));
+                err.internal_query = Some(qt.clone());
+                return err;
+            }
+            if add {
+                err.with_context_line(decorate_label.clone())
+            } else {
+                err
+            }
+        };
+        let mark = cx.se.notices.borrow().len();
+        let (r, simple) = self.run_bound_text(cx, &text, e.offset, &decorate, &|stmt| {
+            if !matches!(stmt, BoundStatement::Query(_)) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "query is not a SELECT"));
+            }
+            Ok(())
+        })?;
+        if !simple {
+            annotate_notices(cx, mark, &label);
+        }
+        match r.rows.len() {
+            0 => Ok(r.columns.iter().map(|c| (Datum::Null, c.type_id)).collect()),
+            1 => {
+                let row = r.rows.into_iter().next().unwrap_or_default();
+                Ok(row.into_iter().zip(r.columns.iter().map(|c| c.type_id)).collect())
+            }
+            _ => Err(PgError::new(SqlState::CARDINALITY_VIOLATION, "query returned more than one row").with_context_line(format!("query: {}", e.text))),
+        }
+    }
+
     /// Evaluate a PL/pgSQL expression (`SELECT <expr>`): one column, at most one row (NULL when none).
     pub fn eval_expr(&mut self, cx: &mut ExecContext, e: &PlSql, assign: Option<&PlSql>) -> Result<(Datum, TypeId)> {
         let kind = match assign {

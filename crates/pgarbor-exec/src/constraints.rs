@@ -53,10 +53,10 @@ fn checks_in_name_order(td: &TableDesc) -> Vec<&CheckDesc> {
     v
 }
 
-/// NOT NULL enforcement for the NEW row (module docs). 23502 on the first NULL in a NOT NULL column.
-pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+/// The first NOT NULL column of the NEW row that is NULL, in attnum order. NOT NULL on a VIRTUAL
+/// generated column applies to its computed value, so that value is evaluated here.
+fn first_not_null_failure<'t>(ex: &mut Executor, td: &'t TableDesc, row: &[Datum]) -> Result<Option<&'t ColDesc>> {
     let mut col = first_null_violation(td, row);
-    // NOT NULL on a VIRTUAL generated column applies to its computed value; an earlier attnum wins.
     for (slot, expr) in &td.virtual_not_null {
         if col.map(|c| c.attnum as usize - 1 < *slot).unwrap_or(false) {
             break;
@@ -66,12 +66,25 @@ pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Resul
             break;
         }
     }
-    let col = match col {
-        Some(c) => c,
-        None => return Ok(()),
+    Ok(col)
+}
+
+/// NOT NULL enforcement for the NEW row (module docs). 23502 on the first NULL in a NOT NULL column.
+pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+    let Some(col) = first_not_null_failure(ex, td, row)? else {
+        return Ok(());
     };
     let detail = visible::failing_row(ex, td, row)?;
     Err(visible::with_detail(not_null_violation(&td.schema, &td.name, &col.name, ""), detail))
+}
+
+/// NOT NULL check for a row that a table rewrite writes (PG `ATRewriteTable`): the same first
+/// column, reported as 23502 `column "c" of relation "t" contains null values` with no detail.
+pub fn check_not_null_on_rewrite(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+    match first_not_null_failure(ex, td, row)? {
+        Some(col) => Err(crate::error::column_contains_nulls(&td.schema, &td.name, &col.name)),
+        None => Ok(()),
+    }
 }
 
 /// CHECK enforcement for the NEW row (module docs). A constraint whose expression is FALSE raises

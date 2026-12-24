@@ -48,7 +48,8 @@ use super::scope::{add_namespace_for_range, add_namespace_item, add_range_entry,
 use super::stored::{bind_relation_expr, bind_stored_expr};
 use super::update_delete::bind_assignments;
 use crate::diag;
-use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
+use pgarbor_types::cast::CastContext;
+use crate::ir::{AccessNeeded, Arbiter, ArbiterSpec, BoundExpr, BoundOnConflict, CoercionForm, ConflictAction, ExprKind, InferenceQual, PseudoRelation, RangeKind, TargetTable};
 use crate::parser::{parse_expr_text, CONFLICT_EXPR_MARKER, CONFLICT_NO_TARGET_MARKER, CONFLICT_TARGET_MARKER, CONFLICT_WHERE_MARKER};
 
 /// Range-table index of the DML target in the INSERT scope (`open_target_table` registers the
@@ -86,7 +87,8 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
                 )
                 .with_hint("For example, ON CONFLICT (column_name)."));
             }
-            let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, true)?;
+            // PG adds EXCLUDED and the target to the namespace before the arbiter is transformed, and
+            // matches the arbiter indexes only when the statement is planned, after the action is bound.
             let excluded_rt = bind_excluded(b, target)?;
             ensure_target_visible(b)?;
             let assignments = bind_assignments(b, &du.assignments, target, TARGET_RT)?;
@@ -97,6 +99,7 @@ pub fn bind_on_conflict(b: &mut Binder, oc: &OnConflict, target: &TargetTable, c
                 }
                 None => None,
             };
+            let arbiter = infer_arbiter(b, oc.conflict_target.as_ref(), target, true)?;
             Ok(BoundOnConflict { arbiter, action: ConflictAction::DoUpdate { assignments, where_ }, excluded_rt })
         }
     }
@@ -182,7 +185,7 @@ fn infer_by_columns(b: &mut Binder, idents: &[Ident], target: &TargetTable) -> R
                 elements.push(BoundExpr::column(0, TARGET_RT, c.attnum, c.ty));
                 c.attnum
             }
-            None => return Err(diag::undefined_column(None, &name, pos)),
+            None => return Err(super::scope::missing_unqualified_column(b, &name, pos)),
         };
         if !attnums.contains(&attnum) {
             attnums.push(attnum);
@@ -222,8 +225,9 @@ pub(super) fn match_arbiters(
         }
         if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
             // A partial index arbitrates when the written predicate implies the index predicate.
-            let have = bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?;
-            if !implied_by(std::slice::from_ref(want), &have) {
+            let want = form_free(want)?;
+            let have = form_free(&bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?)?;
+            if !implied_by(std::slice::from_ref(&want), &have) {
                 continue;
             }
         }
@@ -333,10 +337,23 @@ fn index_expressions_match(b: &mut Binder, idx: &Index, target: &TargetTable, ex
     let mut keys: Vec<BoundExpr> = Vec::new();
     for key in idx.key_columns() {
         if let Some(stored) = &key.expr {
-            keys.push(bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?);
+            keys.push(form_free(&bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?)?);
         }
     }
+    let exprs: Vec<BoundExpr> = exprs.iter().map(form_free).collect::<Result<_>>()?;
     Ok(keys.iter().all(|k| exprs.contains(k)) && exprs.iter().all(|e| keys.contains(e)))
+}
+
+/// `e` with the written form and context of every cast erased. The stored key text of an index reparses
+/// an implicit cast as an explicit one, and PG compares the stored tree, so the two must compare equal.
+fn form_free(e: &BoundExpr) -> Result<BoundExpr> {
+    e.clone().transform(&mut |mut x: BoundExpr| -> Result<BoundExpr> {
+        if let ExprKind::Cast(cast) = &mut x.kind {
+            cast.form = CoercionForm::Implicit;
+            cast.plan.context = CastContext::Implicit;
+        }
+        Ok(x)
+    })
 }
 
 /// PG `infer_collation_opclass_match`: an element written with a collation or operator class needs a key

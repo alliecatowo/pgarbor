@@ -169,9 +169,9 @@ impl Session {
         check_output: &mut impl FnMut(&Session, &StatementOutput) -> Result<()>,
         emit: &mut impl FnMut(&Session, StatementOutput) -> Result<()>,
     ) -> SimpleQueryOutput {
-        // A Query message destroys the unnamed prepared statement and the unnamed portal (PG
-        // `drop_unnamed_stmt`, `CreatePortal("")` with duplicates allowed).
-        let _replaced = (self.prepared.remove(""), self.portals.remove(""));
+        // A Query message destroys the unnamed prepared statement (PG `drop_unnamed_stmt`). The unnamed
+        // portal is replaced only by a statement that runs (`CreatePortal("")`), not by an empty string.
+        let _replaced = self.prepared.remove("");
         let text = self.database_text(sql);
         let started = self.set_activity(BackendState::Active, Some(text.as_deref().unwrap_or(sql)));
         let mut out = SimpleQueryOutput {
@@ -213,6 +213,8 @@ impl Session {
             }
             // Step 4: one implicit block when the string has several statements.
             Ok(statements) => {
+                // The first statement creates the unnamed portal, silently dropping an earlier one.
+                let _replaced_portal = self.portals.remove("");
                 let implicit = statements.len() > 1;
                 let count = statements.len();
                 for (index, raw) in statements.iter().enumerate() {
@@ -582,6 +584,19 @@ mod tests {
         assert_eq!(out.statements.len(), 1);
         assert_eq!(out.statements[0].result, StatementResult::Empty);
         assert_eq!(out.status, TxnStatus::Idle);
+    }
+
+    #[test]
+    fn empty_query_keeps_the_unnamed_portal() {
+        // PG exec_simple_query: only a statement that runs creates (and replaces) the unnamed portal.
+        let db = Database::in_memory().unwrap();
+        let mut s = db.session("main", SessionOptions::default()).unwrap();
+        assert!(s.simple_query_raw("BEGIN").error.is_none());
+        s.parse("", "select 42", &[]).unwrap();
+        s.bind("", "", &[], &[], &[]).unwrap();
+        assert!(s.simple_query_raw("  -- nothing\n").error.is_none());
+        let out = s.execute("", 0).unwrap();
+        assert_eq!(out.rows, vec![vec![Some(b"42".to_vec())]]);
     }
 
     #[test]

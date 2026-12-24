@@ -330,8 +330,9 @@ const SURELY_SHORT: usize = 512;
 /// PG forms the index tuple over EVERY index column, INCLUDE columns too, and compresses long values
 /// first. `stored` is the length of the entry here.
 pub(crate) fn check_entry_size(ex: &Executor, idx: &IndexDesc, rowid: u64, keys: &[Datum], row: &[Datum], stored: usize) -> Result<()> {
-    // A hash index stores the hash codes of its keys.
-    if stored < SURELY_SHORT || idx.method == IndexMethod::Hash {
+    // A hash index stores the hash codes of its keys. `stored` leaves out the INCLUDE values, which PG's
+    // index tuple holds too, so an index with INCLUDE columns always takes the full calculation.
+    if idx.include.is_empty() && (stored < SURELY_SHORT || idx.method == IndexMethod::Hash) {
         return Ok(());
     }
     let env = &ex.cx.se.env;

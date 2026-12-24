@@ -85,6 +85,14 @@ impl RelKind {
             RelKind::Toast => "toast table",
         }
     }
+    /// The object type word of a privilege error (PG `get_relkind_objtype`): a toast table is
+    /// reported as `table`, everything else as `description_word` does.
+    pub fn privilege_word(self) -> &'static str {
+        match self {
+            RelKind::Toast => "table",
+            other => other.description_word(),
+        }
+    }
     /// Kinds that hold rows in relation data space (`[relid][rowid]`): table, matview.
     pub fn has_storage(self) -> bool {
         matches!(self, RelKind::Table | RelKind::MatView | RelKind::Sequence | RelKind::Index | RelKind::Toast)
@@ -417,6 +425,7 @@ impl Relation {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
         };
         let index = Index { filenode: toast.index_filenode,
             oid: toast.index,
@@ -702,5 +711,20 @@ impl Relation {
     }
     pub fn is_view(&self) -> bool {
         matches!(self.kind, RelKind::View)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelKind;
+
+    /// PG `get_relkind_objtype`: a permission error names a TOAST table `table`, while object
+    /// descriptions keep `toast table` (`REINDEX TABLE pg_toast.pg_toast_1262` by a role without rights).
+    #[test]
+    fn privilege_word_names_toast_as_table() {
+        assert_eq!(RelKind::Toast.privilege_word(), "table");
+        assert_eq!(RelKind::Toast.description_word(), "toast table");
+        assert_eq!(RelKind::Index.privilege_word(), "index");
+        assert_eq!(RelKind::MatView.privilege_word(), "materialized view");
     }
 }

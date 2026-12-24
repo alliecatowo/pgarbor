@@ -86,6 +86,10 @@ pub struct IndexKey {
     pub expr_collation: Oid,
     /// `indclass` entry: operator class OID (default btree opclass of the type, e.g. int4_ops 1978).
     pub opclass: Oid,
+    /// Operator class options of the key (`indclass` options, as `pg_attribute.attoptions` of the index
+    /// column); empty for none.
+    #[serde(default)]
+    pub opclass_options: Vec<(String, String)>,
     /// DESC.
     #[serde(default)]
     pub descending: bool,

@@ -199,3 +199,21 @@ fn newly_added_composite_fields_read_as_null_in_old_tuples() {
         other => panic!("{other:?}"),
     }
 }
+
+#[test]
+fn a_rewrite_rebuilds_invalid_indexes_and_validates_those_without_a_constraint() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let mut run = |sql: &str| s.simple_query(sql).map(|r| format!("{r:?}")).map_err(|e| e.to_string());
+    run("CREATE TABLE u(a int)").expect("create");
+    run("INSERT INTO u VALUES (0), (1), (1)").expect("insert");
+    run("CREATE INDEX CONCURRENTLY j ON u((1/a))").expect_err("division by zero");
+    run("CREATE UNIQUE INDEX CONCURRENTLY k ON u(a)").expect_err("duplicate keys");
+    let e = run("VACUUM FULL u").expect_err("the expression runs");
+    assert!(e.contains("division by zero"), "{e}");
+    run("DELETE FROM u WHERE a = 0").expect("delete");
+    run("VACUUM FULL u").expect("vacuum");
+    let flags = run("SELECT string_agg(indisvalid::text, ',' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid = 'u'::regclass").expect("flags");
+    assert!(flags.contains("true,false"), "{flags}");
+    assert!(run("INSERT INTO u VALUES (0)").expect_err("j is maintained").contains("division by zero"));
+}

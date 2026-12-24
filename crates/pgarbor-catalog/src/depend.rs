@@ -476,14 +476,12 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     if let Some(c) = i.constraint {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
     }
-    // The constraint holds the columns of its index (PG `index_create`).
-    let mut has_column_ref = i.constraint.is_some();
+    // The constraint holds the columns of its index (PG `index_create`). `has_simple_col`: a plain key
+    // column, not a column that only an expression mentions (PG `have_simple_col`).
+    let mut has_simple_col = i.constraint.is_some();
     // Expression dependency: anything on the index's own table is Auto, the rest Normal.
-    let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress, has: &mut bool| {
+    let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress| {
         if d.class == ObjClass::Relation && d.oid == i.table {
-            if d.sub_id != 0 {
-                *has = true;
-            }
             push(out, me, *d, DepType::Auto);
         } else {
             push(out, me, *d, DepType::Normal);
@@ -499,18 +497,18 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
             push(out, me, ObjectAddress::new(ObjClass::OpClass, k.opclass), DepType::Normal);
         }
         if let Some(att) = k.column.filter(|_| i.constraint.is_none()) {
-            has_column_ref = true;
+            has_simple_col = true;
             push(out, me, ObjectAddress::column(i.table, att), DepType::Auto);
         }
         if let Some(e) = &k.expr {
             for d in &e.depends_on {
-                expr_dep(out, d, &mut has_column_ref);
+                expr_dep(out, d);
             }
         }
     }
     if let Some(p) = &i.predicate {
         for d in &p.depends_on {
-            expr_dep(out, d, &mut has_column_ref);
+            expr_dep(out, d);
         }
     }
     // A constraint's `conkey` lists only key columns, but its INCLUDE columns take it along too
@@ -520,7 +518,9 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
             push(out, ObjectAddress::constraint(c), ObjectAddress::column(i.table, att), DepType::Auto);
         }
     }
-    if !has_column_ref {
+    // An index with no plain key column depends on its whole table too, even when its expressions
+    // name columns of it (PG `index_create`: `if (!have_simple_col)`).
+    if !has_simple_col {
         push(out, me, ObjectAddress::relation(i.table), DepType::Auto);
     }
 }
@@ -1100,6 +1100,7 @@ mod derive_tests {
                     descending: false,
                     nulls_first: false,
                     stat_target: None,
+                    opclass_options: Vec::new(),
                     entry_collation: 0,
                 }],
                 n_key_columns: 1,
@@ -1142,6 +1143,35 @@ mod derive_tests {
         // CHECK: both Auto and Normal edge to the referenced column
         assert!(has(&g, ObjectAddress::constraint(CHK), e, DepType::Auto));
         assert!(has(&g, ObjectAddress::constraint(CHK), e, DepType::Normal));
+    }
+
+    /// PG `index_create`: an index with no plain key column (an expression over a column) depends on its
+    /// whole table as well as on the column the expression names (`CREATE UNIQUE INDEX ON t(abs(id))`).
+    #[test]
+    fn expression_only_index_depends_on_table_and_column() {
+        let mut data = serial_table();
+        data.constraints.remove(&CON);
+        if let Some(ix) = data.indexes.get_mut(&IDX) {
+            ix.constraint = None;
+            ix.primary = false;
+            ix.keys = vec![IndexKey {
+                column: None,
+                expr: Some(StoredExpr::new("abs(id)").with_deps(vec![ObjectAddress::column(T, 1)])),
+                name: "abs".into(),
+                type_id: TypeId::INT4,
+                collation: 0,
+                expr_collation: 0,
+                opclass: 1978,
+                opclass_options: Vec::new(),
+                descending: false,
+                nulls_first: false,
+                stat_target: None,
+                entry_collation: 0,
+            }];
+        }
+        let g = DepGraph::build(&snapshot_of(data)).expect("graph");
+        assert!(has(&g, ObjectAddress::relation(IDX), ObjectAddress::relation(T), DepType::Auto));
+        assert!(has(&g, ObjectAddress::relation(IDX), ObjectAddress::column(T, 1), DepType::Auto));
     }
 
     #[test]

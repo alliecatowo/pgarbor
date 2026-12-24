@@ -47,7 +47,7 @@ use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
 use pgarbor_types::compare::cmp_datums;
-use pgarbor_types::context::{FuncCtx, IoConfig, TestSession};
+use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
@@ -610,16 +610,17 @@ fn scalar_handle(ctx: &PlanContext, proc: Oid) -> Option<FuncHandle> {
 }
 
 /// Run `f` with a function context for constant evaluation: catalog types from the planner's
-/// environment, pinned I/O settings, and a deterministic session.
+/// environment, the session's I/O settings (PG folds with them too, e.g. `max_stack_depth` in a json
+/// cast), and a deterministic session.
 fn with_ctx<R>(
     ctx: &PlanContext,
     arg_types: &[TypeId],
     result_type: TypeId,
     f: impl FnOnce(&FuncCtx) -> Result<R>,
 ) -> Result<R> {
-    let io = IoConfig::default();
+    let io = &ctx.options.io_config;
     let session = TestSession::default();
-    let fctx = FuncCtx { env: ctx.env, io: &io, session: &session, arg_types, result_type, collation: 0 };
+    let fctx = FuncCtx { env: ctx.env, io, session: &session, arg_types, result_type, collation: 0 };
     let out = f(&fctx);
     ctx.notices.borrow_mut().append(&mut session.notices.borrow_mut());
     out

@@ -244,6 +244,20 @@ fn check_target(rel: &Relation, t: &CreateTrigger) -> Result<()> {
             wrong("view", "Views cannot have TRUNCATE triggers.")
         }
         RelKind::View => Ok(()),
+        // PG `CreateTrigger`: row and statement BEFORE/AFTER triggers only, no constraint triggers,
+        // and no transition tables.
+        RelKind::ForeignTable => {
+            if t.timing == TriggerTiming::InsteadOf {
+                return wrong("foreign table", "Foreign tables cannot have INSTEAD OF triggers.");
+            }
+            if t.constraint.is_some() {
+                return wrong("foreign table", "Foreign tables cannot have constraint triggers.");
+            }
+            if !t.transitions.is_empty() {
+                return wrong("foreign table", "Triggers on foreign tables cannot have transition tables.");
+            }
+            Ok(())
+        }
         ref other => Err(cannot_have_triggers(&rel.name, other)),
     }
 }

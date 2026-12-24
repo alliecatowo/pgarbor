@@ -469,7 +469,9 @@ impl Rewriter<'_> {
     }
 
     /// `[behavior ON EMPTY] [behavior ON ERROR]`, pushed as `empty` / `error`.
-    fn behaviors(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>) -> Result<()> {
+    /// An `EXISTS` column has only an `ON ERROR` clause (PG `json_exists_error_clause_opt`): any behavior
+    /// may be written there, and the binder refuses the ones that EXISTS columns do not allow.
+    fn behaviors(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>, exists: bool) -> Result<()> {
         let mut seen: Option<&str> = None;
         while matches!(c.word(0).as_deref(), Some("ERROR" | "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "EMPTY" | "DEFAULT")) {
             let start = &c.toks[c.at];
@@ -494,7 +496,13 @@ impl Rewriter<'_> {
             if !c.eat("ON") {
                 return Err(self.near(c, name));
             }
-            let target = if seen.is_none() && c.eat("EMPTY") {
+            let target = if exists {
+                if c.eat("ERROR") {
+                    "error"
+                } else {
+                    return Err(self.near(c, name));
+                }
+            } else if seen.is_none() && c.eat("EMPTY") {
                 "empty"
             } else if seen != Some("error") && c.eat("ERROR") {
                 "error"
@@ -538,7 +546,7 @@ impl Rewriter<'_> {
             let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
             return Err(self.error_at(e, name));
         }
-        self.behaviors(&mut c, &mut args, name, &mut pairs)?;
+        self.behaviors(&mut c, &mut args, name, &mut pairs, false)?;
         if !c.done() {
             return Err(self.near(&c, name));
         }
@@ -571,7 +579,7 @@ impl Rewriter<'_> {
         let error_at = c.at;
         let mut tail = Vec::new();
         if !c.done() {
-            self.behaviors(&mut c, &mut args, name, &mut tail).map_err(|e| self.top_level_error(e, inner, error_at))?;
+            self.behaviors(&mut c, &mut args, name, &mut tail, false).map_err(|e| self.top_level_error(e, inner, error_at))?;
         }
         if let Some((_, b)) = tail.iter().find(|(k, _)| *k == "error") {
             let ok = matches!(b.get_key("b"), Some(Jsonb::String(s)) if matches!(s.as_str(), "empty" | "empty_array" | "error"));
@@ -670,7 +678,7 @@ impl Rewriter<'_> {
                         let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
                         return Err(self.error_at(e, first));
                     }
-                    self.behaviors(&mut c, args, name, &mut pairs)?;
+                    self.behaviors(&mut c, args, name, &mut pairs, exists)?;
                     pairs.push(("k", str_value(if exists { "exists" } else { "column" })));
                     pairs.push(("format", Jsonb::Bool(format)));
                 }
@@ -891,6 +899,17 @@ mod tests {
             Token::Word(w) if w.quote_style == Some('"') && w.value == SQLJSON_MARKER)).count();
         assert_eq!(calls, levels);
         Ok(())
+    }
+
+    #[test]
+    fn exists_column_takes_no_on_empty_clause() {
+        // PG grammar: an EXISTS column's behavior is only `... ON ERROR`; the `empty` after `ON` is the error.
+        let query = "SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on empty))";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"empty\"");
+        assert_eq!(err.position, Some(79));
     }
 
     #[test]

@@ -47,6 +47,27 @@ pub struct SettingRow {
 }
 
 /// One `pg_stat_activity` row.
+/// One COPY a backend is running (`pg_stat_progress_copy`). Only COPY FROM reports progress so far.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CopyProgressRow {
+    pub pid: i32,
+    pub datid: Oid,
+    pub datname: String,
+    /// The role that runs the COPY, by name (the view resolves its OID).
+    pub usename: String,
+    pub relid: Oid,
+    /// `COPY FROM` (true) or `COPY TO` (false).
+    pub from: bool,
+    /// `FILE` (true) or `PIPE`, the client's stream.
+    pub from_file: bool,
+    pub bytes_processed: u64,
+    pub bytes_total: u64,
+    pub tuples_processed: u64,
+    pub tuples_excluded: u64,
+    pub tuples_skipped: u64,
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ActivityRow {
@@ -225,6 +246,10 @@ pub trait SessionInfo {
     }
     /// `pg_stat_activity` rows visible to this session.
     fn activity(&self) -> Result<Vec<ActivityRow>> {
+        Ok(Vec::new())
+    }
+    /// `pg_stat_progress_copy` rows: the COPY commands running in this session's branch.
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
         Ok(Vec::new())
     }
     /// `pg_locks` rows.

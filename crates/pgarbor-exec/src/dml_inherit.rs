@@ -161,6 +161,8 @@ pub fn update_locked_member(
     }
     let mut new_member = old_member.clone();
     let mut modified: Vec<i16> = Vec::new();
+    let new_values = dml_update::computed_attnums(&spec.assignments, &[]);
+    let mut computed = dml_update::computed_attnums(&[], &mtd.stored_generated);
     for (i, c) in td.cols.iter().enumerate() {
         if c.dropped {
             continue;
@@ -173,9 +175,12 @@ pub fn update_locked_member(
             if spec.assignments.iter().any(|(a, _)| *a == c.attnum) {
                 modified.push(mc.attnum);
             }
+            if new_values.contains(&c.attnum) {
+                computed.push(mc.attnum);
+            }
         }
     }
-    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified)? else {
+    let Some((leaf, stored)) = update_or_move(ex, td, mtd, rowid, &old_member, new_member, &modified, &computed)? else {
         return Ok(None);
     };
     let (after, row) = match &leaf {
@@ -198,6 +203,7 @@ pub(crate) fn update_or_move(
     old: &[Datum],
     new: Vec<Datum>,
     modified: &[i16],
+    computed: &[i16],
 ) -> Result<Option<(Option<Rc<TableDesc>>, Vec<Datum>)>> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Update;
     let new = crate::triggers::before_row_computing(ex.cx, mtd, event, Some(old), new, modified)?;
@@ -229,7 +235,7 @@ pub(crate) fn update_or_move(
     }
     let written = dml_update::written_columns(ex.cx, mtd, modified);
     let stored =
-        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, "updated")?;
+        dml_update::store_update(ex, mtd, rowid, old, new, written.as_deref(), modified, computed, "updated")?;
     Ok(Some((None, stored)))
 }
 

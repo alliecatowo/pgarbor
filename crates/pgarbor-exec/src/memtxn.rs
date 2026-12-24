@@ -33,6 +33,7 @@ pub struct MemTxn {
     /// Next slot of tables with updated rows; others number slots like row ids.
     next_slot: HashMap<RelId, u64>,
     next_oid: Option<Oid>,
+    pending_lists: HashMap<Oid, pgarbor_core::PendingList>,
     last_val: HashMap<RelId, i64>,
     last_seq: Option<RelId>,
     /// Advisory locks held, for `advisory_unlock` results: (key, shared) -> count.
@@ -129,6 +130,9 @@ impl ExecTxn for MemTxn {
         let rowids = self.alloc_rowids(relid, n)?;
         let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
         Ok(NewRows { rowids, reused: Vec::new(), slots })
+    }
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {
+        change(self.pending_lists.entry(index).or_default());
     }
     fn rows_moved(&self, relid: RelId) -> Result<bool> {
         Ok(self.next_slot.contains_key(&relid))

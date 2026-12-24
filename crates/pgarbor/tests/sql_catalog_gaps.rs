@@ -70,13 +70,17 @@ fn exclusion_elements_take_expressions_and_collations() {
     assert_eq!(err.sqlstate, pgarbor_common::SqlState::EXCLUSION_VIOLATION);
 }
 
+/// The path as the inside of a string literal: a temporary directory may hold an apostrophe.
+fn quoted(path: &std::path::Path) -> String {
+    path.display().to_string().replace('\'', "''")
+}
+
 #[test]
 fn large_objects_move_to_and_from_server_files() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    // The name is doubled for the literal: the temporary directory may hold an apostrophe.
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("it's").display().to_string().replace('\'', "''");
+    let path = quoted(&dir.path().join("it's"));
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     execute(&mut s, &format!("SELECT lo_export(9100, '{path}')"));
     execute(&mut s, &format!("SELECT lo_import('{path}', 9101)"));
@@ -94,10 +98,14 @@ fn large_object_import_streams_long_files() {
     let file = dir.path().join("long");
     let data: Vec<u8> = (0..200_003u32).map(|i| (i % 251) as u8).collect();
     std::fs::write(&file, &data).unwrap();
-    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", file.display()));
-    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data)]]);
+    execute(&mut s, &format!("SELECT lo_import('{}', 9102)", quoted(&file)));
+    assert_eq!(rows(&mut s, "SELECT lo_get(9102)"), vec![vec![Datum::Bytea(data.clone())]]);
+    // And back, in as many chunks.
+    let copy = dir.path().join("it's a copy");
+    execute(&mut s, &format!("SELECT lo_export(9102, '{}')", quoted(&copy)));
+    assert_eq!(std::fs::read(&copy).unwrap(), data);
     // A file that cannot be read leaves no object behind.
-    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", dir.path().display())).is_err());
+    assert!(s.simple_query(&format!("SELECT lo_import('{}', 9103)", quoted(dir.path()))).is_err());
     assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 9103"), vec![vec![Datum::Int8(0)]]);
 }
 
@@ -108,18 +116,18 @@ fn server_files_never_overwrite_the_database_under_another_name() {
     let database = dir.path().join("x.pga");
     let db = Database::create(&database, Default::default()).unwrap();
     let mut s = session(&db, "main");
-    let link = dir.path().join("link");
+    let link = dir.path().join("it's a link");
     std::fs::hard_link(&database, &link).unwrap();
     execute(&mut s, "SELECT lo_from_bytea(9100, 'abc')");
     let length = std::fs::metadata(&database).unwrap().len();
-    for sql in [format!("SELECT lo_export(9100, '{}')", link.display()), format!("COPY (SELECT 1) TO '{}'", link.display())] {
+    for sql in [format!("SELECT lo_export(9100, '{}')", quoted(&link)), format!("COPY (SELECT 1) TO '{}'", quoted(&link))] {
         assert_eq!(s.simple_query(&sql).unwrap_err().sqlstate, pgarbor_common::SqlState::OBJECT_IN_USE, "{sql}");
         assert_eq!(std::fs::metadata(&database).unwrap().len(), length);
     }
     // Another file is emptied before it is written.
     let other = dir.path().join("other");
     std::fs::write(&other, "something longer").unwrap();
-    execute(&mut s, &format!("SELECT lo_export(9100, '{}')", other.display()));
+    execute(&mut s, &format!("SELECT lo_export(9100, '{}')", quoted(&other)));
     assert_eq!(std::fs::read(&other).unwrap(), b"abc");
 }
 
@@ -197,4 +205,125 @@ fn an_inference_predicate_keeps_its_collation() {
         let err = s.simple_query(&sql).unwrap_err();
         assert_eq!((err.sqlstate, err.message.as_str()), (pgarbor_common::SqlState::DATATYPE_MISMATCH, "collations are not supported by type boolean"), "{sql}");
     }
+}
+
+/// PostgreSQL 18.6: "function int4_dist(integer, integer) does not exist".
+#[test]
+fn extension_update_fails_for_a_renamed_script_function() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE EXTENSION btree_gist VERSION '1.5'");
+    execute(&mut s, "ALTER FUNCTION int4_dist(integer, integer) RENAME TO mine");
+    let err = s.simple_query("ALTER EXTENSION btree_gist UPDATE TO '1.6'").unwrap_err();
+    assert_eq!(
+        (err.sqlstate, err.message.as_str()),
+        (pgarbor_common::SqlState::UNDEFINED_FUNCTION, "function int4_dist(integer, integer) does not exist")
+    );
+    assert_eq!(rows(&mut s, "SELECT extversion FROM pg_extension WHERE extname = 'btree_gist'"), vec![vec![text("1.5")]]);
+}
+
+/// PostgreSQL 18.6: the `pg_inherits` row of a parent that stays is not written again.
+#[test]
+fn each_inheritance_parent_keeps_its_own_row_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE TABLE p1 (a int)", "CREATE TABLE p2 (b int)", "CREATE TABLE ch () INHERITS (p1, p2)"] {
+        execute(&mut s, sql);
+    }
+    let first = "SELECT xmin::text FROM pg_inherits WHERE inhparent = 'p1'::regclass";
+    let before = rows(&mut s, first);
+    execute(&mut s, "ALTER TABLE ch NO INHERIT p2");
+    assert_eq!(rows(&mut s, first), before);
+    execute(&mut s, "ALTER TABLE ch INHERIT p2");
+    assert_eq!(rows(&mut s, first), before);
+    let second = "SELECT xmin::text FROM pg_inherits WHERE inhparent = 'p2'::regclass";
+    assert_ne!(rows(&mut s, second), before);
+}
+
+/// PostgreSQL 18.6: a later grant to another role adds a `pg_shdepend` row and leaves the first.
+#[test]
+fn each_shared_dependency_keeps_its_own_row_version() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in ["CREATE ROLE a", "CREATE ROLE b", "CREATE TABLE g (i int)"] {
+        execute(&mut s, sql);
+    }
+    for object in ["SCHEMA pg_catalog", "TABLE g"] {
+        let privilege = if object == "TABLE g" { "SELECT" } else { "CREATE" };
+        let version = |role: &str| format!("SELECT xmin::text FROM pg_shdepend WHERE refobjid = '{role}'::regrole AND deptype = 'a' ORDER BY objid DESC LIMIT 1");
+        execute(&mut s, &format!("GRANT {privilege} ON {object} TO a"));
+        let a = rows(&mut s, &version("a"));
+        execute(&mut s, &format!("GRANT {privilege} ON {object} TO b"));
+        assert_eq!(rows(&mut s, &version("a")), a, "{object}");
+        assert_ne!(rows(&mut s, &version("b")), a, "{object}");
+    }
+    // A new owner rewrites the owner's row only.
+    let kept = "SELECT xmin::text FROM pg_shdepend WHERE objid = 'g'::regclass AND refobjid = 'a'::regrole";
+    let before = rows(&mut s, kept);
+    execute(&mut s, "ALTER TABLE g OWNER TO b");
+    assert_eq!(rows(&mut s, kept), before);
+    let owner = "SELECT xmin::text FROM pg_shdepend WHERE objid = 'g'::regclass AND deptype = 'o'";
+    assert_ne!(rows(&mut s, owner), before);
+}
+
+/// PostgreSQL 18.6: a bare `NULLS` is an operator class name, or a syntax error after one.
+#[test]
+fn an_inference_element_takes_nulls_only_with_first_or_last() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE c (id int PRIMARY KEY)");
+    for element in ["id int4_ops NULLS", "id ASC NULLS", "id int4_ops nulls x"] {
+        let sql = format!("INSERT INTO c VALUES (1) ON CONFLICT ({element}) DO NOTHING");
+        let err = s.simple_query(&sql).unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::SYNTAX_ERROR, "{sql}");
+        assert_eq!(err.message.to_lowercase(), "syntax error at or near \"nulls\"", "{sql}");
+    }
+    let err = s.simple_query("INSERT INTO c VALUES (1) ON CONFLICT (id nulls) DO NOTHING").unwrap_err();
+    assert_eq!(err.message, "operator class \"nulls\" does not exist for access method \"btree\"");
+}
+
+/// PostgreSQL 18.6 leaves the chunks of the second row where they are. Their places are not known here.
+#[test]
+fn toast_ctids_are_refused_once_rows_were_removed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (id int, v text)");
+    execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
+    execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 3000)), (2, repeat('y', 3000))");
+    let toast = match &rows(&mut s, "SELECT reltoastrelid::regclass::text FROM pg_class WHERE oid = 'tt'::regclass")[0][0] {
+        Datum::Text(name) => name.to_string(),
+        other => panic!("{other:?}"),
+    };
+    let places = format!("SELECT ctid::text FROM {toast}");
+    assert_eq!(rows(&mut s, &places), [["(0,1)"], ["(0,2)"], ["(0,3)"], ["(0,4)"]].map(|r| vec![text(r[0])]));
+    execute(&mut s, "DELETE FROM tt WHERE id = 1");
+    assert_eq!(s.simple_query(&places).unwrap_err().sqlstate, pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED);
+    assert_eq!(rows(&mut s, &format!("SELECT count(*) FROM {toast}")), vec![vec![Datum::Int8(2)]]);
+}
+
+/// PostgreSQL 18.6: only an update that carries the stored value over keeps its chunk id.
+#[test]
+fn a_recomputed_long_value_gets_a_new_chunk_id() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt (id int PRIMARY KEY, v text)");
+    execute(&mut s, "ALTER TABLE tt ALTER v SET STORAGE EXTERNAL");
+    execute(&mut s, "INSERT INTO tt VALUES (1, repeat('x', 5000))");
+    let id = "SELECT pg_column_toast_chunk_id(v)::text FROM tt";
+    let mut held = rows(&mut s, id);
+    for value in ["v", "coalesce(v, 'a')", "CASE WHEN id = 1 THEN v END", "v::text", "(SELECT v FROM tt t2 WHERE t2.id = tt.id)"] {
+        execute(&mut s, &format!("UPDATE tt SET v = {value}"));
+        assert_eq!(rows(&mut s, id), held, "{value}");
+    }
+    for sql in [
+        "UPDATE tt SET v = v || ''",
+        "INSERT INTO tt VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = tt.v || ''",
+    ] {
+        execute(&mut s, sql);
+        let now = rows(&mut s, id);
+        assert_ne!(now, held, "{sql}");
+        held = now;
+    }
+    execute(&mut s, "INSERT INTO tt VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = tt.v");
+    assert_eq!(rows(&mut s, id), held);
 }

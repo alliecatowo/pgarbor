@@ -122,7 +122,8 @@ impl Dt {
 
     /// `.datetime(template)`: the template's fields pick the type.
     pub fn parse_template(input: &str, template: &str) -> Result<Dt> {
-        let p = crate::formatting::parse_templated(input, template)?;
+        // The jsonpath walker carries no session zone, so only the UTC zone is consulted for TZ names here.
+        let p = crate::formatting::parse_templated(input, template, &crate::context::TimeZoneSetting::Utc)?;
         let (year, mon, mday) = p.date;
         let (hour, min, sec, fsec) = p.time;
         let tm = Tm { year, mon, mday, hour, min, sec, fsec, ..Tm::default() };

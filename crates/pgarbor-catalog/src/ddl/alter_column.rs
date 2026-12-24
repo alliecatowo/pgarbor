@@ -1744,13 +1744,22 @@ impl<'a> CatalogTxn<'a> {
             "SET ACCESS METHOD",
         )?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        let before = rel.access_method;
         rel.access_method = match (method, default) {
             (Some("heap"), _) if partitioned => HEAP_OF_PARTITIONED,
             (Some(name), _) => self.table_access_method(name)?,
             (None, Some(name)) if !partitioned => self.table_access_method(name)?,
             (None, _) => 0,
         };
-        self.put(CatalogObject::Relation(rel))
+        // PG `ATPrepSetAccessMethod`: a change to a relation with storage is an AT_REWRITE_ACCESS_METHOD rewrite.
+        // A partitioned table has no storage and only records the new method (`ATExecSetAccessMethodNoStorage`).
+        let changed = rel.access_method != before;
+        let storage = rel.kind != RelKind::PartitionedTable;
+        self.put(CatalogObject::Relation(rel))?;
+        if changed && storage {
+            self.follow_up(FollowUp::RewriteAccessMethod { table });
+        }
+        Ok(())
     }
 
     pub fn set_replica_identity(&mut self, table: Oid, setting: &ReplicaIdentitySetting) -> Result<()> {

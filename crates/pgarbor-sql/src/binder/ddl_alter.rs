@@ -978,6 +978,10 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                                 ),
                             ));
                     }
+                    // heap.c CheckAttributeType with CHKATYPE_IS_VIRTUAL: a VIRTUAL column needs a plain type.
+                    if !matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
+                        super::ddl_table::check_virtual_generated_type(b.env, &name, type_id.oid)?;
+                    }
                     let oid = ev.oid;
                     let ty = type_id;
                     let col_names = |attnum: i16| scope_col_name(&base_cols, attnum);
@@ -2152,7 +2156,7 @@ pub fn bind_attach_partition(
         return Err(b.env.missing_relation(child.schema_str(), &child.name));
     };
     match child_kind {
-        RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable => {}
         RelKind::Index | RelKind::PartitionedIndex | RelKind::CompositeType => {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", child.name))
                 .with_detail(format!("This operation is not supported for {}.", kind_plural(child_kind))));

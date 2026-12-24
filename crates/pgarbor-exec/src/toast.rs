@@ -26,13 +26,15 @@ use crate::tabledesc::{build_table_desc, TableDesc};
 pub(crate) const MAYBE_LONG: usize = 2032 / 8;
 
 /// What to remember of the long values of a row about to be written, whose encoding has `encoded` bytes.
-/// `replaces`: the key of the version it replaces, whose unchanged values keep their identity.
+/// `replaces`: the key of the version it replaces, whose unchanged values keep their identity, except in
+/// the columns `computed`: what a function or operator returns is a new value, whatever its bytes.
 pub(crate) fn long_values(
     ex: &mut Executor,
     td: &TableDesc,
     row: &[Datum],
     encoded: usize,
     replaces: Option<&[u8]>,
+    computed: &[i16],
 ) -> Result<Vec<LongValue>> {
     if encoded < MAYBE_LONG {
         return Ok(Vec::new());
@@ -42,7 +44,10 @@ pub(crate) fn long_values(
         let values = RowHeader::long_values(&old)?;
         if !values.is_empty() {
             let before = rowstore::decode_row(td, &old, None)?;
-            let same = |v: &LongValue| (v.attnum as usize).checked_sub(1).is_some_and(|i| before.get(i) == row.get(i));
+            let same = |v: &LongValue| {
+                !computed.iter().any(|a| u16::try_from(*a) == Ok(v.attnum))
+                    && (v.attnum as usize).checked_sub(1).is_some_and(|i| before.get(i) == row.get(i))
+            };
             let stays = compressed_attnums(ex, td, &before, &values)?;
             kept = values.into_iter().filter(same).map(|v| LongValue { compressed: stays.contains(&v.attnum), ..v }).collect();
         }
@@ -200,6 +205,11 @@ pub(crate) fn build_scan(n: &VirtualScan, b: &BuildCtx) -> Result<Option<Box<dyn
     // a new database are empty.
     if [2619, 1255, 2618].contains(&owner) {
         return Err(PgError::unimplemented("CAT-49", "reading the TOAST table of a system catalog"));
+    }
+    // Chunk positions are those of the visible values alone. PostgreSQL keeps those of removed values
+    // until a rewrite, so after a DELETE or UPDATE of the owner they are not known.
+    if n.system.contains(&CTID) && crate::heap_space::has_records(b.cx, owner)? {
+        return Err(PgError::unimplemented("CAT-49", "ctid of a TOAST table after rows of its table were removed"));
     }
     if n.system.iter().any(|a| !matches!(*a, CTID | XMAX)) {
         return Err(PgError::unimplemented("CAT-49", "xmin, cmin and cmax of a TOAST table"));

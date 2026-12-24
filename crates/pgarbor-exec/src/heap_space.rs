@@ -1108,6 +1108,8 @@ impl Vacuumed {
         put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
         if self.main {
             for &(index, pages, needed) in indexes {
+                // VACUUM merges a GIN index's pending list.
+                cx.txn.pending_list(index, &mut |list| *list = Default::default());
                 let missing = if self.keep_entries { IndexSpace::read(cx, index)?.missing } else { 0 };
                 IndexSpace { pages: if pages > needed { pages } else { 0 }, missing }.write(cx, index)?;
             }
@@ -1160,6 +1162,13 @@ pub(crate) fn forget(cx: &mut ExecContext, relation: Oid, latest: bool) -> Resul
     cx.txn.note_new_storage(relation, false);
     let (start, end) = record_range(relation);
     crate::row_order::delete_range(cx, Bound::Included(start), end, latest)
+}
+
+/// Whether rows of `table` were removed or VACUUM has mapped it since its storage was new.
+pub(crate) fn has_records(cx: &ExecContext, table: Oid) -> Result<bool> {
+    let (start, end) = record_range(table);
+    let mut records = cx.txn.scan(Bound::Included(&start), end.as_ref().map(Vec::as_slice))?;
+    Ok(records.next().transpose()?.is_some())
 }
 
 /// The dead entries the size of an index of `table` counts now: those of rows that are dead for every

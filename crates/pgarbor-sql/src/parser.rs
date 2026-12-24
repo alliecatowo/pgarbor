@@ -106,6 +106,8 @@ pub struct RawStatement {
     /// Trailing `WITH [NO] DATA` / `WITH [CASCADED|LOCAL] CHECK OPTION` of a `CREATE [MATERIALIZED] VIEW`
     /// (see `view_trailer_opts`); `None` for every other statement.
     pub view_trailer: Option<ViewTrailer>,
+    /// Operator class options of the index keys of a `CREATE INDEX` (`gist_siglen_params`); empty otherwise.
+    pub index_opclass_opts: Vec<IndexOpclassOpts>,
     /// `OVERRIDING {SYSTEM|USER} VALUE` of an `INSERT` statement (see `extract_insert_overriding`);
     /// `None` for every other statement.
     pub overriding: Option<crate::ir::stmt::Overriding>,
@@ -438,6 +440,7 @@ fn stage_tokens(
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
             table_layout: None,
@@ -471,6 +474,7 @@ fn stage_tokens(
     let mut identity_groups = Vec::new();
     let mut fk_set_groups = Vec::new();
     let mut view_trailer = None;
+    let mut index_opclass_opts = Vec::new();
     let mut overriding = None;
     let mut cte_overriding = Vec::new();
     let mut table_layout = None;
@@ -517,7 +521,8 @@ fn stage_tokens(
         let toks = crate::temporal_keys::mark(toks, src)?;
         let toks = flatten_nested_grouping_sets(grouping_elements_in_parens(toks));
         let toks = unwrap_left_joins(toks);
-        let toks = gist_siglen_params(toks, src)?;
+        let (toks, opclass_opts) = gist_siglen_params(toks, src)?;
+        index_opclass_opts = opclass_opts;
         let toks = storage_parameters(toks);
         let toks = public_before_grantees(toks);
         let toks = not_valid_last(toks);
@@ -559,6 +564,7 @@ fn stage_tokens(
         identity_groups,
         fk_set_groups,
         view_trailer,
+        index_opclass_opts,
         overriding,
         cte_overriding,
         table_layout,
@@ -626,6 +632,7 @@ pub(crate) struct Staged {
     identity_groups: Vec<IdentityGroup>,
     fk_set_groups: Vec<FkSetGroup>,
     view_trailer: Option<ViewTrailer>,
+    index_opclass_opts: Vec<IndexOpclassOpts>,
     pub(crate) overriding: Option<crate::ir::stmt::Overriding>,
     pub(crate) cte_overriding: CteOverriding,
     table_layout: Option<TableLayout>,
@@ -646,6 +653,7 @@ impl Staged {
             identity_groups: self.identity_groups,
             fk_set_groups: self.fk_set_groups,
             view_trailer: self.view_trailer,
+            index_opclass_opts: self.index_opclass_opts,
             overriding: self.overriding,
             cte_overriding: self.cte_overriding,
             table_layout: self.table_layout,
@@ -759,12 +767,26 @@ fn storage_parameters(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     out
 }
 
+/// The operator class options of one index key of a `CREATE INDEX` (see `gist_siglen_params`): `key` is
+/// the key's position in the index column list, `options` the `(name, value)` pairs as written.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IndexOpclassOpts {
+    pub key: usize,
+    pub options: Vec<(String, String)>,
+}
+
 /// `CREATE INDEX .. USING gist (col [opclass] (siglen = n))`: gram.y `index_elem` has no operator-class
 /// parameter list in sqlparser 0.63, and `DEFAULT` is not an operator class name (syntax error at it).
 /// For the GiST `tsvector_ops` class the parameter list is validated here like PG's reloption parser
-/// (`parse_one_reloption`: 22023) and then removed from the tokens: the index builds no signature, so the
-/// length changes no result. Known gap: it is not recorded, so `pg_get_indexdef` omits it.
-fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
+/// (`parse_one_reloption`: 22023) and removed from the tokens; it is returned per key so the binder records
+/// it (`pg_get_indexdef` prints it). The index builds no signature, so the length changes no result.
+fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<(Vec<TokenWithSpan>, Vec<IndexOpclassOpts>)> {
+    let mut opts = Vec::new();
+    let toks = gist_siglen_strip(toks, src, &mut opts)?;
+    Ok((toks, opts))
+}
+
+fn gist_siglen_strip(toks: Vec<TokenWithSpan>, src: &SourceMap, opts: &mut Vec<IndexOpclassOpts>) -> Result<Vec<TokenWithSpan>> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     if word(0).as_deref() != Some("CREATE") {
@@ -781,6 +803,8 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
     let mut remove = vec![false; toks.len()];
     let mut depth = 0usize;
     let mut k = lp;
+    // Position of the index key being scanned: the commas before it at depth 1.
+    let mut key_no = 0usize;
     while k < sig.len() {
         match &toks[sig[k]].token {
             Token::LParen => {
@@ -840,7 +864,8 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                         }
                     }
                     if gist && word(k - 1).as_deref() == Some("TSVECTOR_OPS") {
-                        validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
+                        let options = validate_tsvector_gist_options(&toks, &sig[k + 1..end], src)?;
+                        opts.push(IndexOpclassOpts { key: key_no, options });
                         for r in remove[sig[k]..=sig[end]].iter_mut() {
                             *r = true;
                         }
@@ -856,6 +881,7 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
                     break;
                 }
             }
+            Token::Comma if depth == 1 => key_no += 1,
             Token::Word(_) if depth == 1 && word(k).as_deref() == Some("DEFAULT") => {
                 return Err(syntax_error::token_problem(&toks[sig[k]], src));
             }
@@ -871,13 +897,14 @@ fn gist_siglen_params(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
 
 /// The `name = value` list of a GiST `tsvector_ops` class (`sig` holds the token indexes between the
 /// parentheses): only `siglen`, an integer in 1..=2024.
-fn validate_tsvector_gist_options(toks: &[TokenWithSpan], sig: &[usize], src: &SourceMap) -> Result<()> {
+fn validate_tsvector_gist_options(toks: &[TokenWithSpan], sig: &[usize], src: &SourceMap) -> Result<Vec<(String, String)>> {
     let bad = |m: usize| match sig.get(m) {
         Some(&i) => syntax_error::token_problem(&toks[i], src),
         None => diag::syntax_error_near(")", None),
     };
     let mut m = 0;
     let mut given = false;
+    let mut out = Vec::new();
     while m < sig.len() {
         let key = match &toks[sig[m]].token {
             Token::Word(w) => w.value.clone(),
@@ -919,6 +946,7 @@ fn validate_tsvector_gist_options(toks: &[TokenWithSpan], sig: &[usize], src: &S
                 )
                 .with_detail("Valid values are between \"1\" and \"2024\"."));
             }
+            out.push(("siglen".to_string(), text.trim().to_string()));
         } else {
             return Err(PgError::new(
                 pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
@@ -932,7 +960,7 @@ fn validate_tsvector_gist_options(toks: &[TokenWithSpan], sig: &[usize], src: &S
             m += 1;
         }
     }
-    Ok(())
+    Ok(out)
 }
 
 /// Index of the `)` matching the `(` at `open` in `s`.
@@ -3050,6 +3078,11 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
             continue;
         }
         let Some(close) = closing_paren(toks, sig[k]) else { break };
+        // An empty entry in a list (`f(, int)`) is a syntax error: leave the text as written.
+        if has_empty_entry(&toks[sig[k] + 1..close]) {
+            k = sig.partition_point(|&i| i <= close);
+            continue;
+        }
         out.extend_from_slice(&toks[copied..=sig[k]]);
         let mut kept = 0;
         let mut depth = 0usize;
@@ -3080,6 +3113,33 @@ fn grant_signature_types(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     }
     out.extend_from_slice(&toks[copied..]);
     out
+}
+
+/// True when a comma-delimited argument list has an empty entry and more than one entry. `f()` has
+/// one entry with no tokens and is allowed; `f(, int)` and `f(int,)` are not.
+fn has_empty_entry(list: &[TokenWithSpan]) -> bool {
+    let mut depth = 0usize;
+    let mut entries = 1usize;
+    let mut empty = true;
+    let mut any_empty = false;
+    for t in list {
+        match t.token {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth = depth.saturating_sub(1),
+            Token::Comma if depth == 0 => {
+                any_empty |= empty;
+                entries += 1;
+                empty = true;
+                continue;
+            }
+            _ => {}
+        }
+        if !matches!(t.token, Token::Whitespace(_)) {
+            empty = false;
+        }
+    }
+    any_empty |= empty;
+    entries > 1 && any_empty
 }
 
 /// The type tokens of one argument of a routine signature; None for an OUT argument or no argument.
@@ -3447,6 +3507,14 @@ fn index_tablespace_clause(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<
                 let Some(name) = sig.get(k + 1).and_then(|&i| ident_text(&toks[i].token)) else {
                     return Err(unexpected_token(&toks, sig.get(k + 1).copied().unwrap_or(toks.len() - 1), src));
                 };
+                // The grammar puts TABLESPACE after INCLUDE and WITH and before WHERE: anything else after it is
+                // a syntax error at that token, as PostgreSQL reports it.
+                if let Some(&after) = sig.get(k + 2) {
+                    let ends = matches!(toks[after].token, Token::SemiColon) || word(k + 2).as_deref() == Some("WHERE");
+                    if !ends {
+                        return Err(unexpected_token(&toks, after, src));
+                    }
+                }
                 let mut out = toks.clone();
                 out.drain(sig[k]..=sig[k + 1]);
                 insert_name_part(&mut out, sig[table], &format!("{TABLESPACE_MARKER}{name}"));
@@ -5562,7 +5630,14 @@ fn conflict_element(
     // ordering, which analysis checks.
     let expr_end = first + parser.index().min(elem_toks_len);
     let mut opclass = String::new();
-    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC" | "NULLS")) {
+    // gram.y reads `NULLS` as the ordering only before `FIRST` or `LAST`; elsewhere it is a plain name.
+    let nulls_order = |parser: &sqlparser::parser::Parser| {
+        matches!(&parser.peek_nth_token(0).token, Token::Word(w) if w.keyword == Keyword::NULLS)
+            && matches!(&parser.peek_nth_token(1).token, Token::Word(w) if matches!(w.keyword, Keyword::FIRST | Keyword::LAST))
+    };
+    if matches!(&parser.peek_token().token, Token::Word(w) if !matches!(w.value.to_ascii_uppercase().as_str(), "ASC" | "DESC"))
+        && !nulls_order(&parser)
+    {
         if let Ok(name) = parser.parse_object_name(false) {
             opclass = name.to_string();
         }
@@ -5571,10 +5646,20 @@ fn conflict_element(
     if parser.parse_one_of_keywords(&[Keyword::ASC, Keyword::DESC]).is_some() {
         order = "ASC/DESC";
     }
-    if parser.parse_keyword(Keyword::NULLS) && parser.parse_one_of_keywords(&[Keyword::FIRST, Keyword::LAST]).is_some()
-        && order.is_empty()
-    {
-        order = "NULLS FIRST/LAST";
+    if nulls_order(&parser) {
+        parser.next_token();
+        parser.next_token();
+        if order.is_empty() {
+            order = "NULLS FIRST/LAST";
+        }
+    }
+    let next = parser.peek_token();
+    if matches!(&next.token, Token::Word(w) if w.keyword == Keyword::NULLS) {
+        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", next.token));
+        return Err(match src.char_pos(next.span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        });
     }
     if !matches!(parser.peek_token().token, Token::EOF) {
         let err = PgError::unimplemented("SQL-01", "ON CONFLICT inference element with operator class parameters");
@@ -8207,6 +8292,14 @@ fn mark_alter_constraint(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Ve
         while flags[3] != Some(true) && j < sig.len() {
             let not = word(j).as_deref() == Some("NOT");
             let at = j + usize::from(not || word(j).as_deref() == Some("NO"));
+            if word(j).as_deref() == Some("NO") && word(at).as_deref() != Some("INHERIT") {
+                // gram.y takes `NO` only in `NO INHERIT`: `NO DEFERRABLE` fails at the word after `NO`.
+                let msg = match sig.get(at).map(|&i| toks[i].token.to_string()) {
+                    Some(written) => format!("syntax error at or near \"{written}\""),
+                    None => "syntax error at end of input".to_owned(),
+                };
+                return Err(PgError::syntax(msg, pos(at)));
+            }
             if not && word(at).as_deref() == Some("VALID") {
                 let err = PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "constraints cannot be altered to be NOT VALID");
                 return Err(match pos(j) {
@@ -9281,6 +9374,17 @@ mod tests {
         assert_eq!((err.sqlstate.code(), err.message.as_str()), ("42601", "syntax error at or near \"+\""));
     }
 
+    #[test]
+    fn gist_siglen_is_recorded_per_key() {
+        let stmts = parse("CREATE INDEX i ON d USING GIST (a, tsv tsvector_ops (siglen = 1024))").unwrap();
+        assert_eq!(
+            stmts[0].index_opclass_opts,
+            vec![IndexOpclassOpts { key: 1, options: vec![("siglen".to_string(), "1024".to_string())] }]
+        );
+        let plain = parse("CREATE INDEX i ON d USING GIST (a tsvector_ops, b)").unwrap();
+        assert!(plain[0].index_opclass_opts.is_empty());
+    }
+
     /// GiST `tsvector_ops (siglen = n)`: range errors are 22023, `DEFAULT (..)` is a syntax error.
     #[test]
     fn gist_siglen_validation() {
@@ -9445,6 +9549,19 @@ mod tests {
         assert!(parse("ALTER TABLE t ALTER COLUMN a SET NO MINVALUE SET CYCLE").is_ok());
         // A bare `SET` of a non-identity item keeps its own parse path.
         assert!(parse("ALTER TABLE t ALTER COLUMN a SET NOT NULL").is_ok());
+    }
+
+    #[test]
+    fn not_without_null_in_column_list_is_reported_after_not() {
+        // errors.sql: PostgreSQL reports the token after NOT (bison ColConstraintElem).
+        for (sql, near) in [
+            ("CREATE TABLE foo(id INT4 NOT NUL, id4 INT4)", "NUL"),
+            ("CREATE TABLE foo(id INT4 NOT)", ")"),
+            ("CREATE TEMP TABLE foo (id INT4 UNIQUE NOT NUL)", "NUL"),
+        ] {
+            let err = parse_one(sql).err();
+            assert_eq!(err.map(|e| e.message), Some(format!("syntax error at or near \"{near}\"")), "{sql}");
+        }
     }
 
     #[test]
@@ -9979,6 +10096,17 @@ mod tests {
     }
 
     #[test]
+    fn empty_routine_signature_entry_is_a_syntax_error() {
+        // PG gram.y: `func_args` takes no empty entries; only `f()` names a routine with no arguments.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message));
+        let syntax = |at: &str| Some(("42601".to_string(), format!("syntax error at or near \"{at}\"")));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(, int) TO r"), syntax(","));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(int,) TO r"), syntax(")"));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f() TO r").is_ok());
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(OUT x int, int) TO r").is_ok());
+    }
+
+    #[test]
     fn index_include_rejects_expressions_but_not_names() {
         assert!(parse("CREATE INDEX i ON t (include(lower(a)))").is_ok());
         assert!(parse("CREATE INDEX i ON t (a) WHERE include(lower(a))").is_ok());
@@ -10075,6 +10203,11 @@ mod tests {
         assert!(parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO INHERIT").is_ok());
         let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NOT VALID").err().expect("refused");
         assert_eq!(e.sqlstate.code(), "0A000");
+        // PostgreSQL 18.6: `NO` is only `NO INHERIT`; the error names the word after it.
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO DEFERRABLE").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at or near \"DEFERRABLE\""));
+        let e = parse("ALTER TABLE fk ALTER CONSTRAINT fk_ne NO").err().expect("refused");
+        assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42601", "syntax error at end of input"));
     }
 
     #[test]

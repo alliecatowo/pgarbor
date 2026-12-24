@@ -458,6 +458,9 @@ pub struct IndexKeySpec {
     /// Explicit operator class OID; None = default btree opclass of the key type
     /// (42704 `data type X has no default operator class for access method "btree"`).
     pub opclass: Option<Oid>,
+    /// Operator class options of the key (`tsvector_ops (siglen = n)`), as `(name, value)` pairs in the
+    /// order written; empty for none. Recorded in the index, printed by `pg_get_indexdef`.
+    pub opclass_options: Vec<(String, String)>,
     /// Explicit `COLLATE`; None = column's / expression's collation.
     pub collation: Option<Oid>,
     /// The collation an expression key derives (PG `exprCollation`), 0 for that of its type.
@@ -759,6 +762,10 @@ pub enum FollowUp {
     /// Rewrite every row of the table (ALTER COLUMN TYPE with a real conversion, ADD COLUMN with a
     /// volatile default, STORED generated column added/changed) then rebuild all indexes.
     RewriteTable { table: Oid },
+    /// ALTER TABLE / MATERIALIZED VIEW SET ACCESS METHOD changed the access method of a relation with
+    /// storage: PG's `AT_REWRITE_ACCESS_METHOD` (8), which fires a `table_rewrite` event. The rows
+    /// themselves are not moved (storage is the same for every access method).
+    RewriteAccessMethod { table: Oid },
     /// Delete all data keys of this relation or index OID (DROP TABLE/INDEX/MATERIALIZED VIEW).
     DropRelationData { relation: Oid },
     /// Create sequence state (`pgarbor_core::sequence::store::create`) for the sequence definition.

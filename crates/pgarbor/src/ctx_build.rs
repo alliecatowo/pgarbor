@@ -101,31 +101,48 @@ fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsW
 }
 
 impl Session {
+    /// Keep `env` as the session env, with the settings that come from the GUCs applied: a reused env
+    /// may have been built before a SET of these, and the statement binds against `self.env`, so
+    /// the applied copy is stored there too.
+    fn reuse_env(&mut self, env: CatalogEnv) -> Result<CatalogEnv> {
+        let env = env
+            .with_row_security(guc_derive::row_security(&self.guc)?)
+            .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+            .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
+            .with_io_config(guc_derive::io_config(&self.guc)?)
+            .with_plpgsql_extra_checks(
+                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
+                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
+            );
+        self.env = Some(env.clone());
+        Ok(env)
+    }
+
     /// Statement-start catalog protocol (module docs). Returns a clone of the current env.
     pub(crate) fn refresh_env(&mut self) -> Result<CatalogEnv> {
         if self.txn.is_none() {
             // Step 1: no live transaction snapshot; reuse the last env.
-            return match &self.env {
-                Some(env) => Ok(env.clone()),
-                None => Err(PgError::internal("catalog environment requested without a transaction")),
+            let Some(env) = self.env.clone() else {
+                return Err(PgError::internal("catalog environment requested without a transaction"));
             };
+            return self.reuse_env(env);
         }
 
         // Utility / transaction-control statements take no snapshot (PG leaves FirstSnapshotSet
         // alone, so `SET TRANSACTION` stays legal). PostgreSQL still looks names, owners and
         // privileges up in the catalog as it is now, so an env is only reused while it is current.
         if self.txn.as_ref().is_some_and(|t| !t.has_snapshot()) {
-            if let Some(env) = &self.env {
+            if let Some(env) = self.env.clone() {
                 // A transaction that wrote reads its own catalog: keep what it built.
                 if self.txn.as_ref().is_some_and(|t| t.has_written()) {
-                    return Ok(env.clone());
+                    return self.reuse_env(env);
                 }
             }
             // A short read-only look at the branch head (no transaction snapshot is taken).
             let snap = self.committed_catalog()?;
-            if let Some(old) = &self.env {
+            if let Some(old) = self.env.clone() {
                 if old.snapshot().ptr_eq(&snap) {
-                    return Ok(old.clone());
+                    return self.reuse_env(old);
                 }
             }
             self.note_catalog_change(&snap);
@@ -216,14 +233,15 @@ impl Session {
                 && old.follows(&sp)
             {
                 let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                return Ok(old
+                let env = old
                     .clone()
                     .with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings)
                     .with_committed(Some(committed))
                     .with_transaction_catalog(then, changed)
                     .with_indexed_later(indexed_later)
                     .with_shown_catalog(shown)
-                    .with_branch_catalogs(catalogs));
+                    .with_branch_catalogs(catalogs);
+                return self.reuse_env(env);
             }
         }
 

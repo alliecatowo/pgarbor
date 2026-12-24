@@ -26,7 +26,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SettingRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
 use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::model::acl_mode;
@@ -251,6 +251,8 @@ pub type SessionKey = usize;
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
+    /// Publish the progress of the COPY this session runs (`pg_stat_progress_copy`); `None` clears it.
+    fn publish_copy_progress(&self, _progress: Option<pgarbor_core::session::CopyProgress>) {}
     /// A transaction ended mid-statement: apply or discard what the session held for it
     /// (notifications, large object descriptors).
     fn transaction_ended(&self, _committed: bool) {}
@@ -298,6 +300,10 @@ pub trait EngineServices {
         0
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
+        Ok(Vec::new())
+    }
+    /// `pg_stat_progress_copy` rows: the COPY commands running in this branch.
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
         Ok(Vec::new())
     }
     fn locks(&self) -> Result<Vec<LockRow>> {

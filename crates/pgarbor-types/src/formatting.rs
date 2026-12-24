@@ -19,7 +19,7 @@
 //! `to_number('12,454.8-', '99G999D9S')` = `-12454.8`. Errors follow PG wording, e.g. 22007
 //! `invalid value "xx" for "MON"`, 22008 `date/time field value out of range: "..."`.
 use crate::catalog_data::BuiltinProc;
-use crate::context::FuncCtx;
+use crate::context::{FuncCtx, TimeZoneSetting};
 use crate::datetime::calendar;
 use crate::datetime::timestamp::adjust_timestamp_precision;
 use crate::datetime::tz::{self, ZoneSpec};
@@ -1267,6 +1267,8 @@ struct FromChar {
     has_tz: bool,
     /// Seconds EAST of UTC for a TZ abbreviation.
     gmtoffset: i32,
+    /// A TZ abbreviation whose offset depends on the time: `(word, session)` (see `TzAbbrev`).
+    dyn_tz: Option<(String, bool)>,
 }
 
 fn strspace_len(b: &[u8], s: usize) -> usize {
@@ -1503,8 +1505,18 @@ fn adjust_partial_year_to_2020(year: i32) -> i32 {
     }
 }
 
-/// `DecodeTimezoneAbbrevPrefix`: (length, seconds east) of a recognised abbreviation at the start of `rest`.
-fn decode_tz_abbrev_prefix(rest: &[u8]) -> Result<Option<(usize, i32)>> {
+/// A time zone abbreviation found by `DecodeTimezoneAbbrevPrefix`: a fixed offset (seconds east), or one
+/// whose offset depends on the time. `session`: the session zone's own abbreviation; otherwise one that
+/// follows a zone, as the abbreviation tables say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TzAbbrev {
+    Fixed(i32),
+    Dynamic { word: String, session: bool },
+}
+
+/// `DecodeTimezoneAbbrevPrefix`: (length, abbreviation) of a recognised abbreviation at the start of `rest`.
+/// The session zone is consulted first, then the abbreviation tables.
+fn decode_tz_abbrev_prefix(rest: &[u8], setting: &TimeZoneSetting) -> Result<Option<(usize, TzAbbrev)>> {
     let mut len = 0usize;
     while len < TOKMAXLEN && len < rest.len() && rest[len].is_ascii_alphabetic() {
         len += 1;
@@ -1512,13 +1524,15 @@ fn decode_tz_abbrev_prefix(rest: &[u8]) -> Result<Option<(usize, i32)>> {
     let low: Vec<u8> = rest[..len].iter().map(|c| c.to_ascii_lowercase()).collect();
     while len > 0 {
         let word = lossy(&low[..len]);
+        match tz::session_abbrev(setting, &word)? {
+            tz::SessionAbbrev::Unknown => {}
+            tz::SessionAbbrev::Fixed(east) => return Ok(Some((len, TzAbbrev::Fixed(east)))),
+            tz::SessionAbbrev::Dynamic => return Ok(Some((len, TzAbbrev::Dynamic { word, session: true }))),
+        }
         match tz::lookup_zone(&word)? {
-            Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(Some((len, secs_east))),
+            Ok(ZoneSpec::Fixed { secs_east, .. }) => return Ok(Some((len, TzAbbrev::Fixed(secs_east)))),
             Ok(ZoneSpec::Region(_)) if !tz::region_is_zone(&word) => {
-                return Err(PgError::unimplemented(
-                    "TYP-25",
-                    format!("history-dependent time zone abbreviation \"{word}\" in to_timestamp"),
-                ));
+                return Ok(Some((len, TzAbbrev::Dynamic { word, session: false })));
             }
             _ => {}
         }
@@ -1557,7 +1571,7 @@ fn scan_y_yyy(b: &[u8]) -> Option<(i64, i64, usize)> {
 
 /// `std` is the SQL standard's strict matching: exact separators and literals, the whole format
 /// used and nothing left over.
-fn dch_from_char(nodes: &[Node], input: &[u8], std: bool) -> Result<FromChar> {
+fn dch_from_char(nodes: &[Node], input: &[u8], std: bool, setting: &TimeZoneSetting) -> Result<FromChar> {
     let mut out = FromChar::default();
     let mut s = 0usize;
     let mut fx_mode = std;
@@ -1714,11 +1728,17 @@ fn dch_from_char(nodes: &[Node], input: &[u8], std: bool) -> Result<FromChar> {
                 let mut handled = false;
                 if matches!(kwd.id, Dch::tz | Dch::TZ) {
                     let rest = &input[s.min(input.len())..];
-                    match decode_tz_abbrev_prefix(rest)? {
-                        Some((tzlen, east)) => {
+                    match decode_tz_abbrev_prefix(rest, setting)? {
+                        Some((tzlen, abbrev)) => {
                             out.has_tz = true;
-                            out.gmtoffset = east;
                             out.tzsign = 0;
+                            match abbrev {
+                                TzAbbrev::Fixed(east) => {
+                                    out.gmtoffset = east;
+                                    out.dyn_tz = None;
+                                }
+                                TzAbbrev::Dynamic { word, session } => out.dyn_tz = Some((word, session)),
+                            }
                             s += tzlen;
                             handled = true;
                         }
@@ -1928,6 +1948,8 @@ struct ParsedDateTime {
     has_tz: bool,
     /// Seconds WEST of UTC when `has_tz`.
     tz_west: i32,
+    /// A TZ abbreviation whose offset depends on the time (`(word, session)`), resolved by `to_timestamp`.
+    dyn_tz: Option<(String, bool)>,
     fprec: i32,
 }
 
@@ -1951,9 +1973,9 @@ fn isoweekdate2date(isoweek: i32, wday: i32, year: i32) -> Result<(i32, i32, i32
 }
 
 /// Port of `do_to_timestamp` (non-standard mode).
-fn do_to_timestamp(date_str: &str, fmt: &str) -> Result<ParsedDateTime> {
+fn do_to_timestamp(date_str: &str, fmt: &str, setting: &TimeZoneSetting) -> Result<ParsedDateTime> {
     let nodes = if fmt.is_empty() { Vec::new() } else { parse_dch_format(fmt)? };
-    timestamp_from_nodes(date_str, &nodes, false)
+    timestamp_from_nodes(date_str, &nodes, false, setting)
 }
 
 /// A value read with a format template in standard mode (PG `parse_datetime`): the format's fields
@@ -1969,7 +1991,7 @@ pub(crate) struct Templated {
     pub precision: i32,
 }
 
-pub(crate) fn parse_templated(input: &str, fmt: &str) -> Result<Templated> {
+pub(crate) fn parse_templated(input: &str, fmt: &str, setting: &TimeZoneSetting) -> Result<Templated> {
     let nodes = parse_format(fmt, true, true, &mut |_| Ok(()))?;
     let (mut dated, mut timed, mut zoned) = (false, false, false);
     for node in &nodes {
@@ -1983,7 +2005,7 @@ pub(crate) fn parse_templated(input: &str, fmt: &str) -> Result<Templated> {
             _ => dated = true,
         }
     }
-    let p = timestamp_from_nodes(input, &nodes, true)?;
+    let p = timestamp_from_nodes(input, &nodes, true, setting)?;
     let invalid = |msg: &str| PgError::new(SqlState::INVALID_DATETIME_FORMAT, msg);
     if !dated && !timed {
         return Err(invalid("datetime format is not dated and not timed"));
@@ -2002,7 +2024,7 @@ pub(crate) fn parse_templated(input: &str, fmt: &str) -> Result<Templated> {
     })
 }
 
-fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<ParsedDateTime> {
+fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool, setting: &TimeZoneSetting) -> Result<ParsedDateTime> {
     let mut tm_year = 0i32;
     let mut tm_mon = 1i32;
     let mut tm_mday = 1i32;
@@ -2014,7 +2036,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<Par
     let mut tmfc = FromChar::default();
 
     if !nodes.is_empty() {
-        tmfc = dch_from_char(nodes, date_str.as_bytes(), std)?;
+        tmfc = dch_from_char(nodes, date_str.as_bytes(), std, setting)?;
     }
 
     if tmfc.ssss != 0 {
@@ -2222,6 +2244,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<Par
 
     let mut has_tz = false;
     let mut tz_west = 0i32;
+    let mut dyn_tz = None;
     if tmfc.tzsign != 0 {
         // TZH and/or TZM fields.
         if tmfc.tzh < 0 || tmfc.tzh > 15 || tmfc.tzm < 0 || tmfc.tzm >= 60 {
@@ -2239,6 +2262,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<Par
     } else if tmfc.has_tz {
         has_tz = true;
         tz_west = -tmfc.gmtoffset;
+        dyn_tz = tmfc.dyn_tz.clone();
     }
 
     Ok(ParsedDateTime {
@@ -2251,6 +2275,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<Par
         fsec,
         has_tz,
         tz_west,
+        dyn_tz,
         fprec,
     })
 }
@@ -2258,7 +2283,7 @@ fn timestamp_from_nodes(date_str: &str, nodes: &[Node], std: bool) -> Result<Par
 fn to_timestamp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let date_str = arg_text(args, 0)?;
     let fmt = arg_text(args, 1)?;
-    let p = do_to_timestamp(date_str, fmt)?;
+    let p = do_to_timestamp(date_str, fmt, &ctx.io.time_zone)?;
     let tm = Tm {
         year: p.year,
         mon: p.mon,
@@ -2269,7 +2294,11 @@ fn to_timestamp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         fsec: p.fsec as i32,
         ..Tm::default()
     };
-    let west = if p.has_tz {
+    let west = if let Some((word, session)) = &p.dyn_tz {
+        // DetermineTimeZoneAbbrevOffset: what the abbreviation meant at the local time of the fields.
+        let local = calendar::tm2timestamp(&tm, None)?;
+        -tz::dyn_abbrev_offset_at_local(&ctx.io.time_zone, word, *session, local)?
+    } else if p.has_tz {
         p.tz_west
     } else {
         // DetermineTimeZoneOffset: interpret the fields in the session zone.
@@ -2283,10 +2312,10 @@ fn to_timestamp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::TimestampTz(result))
 }
 
-fn to_date(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn to_date(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let date_str = arg_text(args, 0)?;
     let fmt = arg_text(args, 1)?;
-    let p = do_to_timestamp(date_str, fmt)?;
+    let p = do_to_timestamp(date_str, fmt, &ctx.io.time_zone)?;
     let out_of_range_date = || {
         PgError::new(
             SqlState::DATETIME_VALUE_OUT_OF_RANGE,

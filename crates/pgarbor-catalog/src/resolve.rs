@@ -275,7 +275,7 @@ impl CatalogEnv {
     pub fn check_relation_privilege(&self, rel: &crate::model::Relation, mode: u32) -> Result<()> {
         match self.has_relation_privilege(rel, mode)? {
             true => Ok(()),
-            false => Err(crate::errors::permission_denied_for(rel.kind.description_word(), &rel.name)),
+            false => Err(crate::errors::permission_denied_for(rel.kind.privilege_word(), &rel.name)),
         }
     }
 

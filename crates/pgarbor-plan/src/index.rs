@@ -2038,6 +2038,7 @@ mod tests {
                     expr_func_name: None,
                     expr_type: None,
                     opclass: None,
+                    opclass_options: Vec::new(),
                     collation: None,
                     expr_collation: 0,
                     descending: false,

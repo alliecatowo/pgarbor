@@ -851,6 +851,12 @@ impl Txn {
         later
     }
 
+    /// Read and change the pending list of GIN index `index`. It takes effect at once, for every session.
+    pub fn pending_list<R>(&self, index: Oid, change: impl FnOnce(&mut crate::PendingList) -> R) -> R {
+        let mut lists = self.engine.pending_lists.lock().unwrap_or_else(|e| e.into_inner());
+        change(lists.entry((self.branch, self.database, index)).or_default())
+    }
+
     /// The ids in flight for a reader of the data as of `seen`.
     fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();

@@ -259,7 +259,8 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     // A view over a temporary relation is itself temporary (PG `DefineView`, `isQueryUsingTempRelation`).
     let uses_temp = deps.iter().any(|d| {
         d.class == ObjClass::Relation
-            && b.env.snapshot().relation(d.oid).is_some_and(|r| r.persistence == Persistence::Temp)
+            && (b.env.snapshot().relation(d.oid).is_some_and(|r| r.persistence == Persistence::Temp)
+                || b.env.snapshot().sequence(d.oid).is_some_and(|s| s.persistence == Persistence::Temp))
     });
     if uses_temp && cv.materialized {
         return Err(feature_not_supported("materialized views must not use temporary tables or views"));

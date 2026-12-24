@@ -18,7 +18,7 @@ use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::cast::lookup::is_binary_coercible;
 use pgarbor_types::names::display_name;
 use pgarbor_types::oids;
-use pgarbor_types::resolve::func::{resolve_function, FuncCall};
+use pgarbor_types::resolve::func::{resolve_function, FuncCall, FuncCandidate};
 use pgarbor_types::resolve::polymorphic::undetermined_result_detail;
 
 const LANG_INTERNAL: Oid = 12;
@@ -80,13 +80,16 @@ pub fn lookup_aggregate(env: &CatalogEnv, agg: &AggRef, missing_ok: bool) -> Res
 fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: Oid) -> Result<(Oid, Oid)> {
     let sig = || func_signature(env, name, input);
     let cands = env.function_candidates(name.schema.as_deref(), &name.name)?;
+    // PG calls func_get_detail with expand_variadic = false here: a trailing variadic parameter is
+    // matched as the array it is, so `f(anyelement, anyarray)` finds `f(anyelement, VARIADIC anyarray)`.
+    let declared: Vec<_> = cands.iter().map(|c| FuncCandidate { variadic: 0, ..c.clone() }).collect();
     let call = FuncCall {
         name: name.name.clone(),
         arg_types: input.to_vec(),
         arg_names: vec![None; input.len()],
         variadic_keyword: false,
     };
-    let resolved = match resolve_function(env, &call, &cands) {
+    let resolved = match resolve_function(env, &call, &declared) {
         Ok(r) => r,
         Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION || e.sqlstate == SqlState::AMBIGUOUS_FUNCTION => {
             return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function {} does not exist", sig())));

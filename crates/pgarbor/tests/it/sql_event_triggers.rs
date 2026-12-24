@@ -165,3 +165,20 @@ fn ddl_command_start_fires_before_reindex_checks_its_tablespace() {
     execute(&mut s, "DROP EVENT TRIGGER boom_start");
     fails(&mut s, "REINDEX (TABLESPACE nope) TABLE t", "tablespace \"nope\" does not exist");
 }
+
+#[test]
+fn a_table_rewrite_for_two_reasons_fires_once_with_both() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler;
+         CREATE TABLE log(reason int);
+         CREATE FUNCTION rw() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (pg_event_trigger_table_rewrite_reason()); END $$;
+         CREATE EVENT TRIGGER t ON table_rewrite EXECUTE FUNCTION rw();
+         CREATE TABLE r(a int);
+         ALTER TABLE r SET ACCESS METHOD heap2, ALTER COLUMN a TYPE bigint;",
+    )
+    .expect("setup");
+    let seen = format!("{:?}", s.simple_query("SELECT string_agg(reason::text, ',') FROM log").expect("log"));
+    assert!(seen.contains("\"12\""), "{seen}");
+}

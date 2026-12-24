@@ -398,6 +398,7 @@ impl VirtualRelation for PgStatGssapi {
 pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgSettings,
     &PgStatActivity,
+    &PgStatProgressCopy,
     &PgLocks,
     &PgPreparedStatements,
     &PgPreparedXacts,
@@ -407,6 +408,51 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgTimezoneNames,
     &PgTimezoneAbbrevs,
 ];
+
+/// Producer for `pg_stat_progress_copy`: the COPY commands running in this branch. As in PG, a COPY run
+/// by another role shows only its pid and database unless the viewer may read that role's statistics
+/// (its own role or a member of `pg_read_all_stats`); the rest is NULL then.
+#[derive(Clone, Copy, Debug)]
+pub struct PgStatProgressCopy;
+
+/// `pg_read_all_stats`.
+const PG_READ_ALL_STATS: Oid = 3375;
+
+impl VirtualRelation for PgStatProgressCopy {
+    fn oid(&self) -> Oid {
+        relid::PG_STAT_PROGRESS_COPY
+    }
+    fn scan(&self, ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
+        let copies = ctx.session.copy_progress()?;
+        if copies.is_empty() {
+            return Ok(Vec::new());
+        }
+        let schema = self.schema()?;
+        let snap = ctx.env.snapshot();
+        let graph = crate::acl::RoleGraph::build(snap, 5)?;
+        let me = ctx.env.current_user();
+        let mut rows = Vec::with_capacity(copies.len());
+        for c in &copies {
+            let owner = snap.role_by_name(&c.usename).map_or(0, |r| r.oid);
+            let visible = graph.has_privs_of_role(me, owner)? || graph.has_privs_of_role(me, PG_READ_ALL_STATS)?;
+            let stat = |v: u64| if visible { d::int8(i64::try_from(v).unwrap_or(i64::MAX)) } else { Datum::Null };
+            let mut b = RowBuilder::new(schema);
+            b.set("pid", d::int4(c.pid))
+                .set("datid", d::oid(c.datid))
+                .set("datname", d::text(&c.datname))
+                .set("relid", if visible { d::oid(c.relid) } else { Datum::Null })
+                .set("command", if visible { d::text(if c.from { "COPY FROM" } else { "COPY TO" }) } else { Datum::Null })
+                .set("type", if visible { d::text(if c.from_file { "FILE" } else { "PIPE" }) } else { Datum::Null })
+                .set("bytes_processed", stat(c.bytes_processed))
+                .set("bytes_total", stat(c.bytes_total))
+                .set("tuples_processed", stat(c.tuples_processed))
+                .set("tuples_excluded", stat(c.tuples_excluded))
+                .set("tuples_skipped", stat(c.tuples_skipped));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
 
 #[cfg(test)]
 mod tests {

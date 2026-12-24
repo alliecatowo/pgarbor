@@ -162,6 +162,27 @@ pub struct Activity {
     /// Current transaction (for virtualtransaction / pg_locks), if any.
     pub txn: Option<TxnId>,
     pub wait: Option<WaitEvent>,
+    /// The COPY this backend is running, for `pg_stat_progress_copy`; `None` outside a COPY.
+    pub copy: Option<CopyProgress>,
+}
+
+/// Progress of a running COPY (`pg_stat_progress_copy`). The executor updates it as rows go in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyProgress {
+    /// The table the command copies into or out of.
+    pub relid: pgarbor_common::Oid,
+    /// `COPY FROM` (true) or `COPY TO` (false).
+    pub from: bool,
+    /// The input is a file (`FILE`) rather than the client's stream (`PIPE`).
+    pub from_file: bool,
+    /// Bytes read from the input so far, and the size of a file input (0 for a stream).
+    pub bytes_processed: u64,
+    pub bytes_total: u64,
+    pub tuples_processed: u64,
+    /// Rows left out by a `WHERE` clause.
+    pub tuples_excluded: u64,
+    /// Rows skipped by `ON_ERROR ignore`.
+    pub tuples_skipped: u64,
 }
 
 // CONTRACT
@@ -263,6 +284,7 @@ impl SessionShared {
                 xid_commit_seq: None,
                 txn: None,
                 wait: None,
+                copy: None,
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
@@ -420,6 +442,7 @@ impl SessionRegistry {
                 xid_commit_seq: None,
                 txn: None,
                 wait: None,
+                copy: None,
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),

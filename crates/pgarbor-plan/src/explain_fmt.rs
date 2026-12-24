@@ -1373,9 +1373,13 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
     if let Some(h) = &t.heading {
         o.push(("Subplan Name".to_string(), vstr(h)));
     }
+    // A ModifyTable's `Operation` is printed right after `Node Type`, ahead of the flags (PG explain.c).
+    for (k, v) in t.extra.iter().filter(|(k, _)| *k == "Operation") {
+        o.push(((*k).to_string(), v.clone()));
+    }
     o.push(("Parallel Aware".to_string(), Val::Bool(false)));
     o.push(("Async Capable".to_string(), Val::Bool(false)));
-    for (k, v) in &t.extra {
+    for (k, v) in t.extra.iter().filter(|(k, _)| *k != "Operation") {
         o.push(((*k).to_string(), v.clone()));
     }
     if opts.costs {
