@@ -36,3 +36,32 @@ fn merge_insert_takes_parts_of_a_column() {
     let expected = format!("{:?}", rows(&mut s, "SELECT 1, '{3,2}'::int[]"));
     assert_eq!(format!("{:?}", rows(&mut s, "SELECT k, a FROM t")), expected);
 }
+
+/// Runs `setup`, then checks that each query answers with PostgreSQL's row, written as a SELECT of it.
+fn check(setup: &[&str], queries: &[(&str, &str)]) {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in setup {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for (query, expected) in queries {
+        let expected = format!("{:?}", rows(&mut s, expected));
+        assert_eq!(format!("{:?}", rows(&mut s, query)), expected, "{query}");
+    }
+}
+
+#[test]
+fn a_part_assigned_through_a_view_keeps_the_rest_of_its_own_base_column() {
+    check(
+        &[
+            "CREATE TYPE c AS (p int, q int)",
+            "CREATE TABLE base (x int[], y int[], n c)",
+            "INSERT INTO base VALUES ('{1,1}', '{2,2}', ROW(1, 2))",
+            "CREATE VIEW v AS SELECT n AS m, y, x FROM base",
+            "UPDATE v SET y[1] = 99",
+            "UPDATE v SET (y[2], m.q) = (77, 9)",
+            "UPDATE v SET (x[2], m.p) = (SELECT 5, 6)",
+        ],
+        &[("SELECT x, y, n FROM base", "SELECT '{1,5}'::int[], '{99,77}'::int[], ROW(6, 9)::c")],
+    );
+}

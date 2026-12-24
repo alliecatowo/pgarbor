@@ -279,7 +279,11 @@ pub(super) fn bind_tuple(
 
 /// The old value of the column, as its base type.
 fn container_column(b: &mut Binder, col: &SetCol, base: pgarbor_common::Oid, target_rt: u32, pos: Option<u32>) -> Result<BoundExpr> {
-    let column = BoundExpr::column(0, target_rt, col.attnum, col.ty);
+    // Behind an auto-updatable view the target range entry is the base table: the namespace knows which of
+    // its columns the view column reads.
+    let through_view = b.scope()?.namespace.iter().find(|item| item.view.is_some() && item.rt_index == Some(target_rt));
+    let column = usize::try_from(col.attnum - 1).ok().and_then(|i| through_view?.columns.get(i)).map(|c| c.expr.clone());
+    let column = column.unwrap_or_else(|| BoundExpr::column(0, target_rt, col.attnum, col.ty));
     if col.ty.oid == base {
         return Ok(column);
     }
