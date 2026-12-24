@@ -722,6 +722,8 @@ fn dml_input(
     where_: Option<&BoundExpr>,
     extras: &build::ScanExtras,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
+    let listed = crate::values_any::convert(st, where_)?;
+    let where_ = listed.as_ref().or(where_);
     let joins = crate::semijoin_dml::pull_up(st, entries, target_rt, from, where_, extras)?;
     let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
     let where_ = joins.sel.where_.as_ref();

@@ -147,6 +147,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
+    let listed = crate::values_any::convert_select(st, sel)?;
+    let sel = listed.as_ref().unwrap_or(sel);
     let (without, pulled) = match semijoin::pull_up(sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
