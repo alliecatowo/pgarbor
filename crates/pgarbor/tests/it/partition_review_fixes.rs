@@ -70,11 +70,15 @@ fn update_does_not_list_partitions_that_a_sub_query_only_reads() {
 }
 
 #[test]
-fn a_column_named_merge_is_no_keyword() {
+fn a_column_named_merge_and_a_type_named_generated_are_no_keywords() {
     let db = Database::in_memory().expect("database");
     let mut s = session(&db);
     ok(&mut s, "CREATE TABLE j1 (id int); CREATE TABLE j2 (id int); CREATE TABLE j3 (id int, merge int)");
     ok(&mut s, "INSERT INTO j1 VALUES (1); INSERT INTO j2 VALUES (1); INSERT INTO j3 VALUES (1, 7)");
     let joined = "SELECT merge::text FROM j3 JOIN j1 USING (id) JOIN j2 ON j3.id = j2.id";
     assert_eq!(ok(&mut s, joined), ["7"]);
+    ok(&mut s, "CREATE DOMAIN generated AS int; CREATE DOMAIN d AS generated; CREATE DOMAIN d2 generated NOT NULL");
+    let domains = "SELECT typname::text, typnotnull::text, typbasetype::regtype::text FROM pg_type \
+                   WHERE typname IN ('d', 'd2') ORDER BY typname";
+    assert_eq!(ok(&mut s, domains), ["d|false|generated", "d2|true|generated"]);
 }

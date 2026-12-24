@@ -3982,7 +3982,15 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut repl: Vec<(usize, usize, &'static str, usize)> = Vec::new();
     let mut inserts: Vec<(usize, &'static str, usize)> = Vec::new(); // (after token idx, marker, position)
     let mut depth = 0usize;
-    let mut k = 3;
+    // The name and the base type are no qualifiers, whatever unreserved words they are.
+    let after_name = |mut k: usize| {
+        while sig.get(k + 1).is_some_and(|&i| toks[i].token == Token::Period) {
+            k += 2;
+        }
+        k + 1
+    };
+    let name_end = after_name(2);
+    let mut k = after_name(if word(name_end).as_deref() == Some("AS") { name_end + 1 } else { name_end });
     let mut seen_default = false;
     // The first token of the last CHECK constraint, its CONSTRAINT name included.
     let mut check_start: Option<usize> = None;
