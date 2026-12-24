@@ -547,7 +547,7 @@ impl Interp {
             types.push(TypeId::UNKNOWN);
         }
         let mut values = pvalues;
-        values.resize(types.len(), Datum::Null);
+        spi::pad_params(&bound.statement, &mut values, types.len());
         for (t, v) in hook.extra.borrow().iter() {
             types.push(*t);
             values.push(v.clone());
@@ -840,7 +840,7 @@ impl Interp {
                 let labelled = |e: PgError| if explain && e.position.is_none() { e } else { decorate(e) };
                 let ptypes = spi::merged_types(&types, &bound.param_types);
                 let mut vals = values.clone();
-                vals.resize(ptypes.len().max(vals.len()), Datum::Null);
+                spi::pad_params(&bound.statement, &mut vals, ptypes.len());
                 let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(labelled)?;
                 interp.announce_opening(cx, plan.as_ref());
                 let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);

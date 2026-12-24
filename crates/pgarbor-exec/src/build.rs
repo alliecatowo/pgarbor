@@ -270,7 +270,11 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
     lock_partitioned(plan, cx)?;
-    let pruned = crate::part_prune::at_start(cx, plan)?;
+    let pruned = match crate::part_prune::at_start(cx, plan) {
+        // A generic plan that is only explained has no values to prune by.
+        Err(_) if cx.se.options.explain_only && cx.se.params.is_empty() => std::borrow::Cow::Borrowed(plan),
+        pruned => pruned?,
+    };
     let plan: &Plan = &pruned;
     let (root, mut rt, relations, locks_rows, looks_again) = {
         let mut b = BuildCtx::new(plan, cx);

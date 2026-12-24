@@ -473,6 +473,14 @@ pub fn merged_types(declared: &[TypeId], bound: &[TypeId]) -> Vec<TypeId> {
     out
 }
 
+/// Give every `$n` of `stmt` up to `len` a value. EXPLAIN is left with those it was handed: only GENERIC_PLAN
+/// has parameters without a value, and a NULL in their place would be planned as that constant.
+pub fn pad_params(stmt: &BoundStatement, values: &mut Vec<Datum>, len: usize) {
+    if values.len() < len && !matches!(stmt, BoundStatement::Explain(_)) {
+        values.resize(len, Datum::Null);
+    }
+}
+
 /// Transaction-control statements are not executed here; `None` for anything else.
 pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
     matches!(stmt, BoundStatement::Transaction(_))

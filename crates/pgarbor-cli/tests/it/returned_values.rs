@@ -119,3 +119,21 @@ fn a_single_composite_column_is_the_first_field_of_a_row_variable_and_the_whole_
         json!([["record", "(\"(1,x)\")", 5], ["wrap", "(\"(1,x)\")", 5]])
     );
 }
+
+#[test]
+fn a_generic_plan_is_not_planned_with_null_for_its_parameters() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE g (a int PRIMARY KEY)");
+    c.sql("main", "CREATE TABLE pp (a int) PARTITION BY LIST (a)");
+    c.sql("main", "CREATE TABLE pp1 PARTITION OF pp FOR VALUES IN (1)");
+    c.sql("main", "CREATE TABLE pp2 PARTITION OF pp FOR VALUES IN (2)");
+    c.sql("main", "CREATE FUNCTION plan(text) RETURNS text LANGUAGE plpgsql AS 'declare l text; o text := ''''; begin for l in execute $1 loop o := o || l || e''\\n''; end loop; return o; end'");
+    let explain = "EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM g WHERE a = $1";
+    assert_eq!(
+        c.rows("main", &format!("SELECT plan($q${explain}$q$)")),
+        json!([["Index Only Scan using g_pkey on g\n  Index Cond: (a = $1)\n"]])
+    );
+    let rows = c.rows("main", "EXPLAIN (GENERIC_PLAN, COSTS OFF) SELECT * FROM pp WHERE a = $1");
+    assert_eq!(rows.as_array().map(Vec::len), Some(5), "{rows}");
+}
