@@ -171,7 +171,7 @@ impl Search {
         let exprs = self.plain_all(&by.exprs)?;
         match how {
             Unique::Already => Ok(input),
-            Unique::Hashed => {
+            Unique::Hashed if exprs.iter().all(super::problem::is_column) => {
                 let mut group_keys = exprs;
                 for e in self.plain_all(&by.same)? {
                     if !group_keys.contains(&e) {
@@ -196,7 +196,8 @@ impl Search {
                 (node.vars, node.est) = (vars, estimate(path));
                 Ok(node)
             }
-            Unique::Sorted => {
+            // The columns below an expression are those of some row with that value, as conditions above may read them.
+            Unique::Hashed | Unique::Sorted => {
                 let missing: Vec<BoundExpr> = exprs.iter().filter(|e| !input.vars.contains(e)).cloned().collect();
                 if !missing.is_empty() {
                     let (mut vars, mut out) = (input.vars.clone(), input.out.clone());
@@ -213,9 +214,11 @@ impl Search {
                 }
                 let spec = |e: &BoundExpr| SortKeySpec { expr: e.clone(), descending: false, nulls_first: false, collation: e.collation, using_op: None };
                 let collations = exprs.iter().map(|e| e.collation).collect();
-                let input = sort(st, input, exprs.iter().map(spec).collect());
+                let hashed = matches!(how, Unique::Hashed);
+                let input = if hashed { input } else { sort(st, input, exprs.iter().map(spec).collect()) };
+                let strategy = if hashed { DistinctStrategy::Hashed } else { DistinctStrategy::Sorted };
                 let (out, vars) = (input.out.clone(), input.vars.clone());
-                let mut node = st.new_node(NodeKind::Distinct(Box::new(DistinctNode { strategy: DistinctStrategy::Sorted, input, key_slots, collations })), out);
+                let mut node = st.new_node(NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots, collations })), out);
                 (node.vars, node.est) = (vars, estimate(path));
                 Ok(node)
             }
