@@ -1,0 +1,55 @@
+//! Differences that review comments found (issue 215): sessions and DDL. Expected values were taken from
+//! PostgreSQL 18.7.
+
+use crate::support::{execute, seen, session};
+use pgarbor::Database;
+use pgarbor_common::{PgError, SqlState};
+
+#[test]
+fn an_error_in_a_block_sets_the_parameters_back_at_once() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET client_encoding = 'latin1'");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "SET client_encoding = 'utf8'");
+    let error = PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence");
+    let (_, changed) = s.reject_message(error);
+    assert_eq!(changed, vec![("client_encoding".to_string(), "LATIN1".to_string())]);
+    execute(&mut s, "ROLLBACK");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "SET work_mem = '6MB'");
+    execute(&mut s, "SAVEPOINT a");
+    execute(&mut s, "SET work_mem = '7MB'");
+    assert!(seen(&mut s, "SELECT 1/0").starts_with("22012"));
+    execute(&mut s, "ROLLBACK TO a");
+    assert_eq!(seen(&mut s, "SHOW work_mem"), "6MB");
+    execute(&mut s, "COMMIT");
+    assert_eq!(seen(&mut s, "SHOW work_mem"), "6MB");
+}
+
+#[test]
+fn an_inference_where_that_is_never_true_fits_no_partial_index() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE q(a int, b int)");
+    execute(&mut s, "CREATE UNIQUE INDEX ON q(a) WHERE a > 0");
+    let insert = |w: &str| format!("INSERT INTO q VALUES (1, 1) ON CONFLICT (a) WHERE {w} DO NOTHING");
+    for never in ["false AND a > 0", "a > 0 AND false", "NULL"] {
+        assert!(seen(&mut s, &insert(never)).starts_with("42P10"), "{never}");
+    }
+    for proven in ["a > 0 OR false", "a IN (1, 2)"] {
+        execute(&mut s, &insert(proven));
+    }
+    execute(&mut s, "CREATE UNIQUE INDEX ON q(b) WHERE b IS NOT NULL");
+    execute(&mut s, "INSERT INTO q VALUES (2, 2) ON CONFLICT (b) WHERE NULL DO NOTHING");
+}
+
+#[test]
+fn a_foreign_key_to_an_own_partition_finds_the_table_in_use() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(a int PRIMARY KEY, r int) PARTITION BY RANGE (a)");
+    execute(&mut s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (100)");
+    let refused = "55006 cannot ALTER TABLE \"p1\" because it is being used by active queries in this session";
+    assert_eq!(seen(&mut s, "ALTER TABLE p ADD FOREIGN KEY (r) REFERENCES p1 (a)"), refused);
+}

@@ -178,10 +178,12 @@ pub fn run(ctx: &mut SessionCtx<'_>, session: &mut Session) -> WireResult<()> {
                     return Err(WireError::Pg(error));
                 }
                 let extended = ctx.skipping_until_sync || ctx.io.borrow().extended;
-                let error = if ctx.skipping_until_sync { error } else { session.reject_message(error) };
+                let (error, changed) = if ctx.skipping_until_sync { (error, Vec::new()) } else { session.reject_message(error) };
                 {
                     let mut io = ctx.io.borrow_mut();
-                    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &error, &[])?;
+                    // The rollback can have set `client_encoding` back.
+                    io.codec = session.text_codec()?;
+                    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &[], &error, &changed)?;
                     if !extended { result_encode::finish_cycle(&mut io, &mut ctx.reporter, session.txn_status())?; }
                 }
                 if extended { ctx.skipping_until_sync = true; }

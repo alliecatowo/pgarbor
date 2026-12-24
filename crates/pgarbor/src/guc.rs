@@ -564,6 +564,18 @@ impl GucTable {
         Ok(())
     }
 
+    /// A statement failed in a transaction block: undo the changes of the innermost level, which stays open
+    /// for ROLLBACK or ROLLBACK TO.
+    pub fn at_statement_error(&self) -> Result<()> {
+        let mut guard = self.inner.borrow_mut();
+        let inner: &mut GucInner = &mut guard;
+        let level = inner.levels.len();
+        if level == 0 {
+            return Ok(());
+        }
+        undo_from(inner, level)
+    }
+
     /// RELEASE SAVEPOINT: merge the level into its parent.
     pub fn at_release(&self, name: &str) -> Result<()> {
         let mut guard = self.inner.borrow_mut();

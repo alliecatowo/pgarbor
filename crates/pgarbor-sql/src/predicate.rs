@@ -67,8 +67,14 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
                 ExprKind::ScalarArrayOp(s) => {
                     s.op.strict && strip_relabel(&s.left) == x && (s.use_or || not_an_empty_array(&s.right))
                 }
+                // PG `clause_is_strict_for`: a NULL condition passes no row, so it proves this.
+                ExprKind::Const(Datum::Null) => true,
                 _ => false,
             }
+        }
+        _ if any_of(qual).is_some() => {
+            let (Some((x, values)), Some((y, cop, c))) = (any_of(qual), int_comparison(clause)) else { return false };
+            x == y && !values.is_empty() && values.iter().all(|&v| constant_holds(v, cop, c))
         }
         _ => match (int_comparison(qual), int_comparison(clause)) {
             (Some((x, qop, q)), Some((y, cop, c))) if x == y => match (qop, cop) {
@@ -87,6 +93,40 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
             _ => false,
         },
     }
+}
+
+/// Whether `value operator c` holds.
+fn constant_holds(value: i64, operator: &str, c: i64) -> bool {
+    match operator {
+        "=" => value == c,
+        "<>" => value != c,
+        "<" => value < c,
+        "<=" => value <= c,
+        ">" => value > c,
+        ">=" => value >= c,
+        _ => false,
+    }
+}
+
+/// `(x, values)` for `x IN (integer constants)`, as `x = ANY` of an array of them.
+fn any_of(e: &BoundExpr) -> Option<(&BoundExpr, Vec<i64>)> {
+    let ExprKind::ScalarArrayOp(s) = &e.kind else { return None };
+    let builtin = catalog_data::builtin_operator(s.op.op)?;
+    let integer = |oid| matches!(oid, oids::INT2 | oids::INT4 | oids::INT8);
+    if !s.use_or || builtin.proc != s.op.proc || builtin.name != "=" || builtin.left != s.left.ty.oid {
+        return None;
+    }
+    if !integer(builtin.left) || !integer(builtin.right) {
+        return None;
+    }
+    let ExprKind::Array(a) = &strip_relabel(&s.right).kind else { return None };
+    let values = a.elements.iter().map(|e| match e.kind {
+        ExprKind::Const(Datum::Int2(v)) => Some(i64::from(v)),
+        ExprKind::Const(Datum::Int4(v)) => Some(i64::from(v)),
+        ExprKind::Const(Datum::Int8(v)) => Some(v),
+        _ => None,
+    });
+    Some((strip_relabel(&s.left), values.collect::<Option<_>>()?))
 }
 
 /// Whether an array operand is known not to be an empty array: it has elements, or it is NULL.
