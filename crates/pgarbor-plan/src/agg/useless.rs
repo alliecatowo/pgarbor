@@ -1,5 +1,6 @@
 //! Grouping keys that other keys determine (PG `remove_useless_groupby_columns`).
 
+use pgarbor_catalog::index_am::{self, KeyRule};
 use pgarbor_catalog::model::RelKind;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
@@ -41,6 +42,8 @@ pub(super) fn dependent_keys(st: &PlannerState, a: &LogicalAggregate) -> Vec<usi
             .indexes_of(table.oid)
             .iter()
             .filter(|i| i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty())
+            // An index that compares in its own way may tell apart rows that GROUP BY calls equal.
+            .filter(|i| i.key_columns().iter().all(|k| index_am::key_rule(st.ctx.env, k.opclass) != Some(KeyRule::Compared)))
             .filter_map(|i| {
                 let keys: Vec<i16> = i.key_columns().iter().filter_map(|k| k.column).collect();
                 let whole = keys.len() == i.key_columns().len()

@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod group_key_unique_index;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
