@@ -119,12 +119,11 @@ fn written_name(tn: &TypeName) -> String {
     }
 }
 
-fn not_exist(tn: &TypeName, brackets: bool) -> PgError {
+fn not_exist(tn: &TypeName) -> PgError {
+    // PG TypeNameToString: the name as written, one `[]` per array dimension, no type modifiers.
     let mut n = written_name(tn);
-    if brackets {
-        for _ in 0..tn.array_dims.max(1) {
-            n.push_str("[]");
-        }
+    for _ in 0..tn.array_dims {
+        n.push_str("[]");
     }
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{n}\" does not exist"))
 }
@@ -272,7 +271,7 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     }
     let oid = match oid {
         Some(o) => o,
-        None => env.type_by_name_checked(tn.schema.as_deref(), name)?.ok_or_else(|| not_exist(tn, false))?,
+        None => env.type_by_name_checked(tn.schema.as_deref(), name)?.ok_or_else(|| not_exist(tn))?,
     };
 
     if let Some(kind) = tn.deferred_typmod {
@@ -289,7 +288,7 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
     };
 
     if tn.array_dims > 0 {
-        let arr = registry::array_type_of(env, oid).ok_or_else(|| not_exist(tn, true))?;
+        let arr = registry::array_type_of(env, oid).ok_or_else(|| not_exist(tn))?;
         return Ok(TypeId::new(arr, typmod_v));
     }
     Ok(TypeId::new(oid, typmod_v))

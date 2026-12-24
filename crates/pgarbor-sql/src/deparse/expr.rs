@@ -1089,7 +1089,9 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
                     }
                     out.push(')');
                 }
-                _ => argument(ctx, test, out)?,
+                // PG `get_sublink_expr` brackets the tested operand with `get_rule_expr_paren`, so
+                // `(a OR b) IN (...)` keeps its parentheses under PRETTY_PAREN.
+                _ => operand(ctx, test, Parent::Other, true, out)?,
             }
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),
