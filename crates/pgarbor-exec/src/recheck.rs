@@ -5,6 +5,11 @@
 //! PostgreSQL builds a second executor state for that. Here the output row of the plan holds the whole row of every
 //! table it joins (plan.rs: a scan produces all columns, a join both its sides), so [`Recheck`] takes it apart from the
 //! top down, tests each scan's and join's conditions on the parts and puts them together again.
+//!
+//! A semijoin passes on only its outer rows. PostgreSQL carries the inner row that matched along with each of them and
+//! tests the new version against that row alone; here [`Lookup`] finds it again, from the outer row as it was read. An
+//! antijoin's rows have no inner row, so they pass whatever the new version holds.
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -12,8 +17,9 @@ use pgarbor_plan::plan::{JoinType, NodeKind, PlanNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 use pgarbor_types::{compare, Datum, TypeId};
 
+use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
-use crate::runtime::{Executor, Row};
+use crate::runtime::{Executor, Row, RowSource};
 
 /// How to run one node again for a single row of each table.
 #[derive(Debug)]
@@ -53,6 +59,23 @@ pub struct Join {
     params: Option<Vec<BoundExpr>>,
     keys: Vec<JoinKey>,
     qual: Option<BoundExpr>,
+    /// For a semijoin: how to find the row of the side whose rows go no further.
+    lookup: Option<Lookup>,
+}
+
+/// The side of a semijoin that only says whether there is a partner, to run again. That is its inner side, or either
+/// side of the inner join the planner makes of a semijoin by taking each row of that side once.
+struct Lookup {
+    /// It is the outer side of the join.
+    outer: bool,
+    plan: Box<PlanNode>,
+    op: RefCell<Option<Box<dyn RowSource>>>,
+}
+
+impl std::fmt::Debug for Lookup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lookup").field("plan", &self.plan).finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug)]
@@ -70,9 +93,7 @@ impl Recheck {
             rowid: with_rowid.then(|| node.width().checked_sub(1 + system)).flatten(),
         };
         let join = |join_type, outer: &PlanNode, inner: &PlanNode, params: Option<Vec<BoundExpr>>, keys, qual: &Option<BoundExpr>| {
-            if matches!(join_type, JoinType::Semi | JoinType::Anti) {
-                return Recheck::Unknown;
-            }
+            let lookup = (join_type == JoinType::Semi).then(|| Lookup { outer: false, plan: Box::new(inner.clone()), op: RefCell::new(None) });
             Recheck::Join(Box::new(Join {
                 join_type,
                 outer: Recheck::of(outer),
@@ -81,6 +102,7 @@ impl Recheck {
                 params,
                 keys,
                 qual: qual.clone(),
+                lookup,
             }))
         };
         match &node.kind {
@@ -92,8 +114,11 @@ impl Recheck {
                 Recheck::Filter { input: Box::new(Recheck::of(&f.input)), predicate: f.predicate.clone() }
             }
             NodeKind::Project(p) => {
-                let input = Recheck::of(&p.input);
+                let mut input = Recheck::of(&p.input);
                 let from: Vec<Option<Place>> = (0..p.input.width()).map(|slot| place_of(&p.exprs, slot)).collect();
+                if let Recheck::Join(join) = &mut input {
+                    join.look_up_lost(&p.input, &from);
+                }
                 let made_anew = matches!(input, Recheck::Result { .. });
                 let lost = |slot: usize| !made_anew && from.get(slot).is_none_or(Option::is_none);
                 // A condition on a column that did not come up cannot be tested again.
@@ -210,7 +235,27 @@ impl Recheck {
 
     /// Run the node again. `row` is its output row, with the locked versions in place; `None` when it produces none
     /// from them.
-    pub(crate) fn run(&self, ex: &mut Executor, row: &[Datum]) -> Result<Option<Row>> {
+    /// Build the operators that run again. They are no nodes of the statement's plan, so EXPLAIN does not count them.
+    pub(crate) fn open(&self, b: &mut BuildCtx) -> Result<()> {
+        match self {
+            Recheck::Filter { input, .. } | Recheck::Project { input, .. } => input.open(b),
+            Recheck::Members { members, .. } => members.iter().try_for_each(|(_, m)| m.open(b)),
+            Recheck::Join(join) => {
+                if let Some(lookup) = &join.lookup {
+                    let (counter, stats) = (b.counter, b.stats.take());
+                    let op = b.child(&lookup.plan);
+                    (b.counter, b.stats) = (counter, stats);
+                    *lookup.op.borrow_mut() = Some(op?);
+                }
+                join.outer.open(b)?;
+                join.inner.open(b)
+            }
+            Recheck::Scan { .. } | Recheck::Result { .. } | Recheck::Kept | Recheck::Unknown => Ok(()),
+        }
+    }
+
+    /// The row made again from `row`, which holds the latest versions, where `was` holds those the query read.
+    pub(crate) fn run(&self, ex: &mut Executor, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
         match self {
             Recheck::Kept => Ok(Some(row.to_vec())),
             Recheck::Unknown => {
@@ -238,16 +283,16 @@ impl Recheck {
                     Some(_) => members.first(),
                 };
                 match member {
-                    Some((_, member)) => member.run(ex, row),
+                    Some((_, member)) => member.run(ex, row, was),
                     None => Err(PgError::internal("row of an unknown inheritance member")),
                 }
             }
             Recheck::Filter { input, predicate } => {
-                let Some(row) = input.run(ex, row)? else { return Ok(None) };
+                let Some(row) = input.run(ex, row, was)? else { return Ok(None) };
                 Ok(eval_qual(ex, predicate, &row)?.then_some(row))
             }
             Recheck::Project { input, exprs, from } => {
-                let part = |place: &Option<Place>| match place {
+                let part = |row: &[Datum], place: &Option<Place>| match place {
                     Some(Place::Slot(slot)) => row.get(*slot).cloned(),
                     Some(Place::Identity(slot)) => match row.get(*slot) {
                         Some(Datum::Record(fields)) => fields.get(1).cloned(),
@@ -255,8 +300,8 @@ impl Recheck {
                     },
                     None => None,
                 };
-                let below: Row = from.iter().map(|place| part(place).unwrap_or(Datum::Null)).collect();
-                let Some(below) = input.run(ex, &below)? else { return Ok(None) };
+                let below = |row| from.iter().map(|place| part(row, place).unwrap_or(Datum::Null)).collect::<Row>();
+                let Some(below) = input.run(ex, &below(row), &below(was))? else { return Ok(None) };
                 let kept = |at: usize| row.get(at).cloned().unwrap_or(Datum::Null);
                 let slots = exprs.iter().enumerate();
                 slots.map(|(at, e)| e.as_ref().map_or_else(|| Ok(kept(at)), |e| eval(ex, e, &below))).collect::<Result<Row>>().map(Some)
@@ -267,7 +312,7 @@ impl Recheck {
                 }
                 exprs.iter().map(|e| eval(ex, e, &[])).collect::<Result<Row>>().map(Some)
             }
-            Recheck::Join(join) => join.run(ex, row),
+            Recheck::Join(join) => join.run(ex, row, was),
         }
     }
 }
@@ -282,9 +327,51 @@ fn place_of(exprs: &[BoundExpr], slot: usize) -> Option<Place> {
     })
 }
 
+/// Whether no two rows of `node` are the same.
+fn distinct(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Aggregate(n) => n.aggs.is_empty() && !n.group_keys.is_empty(),
+        NodeKind::Distinct(_) => true,
+        NodeKind::Project(n) => distinct(&n.input),
+        NodeKind::Sort(n) => distinct(&n.input),
+        NodeKind::Materialize(n) => distinct(&n.input),
+        NodeKind::Memoize(n) => distinct(&n.input),
+        _ => false,
+    }
+}
+
 impl Join {
     /// Whether running the join again reads its output slot `slot` as it was.
+    /// A side that was made to hold each row once, and whose columns the rows above do not keep, is found again as
+    /// the inner side of a semijoin is.
+    fn look_up_lost(&mut self, node: &PlanNode, from: &[Option<Place>]) {
+        let (outer, inner) = match (&node.kind, node.children().as_slice()) {
+            (NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_), [outer, inner]) => (*outer, *inner),
+            _ => return,
+        };
+        if self.join_type != JoinType::Inner {
+            return;
+        }
+        let lost = |mut slots: std::ops::Range<usize>| slots.all(|slot| from.get(slot).is_none_or(Option::is_none));
+        let (side, flipped) = if distinct(inner) && lost(self.outer_width..from.len()) {
+            (inner, false)
+        } else if distinct(outer) && lost(0..self.outer_width) {
+            (outer, true)
+        } else {
+            return;
+        };
+        self.lookup = Some(Lookup { outer: flipped, plan: Box::new(side.clone()), op: RefCell::new(None) });
+    }
+
+    /// Whether `slot` of the join's rows is one that [`Join::find`] fills in.
+    fn found_anew(&self, slot: usize) -> bool {
+        self.lookup.as_ref().is_some_and(|l| l.outer == (slot < self.outer_width))
+    }
+
     fn tests(&self, slot: usize, reads: &dyn Fn(&BoundExpr) -> bool) -> bool {
+        if self.found_anew(slot) {
+            return false;
+        }
         if self.qual.as_ref().is_some_and(reads) {
             return true;
         }
@@ -298,20 +385,29 @@ impl Join {
         }
     }
 
-    fn run(&self, ex: &mut Executor, row: &[Datum]) -> Result<Option<Row>> {
+    fn run(&self, ex: &mut Executor, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
+        if self.join_type == JoinType::Anti {
+            return self.outer.run(ex, row, was);
+        }
+        if let Some(lookup) = &self.lookup {
+            return self.run_half(ex, lookup, row, was);
+        }
+        let (was_left, was_right) = was
+            .split_at_checked(self.outer_width)
+            .ok_or_else(|| PgError::internal("join row is narrower than its outer side"))?;
         let (left, right) = row
             .split_at_checked(self.outer_width)
             .ok_or_else(|| PgError::internal("join row is narrower than its outer side"))?;
-        let outer = self.outer.run(ex, left)?;
+        let outer = self.outer.run(ex, left, was_left)?;
         let inner = match (&self.params, &outer) {
             // A side nobody can match is not run: what it reads of the outer row is not there.
             (Some(params), None) if !params.is_empty() => None,
             (Some(params), _) => {
                 let outer = outer.as_deref().unwrap_or(left);
                 let params = params.iter().map(|p| eval(ex, p, outer)).collect::<Result<Row>>()?;
-                ex.with_outer(Rc::new(params), |ex| self.inner.run(ex, right))?
+                ex.with_outer(Rc::new(params), |ex| self.inner.run(ex, right, was_right))?
             }
-            (None, _) => self.inner.run(ex, right)?,
+            (None, _) => self.inner.run(ex, right, was_right)?,
         };
         // An unlocked side that had no match has no identity to tell so, but only NULLs.
         let inner = inner.filter(|r| !matches!(self.join_type, JoinType::Left | JoinType::Full) || !r.iter().all(Datum::is_null));
@@ -330,6 +426,86 @@ impl Join {
             (JoinType::Right | JoinType::Full, _, Some(inner)) => Some(nulls(left.len()).chain(inner).collect()),
             _ => None,
         })
+    }
+
+    /// A semijoin, one side of which is run again to find the partner the row had. The new version of the other side
+    /// is tested against that partner alone.
+    fn run_half(&self, ex: &mut Executor, lookup: &Lookup, row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
+        // A semijoin's rows are those of its outer side; an inner join's hold both.
+        let at = if self.join_type == JoinType::Semi { 0 } else { self.outer_width };
+        let short = || PgError::internal("join row is narrower than its outer side");
+        let (kept, was_kept) = match lookup.outer {
+            true => (row.get(at..).ok_or_else(short)?, was.get(at..).ok_or_else(short)?),
+            false if self.join_type == JoinType::Semi => (row, was),
+            false => (row.get(..at).ok_or_else(short)?, was.get(..at).ok_or_else(short)?),
+        };
+        let Some(partner) = self.find(ex, lookup, was_kept)? else { return Ok(None) };
+        let (outer, inner) = if lookup.outer {
+            let inner = self.inner_beside(ex, &partner, kept, was_kept)?;
+            (Some(partner), inner)
+        } else {
+            let Some(outer) = self.outer.run(ex, kept, was_kept)? else { return Ok(None) };
+            let inner = self.inner_beside(ex, &outer, &partner, &partner)?;
+            (Some(outer), inner)
+        };
+        let (Some(outer), Some(inner)) = (outer, inner) else { return Ok(None) };
+        if !self.joins(ex, &outer, &inner)? {
+            return Ok(None);
+        }
+        Ok(Some(match self.join_type {
+            JoinType::Semi => outer,
+            _ => outer.into_iter().chain(inner).collect(),
+        }))
+    }
+
+    /// The inner side run again with what it reads of `outer`.
+    fn inner_beside(&self, ex: &mut Executor, outer: &[Datum], row: &[Datum], was: &[Datum]) -> Result<Option<Row>> {
+        match &self.params {
+            Some(params) => {
+                let params = params.iter().map(|p| eval(ex, p, outer)).collect::<Result<Row>>()?;
+                ex.with_outer(Rc::new(params), |ex| self.inner.run(ex, row, was))
+            }
+            None => self.inner.run(ex, row, was),
+        }
+    }
+
+    /// The first row of the side that is looked up which joins `kept`, the row of the other side as it was read.
+    fn find(&self, ex: &mut Executor, lookup: &Lookup, kept: &[Datum]) -> Result<Option<Row>> {
+        let params = match &self.params {
+            Some(params) if !lookup.outer => params.iter().map(|p| eval(ex, p, kept)).collect::<Result<Row>>()?,
+            _ => Vec::new(),
+        };
+        let mut slot = lookup.op.borrow_mut();
+        let Some(op) = slot.as_mut() else { return Err(PgError::internal("inner plan of a semijoin was not built")) };
+        let mut search = |ex: &mut Executor| {
+            op.rescan(ex, &params)?;
+            while let Some(found) = op.next(ex)? {
+                let joins = if lookup.outer {
+                    match self.inner_beside(ex, &found, kept, kept)? {
+                        Some(inner) => self.joins(ex, &found, &inner)?,
+                        None => false,
+                    }
+                } else {
+                    self.joins(ex, kept, &found)?
+                };
+                if joins {
+                    return Ok(Some(found));
+                }
+            }
+            Ok(None)
+        };
+        match &self.params {
+            Some(_) if !lookup.outer => ex.with_outer(Rc::new(params.clone()), search),
+            _ => search(ex),
+        }
+    }
+
+    fn joins(&self, ex: &mut Executor, outer: &[Datum], inner: &[Datum]) -> Result<bool> {
+        if !self.keys_match(ex, outer, inner)? {
+            return Ok(false);
+        }
+        let joined: Row = outer.iter().chain(inner).cloned().collect();
+        eval_opt_qual(ex, &self.qual, &joined)
     }
 
     fn keys_match(&self, ex: &mut Executor, outer: &[Datum], inner: &[Datum]) -> Result<bool> {

@@ -1208,6 +1208,16 @@ impl Search {
             return Ok(None);
         }
         (by.exprs, by.ops) = (exprs, ops);
+        // A condition above may have been made for any other member of a key's class. Those of this side are equal to
+        // the key in every row, so they stay in the output.
+        let side = self.rels[rel].relids;
+        for class in classes {
+            for m in &self.p.classes.get(class).members {
+                if !m.constant && !m.relids.is_empty() && m.relids.within(side) && !by.exprs.contains(&m.expr) && !by.same.contains(&m.expr) {
+                    by.same.push(m.expr.clone());
+                }
+            }
+        }
         let mut plain = Vec::with_capacity(by.exprs.len());
         for e in &by.exprs {
             plain.push(self.p.plain(e)?);
