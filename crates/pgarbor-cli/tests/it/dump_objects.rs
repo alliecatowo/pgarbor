@@ -159,3 +159,22 @@ fn a_reload_sets_the_statistics_of_an_index_on_a_materialized_view_after_the_vie
         &["SELECT c.relname, a.attnum, a.attstattarget FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'mvi' ORDER BY 1, 2"],
     );
 }
+
+#[test]
+fn a_dump_refuses_a_column_expression_that_uses_a_user_operator() {
+    // PostgreSQL 18.6: the generated column uses the operator, which the dump creates after the tables, so
+    // the dump is refused and writes nothing.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql(
+        "main",
+        "CREATE FUNCTION addz(a int, b int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT a + b'; \
+         CREATE OPERATOR %%% (FUNCTION = addz, LEFTARG = int, RIGHTARG = int); \
+         CREATE TABLE ot(a int, g int GENERATED ALWAYS AS (a %%% 1) STORED)",
+    ));
+    let dump = c.dir.path().join("dump.sql");
+    let refused = c.run(&["dump", path(&c.db), "--output", path(&dump)]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("user-defined operator"), "{refused:?}");
+    assert!(!dump.exists());
+}
