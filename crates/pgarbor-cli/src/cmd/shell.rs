@@ -194,7 +194,12 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
             None => "psql: ".to_owned(),
         };
         let _ = writeln!(ctx.err, "{at}error: reached EOF without finding closing \\endif(s)");
-        return Ok(if stops_on_error(settings) { Flow::Stop } else { Flow::Done });
+        // A script that a failed `\c` ended keeps that ending: it stopped before its `\endif`.
+        return Ok(match flow {
+            Flow::Abort => Flow::Abort,
+            _ if stops_on_error(settings) => Flow::Stop,
+            _ => Flow::Done,
+        });
     }
     Ok(flow)
 }

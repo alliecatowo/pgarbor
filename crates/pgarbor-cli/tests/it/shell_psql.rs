@@ -265,3 +265,10 @@ fn a_script_whose_connect_fails_stops_and_runs_nothing_after_it() {
     assert_eq!(code, 3);
     assert!(out.contains("before") && !out.contains("after"), "{out}");
 }
+
+#[test]
+fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
+    let (code, _, err) = shell("\\if true\n\\c no_such_branch\n\\endif\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("reached EOF without finding closing"), "{err}");
+}
