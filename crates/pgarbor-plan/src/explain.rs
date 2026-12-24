@@ -1123,6 +1123,8 @@ struct Pending {
     scans: Vec<HiddenScan>,
     /// The node is the target list of a sub-select that is part of the query around it. The nodes there compute it.
     merged: bool,
+    /// `output` is the target list of the input of an UPDATE or DELETE.
+    row_change: bool,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1494,6 +1496,13 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
     Some((exprs, terms_level(child)))
 }
 
+/// The columns of `scan` that `exprs` read, in the order of the table. The executor reads the whole row and decides
+/// what it needs from it later, so this only shows in EXPLAIN.
+fn read_by(exprs: &[BoundExpr], scan: &PlanNode) -> Vec<BoundExpr> {
+    let read = |var: &&BoundExpr| exprs.iter().any(|e| e.any(&mut |x| x == *var));
+    scan.vars.iter().filter(read).cloned().collect()
+}
+
 /// A table scan, possibly under filters: its output is the table row.
 fn is_plain_scan(node: &PlanNode) -> bool {
     match &node.kind {
@@ -1524,6 +1533,7 @@ fn ann_shown(
         NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default(), m.insert.clone())),
         _ => None,
     };
+    let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1536,6 +1546,11 @@ fn ann_shown(
         let mut child_pend = Pending::default();
         if i == 0 {
             child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child));
+            child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
+            // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
+            if gate && pend.row_change && is_plain_scan(child) {
+                child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));
+            }
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {

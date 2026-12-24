@@ -44,6 +44,38 @@ fn update_under_gate_outputs_only_what_it_reads() {
 }
 
 #[test]
+fn delete_and_returning_update_under_gate_read_only_what_the_target_list_reads() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(&mut s, "CREATE TABLE ut (a int, b int, c int)");
+    let deleted = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) DELETE FROM ut WHERE CURRENT_USER = SESSION_USER");
+    assert_eq!(
+        deleted,
+        [
+            "Delete on public.ut",
+            "  ->  Result",
+            "        Output: ctid",
+            "        One-Time Filter: (CURRENT_USER = SESSION_USER)",
+            "        ->  Seq Scan on public.ut",
+            "              Output: ctid",
+        ]
+    );
+    let returned = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) UPDATE ut t SET a = t.b + 1 WHERE CURRENT_USER = SESSION_USER RETURNING *");
+    assert_eq!(
+        returned,
+        [
+            "Update on public.ut t",
+            "  Output: a, b, c",
+            "  ->  Result",
+            "        Output: (b + 1), ctid",
+            "        One-Time Filter: (CURRENT_USER = SESSION_USER)",
+            "        ->  Seq Scan on public.ut t",
+            "              Output: b, ctid",
+        ]
+    );
+}
+
+#[test]
 fn update_subplan_is_shown_under_its_input() {
     let db = Database::in_memory().expect("create");
     let mut s = crate::support::session(&db, "main");

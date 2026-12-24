@@ -20,7 +20,7 @@ use crate::context::PlannerState;
 use crate::explain::drops_junk;
 use crate::index::unread_attnum;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::{AggSplit, CteBodyPlan, ModifyOp, ModifyTableNode, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::plan::{AggSplit, CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
 use crate::pushdown::is_volatile;
 use crate::relstats::RelEstimate;
 use crate::setrefs::{ensure_out, for_each_expr_mut, Scope};
@@ -249,7 +249,6 @@ impl Cutter<'_, '_> {
             name_slots(child)?;
         }
         let marks = read_slots(node)?;
-        let plain = plain_write(node);
         let (cut, mode) = match &mut node.kind {
             NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
@@ -426,19 +425,6 @@ impl Cutter<'_, '_> {
                 }
                 (self.keep(node), mode)
             }
-            // An UPDATE or DELETE reads of its input row only the row identity and the values it assigns (PG's target
-            // list of the scan: the columns the new values read, then ctid). RETURNING and MERGE read the whole row.
-            NodeKind::ModifyTable(_) if plain => {
-                let read = write_reads(node)?;
-                let cut = self.cut(node.children_mut().remove(0), &read, Mode::Small)?;
-                renumber(&mut node.kind, &cut)?;
-                if let NodeKind::ModifyTable(m) = &mut node.kind {
-                    if let Some(slot) = m.rowid_slot.as_mut() {
-                        *slot = cut.slot(*slot as usize)? as u32;
-                    }
-                }
-                (self.keep(node), mode)
-            }
             // The slots of a locked table have to stay together, and those of a written row in their places.
             NodeKind::LockRows(_) | NodeKind::ModifyTable(_) => {
                 for child in node.children_mut() {
@@ -570,54 +556,6 @@ fn kept_targets(exprs: &[BoundExpr], need: &[usize]) -> Vec<usize> {
     let mut kept = kept.0;
     kept.sort_unstable();
     kept
-}
-
-/// An UPDATE without RETURNING, MERGE or INSERT over a table scan under filters: its input row is read by the row
-/// identity and the values its assignments compute. A DELETE still hands the whole row to the executor, and a join
-/// keeps its rows whole, as before.
-fn plain_write(node: &PlanNode) -> bool {
-    let NodeKind::ModifyTable(m) = &node.kind else {
-        return false;
-    };
-    let over_scan = |input: &PlanNode| {
-        let mut input = input;
-        loop {
-            match &input.kind {
-                NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => return true,
-                NodeKind::Filter(f) => input = &f.input,
-                NodeKind::Project(p) if p.scan.is_none() => input = &p.input,
-                _ => return false,
-            }
-        }
-    };
-    matches!(m.op, ModifyOp::Update)
-        && m.insert.is_none()
-        && m.merge.is_none()
-        && m.returning.is_empty()
-        && m.target_system.is_empty()
-        && m.returning_system.is_empty()
-        && node.children().first().is_some_and(|input| over_scan(input))
-}
-
-/// Slots of the input row of a plain write (`plain_write`) that the write reads.
-fn write_reads(node: &PlanNode) -> Result<Vec<usize>> {
-    let NodeKind::ModifyTable(m) = &node.kind else {
-        return Err(PgError::internal("not a write"));
-    };
-    let Some(child) = node.children().into_iter().next() else {
-        return Err(PgError::internal("write without an input"));
-    };
-    let mut read = Slots::default();
-    read.add_all(m.rowid_slot.map(|s| s as usize));
-    if let Some(update) = &m.update {
-        for (_, value) in &update.assignments {
-            mark(value, &[(child.vars.as_slice(), 0)], &mut read);
-        }
-    }
-    let mut slots = read.0;
-    slots.sort_unstable();
-    slots.dedup();
-    Ok(slots)
 }
 
 /// `node` returns the targets `kept` now.
