@@ -1666,18 +1666,17 @@ fn ann_shown(
             let aggregates = var.any(&mut |e| matches!(e.kind, ExprKind::Aggref(_)));
             if aggregates && expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_))) {
                 let (bare, qualified) = both_texts(st, expr, scope, &windows)?;
-                // A lone parameter brings its own parentheses; PostgreSQL adds none.
+                out.retain(|k| k.expr != *var);
+                out.push(Known { level, expr: var.clone(), bare: format!("({bare})"), qualified: format!("({qualified})") });
+                // A `Group Key` above is named as the input of the node has it (`node_props`): a lone parameter brings
+                // its own parentheses there, and PostgreSQL adds none.
                 let lone = matches!(expr.kind, ExprKind::SubPlan(_));
                 let wrap = |text: String| if lone { text } else { format!("({text})") };
-                let (bare, qualified) = (wrap(bare), wrap(qualified));
-                out.retain(|k| k.expr != *var);
-                let known = Known { level, expr: var.clone(), bare, qualified };
-                out.push(known.clone());
+                let known = Known { level, expr: var.clone(), bare: wrap(bare), qualified: wrap(qualified) };
                 answered.push(known);
             }
         }
     }
-    // The keys of a node above are named as its input has them (`node_props`), so both lists say it.
     for known in answered {
         under.retain(|k| k.expr != known.expr);
         under.push(known);
