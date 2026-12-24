@@ -62,6 +62,7 @@ use crate::index;
 use crate::join::{self, MARK_LEVEL};
 use crate::logical::{LockedTable, LogicalFilter, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalSetKind, Policy, ScanSource};
 use crate::plan::{
+    CteBodyPlan,
     ColumnDesc, CteScan, Estimate, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SetOpCmd, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
 };
@@ -1354,7 +1355,7 @@ fn scan_rows(st: &PlannerState, scan: &LogicalScan, quals: &[BoundExpr]) -> Resu
     let tuples = cost::table_rows(st, scan)?;
     let mut rows = tuples;
     for q in quals {
-        rows *= match uncounted_equality(scan, q, tuples) {
+        rows *= match uncounted_equality(st, scan, q, tuples) {
             Some(share) => share,
             None => cost::selectivity(q)?,
         };
@@ -1365,13 +1366,18 @@ fn scan_rows(st: &PlannerState, scan: &LogicalScan, quals: &[BoundExpr]) -> Resu
 /// The share of `column = value` or `column <> value` over a column nothing counted: PostgreSQL's
 /// `get_variable_numdistinct` takes each row of a relation with fewer than `DEFAULT_NUM_DISTINCT` (200) rows,
 /// and each row of a VALUES list, to hold its own value. `None` leaves the defaults.
-fn uncounted_equality(scan: &LogicalScan, q: &BoundExpr, tuples: f64) -> Option<f64> {
+fn uncounted_equality(st: &PlannerState, scan: &LogicalScan, q: &BoundExpr, tuples: f64) -> Option<f64> {
     let ExprKind::Op(o) = &q.kind else { return None };
     let [a, b] = o.args.as_slice() else { return None };
     let column = |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && e.ty.oid != oids::BOOL);
     let applies = match &scan.source {
         ScanSource::Values { .. } => true,
-        ScanSource::Cte { .. } | ScanSource::Function { .. } => tuples < 200.0,
+        // PostgreSQL follows a CTE's column into its query, to the statistics of a table if it comes from one
+        // (`examine_simple_variable`): only a VALUES list is known to have none.
+        ScanSource::Cte { cte_id } => tuples < 200.0 && st.ctes.get(*cte_id as usize).is_some_and(|c| {
+            matches!(&c.body, CteBodyPlan::Query(p) if matches!(p.kind, NodeKind::ValuesScan(_)))
+        }),
+        ScanSource::Function { .. } => tuples < 200.0,
         _ => false,
     };
     let other = match (column(a), column(b)) {
