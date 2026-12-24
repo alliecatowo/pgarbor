@@ -380,6 +380,10 @@ fn relation_is_lateral(tf: &TableFactor) -> bool {
         TableFactor::Derived { lateral, .. } => *lateral,
         TableFactor::Function { .. } | TableFactor::UNNEST { .. } => true,
         TableFactor::Table { args: Some(_), .. } => true,
+        // A parenthesized join may hold one.
+        TableFactor::NestedJoin { table_with_joins, .. } => {
+            relation_is_lateral(&table_with_joins.relation) || table_with_joins.joins.iter().any(|j| relation_is_lateral(&j.relation))
+        }
         _ => false,
     }
 }
