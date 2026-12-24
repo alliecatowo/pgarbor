@@ -72,13 +72,17 @@ impl VirtualRelation for PgType {
             }
             rows.push(builtin_row(schema, snapshot, t)?);
         }
-        let mut users: Vec<(Oid, UserTypeRef)> =
-            snapshot.indexes().user_types.iter().map(|(oid, uref)| (*oid, *uref)).collect();
-        users.sort_by_key(|(oid, _)| *oid);
-        for (oid, uref) in users {
-            if !keep_oid(want_oid, oid) {
-                continue;
+        // A join on the oid asks for one type at a time, so that one is not searched for among them all.
+        let user_types = &snapshot.indexes().user_types;
+        let users: Vec<(Oid, UserTypeRef)> = match want_oid {
+            Some(oid) => user_types.get(&oid).map(|uref| (oid, *uref)).into_iter().collect(),
+            None => {
+                let mut all: Vec<_> = user_types.iter().map(|(oid, uref)| (*oid, *uref)).collect();
+                all.sort_by_key(|(oid, _)| *oid);
+                all
             }
+        };
+        for (oid, uref) in users {
             let info = ctx
                 .env
                 .user_type_info(oid)?
