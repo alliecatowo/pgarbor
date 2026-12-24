@@ -84,6 +84,12 @@ fn catchable(e: &PgError) -> bool {
     matches!(&e.sqlstate.code().get(..2), Some("22" | "23"))
 }
 
+/// The error of a jsonpath input that a coerced item fails to parse. PG `jsonpath_in` reports its syntax
+/// errors softly (`ereturn` with the escontext of `json_populate_type`), so `ON ERROR` catches them too.
+fn soft_jsonpath_input(e: &SqlJsonExpr, err: &PgError) -> bool {
+    e.coerce_from.oid == oids::JSONPATH && err.sqlstate == SqlState::SYNTAX_ERROR
+}
+
 pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
     let context = eval(ex, &e.context, row)?;
     let path = eval(ex, &e.path, row)?;
@@ -154,7 +160,7 @@ fn apply(
         Err(err) => Err(err),
     };
     match result {
-        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
+        Err(err) if !raise && (catchable(&err) || soft_jsonpath_input(e, &err)) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
         other => other,
     }
 }
