@@ -1022,7 +1022,8 @@ impl Search {
 
     /// The pairs of rows that `keys` leave.
     fn pairs(&self, st: &PlannerState, keys: &[usize], rows: (f64, f64)) -> Result<f64> {
-        Ok(clamp_rows(rows.0 * rows.1 * self.p.share(st, keys, None)?))
+        // The share first, as PostgreSQL multiplies: it decides how a half is rounded.
+        Ok(clamp_rows(self.p.share(st, keys, None)? * rows.0 * rows.1))
     }
 
     fn try_merge(

@@ -625,7 +625,7 @@ fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<Strin
     let text = render_one(st, e, sc)?;
     let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
     Ok(match &key_expr(st, e).kind {
-        ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_) => text,
+        ExprKind::Column(_) | ExprKind::InputRef(_) => text,
         _ if known => text,
         // An operator already prints its own parentheses (PG `get_oper_expr` without pretty parens).
         _ if encloses_whole(&text) => text,
@@ -1696,7 +1696,7 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(render_one(st, e, sc_keys)?);
+                    items.push(key_text(st, e, sc_keys)?);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));

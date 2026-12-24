@@ -62,37 +62,52 @@ pub(crate) fn sort_below_lock(input: LogicalPlan, sel: &BoundSelect, q: &BoundQu
     Ok(wrap_sort(input, sort_key_specs(&q.order_by, &targets)?))
 }
 
-/// The projection with set-returning functions that runs above `Unique`, and the keys of the sort
+/// The projection that runs above the sort and `Unique`, and the keys of the sort
 /// and of the `Unique` rewritten to the rows below it.
 struct Postponed {
     exprs: Vec<BoundExpr>,
     out: Vec<crate::plan::OutCol>,
     order_by: Vec<SortKey>,
     distinct: DistinctSpec,
+    has_srf: bool,
 }
 
-/// PG `make_sort_input_target`: with ORDER BY, set-returning functions that are no sort key are
-/// expanded after the sort, and so after DISTINCT ON has picked its rows. The projection below
-/// then holds the input columns and the keys only.
-fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
-    // PG `make_sort_input_target`: with no set among the keys, the sets are expanded after the sort, which
-    // keeps the rows of one input row together and in order. `DISTINCT` reads them all first.
+/// PG `make_sort_input_target`: with ORDER BY, the output columns that are no sort key and no grouping key are
+/// computed after the sort, and so after DISTINCT ON has picked its rows, when they expand sets (and no key
+/// does), when they are volatile, or when they are dear and only a part of the rows is read. The projection
+/// below then holds the input columns, the keys and the other columns.
+fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
+    // `DISTINCT` reads every column first.
     let on: &[usize] = match &sel.distinct {
         DistinctSpec::None => &[],
         DistinctSpec::On(on) => on,
         DistinctSpec::All => return (projected, None),
     };
     let LogicalNode::Project(p) = &projected.node else { return (projected, None) };
-    let is_plain_key = |&i: &usize| p.exprs.get(i).is_some_and(|e| !e.contains_srf());
-    // Sets that the input has made already, as grouping keys, are columns of it by now.
-    let makes_sets = p.exprs.iter().any(|e| e.contains_srf() && !p.input.vars.contains(e));
     let constant = |i: usize| p.exprs.get(i).is_some_and(|e| matches!(e.kind, ExprKind::Const(_)));
-    if !p.has_srf
-        || !makes_sets
-        || q.order_by.is_empty()
-        || q.order_by.iter().all(|k| constant(k.target_idx))
-        || !q.order_by.iter().map(|k| &k.target_idx).chain(on).all(is_plain_key)
-    {
+    if q.order_by.is_empty() || q.order_by.iter().all(|k| constant(k.target_idx)) {
+        return (projected, None);
+    }
+    let keys: Vec<usize> = q.order_by.iter().map(|k| k.target_idx).chain(on.iter().copied()).collect();
+    let is_key = |i: usize| keys.contains(&i) || sel.group_by.exprs.contains(&i);
+    // Sets that the input has made already, as grouping keys, are columns of it by now.
+    let makes_set = |e: &BoundExpr| e.contains_srf() && !p.input.vars.contains(e);
+    let sets = p.has_srf
+        && p.exprs.iter().any(makes_set)
+        && keys.iter().all(|&i| p.exprs.get(i).is_some_and(|e| !e.contains_srf()));
+    let computed = |i: usize, e: &BoundExpr| !is_key(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink();
+    let volatile = |i: usize, e: &BoundExpr| computed(i, e) && crate::cte::calls_volatile(e);
+    let dear = |i: usize, e: &BoundExpr| computed(i, e) && crate::qual_order::per_row(st.ctx.env, &st.subplans, e) > 10.0;
+    let some = |f: &dyn Fn(usize, &BoundExpr) -> bool| p.exprs.iter().enumerate().any(|(i, e)| f(i, e));
+    let part_read = q.limit.is_some();
+    if !(sets || some(&volatile) || (part_read && some(&dear))) {
+        return (projected, None);
+    }
+    let later = |i: usize| p.exprs.get(i).is_some_and(|e| volatile(i, e) || dear(i, e) || (sets && makes_set(e) && !is_key(i)));
+    // The projection above takes what the one below has computed by its expression, so a volatile call that
+    // is written twice would be computed once.
+    let shared = |e: &BoundExpr| crate::cte::calls_volatile(e) && p.exprs.iter().enumerate().any(|(i, other)| !later(i) && other == e);
+    if p.exprs.iter().enumerate().any(|(i, e)| later(i) && shared(e)) {
         return (projected, None);
     }
     let mut lower = p.input.vars.clone();
@@ -115,12 +130,18 @@ fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (
         DistinctSpec::On(_) => DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect()),
         other => other.clone(),
     };
+    for (i, e) in p.exprs.iter().enumerate() {
+        if !later(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink() {
+            slot_of(i);
+        }
+    }
     let out: Vec<_> = lower
         .iter()
         .zip(lower_out)
         .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
         .collect();
-    let later = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct };
+    let has_srf = p.exprs.iter().any(makes_set);
+    let kept = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct, has_srf };
     let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: false };
     let plan = LogicalPlan {
         node: LogicalNode::Project(Box::new(below)),
@@ -129,18 +150,17 @@ fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (
         rels: projected.rels.clone(),
         level: projected.level,
     };
-    (plan, Some(later))
+    (plan, Some(kept))
 }
 
 /// Append Distinct/Sort/Limit (and the junk-stripping projection) above `projected` (module docs).
 pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, sel: Option<&BoundSelect>, q: &BoundQuery) -> Result<LogicalPlan> {
-    let _ = st;
     let n_visible = match &projected.node {
         LogicalNode::Project(p) => p.n_visible.min(projected.width()),
         _ => projected.width(),
     };
     let (mut cur, postponed) = match sel {
-        Some(sel) => postpone_srfs(projected, sel, q),
+        Some(sel) => postpone_targets(st, projected, sel, q),
         None => (projected, None),
     };
     let distinct = match &postponed {
@@ -201,7 +221,7 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
         let rels = cur.rels.clone();
         let level = cur.level;
         cur = LogicalPlan {
-            node: LogicalNode::Project(Box::new(LogicalProject { input: cur, exprs: later.exprs.clone(), n_visible, has_srf: true })),
+            node: LogicalNode::Project(Box::new(LogicalProject { input: cur, exprs: later.exprs.clone(), n_visible, has_srf: later.has_srf })),
             vars: later.exprs,
             out: later.out,
             rels,
