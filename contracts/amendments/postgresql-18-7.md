@@ -25,9 +25,10 @@ what a client can see in the main groups; the list is not complete.
 | Functions and operators | SQL functions refuse pseudo-type `OUT` and `TABLE` arguments; commutator and negator result types must match; no extended statistics on `record` expressions; string builders stop at 1 GB |
 | Planner results | fixes for range partition pruning with several key columns or `MINVALUE`/`MAXVALUE`, dropped outer join clauses, whole-row references to unmatched join aliases, `NOT VALID` constraints used as facts, `bpchar_ops` indexes on `text` |
 
-**Recordings that stay from 18.6.** 18.7 answers two cases differently each time, so they cannot
-be recorded: `cmd-alter-materialized-view.attribute-options-n-distinct` and
-`cmd-alter-materialized-view.multi-action-atomic` show a WAL position (`pg_attver`).
+**Recordings with a WAL position.** `cmd-alter-materialized-view.attribute-options-n-distinct` and
+`cmd-alter-materialized-view.multi-action-atomic` show `pg_attver`, whose number is another one on
+every server and in every run. Their queries replace the digits, and nothing else, so the recording
+shows `pg_attver=N` in its place among the other options.
 
 `cmd-create-statistics.planner-row-estimate-dependencies` is recorded from 18.7, but its estimate
 comes from a random sample (99 or 100 rows, on 18.6 as well), so a re-record can differ.

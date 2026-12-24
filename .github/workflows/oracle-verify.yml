@@ -133,19 +133,10 @@ jobs:
               f"live oracle fingerprint {live_sha} != recorded {expected_fp}"
           )
 
-          # PostgreSQL 18.7 answers these differently each time it is asked (a WAL position in
-          # attoptions), so they keep their 18.6 recording.
-          unrecordable = {
-              "cmd-alter-materialized-view.attribute-options-n-distinct",
-              "cmd-alter-materialized-view.multi-action-atomic",
-          }
-
           checked = 0
           mismatched = []
           for p in sorted(Path("tests/expected").rglob("*.json")):
               ref = json.loads(p.read_text(encoding="utf-8")).get("reference") or {}
-              if p.stem in unrecordable:
-                  continue
               checked += 1
               if ref.get("fingerprint_sha256") != expected_fp or ref.get("image_digest") != expected_digest:
                   mismatched.append((str(p), ref))
