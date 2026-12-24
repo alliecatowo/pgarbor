@@ -16,7 +16,7 @@ use pgarbor_types::catalog_data::proc_costs::builtin_parallel;
 use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
-use crate::plan::{
+use crate::plan::{AggregateNode, 
     AggSplit, AggStrategy, DistinctStrategy, Estimate, GatherNode, JoinType, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SortKeySpec, SubPlanDef,
 };
 use crate::relstats::RelEstimate;
@@ -521,8 +521,14 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
         // Its input is read only as far as the first row each needs.
         NodeKind::MergeJoin(_) | NodeKind::Memoize(_) => false,
         _ => {
+            // PG gathers nothing for a member of an appendrel (`set_rel_pathlist`), so an aggregate of one that
+            // cannot be split into partial and final steps reads its rows without workers.
+            let members = matches!(&node.kind, NodeKind::Append(n) if n.partitionwise);
             let mut any = false;
             for child in node.children_mut() {
+                if members && whole_aggregate(child) {
+                    continue;
+                }
                 any |= descend(cx, child, ordered)?;
             }
             any
@@ -534,15 +540,28 @@ fn per_worker(node: &mut PlanNode, divisor: f64) {
     node.est.rows = (node.est.rows / divisor).round().max(1.0);
 }
 
+/// Whether `node` computes, perhaps under a projection, an aggregate that cannot be split.
+fn whole_aggregate(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Aggregate(a) => !splittable(a),
+        NodeKind::Project(p) => whole_aggregate(&p.input),
+        _ => false,
+    }
+}
+
+/// Whether each call of `a` can be computed in partial and final steps.
+fn splittable(a: &AggregateNode) -> bool {
+    a.aggs.iter().all(|c| {
+        c.agg < 16384 && !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && pgarbor_types::agg::combinable(&c.name)
+    })
+}
+
 fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     let p = cx.st.ctx.options.parallel.clone();
     let NodeKind::Aggregate(a) = &node.kind else { return Ok(false) };
-    let combinable = a.aggs.iter().all(|c| {
-        c.agg < 16384 && !c.distinct && c.order_by.is_empty() && c.direct_args.is_empty() && pgarbor_types::agg::combinable(&c.name)
-    });
     // PG computes a correlated sub-select of an aggregate or a group key above the Gather.
     let correlated = a.group_keys.iter().chain(a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter()))).any(correlated);
-    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !combinable || !runs_in_worker(cx, node) {
+    if correlated || a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(a) || !runs_in_worker(cx, node) {
         return Ok(false);
     }
     // A sorted aggregate reads a sort, which each participant does for its own rows.

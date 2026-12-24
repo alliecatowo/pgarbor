@@ -93,3 +93,22 @@ fn a_parallel_append_takes_small_members_and_reads_those_without_workers_first()
     let members: Vec<&String> = got.iter().filter(|line| line.contains("Seq Scan")).collect();
     assert_eq!(members, ["->  Seq Scan on b a_2", "->  Parallel Seq Scan on a a_1"], "{got:?}");
 }
+
+/// PostgreSQL gathers nothing for one partition, so an aggregate that workers cannot share reads them serially.
+#[test]
+fn an_aggregate_of_one_partition_that_cannot_be_split_has_no_gather_below() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m (a int, c int) PARTITION BY RANGE (a);
+        CREATE TABLE m1 PARTITION OF m FOR VALUES FROM (0) TO (10);
+        CREATE TABLE m2 PARTITION OF m FOR VALUES FROM (10) TO (20) PARTITION BY LIST (c);
+        CREATE TABLE m2a PARTITION OF m2 FOR VALUES IN (0, 2);
+        CREATE TABLE m2b PARTITION OF m2 FOR VALUES IN (1, 3);
+        INSERT INTO m SELECT i % 20, i % 4 FROM generate_series(0, 29999) i;
+        ANALYZE m;
+        SET enable_partitionwise_aggregate = on;
+        SET parallel_setup_cost = 0");
+    let got = plan(&mut s, "SELECT a, array_agg(DISTINCT c) FROM m GROUP BY a");
+    assert!(got.iter().any(|line| line.contains("GroupAggregate")), "{got:?}");
+    assert!(!got.iter().any(|line| line.contains("Gather")), "{got:?}");
+}

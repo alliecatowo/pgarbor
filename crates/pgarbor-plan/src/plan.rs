@@ -1288,6 +1288,8 @@ pub struct AppendNode {
     pub prune: Option<Box<crate::partprune::PruneTree>>,
     /// Children left out when the plan started (EXPLAIN `Subplans Removed`).
     pub removed: usize,
+    /// Planner scratch: the children are the aggregates of one partition each.
+    pub partitionwise: bool,
 }
 
 /// Materialize.
