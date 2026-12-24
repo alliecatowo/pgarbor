@@ -284,12 +284,17 @@ impl Session {
             // Only the last attempt's notices are reported.
             notices.clear();
             self.pending_notices.truncate(queued);
+            if let Some(txn) = self.txn.as_mut() {
+                txn.mark_restart_point();
+            }
             match self.run_attempt(raw, params, &mut notices) {
                 Ok(result) => break result,
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && !self.mid_statement_commit => continue,
+                        && !self.mid_statement_commit
+                        // A restart would apply what the attempt has written a second time.
+                        && self.txn.as_ref().map_or(true, |t| t.may_restart_statement()) => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
                         txn.unpin_snapshot();
