@@ -292,11 +292,12 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         | "pg_get_aios"
         | "pg_get_backend_memory_contexts"
         | "pg_get_shmem_allocations"
-        | "pg_get_shmem_allocations_numa"
         | "pg_get_wait_events"
         | "pg_get_replication_slots"
         | "pg_get_multixact_members"
         | "pg_get_wal_resource_managers" => Err(PgError::unimplemented("CAT-48", proc.name)),
+        // PG: pg_numa_init() fails without libnuma, and the function raises elog(ERROR) before any row.
+        "pg_get_shmem_allocations_numa" => Err(PgError::internal(crate::vrel::shmem::NUMA_UNAVAILABLE)),
         other => Err(PgError::internal(format!("function {other} is not a set-returning session function"))),
     }
 }
