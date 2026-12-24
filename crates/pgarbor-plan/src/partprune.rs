@@ -127,8 +127,21 @@ impl PruneTree {
         }
     }
 
+    /// Number the children that stay and forget the others, and the start steps too.
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
-        self.start.clear();
+        self.keep_with(kept, true);
+    }
+
+    /// `keep` for a pass in which some value was not known yet: the start steps stay for the executor, which
+    /// runs them when the plan starts.
+    pub fn keep_undecided(&mut self, kept: &BTreeSet<usize>) {
+        self.keep_with(kept, false);
+    }
+
+    fn keep_with(&mut self, kept: &BTreeSet<usize>, forget_start: bool) {
+        if forget_start {
+            self.start.clear();
+        }
         self.members.retain_mut(|(_, member)| match member {
             PruneMember::Child(i) => {
                 let at = kept.range(..*i).count();
@@ -137,7 +150,7 @@ impl PruneTree {
                 stays
             }
             PruneMember::Below(tree) => {
-                tree.keep(kept);
+                tree.keep_with(kept, forget_start);
                 true
             }
         });
@@ -179,9 +192,14 @@ impl PruneStep {
 
 /// How a step gets at values and support functions.
 pub trait PruneCalls {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum>;
+    /// The value of `e`, or `None` when it cannot be known yet (a stable function of a parameter, at planning time).
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>>;
     /// Call support function `proc`, which takes no NULL.
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum>;
+    /// Whether a value was unknown in this pass, so that the start steps have to stay for the executor.
+    fn left_unknown(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,7 +443,15 @@ impl PartitionBounds {
     fn compare(&self, env: &CatalogEnv, strategy: Option<i16>, values: &[PruneValue], nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
         let mut known = Vec::with_capacity(values.len());
         for v in values {
-            let value = calls.value(&v.expr)?;
+            // A value that is not known yet keeps every partition: the executor prunes once it is.
+            let Some(value) = calls.value(&v.expr)? else {
+                return Ok(Found {
+                    at: (0..self.len()).collect(),
+                    every: matches!(self.bounds, Bounds::Hash(_)),
+                    null: self.null.is_some(),
+                    default: self.default.is_some(),
+                });
+            };
             // Every operator here is strict.
             if value.is_null() {
                 return Ok(Found::default());

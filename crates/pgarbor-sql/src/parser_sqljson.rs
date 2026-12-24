@@ -244,6 +244,25 @@ fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
 }
 
+/// Whether the `USING` at `at` introduces a table list: DELETE's `DELETE FROM t USING tables` or MERGE's
+/// `MERGE INTO t USING source`. Any other USING, such as `ALTER COLUMN c TYPE t USING expr`, takes an expression.
+fn using_starts_table_list(toks: &[TokenWithSpan], at: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..at).rev() {
+        match toks[j].token {
+            Token::RParen => depth += 1,
+            Token::LParen => depth = depth.saturating_sub(1),
+            Token::SemiColon => return false,
+            _ if depth == 0 && matches!(word(&toks[j]).as_deref(), Some("DELETE" | "MERGE")) => {
+                // The verb starts its statement, or ends the WITH clause before it.
+                return j == 0 || matches!(toks[j - 1].token, Token::RParen);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a table of FROM may begin at token `at`, also as the first one of a parenthesized join.
 fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
     let from_word = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("FROM" | "JOIN" | "LATERAL"));
@@ -251,9 +270,10 @@ fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
     while i > 0 && toks[i - 1].token == Token::LParen {
         i -= 1;
     }
-    let Some(before) = i.checked_sub(1).and_then(|j| toks.get(j)) else { return false };
+    let Some(before_at) = i.checked_sub(1) else { return false };
+    let Some(before) = toks.get(before_at) else { return false };
     if before.token != Token::Comma {
-        return from_word(before);
+        return from_word(before) || (word(before).as_deref() == Some("USING") && using_starts_table_list(toks, before_at));
     }
     if i == at {
         return true;
@@ -955,6 +975,25 @@ mod tests {
         let err = rewrite(&tokens, &src).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
         assert_eq!(err.position, Some(18));
+    }
+
+    #[test]
+    fn json_table_after_delete_using_or_merge_using_is_a_table_reference() {
+        // PG: the USING of DELETE and of MERGE takes table references; `ALTER COLUMN .. USING` takes an expression.
+        for query in [
+            "DELETE FROM dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt WHERE dst.id = jt.n",
+            "MERGE INTO dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt ON dst.n = jt.n WHEN MATCHED THEN DELETE",
+        ] {
+            let src = SourceMap::new(query);
+            let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+            assert!(rewrite(&tokens, &src).is_ok(), "{query}");
+        }
+        let query = "ALTER TABLE dst ALTER COLUMN n TYPE int USING JSON_TABLE('[1]', '$')";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
+        assert_eq!(err.position, Some(57));
     }
 
     #[test]

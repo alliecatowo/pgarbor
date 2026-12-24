@@ -811,7 +811,13 @@ fn probe_arbiters(
         };
         // Do not wait for a key while holding a constraint lock.
         let held = ex.txn().holds_key(&probe);
-        let state = if excluding { lock_key(ex, td, idx, &probe, false)? } else { check_key(ex, td, idx, &probe)? };
+        // Nor wait for a key while holding the key of an earlier arbiter of this pass: the writer of this
+        // key may need that one to finish. The blocker is returned, its waits come after the keys are let go.
+        let state = if excluding || !probed.is_empty() {
+            lock_key(ex, td, idx, &probe, false)?
+        } else {
+            check_key(ex, td, idx, &probe)?
+        };
         let rowid = match state {
             KeyState::Taken(rowid) => rowid,
             KeyState::Free => {
@@ -836,6 +842,10 @@ fn probe_arbiters(
         crate::exclusion::release_all(ex, td)?;
         if !held {
             ex.txn().release_key(&probe)?;
+        }
+        // No insert follows, so the free keys of the earlier arbiters go too.
+        for key in probed.drain(..) {
+            ex.txn().release_key(&key)?;
         }
         let Some(mode) = lock else {
             // PG computes the key of the row it found, to compare.

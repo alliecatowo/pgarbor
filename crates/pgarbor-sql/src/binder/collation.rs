@@ -288,14 +288,12 @@ impl Assign<'_, '_> {
         let own = self.type_collation(e.ty.oid);
         if let ExprKind::FuncCall(f) = &mut e.kind {
             if f.func == super::expr_misc::PG_COLLATION_FOR {
+                // PG keeps `pg_collation_for` as a call: its collation is the input collation of the call,
+                // which the function reads at run time (0 and indeterminate give NULL).
                 let inputs = self.all(&mut f.args)?;
-                *e = match inputs.collation() {
-                    0 | oids::INDETERMINATE_COLLATION => BoundExpr::null(e.ty),
-                    c => {
-                        let name = self.b.env.format_collation(c);
-                        let name = name.ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {c}")))?;
-                        BoundExpr::constant(Datum::Text(name), e.ty)
-                    }
+                f.input_collation = match inputs.collation() {
+                    oids::INDETERMINATE_COLLATION => 0,
+                    c => c,
                 };
                 return Ok(inputs.result(own));
             }

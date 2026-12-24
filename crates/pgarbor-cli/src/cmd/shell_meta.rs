@@ -103,7 +103,7 @@ pub fn run_meta(
     // psql evaluates backticks in the argument before anything reads it, but not in a skipped branch.
     let substituted;
     let arg = if arg.contains('`') && !settings.skipping() {
-        substituted = substitute_backticks(ctx, settings, arg);
+        substituted = substitute_backticks(ctx, settings, arg, shell_echo::splits_words(&command));
         substituted.as_str()
     } else {
         arg
@@ -471,20 +471,18 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         }
         return;
     }
-    let (name, value) = match arg.split_once(char::is_whitespace) {
-        Some((name, value)) => (name, value.trim_start()),
-        None => (arg, ""),
-    };
-    settings.variables.insert(name.to_owned(), unquote_value(value));
-}
-
-/// The value of `\set`: a single-quoted value is taken without its quotes, with `''` for a quote,
-/// as psql reads it.
-fn unquote_value(value: &str) -> String {
-    match value.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')) {
-        Some(inner) => inner.replace("''", "'"),
-        None => value.to_owned(),
+    // The words after the name are joined with no space between them, as psql reads a `\set` value. A bare
+    // ON_ERROR_STOP turns it on.
+    let words = shell_echo::words(arg);
+    let Some((name, parts)) = words.split_first() else { return };
+    let value = crate::pset::bool_substitute(name, parts.concat());
+    // psql's hook for ON_ERROR_STOP refuses a value that is not a boolean and leaves the variable as it was.
+    if name == "ON_ERROR_STOP" && crate::pset::parse_bool(&value, Some(name)).is_none() {
+        let _ = writeln!(ctx.err, "unrecognized value \"{value}\" for \"{name}\": Boolean expected");
+        ctx.failed = true;
+        return;
     }
+    settings.variables.insert(name.clone(), value);
 }
 
 /// `\i FILE` runs the commands of FILE as if they were typed here; `\ir` resolves a relative FILE
@@ -625,8 +623,9 @@ fn run_shell_command(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str)
 /// psql's backtick substitution in a backslash argument (`psqlscanslash.l`): the text between two
 /// backticks, outside single quotes, runs in `sh -c` and is replaced by its output without one
 /// final newline. Each run sets SHELL_ERROR and SHELL_EXIT_CODE as `\!` does. A command that cannot
-/// run leaves nothing in its place.
-fn substitute_backticks(ctx: &mut Ctx, settings: &mut ShellSettings, text: &str) -> String {
+/// run leaves nothing in its place. With `as_word`, the output is quoted so that its white space
+/// stays inside the word it is part of, as psql keeps it in the token.
+fn substitute_backticks(ctx: &mut Ctx, settings: &mut ShellSettings, text: &str, as_word: bool) -> String {
     let mut out = String::new();
     let mut copied = 0;
     let mut quoted = false;
@@ -634,7 +633,12 @@ fn substitute_backticks(ctx: &mut Ctx, settings: &mut ShellSettings, text: &str)
     for (index, c) in text.char_indices() {
         if let Some(start) = open {
             if c == '`' {
-                out.push_str(&run_for_output(ctx, settings, &text[start..index]));
+                let output = run_for_output(ctx, settings, &text[start..index]);
+                if as_word {
+                    out.push_str(&shell_echo::quote_word(&output));
+                } else {
+                    out.push_str(&output);
+                }
                 open = None;
                 copied = index + 1;
             }
