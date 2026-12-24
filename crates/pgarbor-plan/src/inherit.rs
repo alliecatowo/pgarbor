@@ -18,7 +18,7 @@ use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, RowExpr};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
@@ -481,6 +481,15 @@ fn by_partition(
     Ok(Grouped::Yes(out))
 }
 
+/// Whether the condition `q` leaves only one value of the boolean `key`.
+fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
+    let q = match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::Not => b.args.first().unwrap_or(q),
+        _ => q,
+    };
+    key.ty == TypeId::BOOL && crate::partitionwise::same(q, key)
+}
+
 /// The order in which the partitions `tree` follow each other, if their bounds do not interleave.
 #[allow(clippy::too_many_arguments)]
 fn partition_order_of(
@@ -513,6 +522,10 @@ fn partition_order_of(
             },
             attnum => column_of(vars.iter().chain(goal.order.iter().map(|k| &k.expr)).chain(quals), rt, attnum),
         };
+        // A condition that is the key, or its negation, makes it a constant (PG `partkey_is_bool_constant_for_query`).
+        if expr.as_ref().is_some_and(|e| !goal.order.iter().any(|k| k.orders(e)) && quals.iter().any(|q| fixes_boolean(q, e))) {
+            continue;
+        }
         keys.push((expr, collation));
     }
     Ok(Some(PartitionOrder { keys, equal: Rc::clone(equal) }))
