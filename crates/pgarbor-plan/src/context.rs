@@ -180,6 +180,9 @@ pub struct PlannerState<'a> {
     pub ctes: Vec<CteDef>,
     /// For EXPLAIN: `(level, sub-link, sub-plan)` of every conversion (`subplan::name_subplans`).
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
+    pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    pub(crate) planning_ahead: bool,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
     pub cte_binds: Vec<CteBind>,
@@ -267,6 +270,8 @@ impl<'a> PlannerState<'a> {
             ctes: Vec::new(),
             cte_binds: Vec::new(),
             converted: Vec::new(),
+            preplanned: Vec::new(),
+            planning_ahead: false,
             wanted: None,
             orders_rows: false,
             result_outputs: Default::default(),

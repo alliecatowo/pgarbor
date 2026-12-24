@@ -206,7 +206,18 @@ pub(crate) fn at_level<T>(st: &mut PlannerState, level: u32, step: impl FnOnce(&
 
 /// Each path of the input with the target list `p` of `lp` above it.
 pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &LogicalProject, input: Rel) -> Result<Rel> {
-    let target = Rc::new(Target { exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
+    // Sub-plans are numbered in the order they are planned: those of a step below, planned as it is made, come first.
+    let ahead = !sublinks_below(&p.input);
+    let mut costed = Vec::with_capacity(p.exprs.len());
+    for e in &p.exprs {
+        if ahead && subplan::has_sublink(e) {
+            let e = simplify::simplify_expr(st, e.clone())?;
+            costed.push(subplan::plan_ahead(st, &p.input.vars, e)?);
+        } else {
+            costed.push(e.clone());
+        }
+    }
+    let target = Rc::new(Target { costed, exprs: p.exprs.clone(), has_srf: p.has_srf, vars: lp.vars.clone(), out: lp.out.clone() });
     let width = f64::from(cost::output_width(&lp.out));
     input.map(|path| {
         let mut parts = Vec::with_capacity(path.parts.len());
@@ -217,9 +228,21 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
     })
 }
 
+/// Whether grouping or a window below a target list has sub-links of its own still to plan.
+fn sublinks_below(lp: &LogicalPlan) -> bool {
+    let any = |exprs: &[BoundExpr]| exprs.iter().any(subplan::has_sublink);
+    match &lp.node {
+        LogicalNode::Aggregate(a) => any(&a.group_exprs) || any(&a.aggrefs) || sublinks_below(&a.input),
+        LogicalNode::Window(w) => any(&w.partition_by) || w.order_by.iter().any(|k| subplan::has_sublink(&k.expr)) || any(&lp.vars) || sublinks_below(&w.input),
+        LogicalNode::Filter(f) => sublinks_below(&f.input),
+        LogicalNode::Sort(s) => sublinks_below(&s.input),
+        _ => false,
+    }
+}
+
 /// `path` with the target list `target`.
 fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
-    let cost = Cost { total: path.cost.total + cost::projection_cost(st, &target.exprs, path.rows), ..path.cost };
+    let cost = Cost { total: path.cost.total + cost::projection_cost(st, &target.costed, path.rows), ..path.cost };
     let target = Rc::clone(target);
     path.above(st, cost, move |st, child| {
         let mut node = project_node(st, child, &target.exprs, target.has_srf)?;
@@ -237,6 +260,8 @@ fn project(st: &PlannerState, path: &Path, target: &Rc<Target>) -> Path {
 
 struct Target {
     exprs: Vec<BoundExpr>,
+    /// The expressions with their sub-links planned, which is what a row of them costs.
+    costed: Vec<BoundExpr>,
     has_srf: bool,
     vars: Vec<BoundExpr>,
     out: Vec<OutCol>,

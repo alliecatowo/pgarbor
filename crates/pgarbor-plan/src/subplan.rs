@@ -149,13 +149,36 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 
 /// Plan one sub-link (`sl`, already processed for its `test`) into a `SubPlan` expression of type `ty`.
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
-    if !st.ctx.options.for_explain {
+    let ahead = std::mem::take(&mut st.planning_ahead);
+    if !ahead && st.preplanned.is_empty() && !st.ctx.options.for_explain {
         return plan_sublink(st, sl, ty);
     }
     let written = BoundExpr::new(ExprKind::SubLink(Box::new(sl.clone())), ty);
-    let planned = plan_sublink(st, sl, ty)?;
-    st.converted.push((st.cur_level, written, planned.clone()));
+    if !ahead {
+        let level = st.cur_level;
+        if let Some(found) = st.preplanned.iter().position(|(l, w, _)| *l == level && *w == written) {
+            return Ok(st.preplanned.remove(found).2);
+        }
+    }
+    let planned = plan_sublink(st, sl, ty);
+    st.planning_ahead = ahead;
+    let planned = planned?;
+    if st.ctx.options.for_explain {
+        st.converted.push((st.cur_level, written.clone(), planned.clone()));
+    }
+    if ahead {
+        st.preplanned.push((st.cur_level, written, planned.clone()));
+    }
     Ok(planned)
+}
+
+/// `e` with its sub-links planned now, as [`process_sublinks_over`] would when the node is made: the node gets these
+/// same sub-plans, and until then their costs are known.
+pub(crate) fn plan_ahead(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr) -> Result<BoundExpr> {
+    let saved = std::mem::replace(&mut st.planning_ahead, true);
+    let planned = process_sublinks_over(st, vars, e);
+    st.planning_ahead = saved;
+    planned
 }
 
 /// What the input of a node has computed keeps its sub-links as written, which is how it is found
