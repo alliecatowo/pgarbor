@@ -71,12 +71,17 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         _ => None,
     };
     let sorted_by = sorted_by.map(|prop| prop.value.clone());
+    let names = template.props.iter().find(|prop| prop.key == "Group Key").map(|prop| prop.value.clone());
+    // A sort above the hash table gets its keys passed up, which shows what is not a column in parentheses.
+    let mut sort_names = names.clone();
+    if let Some(value) = &mut sort_names {
+        super::passed_up(value);
+    }
     let mut scan = match below.kind {
         NodeKind::Sort(s) if strategy == DistinctStrategy::Sorted => s.input,
         kind => PlanNode { kind, ..below },
     };
     per_worker(&mut scan, shared.divisor);
-    let names = template.props.iter().find(|prop| prop.key == "Group Key").map(|prop| prop.value.clone());
     let shape = |kind: NodeKind, rows: f64, total: f64| {
         let mut made = template.clone_without_children(kind);
         made.props.retain(|prop| prop.key == "Output");
@@ -87,7 +92,7 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots: key_slots.clone(), collations: collations.clone() }))
     };
     let sort = |input| NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None, presorted: 0 }));
-    let sort_key = Prop { key: "Sort Key".to_string(), value: sorted_by.or_else(|| names.clone()).unwrap_or_else(|| PropValue::List(Vec::new())) };
+    let sort_key = Prop { key: "Sort Key".to_string(), value: sorted_by.or(sort_names).unwrap_or_else(|| PropValue::List(Vec::new())) };
     let partial_node = if hash {
         let mut table = shape(unique(DistinctStrategy::Hashed, scan), kept, worker_cost);
         table.props.extend(names.map(|value| Prop { key: "Group Key".to_string(), value }));

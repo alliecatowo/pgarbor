@@ -1103,6 +1103,9 @@ pub struct AggregateNode {
     pub rollups: Vec<Rollup>,
     /// Positions in `group_keys` of keys that the others determine: they are not sorted by, nor printed.
     pub dependent: Vec<usize>,
+    /// Without grouping sets: the positions in `group_keys` of the keys in the sequence in which they are taken, which is
+    /// the one EXPLAIN prints (PG `get_useful_group_keys_orderings`). Empty: as they are stored.
+    pub key_order: Vec<usize>,
 }
 
 /// A run of grouping sets computed in one way. `Hashed` if any is hashed, else `Sorted`, is the strategy of the node.

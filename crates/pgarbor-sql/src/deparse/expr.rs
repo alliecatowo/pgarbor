@@ -113,7 +113,7 @@ fn function_display_name(ctx: &DeparseCtx, func: Oid, name: &str, args: &[BoundE
         },
     };
     let ns_name = match ctx.catalog.snapshot().namespace(ns) {
-        Some(n) => n.name.clone(),
+        Some(n) => ctx.catalog.namespace_name_or_temp(ns, &n.name),
         None => return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", ns)),
     };
     Ok(format!("{}.{}", quote_identifier(&ns_name)?, quoted))
@@ -184,7 +184,7 @@ fn op_name(ctx: &DeparseCtx, op: &OpRef, left: Option<Oid>, right: Oid) -> Resul
     if !ctx.opts.qualify_non_visible || found.is_ok_and(|found| found.oid == op.op) {
         return Ok(info.name);
     }
-    let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| n.name.clone()) else {
+    let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| ctx.catalog.namespace_name_or_temp(info.namespace, &n.name)) else {
         return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", info.namespace));
     };
     Ok(format!("OPERATOR({}.{})", quote_identifier(&ns)?, info.name))
@@ -1292,6 +1292,9 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
         out.push(')');
     } else if initplan {
         out.push_str(&format!("(InitPlan {number}).col1"));
+    } else if p.kind == SubLinkKind::Row {
+        // The hidden target list entry of `SET (a, b) = (SELECT ..)`; its columns are `FieldSelect`s.
+        out.push_str(&format!("(rescan {plan})"));
     } else {
         match p.kind {
             SubLinkKind::Exists => out.push_str(&format!("EXISTS({plan})")),

@@ -115,7 +115,7 @@ use pgarbor_sql::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use pgarbor_types::catalog_data::AggKind;
 use pgarbor_sql::ir::{
     Aggref, BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
-    SubPlanRef, XmlOp,
+    SubLinkKind, SubPlanRef, XmlOp,
 };
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
@@ -874,7 +874,10 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         }
     } else if !a.group_keys.is_empty() {
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
-        for (_, e) in a.group_keys.iter().enumerate().filter(|(i, _)| !a.dependent.contains(i)) {
+        let stored: Vec<usize> = (0..a.group_keys.len()).collect();
+        let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
+        for i in sequence.iter().filter(|i| !a.dependent.contains(i)) {
+            let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
             items.push(render_one(st, e, sc)?);
         }
         props.push(prop_list("Group Key", items));
@@ -1469,12 +1472,48 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
         ModifyOp::Update => {
             let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
             sorted.sort_by_key(|(attnum, _)| *attnum);
-            sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
+            let mut values: Vec<BoundExpr> = sorted.into_iter().map(|(_, value)| over_input(value, child)).collect();
+            let sources = row_sources(&values);
+            values.extend(sources);
+            values
         }
         ModifyOp::Insert | ModifyOp::Merge => return None,
     };
     exprs.push(rowid);
     Some((exprs, terms_level(child)))
+}
+
+/// What PostgreSQL's target list of an UPDATE has after the new column values: one hidden entry per `SET (a, b) =
+/// (SELECT ..)`, which runs the sub-select anew for each row (`MULTIEXPR_SUBLINK`). One that reads nothing of the row
+/// is an init plan and leaves a null behind.
+fn row_sources(values: &[BoundExpr]) -> Vec<BoundExpr> {
+    // Only a column the new value takes from the sub-select counts: a row comparison inside a value reads the
+    // columns of its sub-plan in the same way.
+    fn find(value: &BoundExpr, found: &mut std::collections::BTreeMap<u32, BoundExpr>) {
+        match &value.kind {
+            ExprKind::FieldSelect(f) => match &f.arg.kind {
+                ExprKind::SubPlan(p) if p.kind == SubLinkKind::Row && p.test.is_none() => {
+                    let entry = if p.args.is_empty() { BoundExpr::null(f.arg.ty) } else { f.arg.clone() };
+                    found.insert(p.plan_id, entry);
+                }
+                _ => find(&f.arg, found),
+            },
+            ExprKind::FieldAssign(f) => {
+                find(&f.container, found);
+                find(&f.value, found);
+            }
+            ExprKind::SubscriptAssign(s) => {
+                find(&s.container, found);
+                find(&s.value, found);
+            }
+            _ => {}
+        }
+    }
+    let mut found = std::collections::BTreeMap::new();
+    for value in values {
+        find(value, &mut found);
+    }
+    found.into_values().collect()
 }
 
 /// The output of the input of an INSERT, as PostgreSQL's target list has it: every column of the table in order, the
@@ -1932,11 +1971,29 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    // A constant stays one above a scan or an inheritance tree (PG `fix_upper_expr`). Above the
-                    // members of a set operation it is a column of theirs, shown in parentheses like any other.
-                    let constant = matches!(e.kind, ExprKind::Const(_))
-                        && !matches!(&d.input.kind, NodeKind::Append(a) if a.rels.is_empty());
-                    items.push(if constant { render_one(st, e, sc_keys)? } else { key_text(st, e, sc_keys)? });
+                    // PG deparses the key as the input has it: in parentheses only when the input passes it up from
+                    // below ([`Known`]), as an `Append` does with what its members compute. A constant stays one
+                    // above a scan or an inheritance tree (PG `fix_upper_expr`); above the members of a set
+                    // operation it is a column of theirs.
+                    // EXPLAIN shows no node for a projection: what it computes is of the node below it.
+                    let mut source: &PlanNode = &d.input;
+                    while let NodeKind::Project(p) = &source.kind {
+                        if p.shown.is_some() {
+                            break;
+                        }
+                        source = &p.input;
+                    }
+                    let constant = matches!(e.kind, ExprKind::Const(_));
+                    let passed_up = match &source.kind {
+                        NodeKind::Append(a) => !constant || a.rels.is_empty(),
+                        _ => false,
+                    };
+                    let mut text = render_one(st, e, sc_keys)?;
+                    let column = matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_));
+                    if passed_up && !column && !sc_keys.below.iter().any(|k| k.level == sc_keys.level && k.expr == *e) {
+                        text = format!("({text})");
+                    }
+                    items.push(text);
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -2219,6 +2276,7 @@ mod tests {
             grouping_sets: None,
             rollups: Vec::new(),
             dependent: Vec::new(),
+            key_order: Vec::new(),
             expected_groups: vec![1.0],
             having: None,
         };
