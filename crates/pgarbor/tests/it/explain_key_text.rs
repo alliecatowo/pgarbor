@@ -32,3 +32,11 @@ fn conflict_filter_names_the_whole_excluded_row() {
     );
     assert!(lines.contains(&"  Conflict Filter: (excluded.* IS NULL)".to_string()), "{lines:?}");
 }
+
+#[test]
+fn whole_row_of_a_values_list_is_a_row_of_its_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    let lines = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) SELECT r FROM (VALUES (1, 2), (3, 4)) r(a, b)");
+    assert_eq!(lines[1], r#"  Output: ROW("*VALUES*".column1, "*VALUES*".column2)"#);
+}

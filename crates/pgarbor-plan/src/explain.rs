@@ -473,6 +473,12 @@ impl ColumnNamer for PropNamer<'_, '_> {
         let (alias, _) = self.base.ranges.get((col.rt_index as usize).checked_sub(1)?)?;
         let alias = quote_identifier(alias).ok()?;
         if col.attnum == 0 {
+            // PG pulls a FROM (VALUES ...) up into the query, which turns its whole row into a row of its columns.
+            let (name, columns) = self.base.ranges.get((col.rt_index as usize) - 1)?;
+            if name == "*VALUES*" {
+                let fields: Vec<String> = (1i16..).zip(columns).map(|(attnum, _)| self.base.column(&ColumnRef { attnum, ..*col })).collect::<Option<_>>()?;
+                return Some(format!("ROW({})", fields.join(", ")));
+            }
             return Some(format!("{alias}.*"));
         }
         let system = match col.attnum {
@@ -919,7 +925,9 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    st.range_names.iter().map(|names| names.len()).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
+    // PG's range table holds a FROM (VALUES ...) twice: as a subquery and as the values inside it.
+    let entries = |names: &[(String, Vec<String>)]| names.iter().map(|(name, _)| if name == "*VALUES*" { 2 } else { 1 }).sum::<usize>();
+    st.range_names.iter().map(|names| entries(names)).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
 }
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
@@ -1333,6 +1341,12 @@ fn both_texts(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>, windows: &[(B
     Ok((bare, render_with_windows(st, e, Scope { qualify: true, ..sc }, windows.to_vec())?))
 }
 
+fn is_values(st: &PlannerState<'_>, level: u32, rt_index: u32) -> bool {
+    let names = st.range_names.get(level as usize);
+    let entry = names.zip((rt_index as usize).checked_sub(1)).and_then(|(names, at)| names.get(at));
+    entry.is_some_and(|(name, _)| name == "*VALUES*")
+}
+
 /// Those of the values `vars` that are more than a column, and how a node above calls them: as the inputs `below` do, or
 /// as they are computed in `scope`. `computed` tells whether this node computes a column of a sub-select without a node.
 fn values_of(
@@ -1353,6 +1367,7 @@ fn values_of(
         }
         let (bare, qualified) = match &v.kind {
             ExprKind::Const(_) => continue,
+            ExprKind::Column(c) if c.attnum == 0 && is_values(st, level, c.rt_index) => both_texts(st, v, scope, windows)?,
             ExprKind::Column(c) => match scan_term(st, level, c) {
                 Some(term) if !term.simple && computed(v) => (term.bare.clone(), term.qualified.clone()),
                 _ => continue,
