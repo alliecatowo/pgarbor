@@ -35,6 +35,16 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
         let value = eval(ex, e, row)?;
         let ctype = ex.se().io_ctx().env.database_text().ctype;
         let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
+        let env = ex.se().io_ctx().env;
+        // PG JsonItemFromDatum takes text and varchar as strings; other string-category types
+        // (character, name, domains over text) have no item.
+        if !value.is_null()
+            && pgarbor_types::registry::type_category(env, e.ty.oid) == b'S'
+            && !matches!(e.ty.oid, oids::TEXT | oids::VARCHAR)
+        {
+            let name = pgarbor_types::names::display_name(env, e.ty.oid);
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("could not convert value of type {name} to jsonpath")));
+        }
         let item = match &value {
             Datum::Null => Item::owned(Jsonb::Null),
             Datum::Bool(b) => Item::owned(Jsonb::Bool(*b)),

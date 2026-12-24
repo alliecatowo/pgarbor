@@ -180,20 +180,11 @@ fn path_item(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
 
 /// A `PASSING` value: a type that jsonpath has no item for is passed as its JSON (PG
 /// `transformJsonValueExpr` with `isarg`).
+/// A PASSING value binds as it is. PostgreSQL's `transformJsonValueExpr` leaves it unconverted for
+/// the executor (`eval_json::passing`), which makes the jsonpath item: text is a string, a native
+/// type its own item, and any other type its `to_jsonb` value.
 fn passing_value(b: &mut Binder, e: &sqlparser::ast::Expr, ec: ExprCtx) -> Result<BoundArg> {
-    let arg = bind_arg(b, e, ec)?;
-    let ty = arg.expr.ty;
-    let native = matches!(
-        ty.oid,
-        oids::BOOL | oids::NUMERIC | oids::INT2 | oids::INT4 | oids::INT8 | oids::FLOAT4 | oids::FLOAT8 | oids::TEXT | oids::VARCHAR
-            | oids::DATE | oids::TIME | oids::TIMETZ | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::JSON | oids::JSONB | oids::UNKNOWN
-    ) || pgarbor_types::registry::type_category(b.env, ty.oid) == b'S';
-    if native {
-        return Ok(arg);
-    }
-    let kind = JsonCtorKind::Format { explicit: false, encoding: false };
-    let ctor = JsonCtorExpr { kind, args: vec![arg.expr], absent_on_null: false, unique_keys: false };
-    Ok(BoundArg::new(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), TypeId::of(oids::JSON)), arg.pos))
+    bind_arg(b, e, ec)
 }
 
 fn passing(b: &mut Binder, call: &Call, spec: &Jsonb, ec: ExprCtx) -> Result<Vec<(String, BoundExpr)>> {
