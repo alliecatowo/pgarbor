@@ -1463,6 +1463,7 @@ mod tests {
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 1))],
             lateral: false,
             above: None,
+            from_list: None,
         };
         let err = match plan_join(&mut st, &j, 0.0) {
             Ok(_) => return Err(PgError::internal("FULL JOIN without keys must fail")),
@@ -1517,6 +1518,7 @@ mod tests {
             quals: vec![binop("=", INT4_EQ, col(1, 1), col(2, 1))],
             lateral: false,
             above: None,
+            from_list: None,
         };
         let node = plan_join(&mut st, &j, 0.0)?;
         match &node.kind {
@@ -1553,6 +1555,7 @@ mod tests {
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 4))],
             lateral: false,
             above: None,
+            from_list: None,
         };
         let node = plan_join(&mut st, &j, 0.0)?;
         match &node.kind {
