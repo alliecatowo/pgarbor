@@ -81,3 +81,43 @@ fn sorted_groups_of_partitions_are_merged() {
     let group = |b, n, sum| vec![Datum::Int4(b), Datum::Int8(n), Datum::Int8(sum)];
     assert_eq!(found, vec![group(0, 334, 835), group(1, 333, 832), group(2, 333, 833)]);
 }
+
+/// Partitions with other values, a default partition among them, are matched where each has one partner. The plan is
+/// PostgreSQL 18.6's.
+#[test]
+fn partitions_with_other_bounds_are_matched() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ml (a int) PARTITION BY LIST (a);
+        CREATE TABLE ml1 PARTITION OF ml FOR VALUES IN (NULL, 1, 3);
+        CREATE TABLE ml2 PARTITION OF ml FOR VALUES IN (4, 6);
+        CREATE TABLE mr (a int) PARTITION BY LIST (a);
+        CREATE TABLE mr1 PARTITION OF mr FOR VALUES IN (3, 1);
+        CREATE TABLE mr2 PARTITION OF mr DEFAULT;
+        CREATE TABLE mr3 PARTITION OF mr FOR VALUES IN (NULL, 7);
+        CREATE TABLE mr4 PARTITION OF mr FOR VALUES IN (4, 6);
+        INSERT INTO ml SELECT (ARRAY[1,3,4,6,NULL])[i % 5 + 1] FROM generate_series(0, 99) i;
+        INSERT INTO mr SELECT (ARRAY[1,3,6,7,NULL])[i % 5 + 1] FROM generate_series(0, 49) i;
+        ANALYZE ml; ANALYZE mr;
+        SET enable_partitionwise_join = on;
+        SET enable_mergejoin = off;
+        SET enable_nestloop = off");
+    let query = "SELECT count(*) FROM ml l JOIN mr r ON l.a = r.a";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Aggregate",
+        "  ->  Append",
+        "        ->  Hash Join",
+        "              Hash Cond: (l_1.a = r_1.a)",
+        "              ->  Seq Scan on ml1 l_1",
+        "              ->  Hash",
+        "                    ->  Seq Scan on mr1 r_1",
+        "        ->  Hash Join",
+        "              Hash Cond: (l_2.a = r_2.a)",
+        "              ->  Seq Scan on ml2 l_2",
+        "              ->  Hash",
+        "                    ->  Seq Scan on mr4 r_2",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    assert_eq!(rows(&mut s, query), vec![vec![Datum::Int8(600)]]);
+}

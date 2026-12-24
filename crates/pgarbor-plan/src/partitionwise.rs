@@ -16,7 +16,7 @@ use crate::context::PlannerState;
 use crate::inherit::{self, Member, Translation};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::partition_agg::PartNode;
-use crate::partprune::PartitionBounds;
+use crate::partprune::{PartitionBounds, Side};
 use crate::paths::Goal;
 use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
 
@@ -189,6 +189,52 @@ fn tied(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], equal: &mut Equal
     }
 }
 
+/// The partitions that are joined, or `None` if the tables do not divide the keys in a way that lets their partitions be
+/// joined by pairs: the place of each table's partition in each pair.
+fn groups(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Member>]) -> Result<Option<Vec<Vec<Option<usize>>>>> {
+    let Some(first) = tables.first().map(|t| &*t.bounds) else { return Ok(None) };
+    if tables.iter().all(|t| first.same_as(&t.bounds)) {
+        return Ok(Some((0..first.parts.len()).map(|place| vec![Some(place); tables.len()]).collect()));
+    }
+    if !tables.iter().all(|t| first.mergeable(&t.bounds)) {
+        return Ok(None);
+    }
+    match side(st, lp, tables, members)? {
+        Some(side) => Ok(Some(side.groups(st.ctx.env, first)?)),
+        None => Ok(None),
+    }
+}
+
+/// The join tree `lp` as a side of a join, divided into partitions.
+fn side(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Member>]) -> Result<Option<Side>> {
+    pgarbor_common::stack::check()?;
+    Ok(match &lp.node {
+        LogicalNode::Join(j) => {
+            let (keep_left, keep_right) = match j.join_type {
+                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Left | JoinType::Anti => (true, false),
+                JoinType::Right => (false, true),
+                JoinType::Full => (true, true),
+            };
+            let (Some(left), Some(right)) = (side(st, &j.left, tables, members)?, side(st, &j.right, tables, members)?) else {
+                return Ok(None);
+            };
+            match tables.first() {
+                Some(t) => t.bounds.merge_sides(st.ctx.env, left, right, keep_left, keep_right)?,
+                None => None,
+            }
+        }
+        LogicalNode::Filter(f) => side(st, &f.input, tables, members)?,
+        LogicalNode::Scan(scan) => {
+            let Some(at) = tables.iter().position(|t| t.scan.rt_index == scan.rt_index) else { return Ok(None) };
+            let (Some(t), Some(of)) = (tables.get(at), members.get(at)) else { return Ok(None) };
+            let live: Vec<usize> = of.iter().map(|m| m.place).collect();
+            Some(t.bounds.side(at, tables.len(), &live))
+        }
+        _ => None,
+    })
+}
+
 /// `e` in terms of the members. `None` if it needs more of a table than its columns.
 fn translate(e: &BoundExpr, to: &[(u32, &Translation)]) -> Result<Option<BoundExpr>> {
     let whole = e.any(&mut |x| {
@@ -292,8 +338,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
     let members: Result<Vec<Vec<Member>>> = found.iter().map(|t| inherit::members(st, t.scan, t.table)).collect();
     st.cur_level = level;
     let members = members?;
-    let bounds: Vec<&PartitionBounds> = found.iter().map(|t| &*t.bounds).collect();
-    let Some(groups) = PartitionBounds::merge(st.ctx.env, &bounds)? else { return Ok(None) };
+    let Some(groups) = groups(st, lp, &found, &members)? else { return Ok(None) };
     let mut joins = Vec::with_capacity(groups.len());
     'groups: for group in groups {
         let mut parts = Vec::with_capacity(found.len());
