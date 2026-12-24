@@ -87,3 +87,31 @@ fn the_sub_select_of_a_multiple_column_item_runs_once() {
         ],
     );
 }
+
+#[test]
+fn a_rule_cannot_read_new_of_a_part_that_a_sub_select_assigns() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE w (id int, a int[])",
+        "CREATE TABLE log (m text)",
+        "INSERT INTO w VALUES (1, '{}')",
+        "CREATE RULE r AS ON UPDATE TO w DO ALSO INSERT INTO log VALUES (new.a::text || ' ' || new.id)",
+    ] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    for sql in [
+        "UPDATE w SET (a[1], id) = (SELECT 5, 1)",
+        "UPDATE w SET (a[1], a[2]) = (SELECT 5, 6)",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.sqlstate.0, *b"0A000", "{sql}");
+        assert!(error.message.starts_with("NEW variables in ON UPDATE rules cannot reference"), "{}", error.message);
+    }
+    // A row constructor is taken apart, and a comparison with a sub-select is no multiple assignment.
+    for sql in ["UPDATE w SET (a[1], id) = (7, 1)", "UPDATE w SET a[1] = ((1, 2) = (SELECT 1, 2))::int"] {
+        s.simple_query(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let expected = format!("{:?}", rows(&mut s, "VALUES ('{7} 1'), ('{1} 1')"));
+    assert_eq!(format!("{:?}", rows(&mut s, "SELECT m FROM log")), expected);
+}

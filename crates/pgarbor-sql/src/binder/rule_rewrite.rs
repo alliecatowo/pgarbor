@@ -727,12 +727,27 @@ struct Source {
     system: Vec<i16>,
 }
 
-/// The value an UPDATE assigns to column `attnum`; `None` when a sub-SELECT yields it with other columns.
+/// The new value of column `attnum` as one expression of its own (PG `ReplaceVarFromTargetList`, which
+/// refuses a column whose value reads the output of a multiple assignment's sub-select).
 fn assigned_value(a: &Assignment, attnum: i16) -> Option<&BoundExpr> {
-    match &a.value.kind {
+    let value = match &a.value.kind {
         _ if a.targets.len() == 1 => Some(&a.value),
         ExprKind::Row(row) => a.targets.iter().position(|t| t.attnum == attnum).and_then(|i| row.args.get(i)),
         _ => None,
+    };
+    value.filter(|v| !reads_row_source(v))
+}
+
+/// Whether `value` stores output of a `(..) = (SELECT ..)` item, as a whole or into a part of the column.
+/// A comparison of a row with a sub-select reads its sub-select's fields too, but stores none of them.
+fn reads_row_source(value: &BoundExpr) -> bool {
+    match &value.kind {
+        ExprKind::SubLink(link) => link.kind == crate::ir::SubLinkKind::Row,
+        ExprKind::FieldSelect(select) => reads_row_source(&select.arg),
+        ExprKind::SubscriptAssign(s) => reads_row_source(&s.value) || reads_row_source(&s.container),
+        ExprKind::FieldAssign(f) => reads_row_source(&f.value) || reads_row_source(&f.container),
+        ExprKind::Row(row) => row.args.iter().any(reads_row_source),
+        _ => false,
     }
 }
 
