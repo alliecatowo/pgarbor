@@ -75,6 +75,9 @@ pub enum ForeignDdl {
     Drop { kind: ForeignKind, if_exists: bool, names: Vec<String>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE` with OPTIONS actions: on the table (`None`) or on a column.
     TableOptions { foreign: bool, if_exists: bool, table: QName, changes: Vec<(Option<String>, Vec<OptionChange>)> },
+    /// `IMPORT FOREIGN SCHEMA` from `server` into `local_schema`: the checks that come before the wrapper's
+    /// handler is called. The handler (a C function) is what lists the tables, and PGArbor has none.
+    ImportSchema { server: String, local_schema: String, options: Vec<OptionChange> },
 }
 
 impl ForeignDdl {
@@ -88,6 +91,7 @@ impl ForeignDdl {
             ForeignDdl::CreateServer { .. } => "CREATE SERVER",
             ForeignDdl::AlterServer { .. } | ForeignDdl::Alter { kind: ForeignKind::Server, .. } => "ALTER SERVER",
             ForeignDdl::CreateMapping { .. } => "CREATE USER MAPPING",
+            ForeignDdl::ImportSchema { .. } => "IMPORT FOREIGN SCHEMA",
             ForeignDdl::AlterMapping { .. } => "ALTER USER MAPPING",
             ForeignDdl::DropMapping { .. } => "DROP USER MAPPING",
             ForeignDdl::Drop { kind: ForeignKind::Wrapper, .. } => "DROP FOREIGN DATA WRAPPER",
@@ -465,6 +469,24 @@ impl<'a> CatalogTxn<'a> {
             ForeignDdl::Alter { kind, name, action } => return self.alter_foreign(*kind, name, action).map(|()| None),
             ForeignDdl::Drop { kind, if_exists, names, cascade } => {
                 return self.drop_foreign(*kind, *if_exists, names, *cascade).map(|()| None);
+            }
+            ForeignDdl::ImportSchema { server, local_schema, .. } => {
+                // PG `ImportForeignSchema`: the server and USAGE on it, the schema, then the wrapper's handler.
+                let snap = self.snapshot()?;
+                let s = snap.foreign_server_by_name(server).ok_or_else(|| server_does_not_exist(server))?.clone();
+                self.require_server_usage(self.current_user(), &s)?;
+                let ns = self.env()?.namespace_oid(local_schema)?;
+                self.require_schema_create(ns)?;
+                let Some(w) = snap.foreign_wrapper(s.wrapper) else {
+                    return Err(errors::cache_lookup_failed("foreign-data wrapper", s.wrapper));
+                };
+                if w.handler == 0 {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("foreign-data wrapper \"{}\" has no handler", w.name),
+                    ));
+                }
+                return Err(PgError::unimplemented("CAT-13", "IMPORT FOREIGN SCHEMA through a foreign-data wrapper handler"));
             }
             ForeignDdl::TableOptions { foreign, if_exists, table, changes } => {
                 return self.alter_foreign_options(*foreign, *if_exists, table, changes).map(|()| None);

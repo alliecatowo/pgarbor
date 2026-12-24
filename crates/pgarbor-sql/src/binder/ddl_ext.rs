@@ -211,6 +211,12 @@ fn foreign(b: &mut Binder, stmt: &ForeignStmt) -> Result<ForeignDdl> {
         ForeignStmt::Alter { server, name, action } => {
             ForeignDdl::Alter { kind: kind(*server), name: b.ident(name), action: alter_ext(b, action)? }
         }
+        // The remote schema and the table filter are for the wrapper's handler, which PGArbor does not call.
+        ForeignStmt::ImportSchema { server, local_schema, options, .. } => ForeignDdl::ImportSchema {
+            server: b.ident(server),
+            local_schema: b.ident(local_schema),
+            options: option_changes(b, options),
+        },
         ForeignStmt::TableOptions { foreign, if_exists, table, actions } => ForeignDdl::TableOptions {
             foreign: *foreign,
             if_exists: *if_exists,

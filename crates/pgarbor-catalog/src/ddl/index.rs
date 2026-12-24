@@ -156,7 +156,7 @@ impl<'a> CatalogTxn<'a> {
         if rel.kind == RelKind::PartitionedTable && spec.only {
             self.leave_index_unpropagated(oid)?;
         } else if rel.kind == RelKind::PartitionedTable {
-            self.propagate_index(oid)?;
+            self.propagate_created_index(oid)?;
         } else {
             self.follow_up(FollowUp::BuildIndex { index: oid, table: rel.oid });
         }

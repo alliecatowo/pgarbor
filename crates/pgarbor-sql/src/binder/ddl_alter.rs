@@ -1358,6 +1358,11 @@ fn cmd_alter_column_type(
     if generated == Some(GeneratedKind::Virtual) {
         super::ddl_table::check_virtual_generated_type(b.env, col, new_ty.oid)?;
     }
+    // PG `ATPrepAlterColumnType`: only a table has the storage that a USING expression is rewritten into.
+    let storage = b.env.snapshot().relation(ev.oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::PartitionedTable));
+    if had_using && !storage && generated != Some(GeneratedKind::Virtual) {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", ev.rel_name)));
+    }
     // A stored generated column is computed anew from its expression, not converted from its old value.
     let generation = match generated {
         Some(GeneratedKind::Stored) => {
@@ -1887,6 +1892,22 @@ fn bind_op(
             constraint,
             not_valid,
         } => {
+            // PG `transformTableConstraint`: a foreign table has no index constraints nor foreign keys.
+            let foreign = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.kind == RelKind::ForeignTable);
+            let kind = match constraint {
+                sqlparser::ast::TableConstraint::PrimaryKey(_) | sqlparser::ast::TableConstraint::PrimaryKeyUsingIndex(_) => {
+                    Some("primary key")
+                }
+                sqlparser::ast::TableConstraint::Unique(_) | sqlparser::ast::TableConstraint::UniqueUsingIndex(_) => {
+                    Some("unique")
+                }
+                _ => None,
+            };
+            if let (true, Some(kind)) = (foreign, kind) {
+                let pos = ev.added.as_ref().and_then(|e| e.clauses.first()).map(|c| c.body_pos);
+                let message = format!("{kind} constraints are not supported on foreign tables");
+                return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message), pos));
+            }
             let tctx = ev.constraint_ctx(None);
             let check = matches!(constraint, sqlparser::ast::TableConstraint::Check(_));
             let bound = bind_table_constraint(b, constraint, &tctx);
