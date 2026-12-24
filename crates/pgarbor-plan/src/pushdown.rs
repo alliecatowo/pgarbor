@@ -305,8 +305,8 @@ fn null_rejected(st: &PlannerState, level: u32, ctx: &[BoundExpr], rels: &[u32])
 }
 
 /// Reduce outer joins that are null-rejected by a qual applied above them (module docs). `ctx` holds
-/// the quals that filter every row of `plan` (WHERE conjuncts, quals of enclosing inner joins and of
-/// enclosing filters). Top-down: a join reduced to INNER contributes its own quals to its children.
+/// the quals that a row of `plan` must pass to count (WHERE conjuncts, quals of enclosing filters and
+/// of enclosing joins of which `plan` is not a preserved side). Top-down.
 pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
     match &mut plan.node {
         LogicalNode::Filter(f) => {
@@ -329,19 +329,23 @@ pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx:
                 },
                 other => other,
             };
-            // The condition of a join also rejects rows of a side that the join does not keep (PG
-            // `reduce_outer_joins_pass2` passes its strict relations down there).
+            // The join's own condition filters the rows of an inner side as a WHERE does. A side that is
+            // only matched against the condition loses nothing but partners, so it holds for that side too.
+            // A side whose every row is kept is not filtered by it.
+            let (for_left, for_right) = match j.join_type {
+                JoinType::Inner | JoinType::Semi => (true, true),
+                JoinType::Left | JoinType::Anti => (false, true),
+                JoinType::Right => (true, false),
+                JoinType::Full => (false, false),
+            };
             let mark = ctx.len();
-            if matches!(j.join_type, JoinType::Inner | JoinType::Right) {
-                ctx.extend(j.quals.iter().cloned());
+            for (child, own) in [(&mut j.left, for_left), (&mut j.right, for_right)] {
+                if own {
+                    ctx.extend(j.quals.iter().cloned());
+                }
+                reduce_outer_joins(st, child, ctx);
+                ctx.truncate(mark);
             }
-            reduce_outer_joins(st, &mut j.left, ctx);
-            ctx.truncate(mark);
-            if matches!(j.join_type, JoinType::Inner | JoinType::Left) {
-                ctx.extend(j.quals.iter().cloned());
-            }
-            reduce_outer_joins(st, &mut j.right, ctx);
-            ctx.truncate(mark);
         }
         // Leaves and every other node are boundaries: sub-plans are separate query levels.
         _ => {}

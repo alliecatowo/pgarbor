@@ -183,12 +183,14 @@ impl RowSource for BitmapSource {
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
-                self.found += match &self.kind {
+                // A span of a lossy index can be open-ended, so the count stops at the largest number.
+                let found = match &self.kind {
                     Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
                         brin::found_rows(ex, td, &td.indexes[*index], &spans)?
                     }
-                    _ => spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>(),
+                    _ => spans.iter().fold(0u64, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1))),
                 };
+                self.found = self.found.saturating_add(found);
                 self.out.insert(spans.into_iter())
             }
         };

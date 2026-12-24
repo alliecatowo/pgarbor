@@ -45,6 +45,7 @@ use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -465,6 +466,14 @@ pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, d
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
         // A NULL never matches a key of the departed partition.
         if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
+            continue;
+        }
+        // A key on the departed table itself still finds its rows there, but a partitioned
+        // referencing table may no longer use them (PG checks every partition's copy of the key).
+        if fk.ref_table == departed {
+            if holds_key(ex, &holders, &fk_td, &fk, &row)? {
+                return Err(missing_parent_error(ex, &fk_td, &fk, &key_vals(&row, &fk.cols)?)?);
+            }
             continue;
         }
         let Err(err) = check_row(ex, &fk_td, &fk, &row, false) else { continue };
