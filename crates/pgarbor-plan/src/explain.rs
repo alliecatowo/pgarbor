@@ -115,7 +115,7 @@ use pgarbor_sql::deparse::{ColumnNamer, DeparseCtx, DeparseOptions};
 use pgarbor_types::catalog_data::AggKind;
 use pgarbor_sql::ir::{
     Aggref, BoolOp, BoundExpr, ColumnRef, ExplainOptions, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OuterRef,
-    SubPlanRef,
+    SubPlanRef, XmlOp,
 };
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::TypeId;
@@ -126,7 +126,7 @@ use crate::explain_scan::{mark_shown, only_reads, over_input, terms_level, Term,
 use crate::plan::{AggSplit, MergePlanActionKind,
     AggCall, AggStrategy, AggregateNode, AppendNode, CteBodyPlan, ConflictPlanAction, DistinctStrategy, FrameSpec,
     HashJoinNode, IndexScan, JoinType, MergeJoinNode, ModifyOp, NodeKind, Plan, PlanNode, ProjectNode, Prop, PropValue, ScanDirection, SeqScan,
-    SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
+    FunctionItem, FunctionScan, SetOpCmd, ShownProject, SortKeySpec, TableRef, WindowAggNode,
 };
 
 /// Namer used while annotating: bind-time `Column` refs through the range names of the node's query
@@ -247,6 +247,14 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
+            if let Some(name) = table_function_name(f) {
+                // PostgreSQL's TableFuncScan: XMLTABLE and JSON_TABLE name the table function, then the alias.
+                let mut text = format!("Table Function Scan on {}", quote_identifier(name)?);
+                if f.alias != name {
+                    text.push_str(&format!(" {}", quote_identifier(&f.alias)?));
+                }
+                return Ok(text);
+            }
             let mut text = "Function Scan on".to_string();
             if let Some(name) = f.function_name() {
                 let schema = if verbose { format!("{}.", quote_identifier(schema_shown(&f.schema))?) } else { String::new() };
@@ -1591,7 +1599,8 @@ fn node_props(
         NodeKind::FunctionScan(f) => {
             if verbose {
                 let calls: Vec<BoundExpr> = f.funcs.iter().map(|item| item.expr.clone()).collect();
-                props.push(prop_text("Function Call", render_all(st, &calls, sc_scan)?.join(", ")));
+                let key = if table_function_name(f).is_some() { "Table Function Call" } else { "Function Call" };
+                props.push(prop_text(key, render_all(st, &calls, sc_scan)?.join(", ")));
             }
             push_filter(st, &mut props, "Filter", f.filter.as_ref(), pend_all, sc_scan)?;
         }
@@ -2052,5 +2061,14 @@ mod tests {
         assert_eq!(node.props.len(), 1);
         assert_eq!(node.props[0].key, "Filter");
         assert_eq!(node.props[0].value, PropValue::Text("false".to_string()));
+    }
+}
+
+/// `XMLTABLE` or `JSON_TABLE` as a table function, which PostgreSQL plans as a Table Function Scan.
+pub(crate) fn table_function_name(f: &FunctionScan) -> Option<&'static str> {
+    match f.funcs.as_slice() {
+        [FunctionItem { expr: BoundExpr { kind: ExprKind::Xml(x), .. }, .. }] if matches!(x.op, XmlOp::Table { .. }) => Some("xmltable"),
+        [FunctionItem { expr: BoundExpr { kind: ExprKind::JsonTable(_), .. }, .. }] => Some("json_table"),
+        _ => None,
     }
 }
