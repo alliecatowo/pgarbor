@@ -82,3 +82,15 @@ fn a_column_named_merge_and_a_type_named_generated_are_no_keywords() {
                    WHERE typname IN ('d', 'd2') ORDER BY typname";
     assert_eq!(ok(&mut s, domains), ["d|false|generated", "d2|true|generated"]);
 }
+
+#[test]
+fn rule_names_fold_as_identifiers_do() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE TABLE t (a int); CREATE TABLE log (a int)");
+    ok(&mut s, "CREATE RULE my_rule AS ON INSERT TO t DO ALSO INSERT INTO log VALUES (new.a)");
+    ok(&mut s, "ALTER TABLE t DISABLE RULE MY_RULE");
+    assert_eq!(ok(&mut s, "SELECT ev_enabled::text FROM pg_rewrite WHERE rulename = 'my_rule'"), ["D"]);
+    let quoted = run(&mut s, "ALTER TABLE t ENABLE RULE \"MY_RULE\"");
+    assert_eq!(quoted, Err("42704 rule \"MY_RULE\" for relation \"t\" does not exist".to_string()));
+}

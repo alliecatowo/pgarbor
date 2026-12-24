@@ -1960,19 +1960,19 @@ fn bind_op(
             Ok(())
         }
         AlterTableOperation::EnableRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Origin });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Origin });
             Ok(())
         }
         AlterTableOperation::DisableRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Disabled });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Disabled });
             Ok(())
         }
         AlterTableOperation::EnableAlwaysRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Always });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Always });
             Ok(())
         }
         AlterTableOperation::EnableReplicaRule { name } => {
-            out.push(AlterTableCmd::SetRuleEnabled { name: name.value.clone(), mode: TriggerEnabled::Replica });
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Replica });
             Ok(())
         }
         AlterTableOperation::RenameTable { .. } | AlterTableOperation::OwnerTo { .. } => Err(
