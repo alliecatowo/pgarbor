@@ -22,4 +22,7 @@ fn a_condition_on_no_relation_is_a_one_time_filter() {
         let lines = plan(sql);
         assert_eq!(lines[..2], ["Result", "One-Time Filter: (CURRENT_USER IS NOT NULL)"], "{sql}: {lines:?}");
     }
+    // No `Result` is stacked on the trivial one of a SELECT without FROM.
+    let lines = plan("SELECT 1 WHERE current_user IS NOT NULL");
+    assert_eq!(lines, ["Result", "One-Time Filter: (CURRENT_USER IS NOT NULL)"]);
 }

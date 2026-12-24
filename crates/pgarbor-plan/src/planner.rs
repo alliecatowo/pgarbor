@@ -1092,6 +1092,15 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) ->
         true => Estimate { rows: rows.round_ties_even().max(1.0), ..child.est },
         false => cost::cost_node("filter", rows, child.est.width, &[child.est])?,
     };
+    // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
+    let mut child = child;
+    if let NodeKind::Result(r) = &mut child.kind {
+        if gate && r.one_time_filter.is_none() {
+            r.one_time_filter = Some(predicate);
+            child.est = est;
+            return Ok(child);
+        }
+    }
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
