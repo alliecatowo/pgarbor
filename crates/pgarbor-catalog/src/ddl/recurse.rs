@@ -318,7 +318,7 @@ impl<'a> CatalogTxn<'a> {
             .ok_or_else(|| PgError::internal("a NOT NULL constraint without its column"))?;
         for child in self.rec_children(rel.oid)? {
             if inherit {
-                self.propagate_not_null(child, &column, &con.name, con.validated, false)?;
+                self.propagate_not_null(child, &column, &con.name, con.validated, true)?;
                 continue;
             }
             let Some(attnum) = self.rec_rel(child)?.column_by_name(&column).map(|c| c.attnum) else { continue };
@@ -359,12 +359,17 @@ impl<'a> CatalogTxn<'a> {
                 return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.message)
                     .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
             }
-            if valid && !con.validated {
-                self.follow_up(FollowUp::ValidateNotNull { table: child, attnum });
+            // PG `ATExecSetNotNull` leaves a child's NOT VALID constraint as it is, `AdjustNotNullInheritance`
+            // refuses to make a valid one of it.
+            if valid && !con.validated && !set_not_null {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("incompatible NOT VALID constraint \"{}\" on relation \"{}\"", con.name, rel.name),
+                )
+                .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
             }
             self.update_constraint(con.oid, |c| {
                 c.inh_count += 1;
-                c.validated |= valid;
                 Ok(())
             })?;
             return Ok(false);

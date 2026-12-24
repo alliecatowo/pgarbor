@@ -53,3 +53,18 @@ fn a_foreign_key_to_an_own_partition_finds_the_table_in_use() {
     let refused = "55006 cannot ALTER TABLE \"p1\" because it is being used by active queries in this session";
     assert_eq!(seen(&mut s, "ALTER TABLE p ADD FOREIGN KEY (r) REFERENCES p1 (a)"), refused);
 }
+
+#[test]
+fn a_parents_not_null_keeps_or_refuses_a_childs_not_valid_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a(x int)");
+    execute(&mut s, "CREATE TABLE a1() INHERITS (a)");
+    execute(&mut s, "ALTER TABLE a1 ADD CONSTRAINT n1 NOT NULL x NOT VALID");
+    let refused = "55000 incompatible NOT VALID constraint \"n1\" on relation \"a1\"";
+    assert_eq!(seen(&mut s, "ALTER TABLE a ADD NOT NULL x"), refused);
+    assert_eq!(seen(&mut s, "ALTER TABLE a ADD PRIMARY KEY (x)"), refused);
+    execute(&mut s, "ALTER TABLE a ALTER x SET NOT NULL");
+    let valid = "SELECT convalidated, coninhcount FROM pg_constraint WHERE conname = 'n1'";
+    assert_eq!(seen(&mut s, valid), "f|Int2(1)");
+}
