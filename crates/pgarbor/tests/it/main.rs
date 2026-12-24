@@ -52,6 +52,7 @@ mod conflict_concurrency;
 mod index_only_scan;
 mod index_paths;
 mod pretty_viewdef;
+mod composite_domain_null;
 mod stored_definitions;
 mod relation_size;
 mod toast_catalog;
