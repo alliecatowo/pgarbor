@@ -11,7 +11,7 @@ use pgarbor_catalog::model::IndexMethod;
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpRef};
-use pgarbor_sql::predicate::implied_by;
+use crate::proof::implied;
 use pgarbor_types::catalog_data::Volatility;
 
 use crate::bitmap::{bitmap_out, searches, Searched};
@@ -148,24 +148,24 @@ impl<'c> Path<'c> {
 
     /// `Recheck Cond`: the conditions as the query has them, then the parts of a partial index predicate they do not
     /// imply. One that stays in the filter anyway is left out, except in an arm of an OR (`in_arm`).
-    fn recheck(&self, in_arm: bool) -> Vec<BoundExpr> {
+    fn recheck(&self, env: &CatalogEnv, in_arm: bool) -> Vec<BoundExpr> {
         match &self.tree {
             Tree::Btree { predicate, m, .. } => {
                 let mut out: Vec<BoundExpr> = m.matched.iter().filter(|q| (rechecked(m, q) && !filtered(q)) || in_arm).map(|q| q.qual.clone()).collect();
-                out.extend(predicate.iter().filter(|p| !implied_by(&m.conds, p)).cloned());
+                out.extend(predicate.iter().filter(|p| !implied(env, &m.conds, p)).cloned());
                 out
             }
             Tree::Other(s) => s.recheck.clone(),
             Tree::And(paths) => {
                 let mut out: Vec<BoundExpr> = Vec::new();
-                for q in paths.iter().flat_map(|p| p.recheck(in_arm)) {
+                for q in paths.iter().flat_map(|p| p.recheck(env, in_arm)) {
                     if !out.contains(&q) {
                         out.push(q);
                     }
                 }
                 out
             }
-            Tree::Or(paths) => vec![BoundExpr::or_all(paths.iter().map(|p| BoundExpr::and_all(p.recheck(true))).collect())],
+            Tree::Or(paths) => vec![BoundExpr::or_all(paths.iter().map(|p| BoundExpr::and_all(p.recheck(env, true))).collect())],
         }
     }
 
@@ -212,14 +212,14 @@ impl<'c> Path<'c> {
         rel: &RelEstimate,
     ) -> PlanNode {
         let cost = self.heap_cost(rel, &scan.quals);
-        let (recheck, proven) = (self.recheck(false), self.proven());
-        let mut answered = if self.is_exact() { self.recheck(true) } else { Vec::new() };
+        let (recheck, proven) = (self.recheck(st.ctx.env, false), self.proven());
+        let mut answered = if self.is_exact() { self.recheck(st.ctx.env, true) } else { Vec::new() };
         answered.retain(|q| !matches!(q.kind, ExprKind::BooleanTest(_)));
         let filter = scan
             .quals
             .iter()
             .filter(|q| !answered.contains(q) && !proven.contains(q))
-            .filter(|q| q.volatility() != Volatility::Immutable || !implied_by(&proven, q))
+            .filter(|q| q.volatility() != Volatility::Immutable || !implied(st.ctx.env, &proven, q))
             .cloned()
             .collect();
         let width = cost::output_width(&out);
@@ -266,7 +266,7 @@ pub(crate) fn best<'c>(
     paths.extend(others.into_iter().map(|s| Path::of_other_method(rel, s)));
     let look = Look { scan, table, vars, rel };
     paths.extend(look.or_paths(st, &quals)?);
-    Ok(choose_and(rel, &scan.quals, paths))
+    Ok(choose_and(st.ctx.env, rel, &scan.quals, paths))
 }
 
 /// The table for which [`best`] looks for searches.
@@ -314,17 +314,17 @@ impl Look<'_> {
         for c in index::candidates(st, &arm_scan, self.table, &Wanted::default())? {
             // The search has to tell this arm from the others.
             let answers_arm = c.m.as_ref().is_some_and(|m| m.matched.iter().any(|q| conds.contains(&q.qual)));
-            if answers_arm || !c.predicate.iter().all(|p| implied_by(others, p)) {
+            if answers_arm || !c.predicate.iter().all(|p| implied(st.ctx.env, others, p)) {
                 paths.extend(Path::of_index(self.rel, c));
             }
         }
         for s in searches(st, self.table, self.scan.rt_index, &allowed, self.vars, None)? {
-            if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied_by(others, p)) {
+            if s.matched.iter().any(|q| conds.contains(q)) || !s.predicate.iter().all(|p| implied(st.ctx.env, others, p)) {
                 paths.push(Path::of_other_method(self.rel, s));
             }
         }
         paths.extend(self.or_paths(st, &conds)?);
-        Ok(choose_and(self.rel, others, paths))
+        Ok(choose_and(st.ctx.env, self.rel, others, paths))
     }
 }
 
@@ -352,7 +352,7 @@ fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Ve
 
 /// The cheapest of `paths`, or of the ways to combine those that use different conditions. PostgreSQL's heuristic:
 /// start with each path in turn and add each more expensive one that makes the scan cheaper.
-fn choose_and<'c>(rel: &RelEstimate, quals: &[BoundExpr], paths: Vec<Path<'c>>) -> Option<Path<'c>> {
+fn choose_and<'c>(env: &CatalogEnv, rel: &RelEstimate, quals: &[BoundExpr], paths: Vec<Path<'c>>) -> Option<Path<'c>> {
     // Of several searches for the same conditions only the cheapest counts.
     let mut all: Vec<(Path, Vec<BoundExpr>)> = Vec::new();
     for path in paths {
@@ -379,7 +379,7 @@ fn choose_and<'c>(rel: &RelEstimate, quals: &[BoundExpr], paths: Vec<Path<'c>>) 
         let mut uses = all[first].1.clone();
         for (i, (path, more)) in all.iter().enumerate().skip(first + 1) {
             let repeats = more.iter().any(|u| uses.contains(u));
-            if repeats || path.predicates().iter().any(|p| implied_by(&uses, p)) {
+            if repeats || path.predicates().iter().any(|p| implied(env, &uses, p)) {
                 continue;
             }
             chosen.push(i);
