@@ -319,6 +319,8 @@ fn composite_columns(b: &Binder, rowtype: Oid, fields: &[CompositeField]) -> Vec
         Some(UserTypeRef::RowType(relid)) => b.env.stored_shape(relid),
         _ => None,
     };
+    // A table's recorded width follows its new columns, what a function gave does not.
+    let shape = shape.map(|s| RelShape { natts: s.function_natts.unwrap_or(s.natts), ..s });
     (1i16..)
         .zip(fields)
         .map(|(attnum, f)| RangeColumn {

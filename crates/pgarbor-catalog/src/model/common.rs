@@ -370,6 +370,10 @@ pub struct RelShape {
     /// The column numbers already dropped then.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dropped: Vec<i16>,
+    /// The highest column number a function returning this row type had then, when a reprint of the text
+    /// has since raised `natts`: the text's alias lists for functions stay as wide as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_natts: Option<i16>,
 }
 
 /// One conversion used by a stored expression (see `StoredExpr::casts`).

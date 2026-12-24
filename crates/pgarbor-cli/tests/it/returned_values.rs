@@ -75,3 +75,47 @@ fn intersect_and_except_read_their_inputs_before_the_first_row() {
         assert_eq!(report["statements"][0]["error"]["sqlstate"], json!("22012"), "{sql}");
     }
 }
+
+#[test]
+fn a_view_over_a_function_keeps_the_columns_its_row_type_had() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE u (id text, n int)");
+    c.sql("main", "INSERT INTO u VALUES ('a', 1), ('b', 2)");
+    c.sql("main", "CREATE FUNCTION us() RETURNS SETOF u LANGUAGE sql STABLE AS 'SELECT * FROM u ORDER BY id'");
+    c.sql("main", "CREATE VIEW o AS SELECT * FROM us() WITH ORDINALITY");
+    c.sql("main", "CREATE VIEW r AS SELECT * FROM ROWS FROM (us(), us()) AS f(a, b, c, d)");
+    for column in ["junk", "junk2"] {
+        c.sql("main", &format!("ALTER TABLE u ADD COLUMN {column} text DEFAULT 'j'"));
+        assert_eq!(c.rows("main", "SELECT * FROM o"), json!([["a", 1, 1], ["b", 2, 2]]));
+        assert_eq!(c.rows("main", "SELECT * FROM r"), json!([["a", 1, "a", 1], ["b", 2, "b", 2]]));
+    }
+}
+
+#[test]
+fn a_single_composite_column_is_the_first_field_of_a_row_variable_and_the_whole_of_a_record() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TYPE at AS (a int, b text)");
+    c.sql("main", "CREATE TYPE wrap AS (r at)");
+    c.sql("main", "CREATE TABLE t (r at)");
+    c.sql("main", "INSERT INTO t VALUES (ROW(1, 'x'))");
+    c.sql("main", "CREATE TABLE seen (k text, v text)");
+    for (kind, ty) in [("wrap", "wrap"), ("record", "record")] {
+        c.sql(
+            "main",
+            &format!(
+                "DO $$ DECLARE v {ty}; k cursor FOR SELECT t.r FROM t; BEGIN \
+                 SELECT t.r INTO v FROM t; INSERT INTO seen VALUES ('{kind}', v::text); \
+                 FOR v IN SELECT t.r FROM t LOOP INSERT INTO seen VALUES ('{kind}', v::text); END LOOP; \
+                 UPDATE t SET r = r RETURNING t.r INTO v; INSERT INTO seen VALUES ('{kind}', v::text); \
+                 EXECUTE 'SELECT t.r FROM t' INTO v; INSERT INTO seen VALUES ('{kind}', v::text); \
+                 OPEN k; FETCH k INTO v; INSERT INTO seen VALUES ('{kind}', v::text); END $$"
+            ),
+        );
+    }
+    assert_eq!(
+        c.rows("main", "SELECT k, v, count(*) FROM seen GROUP BY 1, 2 ORDER BY 1"),
+        json!([["record", "(\"(1,x)\")", 5], ["wrap", "(\"(1,x)\")", 5]])
+    );
+}
