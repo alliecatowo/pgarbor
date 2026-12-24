@@ -22,7 +22,7 @@ The embedded differential corpus at commit
 
 Read this carefully:
 
-- It compares with outputs previously recorded from a pinned PostgreSQL 18.6, not with a live server.
+- It compares with outputs previously recorded from a pinned PostgreSQL 18.7, not with a live server.
 - It exercises the embedded SQL API, **not** the wire protocol, client libraries or ORMs.
 - A case passes only as a whole. The percentage is not a share of PostgreSQL features.
 

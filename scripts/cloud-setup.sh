@@ -16,9 +16,9 @@ cd "$ROOT"
 export PATH="$HOME/.local/bin:$PATH"
 
 # Harness oracle identity (harness/pgarbor_harness/config.py); the password is a throwaway test value.
-PG_IMAGE="docker.io/library/postgres@sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336"
+PG_IMAGE="docker.io/library/postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f"
 PG_PASS="oracle"
-PG_WANT="18.6"
+PG_WANT="18.7"
 # BEGIN oracle-fixture: single source for the oracle config; it feeds docker run, the reuse
 # id and oracle_native. The password is deliberately not part of the id (throwaway value).
 PG_SERVER_FLAGS=(TimeZone=UTC "DateStyle=ISO,MDY" IntervalStyle=postgres extra_float_digits=1
@@ -99,7 +99,7 @@ if ! command -v pnpm >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
   npm install -g -s pnpm >/dev/null 2>&1 || warn "could not install pnpm (needed by tests/apps)"
 fi
 
-# --- 4. PG18.6 oracle ------------------------------------------------------------------------
+# --- 4. PG18.7 oracle ------------------------------------------------------------------------
 # Plain Ubuntu 24.04 apt only ships PG16. Preferred: container (docker is pre-installed, and
 # Docker Hub is on the Trusted allowlist). Fallback: PGDG apt, which is NOT on the default
 # allowlist, so it works only under a Custom allowlist that includes apt.postgresql.org.
@@ -205,7 +205,7 @@ else
   done
 fi
 
-# --- 5. PostgreSQL source reference (REL_18_6) ----------------------------------------------
+# --- 5. PostgreSQL source reference (REL_18_7) ----------------------------------------------
 say "PG source reference"
 if [ -d "$PG_SRC_DIR/src" ]; then
   ok "PG source present at $PG_SRC_DIR"
@@ -213,9 +213,9 @@ elif [ "${SKIP_PG_SOURCE:-0}" = 1 ]; then
   warn "PG source skipped (SKIP_PG_SOURCE=1)"
 else
   mkdir -p "$(dirname "$PG_SRC_DIR")"; rm -rf "$PG_SRC_DIR.partial"
-  if timeout 240 git clone -q --depth 1 --branch REL_18_6 https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
+  if timeout 240 git clone -q --depth 1 --branch REL_18_7 https://github.com/postgres/postgres.git "$PG_SRC_DIR.partial" \
      && mv "$PG_SRC_DIR.partial" "$PG_SRC_DIR"; then
-    ok "PG source REL_18_6 cloned to $PG_SRC_DIR"
+    ok "PG source REL_18_7 cloned to $PG_SRC_DIR"
   else
     rm -rf "$PG_SRC_DIR.partial"; warn "PG source clone failed (optional for most work)"
   fi

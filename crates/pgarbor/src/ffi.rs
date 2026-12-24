@@ -27,7 +27,7 @@
 //!   `[{"columns":[{"name":..,"type_oid":..}],"rows":[[..]],"tag":".."}]` produced by a small hand-written
 //!   serializer (this crate has no serde); strings escaped per RFC 8259, NULL as `null`.
 //! * `txn_status(session) -> u8` (`I`/`T`/`E`), `cancel(session)`, `branch_create(db, name, from)`,
-//!   `branch_list(db) -> Vec<String>`, `branch_delete(db, name)`, `version() -> &'static str` (`18.6`).
+//!   `branch_list(db) -> Vec<String>`, `branch_delete(db, name)`, `version() -> &'static str` (`18.7`).
 //! Handles are released by the matching `*_close`; leaking one leaks only that object.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -526,7 +526,7 @@ pub fn branch_delete(db: Handle, name: &str) -> std::result::Result<(), FfiError
 
 /// Server version string reported by the engine (`SHOW server_version`).
 pub fn version() -> &'static str {
-    "18.6"
+    "18.7"
 }
 
 #[allow(dead_code)]
@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(FfiError::from(fatal).code, 2);
         let panic = PgError::new(SqlState::INTERNAL_ERROR, "x").with_severity(pgarbor_common::Severity::Panic);
         assert_eq!(FfiError::from(panic).code, 3);
-        assert_eq!(version(), "18.6");
+        assert_eq!(version(), "18.7");
     }
 
     #[test]

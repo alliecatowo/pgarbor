@@ -3808,6 +3808,7 @@ objoid,classname,description
 4547,pg_proc,for use by pg_upgrade
 4548,pg_proc,for use by pg_upgrade
 4549,pg_proc,Unicode version used by Postgres
+4551,pg_proc,for use by pg_upgrade (per-attribute versions)
 4566,pg_proc,return Oid of the table getting rewritten
 4567,pg_proc,return reason code for table getting rewritten
 4568,pg_proc,list DDL actions being executed by the current command

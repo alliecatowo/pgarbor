@@ -5,7 +5,7 @@ All workflows use a read-only token, need no secrets and publish nothing.
 | Workflow | When | What it checks |
 |---|---|---|
 | `ci.yml` | pull requests, pushes to `main`, manual | `cargo test --locked --workspace` on Ubuntu (and on macOS except on pushes); WASM demo build and Node smoke; Python binding tests; harness tests and the embedded corpus gate. Each runs only when its inputs change; the `Tests` job reports the overall result on every pull request |
-| `oracle-verify.yml` | weekly, manual, and pull requests touching the oracle or smoke scripts | the pinned PostgreSQL 18.6 oracle still matches `tests/expected/**`; `psql` and psycopg smoke tests against `pgarbor serve` |
+| `oracle-verify.yml` | weekly, manual, and pull requests touching the oracle or smoke scripts | the pinned PostgreSQL 18.7 oracle still matches `tests/expected/**`; `psql` and psycopg smoke tests against `pgarbor serve` |
 
 ## Embedded corpus gate
 

@@ -3,9 +3,9 @@
   "case_sha256": "ae4759c758e9826b6bc2fb2cb9326c101389d7851fe8f03d835717e5726e1534",
   "format": "pgarbor-expected/1",
   "reference": {
-    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
-    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
-    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+    "fingerprint_sha256": "82a9a7e194943a12cfaa7f6ee9cd7b14f94708926ebc2a1ff02c75f6b68e7f0e",
+    "image_digest": "sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"
   },
   "transcript": {
     "case_id": "driver-startup.server-version-parse",
@@ -55,7 +55,7 @@
             "rows": [
               [
                 "PostgreSQL",
-                "18.6",
+                "18.7",
                 "18"
               ]
             ]
@@ -91,7 +91,7 @@
             "param_type_oids": null,
             "rows": [
               [
-                "180006"
+                "180007"
               ]
             ]
           }
@@ -135,7 +135,7 @@
             "rows": [
               [
                 "18",
-                "6"
+                "7"
               ]
             ]
           }
@@ -178,7 +178,7 @@
             "param_type_oids": null,
             "rows": [
               [
-                "18.6",
+                "18.7",
                 "18"
               ]
             ]

@@ -124,10 +124,10 @@ fn owner_errors_name_the_object_as_the_command_does() {
     detail("r", "DROP OWNED BY d", "permission denied to drop objects", &only("drop objects owned by"));
     let message = "permission denied to reassign objects";
     detail("r", "REASSIGN OWNED BY d TO r", message, &only("reassign objects owned by"));
-    // Membership without INHERIT does not give the privileges of the role.
-    detail("w", "REASSIGN OWNED BY w TO d", message, &only("reassign objects to"));
     let role = "The current user must have the CREATEROLE attribute.";
     detail("r", "COMMENT ON ROLE d IS 'x'", "permission denied", role);
+    // The new owner needs SET ROLE, not INHERIT (18.7).
+    execute(&mut s, "RESET ROLE; SET ROLE w; REASSIGN OWNED BY w TO d");
 }
 
 #[test]

@@ -28,7 +28,7 @@ production workloads.
 ## How compatibility is checked
 
 The repository's harness runs the same test cases against PGArbor and compares them with outputs
-recorded from a pinned PostgreSQL 18.6 container. Expected outputs are never written by hand. See
+recorded from a pinned PostgreSQL 18.7 container. Expected outputs are never written by hand. See
 [compatibility status](@/docs/compatibility.md).
 
 ## Design documents

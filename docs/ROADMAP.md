@@ -2,7 +2,7 @@
 
 The issues hold the details and the progress. This page holds the order.
 
-## 1. Match PostgreSQL 18.6
+## 1. Match PostgreSQL 18.7
 
 Every recorded PostgreSQL case passes, and real applications run without changes.
 Progress: [PARITY.md](PARITY.md). This comes first.

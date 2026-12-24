@@ -16,7 +16,7 @@
 //!   (`SHOW datestyle` -> column `DateStyle`, value `ISO, MDY`); `SHOW ALL`: rows `(name, setting,
 //!   description)` for every visible parameter; `SHOW TRANSACTION ISOLATION LEVEL` reports the LIVE
 //!   transaction's level (`Txn::isolation().as_pg_str()`), `SHOW transaction_read_only` the live flag,
-//!   `SHOW server_version` `18.6`, `SHOW is_superuser` the current role's `rolsuper`, `SHOW
+//!   `SHOW server_version` `18.7`, `SHOW is_superuser` the current role's `rolsuper`, `SHOW
 //!   session_authorization` the session user, `SHOW role` `none` or the role name. Tag `SHOW`.
 //!   Unknown parameter: 42704 `unrecognized configuration parameter "x"`.
 //! * `SET ROLE name | NONE` (`local` scope variant too): role must exist (42704 `role "x" does not exist`
