@@ -21,6 +21,8 @@ use crate::plan::{
 };
 use crate::relstats::RelEstimate;
 
+mod distinct;
+
 /// The settings that rule parallel plans.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -428,6 +430,11 @@ fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
     }
     if let NodeKind::Aggregate(_) = node.kind {
         if split_aggregate(cx, node)? {
+            return Ok(true);
+        }
+    }
+    if let NodeKind::Distinct(_) = node.kind {
+        if distinct::split_distinct(cx, node)? {
             return Ok(true);
         }
     }

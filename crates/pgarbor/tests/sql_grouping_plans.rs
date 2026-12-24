@@ -58,3 +58,21 @@ fn values_behind_a_view_are_named_with_their_range_entry() {
     let got = plan(&mut s, "SELECT a FROM v ORDER BY 1");
     assert!(got.contains(&"Sort Key: \"*VALUES*\".column1".to_string()), "{got:?}");
 }
+
+#[test]
+fn distinct_removes_duplicates_in_the_workers_and_above_the_merge() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE d AS SELECT i % 4 AS four, i AS u FROM generate_series(1, 100000) i");
+    execute(&mut s, "ANALYZE d");
+    for setting in ["parallel_setup_cost=0", "parallel_tuple_cost=0", "min_parallel_table_scan_size=0"] {
+        execute(&mut s, &format!("SET {setting}"));
+    }
+    let got = plan(&mut s, "SELECT DISTINCT four FROM d");
+    assert_eq!(
+        got,
+        ["Unique", "->  Gather Merge", "Workers Planned: 2", "->  Sort", "Sort Key: four", "->  HashAggregate",
+         "Group Key: four", "->  Parallel Seq Scan on d"]
+    );
+    assert_eq!(rows(&mut s, "SELECT DISTINCT four FROM d").len(), 4);
+}
