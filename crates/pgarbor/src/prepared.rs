@@ -376,6 +376,7 @@ impl Session {
             self.pending_notices.append(&mut lost);
             if bound.is_err() {
                 self.check_lock_table_block(r)?;
+                self.check_refresh_read_only(r)?;
             }
             let out = bound?;
             match self.lock_prepared(&out.statement) {
