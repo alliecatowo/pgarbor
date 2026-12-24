@@ -216,7 +216,13 @@ pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>>
 /// written faithfully.
 pub(super) fn rules(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT n.nspname, c.relname, c.relkind, pg_get_ruledef(r.oid), r.ev_enabled, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace WHERE r.ev_class >= 16384 AND r.rulename <> '_RETURN' ORDER BY r.oid")? {
+    // A view's own SELECT rule goes with the view. Any other rule is written, or else refused.
+    for r in text_rows(s, "SELECT n.nspname, c.relname, c.relkind, pg_get_ruledef(r.oid), r.ev_enabled, r.rulename FROM pg_rewrite r JOIN pg_class c ON c.oid=r.ev_class JOIN pg_namespace n ON n.oid=c.relnamespace WHERE r.ev_class >= 16384 AND NOT (r.rulename = '_RETURN' AND r.ev_type = '1') ORDER BY r.oid")? {
+        // A file written before the name was reserved: no statement can make this rule again.
+        if required(&r, 5)? == "_RETURN" {
+            blockers.push(format!("{} (rule): a rule that is not a view's SELECT rule is named \"_RETURN\"", qualified_name(required(&r, 0)?, required(&r, 1)?)?));
+            continue;
+        }
         if required(&r, 2)? != "r" {
             blockers.push(format!("{} (rule on a {}): the printed rule drops its WHERE clause", qualified_name(required(&r, 0)?, required(&r, 1)?)?, if required(&r, 2)? == "v" { "view" } else { "relation" }));
             continue;

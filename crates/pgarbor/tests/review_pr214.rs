@@ -138,3 +138,15 @@ fn self_join_removal_leaves_an_equality_that_can_fail() {
         assert_eq!(seen(&mut s, sql), "0", "{sql}");
     }
 }
+
+#[test]
+fn only_the_select_rule_of_a_view_is_named_return() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int); CREATE VIEW v AS SELECT 1 AS a");
+    for (relation, rule) in [("t", "ON INSERT TO t DO ALSO NOTHING"), ("v", "ON INSERT TO v DO INSTEAD NOTHING")] {
+        let sql = format!("CREATE OR REPLACE RULE \"_RETURN\" AS {rule}");
+        let want = format!("42P17 non-view rule for \"{relation}\" must not be named \"_RETURN\"");
+        assert_eq!(seen(&mut s, &sql), want, "{sql}");
+    }
+}

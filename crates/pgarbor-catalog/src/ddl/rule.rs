@@ -95,6 +95,13 @@ impl<'a> CatalogTxn<'a> {
     /// CREATE [OR REPLACE] RULE. `rule.oid` is assigned here; a replaced rule keeps its OID.
     pub fn create_rule(&mut self, table: Oid, mut rule: Rule, or_replace: bool) -> Result<()> {
         let rel = self.rule_relation(table)?;
+        // The name belongs to a view's SELECT rule, which other code leaves to the view's definition.
+        if rule.name == RETURN_RULE {
+            return Err(PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("non-view rule for \"{}\" must not be named \"{RETURN_RULE}\"", rel.name),
+            ));
+        }
         match rel.rules.iter().find(|r| r.name == rule.name) {
             Some(_) if !or_replace => return Err(duplicate(&rule.name, &rel.name)),
             Some(old) => {
