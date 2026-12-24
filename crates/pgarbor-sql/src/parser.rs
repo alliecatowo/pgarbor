@@ -7848,6 +7848,8 @@ fn parse_expr_on_stack(sql: &str) -> Result<Expr> {
     let tokens = tokenize_batch(sql, &src).map_err(|e| if e.sqlstate == pgarbor_common::SqlState::STATEMENT_TOO_COMPLEX { e } else { fail() })?;
     let tokens = prefix_qualified_operators(spell_operator_runs(tokens, &src)?, &src);
     let tokens = mark_variadic_args(&tokens);
+    let tokens = values_quantified_operand(&tokens);
+    let tokens = mark_parenthesized_set_operand(&tokens);
     let tokens = mark_quantified_operator(&tokens, &SourceMap::new(sql));
     let tokens = mark_json_unique_keys(&tokens);
     let tokens = crate::parser_sqljson::rewrite(&tokens, &SourceMap::new(sql))?.unwrap_or(tokens);
