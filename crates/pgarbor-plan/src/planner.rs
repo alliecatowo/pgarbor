@@ -136,6 +136,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         param_types: ctx.param_types.clone(),
         view_access: std::mem::take(&mut st.view_access),
         lock_access: std::mem::take(&mut st.lock_access),
+        depends_on_role: st.depends_on_role,
         deps,
         unscanned: std::mem::take(&mut st.unscanned),
         catalog_version: ctx.env.snapshot().version(),

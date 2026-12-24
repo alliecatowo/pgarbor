@@ -167,6 +167,9 @@ pub struct Plan {
     pub view_access: Vec<ViewAccess>,
     /// `UPDATE` on the relations and views whose rows are locked, checked before the plan runs.
     pub lock_access: Vec<pgarbor_sql::ir::RulePrivilege>,
+    /// An inlined function body carries what row security gives the planning role, so the plan is good for no
+    /// other role (PG `PlannedStmt.dependsOnRole`).
+    pub depends_on_role: bool,
     /// Objects the plan depends on (for `invalidation::plan_is_stale`).
     pub deps: PlanDeps,
     /// Privileges on relations the query names in a part the plan dropped, so that no scan checks

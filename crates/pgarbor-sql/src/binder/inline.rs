@@ -227,6 +227,8 @@ pub fn inlined_body(
 /// The query that replaces a call in FROM.
 pub struct InlinedQuery {
     pub query: BoundQuery,
+    /// The body was bound for the current role ([`super::context::BindOutput::depends_on_role`]).
+    pub depends_on_role: bool,
     /// Raised while the body was analyzed.
     pub notices: Vec<PgError>,
 }
@@ -272,7 +274,7 @@ pub fn inlined_query(
         *e = shift_levels(arg.clone(), depth)?;
         Ok(true)
     })?;
-    Ok(Some(InlinedQuery { query, notices: std::mem::take(&mut b.notices) }))
+    Ok(Some(InlinedQuery { query, depends_on_role: b.depends_on_role.get(), notices: std::mem::take(&mut b.notices) }))
 }
 
 /// Convert the output of `query` to the types of `columns` (PG `check_sql_fn_retval`). `false` if that takes more than
