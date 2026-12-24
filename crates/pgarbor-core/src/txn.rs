@@ -777,10 +777,14 @@ impl Txn {
         };
         let seq = head.snapshot.commit_seq();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
-        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+        if seq == snapshot.commit_seq {
             return Ok(());
         }
+        // A commit shows its head before it records what it did to storage, so the same head can have more to tell.
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        if snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.changed() == changed) {
+            return Ok(());
+        }
         snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
         Ok(())
     }
@@ -1222,5 +1226,28 @@ mod paired_snapshot_tests {
         assert!(writer.is_none());
         assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
         assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
+    }
+
+    /// A commit shows its head, then records its storage changes: a statement between the two saw neither
+    /// a truncate, and the next one has to.
+    #[test]
+    fn a_change_recorded_after_its_head_was_read_still_counts() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("late-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let keeps = TxnOptions { isolation: IsolationLevel::RepeatableRead, ..TxnOptions::default() };
+        let mut reader = engine.begin(&reader_session, &keeps).unwrap();
+        reader.begin_statement().unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.commit().unwrap();
+        reader.begin_statement().unwrap();
+        let seq = engine.container().snapshot().commit_seq();
+        let change = (SubXactId::TOP, 16400, crate::later::StorageChange::Emptied);
+        engine.storage_changes.publish(reader.branch, reader.database, seq, &[change], || None);
+        reader.begin_statement().unwrap();
+        let later = reader.snapshot.as_ref().and_then(|s| s.later.as_ref()).unwrap();
+        assert_eq!(later.changed().len(), 1);
     }
 }
