@@ -374,7 +374,7 @@ fn concat_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         if d.is_null() {
             continue;
         }
-        out.push_str(&value_str(&ioc, ctx.arg_type(i), d)?);
+        push_checked(&mut out, &value_str(&ioc, ctx.arg_type(i), d)?)?;
     }
     Ok(Datum::Text(out))
 }
@@ -400,9 +400,9 @@ fn concat_ws_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         if first_value {
             first_value = false;
         } else {
-            out.push_str(&sep);
+            push_checked(&mut out, &sep)?;
         }
-        out.push_str(&value_str(&ioc, ctx.arg_type(k + 1), d)?);
+        push_checked(&mut out, &value_str(&ioc, ctx.arg_type(k + 1), d)?)?;
     }
     Ok(Datum::Text(out))
 }
@@ -552,7 +552,7 @@ fn parse_width_text(s: &str) -> Result<i32> {
 }
 
 /// PostgreSQL's limit on a string it builds (`MaxAllocSize`): refuses to add `more` bytes to `len`.
-fn check_room(len: usize, more: usize) -> Result<()> {
+pub(crate) fn check_room(len: usize, more: usize) -> Result<()> {
     const MAX_ALLOC_SIZE: usize = 0x3fff_ffff;
     if more < MAX_ALLOC_SIZE.saturating_sub(len) {
         return Ok(());
@@ -562,10 +562,18 @@ fn check_room(len: usize, more: usize) -> Result<()> {
         .with_detail(format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.")))
 }
 
+/// `appendStringInfoString` with PostgreSQL's limit.
+pub(crate) fn push_checked(out: &mut String, s: &str) -> Result<()> {
+    check_room(out.len(), s.len())?;
+    out.push_str(s);
+    Ok(())
+}
+
 /// Append `s` padded to `width` characters (PG text_format_append_string). A negative width
 /// implies left justification.
 fn push_padded(out: &mut String, s: &str, minus: bool, width: i32) -> Result<()> {
     if width == 0 {
+        check_room(out.len(), s.len())?;
         out.push_str(s);
         return Ok(());
     }

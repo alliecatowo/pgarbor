@@ -1,0 +1,237 @@
+//! Security fixes of PostgreSQL 18.7. Every expected message is what the 18.7 server says.
+mod support;
+
+use pgarbor::Database;
+use support::{execute, seen, session};
+
+/// Each statement and what it shows.
+fn check(s: &mut pgarbor::Session, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        assert_eq!(seen(s, sql), *expected, "{sql}");
+    }
+}
+
+/// Release note item 1: a composite type is not altered under a stored expression built on it.
+#[test]
+fn composite_type_is_not_altered_under_a_stored_expression() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE a AS (x int); CREATE TYPE b AS (x int); CREATE TYPE c AS (x int)");
+    execute(&mut s, "CREATE FUNCTION d1(t text DEFAULT (row(1)::a)::text) RETURNS text LANGUAGE sql AS 'select t'");
+    execute(&mut s, "CREATE VIEW v AS SELECT '(1)'::b AS c");
+    execute(&mut s, "CREATE TABLE t7(d text, CHECK ((d::c) IS NOT NULL))");
+    check(
+        &mut s,
+        &[
+            ("ALTER TYPE a ALTER ATTRIBUTE x TYPE text", "0A000 cannot alter type \"a\" because function d1(text) uses it"),
+            ("ALTER TYPE b ALTER ATTRIBUTE x TYPE text", "0A000 cannot alter type \"b\" because rule _RETURN on view v uses it"),
+            (
+                "ALTER TYPE c ALTER ATTRIBUTE x TYPE text",
+                "0A000 cannot alter type \"c\" because constraint t7_d_check on table t7 uses it",
+            ),
+            ("ALTER TYPE b ADD ATTRIBUTE y int", ""),
+        ],
+    );
+}
+
+/// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
+#[test]
+fn on_conflict_through_a_view_needs_a_visible_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE b(id int PRIMARY KEY, pub bool, note text)");
+    execute(&mut s, "INSERT INTO b VALUES (1, true, 'x'), (2, false, 'hidden')");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM b WHERE pub");
+    execute(&mut s, "CREATE VIEW outer_v WITH (security_barrier) AS SELECT * FROM v WHERE 1 / (length(note) - 6) < 9");
+    let hidden = "55000 conflicting row is not visible through view \"v\"";
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed' WHERE false", hidden),
+            // The inner view decides first: the outer one would divide by zero on this row.
+            ("INSERT INTO outer_v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT DO NOTHING", ""),
+            ("INSERT INTO v VALUES (1, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'y' RETURNING note", "y"),
+            ("SELECT note FROM b ORDER BY id", "y; hidden"),
+        ],
+    );
+}
+
+/// CVE-2026-120154: the policies see the conflicting row before the statement's own WHERE does.
+#[test]
+fn on_conflict_checks_policies_before_the_where_clause() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE TABLE c(id int PRIMARY KEY, owner text, secret text)");
+    execute(&mut s, "INSERT INTO c VALUES (2, 'other', 'hidden'); GRANT ALL ON c TO u");
+    execute(&mut s, "ALTER TABLE c ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY s ON c FOR SELECT USING (owner = current_user)");
+    execute(&mut s, "CREATE POLICY w ON c FOR UPDATE USING (owner = current_user) WITH CHECK (true)");
+    execute(&mut s, "CREATE POLICY i ON c FOR INSERT WITH CHECK (true); SET ROLE u");
+    let refused = "42501 new row violates row-level security policy (USING expression) for table \"c\"";
+    let insert = "INSERT INTO c VALUES (2, 'u', 'n') ON CONFLICT (id) DO UPDATE SET secret = 'x' WHERE";
+    check(
+        &mut s,
+        &[(&format!("{insert} false"), refused), (&format!("{insert} 1 / (length(c.secret) - 6) > 0"), refused)],
+    );
+}
+
+/// CVE-2026-116311: DROP OWNED leaves the policies of a table the caller does not own.
+#[test]
+fn drop_owned_leaves_policies_of_other_owners() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE eve; CREATE TABLE d(id int, owner name); INSERT INTO d VALUES (1, 'eve'), (2, 'bob')");
+    execute(&mut s, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO eve");
+    execute(&mut s, "CREATE POLICY a ON d USING (true)");
+    execute(&mut s, "CREATE POLICY only_own ON d AS RESTRICTIVE TO eve USING (owner = current_user)");
+    execute(&mut s, "SET ROLE eve");
+    let warnings = s.simple_query("DROP OWNED BY eve").expect("drop owned");
+    let notices: Vec<String> = warnings.iter().flat_map(|o| o.notices.iter().map(|n| n.message.clone())).collect();
+    assert!(notices.contains(&"role \"eve\" could not be removed from policy \"only_own\" for table \"d\"".to_string()), "{notices:?}");
+    execute(&mut s, "RESET ROLE; GRANT ALL ON d TO eve; SET ROLE eve");
+    check(&mut s, &[("SELECT count(*) FROM d", "1")]);
+}
+
+/// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
+#[test]
+fn foreign_key_checks_need_execute_on_the_cast_function() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE o; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
+    execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
+    execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
+    execute(&mut s, "SET ROLE o; CREATE TABLE pk(i int PRIMARY KEY); INSERT INTO pk VALUES (1); RESET ROLE");
+    execute(&mut s, "CREATE TABLE fk(v f REFERENCES pk)");
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO fk VALUES ('1')", "42501 permission denied for function f_int"),
+            ("ALTER TABLE pk OWNER TO postgres; ALTER TABLE fk OWNER TO o; GRANT INSERT ON fk TO o", ""),
+            ("SET ROLE o; INSERT INTO fk VALUES ('1'); RESET ROLE; SELECT count(*) FROM fk", "1"),
+        ],
+    );
+}
+
+/// CVE-2026-116316: a security-restricted operation creates no temporary types either.
+#[test]
+fn security_restricted_operations_create_no_temporary_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE keep(i int); CREATE TABLE t(i int); INSERT INTO t VALUES (1)");
+    let cases = [
+        ("create type pg_temp.a as enum ()", "cannot create a type in a temporary schema"),
+        ("create domain pg_temp.b as int", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.c as range (subtype = int)", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.d as (x int)", "cannot create temporary table"),
+    ];
+    for (i, (ddl, message)) in cases.iter().enumerate() {
+        execute(&mut s, &format!("CREATE FUNCTION f{i}(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{ddl}'; RETURN $1; END $$"));
+        let refused = format!("42501 {message} within security-restricted operation");
+        check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
+    }
+}
+
+/// CVE-2026-120148: no extended statistics on anonymous records.
+#[test]
+fn statistics_refuse_transient_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s(a int, b int)");
+    check(
+        &mut s,
+        &[
+            ("CREATE STATISTICS s1 ON (row(a, b)), a FROM s", "42P16 expression has pseudo-type record"),
+            ("CREATE STATISTICS s2 ON (array[row(a, b)]), a FROM s", "42P16 expression has pseudo-type record[]"),
+        ],
+    );
+}
+
+/// CVE-2026-18447: no argument of a SQL function, in or out, is "any".
+#[test]
+fn sql_functions_have_no_pseudo_type_arguments() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let refused = "42P13 SQL functions cannot have arguments of type \"any\"";
+    check(
+        &mut s,
+        &[
+            ("CREATE FUNCTION a(OUT x \"any\", OUT y int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION b(x int) RETURNS TABLE(y \"any\", z int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION c(OUT x record, OUT y int) LANGUAGE sql AS 'select row(1), 1'", ""),
+        ],
+    );
+}
+
+/// CVE-2026-116335: commutators and negators return the type of their partner, and a shell is filled in by
+/// the role that made it.
+#[test]
+fn operator_partners_return_one_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f1(int, text) RETURNS bool LANGUAGE sql AS 'select true'");
+    execute(&mut s, "CREATE FUNCTION f2(text, int) RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = f1)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR === (LEFTARG = text, RIGHTARG = int, FUNCTION = f2, COMMUTATOR = ===)",
+            "42P13 commutator operator === does not return the same data type as operator ===",
+        )],
+    );
+    // The partner named first is a shell; its type is checked when it is filled in.
+    execute(&mut s, "CREATE OPERATOR <+> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = <->)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR <-> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)",
+            "42P13 commutator operator <+> does not return the same data type as operator <->",
+        )],
+    );
+    execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u; SET ROLE u");
+    execute(&mut s, "CREATE OPERATOR <*> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = </>); RESET ROLE");
+    check(
+        &mut s,
+        &[("CREATE OPERATOR </> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)", "42501 must be owner of operator </>")],
+    );
+}
+
+/// CVE-2026-120143: a cursor over a transition table ends with its trigger function.
+#[test]
+fn cursors_over_transition_tables_end_with_the_trigger() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(i int)");
+    execute(&mut s, "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'kc'; BEGIN OPEN c FOR SELECT * FROM newt; RETURN NULL; END $$");
+    execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS newt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM kc", "34000 cursor \"kc\" does not exist")]);
+}
+
+/// Release note item 37: a string past PostgreSQL's limit is its error, not an allocation of any size.
+#[test]
+fn built_strings_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))",
+        "SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))",
+        "SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)",
+        "SELECT length(regexp_replace(repeat('a', 20000), 'a', repeat('b', 100000), 'g'))",
+        "SELECT length(format(repeat('%1$s', 20000), repeat('b', 100000)))",
+    ] {
+        let shown = seen(&mut s, sql);
+        assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");
+    }
+}
+
+/// CVE-2026-6467: no extension goes into a temporary schema.
+#[test]
+fn extensions_are_not_installed_in_temporary_schemas() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE tt(i int)");
+    let shown = seen(&mut s, "DO $$ BEGIN EXECUTE format('CREATE EXTENSION citext SCHEMA %I', (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())); END $$");
+    assert!(shown.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{shown}");
+}

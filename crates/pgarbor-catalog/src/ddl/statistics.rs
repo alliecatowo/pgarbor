@@ -233,6 +233,21 @@ impl CatalogTxn<'_> {
                             return Err(virtual_columns());
                         }
                     }
+                    // An anonymous record means nothing outside the session that analyzed it (18.7
+                    // `CheckAttributeType`, CVE-2026-120148).
+                    let mut inner = ty.oid;
+                    loop {
+                        let info = pgarbor_types::registry::type_info(&env, inner)?;
+                        if info.is_pseudo() {
+                            let name = format_type(&env, inner, -1)?;
+                            let message = format!("expression has pseudo-type {name}");
+                            return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, message));
+                        }
+                        if !info.is_array() || info.elem == 0 || info.elem == inner {
+                            break;
+                        }
+                        inner = info.elem;
+                    }
                     // A lone expression may have any type: only its own statistics are collected.
                     if spec.keys.len() > 1 {
                         check_expression_type(&env, *ty)?;

@@ -6,7 +6,8 @@ use crate::ddl_driver::run_ddl;
 use crate::ddl_followup::run_followups;
 use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
-use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence};
+use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, RelKind};
+use pgarbor_catalog::snapshot::CatalogSnapshot;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -50,6 +51,26 @@ pub(crate) fn init_pending_namespace(cx: &mut ExecContext) -> Result<()> {
         ));
     }
     run_ddl(cx, |ddl| ddl.check_creatable_namespace(temp, ""))?;
+
+/// A temporary type shadows a permanent one like a temporary table does, so maintenance code running
+/// another user's functions may not create one either (18.7 `typecmds.c`). The error undoes the
+/// statement that made it.
+pub(crate) fn check_restricted_types(snapshot: &CatalogSnapshot, created: &[ObjectAddress]) -> Result<()> {
+    let temporary = |namespace: Oid| snapshot.namespace(namespace).is_some_and(|n| n.name.starts_with("pg_temp"));
+    for object in created {
+        let what = match object.class {
+            ObjClass::Relation => match snapshot.relation(object.oid) {
+                Some(r) if r.kind == RelKind::CompositeType && temporary(r.namespace) => "temporary table",
+                _ => continue,
+            },
+            ObjClass::Type => match snapshot.type_obj(object.oid) {
+                Some(t) if temporary(t.namespace) => "a type in a temporary schema",
+                _ => continue,
+            },
+            _ => continue,
+        };
+        let message = format!("cannot create {what} within security-restricted operation");
+        return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message));
     Ok(())
 }
 
