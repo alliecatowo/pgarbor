@@ -157,6 +157,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
+        NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => node_scan::build_catalog_bitmap_scan(node, n, b),
         NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
         NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
         NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),

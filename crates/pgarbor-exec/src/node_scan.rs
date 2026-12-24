@@ -1355,6 +1355,26 @@ impl RowSource for VirtualScanSource {
     }
 }
 
+/// The rows of a system catalog that a bitmap of its indexes finds, in the order of a sequential scan.
+pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan::BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    require_virtual_select(b, &n.table)?;
+    // The conditions to recheck say what the bitmap finds.
+    let conditions = n.recheck.iter().chain(&n.filter).cloned().collect();
+    Ok(Box::new(VirtualScanSource {
+        oid: n.table.oid,
+        index: None,
+        width: node.width(),
+        system: Vec::new(),
+        eq_filters: Vec::new(),
+        filter: pgarbor_plan::system_index::all_of(conditions),
+        locked: false,
+        loaded: false,
+        trail: None,
+        buf: VecDeque::new(),
+        counter: 0,
+    }))
+}
+
 /// The rows of a system catalog through one of its indexes.
 fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     require_virtual_select(b, &n.table)?;

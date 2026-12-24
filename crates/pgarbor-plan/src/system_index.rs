@@ -26,6 +26,11 @@ pub(crate) fn scans_by_index(scan: &LogicalScan, table: &TableRef) -> bool {
     !scan.with_rowid && scan.system.is_empty() && is_indexed_catalog(table.oid)
 }
 
+/// The conjunction of `conditions`.
+pub fn all_of(conditions: Vec<pgarbor_sql::ir::BoundExpr>) -> Option<pgarbor_sql::ir::BoundExpr> {
+    crate::simplify::make_and(conditions)
+}
+
 /// The indexes of `table`, of the user's or of a system catalog.
 pub(crate) fn indexes_of(env: &CatalogEnv, table: Oid) -> Vec<&Index> {
     if is_indexed_catalog(table) {

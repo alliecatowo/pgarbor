@@ -655,6 +655,9 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
             return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
         }
         NodeKind::IndexScan(n) => Some(&n.table),
+        NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => {
+            return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
+        }
         NodeKind::BitmapHeapScan(n) => Some(&n.table),
         NodeKind::VirtualScan(n) => return crate::node_scan::lock_virtual_relation(ex, n.table.oid),
         NodeKind::LockRows(n) => {

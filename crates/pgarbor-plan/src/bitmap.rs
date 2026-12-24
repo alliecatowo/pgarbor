@@ -219,7 +219,7 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
 fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &[BoundExpr]) -> Result<Vec<Candidate<'c>>> {
     let env: &'c CatalogEnv = st.ctx.env;
     let mut out = Vec::new();
-    'next: for index in env.snapshot().indexes_of(table.oid) {
+    'next: for index in crate::system_index::indexes_of(env, table.oid) {
         if !index.valid
             || !env.index_covers_snapshot(index)
             || index.stale_citext_fold(env)

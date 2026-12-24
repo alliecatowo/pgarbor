@@ -252,6 +252,19 @@ fn pattern_prefix(op: &str, pattern: &str) -> Option<(String, bool)> {
             }
         },
         "~" => return crate::regex_prefix::regex_prefix(pattern),
+        // Without regard to case only the characters that have none are fixed.
+        "~~*" => loop {
+            match chars.next() {
+                None => break true,
+                Some('%' | '_') => break false,
+                Some('\\') => match chars.next()? {
+                    c if c.is_alphabetic() => break false,
+                    c => prefix.push(c),
+                },
+                Some(c) if c.is_alphabetic() => break false,
+                Some(c) => prefix.push(c),
+            }
+        },
         _ => return None,
     };
     (exact || !prefix.is_empty()).then_some((prefix, exact))
@@ -1925,8 +1938,8 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     Ok(Some(n))
 }
 
-/// The index scan of a system catalog, where one with a condition or in the wanted order is cheapest. A
-/// bitmap heap scan reads in the order of a sequential scan, which answers in its place.
+/// The index or bitmap scan of a system catalog, where one with a condition or in the wanted order is
+/// cheapest.
 fn catalog_index_scan(
     st: &mut PlannerState,
     scan: &LogicalScan,
@@ -1943,16 +1956,21 @@ fn catalog_index_scan(
     let mut all = candidates(st, scan, table, wanted)?;
     let i = match &wanted.pick {
         // The search over paths has chosen.
+        Some(Pick::Bitmap) => {
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
+        }
         Some(Pick::Index(oid, dir)) => all.iter().position(|c| c.idx.oid == *oid && c.dir == *dir).unwrap_or(all.len()),
         Some(_) => return Ok(None),
         None => {
             all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
-            if all.is_empty() {
+            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+            if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
             }
-            let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
             match best_way(st.ctx.env, &st.ctx.options, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) {
                 Some(Way::Index(i)) => i,
+                Some(Way::Bitmap(path)) => return Ok(Some(path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel))),
                 _ => return Ok(None),
             }
         }
