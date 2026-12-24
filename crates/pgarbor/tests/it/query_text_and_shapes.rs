@@ -28,6 +28,23 @@ fn view_definitions_keep_the_written_shape() {
     }
 }
 
+/// A merged column of a FULL join is a COALESCE, so PostgreSQL names the other inputs apart (`s s(id_1)`)
+/// and prints the bare name; the view must re-bind to the same columns it was written with.
+#[test]
+fn a_full_join_merged_column_is_printed_bare_and_the_other_input_is_renamed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    for table in ["l", "r", "s"] {
+        execute(s, &format!("CREATE TABLE {table}(id int)"));
+    }
+    assert_eq!(
+        definition(s, "SELECT u.id FROM l FULL JOIN r USING (id) AS u CROSS JOIN s"),
+        "SELECT id FROM ((l FULL JOIN r USING (id) AS u) CROSS JOIN s s(id_1));",
+    );
+    execute(s, "SELECT * FROM v");
+}
+
 /// The COALESCE an inner FULL join merges is hidden by the outer join's USING, so the printed
 /// expression keeps its inputs; a bare `id` would bind to the outer merged column.
 #[test]
