@@ -431,7 +431,7 @@ fn simple(q: &BoundQuery, exists: bool) -> Option<&BoundSelect> {
 }
 
 /// A `LIMIT` that leaves a row if there is one.
-fn keeps_a_row(limit: &BoundExpr) -> bool {
+pub(crate) fn keeps_a_row(limit: &BoundExpr) -> bool {
     use pgarbor_types::Datum;
     match &limit.kind {
         // `LIMIT 1` is an integer widened to the type a limit has.

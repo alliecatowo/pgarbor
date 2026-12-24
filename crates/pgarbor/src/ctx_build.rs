@@ -84,7 +84,7 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
         let (oid, type_mod) = base_type_and_typmod(env, c.type_id.oid, c.type_id.typmod);
         // The typmod of an anonymous record is internal (`anon_record`); PostgreSQL reports -1.
         let record = matches!(oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
-        let type_mod = if record { -1 } else { type_mod };
+        let (type_mod, record_shape) = if record { (-1, type_mod) } else { (type_mod, -1) };
         let info = env
             .type_info(oid)
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
@@ -95,6 +95,7 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
             type_len: info.len,
             table_oid: c.table_oid,
             column_attnum: c.column_attnum,
+            record_shape,
         });
     }
     Ok(out)

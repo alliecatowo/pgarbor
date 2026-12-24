@@ -1,7 +1,8 @@
 //! The `pg_stat_*` views of tables, indexes and functions, made of the cumulative statistics
 //! (`pgarbor_common::relstats`). System catalogs are not listed: what reads them is not counted.
-//! The `pg_statio_*` views fail closed, as no block reads are counted (lease CAT-39, amendment
-//! pgarbor-catalog-07-statistics-fail-closed).
+//! The `pg_statio_*` views of tables and indexes show the pages the scans of each asked for. TOAST values
+//! are stored with their rows, so their pages are those of the table. The views of sequences fail closed,
+//! as their reads are not counted (lease CAT-39, amendment pgarbor-catalog-07-statistics-fail-closed).
 use pgarbor_common::relstats::{RelStats, TxnStats};
 use pgarbor_common::{Oid, PgError, Result};
 
@@ -27,6 +28,9 @@ enum View {
     XactTables,
     Functions,
     XactFunctions,
+    /// `pg_statio_*_tables` and `pg_statio_*_indexes`.
+    IoTables,
+    IoIndexes,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -74,6 +78,9 @@ impl Counted {
     fn table_rows(&self, ctx: &CatalogCallCtx, stats: &TxnStats, table: &Relation, schema: &str) -> Result<Vec<Row>> {
         let snap = ctx.env.snapshot();
         let indexes = snap.indexes_of(table.oid);
+        if matches!(self.view, View::IoTables | View::IoIndexes) {
+            return self.page_rows(ctx, stats, table, schema);
+        }
         if self.view == View::Indexes {
             let mut rows = Vec::with_capacity(indexes.len());
             for index in indexes {
@@ -135,6 +142,51 @@ impl Counted {
                 .set("total_analyze_time", millis(own.total_analyze_us))
                 .set("total_autoanalyze_time", millis(own.total_autoanalyze_us));
         }
+        Ok(vec![row.finish()?])
+    }
+
+    fn page_rows(&self, ctx: &CatalogCallCtx, stats: &TxnStats, table: &Relation, schema: &str) -> Result<Vec<Row>> {
+        // A partitioned table has no pages.
+        if table.kind == RelKind::PartitionedTable {
+            return Ok(Vec::new());
+        }
+        let indexes = ctx.env.snapshot().indexes_of(table.oid);
+        let read_and_hit = |s: &RelStats| (s.blocks_fetched - s.blocks_hit, s.blocks_hit);
+        let mut rows = Vec::new();
+        let mut total: Option<(i64, i64)> = None;
+        for index in indexes {
+            let (read, hit) = read_and_hit(&counts(stats, ctx, self.view, index.oid)?);
+            let sum = total.get_or_insert((0, 0));
+            *sum = (sum.0 + read, sum.1 + hit);
+            if self.view == View::IoIndexes {
+                let mut row = RowBuilder::new(self.schema()?);
+                row.set("relid", d::oid(table.oid))
+                    .set("indexrelid", d::oid(index.oid))
+                    .set("schemaname", d::name(schema))
+                    .set("relname", d::name(&table.name))
+                    .set("indexrelname", d::name(&index.name))
+                    .set("idx_blks_read", d::int8(read))
+                    .set("idx_blks_hit", d::int8(hit));
+                rows.push(row.finish()?);
+            }
+        }
+        if self.view == View::IoIndexes {
+            return Ok(rows);
+        }
+        let (read, hit) = read_and_hit(&counts(stats, ctx, self.view, table.oid)?);
+        let toast = table.toast.as_ref().map(|_| 0);
+        let mut row = RowBuilder::new(self.schema()?);
+        row.set("relid", d::oid(table.oid))
+            .set("schemaname", d::name(schema))
+            .set("relname", d::name(&table.name))
+            .set("heap_blks_read", d::int8(read))
+            .set("heap_blks_hit", d::int8(hit))
+            .set("idx_blks_read", d::opt_int8(total.map(|t| t.0)))
+            .set("idx_blks_hit", d::opt_int8(total.map(|t| t.1)))
+            .set("toast_blks_read", d::opt_int8(toast))
+            .set("toast_blks_hit", d::opt_int8(toast))
+            .set("tidx_blks_read", d::opt_int8(toast))
+            .set("tidx_blks_hit", d::opt_int8(toast));
         Ok(vec![row.finish()?])
     }
 
@@ -201,84 +253,6 @@ impl VirtualRelation for Counted {
     }
 }
 
-/// Producer for `pg_statio_all_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioAllTables;
-
-impl VirtualRelation for PgStatioAllTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_ALL_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_statio_user_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioUserTables;
-
-impl VirtualRelation for PgStatioUserTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_USER_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_statio_sys_tables`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioSysTables;
-
-impl VirtualRelation for PgStatioSysTables {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_SYS_TABLES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_statio_all_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioAllIndexes;
-
-impl VirtualRelation for PgStatioAllIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_ALL_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_statio_user_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioUserIndexes;
-
-impl VirtualRelation for PgStatioUserIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_USER_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
-/// Producer for `pg_statio_sys_indexes`.
-#[derive(Clone, Copy, Debug)]
-pub struct PgStatioSysIndexes;
-
-impl VirtualRelation for PgStatioSysIndexes {
-    fn oid(&self) -> Oid {
-        relid::PG_STATIO_SYS_INDEXES
-    }
-    fn scan(&self, _ctx: &ScanContext, _req: &ScanRequest) -> Result<Vec<Row>> {
-        Err(PgError::unimplemented("CAT-39", "statistics counter collection"))
-    }
-}
-
 /// Producer for `pg_statio_all_sequences`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatioAllSequences;
@@ -331,12 +305,12 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &Counted { oid: relid::PG_STAT_XACT_SYS_TABLES, view: View::XactTables, schemas: Schemas::System },
     &Counted { oid: relid::PG_STAT_USER_FUNCTIONS, view: View::Functions, schemas: Schemas::All },
     &Counted { oid: relid::PG_STAT_XACT_USER_FUNCTIONS, view: View::XactFunctions, schemas: Schemas::All },
-    &PgStatioAllTables,
-    &PgStatioUserTables,
-    &PgStatioSysTables,
-    &PgStatioAllIndexes,
-    &PgStatioUserIndexes,
-    &PgStatioSysIndexes,
+    &Counted { oid: relid::PG_STATIO_ALL_TABLES, view: View::IoTables, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STATIO_USER_TABLES, view: View::IoTables, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STATIO_SYS_TABLES, view: View::IoTables, schemas: Schemas::System },
+    &Counted { oid: relid::PG_STATIO_ALL_INDEXES, view: View::IoIndexes, schemas: Schemas::All },
+    &Counted { oid: relid::PG_STATIO_USER_INDEXES, view: View::IoIndexes, schemas: Schemas::User },
+    &Counted { oid: relid::PG_STATIO_SYS_INDEXES, view: View::IoIndexes, schemas: Schemas::System },
     &PgStatioAllSequences,
     &PgStatioUserSequences,
     &PgStatioSysSequences,

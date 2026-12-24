@@ -100,6 +100,7 @@ impl Pager {
     fn read_verified(&self, id: PageId) -> Result<Page> {
         let ps = self.page_size as usize;
         let mut buf = vec![0u8; ps];
+        let started = pgarbor_common::time::Instant::now();
         if let Err(e) = self.file.read_exact_at(page_offset(self.page_size, id), &mut buf) {
             return Err(if e.kind() == std::io::ErrorKind::UnexpectedEof {
                 error::invalid_page(id, "page lies beyond end of file")
@@ -108,7 +109,11 @@ impl Pager {
             });
         }
         let page = decode_page(self.page_size, id, &buf)?;
-        pgarbor_common::iocounts::note(|c| (c.reads, c.read_bytes) = (c.reads + 1, c.read_bytes + ps as u64));
+        let ns = started.elapsed().as_nanos() as u64;
+        pgarbor_common::iocounts::note(|c| {
+            (c.reads, c.read_bytes) = (c.reads + 1, c.read_bytes + ps as u64);
+            c.read_ns += ns;
+        });
         self.page_reads.fetch_add(1, Ordering::Relaxed);
         self.bytes_read.fetch_add(ps as u64, Ordering::Relaxed);
         Ok(page)
@@ -199,6 +204,7 @@ impl Pager {
             }
             let count = end - start;
             let offset = page_offset(self.page_size, pages[start].0);
+            let started = pgarbor_common::time::Instant::now();
             let result = if count == 1 {
                 self.file.write_all_at(offset, &pages[start].1)
             } else {
@@ -211,7 +217,8 @@ impl Pager {
             };
             result.map_err(|e| error::write_failed(&self.path, &e))?;
             pgarbor_common::iocounts::note(|c| {
-                (c.writes, c.write_bytes) = (c.writes + count as u64, c.write_bytes + (count * ps) as u64)
+                (c.writes, c.write_bytes) = (c.writes + count as u64, c.write_bytes + (count * ps) as u64);
+                c.write_ns += started.elapsed().as_nanos() as u64;
             });
             self.page_writes.fetch_add(count as u64, Ordering::Relaxed);
             self.bytes_written.fetch_add((count * ps) as u64, Ordering::Relaxed);

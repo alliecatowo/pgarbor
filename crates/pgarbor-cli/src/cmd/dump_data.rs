@@ -102,7 +102,7 @@ pub fn dump_table_data(
                 values.push(literal_for(session, col, value)?);
                 continue;
             }
-            let ty = TypeId { oid: col.type_oid, typmod: col.type_mod };
+            let ty = col.value_type();
             let (encoded, relations, types) = session.encode_text_naming(ty, value).map_err(CliError::from)?;
             for o in omitted {
                 if relations.contains(&o.oid) || types.iter().any(|t| o.types.contains(t)) {
@@ -152,7 +152,7 @@ pub fn literal_for(session: &Session, col: &ColumnInfo, value: &Datum) -> Result
     if matches!(value, Datum::Null) {
         return Ok("NULL".to_owned());
     }
-    let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text)
+    let encoded = session.encode_value(col.value_type(), value, FormatCode::Text)
         .map_err(CliError::from)?;
     literal_from_bytes(col.type_oid, encoded)
 }

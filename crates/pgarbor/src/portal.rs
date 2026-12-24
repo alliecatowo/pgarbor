@@ -230,7 +230,7 @@ pub(crate) fn encode_row_with(
     }
     let mut out: EncodedRow = Vec::with_capacity(row.len());
     for ((col, value), format) in columns.iter().zip(row.iter()).zip(formats.iter()) {
-        let ty = TypeId { oid: col.type_oid, typmod: col.type_mod };
+        let ty = col.value_type();
         out.push(encode_datum(ctx, ty, value, *format)?);
     }
     Ok(out)
@@ -886,6 +886,7 @@ mod tests {
                 type_len: 4,
                 table_oid: 0,
                 column_attnum: 0,
+                record_shape: -1,
             },
             ColumnInfo {
                 name: "b".to_string(),
@@ -894,6 +895,7 @@ mod tests {
                 type_len: 4,
                 table_oid: 0,
                 column_attnum: 0,
+                record_shape: -1,
             },
         ];
         let formats = [FormatCode::Binary, FormatCode::Text];
