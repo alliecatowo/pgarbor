@@ -295,7 +295,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::Aggregate(a) => match a.strategy {
             AggStrategy::Plain => "Aggregate".to_string(),
             // The empty set takes no hash table.
-            AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "MixedAggregate".to_string(),
+            AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
             // Grouping without aggregates is a node of its own (PG `Group`).
             AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
@@ -785,30 +785,42 @@ fn merge_cond_text(st: &PlannerState<'_>, m: &MergeJoinNode, sc: Scope<'_>) -> R
 /// `Hash Key` when hashed, `Group Key` otherwise; the empty set prints `()`.
 fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode, sc: Scope<'_>) -> Result<()> {
     if let Some(sets) = &a.grouping_sets {
-        let key = match a.strategy {
-            AggStrategy::Hashed => "Hash Key",
-            _ => "Group Key",
-        };
-        for set in sets {
-            if set.is_empty() {
-                // It is no hash table: it comes after them.
-                if a.strategy != AggStrategy::Hashed {
-                    props.push(prop_text(key, "()".to_string()));
-                }
-                continue;
-            }
-            let mut items: Vec<String> = Vec::with_capacity(set.len());
+        let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
+            let mut items = Vec::with_capacity(set.len());
             for idx in set {
-                let e = match a.group_keys.get(*idx) {
-                    Some(e) => e,
-                    None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "grouping set refers to a missing key")),
-                };
+                let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
                 items.push(render_one(st, e, sc)?);
             }
-            props.push(prop_list(key, items));
+            Ok(items)
+        };
+        let mut rest = sets.as_slice();
+        let mut first_sorted = true;
+        for rollup in &a.rollups {
+            let (here, after) = rest.split_at(rollup.sets.min(rest.len()));
+            rest = after;
+            let mut indent = "";
+            if !rollup.hashed && !std::mem::replace(&mut first_sorted, false) && !rollup.keys.is_empty() {
+                let mut items = Vec::with_capacity(rollup.keys.len());
+                // The node's keys are the ones that can be printed: they read its input.
+                for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
+                    let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
+                    items.push(sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?);
+                }
+                props.push(prop_list("Sort Key", items));
+                indent = "  ";
+            }
+            let name = format!("{indent}{}", if rollup.hashed { "Hash Key" } else { "Group Key" });
+            for set in here {
+                if set.is_empty() {
+                    props.push(prop_text(&name, "()".to_string()));
+                } else {
+                    props.push(prop_list(&name, render(st, set)?));
+                }
+            }
         }
-        if a.strategy == AggStrategy::Hashed {
-            for _ in sets.iter().filter(|set| set.is_empty()) {
+        // Without keys all sets are empty.
+        if a.rollups.is_empty() {
+            for _ in sets {
                 props.push(prop_text("Group Key", "()".to_string()));
             }
         }
@@ -1955,6 +1967,7 @@ mod tests {
             group_keys: Vec::new(),
             aggs: Vec::new(),
             grouping_sets: None,
+            rollups: Vec::new(),
             expected_groups: vec![1.0],
             having: None,
         };

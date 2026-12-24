@@ -1089,6 +1089,21 @@ pub struct AggregateNode {
     pub expected_groups: Vec<f64>,
     pub having: Option<BoundExpr>,
     pub split: AggSplit,
+    /// With grouping sets over keys: how `grouping_sets` is computed, in runs of consecutive sets.
+    pub rollups: Vec<Rollup>,
+}
+
+/// A run of grouping sets computed in one way. `Hashed` if any is hashed, else `Sorted`, is the strategy of the node.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rollup {
+    /// One set, in a hash table. Otherwise the sets, each a prefix of the one before, are found in rows in the order of
+    /// `keys`: the input's for the first such rollup, sorted again for each further one.
+    pub hashed: bool,
+    /// How many of `grouping_sets` belong to it.
+    pub sets: usize,
+    /// The keys of its longest set, in the order of the members.
+    pub keys: Vec<SortKeySpec>,
 }
 
 /// A window function call.

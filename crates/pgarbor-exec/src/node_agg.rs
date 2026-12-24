@@ -454,6 +454,9 @@ struct SetTable {
 /// The aggregation operator (module docs).
 struct AggregateOp {
     input: Box<dyn RowSource>,
+    /// With grouping sets over keys: how they are computed, and the rows that are still to be returned.
+    rollups: Vec<pgarbor_plan::plan::Rollup>,
+    queue: std::collections::VecDeque<Row>,
     /// Streaming mode: `Sorted` strategy with keys and no grouping sets.
     sorted_mode: bool,
     keys: Vec<BoundExpr>,
@@ -535,7 +538,12 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     }
     let memory = if b.stats.is_some() && matches!(n.strategy, AggStrategy::Hashed) {
         let mut hashed = Vec::with_capacity(sets.len());
-        for (i, set) in sets.iter().enumerate().filter(|(_, s)| !s.members.is_empty()) {
+        let in_table: Vec<bool> = if n.rollups.is_empty() {
+            vec![true; sets.len()]
+        } else {
+            n.rollups.iter().flat_map(|r| std::iter::repeat_n(r.hashed, r.sets)).collect()
+        };
+        for (i, set) in sets.iter().enumerate().filter(|(i, s)| !s.members.is_empty() && in_table.get(*i) == Some(&true)) {
             hashed.push((set.members.len(), n.expected_groups.get(i).copied().unwrap_or(1.0)));
         }
         let aggs: Vec<AggCall> = calls.iter().map(|c| c.call.clone()).collect();
@@ -557,6 +565,8 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
         input,
+        rollups: n.rollups.clone(),
+        queue: Default::default(),
         sorted_mode,
         keys: n.group_keys.clone(),
         key_types: n.group_keys.iter().map(|k| (k.ty, k.collation)).collect(),
@@ -1083,7 +1093,9 @@ impl RowSource for AggregateOp {
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if self.sorted_mode {
+        if !self.rollups.is_empty() {
+            self.next_rollup(ex)
+        } else if self.sorted_mode {
             self.next_sorted(ex)
         } else {
             self.next_hashed(ex)
@@ -1100,6 +1112,7 @@ impl RowSource for AggregateOp {
             table.index.clear();
             table.groups.clear();
         }
+        self.queue.clear();
         self.emit_set = 0;
         self.emit_idx = 0;
         self.input_done = false;
@@ -1115,6 +1128,9 @@ impl RowSource for AggregateOp {
         ScanCounters { hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
+
+#[path = "node_agg_rollup.rs"]
+mod rollup;
 
 #[cfg(test)]
 mod tests {
