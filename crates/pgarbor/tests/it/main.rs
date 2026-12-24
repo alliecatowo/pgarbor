@@ -5,6 +5,7 @@ mod support;
 
 mod after_trigger_role;
 mod epq_sublinks;
+mod review_187;
 mod old_opclass_keys;
 mod with_statement_rules;
 mod brin_opclasses;
