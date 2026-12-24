@@ -90,7 +90,14 @@ fn run_startup(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSetting
         }
     };
     match sql_script::split_script(&text) {
-        Ok(items) => process_items(ctx, session, settings, branch, items),
+        Ok(items) => {
+            // A startup file is a file like any other: a failed `\c` ends it, not the shell.
+            settings.include_depth += 1;
+            let quit = process_items(ctx, session, settings, branch, items);
+            settings.include_depth -= 1;
+            settings.connect_failed = false;
+            quit
+        }
         Err(e) => {
             e.render(ctx);
             Ok(false)
@@ -154,7 +161,8 @@ fn run_command(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str) -
             return e.exit;
         }
     }
-    if ctx.failed { Exit::FAILURE } else { Exit::OK }
+    // As in psql, `-c` exits 1 when its command fails, also when a `\c` in an included file did.
+    if ctx.failed || settings.connect_failed { Exit::FAILURE } else { Exit::OK }
 }
 
 /// psql's `ON_ERROR_STOP`: off unless set to something other than a false value.
@@ -171,6 +179,8 @@ pub(crate) enum Flow {
     Quit,
     /// An error with `ON_ERROR_STOP` set.
     Stop,
+    /// A `\c` in the script could not connect: psql ends the script there, whatever `ON_ERROR_STOP` says.
+    Abort,
 }
 
 /// Runs a script (a file, `\i` or piped input) line by line as psql reads it. `file` names the
@@ -189,7 +199,12 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
             None => "psql: ".to_owned(),
         };
         let _ = writeln!(ctx.err, "{at}error: reached EOF without finding closing \\endif(s)");
-        return Ok(if stops_on_error(settings) { Flow::Stop } else { Flow::Done });
+        // A script that a failed `\c` ended keeps that ending: it stopped before its `\endif`.
+        return Ok(match flow {
+            Flow::Abort => Flow::Abort,
+            _ if stops_on_error(settings) => Flow::Stop,
+            _ => Flow::Done,
+        });
     }
     Ok(flow)
 }
@@ -237,6 +252,9 @@ fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
                     Err(e) => { e.render(ctx); ctx.failed = true; }
                 },
             }
+            if settings.connect_failed {
+                break 'script Flow::Abort;
+            }
             if ctx.failed && stops_on_error(settings) {
                 break 'script Flow::Stop;
             }
@@ -258,7 +276,18 @@ fn run_script(ctx: &mut Ctx, session: &mut Session, text: &str, branch: &str, sc
         Ok(flow) => flow,
         Err(e) => { e.render(ctx); return e.exit; }
     };
-    if flow == Flow::Stop { Exit(3) } else { Exit::OK }
+    script_exit(flow, &settings)
+}
+
+/// The status of a script that ended as `flow` says: 3 when `ON_ERROR_STOP` ended it, and 2 when a
+/// failed `\c` did (psql's bad-connection status), with 3 instead when `ON_ERROR_STOP` is set.
+pub(crate) fn script_exit(flow: Flow, settings: &ShellSettings) -> Exit {
+    match flow {
+        Flow::Stop => Exit(3),
+        Flow::Abort if stops_on_error(settings) => Exit(3),
+        Flow::Abort => Exit(2),
+        Flow::Done | Flow::Quit => Exit::OK,
+    }
 }
 
 /// Runs a statement typed at a prompt: Ctrl-C cancels it, as in psql, and the shell goes on.
@@ -308,6 +337,11 @@ pub(crate) fn timing_line(ms: f64) -> String {
 
 /// Runs one statement and prints what it returned.
 fn run_statement(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item: &ScriptItem, query: &str) -> CliResult<()> {
+    if settings.disconnected {
+        writeln!(ctx.err, "{}", shell_meta::NOT_CONNECTED).map_err(CliError::from)?;
+        ctx.failed = true;
+        return Ok(());
+    }
     let start = Instant::now();
     let copy = crate::copy_io::install(session, item);
     let text = shell_meta::interpolate(query, &settings.variables);
@@ -342,7 +376,11 @@ fn interactive_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch
     let mut line = String::new();
     loop {
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser);
+        let prompt = if settings.disconnected {
+            DISCONNECTED_PROMPT.to_owned()
+        } else {
+            prompt(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser)
+        };
         write!(ctx.err, "{prompt}").map_err(CliError::from)?;
         ctx.err.flush().map_err(CliError::from)?;
         line.clear();
@@ -388,7 +426,11 @@ fn edit_loop(ctx: &mut Ctx, session: &mut Session, database: &str, branch: &str,
             helper.update(names.clone(), splitter.state(), entry.clone());
         }
         let superuser = session.setting("is_superuser").map(|s| s != "off").unwrap_or(true);
-        let prompt = prompt_styled(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser, ctx.color_out);
+        let prompt = if settings.disconnected {
+            DISCONNECTED_PROMPT.to_owned()
+        } else {
+            prompt_styled(splitter.state(), database, &session.branch_name(), session.txn_status(), superuser, ctx.color_out)
+        };
         let mut line: String = match editor.readline(prompt.as_str()) {
             Ok(line) => line,
             Err(ReadlineError::Interrupted) => {
@@ -464,9 +506,20 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
             }
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
+        // Not a `\q`: the caller sees the flag and ends its script with the status of the failure.
+        if settings.connect_failed {
+            // At a prompt the failed script has ended, and what was typed after it goes on.
+            if !settings.interactive || settings.reads_a_file() {
+                break;
+            }
+            settings.connect_failed = false;
+        }
     }
     Ok(false)
 }
+
+/// psql's default prompt without a connection.
+const DISCONNECTED_PROMPT: &str = "!?> ";
 
 fn prompt(state: SplitState, database: &str, branch: &str, txn_status: TxnStatus, superuser: bool) -> String {
     prompt_styled(state, database, branch, txn_status, superuser, false)

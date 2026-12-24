@@ -47,6 +47,10 @@ pub struct ShellSettings {
     pub conditionals: Vec<Conditional>,
     /// Output format set by `\pset format` or `\csv`; `None` keeps the format the caller chose.
     pub format: Option<FormatArg>,
+    /// Set when `\c` could not connect in a script: the script ends (psql's non-interactive rule).
+    pub connect_failed: bool,
+    /// Set when that script was run from a prompt: the session stays, without a connection.
+    pub disconnected: bool,
     /// The most recent statement text (`\e`, `\save`, `\watch` use it).
     pub last_sql: Option<String>,
     /// The result of the most recent statement, for `\export`.
@@ -68,6 +72,23 @@ impl ShellSettings {
     pub fn skipping(&self) -> bool {
         self.conditionals.iter().any(|block| !block.active)
     }
+
+    /// True while the commands come from a file or a saved query, not from the prompt or `-c`.
+    pub fn reads_a_file(&self) -> bool {
+        self.include_depth > 0 || !self.running_saved.is_empty()
+    }
+}
+
+/// What psql prints for a statement or command that needs a connection it does not have.
+pub(crate) const NOT_CONNECTED: &str = "You are currently not connected to a database.";
+
+/// The commands that look at the database, and so need a connection.
+fn reads_the_database(command: &str) -> bool {
+    matches!(
+        command,
+        "conninfo" | "du" | "dg" | "dx" | "dT" | "dD" | "dm" | "dE" | "df" | "sf" | "sv" | "ef" | "copy"
+            | "branch" | "l" | "dn" | "dt" | "di" | "dv" | "ds" | "d"
+    )
 }
 
 /// Deepest `\i` nesting before the command refuses (a script that includes itself).
@@ -98,6 +119,13 @@ pub fn run_meta(
     // The `+` modifier (extra columns) is only implemented for `\du` and `\dg`; elsewhere it is refused.
     if plus && !matches!(command.as_str(), "du" | "dg") {
         return Err(CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("\\{command}+"))));
+    }
+    if settings.disconnected && reads_the_database(&command) {
+        // psql's words: its definition commands fail inside libpq, the others check first.
+        let message = if matches!(command.as_str(), "sf" | "sv" | "ef") { "ERROR:  (not available)" } else { NOT_CONNECTED };
+        write_diagnostic(ctx, message);
+        ctx.failed = true;
+        return Ok(MetaOutcome::Continue);
     }
     match command.as_str() {
         "q" | "quit" => Ok(MetaOutcome::Quit),
@@ -174,7 +202,7 @@ pub fn run_meta(
             sql_help(ctx, arg);
             Ok(MetaOutcome::Continue)
         }
-        "c" => switch_branch(ctx, session, arg),
+        "c" => switch_branch(ctx, session, settings, arg),
         "!" => {
             run_shell_command(ctx, arg);
             Ok(MetaOutcome::Continue)
@@ -517,9 +545,15 @@ fn change_directory(ctx: &mut Ctx, target: &str) {
 }
 
 /// `\c BRANCH` (`\c` alone reconnects to the current branch): the session moves to another branch
-/// of this file, and the old session is closed. A branch that cannot be opened is reported and the
-/// shell keeps the current session.
-fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<MetaOutcome, CliError> {
+/// of this file, and the old session is closed. A branch that cannot be opened is reported: typed at
+/// a prompt it leaves the current session, and in a script it ends the script.
+fn switch_branch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, target: &str) -> Result<MetaOutcome, CliError> {
+    // psql takes what it needs to connect from the connection it has; after losing it, none works.
+    if settings.disconnected {
+        write_diagnostic(ctx, "No database connection exists to re-use parameters from");
+        ctx.failed = true;
+        return Ok(MetaOutcome::Continue);
+    }
     let target = if target.is_empty() { session.branch_name() } else { unquote_argument(target).to_owned() };
     let options = pgarbor::SessionOptions {
         user: session.user_name().to_owned(),
@@ -533,7 +567,22 @@ fn switch_branch(ctx: &mut Ctx, session: &mut Session, target: &str) -> Result<M
             previous.close();
             ctx.out_line(&format!("You are now connected to branch \"{target}\"."));
         }
-        Err(error) => CliError::from(error).render(ctx),
+        Err(error) => {
+            CliError::from(error).render(ctx);
+            // As in psql: a script ends when `\c` cannot connect, and nothing after it runs on the old
+            // connection. A `\c` typed at a prompt keeps the connection it has.
+            if !settings.interactive || settings.reads_a_file() {
+                ctx.failed = true;
+                settings.connect_failed = true;
+                if settings.interactive {
+                    // The session stays at its prompt with no connection, so its transaction ends.
+                    if session.txn_status() != pgarbor::TxnStatus::Idle {
+                        session.simple_query_raw("rollback");
+                    }
+                    settings.disconnected = true;
+                }
+            }
+        }
     }
     Ok(MetaOutcome::Continue)
 }
