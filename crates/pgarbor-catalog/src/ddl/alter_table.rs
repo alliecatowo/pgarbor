@@ -1126,6 +1126,13 @@ impl<'a> CatalogTxn<'a> {
         // Even a change that keeps the stored bytes counts, as in PostgreSQL.
         self.refuse_row_type_use(&rel)?;
         if rel.kind != RelKind::CompositeType && needs_rewrite && rel.kind.has_storage() {
+            // The new TOAST relations take the names that follow the table's OID (PG `finish_heap_swap`).
+            self.update_relation(table, |r| {
+                if let Some(toast) = &mut r.toast {
+                    (toast.name, toast.index_name) = (None, None);
+                }
+                Ok(())
+            })?;
             self.follow_up(FollowUp::RewriteTable { table });
         }
         Ok(())

@@ -79,9 +79,11 @@ pub fn run_ddl<T>(
     let env = cx.se.env.clone();
     let turn = cx.txn.txn_id().wrapping_add(u64::from(version.cid));
     let tablespaces = crate::tablespace::settings(cx.se.guc, turn);
+    let system_table_mods = cx.se.guc.get("allow_system_table_mods").as_deref() == Some("on");
     let (value, res) = {
         let mut store = ExecCatalogStore::new(&mut *cx.txn);
         let mut ddl = CatalogTxn::begin(&mut store, &env)?.written_by(version).with_tablespace_settings(tablespaces);
+        ddl = ddl.allowing_system_table_mods(system_table_mods);
         let value = match f(&mut ddl) {
             Ok(v) => v,
             Err(e) => {

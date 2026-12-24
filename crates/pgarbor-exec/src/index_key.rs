@@ -808,6 +808,7 @@ mod tests {
             without_overlaps: false,
             checks: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            key_options: Vec::new(),
             returned: Vec::new(),
             support: vec![None],
             options: Vec::new(),

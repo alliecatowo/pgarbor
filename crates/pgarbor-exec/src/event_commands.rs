@@ -474,6 +474,9 @@ fn extensibility(
         E::CreateTsDictionary { .. } | E::AlterTsDictionaryOptions { .. } | E::AlterTsDictionary { .. } => {
             made(ObjClass::TsDictionary)
         }
+        E::CreateTsSupport { template, .. } | E::AlterTsSupport { template, .. } => {
+            made(if *template { ObjClass::TsTemplate } else { ObjClass::TsParser })
+        }
         E::CreateOperator { .. } => {
             // The commutator and negator it names may be created as shells.
             let snap = after.snapshot();

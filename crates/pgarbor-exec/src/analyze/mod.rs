@@ -787,6 +787,19 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
         }
     }
+    if let Some(stats) = cx.txn.stats() {
+        let elapsed = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let (live, dead) = (rows.round() as i64, i64::try_from(dead_rows).unwrap_or(i64::MAX));
+        if v.vacuum && v.process_main && !partitioned {
+            stats.vacuumed(oid, live, dead, elapsed);
+        }
+        if let Some(toast) = rel.toast.as_ref().filter(|_| v.vacuum && v.process_toast && !v.full) {
+            stats.vacuum_counted(toast.table, elapsed);
+        }
+        if v.analyze {
+            stats.analyzed(oid, live, dead, elapsed);
+        }
+    }
     Ok(())
 }
 
@@ -883,7 +896,7 @@ fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
 /// What VACUUM records for the TOAST table of `owner`: `pages` of it and of its index, for `chunks` rows.
 /// The index is counted only when entries of `dead` chunks were removed from it.
 fn toast_stats(snap: &CatalogSnapshot, owner: Oid, pages: (u32, u32), chunks: u64, dead: bool) -> Option<RelationStats> {
-    let toast = snap.relation(owner)?.toast?;
+    let toast = snap.relation(owner)?.toast.clone()?;
     let count = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
     let mut stats = snap.relation_stats(toast.table).map_or_else(|| RelationStats::new(toast.table), |s| (**s).clone());
     stats.pages = count(pages.0);
@@ -972,7 +985,7 @@ fn collect(
         if let Some(space) = own.space.take().filter(|_| v.vacuum) {
             if v.full && v.process_main {
                 // The new TOAST table has not been counted.
-                toast = snap.relation(oid).and_then(|r| r.toast).map(|t| RelationStats::new(t.table));
+                toast = snap.relation(oid).and_then(|r| r.toast.as_ref()).map(|t| RelationStats::new(t.table));
                 own.pages = space.compact_pages;
                 dead_rows = 0;
                 // The new heap has no visibility map yet.

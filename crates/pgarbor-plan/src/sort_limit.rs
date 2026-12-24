@@ -41,7 +41,7 @@
 use std::collections::HashMap;
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, BoundSelect, DistinctSpec, SortKey};
+use pgarbor_sql::ir::{ExprKind, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, SortKey};
 use pgarbor_types::{Datum, TypeId};
 
 use crate::context::PlannerState;
@@ -83,11 +83,22 @@ struct Postponed {
 /// expanded after the sort, and so after DISTINCT ON has picked its rows. The projection below
 /// then holds the input columns and the keys only.
 fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
-    let DistinctSpec::On(on) = &sel.distinct else { return (projected, None) };
+    // PG `make_sort_input_target`: with no set among the keys, the sets are expanded after the sort, which
+    // keeps the rows of one input row together and in order. `DISTINCT` reads them all first.
+    let on: &[usize] = match &sel.distinct {
+        DistinctSpec::None => &[],
+        DistinctSpec::On(on) => on,
+        DistinctSpec::All => return (projected, None),
+    };
     let LogicalNode::Project(p) = &projected.node else { return (projected, None) };
     let is_plain_key = |&i: &usize| p.exprs.get(i).is_some_and(|e| !e.contains_srf());
+    // Sets that the input has made already, as grouping keys, are columns of it by now.
+    let makes_sets = p.exprs.iter().any(|e| e.contains_srf() && !p.input.vars.contains(e));
+    let constant = |i: usize| p.exprs.get(i).is_some_and(|e| matches!(e.kind, ExprKind::Const(_)));
     if !p.has_srf
+        || !makes_sets
         || q.order_by.is_empty()
+        || q.order_by.iter().all(|k| constant(k.target_idx))
         || !q.order_by.iter().map(|k| &k.target_idx).chain(on).all(is_plain_key)
     {
         return (projected, None);
@@ -108,7 +119,10 @@ fn postpone_srfs(projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (
         slot
     };
     let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
-    let distinct = DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect());
+    let distinct = match &sel.distinct {
+        DistinctSpec::On(_) => DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect()),
+        other => other.clone(),
+    };
     let out: Vec<_> = lower
         .iter()
         .zip(lower_out)
@@ -187,7 +201,7 @@ pub fn build_sort_limit_distinct(st: &mut PlannerState, projected: LogicalPlan, 
         // Already sorted below `LockRows`.
         _ if sel.is_some_and(|s| sorts_below_lock(s, q)) => {}
         _ => {
-            let keys = sort_key_specs(&q.order_by, &cur.vars)?;
+            let keys = sort_key_specs(q_order, &cur.vars)?;
             if !keys.is_empty() {
                 cur = wrap_sort(cur, keys);
             }
@@ -468,6 +482,15 @@ fn top_n_for(with_ties: bool, count: Option<&BoundExpr>, offset: Option<&BoundEx
     count.checked_add(offset)
 }
 
+/// Whether the rows of `node` are a window's, in its order.
+fn over_window(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::WindowAgg(_) => true,
+        NodeKind::Project(p) => over_window(&p.input),
+        _ => false,
+    }
+}
+
 /// Build a `Sort` physical node over `child` (keeps the child's output slots and bind-time vars).
 fn sort_node(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>, limit: Option<u64>, level: u32) -> PlanNode {
     let out = child.out.clone();
@@ -476,7 +499,13 @@ fn sort_node(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>, limit: 
     let size = SortSize { rows: input.rows, width: f64::from(input.width), kept: limit.map(|n| n as f64), memory: st.ctx.options.work_mem };
     let cost = Cost { startup: input.startup_cost, total: input.total_cost }.sorted(size);
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..input };
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit })), out);
+    // PG `create_ordered_paths` over a window: what the window's order already sorts is not sorted again.
+    let presorted = if st.ctx.options.enable_incremental_sort && over_window(&child) {
+        crate::window::sorted_prefix(&child.ordering, &keys).unwrap_or(0)
+    } else {
+        0
+    };
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, presorted, keys: keys.clone(), limit })), out);
     node.vars = vars;
     node.est = est;
     node.ordering = keys;

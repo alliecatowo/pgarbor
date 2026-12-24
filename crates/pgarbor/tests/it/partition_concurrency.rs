@@ -292,6 +292,28 @@ fn a_prepared_statement_holds_locks_on_its_tables_until_the_transaction_ends() {
     assert_eq!(run(&mut session(&db), locks), texts(&[]));
 }
 
+/// READ COMMITTED: a joined UPDATE and DELETE test the latest version of a row another transaction
+/// changed, with the rows it was joined to (values from PostgreSQL 18.6).
+#[test]
+fn a_joined_update_and_delete_recheck_the_changed_row() {
+    let db = database(
+        "CREATE TABLE a (id int PRIMARY KEY, v int); CREATE TABLE j (id int, w int, unused text); \
+         INSERT INTO a VALUES (1, 1), (2, 2), (3, 3); INSERT INTO j VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')",
+    );
+    let mut writer = session(&db);
+    run(&mut writer, "BEGIN; UPDATE a SET v = 100 WHERE id = 1; UPDATE a SET v = 200 WHERE id = 2; DELETE FROM a WHERE id = 3")
+        .expect("writer");
+    let update = start(&db, "UPDATE a SET v = v + j.w FROM j WHERE a.id = j.id AND a.v < 150 RETURNING a.id, a.v, j.w");
+    until_blocked(&mut session(&db));
+    run(&mut writer, "COMMIT").expect("commit");
+    assert_eq!(update.join().expect("thread"), texts(&["Int4(1)|Int4(110)|Int4(10)"]));
+    run(&mut writer, "BEGIN; UPDATE a SET v = v + 1").expect("writer");
+    let delete = start(&db, "DELETE FROM a USING j WHERE a.id = j.id AND a.v < 150 RETURNING a.id, a.v, j.w");
+    until_blocked(&mut session(&db));
+    run(&mut writer, "COMMIT").expect("commit");
+    assert_eq!(delete.join().expect("thread"), texts(&["Int4(1)|Int4(111)|Int4(10)"]));
+}
+
 /// PostgreSQL 18.6 updates the `pg_inherits` row to mark it, so it gets a new `xmin`.
 #[test]
 fn a_pending_detach_writes_the_inherits_row_anew() {

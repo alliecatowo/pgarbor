@@ -451,7 +451,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 collation: key.collation,
                 stat_target: key.stat_target,
                 acl: Datum::Null,
-                options: Datum::Null,
+                options: if key.opclass_options.is_empty() { Datum::Null } else { d::text_array(&key.option_texts()) },
                 fdw_options: Datum::Null,
             },
         )?);
@@ -486,7 +486,8 @@ fn push_system_index_rows(ctx: &ScanContext, schema: &'static SystemRel, sr: &Sy
                 dropped: false,
                 is_local: true,
                 inh_count: 0,
-                collation: info.collation,
+                // Catalog columns are all in the "C" collation (genbki), and so are their indexes.
+                collation: if info.collation == 0 { 0 } else { 950 },
                 stat_target: None,
                 acl: Datum::Null,
                 options: Datum::Null,

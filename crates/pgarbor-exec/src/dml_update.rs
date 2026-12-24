@@ -58,6 +58,9 @@ pub struct EpqPolicy {
     /// Instead of `quals` for a target whose rows are read from several tables: the conditions on the rows
     /// of each, by table. A table that is not listed is one EPQ does not support.
     pub members: Vec<(pgarbor_common::Oid, MemberQuals)>,
+    /// For a target that is joined, which `quals` and `members` do not describe: the plan below, to run
+    /// again with the latest version of the target row.
+    pub join: Option<std::rc::Rc<crate::recheck::Recheck>>,
 }
 
 /// The conditions of a scan of one inheritance member (or of the target itself, among its members).
@@ -134,6 +137,12 @@ pub fn update_one(
                 if policy.member(td.oid).is_some() {
                     let again = crate::dml_inherit::changed_input(ex, td, td, policy, &latest, input, rowid, mode)?;
                     let Some(rebuilt) = again else { return Ok(None) };
+                    return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
+                }
+                if let (None, Some(join)) = (&policy.quals, &policy.join) {
+                    rowstore::mark_locked(ex, td.oid, rowid, mode)?;
+                    let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
+                    let Some(rebuilt) = join.run(ex, &rebuilt)? else { return Ok(None) };
                     return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 }
                 let quals = match &policy.quals {
@@ -318,6 +327,11 @@ fn update_in_place(
             .with_detail("The result tuple would appear in a different partition than the original tuple."));
     }
     let written = assigned.and_then(|cols| written_columns(ex.cx, td, cols));
+    // A part of this statement that its expressions ran (a WITH query read by SET) wrote the row in the meantime:
+    // it is left as that wrote it (PG `TM_SelfModified` by the statement's own command).
+    if crate::modify::written_by_statement(ex, td.oid, rowid, change)? {
+        return Ok(None);
+    }
     store_update(ex, td, rowid, old_row, new_row, written.as_deref(), updated, computed, change).map(Some)
 }
 
@@ -357,6 +371,7 @@ pub(crate) fn store_update(
     rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(), computed)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
+    crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
     constraints::check_rls_wco(ex, td, &new_row, WcoKind::ViewCheck)?;
     Ok(new_row)

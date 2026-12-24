@@ -52,6 +52,8 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub locks_rows: bool,
     /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
     rewinds: bool,
+    /// Set in a participant of a parallel plan: which scans it shares.
+    pub(crate) participant: Option<crate::node_gather::Participant>,
     /// Operators built so far that change a table.
     pub(crate) changes: usize,
 }
@@ -59,7 +61,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, rewinds: false, participant: None, changes: 0 }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -178,6 +180,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::SetOp(n) => node_setops::build_setop(node, n, b),
         NodeKind::Append(n) => node_basic::build_append(node, n, b),
         NodeKind::Materialize(n) => node_basic::build_materialize(node, n, b),
+        NodeKind::Gather(n) => crate::node_gather::build_gather(node, n, b),
         NodeKind::Memoize(n) => node_memoize::build_memoize(node, n, b),
         NodeKind::LockRows(n) => {
             b.locks_rows = true;
@@ -260,6 +263,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         let root = b.child(&plan.root)?;
         let mut rt = Runtime::default();
         for def in &plan.subplans {
+            rt.subplan_actuals.push(b.counter);
             let op = b.child(&def.plan)?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,

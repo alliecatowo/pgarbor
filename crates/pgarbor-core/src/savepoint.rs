@@ -126,6 +126,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -160,6 +161,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
@@ -201,6 +203,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -229,6 +232,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);

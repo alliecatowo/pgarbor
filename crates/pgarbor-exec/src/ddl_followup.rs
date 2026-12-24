@@ -290,6 +290,16 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::DropRelationData { relation } => {
             rowstore::delete_relation_data(ex, *relation)?;
         }
+        FollowUp::DropStats { function, oid } => {
+            let (_, subxact) = ex.txn().writer_id();
+            if let Some(stats) = ex.txn().stats() {
+                stats.dropped(subxact, *function, *oid);
+                // Its counts in this transaction read zero until the drop is rolled back (PG `pgstat_drop_relation`).
+                if !*function {
+                    stats.truncated(subxact, *oid);
+                }
+            }
+        }
         FollowUp::CreateSequenceState { sequence } => {
             let params = sequence_params(ex.se(), *sequence)?;
             ex.txn().seq_create(*sequence, &params)?;

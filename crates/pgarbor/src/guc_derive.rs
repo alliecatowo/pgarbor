@@ -92,6 +92,7 @@ pub fn wait_limits(g: &GucTable, statement_start: Instant) -> Result<WaitLimits>
 /// Planner enable flags from the `enable_*` GUCs; the remaining planner options keep their defaults.
 pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
     Ok(PlanOptions {
+        parallel: pgarbor_plan::parallel::ParallelOptions::from_settings(|name| g.show(name).ok()),
         enable_seqscan: bool_setting(g, "enable_seqscan")?,
         enable_indexscan: bool_setting(g, "enable_indexscan")?,
         enable_self_join_elimination: bool_setting(g, "enable_self_join_elimination")?,

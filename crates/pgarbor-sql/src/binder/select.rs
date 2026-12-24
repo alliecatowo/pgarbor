@@ -838,7 +838,7 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
                     let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{clause} cannot be applied to {what}"));
                     diag::with_position(e, b.pos_span(id.span))
                 };
-                match s.range_table.iter().position(|entry| entry.alias == name) {
+                match s.range_table.iter().position(|entry| entry.visible && entry.alias == name) {
                     Some(idx) => {
                         match &s.range_table[idx].kind {
                             RangeKind::Function { funcs, .. } => {

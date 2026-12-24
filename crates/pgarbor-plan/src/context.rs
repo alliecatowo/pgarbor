@@ -27,6 +27,7 @@ pub struct PlanOptions {
     pub enable_mergejoin: bool,
     pub enable_nestloop: bool,
     pub enable_hashagg: bool,
+    pub enable_incremental_sort: bool,
     pub enable_sort: bool,
     pub enable_material: bool,
     pub enable_memoize: bool,
@@ -34,6 +35,7 @@ pub struct PlanOptions {
     pub enable_partitionwise_join: bool,
     pub enable_partitionwise_aggregate: bool,
     pub constraint_exclusion: ConstraintExclusion,
+    pub parallel: crate::parallel::ParallelOptions,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -88,6 +90,7 @@ impl Default for PlanOptions {
             enable_mergejoin: true,
             enable_nestloop: true,
             enable_hashagg: true,
+            enable_incremental_sort: true,
             enable_sort: true,
             enable_material: true,
             enable_memoize: true,
@@ -99,6 +102,7 @@ impl Default for PlanOptions {
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
+            parallel: Default::default(),
             cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
@@ -325,10 +329,11 @@ impl<'a> PlannerState<'a> {
         }
         Some(at)
     }
-    /// How many levels deeper `level` is than `root`, whose plan holds it. A WITH query put in the place of its reader is
-    /// not below `root` when that is the query with the WITH clause, but beside it: the levels are then counted from the
-    /// query around both. The members of a set operation are as deep as the set operation.
-    pub fn levels_below(&self, level: u32, root: u32) -> u32 {
+    /// How many levels out of `root`, whose plan holds it, a column is that a node of `level` names with `levels_up`;
+    /// 0 for a column of that plan. A WITH query put in the place of its reader is not below `root` when that is the
+    /// query with the WITH clause or one inside it, but beside it: it is then shallower than where it runs (PG
+    /// `inline_cte` shifts the references instead). The members of a set operation are as deep as the set operation.
+    pub fn levels_out(&self, level: u32, root: u32, levels_up: u32) -> u32 {
         // The levels from `from` outwards with their distance; the last one is what is around the statement.
         let outwards = |from: u32| {
             let next = |(at, depth): &(Option<u32>, u32)| (*at).map(|l| (self.level_parent(l), depth + 1));
@@ -336,10 +341,11 @@ impl<'a> PlannerState<'a> {
         };
         for (at, depth) in outwards(level) {
             if let Some((_, above)) = outwards(root).find(|(l, _)| *l == at) {
-                return depth.saturating_sub(above);
+                // `at` is where the two ways out meet. A target short of it is inside the plan.
+                return if levels_up < depth { 0 } else { above + (levels_up - depth) };
             }
         }
-        0
+        levels_up
     }
     fn level_parent(&self, level: u32) -> Option<u32> {
         let mut parent = self.level_parents.get(level as usize).copied().flatten()?;

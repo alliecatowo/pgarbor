@@ -49,6 +49,8 @@
 //! constraint-owned? PG allows renaming a constraint index and ALSO renames the constraint
 //! (`index_rename` -> `RenameConstraintById` when `indisunique`... the constraint is renamed too).
 //! Implement: if `Index::constraint` is Some, rename the constraint to the same name.
+use crate::builtin::PG_TOAST_NAMESPACE;
+use crate::model::ToastTable;
 use super::common::system_column_attnum;
 use super::spec::*;
 use crate::partition;
@@ -348,6 +350,9 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn rename_index(&mut self, index: Oid, new_name: &str) -> Result<()> {
         let env = self.env()?;
+        if self.system_table_mods && env.snapshot().toast_indexes().any(|i| i.oid == index) {
+            return self.rename_toast(index, new_name, true);
+        }
         let idx = index_of(&env, index)?;
         self.require_owner(&ObjectAddress::relation(index))?;
         self.require_schema_create(idx.namespace)?;
@@ -365,6 +370,27 @@ impl<'a> CatalogTxn<'a> {
             })?;
         }
         Ok(())
+    }
+
+    /// `ALTER TABLE | INDEX pg_toast.x RENAME TO` under `allow_system_table_mods`: the name is kept with the
+    /// table whose TOAST relations these are.
+    pub(crate) fn rename_toast(&mut self, relation: Oid, new_name: &str, index: bool) -> Result<()> {
+        let env = self.env()?;
+        let owned = |t: &ToastTable| if index { t.index == relation } else { t.table == relation };
+        let Some(owner) = env.snapshot().user_relations().find(|r| r.toast.as_ref().is_some_and(owned)) else {
+            return Err(PgError::unimplemented("CAT-35", "renaming the TOAST relations of a system catalog"));
+        };
+        let owner = owner.oid;
+        self.require_owner(&ObjectAddress::relation(owner))?;
+        if env.snapshot().class_in_namespace(PG_TOAST_NAMESPACE, new_name).is_some() {
+            return Err(errors::relation_already_exists(new_name));
+        }
+        self.update_relation(owner, |r| {
+            if let Some(toast) = &mut r.toast {
+                *(if index { &mut toast.index_name } else { &mut toast.name }) = Some(new_name.to_string());
+            }
+            Ok(())
+        })
     }
 
     /// ALTER INDEX `index` SET (opts) / RESET: replaces `Index::options` entries (`name=value`).
@@ -733,8 +759,12 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     let mut pre: Vec<PreKey> = Vec::with_capacity(spec.keys.len() + spec.include.len());
     let am = if spec.user_am != 0 { spec.user_am } else { spec.method.am_oid() };
     for ks in &spec.keys {
-        let key = resolve_key(env, rel, ks, am)?;
+        let mut key = resolve_key(env, rel, ks, am)?;
         index_am::require_key_rule(env, key.opclass, key.type_id)?;
+        // The parser checks the parameters of the other methods' classes as it takes them out of the text.
+        if spec.method == IndexMethod::Brin {
+            key.opclass_options = index_am::validate_opclass_options(env, key.opclass, &ks.opclass_options)?;
+        }
         // An access method without an order has no use for ASC/DESC or NULLS FIRST/LAST, even when they
         // name the default. PG says so only after the key and its operator class are found.
         if !spec.method.can_order() && (ks.sort_written || ks.nulls_first.is_some()) {
@@ -824,6 +854,7 @@ mod tests {
 
     fn index_spec(table: Oid, keys: Vec<IndexKeySpec>) -> IndexSpec {
         IndexSpec {
+            options: Vec::new(),
             tablespace: None,
             table,
             name: None,
@@ -834,7 +865,6 @@ mod tests {
             keys,
             include: Vec::new(),
             predicate: None,
-            options: Vec::new(),
             if_not_exists: false,
             concurrently: false,
             only: false,
@@ -843,6 +873,7 @@ mod tests {
 
     fn table_spec() -> CreateTableSpec {
         CreateTableSpec {
+            options: Vec::new(),
             namespace: 2200,
             name: "t".to_string(),
             owner: 10,
@@ -850,7 +881,6 @@ mod tests {
             persistence: Persistence::Permanent,
             columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::TEXT)],
             constraints: Vec::new(),
-            options: Vec::new(),
             if_not_exists: false,
             inherits: Vec::new(),
             extra: Default::default(),
@@ -971,14 +1001,21 @@ mod tests {
             .expect("gin has no class for integers");
         assert_eq!(err.sqlstate.code(), "42704");
         assert_eq!(err.message, "data type integer has no default operator class for access method \"gin\"");
-        // A class PGArbor does not implement is refused, not accepted and ignored.
+        // The parameters of a BRIN operator class are checked against what the class declares.
         spec.method = IndexMethod::Brin;
         spec.keys[0].opclass = index_am::builtin_opclass_rows().iter().find(|r| r.name == "int4_bloom_ops").map(|r| r.oid);
+        spec.keys[0].opclass_options = vec![("false_positive_rate".to_string(), "0.26".to_string())];
         let err = testing::run(&mut kv, &env, |t| t.create_index(&spec).map(|_| ()))
             .err()
-            .expect("bloom summaries are not implemented");
-        assert!(err.is_unimplemented());
-        assert_eq!(err.sqlstate.code(), "0A000");
+            .expect("rate out of range");
+        assert_eq!(err.message, "value 0.26 out of bounds for option \"false_positive_rate\"");
+        assert_eq!(err.detail.as_deref(), Some("Valid values are between \"0.000100\" and \"0.250000\"."));
+        spec.keys[0].opclass = index_am::builtin_opclass_rows().iter().find(|r| r.name == "int4_minmax_ops").map(|r| r.oid);
+        let err = testing::run(&mut kv, &env, |t| t.create_index(&spec).map(|_| ()))
+            .err()
+            .expect("minmax has no parameters");
+        assert_eq!(err.sqlstate.code(), "22023");
+        assert_eq!(err.message, "operator class int4_minmax_ops has no options");
 
         let mut spec = index_spec(tbl, vec![key("a")]);
         spec.options = vec!["fillfactor=5".to_string()];

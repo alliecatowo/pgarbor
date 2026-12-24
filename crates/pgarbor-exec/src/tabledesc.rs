@@ -63,6 +63,8 @@ pub struct ColDesc {
     pub storage: Option<u8>,
     /// `attcompression`, `None` for `default_toast_compression`.
     pub compression: Option<Compression>,
+    /// `attcollation`.
+    pub collation: Oid,
 }
 
 impl From<&ColDesc> for StoredColumn {
@@ -119,6 +121,9 @@ pub struct IndexDesc {
     pub method: IndexMethod,
     /// How entries are made from each key, parallel to `keys` (`pgarbor_catalog::index_am`).
     pub rules: Vec<KeyRule>,
+    /// Parameters of the operator class of each key, `name=value`, parallel to `keys`; empty when no key
+    /// has any.
+    pub key_options: Vec<Vec<String>>,
     /// Support function 1 of the user operator class of each key whose rule calls it (`Compared`,
     /// `HashBy`), parallel to `keys`.
     pub support: Vec<Option<OpRef>>,
@@ -571,6 +576,7 @@ fn col_desc(se: &SessionEnv, c: &Column) -> Result<ColDesc> {
         missing,
         storage: c.storage,
         compression: c.compression.and_then(Compression::from_char),
+        collation: c.collation,
     })
 }
 
@@ -667,6 +673,10 @@ fn index_desc(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, i: &Index) ->
         constraint,
         method: i.method,
         rules,
+        key_options: match i.key_columns().iter().all(|k| k.opclass_options.is_empty()) {
+            true => Vec::new(),
+            false => i.key_columns().iter().map(|k| k.option_texts()).collect(),
+        },
         support,
         returned,
         options: i.options.clone(),

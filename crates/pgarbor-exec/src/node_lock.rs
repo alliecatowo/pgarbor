@@ -18,6 +18,9 @@
 //! them as they are fetched, long after its snapshot perhaps: a row its own transaction has written since is
 //! dropped (PG `TM_SelfModified`), one that others have changed since is `Changed` whatever this statement's
 //! snapshot sees.
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::persist::keys::object_key;
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -34,6 +37,7 @@ use crate::recheck::Recheck;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::{table_desc, TableDesc};
+use crate::txn::LatestRead;
 
 /// One locked table, resolved at build time.
 struct LockTargetRt {
@@ -80,6 +84,16 @@ pub(crate) fn lock_target_tables(ex: &mut Executor, targets: &[LockTarget]) -> R
 pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let _ = node;
     let input = b.child(&n.input)?;
+    if n.targets.iter().any(|t| t.table_oid == PG_CLASS) {
+        if n.targets.len() > 1 {
+            return Err(PgError::unimplemented("PLN-01", "row locks on pg_class together with other tables"));
+        }
+        let Some(target) = n.targets.first() else { return Err(PgError::internal("LockRows without a target")) };
+        if !b.cx.se.options.explain_only {
+            b.cx.txn.check_writable(command_name(target.strength))?;
+        }
+        return Ok(Box::new(LockClassRowsOp { input, target: target.clone(), started: false, returned: false }));
+    }
     let mut targets = Vec::with_capacity(n.targets.len());
     for t in &n.targets {
         let td = b.table_desc(t.table_oid)?;
@@ -93,20 +107,81 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         }
         // PG `ExecCheckXactReadOnly`: a row lock needs write permission (ACL_UPDATE) on a non-temp relation.
         if !td.schema.starts_with("pg_temp") {
-            let what = match t.strength {
-                LockStrength::Update => "SELECT FOR UPDATE",
-                LockStrength::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
-                LockStrength::Share => "SELECT FOR SHARE",
-                LockStrength::KeyShare => "SELECT FOR KEY SHARE",
-            };
             if !b.cx.se.options.explain_only {
-                b.cx.txn.check_writable(what)?;
+                b.cx.txn.check_writable(command_name(t.strength))?;
             }
         }
         targets.push(LockTargetRt { td, members: members_of(t, &b.cx.se.env), slots: t.clone() });
     }
     let recheck = Recheck::of(&n.input);
     Ok(Box::new(LockRowsOp { last: Vec::new(), input, targets, recheck, tables_locked: false }))
+}
+
+fn command_name(strength: LockStrength) -> &'static str {
+    match strength {
+        LockStrength::Update => "SELECT FOR UPDATE",
+        LockStrength::NoKeyUpdate => "SELECT FOR NO KEY UPDATE",
+        LockStrength::Share => "SELECT FOR SHARE",
+        LockStrength::KeyShare => "SELECT FOR KEY SHARE",
+    }
+}
+
+const PG_CLASS: Oid = 1259;
+
+/// Row locks on `pg_class`. A row is the catalog record of its relation, which DDL locks as it writes it, so
+/// a lock here and a GRANT or an ALTER of the relation wait for each other.
+struct LockClassRowsOp {
+    input: Box<dyn RowSource>,
+    /// `rowid_slot` has the `oid` of the row.
+    target: LockTarget,
+    started: bool,
+    /// A row was returned, so the statement cannot start again.
+    returned: bool,
+}
+
+impl RowSource for LockClassRowsOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        if !self.started {
+            lock_target_tables(ex, std::slice::from_ref(&self.target))?;
+            ex.output_command()?;
+            self.started = true;
+        }
+        loop {
+            let Some(row) = self.input.next(ex)? else { return Ok(None) };
+            let oid = match row.get(self.target.rowid_slot as usize) {
+                Some(Datum::Oid(oid)) => *oid,
+                Some(Datum::Null) => return Ok(Some(row)),
+                _ => return Err(PgError::internal("pg_class row without an OID")),
+            };
+            let kind = match ex.cx.se.env.snapshot().class(oid) {
+                Some(ClassRef::Index(_)) => ObjKind::Index,
+                Some(ClassRef::Sequence(_)) => ObjKind::Sequence,
+                _ => ObjKind::Relation,
+            };
+            let key = object_key(kind, oid);
+            let mode = lock_mode(self.target.strength);
+            match ex.txn().lock_and_read_latest(&key, mode, wait_policy(self.target.wait))? {
+                LatestRead::Locked { changed: false, .. } => {}
+                // Dropped meanwhile.
+                LatestRead::Locked { value: None, .. } => continue,
+                // The statement starts again and reads the new row, which it then holds.
+                LatestRead::Locked { .. } if !self.returned => return Err(crate::error::catalog_retry()),
+                LatestRead::Locked { .. } => {
+                    return Err(PgError::unimplemented("PLN-01", "row locks on pg_class rows changed during the statement"))
+                }
+                LatestRead::NotAvailable => match self.target.wait {
+                    LockWait::SkipLocked => continue,
+                    LockWait::NoWait | LockWait::Block => return Err(row_lock_not_available("pg_class")),
+                },
+            }
+            self.returned = true;
+            return Ok(Some(row));
+        }
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.input.rescan(ex, params)
+    }
 }
 
 impl RowSource for LockRowsOp {

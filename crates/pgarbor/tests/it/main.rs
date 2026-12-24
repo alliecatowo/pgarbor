@@ -4,6 +4,8 @@
 mod support;
 
 mod after_trigger_role;
+mod with_statement_rules;
+mod brin_opclasses;
 mod concurrent_index_build;
 mod key_share_locks;
 mod enum_new_value;
@@ -207,6 +209,7 @@ mod plpgsql_legacy_strings;
 mod not_null_not_valid;
 mod acl_and_snapshot_functions;
 mod collation_catalog_update;
+mod nondeterministic_behavior;
 mod wal_positions;
 mod large_object_files;
 mod acl_storage;

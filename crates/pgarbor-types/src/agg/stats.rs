@@ -209,6 +209,19 @@ impl NumericStats {
 }
 
 impl AggState for NumericStats {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        self.n += other.n;
+        self.nan += other.nan;
+        self.pinf += other.pinf;
+        self.ninf += other.ninf;
+        self.sum_x = add_keep_scale(&self.sum_x, &other.sum_x);
+        self.sum_x2 = add_keep_scale(&self.sum_x2, &other.sum_x2);
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         if args.len() != 1 {
             return Err(PgError::internal("variance-family aggregate expects one argument"));
@@ -289,6 +302,29 @@ struct FloatStats {
 }
 
 impl AggState for FloatStats {
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+    fn combine(&mut self, other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        let other = super::same::<Self>(other)?;
+        if other.n == 0.0 {
+            return Ok(());
+        }
+        if self.n == 0.0 {
+            (self.n, self.sx, self.sxx) = (other.n, other.sx, other.sxx);
+            return Ok(());
+        }
+        let n = self.n + other.n;
+        let sx = self.sx + other.sx;
+        if sx.is_infinite() && !self.sx.is_infinite() && !other.sx.is_infinite() {
+            return Err(pgarbor_common::PgError::new(pgarbor_common::SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "value out of range: overflow"));
+        }
+        let tmp = self.sx / self.n - other.sx / other.n;
+        self.sxx += other.sxx + self.n * other.n * tmp * tmp / n;
+        self.n = n;
+        self.sx = sx;
+        Ok(())
+    }
     fn transition(&mut self, args: &[Datum], _ctx: &FuncCtx) -> Result<()> {
         if args.len() != 1 {
             return Err(PgError::internal("variance-family aggregate expects one argument"));

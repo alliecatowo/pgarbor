@@ -271,7 +271,8 @@ fn behavior(
                     return Err(at(PgError::new(SqlState(*b"42846"), msg).with_hint(hint), arg.pos));
                 }
             };
-            check_default_collation(b, &value, returning, arg.pos)?;
+            // Of the expression as written: the coercion gives it the collation of the target.
+            check_default_collation(b, &arg.expr, returning, arg.pos)?;
             Some(JsonBehavior::Default(Box::new(value)))
         }
         _ => None,
