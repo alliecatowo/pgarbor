@@ -250,3 +250,4 @@ mod concurrent_ddl_visibility;
 mod shared_roles_other_database;
 mod review_exec;
 mod review_catalog;
+mod view_only;
