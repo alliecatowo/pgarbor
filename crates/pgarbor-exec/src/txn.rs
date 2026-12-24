@@ -616,6 +616,11 @@ pub trait ExecTxn: KvWrite {
         Ok(())
     }
 
+    /// Whether `relid` was truncated, rewritten or dropped after the snapshot of this statement.
+    fn storage_replaced(&self, _relid: RelId) -> bool {
+        false
+    }
+
     /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
     fn catalog_change_concerns(&self, _relid: RelId) -> Result<bool> {
         Ok(true)
@@ -1281,6 +1286,10 @@ impl ExecTxn for TxnKv<'_> {
         Ok(true)
     }
 
+
+    fn storage_replaced(&self, relid: RelId) -> bool {
+        !self.txn().storage_matches_head(relid)
+    }
 
     fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
         catalog_change_concerns(self, relid)

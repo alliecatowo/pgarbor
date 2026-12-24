@@ -98,6 +98,17 @@ pub(crate) fn changed_input(
     Ok(Some(row))
 }
 
+/// Whether locking a row of `mtd` failed because the member was dropped or truncated while this statement
+/// waited for it: PG, which reads it as it is by then, finds no rows there.
+fn gone_with_storage(ex: &mut Executor, mtd: &TableDesc, e: &PgError) -> bool {
+    if e.sqlstate != SqlState::SERIALIZATION_FAILURE {
+        return false;
+    }
+    // TRUNCATE leaves a mark on the storage, DROP TABLE takes the relation out of the catalog.
+    ex.txn().storage_replaced(mtd.oid)
+        || crate::utility::latest_catalog(ex.cx).is_ok_and(|now| now.relation(mtd.oid).is_none())
+}
+
 /// Lock and read a member row; `None` when it is gone or, changed meanwhile, no longer meets the statement's
 /// conditions. The second value is the input row over again for a changed row ([`changed_input`]).
 /// `before_wait` runs first when another transaction is in the way, waiting or committed.
@@ -113,14 +124,18 @@ fn lock_member(
     before_wait: impl FnOnce(&mut Executor) -> Result<()>,
 ) -> Result<Option<(Vec<Datum>, Option<Vec<Datum>>)>> {
     ex.txn().write_xid();
-    let mut lock = rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::SkipLocked)
-        .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?;
+    let mut lock = match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::SkipLocked) {
+        Err(e) if gone_with_storage(ex, mtd, &e) => return Ok(None),
+        lock => lock.map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?,
+    };
     if matches!(lock, RowLock::NotAvailable | RowLock::Changed(_)) {
         before_wait(ex)?;
     }
     if matches!(lock, RowLock::NotAvailable) {
-        lock = rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block)
-            .map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?;
+        lock = match rowstore::lock_row(ex, mtd, rowid, mode, WaitPolicy::Block) {
+            Err(e) if gone_with_storage(ex, mtd, &e) => return Ok(None),
+            lock => lock.map_err(|e| rowstore::wait_context(ex, e, mtd, rowid, "updating"))?,
+        };
     }
     match lock {
         RowLock::Gone => rowstore::check_not_moved(ex, mtd.oid, rowid).map(|()| None),
