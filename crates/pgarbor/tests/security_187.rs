@@ -456,3 +456,31 @@ fn an_index_element_takes_parentheses_around_a_field() {
         ],
     );
 }
+
+/// A stored `ROW(...)` of a composite type keeps its meaning when the type's attributes change, in a
+/// function body as in a view.
+#[test]
+fn a_stored_row_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c6 AS (a int, b int); CREATE TYPE c3 AS (a int, b int); CREATE TABLE tt(a int, b int)");
+    execute(&mut s, "CREATE TYPE d AS (a int, b int)");
+    for (ty, name) in [("c6", "6"), ("c3", "3"), ("tt", "t")] {
+        execute(&mut s, &format!("CREATE FUNCTION f{name}() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::{ty}).a"));
+        execute(&mut s, &format!("CREATE VIEW v{name} AS SELECT (ROW(1,2)::{ty}).a"));
+    }
+    execute(&mut s, "CREATE FUNCTION g1() RETURNS d LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT ROW(1,2)::d; END");
+    execute(&mut s, "CREATE FUNCTION g2() RETURNS d LANGUAGE sql RETURN ROW(1,2)::d");
+    execute(&mut s, "ALTER TYPE c6 DROP ATTRIBUTE b; ALTER TYPE c3 ADD ATTRIBUTE c int; ALTER TABLE tt RENAME COLUMN a TO aa");
+    execute(&mut s, "ALTER TYPE d DROP ATTRIBUTE a; ALTER TYPE d ADD ATTRIBUTE c int");
+    check(
+        &mut s,
+        &[
+            ("SELECT f6(), f3(), ft()", "1|1|1"),
+            ("SELECT * FROM v6, v3, vt", "1|1|1"),
+            ("SELECT g1()::text, g2()::text", "(2,)|(2,)"),
+            ("SELECT pg_get_viewdef('v6')", " SELECT (ROW(1)::c6).a AS a;"),
+            ("SELECT pg_get_viewdef('v3')", " SELECT (ROW(1, 2, NULL)::c3).a AS a;"),
+        ],
+    );
+}
