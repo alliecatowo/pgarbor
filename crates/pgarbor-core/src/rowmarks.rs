@@ -481,7 +481,26 @@ impl RowMarks {
 
     /// The slots `first..=last` hold no version any more.
     pub(crate) fn forget_slots(&self, key: &StorageKey, first: u64, last: u64) {
-        self.lock().clear(key, first, last);
+        let mut inner = self.lock();
+        inner.clear(key, first, last);
+        // Nor may marks waiting to be dropped touch the versions that come next.
+        for (_, ended) in &mut inner.dead {
+            if !ended.iter().any(|r| r.key == *key && r.first <= last && r.last >= first) {
+                continue;
+            }
+            for run in std::mem::take(ended) {
+                if run.key != *key || run.first > last || run.last < first {
+                    ended.push(run);
+                    continue;
+                }
+                if run.first < first {
+                    ended.push(EndedRun { key: run.key, first: run.first, last: first - 1, xid: run.xid });
+                }
+                if run.last > last {
+                    ended.push(EndedRun { key: run.key, first: last + 1, last: run.last, xid: run.xid });
+                }
+            }
+        }
     }
 
     /// The storage no longer exists.

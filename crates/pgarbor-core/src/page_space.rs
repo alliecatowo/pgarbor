@@ -112,29 +112,34 @@ impl PageSpace {
         space
     }
 
+    /// The counter went on from `end` to `counter` since VACUUM looked, and rows appended at the end have no
+    /// record: from the page that was last then, only offsets the counter has not passed are still unused.
+    pub(crate) fn appended_since(&mut self, end: u64, counter: u64) {
+        if counter <= end {
+            return;
+        }
+        let from = block_of(end.saturating_sub(1));
+        let blocks: Vec<u64> = self.pages.range(from..).map(|p| *p.0).collect();
+        for block in blocks {
+            self.change(block, |page| {
+                page.next = if counter >= slot_at(block + 1, 1) || page.next == 0 {
+                    0
+                } else if counter > slot_at(block, 1) {
+                    page.next.max(offset_of(counter))
+                } else {
+                    page.next
+                };
+            });
+        }
+    }
+
     /// What is left of the room stored for `relid` in `tree`.
     pub(crate) fn load(tree: &dyn KvRead, relid: RelId, counter: u64) -> Result<PageSpace> {
         let mut space = match tree.get(&page_room_key(relid))? {
             Some(value) => {
                 let (end, rooms) = decode_page_room(&value)?;
                 let mut space = PageSpace::of_vacuum(&rooms);
-                // Rows appended at the end since have no record: from the page that was last then, only
-                // offsets the counter has not passed are still unused.
-                if counter > end {
-                    let from = block_of(end.saturating_sub(1));
-                    let blocks: Vec<u64> = space.pages.range(from..).map(|p| *p.0).collect();
-                    for block in blocks {
-                        space.change(block, |page| {
-                            page.next = if counter >= slot_at(block + 1, 1) || page.next == 0 {
-                                0
-                            } else if counter > slot_at(block, 1) {
-                                page.next.max(offset_of(counter))
-                            } else {
-                                page.next
-                            };
-                        });
-                    }
-                }
+                space.appended_since(end, counter);
                 space
             }
             // A file of an older build lists empty slots, and tells nothing about their pages.
@@ -298,28 +303,29 @@ impl PageSpace {
 }
 
 impl Txn {
-    /// Before VACUUM looks for the room on the pages of `relid`, whose writers it has locked out for the
-    /// moment: the first slot no version has had, and the slots known to be empty. Versions written from now
-    /// on get that slot or later ones. `None`: another transaction is open, so it may still see versions that
-    /// have ended, and none can make room yet.
-    pub fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
-        let own = self.session.id;
-        if self.engine.transaction_sessions().iter().any(|s| s.id != own && s.activity().txn.is_some()) {
-            return Ok(None);
-        }
-        // Nobody can see the ended versions, whose marks would outlive the next use of their slots.
-        self.engine.row_marks().prune(|| u64::MAX);
+    /// Before VACUUM looks for the room on the pages of `relid`: the first slot no version has had, the slots
+    /// known to be empty, and those taken by versions of running transactions, which reads do not see.
+    /// Versions written from now on get that first slot or later ones. Writers need not be locked out, unless
+    /// [`Txn::has_restored_prepared`].
+    pub fn begin_free_slots(&mut self, relid: RelId) -> Result<(u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>)> {
         let next = self.next_slot(relid)?;
-        let space = self.engine.ids().set_page_space(&(self.branch, self.database, relid), PageSpace::default());
-        Ok(Some((next, space.empty_slots())))
+        let key = (self.branch, self.database, relid);
+        let (next, space, taken) = self.engine.ids().vacuum_begins(&key, next, || self.engine.running_transactions());
+        Ok((next, space.empty_slots(), taken))
     }
 
-    /// VACUUM found these empty slots and this room, which new versions fill first.
-    pub fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
+    /// Whether a transaction prepared before the file was opened is still there: which slots its versions
+    /// have is not known, only the locks it holds.
+    pub fn has_restored_prepared(&self) -> bool {
+        self.engine.prepared.has_restored()
+    }
+
+    /// VACUUM found these empty slots and this room below slot `end`, which new versions fill first.
+    pub fn free_slots(&mut self, relid: RelId, end: u64, runs: &[Range<u64>], rooms: &[PageRoom]) {
         let key = self.storage_key(relid);
         let marks: &RowMarks = self.engine.row_marks();
         runs.iter().filter(|r| !r.is_empty()).for_each(|r| marks.forget_slots(&key, r.start, r.end - 1));
-        self.engine.ids().set_page_space(&(self.branch, self.database, relid), PageSpace::of_vacuum(rooms));
+        self.engine.ids().set_page_space(&(self.branch, self.database, relid), PageSpace::of_vacuum(rooms), end);
         if !rooms.is_empty() {
             self.require_feature(pgarbor_storage::FEATURE_PAGE_ROOM);
         }

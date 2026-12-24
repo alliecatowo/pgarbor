@@ -287,6 +287,8 @@ pub struct PlannerState<'a> {
     pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
+    /// Range entries of locking queries whose rows are copied (see `SubqueryScan::copied`).
+    pub copied_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
     pub(crate) scan_terms: crate::explain_scan::ScanTerms,
     /// By query level of a data-modifying statement: how its rows of more than one version are laid out. Only for EXPLAIN.
@@ -358,6 +360,7 @@ impl<'a> PlannerState<'a> {
             merged_levels: Default::default(),
             setop_inputs: Default::default(),
             barrier_scans: Default::default(),
+            copied_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),
             changed_scan: None,
@@ -445,6 +448,7 @@ impl<'a> PlannerState<'a> {
     pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
         let snap = self.ctx.env.snapshot();
         if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+            self.ctx.env.check_foreign_table_access(oid)?;
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);

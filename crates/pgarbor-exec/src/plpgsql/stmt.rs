@@ -276,6 +276,10 @@ impl Interp {
 
     pub fn exec_stmts(&mut self, cx: &mut ExecContext, stmts: &[PlStmt]) -> Result<Flow> {
         pgarbor_common::stack::check()?;
+        // A loop over no statements runs none that would look (exec_stmts, pl_exec.c).
+        if stmts.is_empty() {
+            cx.check_interrupts()?;
+        }
         for s in stmts {
             let f = self.exec_stmt(cx, s)?;
             if f != Flow::Normal {
