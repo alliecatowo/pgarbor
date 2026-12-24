@@ -75,6 +75,8 @@ fn distinct_removes_duplicates_in_the_workers_and_above_the_merge() {
          "Group Key: four", "->  Parallel Seq Scan on d"]
     );
     assert_eq!(rows(&mut s, "SELECT DISTINCT four FROM d").len(), 4);
+    let got = plan(&mut s, "SELECT DISTINCT u % 3 FROM d ORDER BY 1");
+    assert!(got.contains(&"Sort Key: ((u % 3))".to_string()), "{got:?}");
 }
 
 #[test]

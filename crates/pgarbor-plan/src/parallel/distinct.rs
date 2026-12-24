@@ -65,6 +65,12 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
             })
             .collect(),
     };
+    // The names of the keys: those of the Sort this replaces, or the grouping keys of the hash table.
+    let sorted_by = match &below.kind {
+        NodeKind::Sort(_) if strategy == DistinctStrategy::Sorted => below.props.iter().find(|prop| prop.key == "Sort Key"),
+        _ => None,
+    };
+    let sorted_by = sorted_by.map(|prop| prop.value.clone());
     let mut scan = match below.kind {
         NodeKind::Sort(s) if strategy == DistinctStrategy::Sorted => s.input,
         kind => PlanNode { kind, ..below },
@@ -81,7 +87,7 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots: key_slots.clone(), collations: collations.clone() }))
     };
     let sort = |input| NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None, presorted: 0 }));
-    let sort_key = Prop { key: "Sort Key".to_string(), value: names.clone().unwrap_or_else(|| PropValue::List(Vec::new())) };
+    let sort_key = Prop { key: "Sort Key".to_string(), value: sorted_by.or_else(|| names.clone()).unwrap_or_else(|| PropValue::List(Vec::new())) };
     let partial_node = if hash {
         let mut table = shape(unique(DistinctStrategy::Hashed, scan), kept, worker_cost);
         table.props.extend(names.map(|value| Prop { key: "Group Key".to_string(), value }));
