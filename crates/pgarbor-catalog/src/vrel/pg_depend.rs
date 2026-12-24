@@ -31,6 +31,7 @@
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
+use std::sync::OnceLock;
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
 use crate::env::CatalogEnv;
 use crate::model::{class_oid, DescriptionKey, DepType, ObjClass, ObjectAddress, RelKind};
@@ -144,19 +145,37 @@ fn is_shared_class(classoid: Oid) -> bool {
 }
 
 /// Persisted descriptions plus the builtin ones not overridden by a persisted key, sorted by
-/// (objoid, classoid, objsubid).
-fn merged_descriptions(snapshot: &CatalogSnapshot) -> Vec<(DescriptionKey, &str)> {
+/// (objoid, classoid, objsubid): all of them, or those of the object `object`, which are found without
+/// looking at the others.
+fn merged_descriptions(snapshot: &CatalogSnapshot, object: Option<Oid>) -> Vec<(DescriptionKey, &str)> {
     let persisted = &snapshot.data().descriptions;
-    let mut out: Vec<(DescriptionKey, &str)> = Vec::with_capacity(persisted.len() + builtin::BUILTIN_DESCRIPTIONS.len());
-    out.extend(persisted.iter().map(|(k, v)| (*k, v.as_str())));
-    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS.iter().chain(builtin::OBJECT_DESCRIPTIONS) {
-        let key = DescriptionKey { objoid, classoid, objsubid: 0 };
-        if !persisted.contains_key(&key) {
-            out.push((key, text));
-        }
+    let first = DescriptionKey { objoid: object.unwrap_or(0), classoid: 0, objsubid: i32::MIN };
+    let asked = |objoid: Oid| object.map_or(true, |o| o == objoid);
+    let builtins = builtins_by_object();
+    let from = builtins.partition_point(|(k, _)| k.objoid < first.objoid);
+    let mut out: Vec<(DescriptionKey, &str)> =
+        persisted.range(first..).take_while(|(k, _)| asked(k.objoid)).map(|(k, v)| (*k, v.as_str())).collect();
+    let stored = out.len();
+    out.extend(builtins[from..].iter().take_while(|(k, _)| asked(k.objoid)).filter(|(k, _)| !persisted.contains_key(k)));
+    // Both halves are in order; only a mix of them is not.
+    if stored > 0 && stored < out.len() {
+        out.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
     }
-    out.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
     out
+}
+
+/// The descriptions of the builtin objects in the order of their keys.
+fn builtins_by_object() -> &'static [(DescriptionKey, &'static str)] {
+    static SORTED: OnceLock<Vec<(DescriptionKey, &'static str)>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut all: Vec<_> = builtin::BUILTIN_DESCRIPTIONS
+            .iter()
+            .chain(builtin::OBJECT_DESCRIPTIONS)
+            .map(|&(classoid, objoid, text)| (DescriptionKey { objoid, classoid, objsubid: 0 }, text))
+            .collect();
+        all.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
+        all
+    })
 }
 
 fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
@@ -218,7 +237,7 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
 
 fn description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for (key, text) in merged_descriptions(snapshot) {
+    for (key, text) in merged_descriptions(snapshot, req.oid_eq_on(0)) {
         if is_shared_class(key.classoid) || !keep(req, 0, key.objoid) {
             continue;
         }
@@ -234,7 +253,7 @@ fn description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'sta
 
 fn shared_description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for (key, text) in merged_descriptions(snapshot) {
+    for (key, text) in merged_descriptions(snapshot, req.oid_eq_on(0)) {
         if !is_shared_class(key.classoid) || !keep(req, 0, key.objoid) {
             continue;
         }

@@ -141,3 +141,33 @@ fn constraints_of_no_domain_are_found_by_every_scan() {
         assert_eq!(lines(&mut s, domain), ["dc"]);
     }
 }
+
+/// A key of `DISTINCT` that the input computes itself has no parentheses around it (PostgreSQL 18.7).
+#[test]
+fn a_distinct_key_is_shown_as_the_input_computes_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT DISTINCT (i || '/' || j)::pg_lsn FROM generate_series(1, 3) i, generate_series(1, 3) j");
+    assert_eq!(plan[1], "  Group Key: ((((i.i)::text || '/'::text) || (j.j)::text))::pg_lsn");
+}
+
+/// The sort that a parallel `DISTINCT` puts above its hash table gets the key passed up (PostgreSQL 18.7).
+#[test]
+fn a_parallel_distinct_sorts_a_computed_key_in_parentheses() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    for sql in [
+        "CREATE TABLE k (a int)",
+        "INSERT INTO k SELECT g FROM generate_series(1, 100000) g",
+        "ANALYZE k",
+        "CREATE FUNCTION same(a int) RETURNS int LANGUAGE plpgsql PARALLEL SAFE AS 'BEGIN RETURN a; END'",
+        "SET parallel_setup_cost = 0",
+        "SET parallel_tuple_cost = 0",
+        "SET min_parallel_table_scan_size = 0",
+    ] {
+        s.simple_query(sql).expect("setup");
+    }
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT DISTINCT same(a % 5) FROM k");
+    let keys: Vec<&str> = plan.iter().filter(|l| l.contains("Sort Key")).map(|l| l.trim()).collect();
+    assert_eq!(keys, ["Sort Key: (same((a % 5)))"], "{plan:?}");
+}
