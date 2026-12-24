@@ -1060,16 +1060,25 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
     let binary = fmt.format == CopyFormat::Binary;
     let count = match table_info {
         Some((td, attnums)) => {
+            leaves_for_client(cx, &file_out);
             let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, attnums.len())?;
             copy_to_table_rows(cx, &td, &attnums, &fmt, &mut sink)?
         }
         None => {
             let plan = plan.ok_or_else(|| PgError::internal("COPY (query) TO requires a planned query"))?;
+            leaves_for_client(cx, &file_out);
             let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, plan.output.len())?;
             copy_to_query_rows(cx, plan, &fmt, &mut sink)?
         }
     };
     Ok(ExecResult::command(format!("COPY {count}")))
+}
+
+/// Unless it goes to a file, the data goes to the client: the statement cannot be run again.
+fn leaves_for_client(cx: &mut ExecContext, file: &Option<FileChannel>) {
+    if file.is_none() {
+        cx.txn.set_output_left(true);
+    }
 }
 
 fn open_sink<'a>(
@@ -1238,6 +1247,8 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         Some(f) => f,
         None => {
             pass_notices(&cx.se, chan)?;
+            // Data goes to or comes from the client: the statement cannot be run again.
+            cx.txn.set_output_left(true);
             chan.start(CopyDirection::From, fmt.format == CopyFormat::Binary, attnums.len())?;
             &mut *chan
         }

@@ -18,6 +18,8 @@
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
 use pgarbor_common::rowver::PageRoom;
+use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -541,15 +543,13 @@ pub trait ExecTxn: KvWrite {
     fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) -> Result<()> {
         Ok(())
     }
-    /// See `Txn::may_restart_statement`.
-    fn may_restart_statement(&self) -> bool {
-        true
+    /// See `Txn::output_left`.
+    fn output_left(&self) -> bool {
+        false
     }
-    /// See `Txn::mark_restart_point`.
-    fn mark_restart_point(&mut self) -> u64 {
-        0
+    fn set_output_left(&mut self, _left: bool) -> bool {
+        false
     }
-    fn set_restart_point(&mut self, _point: u64) {}
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -584,6 +584,20 @@ pub trait ExecTxn: KvWrite {
     fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()>;
     /// The latest committed rows of another database, `None` for one that stores none.
     fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>>;
+
+    /// See `Txn::mark_attempt`; `None` where there is nothing to undo with.
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        Ok(None)
+    }
+    /// Keep or abandon what was done since the mark.
+    fn end_attempt(&mut self, _mark: Option<AttemptMark>, _abandoned: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
+    fn catalog_change_concerns(&self, _relid: RelId) -> Result<bool> {
+        Ok(true)
+    }
 
     /// Whether catalog changes were committed since the statement read the catalog: it starts again
     /// (`error::catalog_retry`).
@@ -683,10 +697,27 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Ok(());
     }
     kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
-    if kv.txn().isolation().uses_statement_snapshot() && kv.txn().may_restart_statement() && !kv.txn().snapshot_matches_head(None)? {
+    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().output_left() && !kv.txn().snapshot_matches_head(None)? {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
+}
+
+/// Whether catalog changes committed since the statement was bound matter to writing `relid`. Other sessions
+/// creating and dropping what the statement does not use must not start it again.
+pub fn catalog_change_concerns(kv: &TxnKv<'_>, relid: RelId) -> Result<bool> {
+    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
+    if kv.txn().catalog_matches_head(&[&local, &shared])? {
+        return Ok(false);
+    }
+    if !kv.txn().storage_matches_head(relid) {
+        return Ok(true);
+    }
+    // With catalog changes of its own the transaction holds the lock: nobody else commits any.
+    let basis = kv.txn().statement_basis().filter(|_| !kv.txn().holds_key(&local));
+    let Some(bound) = basis.as_ref().and_then(|b| b.0.downcast_ref::<CatalogSnapshot>()) else { return Ok(true) };
+    let head = pgarbor_catalog::persist::load_data(&crate::ddl_driver::LatestCatalog { txn: kv })?;
+    Ok(pgarbor_catalog::invalidation::writes_differ(bound.data(), &head, relid))
 }
 
 /// Move the statement snapshot to the latest commit. If the catalog the statement was bound against
@@ -702,7 +733,7 @@ fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
     }
     // With the lock on this database's catalog the statement may have written rows, which a restart
     // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().may_restart_statement() { Err(crate::error::catalog_retry()) } else { Ok(false) }
+    if kv.txn().catalog_written_this_statement() || kv.txn().output_left() { Ok(false) } else { Err(crate::error::catalog_retry()) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
@@ -936,17 +967,14 @@ macro_rules! read_methods {
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
 
-    fn may_restart_statement(&self) -> bool {
-        self.txn().may_restart_statement()
+    fn output_left(&self) -> bool {
+        self.txn().output_left()
     }
 
-    fn mark_restart_point(&mut self) -> u64 {
-        self.txn_mut().mark_restart_point()
+    fn set_output_left(&mut self, left: bool) -> bool {
+        self.txn_mut().set_output_left(left)
     }
 
-    fn set_restart_point(&mut self, point: u64) {
-        self.txn_mut().set_restart_point(point)
-    }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()
     }
@@ -1182,13 +1210,14 @@ impl ExecTxn for TxnKv<'_> {
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
-        let stale_writer = (mode == LockMode::RowExclusive || waited && keeps_snapshot)
-            && !self.txn().catalog_matches_head(&[
-                &pgarbor_catalog::ddl_lock_key(),
-                &pgarbor_catalog::shared_ddl_lock_key(),
-            ])?;
-        // A statement that has written something cannot start again.
-        if (stale_reader || stale_writer) && self.txn().may_restart_statement() {
+        // After a wait the holder's own changes are what a transaction snapshot must be bound against again.
+        let stale_writer = if waited && keeps_snapshot {
+            !self.txn().catalog_matches_head(&[&pgarbor_catalog::ddl_lock_key(), &pgarbor_catalog::shared_ddl_lock_key()])?
+        } else {
+            mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
+        };
+        // A statement that has written catalog rows goes on, and so does one whose output has left.
+        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() && !self.txn().output_left() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(
@@ -1205,6 +1234,21 @@ impl ExecTxn for TxnKv<'_> {
         Ok(true)
     }
 
+
+    fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
+        catalog_change_concerns(self, relid)
+    }
+
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        self.txn_mut().mark_attempt().map(Some)
+    }
+    fn end_attempt(&mut self, mark: Option<AttemptMark>, abandoned: bool) -> Result<()> {
+        match mark {
+            Some(mark) if abandoned => self.txn_mut().abandon_attempt(mark),
+            Some(mark) => self.txn_mut().keep_attempt(mark),
+            None => Ok(()),
+        }
+    }
 
     fn pin_snapshot(&mut self) {
         self.txn_mut().pin_snapshot();
@@ -1224,8 +1268,8 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                // A restart would not undo what the statement has written.
-                return Err(match !self.txn().may_restart_statement() {
+                // A restart would not undo what the statement has written to the catalog.
+                return Err(match self.txn().catalog_written_this_statement() {
                     true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
                     false => crate::error::catalog_retry(),
                 });

@@ -22,6 +22,7 @@ mod brin_opclasses;
 mod planner_review_repairs;
 mod concurrent_index_build;
 mod key_share_locks;
+mod restarted_statements;
 mod enum_new_value;
 mod lock_view;
 mod multirange_types;

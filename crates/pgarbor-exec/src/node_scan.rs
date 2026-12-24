@@ -129,7 +129,7 @@ pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str
         stale |= ex.txn().lock_more(index.oid, mode)?;
     }
     // Read again what the holder committed.
-    if stale && ex.txn().may_restart_statement() { Err(error::catalog_retry()) } else { Ok(()) }
+    if stale && !ex.txn().output_left() { Err(error::catalog_retry()) } else { Ok(()) }
 }
 
 /// The lock of a scan of a catalog or a sequence.

@@ -27,6 +27,10 @@ fn sqlstate(code: &str) -> SqlState {
 /// Does handler condition `c` catch `e`? (PG `exception_matches_conditions`: OTHERS catches everything
 /// but QUERY_CANCELED and ASSERT_FAILURE; a category code (`XX000`) matches its class.)
 fn condition_matches(c: &PlCondition, e: &PgError) -> bool {
+    // The server's own signal to run the statement again is not an error of the block.
+    if crate::error::is_catalog_retry(e) {
+        return false;
+    }
     let code = e.sqlstate.code();
     match c {
         PlCondition::Others => code != "57014" && code != "P0004",

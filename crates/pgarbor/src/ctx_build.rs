@@ -31,6 +31,10 @@
 //!   2000-01-01 UTC: transaction start = captured when the core transaction starts (store it in the
 //!   `Session`... derive from `Txn`'s start time `started_unix_us` via activity `xact_start_us`);
 //!   statement = now at statement start. (`now()` must be stable inside a transaction.)
+use pgarbor_exec::error::is_catalog_retry;
+use pgarbor_core::attempt::Basis;
+use std::sync::Arc;
+use std::rc::Rc;
 use pgarbor_sql::printer::SqlPrinter;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
@@ -384,12 +388,15 @@ impl Session {
         let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         let notice_sink = self.notice_sink.clone();
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
             let read_only = txn.is_read_only();
             txn.stats().set_counting(guc.show("track_counts").map_or(true, |v| v != "off"));
+            // A statement that waited may be run again: what it does from here on can be undone.
+            txn.set_statement_basis(Some(Basis(Arc::new(env.snapshot().clone()))));
+            let mark = txn.mark_attempt()?;
             let mut kv = txn.kv(command);
             kv.set_no_key_update(false);
 
@@ -414,11 +421,20 @@ impl Session {
             // the statement may be retried.
             std::mem::swap(&mut cx.stmt.deferred, deferred);
             let level = cx.stmt.deferred.begin_level();
+            let attempt = pgarbor_exec::restart::begin(&mut cx)?;
+            // Notices an abandoned attempt sent ahead of a wait are not sent again.
+            let ahead = cx.stmt.sent_ahead.clone();
+            ahead.skip.set(*notices_sent);
+            *ahead.client_min.borrow_mut() = client_min.clone();
             let waiting = notice_sink.map(|sink| {
                 let queued = cx.se.notices.clone();
+                let ahead = ahead.clone();
                 pgarbor_common::block_hook::install(std::rc::Rc::new(move || {
                     let mut notices = queued.try_borrow_mut().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
                     notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &client_min));
+                    ahead.drop_sent(&mut notices);
+                    ahead.sent.set(ahead.sent.get() + notices.len());
+                    ahead.drains.set(ahead.drains.get() + 1);
                     if !notices.is_empty() {
                         sink(notices);
                     }
@@ -430,19 +446,35 @@ impl Session {
                 Ok(_) => cx.stmt.deferred.release_level(level),
                 Err(_) => cx.stmt.deferred.rollback_level(level),
             }
+            let abandoned = matches!(&outcome, Err(e) if is_catalog_retry(e)) && !cx.stmt.ended_transaction;
+            let ended = pgarbor_exec::restart::end(&mut cx, attempt, abandoned);
             std::mem::swap(&mut cx.stmt.deferred, deferred);
             *mid_statement_commit |= cx.stmt.ended_transaction;
+            let mut notices = cx.se.take_notices();
+            let catalog_changed = cx.stmt.catalog_changed;
+            let new_env = if catalog_changed { Some(cx.se.env.clone()) } else { None };
+            drop(cx);
+            match abandoned {
+                true => {
+                    *notices_sent += ahead.sent.get();
+                    txn.abandon_attempt(mark)?;
+                    // Functions' PREPARE and DEALLOCATE run again with them.
+                    prepared.queued.take();
+                    prepared.dropped.take();
+                }
+                false => txn.keep_attempt(mark)?,
+            }
+            ended?;
             let result = match outcome {
                 Ok(r) => r,
                 Err(e) => {
                     // Notices raised before the error (e.g. RAISE NOTICE in a function) are still sent.
-                    pending_notices.extend(cx.se.take_notices());
+                    ahead.drop_sent(&mut notices);
+                    pending_notices.extend(notices);
                     return Err(e);
                 }
             };
-            let notices = cx.se.take_notices();
-            let catalog_changed = cx.stmt.catalog_changed;
-            let new_env = if catalog_changed { Some(cx.se.env.clone()) } else { None };
+            ahead.drop_sent(&mut notices);
             (result, notices, catalog_changed, new_env)
         };
 

@@ -323,6 +323,7 @@ pub(crate) fn restart_transaction(
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
+    cx.stmt.boundaries += 1;
     cx.stmt.snapshot_unused = true;
     let guc = cx.se.guc;
     let services = cx.se.services;

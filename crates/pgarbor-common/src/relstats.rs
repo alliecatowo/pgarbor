@@ -170,7 +170,7 @@ struct Aborted {
     deleted: i64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct RelPending {
     /// Ascending by subtransaction, one entry each.
     levels: Vec<(u32, Changes)>,
@@ -283,6 +283,13 @@ pub enum Consistency {
 pub(crate) fn now_us() -> i64 {
     const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0) - PG_EPOCH_OFFSET_US
+}
+
+/// [`TxnStats::mark_changes`].
+#[derive(Debug)]
+pub struct ChangeMark {
+    changes: HashMap<Oid, RelPending>,
+    dropped: usize,
 }
 
 /// The statistics of one transaction.
@@ -426,6 +433,18 @@ impl TxnStats {
 
     pub fn dropped(&self, subxact: u32, function: bool, oid: Oid) {
         lock(&self.pending).dropped.push((subxact, function, oid));
+    }
+
+    /// What the transaction has counted of its own changes, to go back to if a statement is run again.
+    pub fn mark_changes(&self) -> ChangeMark {
+        let pending = lock(&self.pending);
+        ChangeMark { changes: pending.changes.clone(), dropped: pending.dropped.len() }
+    }
+
+    pub fn restore_changes(&self, mark: ChangeMark) {
+        let mut pending = lock(&self.pending);
+        pending.changes = mark.changes;
+        pending.dropped.truncate(mark.dropped);
     }
 
     // ---- transaction boundaries ----------------------------------------------------------------

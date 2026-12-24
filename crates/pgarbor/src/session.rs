@@ -101,6 +101,10 @@ pub struct Session {
     pub(crate) deferred: pgarbor_exec::after::DeferredState,
     /// The running statement committed or rolled back from procedural code.
     pub(crate) mid_statement_commit: bool,
+    /// Notices of the running statement already sent by attempts that were given up.
+    pub(crate) notices_sent: usize,
+    /// The running statement has exchanged COPY data with the client, so it cannot be run again.
+    pub(crate) copied: bool,
 }
 
 impl Session {

@@ -64,6 +64,8 @@ impl RowOutlet for Outlet {
         let mut before = cx.se.take_notices();
         let during = before.split_off(early.min(before.len()));
         before.retain(|n| reaches_client(n.severity, &self.client_min));
+        // What an attempt given up sent ahead of a wait, the client has.
+        cx.stmt.sent_ahead.drop_sent(&mut before);
         let mut mark = 0;
         let notices = during
             .into_iter()
@@ -74,10 +76,12 @@ impl RowOutlet for Outlet {
                 }
                 let at = marks.get(mark).map_or(rows.len(), |&(_, row)| row);
                 // Nothing was raised after a row that could not be encoded.
-                (at <= encoded.len() && reaches_client(notice.severity, &self.client_min)).then_some((at, notice))
+                (at <= encoded.len() && reaches_client(notice.severity, &self.client_min) && !cx.stmt.sent_ahead.take_sent(notice.severity))
+                    .then_some((at, notice))
             })
             .collect();
         self.sent = true;
+        cx.txn.set_output_left(true);
         self.rows += encoded.len();
         let header = std::mem::take(&mut self.header).then_some((self.columns.as_slice(), self.formats.as_slice()));
         self.sink.borrow_mut().send(RowBatch { header, early: before, notices, codec: self.codec, rows: encoded })?;
