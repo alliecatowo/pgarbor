@@ -31,3 +31,16 @@ fn any_of_no_values_reads_no_partition() {
     assert_eq!(ok(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM l WHERE k = ANY ('{}'::int[])"), none);
     assert_eq!(ok(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM l WHERE k = ALL ('{}'::int[])").len(), 5);
 }
+
+#[test]
+fn a_range_key_with_many_bounds_on_each_column_is_pruned_within_a_budget() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE TABLE m (a int, b int, c int) PARTITION BY RANGE (a, b, c)");
+    ok(&mut s, "CREATE TABLE ma PARTITION OF m FOR VALUES FROM (0, 0, 0) TO (50, 0, 0)");
+    ok(&mut s, "CREATE TABLE mb PARTITION OF m FOR VALUES FROM (50, 0, 0) TO (200, 0, 0)");
+    ok(&mut s, "INSERT INTO m VALUES (1, 1, 1), (100, 100, 100)");
+    let bounds: Vec<String> = (0..80).flat_map(|i| ["a", "b"].map(|c| format!("{c} >= {i}"))).collect();
+    let sql = format!("SELECT a::text FROM m WHERE {} AND c >= 0", bounds.join(" AND "));
+    assert_eq!(ok(&mut s, &sql), ["100"]);
+}
