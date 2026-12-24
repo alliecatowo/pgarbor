@@ -42,3 +42,22 @@ fn stored_default_check_and_view_keep_their_values_under_another_datestyle_and_a
     assert_eq!(seen(&mut s, "SELECT id || '|' || d FROM t ORDER BY id"), "1|02/01/2025");
 }
 
+#[test]
+fn self_join_keeps_rows_that_a_case_insensitive_join_tells_apart_under_the_index_collation() {
+    // The unique index compares k under "C", where 'X' and 'x' are different keys, so both rows of b with id 1 and
+    // k = 'x' under "C" stay. The join equates a.k and b.k under ci, which calls them equal: a is not the same row.
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+        CREATE TABLE sj (id int, k text COLLATE ci);
+        CREATE UNIQUE INDEX sj_idx ON sj (id, k COLLATE \"C\");
+        INSERT INTO sj VALUES (1, 'X'), (1, 'x')",
+    );
+    assert_eq!(
+        seen(&mut s, "SELECT count(*) FROM sj a JOIN sj b ON a.id = b.id AND a.k = b.k AND b.k = 'x' COLLATE \"C\""),
+        "2"
+    );
+}
+

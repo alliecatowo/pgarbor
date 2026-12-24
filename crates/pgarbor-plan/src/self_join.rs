@@ -179,7 +179,9 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
             })
     });
     let unique = proof.is_some_and(|i| {
-        i.key_columns().iter().filter_map(|k| k.column).filter(|n| !joined.iter().any(|j| j.0 == *n)).all(|n| {
+        // A key that the join equates under the index's collation needs nothing from `a`. Any other key is proved by a
+        // constant on `b`, and `a` must then have the same constant under the same collation.
+        i.key_columns().iter().filter_map(|k| k.column.map(|n| (n, k.collation))).filter(|(n, kc)| !joined.iter().any(|j| j.0 == *n && collations_agree(st, *kc, j.1))).all(|(n, _)| {
             of_b.iter().filter(|c| c.0 == n).all(|(_, c, v)| of_a.iter().any(|(m, d, w)| *m == n && c == d && w.kind == v.kind))
         })
     });
