@@ -1368,6 +1368,41 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
+/// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
+/// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
+fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+    if !is_plain_scan(child) {
+        return None;
+    }
+    let rowid = child.vars.get(slot? as usize)?.clone();
+    let mut exprs = match op {
+        ModifyOp::Delete => Vec::new(),
+        ModifyOp::Update => {
+            // Field and element assignments have no expression form here yet (PG merges them into one
+            // FieldStore per column): keep the input row as the output rather than refuse the EXPLAIN.
+            let assigned = |(_, v): &(i16, BoundExpr)| v.any(&mut |x| matches!(x.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)));
+            if assigns.iter().any(assigned) {
+                return None;
+            }
+            let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
+            sorted.sort_by_key(|(attnum, _)| *attnum);
+            sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
+        }
+        ModifyOp::Insert | ModifyOp::Merge => return None,
+    };
+    exprs.push(rowid);
+    Some((exprs, terms_level(child)))
+}
+
+/// A table scan, possibly under filters: its output is the table row.
+fn is_plain_scan(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => true,
+        NodeKind::Filter(f) => is_plain_scan(&f.input),
+        _ => false,
+    }
+}
+
 /// Annotate a shown node: its children (the inner side of a nested loop runs with the rendered `inner_params` pushed),
 /// then the names of the sub-selects folded into it, then its properties.
 fn ann_shown(
@@ -1383,6 +1418,10 @@ fn ann_shown(
         NodeKind::NestedLoop(n) => Some(n.inner_params.clone()),
         _ => None,
     };
+    let dml = match &node.kind {
+        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default())),
+        _ => None,
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -1392,7 +1431,11 @@ fn ann_shown(
             let texts = render_all(st, params, scope)?;
             outer.push(texts);
         }
-        let given = ann(st, child, Pending::default(), outer, visited);
+        let mut child_pend = Pending::default();
+        if i == 0 {
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns)| dml_scan_output(*op, *slot, assigns, child));
+        }
+        let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
             outer.pop();
         }

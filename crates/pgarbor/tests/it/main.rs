@@ -43,6 +43,8 @@ mod sql_view_writes;
 mod foreign_objects;
 mod object_identity;
 mod role_in_other_database;
+mod delete_scan_output;
+mod update_scan_output;
 mod returning_plan_output;
 mod routine_hooks;
 mod routine_utility_scope;
