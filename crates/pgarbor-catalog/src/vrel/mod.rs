@@ -188,6 +188,9 @@ fn registry() -> &'static HashMap<Oid, &'static dyn VirtualRelation> {
         for r in empty::EMPTY_RELATIONS {
             m.insert(r.0, r as &'static dyn VirtualRelation);
         }
+        for r in empty::toast_relations() {
+            m.insert(r.oid(), r as &'static dyn VirtualRelation);
+        }
         for r in unsupported::UNSUPPORTED_RELATIONS {
             m.insert(r.0, r as &'static dyn VirtualRelation);
         }
