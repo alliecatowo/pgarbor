@@ -287,24 +287,57 @@ impl Look<'_> {
                 continue;
             }
             let arms = grouped_arms(st.ctx.env, self.table.oid, self.scan.rt_index, &b.args);
-            if arms.len() < 2 {
-                // A condition on one column, which an index answers as a whole.
+            // A group of similar arms is searched as one or apart, without the OR they were taken out of.
+            let grouped = arms.len() < b.args.len();
+            if arms.len() < 2 && !grouped {
                 continue;
             }
+            let others: Vec<BoundExpr> = self.scan.quals.iter().filter(|other| !grouped || *other != q).cloned().collect();
             let mut paths = Vec::with_capacity(arms.len());
             for arm in arms {
-                let Some(path) = self.arm_path(st, arm)? else { continue 'next };
-                paths.push(path);
+                match &arm.kind {
+                    ExprKind::Bool(group) if group.op == BoolOp::Or => {
+                        let found = self.group_paths(st, &arm, &group.args, &others)?;
+                        if found.is_empty() {
+                            continue 'next;
+                        }
+                        paths.extend(found);
+                    }
+                    _ => {
+                        let Some(path) = self.arm_path(st, arm, &others, true)? else { continue 'next };
+                        paths.push(path);
+                    }
+                }
             }
-            out.push(Path::any_of(self.rel, paths));
+            // One search for all of them is among the paths of the indexes already.
+            if paths.len() > 1 {
+                out.push(Path::any_of(self.rel, paths));
+            }
         }
         Ok(out)
     }
 
+    /// The cheaper of one search for a group of similar arms and a search for each (PG `make_bitmap_paths_for_or_group`).
+    fn group_paths<'c>(&self, st: &mut PlannerState<'c>, group: &BoundExpr, members: &[BoundExpr], others: &[BoundExpr]) -> Result<Vec<Path<'c>>> {
+        let joint = self.arm_path(st, group.clone(), others, false)?;
+        if joint.is_some() && others.is_empty() {
+            return Ok(joint.into_iter().collect());
+        }
+        let mut split = Vec::with_capacity(members.len());
+        for member in members {
+            let Some(path) = self.arm_path(st, member.clone(), others, true)? else { return Ok(joint.into_iter().collect()) };
+            split.push(path);
+        }
+        let apart: f64 = split.iter().map(|p| p.total).sum();
+        Ok(match joint {
+            Some(joint) if joint.total < apart => vec![joint],
+            _ => split,
+        })
+    }
+
     /// The best path for the rows that pass `arm` of an OR and every condition of the scan.
-    fn arm_path<'c>(&self, st: &mut PlannerState<'c>, arm: BoundExpr) -> Result<Option<Path<'c>>> {
+    fn arm_path<'c>(&self, st: &mut PlannerState<'c>, arm: BoundExpr, others: &[BoundExpr], nested: bool) -> Result<Option<Path<'c>>> {
         let conds = split_conjuncts(arm);
-        let others = &self.scan.quals;
         let mut quals = conds.clone();
         quals.extend(others.iter().filter(|q| !conds.contains(q)).cloned());
         // The arm itself may be evaluated before the policies, as the whole OR may.
@@ -323,7 +356,9 @@ impl Look<'_> {
                 paths.push(Path::of_other_method(self.rel, s));
             }
         }
-        paths.extend(self.or_paths(st, &conds)?);
+        if nested {
+            paths.extend(self.or_paths(st, &conds)?);
+        }
         Ok(choose_and(st.ctx.env, self.rel, others, paths))
     }
 }

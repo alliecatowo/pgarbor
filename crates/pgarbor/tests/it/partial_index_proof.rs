@@ -40,3 +40,32 @@ fn pattern_operators_are_estimated_like_the_comparisons() {
         assert_eq!(top(pattern), top(plain), "{pattern}");
     }
 }
+
+#[test]
+fn an_or_on_one_column_is_searched_arm_by_arm_when_that_is_cheaper() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE g (a int NOT NULL, b int NOT NULL, c int NOT NULL);
+         INSERT INTO g SELECT 1, 1, i FROM generate_series(1, 1000) i;
+         INSERT INTO g SELECT i, 2, 2 FROM generate_series(1, 1000) i;
+         VACUUM ANALYZE g; CREATE INDEX g_a_b ON g (a, b); CREATE INDEX g_b_c ON g (b, c); ANALYZE g",
+    )
+    .expect("setup");
+    let out = s.simple_query("EXPLAIN (COSTS OFF) SELECT * FROM g WHERE a = 1 AND (b = 1 OR b = 2) AND c = 2").expect("explain");
+    let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+    let plan: Vec<String> = rows.iter().map(|r| match &r[0] { Datum::Text(line) => line.trim().to_string(), other => panic!("{other:?}") }).collect();
+    assert_eq!(
+        plan,
+        [
+            "Bitmap Heap Scan on g",
+            "Recheck Cond: (((b = 1) AND (c = 2)) OR ((a = 1) AND (b = 2)))",
+            "Filter: ((a = 1) AND (c = 2))",
+            "->  BitmapOr",
+            "->  Bitmap Index Scan on g_b_c",
+            "Index Cond: ((b = 1) AND (c = 2))",
+            "->  Bitmap Index Scan on g_a_b",
+            "Index Cond: ((a = 1) AND (b = 2))",
+        ]
+    );
+}
