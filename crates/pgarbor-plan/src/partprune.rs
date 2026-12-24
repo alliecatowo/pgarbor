@@ -127,6 +127,16 @@ impl PruneTree {
         }
     }
 
+    /// Number the children from `by` on: they come after those of others.
+    pub(crate) fn shift(&mut self, by: usize) {
+        for (_, member) in &mut self.members {
+            match member {
+                PruneMember::Child(at) => *at += by,
+                PruneMember::Below(tree) => tree.shift(by),
+            }
+        }
+    }
+
     /// Number the children that stay and forget the others, and the start steps too.
     pub fn keep(&mut self, kept: &BTreeSet<usize>) {
         self.keep_with(kept, true);

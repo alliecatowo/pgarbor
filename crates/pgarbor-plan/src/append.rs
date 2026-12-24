@@ -13,7 +13,7 @@ use crate::context::PlannerState;
 use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::ordered_append::PartitionOrder;
-use crate::partprune::PruneTree;
+use crate::partprune::{PruneMember, PruneTree};
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::{AppendNode, NodeKind, OutCol, SortKeySpec};
 use crate::scan_cost::Cost;
@@ -139,7 +139,39 @@ pub(crate) fn append(st: &PlannerState, inputs: Vec<Rc<Path>>, keys: Vec<SortKey
         let flat = if input.parts.is_empty() { std::slice::from_ref(input) } else { &input.parts };
         parts.extend(flat.iter().cloned());
     }
-    node(st, &inputs, parts, keys.clone(), keys, (cost, rows), shape)
+    // The pruning of inputs whose parts become parts of this node goes with them.
+    let shape = match combined_pruning(&inputs) {
+        Some(prune) if shape.prune.is_none() => Rc::new(Shape {
+            vars: shape.vars.clone(),
+            out: shape.out.clone(),
+            rels: shape.rels.clone(),
+            prune: Some(prune),
+            partition_order: None,
+        }),
+        _ => Rc::clone(shape),
+    };
+    node(st, &inputs, parts, keys.clone(), keys, (cost, rows), &shape)
+}
+
+/// One tree for the parts that `inputs` give to a node, if any of them has run-time pruning (PG gives an `Append`
+/// one list of pruning hierarchies). A step-less root leaves every entry to its own steps, and a part without any always
+/// stays.
+fn combined_pruning(inputs: &[Rc<Path>]) -> Option<Box<PruneTree>> {
+    let bounds = inputs.iter().find_map(|input| input.prune.as_ref())?.bounds.clone();
+    let mut members = Vec::new();
+    let mut at = 0;
+    for input in inputs {
+        match &input.prune {
+            Some(tree) if !input.parts.is_empty() => {
+                let mut tree = PruneTree::clone(tree);
+                tree.shift(at);
+                members.push((0, PruneMember::Below(Box::new(tree))));
+            }
+            _ => members.extend((at..at + input.parts.len().max(1)).map(|i| (0, PruneMember::Child(i)))),
+        }
+        at += input.parts.len().max(1);
+    }
+    Some(Box::new(PruneTree { bounds, start: Vec::new(), scan: Vec::new(), members }))
 }
 
 /// An `Append` of inputs that are each sorted by `keys` and follow each other in that order.
@@ -164,8 +196,8 @@ fn node(st: &PlannerState, inputs: &[Rc<Path>], parts: Vec<Rc<Path>>, order: Vec
         None => k,
     };
     let keys: Vec<SortKeySpec> = keys.into_iter().map(named).collect();
-    // The steps of run-time pruning count the inputs of this node, so it stays one.
-    let given = if shape.prune.is_none() { parts.clone() } else { Vec::new() };
+    let given = parts.clone();
+    let prune = shape.prune.as_deref().map(|p| Rc::new(p.clone()));
     let shape = Rc::clone(shape);
     let path = Path::new(st, cost, rows, width, move |st| {
         let mut children = Vec::with_capacity(parts.len());
@@ -180,7 +212,7 @@ fn node(st: &PlannerState, inputs: &[Rc<Path>], parts: Vec<Rc<Path>>, order: Vec
         node.vars.clone_from(&shape.vars);
         Ok(node)
     });
-    Path { order, disabled, parts: given, ..path }
+    Path { order, disabled, parts: given, prune, ..path }
 }
 
 /// The only input that is left, `part`, with its columns under the names of the `Append`.

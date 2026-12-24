@@ -232,7 +232,7 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
         for part in &path.parts {
             parts.push(Rc::new(project(st, part, &target)));
         }
-        Ok(Path { width, order: map_ordering(&path.order, &p.exprs, &p.exprs), parts, ..project(st, path, &target) })
+        Ok(Path { width, order: map_ordering(&path.order, &p.exprs, &p.exprs), parts, prune: path.prune.clone(), ..project(st, path, &target) })
     })
 }
 
@@ -673,8 +673,9 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         let order = if goal.every_order { order } else { rel.equal.useful(&order, goal) };
         // Conditions that cannot go into the inputs of an `Append` stay above it.
         let given: &[Rc<Path>] = if shown.quals.is_empty() { &path.parts } else { &[] };
-        let parts = given.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
-        rel.add(Path { order, width, rows: path.rows * share, parts, ..scan_of_subquery(st, path, cost, &shown) });
+        let parts: Vec<Rc<Path>> = given.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
+        let prune = path.prune.clone().filter(|_| !parts.is_empty());
+        rel.add(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, cost, &shown) });
     }
     Ok(rel)
 }
@@ -694,9 +695,15 @@ struct SubqueryShown {
 }
 
 /// The scan of the sub-query `child`.
-fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) -> Result<PlanNode> {
+fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubqueryShown) -> Result<PlanNode> {
     if child.vars.len() != child.width() || child.vars.len() != shown.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
+    }
+    // The `Append` of a `UNION ALL` stands for the sub-query (PG `apprelids`), which takes a name among the tables.
+    if let NodeKind::Append(append) = &mut child.kind {
+        if append.rels.is_empty() {
+            append.rels.push(shown.rt_index);
+        }
     }
     let level = st.cur_level;
     let child_exprs = child.vars.clone();

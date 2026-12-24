@@ -419,7 +419,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
             } else {
                 flattened = true;
                 let parts = path.parts.iter().map(|p| Rc::new(of_columns(st, p, &columns))).collect();
-                Path { parts, ..of_columns(st, path, &columns) }
+                Path { parts, prune: path.prune.clone(), ..of_columns(st, path, &columns) }
             };
             of_part.add(Path { order: in_whole, ..made });
         }
