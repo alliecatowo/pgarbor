@@ -430,6 +430,7 @@ mod viewdef_alias_and_json_default;
 mod explain_merge_returning;
 mod statement_restart;
 mod autovacuum;
+mod vacuum_room;
 mod computed_outer_join_columns;
 mod sub_queries_without_from;
 mod constant_grouping_keys;
