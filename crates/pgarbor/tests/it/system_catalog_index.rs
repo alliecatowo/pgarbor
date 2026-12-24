@@ -1,0 +1,44 @@
+//! System catalogs are read through their indexes. Expected plans are those of PostgreSQL 18.6.
+
+use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor_types::Datum;
+
+fn lines(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
+    let out = s.simple_query(sql).expect("query");
+    let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+    rows.iter().map(|r| match &r[0] { Datum::Text(t) => t.to_string(), other => format!("{other:?}") }).collect()
+}
+
+#[test]
+fn catalog_queries_use_the_system_indexes() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    let plan = lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM pg_proc WHERE proname ~ '^(abc)$'");
+    assert_eq!(
+        plan,
+        [
+            "Index Scan using pg_proc_proname_args_nsp_index on pg_proc",
+            "  Index Cond: (proname = 'abc'::text)",
+            "  Filter: (proname ~ '^(abc)$'::text)",
+        ]
+    );
+    let plan = lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) SELECT proname, proargtypes, pronamespace FROM pg_proc \
+         WHERE (proname, pronamespace) > ('abs', 0) ORDER BY proname, proargtypes, pronamespace LIMIT 1",
+    );
+    assert_eq!(
+        plan,
+        [
+            "Limit",
+            "  ->  Index Only Scan using pg_proc_proname_args_nsp_index on pg_proc",
+            "        Index Cond: (ROW(proname, pronamespace) > ROW('abs'::name, '0'::oid))",
+        ]
+    );
+    // The rows of an index scan are those of the catalog as the transaction sees it.
+    s.simple_query("BEGIN; CREATE TABLE made_here (a int, b int)").expect("setup");
+    let columns = lines(&mut s, "SELECT attname FROM pg_attribute WHERE attrelid = 'made_here'::regclass AND attnum > 0");
+    assert_eq!(columns.len(), 2);
+    s.simple_query("ROLLBACK").expect("rollback");
+    assert!(lines(&mut s, "SELECT relname FROM pg_class WHERE relname = 'made_here'").is_empty());
+}

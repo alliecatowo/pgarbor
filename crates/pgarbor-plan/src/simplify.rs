@@ -406,7 +406,8 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 None => return Ok(None),
             };
             // Without multidims, array-valued elements would need dimension merging: leave those alone.
-            if !a.multidims && items.iter().any(|d| matches!(d, Datum::Array(_))) {
+            // An `int2vector` (22) or `oidvector` (30) is one value, although it is stored as an array.
+            if !a.multidims && !matches!(a.elem_type, 22 | 30) && items.iter().any(|d| matches!(d, Datum::Array(_))) {
                 return Ok(None);
             }
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;

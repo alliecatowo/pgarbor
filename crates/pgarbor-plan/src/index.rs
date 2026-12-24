@@ -305,10 +305,8 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
     if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
         return Vec::new();
     }
-    // The bounds compare as text does, which a `bpchar` class of another family does not.
-    if index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR) {
-        return Vec::new();
-    }
+    // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
+    let bpchar_class = index_am::opclass_input_type(env, key.opclass) == Some(oids::BPCHAR);
     let bounds = |(pos, q): (usize, &BoundExpr)| {
         let implied = implied_prefix_test(q);
         let ExprKind::Op(o) = &implied.as_ref().unwrap_or(q).kind else { return None };
@@ -318,6 +316,9 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             return None;
         }
         let (_, key_ty) = key_of(l)?;
+        if bpchar_class && l.ty.oid != oids::BPCHAR {
+            return None;
+        }
         // A `name` key is compared with the text bounds by the operators of the two types.
         if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR | oids::NAME) {
             return None;
@@ -405,7 +406,7 @@ fn prefix_cond(key: &BoundExpr, name: &str, value: &BoundExpr) -> Option<BoundEx
         let op = operators_named(name).find(|o| o.left == oids::NAME && o.right == oids::TEXT)?;
         OpRef { op: op.oid, proc: op.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }
     } else {
-        builtin_op(name, oids::TEXT)?
+        builtin_op(name, if key.ty.oid == oids::BPCHAR { oids::BPCHAR } else { oids::TEXT })?
     };
     Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), TypeId::BOOL))
 }
@@ -878,7 +879,8 @@ fn range_test(env: &CatalogEnv, cmp: Cmp, q: &QualInfo, key: &IndexKey) -> Optio
 
 /// The conditions on `key` that a pattern with a fixed prefix implies.
 fn prefix_tests(p: &PrefixBounds, key: &IndexKey) -> Vec<(BoundExpr, Test)> {
-    let text = |s: &str| BoundExpr::constant(Datum::Text(s.into()), TypeId::of(oids::TEXT));
+    let ty = if p.key.ty.oid == oids::BPCHAR { oids::BPCHAR } else { oids::TEXT };
+    let text = |s: &str| BoundExpr::constant(Datum::Text(s.into()), TypeId::of(ty));
     let value = text(&p.prefix);
     let mut out = Vec::new();
     if p.exact {

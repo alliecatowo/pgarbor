@@ -16,6 +16,7 @@ mod multirange_types;
 mod network_index;
 mod predefined_data_roles;
 mod partial_index_proof;
+mod system_catalog_index;
 mod plan_costs;
 mod range_support;
 mod locking_clauses;
