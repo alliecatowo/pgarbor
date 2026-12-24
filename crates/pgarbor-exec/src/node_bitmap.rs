@@ -162,7 +162,8 @@ impl RowSource for BitmapSource {
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
-                self.found += spans.iter().map(|s| (s.hi - s.lo).saturating_add(1)).sum::<u64>();
+                // A span of a lossy index can be open-ended, so the count stops at the largest number.
+                self.found = spans.iter().fold(self.found, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1)));
                 self.out.insert(spans.into_iter())
             }
         };
