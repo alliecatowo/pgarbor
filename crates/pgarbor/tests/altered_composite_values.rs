@@ -28,3 +28,16 @@ fn an_added_attribute_leaves_earlier_values_readable() {
     execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c text");
     assert_eq!(seen(&mut s, "SELECT v::text, (v).b::text FROM r"), "(1,\"\\\\x78\",)|\\x78");
 }
+
+#[test]
+fn an_index_is_not_dropped_while_it_is_rebuilt_concurrently() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (i int); INSERT INTO t VALUES (1)");
+    execute(&mut s, "CREATE FUNCTION f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS 'begin drop index if exists public.other; return $1; end'");
+    execute(&mut s, "CREATE INDEX one ON t (f(i)); CREATE INDEX other ON t (i)");
+    assert_eq!(
+        seen(&mut s, "REINDEX TABLE CONCURRENTLY t"),
+        "55006 cannot DROP INDEX \"other\" because it is being used by active queries in this session"
+    );
+}
