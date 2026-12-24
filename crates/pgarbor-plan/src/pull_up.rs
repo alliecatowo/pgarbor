@@ -74,6 +74,14 @@ pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Re
             st.view_access.push(crate::plan::ViewAccess { view, select_cols, check_as });
         }
         crate::unscanned::require_lock(st, &entry);
+        for output in &part.outputs {
+            output.any(&mut |e| {
+                if matches!(e.kind, ExprKind::SubLink(_)) {
+                    st.pulled_sublinks.push(e.clone());
+                }
+                false
+            });
+        }
         merge(out.get_or_insert_with(|| sel.clone()), part, &place)?;
     }
     if let Some(out) = &out {

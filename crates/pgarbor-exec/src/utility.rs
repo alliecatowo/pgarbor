@@ -1111,6 +1111,10 @@ fn reindex(
             continue;
         }
         lock_for_reindex(cx, item)?;
+        // PG `reindex_index`: an index that a query of this session has open is not rebuilt under it.
+        for &index in &item.indexes {
+            crate::after::check_not_in_use(cx, cx.se.env.snapshot(), index, "REINDEX INDEX")?;
+        }
         // The new sizes are recorded in the catalog: take its lock before the first write.
         cx.txn.lock_ddl()?;
         // An index left invalid (failed CREATE INDEX CONCURRENTLY) becomes valid by rebuilding.

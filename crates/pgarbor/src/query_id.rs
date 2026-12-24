@@ -1,6 +1,7 @@
 //! The query identifier `pg_stat_activity.query_id` reports while `compute_query_id` asks for one.
 //!
-//! PostgreSQL does not promise the value across versions or platforms. What it does promise is that
+//! Plannable statements are then identified by their analysis (`pgarbor_sql::jumble`); this covers
+//! the others. PostgreSQL does not promise the value across versions or platforms. What it does promise is that
 //! statements differing only in constants, spacing and comments share one identifier, so this hashes
 //! the statement's tokens with every constant replaced by one placeholder.
 
