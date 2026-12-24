@@ -572,3 +572,64 @@ fn a_stored_row_default_follows_the_attributes_of_the_type() {
     execute(&mut s, "ALTER TYPE ct DROP ATTRIBUTE b; ALTER TYPE ct RENAME TO ct2");
     check(&mut s, &[("SELECT g()", "(3,)"), ("INSERT INTO td(i) VALUES (2)", ""), ("SELECT c::text, j FROM td WHERE i = 2", "(5,)|(6,)")]);
 }
+
+/// A conflicting row is stored: its `ctid` is read from the row, not taken for that of a new one.
+#[test]
+fn on_conflict_reads_the_ctid_of_the_conflicting_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(
+        &mut s,
+        &[
+            ("CREATE TABLE t(k int PRIMARY KEY, n int)", ""),
+            ("INSERT INTO t VALUES (1,0)", ""),
+            ("CREATE VIEW v_eq AS SELECT * FROM t WHERE ctid = '(0,1)'", ""),
+            ("CREATE VIEW v_hide AS SELECT * FROM t WHERE ctid <> '(0,1)'", ""),
+            ("CREATE VIEW v_gt AS SELECT * FROM t WHERE ctid > '(0,0)' AND ctid < '(100,0)'", ""),
+            ("CREATE VIEW v_sub AS SELECT * FROM t WHERE EXISTS (SELECT 1 WHERE t.ctid < '(100,0)')", ""),
+            ("CREATE VIEW v_chk AS SELECT * FROM t WHERE ctid < '(100,0)' WITH CHECK OPTION", ""),
+            ("CREATE VIEW v_chku AS SELECT * FROM t WHERE ctid > '(100,0)' WITH CHECK OPTION", ""),
+            ("INSERT INTO v_gt VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=1 RETURNING n", "1"),
+            ("INSERT INTO v_sub VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=2 RETURNING n", "2"),
+            ("INSERT INTO v_hide VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=3 RETURNING n", "3"),
+            ("INSERT INTO v_chk VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=4 RETURNING n", "4"),
+            ("INSERT INTO v_chk VALUES (2,1) ON CONFLICT (k) DO UPDATE SET n=5 RETURNING n", "1"),
+            ("INSERT INTO v_chku VALUES (3,1) ON CONFLICT (k) DO UPDATE SET n=6 RETURNING n", "44000 new row violates check option for view \"v_chku\""),
+            ("INSERT INTO v_chku VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=7 RETURNING n", "55000 conflicting row is not visible through view \"v_chku\""),
+            ("TRUNCATE t; INSERT INTO t VALUES (1,0)", ""),
+            ("INSERT INTO v_eq VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=8 RETURNING n", "8"),
+            ("INSERT INTO v_eq VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=9 RETURNING n", "55000 conflicting row is not visible through view \"v_eq\""),
+            ("INSERT INTO v_eq VALUES (4,1) RETURNING n", "1"),
+            ("UPDATE v_chk SET n=10 WHERE k=1 RETURNING n", "10"),
+            ("CREATE VIEW v_x AS SELECT * FROM t WHERE xmin::text <> '0' AND cmin::text <> '99' AND xmax::text <> '1' AND tableoid='t'::regclass WITH CHECK OPTION", ""),
+            ("INSERT INTO v_x VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=11 RETURNING n", "11"),
+            ("INSERT INTO v_x VALUES (6,1) RETURNING n", "1"),
+            ("CREATE TABLE p(k int PRIMARY KEY, n int) PARTITION BY RANGE(k)", ""),
+            ("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)", ""),
+            ("INSERT INTO p VALUES (1,0)", ""),
+            ("CREATE VIEW vp AS SELECT * FROM p WHERE ctid < '(100,0)' AND tableoid='p1'::regclass", ""),
+            ("CREATE VIEW vpc AS SELECT * FROM p WHERE ctid < '(100,0)' WITH CHECK OPTION", ""),
+            ("INSERT INTO vp VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=12 RETURNING n", "12"),
+            ("INSERT INTO vpc VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=13 RETURNING n", "13"),
+            ("INSERT INTO vpc VALUES (2,1) ON CONFLICT (k) DO UPDATE SET n=14 RETURNING n", "1"),
+            ("CREATE ROLE pr220_u", ""),
+            ("CREATE TABLE r(k int PRIMARY KEY, n int)", ""),
+            ("INSERT INTO r VALUES (1,0)", ""),
+            ("ALTER TABLE r ENABLE ROW LEVEL SECURITY", ""),
+            ("CREATE POLICY a ON r USING (ctid < '(100,0)' AND tableoid='r'::regclass) WITH CHECK (true)", ""),
+            ("GRANT ALL ON r TO pr220_u", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=15 RETURNING n", "42501 new row violates row-level security policy for table \"r\""),
+            ("RESET ROLE", ""),
+            ("ALTER POLICY a ON r USING (ctid > '(100,0)')", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=16 RETURNING n", "42501 new row violates row-level security policy (USING expression) for table \"r\""),
+            ("RESET ROLE", ""),
+            ("ALTER POLICY a ON r USING (true) WITH CHECK (ctid > '(100,0)')", ""),
+            ("SET ROLE pr220_u", ""),
+            ("INSERT INTO r VALUES (7,1) ON CONFLICT (k) DO UPDATE SET n=17 RETURNING n", "1"),
+            ("INSERT INTO r VALUES (1,1) ON CONFLICT (k) DO UPDATE SET n=18 RETURNING n", "18"),
+            ("RESET ROLE", ""),
+        ],
+    );
+}
