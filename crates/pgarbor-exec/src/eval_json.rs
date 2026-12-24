@@ -391,6 +391,8 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
             ExprKind::Cast(c) => {
                 let env: &dyn TypeEnv = &ex.cx.se.env;
                 err.sqlstate == SqlState::CHECK_VIOLATION
+                    // A cast that is not immutable is not folded by PG's planner: it fails softly, as it runs.
+                    || d.volatility() != pgarbor_types::catalog_data::Volatility::Immutable
                     || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
             }
             _ => false,

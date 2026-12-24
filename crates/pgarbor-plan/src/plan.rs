@@ -1473,6 +1473,10 @@ pub struct ModifyTableNode {
     /// that does not exist (amendment pgarbor-sql-returning-old-new). For MERGE the input row ends with
     /// `returning_system` of the changed row, of the old and of the new one.
     pub returning_versions: bool,
+    /// The target is partitioned and RETURNING reads `xmin`, `xmax`, `cmin` or `cmax` of the new row: PG
+    /// holds some rows routed to a partition in a slot without them and fails when it returns one
+    /// (amendment pgarbor-plan-returning-routed).
+    pub returning_routed_system: bool,
     /// `ModifyOp::Merge` only (amendment pgarbor-plan-merge-wco).
     pub merge: Option<MergeSpec>,
 }

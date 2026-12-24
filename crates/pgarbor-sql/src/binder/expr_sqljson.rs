@@ -239,8 +239,14 @@ fn behavior(
         ("empty" | "empty_array", SqlJsonOp::Query) => Some(JsonBehavior::EmptyArray),
         ("empty_object", SqlJsonOp::Query) => Some(JsonBehavior::EmptyObject),
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
-            let arg = bind_arg(b, call.expr(number(item, "arg"))?, ec)?;
-            check_default_expr(&arg.expr, arg.pos)?;
+            let src = call.expr(number(item, "arg"))?;
+            let arg = bind_arg(b, src, ec)?;
+            // PG reports a sub-select DEFAULT at its opening parenthesis (the SubLink location).
+            let pos = match src {
+                Expr::Subquery(q) => super::expr_sublink::open_paren_pos(b, b.pos(&**q)),
+                _ => arg.pos,
+            };
+            check_default_expr(&arg.expr, pos)?;
             // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
             let env: &dyn TypeEnv = b.env;
             let base = base_type_and_typmod(env, returning.oid, -1).0;

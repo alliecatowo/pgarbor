@@ -83,6 +83,7 @@ struct ModifyTableOp {
     returning: Vec<BoundExpr>,
     returning_extra_from: Option<u32>,
     returning_versions: bool,
+    returning_routed_system: bool,
     /// System columns after each `tableoid` of the RETURNING input.
     returning_system: Vec<i16>,
     merge: Option<MergeSpec>,
@@ -345,6 +346,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         returning_extra_from: n.returning_extra_from,
         returning_versions: n.returning_versions,
         returning_system: n.returning_system.clone(),
+        returning_routed_system: n.returning_routed_system,
         merge: n.merge.clone(),
         policy,
         started: false,
@@ -463,7 +465,7 @@ impl ModifyTableOp {
             let spec = self.merge.as_ref().ok_or_else(|| PgError::internal("MERGE ModifyTable without a merge spec"))?;
             let want_returning = !self.returning.is_empty();
             let mut kept: Vec<Row> = Vec::new();
-            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
+            let (done, split) = run_merge(ex, &p.td, &self.target, spec, self.rowid_slot, (&self.policy.system, &self.returning_system, self.returning_routed_system), &input_rows, want_returning, &mut kept, &mut p.ticks)?;
             p.count = done.iter().sum();
             let [inserted, updated, deleted] = done;
             let skipped = (input_rows.len() as u64 + split).saturating_sub(p.count);
@@ -601,6 +603,18 @@ impl ModifyTableOp {
         old: Option<(&[Datum], pgarbor_common::Oid)>,
         new: Option<(&[Datum], pgarbor_common::Oid)>,
     ) -> Result<()> {
+        if self.returning_routed_system {
+            // The slot PG returns: for a row an UPDATE moved, that of a source partition with the parent's
+            // layout is a table's, and serves.
+            let (root, source) = (self.target.table.oid, old.map(|(_, oid)| oid));
+            let routed = match source {
+                Some(source) if self.op == ModifyOp::Update => source != table && !has_layout_of(ex, source, root)?,
+                _ => true,
+            };
+            if routed {
+                check_routed_system(ex, root, table)?;
+            }
+        }
         r.push(Datum::Oid(table));
         ex.push_changed_columns(r, shown, &self.returning_system)?;
         if self.returning_versions {
@@ -771,7 +785,7 @@ fn run_merge(
     target: &ModifyTarget,
     spec: &MergeSpec,
     rowid_slot: Option<u32>,
-    (target_system, returning_system): (&[(u32, i16)], &[i16]),
+    (target_system, returning_system, returning_routed_system): (&[(u32, i16)], &[i16], bool),
     input_rows: &[Row],
     want_returning: bool,
     kept: &mut Vec<Row>,
@@ -997,7 +1011,10 @@ fn run_merge(
                             count[INSERTED] += 1;
                             crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                             if want_returning {
-                                kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", inserted.table))?);
+                                if returning_routed_system {
+                                    check_routed_system(ex, td.oid, inserted.table)?;
+                                }
+kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, input_row, "INSERT", inserted.table))?);
                             }
                         }
                     }
@@ -1023,7 +1040,10 @@ fn run_merge(
                         count[INSERTED] += 1;
                         crate::triggers::record_change(ex.cx, td, TriggerEvent::Insert, None, Some(&inserted.row));
                         if want_returning {
-                            kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", inserted.table))?);
+                            if returning_routed_system {
+                                    check_routed_system(ex, td.oid, inserted.table)?;
+                                }
+kept.push(with_system(ex, ret_row(&inserted.row, &nulls, &inserted.row, &input_row, "INSERT", inserted.table))?);
                         }
                     }
                 }
@@ -1323,4 +1343,22 @@ mod tests {
         assert!(input_slot_mut(&mut row, 0).is_ok());
         assert!(input_slot_mut(&mut row, 3).is_err());
     }
+}
+
+/// Whether partition `leaf` stores its rows as `root` lays them out, dropped columns included.
+fn has_layout_of(ex: &Executor, leaf: pgarbor_common::Oid, root: pgarbor_common::Oid) -> Result<bool> {
+    let leaf = crate::tabledesc::table_desc(&*ex.cx, leaf)?;
+    let root = crate::tabledesc::table_desc(&*ex.cx, root)?;
+    Ok(leaf.cols.len() == root.cols.len()
+        && leaf.cols.iter().zip(&root.cols).all(|(a, b)| a.dropped == b.dropped && (a.dropped || a.name == b.name)))
+}
+
+/// Fail as PG's `tts_virtual_getsysattr` does when `leaf` has the layout of the partitioned `root`: PG then
+/// returns the routed row from the slot the statement built. A partition that needs its rows converted
+/// has a slot of its own, which has the system columns.
+fn check_routed_system(ex: &Executor, root: pgarbor_common::Oid, leaf: pgarbor_common::Oid) -> Result<()> {
+    if has_layout_of(ex, leaf, root)? {
+        return Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "cannot retrieve a system column in this context"));
+    }
+    Ok(())
 }
