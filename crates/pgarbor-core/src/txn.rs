@@ -277,6 +277,10 @@ pub struct Txn {
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
+    /// The statement (`statements`) that last took a catalog lock.
+    catalog_locked_in: Option<u64>,
+    /// The running statement changes only objects that other catalog writers cannot touch.
+    parallel_ddl: bool,
     pub(crate) overlay: Overlay,
     /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
     pub(crate) guarded: Vec<GuardedWrite>,
@@ -413,6 +417,8 @@ impl Txn {
             pinned_snapshot: None,
             indexed_later: Default::default(),
             statements: 0,
+            catalog_locked_in: None,
+            parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
@@ -960,6 +966,34 @@ impl Txn {
     /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
     pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
         OwnView { view, overlay: &self.overlay }
+    }
+
+    /// Whether the running statement has taken a catalog lock. It may have written catalog rows then,
+    /// which a restart would not undo.
+    pub fn catalog_locked_this_statement(&self) -> bool {
+        self.catalog_locked_in == Some(self.statements)
+    }
+
+    pub fn note_catalog_lock(&mut self) {
+        self.catalog_locked_in = Some(self.statements);
+    }
+
+    /// Whether catalog writes share the catalog lock with other transactions.
+    pub fn parallel_ddl(&self) -> bool {
+        self.parallel_ddl
+    }
+
+    /// Returns the previous setting.
+    pub fn set_parallel_ddl(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.parallel_ddl, on)
+    }
+
+    /// The value of `key` under this transaction's writes, as its snapshot has it.
+    pub fn committed_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.snapshot.as_ref() {
+            Some(snapshot) => snapshot.base_get(key),
+            None => Ok(None),
+        }
     }
 
     /// Whether this transaction has written `key`.

@@ -55,13 +55,18 @@ use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr
 
 use crate::after::check_not_in_use;
 use crate::context::ExecContext;
-use crate::ddl_driver::run_ddl;
+use crate::ddl_driver::{lock_new_name, parallel_alter_table, parallel_create_table, run_ddl, with_parallel_ddl};
 use crate::ddl_followup::{run_followups, run_followups_by_table, ColumnRewrite};
 use crate::result::ExecResult;
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
+    let parallel = parallel_create_table(cx, spec);
+    with_parallel_ddl(cx, parallel, |cx| create_table(cx, spec))
+}
+
+fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
     crate::temp::check_temp_creation(cx, spec.persistence)?;
     // A table that names no access method takes `default_table_access_method`, unless it is a partition of a table
     // that has one.
@@ -78,7 +83,8 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
         }
     }
     crate::rel_locks::lock_create_table(cx, spec)?;
-    let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec)).map_err(|e| {
+    let locked = lock_new_name(cx, spec.namespace, &spec.name);
+    let (created, outcome) = locked.and_then(|()| run_ddl(cx, |ddl| ddl.create_table(spec))).map_err(|e| {
         let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Type, spec.namespace, &spec.name, e);
         let types: Vec<_> = spec.columns.iter().map(|c| crate::ddl_objects::Reference::Type(c.type_id.oid)).collect();
         crate::ddl_objects::reference_lost_wait(cx, &types, e)
@@ -109,6 +115,11 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
 
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
+    let parallel = parallel_alter_table(cx, alter.relation, &alter.commands)?;
+    with_parallel_ddl(cx, parallel, |cx| alter_table(cx, alter))
+}
+
+fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
     // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
     let mut tables = vec![table];

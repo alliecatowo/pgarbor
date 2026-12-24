@@ -36,7 +36,7 @@ use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
 use crate::after::check_not_in_use;
 use crate::context::ExecContext;
-use crate::ddl_driver::{run_ddl, run_shared_ddl};
+use crate::ddl_driver::{run_ddl, run_shared_ddl, stands_alone, with_parallel_ddl};
 use crate::ddl_followup::run_followups;
 use crate::error::{relation_lock_not_available, relation_vanished};
 use crate::perm;
@@ -149,6 +149,30 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
             return Ok(ExecResult::command(tag));
         }
     }
+    let parallel = parallel_drop(cx, d)?;
+    with_parallel_ddl(cx, parallel, |cx| drop_relations(cx, d, behavior, tag))
+}
+
+/// `DROP TABLE` and `DROP INDEX` without `CASCADE` run as parallel DDL if every target's table stands
+/// alone: then the locks on the targets cover what the statement writes.
+fn parallel_drop(cx: &ExecContext, d: &BoundDrop) -> Result<bool> {
+    use pgarbor_catalog::ddl::drop_stmt::DropKind;
+    if d.cascade || !matches!(d.kind, DropKind::Table | DropKind::Index) {
+        return Ok(false);
+    }
+    for target in &d.targets {
+        let env = &cx.se.env;
+        let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { continue };
+        let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(env.snapshot(), d.kind, class, &target.name)?;
+        let table = env.snapshot().index(oid).map_or(oid, |i| i.table);
+        if !stands_alone(cx, table)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn drop_relations(cx: &mut ExecContext, d: &BoundDrop, behavior: DropBehavior, tag: String) -> Result<ExecResult> {
     crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
@@ -201,6 +225,14 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
 }
 
 pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
+    let mut parallel = !t.cascade;
+    for &table in &t.tables {
+        parallel = parallel && stands_alone(cx, table)?;
+    }
+    with_parallel_ddl(cx, parallel, |cx| truncate(cx, t))
+}
+
+fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
     const TAG: &str = "TRUNCATE TABLE";
     cx.txn.check_writable(TAG)?;
     if t.tables.is_empty() {

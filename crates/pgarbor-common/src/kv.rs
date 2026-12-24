@@ -9,6 +9,10 @@ pub type KvIter<'a> = Box<dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>> + 'a>;
 /// Read access to an ordered byte keyspace (bytewise key order).
 pub trait KvRead {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    /// The value without the reader's own uncommitted writes. A view that has none returns [`KvRead::get`].
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get(key)
+    }
     /// Ascending iteration over keys within the bounds.
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>>;
 
