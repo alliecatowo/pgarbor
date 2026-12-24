@@ -59,6 +59,7 @@
 //! | [`empty`], [`unsupported`] | the rest |
 pub mod empty;
 mod init_privs;
+pub mod shmem;
 mod foreign;
 pub mod is_columns;
 pub mod is_constraints;
@@ -160,6 +161,7 @@ pub trait VirtualRelation: Sync + Send {
 
 const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     init_privs::RELATIONS,
+    shmem::RELATIONS,
     text_search::RELATIONS,
     triggers::RELATIONS,
     foreign::RELATIONS,

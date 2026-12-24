@@ -5,6 +5,7 @@ mod support;
 
 mod after_trigger_role;
 mod epq_sublinks;
+mod numa_shmem_view;
 mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;

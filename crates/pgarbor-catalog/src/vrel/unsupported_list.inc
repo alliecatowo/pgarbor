@@ -9,7 +9,6 @@ pub static UNSUPPORTED_RELATIONS: &[UnsupportedRelation] = &[
     UnsupportedRelation(relid::PG_AIOS),
     UnsupportedRelation(relid::PG_BACKEND_MEMORY_CONTEXTS),
     UnsupportedRelation(relid::PG_SHMEM_ALLOCATIONS),
-    UnsupportedRelation(relid::PG_SHMEM_ALLOCATIONS_NUMA),
 ];
 
 /// (oid, qualified name, reason) for every entry of [`UNSUPPORTED_RELATIONS`].
@@ -21,5 +20,4 @@ pub static UNSUPPORTED_REASONS: &[(Oid, &str, &str)] = &[
     (relid::PG_AIOS, "pg_catalog.pg_aios", "asynchronous I/O is not implemented"),
     (relid::PG_BACKEND_MEMORY_CONTEXTS, "pg_catalog.pg_backend_memory_contexts", "memory contexts are not tracked"),
     (relid::PG_SHMEM_ALLOCATIONS, "pg_catalog.pg_shmem_allocations", "shared memory is not used"),
-    (relid::PG_SHMEM_ALLOCATIONS_NUMA, "pg_catalog.pg_shmem_allocations_numa", "shared memory is not used"),
 ];
