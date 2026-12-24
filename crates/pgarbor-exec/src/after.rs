@@ -507,8 +507,8 @@ pub fn check_not_in_use(cx: &ExecContext, snap: &CatalogSnapshot, table: Oid, co
     };
     let (command, name) = match (snap.relation(table), snap.index(table)) {
         (Some(relation), _) => (command, relation.name.as_str()),
-        (None, Some(index)) => ("DROP INDEX", index.name.as_str()),
-        (None, None) => (command, ""),
+        (None, Some(index)) => (if command == "DROP TABLE" { "DROP INDEX" } else { command }, index.name.as_str()),
+        (None, None) => (command, snap.sequence(table).map_or("", |s| s.name.as_str())),
     };
     Err(PgError::new(SqlState::OBJECT_IN_USE, format!("cannot {command} \"{name}\" because {why}")))
 }

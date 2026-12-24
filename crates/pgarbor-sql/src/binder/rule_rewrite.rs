@@ -961,7 +961,7 @@ impl Source {
         rows.ctes = ctes_of(stmt).to_vec();
         let entry = RangeEntry {
             kind: RangeKind::Subquery { query: Box::new(rows) },
-            alias: "*rule_rows*".to_string(),
+            alias: crate::ir::RULE_ROWS_ALIAS.to_string(),
             columns,
             lateral: false,
             visible: false,

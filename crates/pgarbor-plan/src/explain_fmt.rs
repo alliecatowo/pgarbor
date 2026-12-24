@@ -456,6 +456,8 @@ pub struct ExplainSession {
     /// `EXPLAIN (SETTINGS)`: planner-relevant parameters that differ from their built-in defaults, with
     /// their `SHOW` values.
     pub settings: Vec<(String, String)>,
+    /// The identifier of the statement, which `VERBOSE` shows while `compute_query_id` is `on`.
+    pub query_id: Option<i64>,
     /// What planning took, for `BUFFERS` and `MEMORY`.
     pub planning: PlanningUsage,
     /// `track_io_timing`: show the time spent on the file.
@@ -570,6 +572,9 @@ fn build_and_emit(
                 let list: Vec<String> = session.settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
                 lines.push(format!("Settings: {}", list.join(", ")));
             }
+            if let Some(id) = session.query_id.filter(|_| options.verbose) {
+                lines.push(format!("Query Identifier: {id}"));
+            }
             let mut planning = Vec::new();
             if options.buffers {
                 planning.extend(buffer_lines(session.planning.buffers, session.io_timing).map(|(k, v)| format!("{k}: {v}")));
@@ -638,6 +643,9 @@ fn top_entries(
     if options.settings {
         let entries = session.settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
         top.push(("Settings".to_string(), Val::Obj(entries)));
+    }
+    if let Some(id) = session.query_id.filter(|_| options.verbose) {
+        top.push(("Query Identifier".to_string(), vnum(id as f64, 0)));
     }
     let mut planning = Vec::new();
     if options.buffers {
