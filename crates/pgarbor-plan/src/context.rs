@@ -219,6 +219,9 @@ pub struct PlannerState<'a> {
     pub grouped_values: Vec<BoundExpr>,
     /// Grouping expressions that read columns until a sub-query pulled up made them constant.
     pub pulled_grouping_keys: Vec<BoundExpr>,
+    /// Sub-selects that a column of a pulled-up sub-query stood for. PG looks for a window's run condition before
+    /// that pull-up, where it still reads the column.
+    pub pulled_sublinks: Vec<BoundExpr>,
     /// Who scans each table, for who may see its statistics.
     pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
@@ -326,6 +329,7 @@ impl<'a> PlannerState<'a> {
             view_access: Vec::new(),
             grouped_values: Vec::new(),
             pulled_grouping_keys: Vec::new(),
+            pulled_sublinks: Vec::new(),
             stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,

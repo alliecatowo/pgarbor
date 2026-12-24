@@ -76,7 +76,11 @@ pub(crate) fn mark_shown(
                 Some(scan) => {
                     // PG `trivial_subqueryscan`: a column that is resjunk here and not in the sub-select keeps the scan.
                     let junk = returned.is_some_and(|n| n < scan.width);
-                    if filtered || junk || scan.copied || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none()) {
+                    let other = junk || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none());
+                    // The rows a rule's action reads are a sub-query of the rewriter here only. PG puts OLD and NEW
+                    // into the action's own query, so without a condition on them there is no scan to name.
+                    let rewritten = alias(names, scan) == pgarbor_sql::ir::RULE_ROWS_ALIAS;
+                    if filtered || scan.copied || other && !rewritten {
                         *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
                     }
                     None

@@ -182,7 +182,7 @@ impl<'e> Printer<'e> {
             self.buf.push_str("ONLY ");
         }
         let now = current_name(self.env, *oid, name).to_string();
-        let rel = if self.opts.qualify_non_visible { self.env.qualified_class_name(*oid)? } else { quote_identifier(&now)? };
+        let rel = self.relation_name(*oid, &now)?;
         self.buf.push_str(&rel);
         if *refname != now {
             self.buf.push_str(" AS");
