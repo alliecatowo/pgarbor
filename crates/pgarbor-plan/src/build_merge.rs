@@ -246,7 +246,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                     }
                     number += 1;
                     let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
-                    pairs.extend(assign_fields(a, whole));
+                    pairs.extend(assign_fields(st, target, a, whole)?);
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {

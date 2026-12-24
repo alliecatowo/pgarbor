@@ -1102,7 +1102,12 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        SubLinkKind::Row => return Err(PgError::unimplemented("SQL-43", "row sub-select deparse")),
+        // Only `(a, b) = (SELECT ..)` of an UPDATE holds one.
+        SubLinkKind::Row => {
+            out.push('(');
+            push_query(ctx, &s.subquery, out)?;
+            out.push(')');
+        }
     }
     Ok(())
 }

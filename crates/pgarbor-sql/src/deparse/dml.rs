@@ -422,6 +422,19 @@ impl<'e> Printer<'e> {
                 ExprKind::Row(r) if names.len() > 1 && r.args.len() == names.len() => &r.args,
                 _ => single,
             };
+            if let Some((source, order)) = multiassign(&names, values) {
+                if !first {
+                    self.buf.push_str(", ");
+                }
+                first = false;
+                let mut targets = Vec::with_capacity(order.len());
+                for (name, steps) in order {
+                    targets.push(self.indirected(name, &steps, scope)?);
+                }
+                let t = self.expr(scope, source)?;
+                self.buf.push_str(&format!("({}) = {t}", targets.join(", ")));
+                continue;
+            }
             if names.len() > 1 && values.len() == 1 {
                 if !first {
                     self.buf.push_str(", ");
@@ -442,30 +455,7 @@ impl<'e> Printer<'e> {
                         if idx > 0 {
                             self.buf.push_str(", ");
                         }
-                        let mut target = name.clone();
-                        for step in steps {
-                            match step {
-                                IndirectStep::Field(field) => {
-                                    target.push('.');
-                                    target.push_str(&quote_identifier(field)?);
-                                }
-                                IndirectStep::Subscript(items, is_slice) => {
-                                    for item in items.iter() {
-                                        target.push('[');
-                                        if let Some(lo) = &item.lower {
-                                            target.push_str(&self.expr(scope, lo)?);
-                                        }
-                                        if *is_slice {
-                                            target.push(':');
-                                            if let Some(hi) = &item.upper {
-                                                target.push_str(&self.expr(scope, hi)?);
-                                            }
-                                        }
-                                        target.push(']');
-                                    }
-                                }
-                            }
-                        }
+                        let target = self.indirected(name, steps, scope)?;
                         let t = self.expr(scope, leaf)?;
                         self.buf.push_str(&format!("{target} = {t}"));
                     }
@@ -476,6 +466,35 @@ impl<'e> Printer<'e> {
             }
         }
         Ok(())
+    }
+
+    /// A column with the field and element path below it, as `col.field[i]`.
+    fn indirected(&mut self, name: &str, steps: &[IndirectStep<'_>], scope: &ScopeNamer<'_>) -> Result<String> {
+        let mut target = name.to_string();
+        for step in steps {
+            match step {
+                IndirectStep::Field(field) => {
+                    target.push('.');
+                    target.push_str(&quote_identifier(field)?);
+                }
+                IndirectStep::Subscript(items, is_slice) => {
+                    for item in items.iter() {
+                        target.push('[');
+                        if let Some(lo) = &item.lower {
+                            target.push_str(&self.expr(scope, lo)?);
+                        }
+                        if *is_slice {
+                            target.push(':');
+                            if let Some(hi) = &item.upper {
+                                target.push_str(&self.expr(scope, hi)?);
+                            }
+                        }
+                        target.push(']');
+                    }
+                }
+            }
+        }
+        Ok(target)
     }
 
     fn on_conflict(&mut self, target: &TargetTable, oc: &BoundOnConflict, scope: &ScopeNamer<'_>) -> Result<()> {
@@ -566,6 +585,32 @@ fn indirect_target(value: &BoundExpr) -> Option<Vec<Assigned<'_>>> {
     let mut items = Vec::new();
     flatten_links(strip_coercions(value), &mut items)?;
     Some(items)
+}
+
+/// The targets of a multiple-column item in the order of the sub-SELECT's columns, and that sub-SELECT:
+/// `values` are the new column values, each a field of it or an assignment of such fields.
+type Multiassign<'a> = (&'a BoundExpr, Vec<(&'a str, Vec<IndirectStep<'a>>)>);
+
+fn multiassign<'a>(names: &'a [String], values: &'a [BoundExpr]) -> Option<Multiassign<'a>> {
+    fn field(e: &BoundExpr) -> Option<(&BoundExpr, i16)> {
+        let ExprKind::FieldSelect(sel) = &strip_coercions(e).kind else { return None };
+        matches!(sel.arg.kind, ExprKind::SubLink(_)).then_some((&sel.arg, sel.field))
+    }
+    let mut found = Vec::new();
+    let mut source = None;
+    for (name, value) in names.iter().zip(values) {
+        let items = match field(value) {
+            Some(_) => vec![(Vec::new(), value)],
+            None => indirect_target(value)?,
+        };
+        for (steps, leaf) in items {
+            let (arg, number) = field(leaf)?;
+            source = Some(arg);
+            found.push((number, name.as_str(), steps));
+        }
+    }
+    found.sort_by_key(|f| f.0);
+    Some((source?, found.into_iter().map(|(_, name, steps)| (name, steps)).collect()))
 }
 
 fn flatten_links<'a>(link: &'a BoundExpr, items: &mut Vec<Assigned<'a>>) -> Option<()> {

@@ -482,7 +482,7 @@ pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &
     if row_source(a).is_some() {
         // One sub-plan evaluates the row; each target column selects its field from that row.
         let whole = plan_row_source(st, a)?;
-        return Ok(assign_fields(a, &whole));
+        return assign_fields(st, target, a, &whole);
     }
     if let [only] = a.targets.as_slice() {
         let v = lower_value(st, a.value.clone(), target, only.attnum)?;
@@ -506,27 +506,66 @@ pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &
 
 /// The sub-select of `(a, b) = (SELECT ..)` (PG `MULTIEXPR_SUBLINK`); `None` for any other assignment.
 pub(crate) fn row_source(a: &Assignment) -> Option<&SubLink> {
-    match &a.value.kind {
-        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Some(link),
-        _ => None,
+    row_sublink(a).map(|(_, link)| link)
+}
+
+/// The row sub-link of an assignment: its whole value, or the one that the new column values of
+/// `(a[1], b) = (SELECT ..)` select their fields from.
+fn row_sublink(a: &Assignment) -> Option<(BoundExpr, &SubLink)> {
+    fn find(e: &BoundExpr) -> Option<(&BoundExpr, &SubLink)> {
+        match &e.kind {
+            ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Some((e, link)),
+            ExprKind::Row(row) => row.args.iter().find_map(find),
+            ExprKind::FieldSelect(sel) => find(&sel.arg),
+            ExprKind::FieldAssign(f) => find(&f.value).or_else(|| find(&f.container)),
+            ExprKind::SubscriptAssign(s) => find(&s.value).or_else(|| find(&s.container)),
+            _ => None,
+        }
     }
+    find(&a.value).map(|(e, link)| (e.clone(), link))
 }
 
 /// Plan the sub-select of [`row_source`].
 pub(crate) fn plan_row_source(st: &mut PlannerState, a: &Assignment) -> Result<BoundExpr> {
-    let whole = simplify::simplify_expr(st, a.value.clone())?;
+    let source = row_sublink(a).map(|(e, _)| e).ok_or_else(|| PgError::internal("assignment without a row sub-select"))?;
+    let whole = simplify::simplify_expr(st, source)?;
     let whole = subplan::process_sublinks(st, whole)?;
     reject_default(&whole)?;
     Ok(whole)
 }
 
 /// Each target column of `a` takes its field of the planned row `whole`.
-pub(crate) fn assign_fields(a: &Assignment, whole: &BoundExpr) -> Vec<(i16, BoundExpr)> {
-    let field = |(t, field): (&AssignTarget, i16)| {
-        let sel = FieldSelect { arg: whole.clone(), field, field_name: t.name.clone() };
-        (t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty))
+pub(crate) fn assign_fields(st: &mut PlannerState, target: &TargetTable, a: &Assignment, whole: &BoundExpr) -> Result<Vec<(i16, BoundExpr)>> {
+    if matches!(a.value.kind, ExprKind::SubLink(_)) {
+        let field = |(t, field): (&AssignTarget, i16)| {
+            let sel = FieldSelect { arg: whole.clone(), field, field_name: t.name.clone() };
+            (t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty))
+        };
+        return Ok(a.targets.iter().zip(1i16..).map(field).collect());
+    }
+    // New column values that select from the sub-select themselves: the planned row takes its place.
+    let values: &[BoundExpr] = match &a.value.kind {
+        ExprKind::Row(row) if a.targets.len() > 1 => &row.args,
+        _ => std::slice::from_ref(&a.value),
     };
-    a.targets.iter().zip(1i16..).map(field).collect()
+    let mut out = Vec::with_capacity(a.targets.len());
+    for (t, value) in a.targets.iter().zip(values) {
+        let held = value.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match &x.kind {
+                ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Ok(BoundExpr::new(ExprKind::InputRef(u32::MAX), x.ty)),
+                _ => Ok(x),
+            }
+        })?;
+        let lowered = lower_value(st, held, target, t.attnum)?;
+        let placed = lowered.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match x.kind {
+                ExprKind::InputRef(u32::MAX) => Ok(whole.clone()),
+                _ => Ok(x),
+            }
+        })?;
+        out.push((t.attnum, placed));
+    }
+    Ok(out)
 }
 
 /// Rewrite the stored generated columns of the target as expressions over the NEW row (`InputRef(attnum-1)`).
