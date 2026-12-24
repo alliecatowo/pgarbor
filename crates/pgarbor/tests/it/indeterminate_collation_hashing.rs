@@ -1,12 +1,13 @@
 //! An `IN` that PostgreSQL 18.6 hashes reports the missing collation as "string hashing", one it cannot
 //! hash (`<> ALL`) as "string comparison".
 
+use crate::support::session;
 use pgarbor::Database;
 
 #[test]
 fn hashed_sublinks_report_string_hashing() {
     let db = Database::in_memory().expect("create");
-    let mut s = db.connect().expect("session");
+    let mut s = session(&db, "main");
     s.simple_query("CREATE TABLE t (x text COLLATE \"C\", y text COLLATE \"POSIX\"); INSERT INTO t VALUES ('a', 'b')")
         .expect("schema");
     for (query, operation) in [
