@@ -2911,7 +2911,7 @@ fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<A
     let Some(schema) = snap.namespace(namespace).map(|n| n.name.clone()) else { return Ok(Vec::new()) };
     let quoted = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let table = format!("{}.{}", quoted(&schema), quoted(name));
-    let Some(def) = pgarbor_catalog::partition::constraint_def(b.env, child)? else { return Ok(Vec::new()) };
+    let Some(def) = pgarbor_catalog::partition::detached_constraint_def(b.env, child)? else { return Ok(Vec::new()) };
     let parsed = crate::parser::parse(&format!("ALTER TABLE {table} ADD CHECK ({def})"))?;
     let Some(crate::parser::Parsed::Ast(statement)) = parsed.into_iter().next().map(|r| r.parsed) else {
         return Err(PgError::internal("partition constraint did not parse"));

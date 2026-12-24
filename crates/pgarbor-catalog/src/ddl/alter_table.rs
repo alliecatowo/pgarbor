@@ -613,6 +613,7 @@ impl<'a> CatalogTxn<'a> {
             r.columns.push(col);
             Ok(())
         })?;
+        self.reshape_row_bounds(table, crate::partition::RowChange::Added)?;
         let idx = (attnum - 1) as usize;
         if !column.fdw_options.is_empty() {
             self.set_added_column_options(table, attnum, &column.fdw_options)?;

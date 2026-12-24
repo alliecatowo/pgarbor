@@ -52,6 +52,47 @@ pub struct BoundPositions {
     pub upper: Vec<Option<u32>>,
 }
 
+/// A column added to a table, or removed: its position among the columns that are not dropped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowChange {
+    Added,
+    Dropped(usize),
+}
+
+/// The text of a row of a table that had `columns` columns, as it reads after `change`. An added column is
+/// null in it and a dropped one is left out, which PostgreSQL gets by keeping the datum.
+fn reshape_row(text: &str, columns: usize, change: RowChange) -> Option<String> {
+    let body = text.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let mut fields = Vec::with_capacity(columns);
+    let (mut start, mut quoted, mut escaped) = (0, false, false);
+    for (i, c) in body.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => {
+                fields.push(body.get(start..i)?);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if columns > 0 {
+        fields.push(body.get(start..)?);
+    }
+    if fields.len() != columns {
+        return None;
+    }
+    match change {
+        RowChange::Added => fields.push(""),
+        RowChange::Dropped(at) if at < fields.len() => {
+            fields.remove(at);
+        }
+        RowChange::Dropped(_) => return None,
+    }
+    Some(format!("({})", fields.join(",")))
+}
+
 /// A partition bound as written/stored (text values).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PartitionBound {
@@ -192,6 +233,30 @@ impl PartitionBound {
 
     pub fn is_default(&self) -> bool {
         matches!(self, PartitionBound::Default)
+    }
+
+    /// Rewrite the values of the key items `rows`, which are rows of a table that had `columns` columns,
+    /// after `change` to that table.
+    pub(crate) fn reshape_rows(&mut self, rows: &[usize], columns: usize, change: RowChange) -> Result<()> {
+        let reshape = |value: &mut String| -> Result<()> {
+            *value = reshape_row(value, columns, change)
+                .ok_or_else(|| PgError::internal("malformed row in a partition bound"))?;
+            Ok(())
+        };
+        match self {
+            PartitionBound::List(values) if rows.contains(&0) => values.iter_mut().flatten().try_for_each(reshape),
+            PartitionBound::Range { lower, upper } => {
+                for side in [lower, upper] {
+                    for (i, value) in side.iter_mut().enumerate() {
+                        if let (true, RangeValue::Value(text)) = (rows.contains(&i), value) {
+                            reshape(text)?;
+                        }
+                    }
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Text of the bound as PostgreSQL prints it for a session: every value is converted to
@@ -620,10 +685,38 @@ pub fn key_names(env: &CatalogEnv, rel: &Relation) -> Vec<String> {
             if *a > 0 {
                 rel.column(*a).map(|c| c.name.clone()).unwrap_or_default()
             } else {
-                exprs.next().map(|e| env.list_stored(TextOwner::Relation(rel.oid), e).into_owned()).unwrap_or_default()
+                let sql = exprs.next().map(|e| env.list_stored(TextOwner::Relation(rel.oid), e));
+                sql.map(|sql| operand_text(&sql)).unwrap_or_default()
             }
         })
         .collect()
+}
+
+/// The text of a key expression as ruleutils puts it in a list of keys.
+fn operand_text(sql: &str) -> String {
+    if is_function_call(sql) || is_parenthesized(sql) {
+        sql.to_string()
+    } else {
+        format!("({sql})")
+    }
+}
+
+/// `sql` with `from` replaced by `to` wherever it is not part of a string literal or a longer name.
+fn replace_unquoted(sql: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let (mut rest, mut literal, mut previous) = (sql, false, ' ');
+    while let Some(c) = rest.chars().next() {
+        let in_name = previous.is_alphanumeric() || matches!(previous, '_' | '"' | '.' | '$');
+        if let Some(after) = rest.strip_prefix(from).filter(|_| !literal && !in_name) {
+            out.push_str(to);
+            (rest, previous) = (after, ')');
+            continue;
+        }
+        literal ^= c == '\'';
+        out.push(c);
+        (rest, previous) = (&rest[c.len_utf8()..], c);
+    }
+    out
 }
 
 /// Whether the whole text is one parenthesized group, such as `(a + 1)`: it is already an operand, so
@@ -673,6 +766,16 @@ fn is_function_call(sql: &str) -> bool {
 /// `pg_get_partition_constraintdef(rel)`: the implicit constraint of a partition, ancestors'
 /// terms first (PG `get_partition_qual_relid`). `None` for non-partitions and empty constraints.
 pub fn constraint_def(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
+    constraint_text(env, rel, false)
+}
+
+/// [`constraint_def`] to be kept as a CHECK constraint of `rel` once it is detached. A whole row is then
+/// written as a `ROW` of its columns: a stored cast of the table to its former parent would no longer bind.
+pub fn detached_constraint_def(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
+    constraint_text(env, rel, true)
+}
+
+fn constraint_text(env: &CatalogEnv, rel: Oid, detached: bool) -> Result<Option<String>> {
     let snap = env.snapshot();
     let mut chain = snap.partition_ancestors(rel);
     chain.reverse();
@@ -680,7 +783,7 @@ pub fn constraint_def(env: &CatalogEnv, rel: Oid) -> Result<Option<String>> {
     let mut terms = Vec::new();
     for pair in chain.windows(2) {
         if let [parent, child] = *pair {
-            partition_terms(env, parent, child, &mut terms)?;
+            partition_terms(env, parent, child, rel, detached, &mut terms)?;
         }
     }
     Ok((!terms.is_empty()).then(|| joined(terms, " AND ")))
@@ -717,6 +820,19 @@ impl KeyText {
         let operand = if relabel { format!("({name})::{}", format_type(env, input, -1)?) } else { name.clone() };
         let operand_type = if relabel { input } else { item.ty.oid };
         Ok(KeyText { ty: item.ty, collation: item.collation, opclass: item.opclass, name, operand_type, operand })
+    }
+
+    /// The test that the key is null, or that it is not. PG's test of a row value here is of the value
+    /// itself, not of its fields (`argisrow` false), which SQL writes `IS [NOT] DISTINCT FROM NULL`.
+    fn null_test(&self, env: &CatalogEnv, null: bool) -> String {
+        let row = self.ty.oid == oids::RECORD || env.type_info(pgarbor_types::registry::base_type(env, self.ty.oid)).is_some_and(|t| t.typtype == b'c');
+        let test = match (row, null) {
+            (false, true) => "IS NULL",
+            (false, false) => "IS NOT NULL",
+            (true, true) => "IS NOT DISTINCT FROM NULL",
+            (true, false) => "IS DISTINCT FROM NULL",
+        };
+        format!("({} {test})", self.name)
     }
 
     /// The operator class's comparison for btree `strategy` (1 `<`, 2 `<=`, 3 `=`, 4 `>=`, 5 `>`).
@@ -787,10 +903,10 @@ fn list_match(env: &CatalogEnv, k: &KeyText, values: &[&str]) -> Result<String> 
 
 fn list_terms(env: &CatalogEnv, k: &KeyText, values: &[&str], has_null: bool) -> Result<Vec<String>> {
     Ok(match (has_null, values.is_empty()) {
-        (true, true) => vec![format!("({} IS NULL)", k.name)],
-        (true, false) => vec![format!("(({} IS NULL) OR {})", k.name, list_match(env, k, values)?)],
+        (true, true) => vec![k.null_test(env, true)],
+        (true, false) => vec![format!("({} OR {})", k.null_test(env, true), list_match(env, k, values)?)],
         (false, true) => Vec::new(),
-        (false, false) => vec![format!("({} IS NOT NULL)", k.name), list_match(env, k, values)?],
+        (false, false) => vec![k.null_test(env, false), list_match(env, k, values)?],
     })
 }
 
@@ -847,7 +963,7 @@ fn range_terms(env: &CatalogEnv, keys: &[KeyText], lower: &[RangeValue], upper: 
 }
 
 /// Append the terms `child`'s bound under `parent` contributes.
-fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<String>) -> Result<()> {
+fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, asked: Oid, detached: bool, out: &mut Vec<String>) -> Result<()> {
     let snap = env.snapshot();
     let Some(prel) = snap.relation(parent) else { return Ok(()) };
     let (Some(key), Some((_, text))) = (&prel.partition_key, snap.relation(child).and_then(|r| r.partition_of.as_ref()))
@@ -865,16 +981,27 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
             None => {
                 let expr = exprs.next().ok_or_else(|| PgError::internal("too few partition expressions"))?;
                 let sql = env.print_stored(TextOwner::Relation(parent), expr, PrintStyle::default())?;
-                if is_function_call(&sql) || is_parenthesized(&sql) {
-                    sql.into_owned()
-                } else {
-                    format!("({sql})")
+                // The constraint is of the rows of `asked`: its whole row, converted to the row type
+                // of the table whose key this is (PG `map_partition_varattnos`).
+                let row_type = format_type(env, prel.rowtype, -1)?;
+                let row = match snap.relation(asked) {
+                    Some(asked) if !detached => format!("({}.*)::{row_type}", quote_identifier(&asked.name)?),
+                    _ => {
+                        let live = prel.columns.iter().filter(|c| !c.dropped);
+                        let columns = live.map(|c| quote_identifier(&c.name)).collect::<Result<Vec<_>>>()?;
+                        format!("ROW({})::{row_type}", columns.join(", "))
+                    }
+                };
+                let whole_row = format!("{}.*", quote_identifier(&prel.name)?);
+                match *sql == *whole_row {
+                    true => row,
+                    false => operand_text(&replace_unquoted(&sql, &whole_row, &row)),
                 }
             }
         };
         keys.push(KeyText::new(env, item, name)?);
     }
-    let not_null: Vec<String> = keys.iter().map(|k| format!("({} IS NOT NULL)", k.name)).collect();
+    let not_null: Vec<String> = keys.iter().map(|k| k.null_test(env, false)).collect();
     match bound {
         PartitionBound::Hash { modulus, remainder } => {
             let names: Vec<&str> = keys.iter().map(|k| k.name.as_str()).collect();

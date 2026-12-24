@@ -767,6 +767,10 @@ impl<'a> CatalogTxn<'a> {
             c.dropped = true;
             Ok(())
         })?;
+        if let Some(r) = self.data.relations.get(&rel) {
+            let before = r.columns.iter().filter(|c| !c.dropped && c.attnum < attnum).count();
+            self.reshape_row_bounds(rel, crate::partition::RowChange::Dropped(before))?;
+        }
         self.forget_column_stats(rel, attnum)?;
         let key = DescriptionKey { objoid: rel, classoid: class_oid::PG_CLASS, objsubid: attnum as i32 };
         if self.data.descriptions.contains_key(&key) {

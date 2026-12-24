@@ -103,6 +103,7 @@ mod user_opclass_index;
 mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
+mod partition_key_whole_row;
 mod partitionwise_key_match;
 mod catalog_join_generator;
 mod partition_bound_folding;
