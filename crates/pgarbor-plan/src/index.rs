@@ -209,7 +209,8 @@ fn key_cmp(env: &CatalogEnv, q: &QualInfo, key: &IndexKey, column_collation: Opt
 
 /// [`key_cmp`] for an operator that a user added to the family of a builtin class, between the class's input type and
 /// another. The key encoding serves it only if the comparison the family has for the two types is the class's own: the
-/// same internal function, which reads the value as one of the input type.
+/// same internal function, which reads the value as one of the input type. The operator's function has to be that of
+/// the class's operator of the same strategy, since the rows the index finds are not tested with it again.
 fn added_member_cmp(env: &CatalogEnv, q: &QualInfo, opclass: Oid) -> Option<Cmp> {
     let op = if q.commuted { env.operator_info(q.op)?.commutator } else { q.op };
     let input = index_am::opclass_input_type(env, opclass)?;
@@ -224,6 +225,14 @@ fn added_member_cmp(env: &CatalogEnv, q: &QualInfo, opclass: Oid) -> Option<Cmp>
     // The value has to be one of the input type already: a cast between the two that calls nothing says so.
     let same_values = matches!(find_cast(env, member.righttype, input, CastContext::Explicit), Ok(Some(CastPathway::Relabel)));
     if !same_values || symbol(member.righttype)? != symbol(input)? {
+        return None;
+    }
+    let own = env
+        .family_operators(family)
+        .into_iter()
+        .find(|m| m.purpose == b's' && m.lefttype == input && m.righttype == input && m.strategy == member.strategy)?;
+    let tested = |op: Oid| env.internal_symbol(env.operator_info(op)?.proc).map(str::to_owned);
+    if tested(member.operator)? != tested(own.operator)? {
         return None;
     }
     match member.strategy {

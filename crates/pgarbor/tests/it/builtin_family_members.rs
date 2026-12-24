@@ -121,3 +121,22 @@ fn added_equality_derives_and_searches_the_index() {
     assert_eq!(rows(&mut s, "SELECT * FROM ec0 WHERE ff = f1 AND f1 = '42'::int8alias1").len(), 1);
     assert_eq!(rows(&mut s, "SELECT * FROM ec0 WHERE ff = '43'::int8alias1").len(), 1);
 }
+
+#[test]
+fn an_added_operator_that_differs_from_the_comparison_decides() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE FUNCTION c(int4, oid) RETURNS int4 LANGUAGE internal IMMUTABLE STRICT AS 'btint4cmp';
+         CREATE FUNCTION never(int4, oid) RETURNS bool LANGUAGE sql IMMUTABLE STRICT AS 'select false';
+         CREATE OPERATOR =!= (leftarg = int4, rightarg = oid, function = never);
+         ALTER OPERATOR FAMILY integer_ops USING btree
+             ADD OPERATOR 3 =!= (int4, oid), FUNCTION 1 (int4, oid) c(int4, oid);
+         CREATE TABLE a (x int PRIMARY KEY);
+         INSERT INTO a SELECT generate_series(1, 2000);
+         ANALYZE a;
+         SET enable_seqscan = off",
+    );
+    assert_eq!(rows(&mut s, "SELECT x FROM a WHERE x =!= 5::oid"), Vec::<Vec<Datum>>::new());
+}
