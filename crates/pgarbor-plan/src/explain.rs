@@ -874,7 +874,10 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         }
     } else if !a.group_keys.is_empty() {
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
-        for (_, e) in a.group_keys.iter().enumerate().filter(|(i, _)| !a.dependent.contains(i)) {
+        let stored: Vec<usize> = (0..a.group_keys.len()).collect();
+        let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
+        for i in sequence.iter().filter(|i| !a.dependent.contains(i)) {
+            let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
             items.push(render_one(st, e, sc)?);
         }
         props.push(prop_list("Group Key", items));
@@ -2273,6 +2276,7 @@ mod tests {
             grouping_sets: None,
             rollups: Vec::new(),
             dependent: Vec::new(),
+            key_order: Vec::new(),
             expected_groups: vec![1.0],
             having: None,
         };
