@@ -75,6 +75,22 @@ pub fn check_database_size_access(snap: &CatalogSnapshot, database: Oid, role: O
     }
 }
 
+/// The CONNECT privilege on `database` for `role` (PG `InitPostgres`:
+/// `object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CONNECT)`, skipped for
+/// superusers). Failure: 42501 `permission denied for database <name>` + DETAIL
+/// `User does not have CONNECT privilege.`
+pub fn check_database_connect(snap: &CatalogSnapshot, database: Oid, role: Oid) -> Result<()> {
+    let graph = RoleGraph::build(snap, database)?;
+    let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
+    let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
+    if has_privilege(&graph, role, db.owner, &acl, acl_mode::CONNECT)? {
+        Ok(())
+    } else {
+        Err(crate::errors::permission_denied_for("database", &db.name)
+            .with_detail("User does not have CONNECT privilege."))
+    }
+}
+
 pub(super) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;

@@ -16,8 +16,8 @@
 //!      `can_login`: FATAL 28000 `role "x" is not permitted to log in`; `valid_until` in the past: FATAL
 //!      28000 `role "x" password has expired`? (only when a password was used; skip in trust mode);
 //!   4. database: `snapshot.database_by_name(name)` - missing: FATAL 3D000 `database "x" does not exist`;
-//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 42501 `database "x" is not
-//!      currently accepting connections`;
+//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 55000 `database "x" is not
+//!      currently accepting connections`, for superusers too; no CONNECT privilege: FATAL 42501;
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;
@@ -147,12 +147,17 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
             format!("database \"{}\" is not supported: connecting to a built-in template database", database.name),
         ));
     }
-    // PG InitPostgres: superusers may connect to a database that does not allow connections.
-    if !database.allow_conn && !role.superuser {
+    // PG InitPostgres: a database that does not allow connections refuses everyone, superusers
+    // included. Only background processes override this (`override_allow_connections`).
+    if !database.allow_conn && !internal {
         return Err(fatal_err(
-            SqlState::INSUFFICIENT_PRIVILEGE,
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("database \"{}\" is not currently accepting connections", database.name),
         ));
+    }
+    // PG InitPostgres: CONNECT on the database, which superusers and background processes skip.
+    if !internal && !role.superuser {
+        pgarbor_catalog::ddl::schema::check_database_connect(&snapshot, database.oid, role.oid).map_err(fatal)?;
     }
 
     // Connection limits (PG counts existing backends; superusers are exempt).
