@@ -408,7 +408,10 @@ fn correct_row(
                 Holder::Unsettled(key) => return Ok(Outcome::Unsettled(key)),
             }
         } else if let (Some(row), true, false) = (&row, idx.is_compared(), idx.deferrable) {
-            index_unfinished::check_compared(ex, td, idx, rowid, row)?;
+            // Waiting here would hold this batch's row locks, which the writer of the other row may need.
+            if let Some(key) = index_unfinished::compared_undecided(ex, td, idx, rowid, row)? {
+                return Ok(Outcome::Unsettled(key));
+            }
         }
         ex.txn().write_if_unchanged(&e.key, Some(&e.value), &[&at])?;
         written.keys.insert(e.key.clone());
