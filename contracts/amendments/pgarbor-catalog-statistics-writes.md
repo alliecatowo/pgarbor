@@ -11,7 +11,8 @@ Planner statistics are written without the schema-change lock and are no change 
   `put_fresh` (no key lock, no 40001). DDL does the same through `CatalogTxn`.
 - **Who sees.** A row is part of its transaction: visible after COMMIT, gone after ROLLBACK. Snapshots,
   branches, checkpoints, prepared transactions, time travel and undo treat it as any other row of the branch. A
-  branch has its own statistics from its fork on. Cached plans are made again after new statistics.
+  branch has its own statistics from its fork on. Cached plans are made again after new statistics. `branch compare`
+  skips the rows and the stamp.
 - **Older files** have no `cat:stats` (stamp 0). **Older builds** read a new file correctly: they ignore the
   stamp and load the rows with the catalog, so no feature bit is needed.
 

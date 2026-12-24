@@ -114,3 +114,18 @@ fn statistics_survive_a_reopen() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn analyze_is_no_difference_between_branches() {
+    let db = Database::in_memory().unwrap();
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE y(a int)");
+    execute(&mut main, "INSERT INTO y VALUES (1), (2)");
+    db.create_branch("child", "main").unwrap();
+    execute(&mut session(&db, "child"), "ANALYZE y");
+    let report = db.compare_branches("child", "main").unwrap();
+    assert!(report.identical, "{:?}", report.spaces);
+    // The branch has statistics of its own.
+    same(&mut session(&db, "child"), COLUMNS, "SELECT 1::int8");
+    same(&mut main, COLUMNS, "SELECT 0::int8");
+}
