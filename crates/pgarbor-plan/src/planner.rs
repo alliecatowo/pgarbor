@@ -531,6 +531,16 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 policies,
                 reads: scan.reads.clone(),
             };
+            let mut scan_with_quals = scan_with_quals;
+            // `constraint_exclusion = on` also looks at a table the query names itself.
+            if !is_virtual && st.ctx.options.constraint_exclusion == crate::context::ConstraintExclusion::On {
+                let snap = st.ctx.env.snapshot().clone();
+                if let Some(rel) = snap.relation(table.oid) {
+                    if crate::inherit::excluded_by_constraints(st, rel, scan.rt_index, &scan_with_quals.quals)? {
+                        scan_with_quals.quals = vec![BoundExpr::bool_const(false)];
+                    }
+                }
+            }
             let never = is_const_false(&scan_with_quals.quals);
             let mut node = index::choose_scan(st, &scan_with_quals, &wanted)?;
             narrow::set_scan_width(st, &mut node, table.oid, &scan_with_quals)?;

@@ -18,7 +18,8 @@ use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest, RowExpr};
+use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
@@ -219,7 +220,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             run: prune::RunTimeSteps::default(),
         };
         crate::planner::decide_null_tests(st, &[(member.rt, table)], &mut member.quals);
-        if member.quals.iter().any(|q| q.is_false_const() || q.is_null_const()) || contradicts_constraints(st, child, &member)? {
+        if member.quals.iter().any(|q| q.is_false_const() || q.is_null_const()) || excluded_by_constraints(st, child, member.rt, &member.quals)? {
             continue;
         }
         if snap.is_partitioned(table) {
@@ -251,10 +252,10 @@ fn note_tree(st: &mut PlannerState, snap: &CatalogSnapshot, table: Oid) -> Resul
     Ok(())
 }
 
-/// Whether the CHECK and NOT NULL constraints of a member say that it has no row for the query (PG
-/// `relation_excluded_by_constraints`).
-fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Member) -> Result<bool> {
-    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || member.quals.is_empty() {
+/// Whether the conditions of a table and its CHECK and NOT NULL constraints say that it has no row for the query (PG
+/// `relation_excluded_by_constraints`). The caller decides which tables `constraint_exclusion` covers.
+pub(crate) fn excluded_by_constraints(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr]) -> Result<bool> {
+    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || quals.is_empty() {
         return Ok(false);
     }
     // A condition that may have another result when it is evaluated proves nothing.
@@ -267,7 +268,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
             _ => false,
         })
     };
-    let asked: Vec<BoundExpr> = member.quals.iter().filter(fixed).cloned().collect();
+    let asked: Vec<BoundExpr> = quals.iter().filter(fixed).cloned().collect();
     let env = st.ctx.env;
     if proof::refuted(env, &asked, &asked, true) {
         return Ok(true);
@@ -276,10 +277,37 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
     let checks = snap.constraints_of(rel.oid).into_iter().filter(|c| c.kind == ConstraintKind::Check && c.validated && c.enforced);
     let mut known = Vec::new();
     for check in checks.filter_map(|c| c.check.as_ref()) {
-        known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
+        known.extend(key_expr(st, check, rel.oid, rt)?.map(split_conjuncts).unwrap_or_default());
+    }
+    // A constraint names a VIRTUAL column, where the conditions of the query have its expression.
+    let mut generated = Vec::new();
+    for column in rel.columns.iter().filter(|c| !c.dropped && c.generated == Some(GeneratedKind::Virtual)) {
+        let Some(generation) = &column.default else { continue };
+        let Some(expr) = key_expr(st, &generation.expr, rel.oid, rt)? else { continue };
+        generated.push((column.attnum, column.not_null, expr));
+    }
+    if !generated.is_empty() {
+        for check in &mut known {
+            let named = std::mem::replace(check, BoundExpr::bool_const(true));
+            *check = named.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
+                if let ExprKind::Column(c) = &e.kind {
+                    if c.levels_up == 0 && c.rt_index == rt {
+                        if let Some((.., expr)) = generated.iter().find(|(attnum, ..)| *attnum == c.attnum) {
+                            return Ok(expr.clone());
+                        }
+                    }
+                }
+                Ok(e)
+            })?;
+        }
+    }
+    // NOT NULL of a VIRTUAL column says so of its expression. Plain columns are decided by their null tests.
+    for (_, _, arg) in generated.into_iter().filter(|(_, not_null, _)| *not_null) {
+        let test = NullTest { arg, is_null: false, row_semantics: false };
+        known.push(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &member.quals, &known, false))
+    Ok(proof::refuted(env, quals, &known, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
