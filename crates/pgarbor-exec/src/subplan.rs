@@ -418,6 +418,7 @@ fn encode_row(ex: &Executor, cols: &[KeyColumn], vals: &[Datum]) -> Result<Encod
     if cols.len() < vals.len() || vals.is_empty() {
         return Err(PgError::internal("hashed ANY sub-plan row width does not match its test"));
     }
+    pgarbor_types::keycodec::refuse_indeterminate_hash(cols, vals)?;
     let encode = |(col, v): (&KeyColumn, &Datum)| if v.is_null() { Ok(None) } else { encode_one(ex, col, v).map(Some) };
     cols.iter().zip(vals).map(encode).collect()
 }
@@ -466,6 +467,17 @@ fn eval_quantified(
     };
     let tys: Vec<(TypeId, TypeId)> = lefts.into_iter().zip(tys).collect();
     let mut st = QState::default();
+    // PostgreSQL hashes a multi-column `IN` too, so the hashing is what misses a collation. Here the rows
+    // are compared one by one (their NULLs need three-valued logic), after the same refusal.
+    if n > 1 && cacheable && !is_all && sp.ops.iter().all(|op| op.name == "=") {
+        let cols: Vec<KeyColumn> =
+            out_types(ex, idx).iter().zip(&sp.ops).map(|(ty, op)| KeyColumn::asc(*ty).collated(op.collation)).collect();
+        drive_subplan(ex, idx, args.clone(), |_, r| {
+            pgarbor_types::keycodec::refuse_indeterminate_hash(&cols, r.get(..n).unwrap_or_default())?;
+            Ok(false)
+        })?;
+    }
+
     if cacheable {
         let rows = cached_rows(ex, idx, args)?;
         for r in rows.iter() {

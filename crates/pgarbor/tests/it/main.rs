@@ -4,7 +4,14 @@
 mod support;
 
 mod after_trigger_role;
+mod plpgsql_raise_legacy_strings;
 mod epq_sublinks;
+mod numa_shmem_view;
+mod activity_query_id;
+mod currtid_relation_kinds;
+mod subscription_stats_reset;
+mod indeterminate_collation_hashing;
+mod infinite_series_estimate;
 mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;

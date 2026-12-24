@@ -161,7 +161,7 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             state: Some(if a.wait.is_some() { BackendState::Active } else { a.state }.as_pg_str().to_string()),
             backend_xid: a.backend_xid.map(|x| x.0),
             backend_xmin: None,
-            query_id: None,
+            query_id: a.query_id,
             query: a.query,
             backend_type: "client backend".to_string(),
             branch: s.branch_name(),

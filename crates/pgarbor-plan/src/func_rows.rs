@@ -38,9 +38,10 @@ fn supported_rows(env: &CatalogEnv, support: Oid, args: &[BoundExpr]) -> Option<
         }),
         "generate_series_numeric_support" => numeric_series(args),
         "generate_series_timestamp_support" => series(args, |v| match v {
-            Datum::Timestamp(t) | Datum::TimestampTz(t) => Some(*t as f64),
+            // An infinite bound or step gives no estimate (PG keeps the declared row count).
+            Datum::Timestamp(t) | Datum::TimestampTz(t) => (*t != i64::MIN && *t != i64::MAX).then_some(*t as f64),
             // PG `interval_to_double`-style: a month counts as 30 days.
-            Datum::Interval(i) => Some((f64::from(i.months) * 30.0 + f64::from(i.days)) * DAY_MICROS + i.micros as f64),
+            Datum::Interval(i) if i.micros != i64::MIN && i.micros != i64::MAX => Some((f64::from(i.months) * 30.0 + f64::from(i.days)) * DAY_MICROS + i.micros as f64),
             _ => None,
         }),
         "array_unnest_support" => match args {
