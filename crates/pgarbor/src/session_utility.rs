@@ -87,6 +87,7 @@ fn text_column(name: &str) -> ColumnInfo {
         type_len: -1,
         table_oid: 0,
         column_attnum: 0,
+        record_shape: -1,
     }
 }
 

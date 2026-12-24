@@ -350,7 +350,7 @@ pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
                 union = Some(UnionStats { node, working, next });
             }
             let nr = b.child(non_recursive)?;
-            let rec = b.child(recursive)?;
+            let rec = b.repeated(true, |b| b.child(recursive))?;
             CteBodyRt::Recursive { non_recursive: nr, recursive: rec, union_all: *union_all, collations: collations.clone() }
         }
         CteBodyPlan::Modify(node) => {

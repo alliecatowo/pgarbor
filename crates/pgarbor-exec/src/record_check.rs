@@ -100,6 +100,27 @@ impl RowLayout {
     }
 }
 
+/// `value`, of type `ty`, for a place where only the value itself says what it holds: an anonymous
+/// record that leaves a function. A composite value anywhere in it keeps no place for a dropped
+/// attribute, or it would be printed as an empty field.
+pub(crate) fn without_dropped(cx: &ExecContext, ty: TypeId, value: Datum) -> Datum {
+    let env = &cx.se.env;
+    let oid = pgarbor_types::registry::base_type(env, ty.oid);
+    let (value, types): (Datum, Vec<TypeId>) = match env.composite_fields(oid) {
+        Some(fields) => (live_values(cx, oid, value), fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect()),
+        None => match pgarbor_types::anon_record::field_types(env, ty) {
+            Some(types) => (value, types.to_vec()),
+            None => return value,
+        },
+    };
+    match value {
+        Datum::Record(values) if values.len() == types.len() => {
+            Datum::Record(values.into_iter().zip(types).map(|(v, t)| without_dropped(cx, t, v)).collect())
+        }
+        value => value,
+    }
+}
+
 /// A field selection was planned with the attribute's type of then (PG `ExecEvalFieldSelect`).
 pub(crate) fn check_field_type(cx: &ExecContext, type_oid: Oid, field: usize, expected: TypeId) -> Result<()> {
     let env = &cx.se.env;

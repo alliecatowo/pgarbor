@@ -18,6 +18,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use pgarbor_common::iocounts::{self, IoCounts};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::txn::Txn;
@@ -194,6 +195,8 @@ struct Output {
     actuals: Vec<NodeActual>,
     subplan_actuals: Vec<usize>,
     notices: Vec<PgError>,
+    /// What a worker's thread counted; the leader's own is counted where it ran.
+    io: IoCounts,
 }
 
 /// One participant's run, and whether it gave up because another had failed.
@@ -236,7 +239,7 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
         for def in &leader.plan.subplans {
             rt.subplan_actuals.push(b.counter);
             b.keeps_rows = def.is_initplan && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
-            let op = b.child(&def.plan)?;
+            let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,
                 kind: def.kind,
@@ -300,7 +303,14 @@ fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<
             let thread = std::thread::Builder::new()
                 .name(format!("parallel worker {i}"))
                 .stack_size(pgarbor_common::stack::STACK_SIZE)
-                .spawn_scoped(scope, || participate(leader, true))
+                .spawn_scoped(scope, || {
+                    let before = iocounts::current();
+                    let (mut output, stopped) = participate(leader, true);
+                    if let Ok(output) = &mut output {
+                        output.io = iocounts::current().minus(before);
+                    }
+                    (output, stopped)
+                })
                 .map_err(|e| PgError::internal(format!("could not start a parallel worker: {e}")))?;
             threads.push(thread);
         }
@@ -452,6 +462,9 @@ impl GatherOp {
             if self.single_copy && !self.hidden { error.with_context_line("parallel worker") } else { error }
         })?;
         for output in &mut outputs {
+            // The pages a worker asked for belong to this node and those above it, as the leader's do.
+            let used = output.io;
+            iocounts::note(|counts| *counts = counts.plus(used));
             for notice in output.notices.drain(..) {
                 ex.cx.se.notice(notice);
             }

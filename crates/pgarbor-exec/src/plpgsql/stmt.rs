@@ -1125,6 +1125,11 @@ impl Interp {
                 let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
                 check_record_value(cx, vals, &got, desc, mismatch)?;
             }
+            // Without a column definition list nothing says what the fields are once the record
+            // has left the function, so composite values in it must not keep dropped attributes.
+            if self.record_desc.is_none() {
+                return Ok(crate::record_check::without_dropped(cx, t, v));
+            }
             return Ok(v);
         }
         plfunc::coerce_value(cx, v, t, rt)
