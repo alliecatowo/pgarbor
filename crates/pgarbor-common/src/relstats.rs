@@ -228,6 +228,42 @@ struct Pending {
     seen_relations: HashMap<Oid, Option<RelStats>>,
     seen_functions: HashMap<Oid, Option<FunctionStats>>,
     snapshot: Option<(i64, Arc<Data>)>,
+    /// VACUUM and ANALYZE of an autovacuum worker, counted when its transaction has committed.
+    maintenance: Vec<(Oid, Maintenance)>,
+}
+
+/// What a finished VACUUM or ANALYZE counts.
+#[derive(Clone, Copy, Debug)]
+enum Maintenance {
+    Vacuum { live: i64, dead: i64, elapsed_us: i64 },
+    ToastVacuum { elapsed_us: i64 },
+    Analyze { live: i64, dead: i64, elapsed_us: i64 },
+}
+
+impl Maintenance {
+    fn apply(self, s: &mut RelStats, auto: bool) {
+        match self {
+            Maintenance::Vacuum { live, dead, elapsed_us } => {
+                (s.live_tuples, s.dead_tuples, s.ins_since_vacuum) = (live, dead, 0);
+                s.count_vacuum(auto, elapsed_us);
+            }
+            Maintenance::ToastVacuum { elapsed_us } => {
+                s.ins_since_vacuum = 0;
+                s.count_vacuum(auto, elapsed_us);
+            }
+            Maintenance::Analyze { live, dead, elapsed_us } => {
+                (s.live_tuples, s.dead_tuples, s.mod_since_analyze) = (live, dead, 0);
+                let (last, count, total) = if auto {
+                    (&mut s.last_autoanalyze, &mut s.autoanalyze_count, &mut s.total_autoanalyze_us)
+                } else {
+                    (&mut s.last_analyze, &mut s.analyze_count, &mut s.total_analyze_us)
+                };
+                *last = Some(now_us());
+                *count += 1;
+                *total += elapsed_us;
+            }
+        }
+    }
 }
 
 /// `stats_fetch_consistency`.
@@ -465,6 +501,11 @@ impl TxnStats {
             }
             s.ins_since_vacuum += inserted;
         }
+        for (rel, work) in pending.maintenance.into_iter().filter(|_| committed) {
+            if !data.gone.contains(&(self.scope, false, rel)) {
+                work.apply(data.relations.entry((self.scope, rel)).or_default(), true);
+            }
+        }
         for (oid, f) in pending.functions {
             if data.gone.contains(&(self.scope, true, oid)) {
                 continue;
@@ -505,54 +546,35 @@ impl TxnStats {
 
     /// VACUUM of a relation that now holds `live` rows. Not transactional.
     pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
-        if !self.counting() {
-            return;
-        }
-        let auto = self.by_autovacuum();
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.live_tuples = live;
-        s.dead_tuples = dead;
-        s.ins_since_vacuum = 0;
-        s.count_vacuum(auto, elapsed_us);
-    }
-
-    fn by_autovacuum(&self) -> bool {
-        lock(&self.store.autovacuum).contains(&self.backend.load(Ordering::Relaxed))
+        self.maintained(rel, Maintenance::Vacuum { live, dead, elapsed_us });
     }
 
     /// VACUUM of a TOAST relation, whose rows are not counted.
     pub fn vacuum_counted(&self, rel: Oid, elapsed_us: i64) {
-        if !self.counting() {
-            return;
-        }
-        let auto = self.by_autovacuum();
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.ins_since_vacuum = 0;
-        s.count_vacuum(auto, elapsed_us);
+        self.maintained(rel, Maintenance::ToastVacuum { elapsed_us });
     }
 
     /// ANALYZE of a relation with `live` rows. Not transactional.
     pub fn analyzed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        self.maintained(rel, Maintenance::Analyze { live, dead, elapsed_us });
+    }
+
+    /// A client's command counts at once. An autovacuum worker's counts wait for its commit: who sees
+    /// them sees the estimates it wrote (PostgreSQL writes those in place, before it reports), and a
+    /// commit that fails leaves the table to be done again.
+    fn maintained(&self, rel: Oid, work: Maintenance) {
         if !self.counting() {
             return;
         }
-        let auto = self.by_autovacuum();
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.live_tuples = live;
-        s.dead_tuples = dead;
-        s.mod_since_analyze = 0;
-        if auto {
-            s.last_autoanalyze = Some(now_us());
-            s.autoanalyze_count += 1;
-            s.total_autoanalyze_us += elapsed_us;
-        } else {
-            s.last_analyze = Some(now_us());
-            s.analyze_count += 1;
-            s.total_analyze_us += elapsed_us;
+        if self.by_autovacuum() {
+            lock(&self.pending).maintenance.push((rel, work));
+            return;
         }
+        work.apply(lock(&self.store.data).relations.entry((self.scope, rel)).or_default(), false);
+    }
+
+    fn by_autovacuum(&self) -> bool {
+        lock(&self.store.autovacuum).contains(&self.backend.load(Ordering::Relaxed))
     }
 
     // ---- reading -------------------------------------------------------------------------------
