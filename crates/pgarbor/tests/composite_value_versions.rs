@@ -119,6 +119,15 @@ fn keys_made_equal_by_a_dropped_attribute_stay_and_later_ones_are_refused() {
 }
 
 #[test]
+fn an_index_on_an_expression_that_makes_a_composite_follows_its_attributes() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE e AS (a int); CREATE TABLE u (k int); INSERT INTO u VALUES (1), (7)");
+    execute(&mut s, "CREATE UNIQUE INDEX uu ON u ((array[row(k)::e])); ALTER TYPE e ADD ATTRIBUTE y int");
+    assert_eq!(seen(&mut s, "INSERT INTO u VALUES (7)"), "23505 duplicate key value violates unique constraint \"uu\"");
+}
+
+#[test]
 fn a_row_made_by_an_earlier_plan_has_the_version_of_the_plan() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

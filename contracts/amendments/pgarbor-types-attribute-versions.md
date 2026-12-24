@@ -42,6 +42,10 @@ composite datums with it (`src/backend/catalog/README.attver.md`). A value its t
 - Such a rebuild, like the ones of CLUSTER and VACUUM FULL, checks no constraint, as in PostgreSQL: a drop can make
   keys of a unique index equal. The index keeps the other rows of a key under `[key][rowid]`, the form deferrable
   indexes use, and a unique index on a type of the database looks for such entries before it calls a key free.
+- PostgreSQL keeps the entries of an index whose key expression makes composite values, also in a table that does
+  not store the type, and compares them with the missing attributes as NULLs. PGArbor writes such indexes again, so it
+  evaluates the expression during ALTER TYPE: an expression that fails under the new attributes (a function that still
+  assigns a dropped field) makes the ALTER TYPE fail, where PostgreSQL only fails at the next row.
 
 ## Not covered
 

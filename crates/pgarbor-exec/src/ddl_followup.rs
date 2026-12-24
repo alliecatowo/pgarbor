@@ -15,6 +15,7 @@
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
 //! | `PopulateMatView{relation}` | `ctas::populate_matview(cx, relation)` |
+//! | `RebuildIndexes{table}` | `index_maint::rebuild_unchecked` |
 //! | `ConformComposite{..}` | rewrite the stored values of a composite type to its new attribute list |
 //! | `Refuse(error)` | fail with `error` |
 //! Validation scans run under the DDL's relation lock; they read the transaction view and take no row
@@ -248,7 +249,8 @@ fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
         | FollowUp::ValidateForeignKey { table, .. }
         | FollowUp::CheckPartitionRemoval { table, .. }
         | FollowUp::ValidatePartitionRows { table, .. }
-        | FollowUp::ConformComposite { table, .. } => Some(*table),
+        | FollowUp::ConformComposite { table, .. }
+        | FollowUp::RebuildIndexes { table } => Some(*table),
         _ => None,
     }
 }
@@ -354,6 +356,10 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::Refuse(error) => return Err(error.as_ref().clone()),
         FollowUp::ValidatePartitionRows { table, default_update, attaching } => {
             validate_partition_rows(ex, *table, *default_update, *attaching)?;
+        }
+        FollowUp::RebuildIndexes { table } => {
+            let td = crate::tabledesc::table_desc(&*ex.cx, *table)?;
+            index_maint::rebuild_unchecked(ex, &td)?;
         }
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;

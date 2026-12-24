@@ -432,7 +432,22 @@ impl<'a> CatalogTxn<'a> {
             Some(after) => dropped_flags(after),
             None => return Err(PgError::internal(format!("composite type relation {} vanished", before.oid))),
         };
-        for (table, attnum) in self.columns_storing(before)? {
+        let stored = self.columns_storing(before)?;
+        // PostgreSQL compares an index entry with the attributes it lacks as NULLs; the keys here have a
+        // part for each attribute, also those of values an expression made.
+        let containing = self.types_containing(before)?;
+        let made: BTreeSet<Oid> = self
+            .data()
+            .indexes
+            .values()
+            .filter(|i| i.keys.iter().any(|k| k.expr.is_some() && containing.contains(&k.type_id.oid)))
+            .map(|i| i.table)
+            .filter(|table| !stored.iter().any(|(t, _)| t == table))
+            .collect();
+        for table in made {
+            self.follow_up(FollowUp::RebuildIndexes { table });
+        }
+        for (table, attnum) in stored {
             // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
             if !new_dropped.contains(&true) && self.snapshot()?.indexes_of(table).is_empty() {
                 continue;
