@@ -351,3 +351,4 @@ mod function_whole_rows;
 mod temporal_key_btree_gist;
 mod added_foreign_column_options;
 mod record_array_unknown_equality;
+mod check_option_system_columns;

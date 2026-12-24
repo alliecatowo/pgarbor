@@ -161,7 +161,8 @@ pub(crate) fn store_new_row_with(
     crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
     let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
-    constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
+    constraints::check_routed_wco_system(ex, td)?;
+    constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
 }
@@ -199,7 +200,8 @@ pub(crate) fn store_speculative_row(
     }
     crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
     after::queue_row_events(ex, td, rowid, None, Some(row), &entries.rechecks, &[])?;
-    constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
+    constraints::check_routed_wco_system(ex, td)?;
+    constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(Some(rowid))
 }
