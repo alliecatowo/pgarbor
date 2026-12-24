@@ -11,6 +11,7 @@ mod numa_shmem_view;
 mod activity_query_id;
 mod catalog_lock_waits;
 mod currtid_relation_kinds;
+mod gist_nan_points;
 mod json_table_name_position;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;

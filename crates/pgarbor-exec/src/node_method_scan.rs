@@ -97,7 +97,7 @@ impl MethodScanSource {
             let idx = td.indexes.get(self.index).ok_or_else(|| PgError::internal("an index scan lost its index"))?;
             let found = match self.probes.as_slice() {
                 [] => index_method::everything(ex, idx)?,
-                probes => probed(ex, idx, probes)?,
+                probes => probed(ex, &td, idx, probes)?,
             };
             Rows::Table(found.spans().to_vec().into_iter(), false)
         };
@@ -135,11 +135,14 @@ impl MethodScanSource {
                     let next = if every { ex.untracked(|ex| entries.next(ex))? } else { entries.next(ex)? };
                     let Some((rowid, value)) = next else { return Ok(None) };
                     if !every {
-                        if let Some((version, row)) = self.held_row(ex, rowid, &value)? {
+                        if let Some((version, row)) = self.held_row(ex, rowid, &value)?
+                            && self.reached(ex, &row)?
+                        {
                             return Ok(Some((rowid, version, row, true)));
                         }
                     } else if let Some((version, row)) = ex.untracked(|ex| self.held_row(ex, rowid, &value))?
                         && passes(ex, &self.conds, &row)?
+                        && self.reached(ex, &row)?
                     {
                         // Only a row the search finds is read.
                         ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;
@@ -154,6 +157,18 @@ impl MethodScanSource {
                 }
             }
         }
+    }
+
+    /// Whether a GiST search of PostgreSQL gets to the entry of `row` (`gist_geo`), for a scan of the entries.
+    fn reached(&self, ex: &mut Executor, row: &[Datum]) -> Result<bool> {
+        let idx = self.index_desc()?;
+        // A condition with a NULL value finds nothing, which testing the conditions on the row does.
+        let Some(conds) = conditions(ex, idx, &self.probes)? else { return Ok(true) };
+        if !index_method::gist_geo::applies(idx, &conds) {
+            return Ok(true);
+        }
+        let keys = index_key::index_values(ex, idx, row)?;
+        index_method::gist_geo::reaches(idx, &conds, &keys)
     }
 
     /// The row an entry holds, or the one it leads to when it holds nothing. Entries come from the same snapshot as

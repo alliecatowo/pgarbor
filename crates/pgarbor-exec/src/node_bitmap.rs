@@ -15,6 +15,7 @@ use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::{registry, Datum, TypeId};
 
 use pgarbor_catalog::model::index::IndexMethod;
+use crate::index_key;
 use crate::index_method::brin;
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
@@ -60,7 +61,7 @@ enum Producer {
 impl Producer {
     fn compute(&mut self, ex: &mut Executor) -> Result<Bitmap> {
         match self {
-            Producer::Index { td, index, probes } => probed(ex, &td.indexes[*index], probes),
+            Producer::Index { td, index, probes } => probed(ex, td, &td.indexes[*index], probes),
             Producer::Range(source) => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
@@ -85,15 +86,37 @@ impl Producer {
 }
 
 /// The rows of `idx` that pass `probes`, whose values are evaluated now.
-pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Bitmap> {
+pub(crate) fn probed(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Bitmap> {
     // Planned for an index that is read whole, which only GiST and SP-GiST are.
     if probes.is_empty() {
         return index_method::everything(ex, idx);
     }
     match conditions(ex, idx, probes)? {
-        Some(conds) => index_method::search(ex, idx, &conds),
+        Some(conds) => {
+            let found = index_method::search(ex, idx, &conds)?;
+            if !index_method::gist_geo::applies(idx, &conds) {
+                return Ok(found);
+            }
+            reached(ex, td, idx, &conds, &found)
+        }
         None => Ok(Bitmap::default()),
     }
+}
+
+/// The rows of `found` a GiST search of PostgreSQL gets to (`gist_geo`).
+fn reached(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, conds: &[Search], found: &Bitmap) -> Result<Bitmap> {
+    let mut kept = Bitmap::default();
+    let mut cursor = HeapCursor::for_query(td.oid);
+    for &span in found.spans() {
+        cursor.seek(span.lo, span.hi);
+        while let Some((rowid, _, row)) = cursor.next_version(ex, td, None)? {
+            let keys = index_key::index_values(ex, idx, &row)?;
+            if index_method::gist_geo::reaches(idx, conds, &keys)? {
+                kept.push(Span { lo: rowid, hi: rowid, recheck: span.recheck });
+            }
+        }
+    }
+    Ok(kept)
 }
 
 /// The conditions `probes` stand for; `None` when one of them has a NULL value and so nothing passes.
