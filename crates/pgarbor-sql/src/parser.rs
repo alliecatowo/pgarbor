@@ -3461,7 +3461,19 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
     let mut tablespace: Option<String> = None;
-    let mut n = 0;
+    // The relation name is not a clause: `public.tablespace` names a table called tablespace, so the scan
+    // starts after the name, which is one identifier or several joined by dots.
+    let is_name = |n: usize| sig.get(n).is_some_and(|&j| ident_text(&toks[j].token).is_some());
+    let mut n = if is_table { k + 1 } else { k + 2 };
+    if words.get(n).map(String::as_str) == Some("IF") {
+        n += 3;
+    }
+    if is_name(n) {
+        n += 1;
+        while sig.get(n).is_some_and(|&j| matches!(toks[j].token, Token::Period)) && is_name(n + 1) {
+            n += 2;
+        }
+    }
     while n < sig.len() {
         let i = sig[n];
         match &toks[i].token {
