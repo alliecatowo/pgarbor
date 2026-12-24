@@ -569,8 +569,11 @@ fn lower_levels(e: &mut BoundExpr) -> bool {
 /// PG `looks_like_function`: whether the expression prints as `func_expr_windowless`.
 fn looks_like_function(e: &BoundExpr) -> bool {
     match &e.kind {
-        ExprKind::FuncCall(_)
-        | ExprKind::Coalesce(_)
+        // Of the SQL-syntax calls, the grammar does not take these in FROM.
+        ExprKind::FuncCall(f) => {
+            !(f.sql_at_time_zone || f.sql_at_local || (f.sql_normalize && matches!(f.name.as_str(), "is_normalized" | "overlaps")))
+        }
+        ExprKind::Coalesce(_)
         | ExprKind::NullIf(_)
         | ExprKind::MinMax(_)
         | ExprKind::SqlValue(_)
