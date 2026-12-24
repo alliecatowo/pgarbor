@@ -51,6 +51,9 @@ composite datums with it (`src/backend/catalog/README.attver.md`). A value its t
 
 - PostgreSQL keeps the cached plans of functions and prepared statements when only a row type they have a constant of
   is altered, and refuses the constant. PGArbor plans again and gives the value in the new type.
-- A change that another session commits while a statement runs is seen by the next statement, not in the middle.
+- A change that another session commits while a statement runs, or that a function the statement calls makes itself,
+  is seen by the next statement, not in the middle. PostgreSQL sees it at the next lock or command, and so refuses
+  the earlier values in the isolation tests rowtypes-alter and eval-plan-qual-rowtype-alter; PGArbor gives the values
+  as they were when the statement began.
 - Under `composite_type_mismatch = warn` a value is read again from its PostgreSQL layout for bool, the integer and
   float types, text and bytea. Other field types are 0A000 after the warning.
