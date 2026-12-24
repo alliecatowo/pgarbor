@@ -6,6 +6,7 @@
 //! and what `pg_column_size`, `pg_column_compression` and `pg_column_toast_chunk_id` tell of a column.
 use std::collections::VecDeque;
 
+use pgarbor_catalog::model::Persistence;
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState, FIRST_NORMAL_OID};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -142,7 +143,13 @@ fn external_attnums(ex: &Executor, td: &TableDesc, row: &[Datum], values: &[Long
 /// `outside` was out of line in the old version: it stays so, even when the row now fits, as PostgreSQL keeps
 /// the pointer of an unchanged value on UPDATE. Its storage is then recorded as [`PINNED`].
 fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<LongValue>, outside: &[u16]) -> Result<Vec<LongValue>> {
-    let Some(toast) = ex.se().env.snapshot().relation(td.oid).and_then(|r| r.toast.as_ref().map(|t| t.table)) else { return Ok(Vec::new()) };
+    let Some(relation) = ex.se().env.snapshot().relation(td.oid) else { return Ok(Vec::new()) };
+    let toast = relation.toast.as_ref().map(|t| t.table);
+    // A temporary table has no TOAST relation here, but its values keep the method they were written with.
+    // Their number is 0: nothing but their place tells them apart.
+    if toast.is_none() && relation.persistence != Persistence::Temp {
+        return Ok(Vec::new());
+    }
     let columns = stored_columns(td);
     let movable = movable_columns(&ex.se().env, &columns, row)?;
     let pinned = |v: &LongValue| outside.contains(&v.attnum);
@@ -159,14 +166,20 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
     }
     let new = wanted.iter().filter(|i| !kept.iter().any(|v| v.attnum as usize == **i + 1)).count() as u64;
     // The numbers of the TOAST table's own rows serve as identities of its values.
-    let mut ids = if new > 0 { ex.txn().alloc_slots(toast, new)? } else { 0..0 };
+    let mut ids = match toast {
+        Some(toast) if new > 0 => ex.txn().alloc_slots(toast, new)?,
+        _ => 0..0,
+    };
     let mut values = Vec::with_capacity(wanted.len());
     for i in wanted {
         if let Some(v) = kept.iter().find(|v| v.attnum as usize == i + 1) {
             values.push(if pinned(v) { LongValue { storage: PINNED, ..*v } } else { *v });
             continue;
         }
-        let id = ids.next().and_then(|n| u32::try_from(n).ok()).and_then(|n| n.checked_add(FIRST_NORMAL_OID - 1));
+        let id = match toast {
+            Some(_) => ids.next().and_then(|n| u32::try_from(n).ok()).and_then(|n| n.checked_add(FIRST_NORMAL_OID - 1)),
+            None => Some(0),
+        };
         let (Some(id), Ok(attnum)) = (id, u16::try_from(i + 1)) else { return Err(too_many_values(td)) };
         let lz4 = method_of(ex, td, i) == Compression::Lz4;
         values.push(LongValue { attnum, id, storage: storage_of(ex, &columns[i]), lz4, compressed: false });
@@ -174,7 +187,7 @@ fn with_kept_values(ex: &mut Executor, td: &TableDesc, row: &[Datum], kept: Vec<
     if !values.is_empty() {
         ex.txn().note_long_values();
     }
-    if new > 0 {
+    if new > 0 && toast.is_some() {
         lock_toast(ex, td.oid)?;
     }
     Ok(values)
@@ -220,7 +233,7 @@ pub(crate) fn columns_as_written(columns: &[StoredColumn], values: &[LongValue])
 /// The `chunk_id` of the value of column `attnum`. Rows of older files have none stored; theirs are
 /// counted from the other end of the range.
 fn chunk_id(td: &TableDesc, rowid: u64, attnum: usize, values: &[LongValue]) -> Result<Oid> {
-    if let Some(v) = values.iter().find(|v| v.attnum as usize == attnum) {
+    if let Some(v) = values.iter().find(|v| v.attnum as usize == attnum && v.id != 0) {
         return Ok(v.id);
     }
     unstored_chunk_id(rowid, attnum).ok_or_else(|| too_many_values(td))

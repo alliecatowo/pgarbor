@@ -101,6 +101,7 @@ mod relation_size;
 mod brin_ranges;
 mod gin_pending;
 mod temporal_keys;
+mod toast_carried;
 mod toast_catalog;
 mod toast_chunks;
 mod reindex_concurrently;
