@@ -16,6 +16,8 @@ pub(crate) type Storages = BTreeMap<RelId, NewStorage>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct NewStorage {
+    /// Fill of the page of the last slot.
+    pub(crate) fill: pgarbor_common::page::PageFill,
     pub(crate) id: u64,
     pub(crate) next: u64,
 }
@@ -38,6 +40,8 @@ pub(crate) struct TxnVersions {
     /// Row ids of rows this transaction gave a version that FOR KEY SHARE of an older one conflicts with.
     pub(crate) rekeyed: Vec<EndedRun>,
     pub(crate) storages: Storages,
+    /// Ended versions that no index entry points to: their line pointers come free when pruned.
+    pub(crate) heap_only: BTreeSet<(RelId, u64)>,
     /// Tables that hold slots their row ids do not tell.
     pub(crate) moved: BTreeSet<RelId>,
 }
@@ -87,20 +91,8 @@ fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64) {
 /// with lower row ids, the others follow each other.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewRows {
-    pub rowids: Range<u64>,
-    pub reused: Vec<u64>,
-    pub slots: Range<u64>,
-}
-
-impl NewRows {
-    /// Row id and slot of row `n`, and whether its row id does not tell its place.
-    pub fn row(&self, n: usize) -> (u64, u64, bool) {
-        let rowid = self.rowids.start + n as u64;
-        match self.reused.get(n) {
-            Some(slot) => (rowid, *slot, true),
-            None => (rowid, self.slots.start + (n - self.reused.len()) as u64, false),
-        }
-    }
+    /// Row id, slot, and whether the row id does not tell its place.
+    pub rows: Vec<(u64, u64, bool)>,
 }
 
 /// Slots reserved beyond the last one used when the counter is saved, so that a table's updates do not
@@ -149,20 +141,38 @@ impl Txn {
         StorageKey { branch: self.branch, database: self.database, relid, storage }
     }
 
-    /// Row ids and slots of `n` new rows.
-    pub fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
-        if n == 0 {
-            return Ok(NewRows { rowids: 0..0, reused: Vec::new(), slots: 0..0 });
+    /// Row ids and slots of new rows with tuples of `sizes` bytes, on pages that keep `reserve` bytes free.
+    pub fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<NewRows> {
+        if sizes.is_empty() {
+            return Ok(NewRows { rows: Vec::new() });
         }
         let own_storage = self.versions.storages.contains_key(&relid);
-        let reused = if own_storage { Vec::new() } else { alloc::take_free_slots(self, relid, 1..u64::MAX, n)? };
-        let fresh = n - reused.len() as u64;
-        let (rowids, slots, saved) = alloc::next_rows(self, relid, n, if own_storage { 0 } else { fresh })?;
-        let slots = if own_storage { self.alloc_slots(relid, n)? } else { slots };
-        if saved || !reused.is_empty() || slots.start != rowids.start {
+        let mut new = self.versions.storages.get(&relid).map(|s| (s.next, s.fill));
+        let storage = new.as_mut().map(|(next, fill)| (next, fill));
+        let (rows, saved) = alloc::place_rows(self, relid, sizes, reserve, storage)?;
+        self.forget_reused(relid, rows.iter().filter(|r| r.2).map(|r| r.1));
+        if let (Some((next, fill)), Some(storage)) = (new, self.versions.storages.get_mut(&relid)) {
+            (storage.next, storage.fill) = (next, fill);
+        }
+        if saved || own_storage || rows.iter().any(|(rowid, slot, moved)| *moved || rowid != slot) {
             self.versions.moved.insert(relid);
         }
-        Ok(NewRows { rowids, reused, slots })
+        Ok(NewRows { rows })
+    }
+
+    /// Slots in the table's new storage for the versions of `sizes` bytes that are rewritten into it.
+    pub fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<Vec<u64>> {
+        if let Some(new) = self.versions.storages.get_mut(&relid) {
+            let mut slots = Vec::with_capacity(sizes.len());
+            for size in sizes {
+                let slot = new.fill.place(new.next, *size, reserve);
+                new.next = slot.checked_add(1).ok_or_else(|| alloc::exhausted_rowids(relid))?;
+                slots.push(slot);
+            }
+            return Ok(slots);
+        }
+        self.versions.moved.insert(relid);
+        sizes.iter().map(|size| alloc::place_slot(self, relid, *size, reserve)).collect()
     }
 
     /// The first slot of `relid` that no version has had.
@@ -171,20 +181,38 @@ impl Txn {
         Ok(self.versions.storages.get(&relid).map_or(slots.start, |new| new.next))
     }
 
-    /// The slot of the new version of an existing row: on the page of the old one, whose slots are `page`,
-    /// if one is left there, else in the first space that VACUUM freed, else after all others.
-    pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>) -> Result<u64> {
+    /// The slot of the new version of an existing row: on the page of the old one, whose slots are `page`, if
+    /// there is room, after pruning it if need be, else wherever a new row would go.
+    pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
         if !self.versions.storages.contains_key(&relid) {
-            let mut free = alloc::take_free_slots(self, relid, page.clone(), 1)?;
-            if free.is_empty() && !page.contains(&self.next_slot(relid)?) {
-                free = alloc::take_free_slots(self, relid, 1..u64::MAX, 1)?;
+            let block = pgarbor_common::page::block_of(page.start);
+            let (mut slot, mut freed, due) = alloc::place_on_page(self, relid, block, size, reserve, None)?;
+            if due {
+                let horizon = self.removable_before(false);
+                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(horizon))?;
             }
-            if let Some(slot) = free.first() {
+            self.forget_reused(relid, freed.into_iter());
+            if let Some(slot) = slot {
                 self.versions.moved.insert(relid);
-                return Ok(*slot);
+                return Ok(slot);
             }
         }
-        Ok(self.alloc_slots(relid, 1)?.start)
+        let slot = self.alloc_placed_slots(relid, &[size], reserve)?;
+        slot.first().copied().ok_or_else(|| alloc::exhausted_rowids(relid))
+    }
+
+    /// Nobody sees the versions these slots held: their marks must not stay for the next ones.
+    fn forget_reused(&self, relid: RelId, slots: impl Iterator<Item = u64>) {
+        let key = self.storage_key(relid);
+        slots.for_each(|slot| self.engine.row_marks().forget_slots(&key, slot, slot));
+    }
+
+    /// Tell the page space which versions this committed transaction ended.
+    fn record_dead(&self, ended: &[EndedRun], heap_only: &BTreeSet<(RelId, u64)>) {
+        for run in ended.iter().filter(|run| run.key.storage == self.engine.ids().storage_of(&(self.branch, self.database, run.key.relid))) {
+            let slots = (run.first..=run.last).map(|slot| (slot, run.xid, heap_only.contains(&(run.key.relid, slot))));
+            self.engine.ids().versions_ended(&(self.branch, self.database, run.key.relid), slots);
+        }
     }
 
     /// Rows ever inserted into `relid`, by any transaction, and row versions written to its storage. Rows
@@ -216,7 +244,7 @@ impl Txn {
     /// The table gets a new, empty storage: slots start at 1 again if this transaction commits.
     pub fn new_storage(&mut self, relid: RelId) {
         let id = self.engine.ids().new_storage_id();
-        self.versions.storages.insert(relid, NewStorage { id, next: 1 });
+        self.versions.storages.insert(relid, NewStorage { id, next: 1, fill: Default::default() });
     }
 
     /// This transaction locked the row version `v` (PG `heap_lock_tuple`).
@@ -235,6 +263,9 @@ impl Txn {
         let key = self.storage_key(relid);
         let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
         extend(&mut self.versions.ended, xid, key, v.slot);
+        if v.root != v.slot {
+            self.versions.heap_only.insert((relid, v.slot));
+        }
         self.engine.row_marks().end_version(key, v.slot, v.xmax, xid, cid, mode)
     }
 
@@ -328,6 +359,12 @@ impl Txn {
                 saved.push((*relid, reserve(next)));
             }
         }
+        // Scans in physical order pass over these without looking for rows in place.
+        for relid in &self.versions.moved {
+            for gap in self.engine.ids().take_gaps(&(self.branch, self.database, *relid)) {
+                self.overlay.put(&pgarbor_common::rowver::vacated_key(*relid, gap.start), &gap.end.to_be_bytes())?;
+            }
+        }
         for (relid, next) in &saved {
             self.overlay.put(&pgarbor_common::rowver::slot_counter_key(*relid), &next.to_be_bytes())?;
         }
@@ -365,6 +402,9 @@ impl Txn {
             if let Some(seq) = seq {
                 marks.rows_moved(horizon, versions.moved_away);
                 marks.rows_rekeyed(horizon, seq, versions.rekeyed);
+            }
+            if committed {
+                self.record_dead(&versions.ended, &versions.heap_only);
             }
             marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
         }

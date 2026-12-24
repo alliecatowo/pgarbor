@@ -1242,6 +1242,7 @@ mod tests {
                 .collect(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }

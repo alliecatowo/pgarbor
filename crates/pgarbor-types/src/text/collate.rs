@@ -283,7 +283,7 @@ pub(crate) fn hash_input<'s>(env: &dyn TypeEnv, s: &'s str) -> Result<std::borro
             key.push(0);
             Ok(key.into())
         }
-        TextOrder::Indeterminate => Err(indeterminate("string hashing")),
+        TextOrder::Indeterminate => Err(indeterminate("hashing")),
         _ => Ok(super::encoding::server_bytes(env.database_text().encoding, s)),
     }
 }

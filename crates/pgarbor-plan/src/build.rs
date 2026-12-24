@@ -159,6 +159,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         if let Some(names) = st.range_names.get_mut(level) {
             *names = range_names(&sel.range_table);
         }
+        note_tables(st, &sel.range_table);
     }
     let mut pulled = pulled;
     let single = match q.locking.is_empty() {
@@ -173,7 +174,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         pulled.iter().for_each(|p| p.collect(&mut from, &mut quals));
         select_extras(&BoundSelect { from, where_: semijoin::conjunction(quals), ..sel.clone() })?
     };
-    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, ..extras };
+    let extras = ScanExtras { rowid: rowid_range_indexes(sel, q), columns_known: true, class_locks: locked_class_indexes(sel, q), ..extras };
     let mut plan = build_from_clause(st, sel, &extras)?;
     add_table_identity(&mut plan, &extras.identity, false);
     if let Some(where_expr) = &sel.where_ {
@@ -303,6 +304,9 @@ fn note_columns_only_tested(st: &PlannerState, plan: &mut LogicalPlan, sel: &Bou
 pub struct ScanExtras {
     /// Entries whose scans have the row identity slot.
     pub rowid: Vec<u32>,
+    /// Entries of `pg_class` whose rows are locked. They are known by their `oid`, which the scan has to
+    /// return whether the query reads it or not.
+    pub class_locks: Vec<u32>,
     /// System columns the statement reads.
     pub system: Vec<(u32, i16)>,
     /// Whole rows (attnum 0) and `tableoid` it reads, for [`add_table_identity`].
@@ -668,7 +672,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         quals: without_rows(st, entry),
         with_rowid: is_table && extras.rowid.contains(&rt_index),
         system,
-        reads: match extras.columns_known {
+        reads: match extras.columns_known && !extras.class_locks.contains(&rt_index) {
             true => Some(ScanReads { columns: read_columns(rt_index, extras, &policies)?, ..ScanReads::default() }),
             false => None,
         },
@@ -867,6 +871,7 @@ fn note_merged(st: &mut PlannerState, q: &BoundQuery) -> Result<()> {
 fn build_select_block(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     let names = range_names(&sel.range_table);
     in_level(st, names, |st| {
+        note_tables(st, &sel.range_table);
         note_merged(st, q)?;
         let projected = build_select(st, sel, q)?;
         let plan = sort_limit::build_sort_limit_distinct(st, projected, Some(sel), q)?;
@@ -1078,6 +1083,12 @@ fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
 }
 
+/// Range-table indexes of the `pg_class` entries that the locking clauses name.
+fn locked_class_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
+    let is_class = |rt: &u32| entry_at(&sel.range_table, *rt).is_ok_and(|e| matches!(e.kind, RangeKind::Relation { oid, .. } if oid == PG_CLASS));
+    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_class).collect()
+}
+
 /// Lock the tables that the locking clauses name; a sub-select has clauses of its own.
 fn wrap_lock_rows(plan: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> Result<LogicalPlan> {
     let mut tables: Vec<LockedTable> = Vec::new();
@@ -1110,6 +1121,15 @@ fn entry_at(entries: &[RangeEntry], rt_index: u32) -> Result<&RangeEntry> {
         .checked_sub(1)
         .and_then(|i| entries.get(i as usize))
         .ok_or_else(|| internal(format!("range table entry {} does not exist", rt_index)))
+}
+
+fn note_tables(st: &mut PlannerState, entries: &[RangeEntry]) {
+    let level = st.current_level();
+    for (rt, e) in (1u32..).zip(entries) {
+        if let RangeKind::Relation { oid, .. } = e.kind {
+            st.range_tables.insert((level, rt), oid);
+        }
+    }
 }
 
 /// `(alias, column names by attnum-1)` of every entry, for `PlannerState::enter_level`.
@@ -1251,6 +1271,7 @@ mod tests {
             columns: vec![int4_column(col)],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }
@@ -1378,6 +1399,7 @@ mod tests {
             columns: Vec::new(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }];
         let scan = build_range_scan(&mut st, &entries, 1, &ScanExtras::default())?;
@@ -1420,6 +1442,7 @@ mod tests {
             columns: Vec::new(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }];
         assert!(build_range_scan(&mut st, &entries, 1, &ScanExtras::default()).is_err());
@@ -1441,6 +1464,7 @@ mod tests {
             columns: vec![int4_column("pct")],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         };
         let names = range_names(&[values]);

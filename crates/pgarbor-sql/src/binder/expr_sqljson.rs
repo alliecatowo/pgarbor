@@ -191,7 +191,12 @@ fn passing(b: &mut Binder, call: &Call, spec: &Jsonb, ec: ExprCtx) -> Result<Vec
     let mut out = Vec::new();
     for p in list(spec, "passing") {
         let arg = passing_value(b, call.expr(number(p, "arg"))?, ec)?;
-        let value = coerce::resolve_unknown_output(b, &arg)?;
+        let mut value = coerce::resolve_unknown_output(b, &arg)?;
+        // PG casts a `json` value to `jsonb` here, without writing the cast back into stored text.
+        if value.ty.oid == oids::JSON {
+            let value_arg = BoundArg::new(value, arg.pos);
+            value = coerce::coerce_strict(b, &value_arg, TypeId::of(oids::JSONB), CastContext::Explicit, CoercionForm::Implicit)?;
+        }
         out.push((text(p, "name").ok_or_else(broken)?.to_string(), value));
     }
     Ok(out)
@@ -239,8 +244,14 @@ fn behavior(
         ("empty" | "empty_array", SqlJsonOp::Query) => Some(JsonBehavior::EmptyArray),
         ("empty_object", SqlJsonOp::Query) => Some(JsonBehavior::EmptyObject),
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
-            let arg = bind_arg(b, call.expr(number(item, "arg"))?, ec)?;
-            check_default_expr(&arg.expr, arg.pos)?;
+            let src = call.expr(number(item, "arg"))?;
+            let arg = bind_arg(b, src, ec)?;
+            // PG reports a sub-select DEFAULT at its opening parenthesis (the SubLink location).
+            let pos = match src {
+                Expr::Subquery(q) => super::expr_sublink::open_paren_pos(b, b.pos(&**q)),
+                _ => arg.pos,
+            };
+            check_default_expr(&arg.expr, pos)?;
             // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
             let env: &dyn TypeEnv = b.env;
             let base = base_type_and_typmod(env, returning.oid, -1).0;
@@ -249,7 +260,13 @@ fn behavior(
             } else {
                 CastContext::Explicit
             };
-            let value = match coerce::try_coerce(b, &arg, returning, context, CoercionForm::Implicit)? {
+            // The cast PG adds here is an explicit one, so the stored definition shows it. What it coerces at
+            // run time (a jsonb, a null, a boolean for other than integer) has none.
+            let at_run_time = arg.ty().oid == oids::JSONB
+                || arg.expr.as_const().is_some_and(Datum::is_null)
+                || (arg.ty().oid == oids::BOOL && base != oids::INT4);
+            let form = if at_run_time { CoercionForm::Implicit } else { CoercionForm::Explicit };
+            let value = match coerce::try_coerce(b, &arg, returning, context, form)? {
                 Some(v) => v,
                 // A jsonb value is coerced at run time (`json_populate_type`), so it is not refused here.
                 None if arg.ty().oid == oids::JSONB => {

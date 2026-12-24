@@ -29,6 +29,7 @@
 use std::io::{Read, Write};
 use std::time::Duration;
 
+use pgarbor::CancelToken;
 use pgarbor_common::{PgError, SqlState};
 
 use crate::backend::Backend;
@@ -202,15 +203,33 @@ impl FrameReader {
 }
 
 /// Buffered writer (module docs).
-#[derive(Debug)]
 pub struct FrameWriter {
     stream: Stream,
     buf: Vec<u8>,
+    /// The backend whose termination ends a write that waits for the client.
+    session: Option<CancelToken>,
+}
+
+/// How often a write that waits for the client looks for a termination request.
+const WRITE_POLL: Duration = Duration::from_millis(100);
+
+impl std::fmt::Debug for FrameWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FrameWriter").field("stream", &self.stream).field("pending", &self.buf.len()).finish_non_exhaustive()
+    }
 }
 
 impl FrameWriter {
     pub fn new(stream: Stream) -> FrameWriter {
-        FrameWriter { stream, buf: Vec::with_capacity(8192) }
+        FrameWriter { stream, buf: Vec::with_capacity(8192), session: None }
+    }
+
+    /// From now on a write blocked by a client that does not read ends when `session` is asked to
+    /// terminate (PostgreSQL's `ProcessClientWriteInterrupt`). A cancel waits for the client, as there.
+    pub fn end_on_terminate(&mut self, session: CancelToken) -> std::io::Result<()> {
+        self.stream.set_write_timeout(Some(WRITE_POLL))?;
+        self.session = Some(session);
+        Ok(())
     }
 
     /// Bytes buffered and not yet written.
@@ -238,9 +257,31 @@ impl FrameWriter {
     /// Write the whole buffer to the socket and flush it; clears the buffer even on error (the
     /// connection is dead then).
     pub fn flush(&mut self) -> WireResult<()> {
-        let result = self.stream.write_all(&self.buf).and_then(|()| self.stream.flush());
+        let result = self.write_buffered().and_then(|()| self.stream.flush());
         self.buf.clear();
         result.map_err(WireError::Io)
+    }
+
+    fn write_buffered(&mut self) -> std::io::Result<()> {
+        use std::io::ErrorKind;
+        let mut rest = self.buf.as_slice();
+        while !rest.is_empty() {
+            match self.stream.write(rest) {
+                Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                Ok(n) => rest = rest.get(n..).unwrap_or_default(),
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    let Some(session) = &self.session else { return Err(e) };
+                    if session.is_terminating() {
+                        // Part of a message may have left: nothing more can be said on this socket.
+                        let _ = self.stream.shutdown_both();
+                        return Err(ErrorKind::BrokenPipe.into());
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 
     pub fn stream(&self) -> &Stream {

@@ -12,8 +12,8 @@
 //!   `result_types` (None when no result), `from_sql`, plan counters.
 //! * `cursors()`: the session's SQL cursors (`DECLARE`), snapshot taken by `ctx_build` -> `pg_cursors`. `server_start_time()`: the
 //!   database's open time. `config_load_time()`: the same until
-//!   `reload_config()`. The server reads no configuration file (`ALTER SYSTEM` is 0A000), so a reload
-//!   finds the settings it already has and only that time moves.
+//!   `reload_config()`. There is no configuration file: a reload reads what `ALTER SYSTEM` stored in the
+//!   database file (module `server_config`) and moves that time.
 //! * `current_query()`: the activity record's query text. `database_name()`: the session's database.
 //! * `cancel_backend(pid, terminate)`: `engine.cancel_backend/terminate_backend(SessionId(pid))`; other
 //!   branches' sessions are unknown. The executor checks the rights of the current user over `backend_role(pid)`.
@@ -438,6 +438,7 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
     }
     fn reload_config(&self) -> Result<()> {
+        self.db.inner.server.load(&self.db.inner.engine)?;
         self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
         Ok(())
     }

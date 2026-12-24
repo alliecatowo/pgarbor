@@ -49,7 +49,11 @@ pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 // CONTRACT
 /// Feature bits this build understands.
 pub const KNOWN_FEATURES: u64 =
-    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS;
+    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM;
+// CONTRACT
+/// Required: some table records the room on its pages, which a build that does not know it would overfill
+/// (amendment `core-page-space`). Set by the VACUUM that first records some; never cleared.
+pub const FEATURE_PAGE_ROOM: u64 = 1 << 36;
 /// The directory may hold transactions of two-phase commit: a build that does not know them would let
 /// others write the rows they have locked. Set by the first `PREPARE TRANSACTION`.
 pub const FEATURE_PREPARED_XACTS: u64 = 1 << 35;

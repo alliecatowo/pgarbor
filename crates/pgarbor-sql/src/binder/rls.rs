@@ -415,6 +415,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         columns: entry.columns,
         lateral: entry.lateral,
         visible: entry.visible,
+        written_alias: false,
         access: AccessNeeded { rls_wrapper: true, ..AccessNeeded::default() },
     })
 }

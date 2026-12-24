@@ -235,6 +235,7 @@ fn derived_select(mut child: BoundQuery) -> Result<BoundQuery> {
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     });
     select.from.push(FromItem::Range(1));

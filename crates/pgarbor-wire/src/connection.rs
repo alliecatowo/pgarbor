@@ -145,9 +145,15 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
     shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
+    if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
+        session.close();
+        io.shutdown();
+        return Err(error.into());
+    }
 
     let shared_io = std::rc::Rc::new(std::cell::RefCell::new(io));
     let copy_handle = crate::copy::install(&mut session, &shared_io, shared.config.idle_poll);
+    let row_sink = crate::row_sink::install(&mut session, &shared_io);
     let notice_io = shared_io.clone();
     session.set_notice_sink(Some(std::rc::Rc::new(move |notices: Vec<pgarbor::PgError>| {
         // A broken connection shows up again when the statement's result is sent.
@@ -159,6 +165,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         std::rc::Rc::clone(&shared_io), shared, &initial_params,
     );
     ctx.copy = Some(copy_handle);
+    ctx.rows = Some(row_sink);
     let outcome = catch_unwind(AssertUnwindSafe(|| crate::session_loop::run(&mut ctx, &mut session)));
     match outcome {
         Ok(Ok(())) | Ok(Err(WireError::Closed | WireError::Io(_))) => {}

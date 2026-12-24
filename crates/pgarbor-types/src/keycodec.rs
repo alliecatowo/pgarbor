@@ -113,6 +113,18 @@ pub fn encode_key(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum], out: 
     Ok(())
 }
 
+/// What PostgreSQL reports when it would hash (not compare) a string of indeterminate collation: a key
+/// built only to find equal values calls this before encoding.
+pub fn refuse_indeterminate_hash(cols: &[KeyColumn], values: &[Datum]) -> Result<()> {
+    let indeterminate_string = |(col, value): (&KeyColumn, &Datum)| {
+        col.collation == crate::oids::INDETERMINATE_COLLATION && matches!(value, Datum::Text(_))
+    };
+    match cols.iter().zip(values).any(indeterminate_string) {
+        true => Err(indeterminate("hashing")),
+        false => Ok(()),
+    }
+}
+
 /// Convenience: encode into a new vector.
 pub fn encode_key_vec(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum]) -> Result<Vec<u8>> {
     let mut out = Vec::new();

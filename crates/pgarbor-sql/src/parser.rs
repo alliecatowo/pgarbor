@@ -9180,7 +9180,7 @@ fn cast_operand_start(toks: &[TokenWithSpan], sig: &[usize], end: usize) -> Opti
     const NOT_CALL: &[&str] = &[
         "AND", "OR", "NOT", "IN", "ON", "WHERE", "SELECT", "WHEN", "THEN", "ELSE", "BY", "FROM", "AS", "IS", "LIKE", "ILIKE",
         "BETWEEN", "ANY", "ALL", "SOME", "EXISTS", "JOIN", "USING", "HAVING", "LIMIT", "OFFSET", "SET", "RETURNING",
-        "VALUES", "DISTINCT", "UNION", "EXCEPT", "INTERSECT", "ESCAPE", "SIMILAR", "OVER", "WITH", "DO", "INTO", "CASE",
+        "VALUES", "DISTINCT", "UNION", "EXCEPT", "INTERSECT", "ESCAPE", "SIMILAR", "OVER", "WITH", "DO", "INTO", "CASE", "DEFAULT",
     ];
     let tok = |k: usize| &toks[sig[k]].token;
     // Start of the open bracket matching the closing one at `close`.

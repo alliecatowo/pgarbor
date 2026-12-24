@@ -14,6 +14,7 @@ use super::CatalogCallCtx;
 pub(super) const NAMES: &[&str] = &[
     "pg_stat_reset_shared",
     "pg_stat_reset_slru",
+    "pg_stat_reset_subscription_stats",
     "pg_stat_reset_backend_stats",
     "pg_stat_get_io",
     "pg_stat_get_backend_io",
@@ -342,6 +343,18 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
         "pg_stat_reset_slru" => match args.first() {
             Some(Datum::Text(name)) => server.reset_slru(name.as_ref()),
             _ => server.reset(Shared::Slru),
+        },
+        // NULL resets every subscription; a subscription that does not exist has no statistics to keep.
+        "pg_stat_reset_subscription_stats" => match args.first() {
+            Some(Datum::Oid(0)) => {
+                return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "invalid subscription OID 0"))
+            }
+            Some(Datum::Oid(subscription)) => server.reset_subscription(stats.scope(), *subscription),
+            _ => {
+                for subscription in ctx.env.snapshot().subscriptions() {
+                    server.reset_subscription(stats.scope(), subscription.oid);
+                }
+            }
         },
         "pg_stat_reset_backend_stats" => server.reset_backend(pid_arg(args)?),
         "pg_stat_get_wal" => {

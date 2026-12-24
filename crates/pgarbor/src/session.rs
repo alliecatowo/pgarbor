@@ -57,6 +57,8 @@ pub struct Session {
     pub(crate) txn: Option<Txn>,
     pub(crate) block: BlockState,
     pub(crate) guc: GucTable,
+    /// The server settings this session has applied.
+    pub(crate) server_settings: crate::server_config::Loaded,
     /// Naming context of the last statement start (snapshot + resolved search_path); reused for
     /// statements that need no catalog (transaction control in a failed block).
     pub(crate) env: Option<CatalogEnv>,
@@ -88,6 +90,10 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Takes the rows of a running query ([`Session::set_row_sink`]).
+    pub(crate) row_sink: Option<std::rc::Rc<std::cell::RefCell<dyn crate::row_stream::RowSink>>>,
+    /// The running statement has sent rows to the client, so it cannot be run again.
+    pub(crate) rows_left: bool,
     /// Sends notices while their statement is still running (see [`Session::set_notice_sink`]).
     pub(crate) notice_sink: Option<NoticeSink>,
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
