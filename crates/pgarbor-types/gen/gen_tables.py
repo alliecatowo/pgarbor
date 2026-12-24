@@ -237,7 +237,8 @@ EXTERNAL = [
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
 # crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.
 EXTERNAL_NAMES = {'aclexplode', 'makeaclitem', 'acldefault', 'aclcontains', 'aclitemeq', 'hash_aclitem', 'aclinsert',
-                  'aclremove', 'hash_aclitem_extended', 'txid_current_snapshot', 'pg_current_snapshot'}
+                  'aclremove', 'hash_aclitem_extended', 'txid_current_snapshot', 'pg_current_snapshot',
+                  'currtid2'}
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
 
