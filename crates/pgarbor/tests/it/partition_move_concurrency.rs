@@ -132,7 +132,9 @@ fn truncate_in_an_exception_block_waits_for_other_ddl() {
          BEGIN TRUNCATE t; RETURN 'truncated'; EXCEPTION WHEN OTHERS THEN RETURN sqlerrm; END $$",
     );
     execute(&mut s, "BEGIN");
-    execute(&mut s, "CREATE TABLE other(a int)");
+    // A view is DDL that still takes the catalog lock alone, so the TRUNCATE below (parallel DDL, which only
+    // shares it) waits for it. PostgreSQL does not make the TRUNCATE wait; its output is the same.
+    execute(&mut s, "CREATE VIEW other AS SELECT 1 AS a");
     let shown = while_waiting(&db, &["BEGIN", "INSERT INTO t VALUES (3)", "SELECT empty_t()", "SELECT count(*) FROM t", "COMMIT"], || {
         execute(&mut s, "COMMIT");
     });
