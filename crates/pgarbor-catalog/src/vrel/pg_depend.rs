@@ -171,28 +171,9 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
             edge(ObjectAddress::relation(t.index), ObjectAddress::column(t.table, attnum), DepType::Auto);
         }
     }
-    // PG records what a view's query names on its `_RETURN` rule (OID = the view's), which goes with
-    // the view; pg_dump tells a view's key dependency from its row type's by this.
-    let mut ruled: Vec<DepEntry> = Vec::new();
-    let mut rules = std::collections::BTreeSet::new();
-    let mut entries: Vec<DepEntry> = graph.entries().to_vec();
-    for e in &mut entries {
-        if e.dependent.class != ObjClass::Relation || e.dependent.sub_id != 0 || e.deptype != DepType::Normal {
-            continue;
-        }
-        let Some(view) = snapshot.relation(e.dependent.oid).filter(|r| r.view.is_some()) else { continue };
-        if e.referenced == ObjectAddress::namespace(view.namespace) {
-            continue;
-        }
-        let rule = ObjectAddress::new(ObjClass::Rewrite, view.oid);
-        if rules.insert(view.oid) {
-            ruled.push(DepEntry { dependent: rule, referenced: e.dependent, deptype: DepType::Internal });
-        }
-        e.dependent = rule;
-    }
-    let mut edges: Vec<_> = entries
+    let mut edges: Vec<_> = graph
+        .entries()
         .iter()
-        .chain(&ruled)
         .chain(&toast)
         .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
