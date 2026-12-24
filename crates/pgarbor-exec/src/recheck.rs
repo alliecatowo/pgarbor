@@ -117,7 +117,7 @@ impl Recheck {
                 let mut input = Recheck::of(&p.input);
                 let from: Vec<Option<Place>> = (0..p.input.width()).map(|slot| place_of(&p.exprs, slot)).collect();
                 if let Recheck::Join(join) = &mut input {
-                    join.look_up_lost(&p.input, &from);
+                    join.look_up_lost(&p.input, 0, &from);
                 }
                 let made_anew = matches!(input, Recheck::Result { .. });
                 let lost = |slot: usize| !made_anew && from.get(slot).is_none_or(Option::is_none);
@@ -327,6 +327,16 @@ fn place_of(exprs: &[BoundExpr], slot: usize) -> Option<Place> {
     })
 }
 
+/// `node` without the nodes over it that only keep or order its rows.
+fn unwrapped(node: &PlanNode) -> &PlanNode {
+    match &node.kind {
+        NodeKind::Sort(n) => unwrapped(&n.input),
+        NodeKind::Materialize(n) => unwrapped(&n.input),
+        NodeKind::Memoize(n) => unwrapped(&n.input),
+        _ => node,
+    }
+}
+
 /// Whether no two rows of `node` are the same.
 fn distinct(node: &PlanNode) -> bool {
     match &node.kind {
@@ -344,18 +354,25 @@ impl Join {
     /// Whether running the join again reads its output slot `slot` as it was.
     /// A side that was made to hold each row once, and whose columns the rows above do not keep, is found again as
     /// the inner side of a semijoin is.
-    fn look_up_lost(&mut self, node: &PlanNode, from: &[Option<Place>]) {
-        let (outer, inner) = match (&node.kind, node.children().as_slice()) {
+    fn look_up_lost(&mut self, node: &PlanNode, start: usize, from: &[Option<Place>]) {
+        let (outer, inner) = match (&unwrapped(node).kind, unwrapped(node).children().as_slice()) {
             (NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_), [outer, inner]) => (*outer, *inner),
             _ => return,
         };
+        let middle = start + self.outer_width;
+        if let Recheck::Join(join) = &mut self.outer {
+            join.look_up_lost(outer, start, from);
+        }
+        if let Recheck::Join(join) = &mut self.inner {
+            join.look_up_lost(inner, middle, from);
+        }
         if self.join_type != JoinType::Inner {
             return;
         }
         let lost = |mut slots: std::ops::Range<usize>| slots.all(|slot| from.get(slot).is_none_or(Option::is_none));
-        let (side, flipped) = if distinct(inner) && lost(self.outer_width..from.len()) {
+        let (side, flipped) = if distinct(inner) && lost(middle..middle + inner.width()) {
             (inner, false)
-        } else if distinct(outer) && lost(0..self.outer_width) {
+        } else if distinct(outer) && lost(start..middle) {
             (outer, true)
         } else {
             return;
@@ -365,7 +382,12 @@ impl Join {
 
     /// Whether `slot` of the join's rows is one that [`Join::find`] fills in.
     fn found_anew(&self, slot: usize) -> bool {
+        let (side, at) = match slot.checked_sub(self.outer_width) {
+            Some(at) => (&self.inner, at),
+            None => (&self.outer, slot),
+        };
         self.lookup.as_ref().is_some_and(|l| l.outer == (slot < self.outer_width))
+            || matches!(side, Recheck::Join(join) if join.found_anew(at))
     }
 
     fn tests(&self, slot: usize, reads: &dyn Fn(&BoundExpr) -> bool) -> bool {
