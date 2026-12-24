@@ -809,6 +809,12 @@ pub(crate) fn removable_before(cx: &ExecContext, table: Oid) -> u64 {
     cx.txn.removable_before(temporary)
 }
 
+/// [`removable_before`] for the VACUUM of `table`.
+pub(crate) fn vacuum_removable_before(cx: &ExecContext, table: Oid) -> u64 {
+    let temporary = cx.se.env.snapshot().relation(table).is_some_and(|r| r.persistence == Persistence::Temp);
+    cx.txn.vacuum_removable_before(temporary)
+}
+
 /// Survey the rows of `td`, handing each with its version to `each`. Dead rows of transactions from
 /// `recent_from` on are counted apart.
 pub(crate) fn survey(
@@ -1125,6 +1131,11 @@ impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
         self.keep_entries || self.keeps_recent
+    }
+
+    /// Dead rows that a snapshot may still see stay.
+    pub(crate) fn keeps_recent(&self) -> bool {
+        self.keeps_recent
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.

@@ -39,6 +39,13 @@ pub fn any() -> bool {
     !libraries().is_empty()
 }
 
+/// Whether `file` is a bundled module that users may declare functions of, and the symbols it has.
+/// `tablefunc` is meant to be used so: `crosstab` with a row type of one's own.
+pub fn bundled(file: &str) -> Option<&'static [&'static str]> {
+    (file.strip_prefix("$libdir/").unwrap_or(file) == "tablefunc")
+        .then_some(&["normal_rand", "crosstab", "crosstab_hash", "connectby_text", "connectby_text_serial"])
+}
+
 /// The registered library a file name means: `name` or `name.so`, alone, under `$libdir`, or in a
 /// directory that exists.
 pub fn library(file: &str) -> Option<&'static Library> {

@@ -641,6 +641,104 @@ fn uuid_ossp() {
 }
 
 #[test]
+fn fuzzystrmatch_compares_how_words_sound() {
+    check(
+        &["CREATE EXTENSION fuzzystrmatch"],
+        &[
+            ("SELECT soundex('Ashcraft') || metaphone('Thompson', 4) || dmetaphone('gumbo') || dmetaphone_alt('schmidt')", "A2260MPSKMPSMT"),
+            ("SELECT daitch_mokotoff('Ohrbach')::text", "{097500,097400}"),
+            (
+                "SELECT concat_ws(',', levenshtein('kitten', 'sitting'), levenshtein('GUMBO', 'GAMBOL', 2, 1, 1), \
+                 difference('Anne', 'Andrew'), levenshtein_less_equal('extensive', 'exhaustive', 2))",
+                "3,3,2,3",
+            ),
+        ],
+        &[
+            ("SELECT metaphone('abc', 0)", "2200F output cannot be empty string"),
+            (
+                "SELECT levenshtein(repeat('x', 256), 'a')",
+                "22023 levenshtein argument exceeds maximum length of 255 characters",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn the_dictionaries_of_extensions_work_in_text_search() {
+    check(
+        &[
+            "CREATE EXTENSION unaccent",
+            "CREATE EXTENSION dict_int",
+            "CREATE EXTENSION dict_xsyn",
+            "CREATE TEXT SEARCH CONFIGURATION fr (COPY = french)",
+            "ALTER TEXT SEARCH CONFIGURATION fr ALTER MAPPING FOR hword, hword_part, word WITH unaccent, french_stem",
+            "ALTER TEXT SEARCH DICTIONARY intdict (MAXLEN = 4, REJECTLONG = true)",
+            "ALTER TEXT SEARCH DICTIONARY xsyn (RULES = 'xsyn_sample', KEEPORIG = false)",
+            "CREATE FUNCTION f_unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT \
+             AS $$ SELECT public.unaccent('public.unaccent', $1) $$",
+            "CREATE TABLE names (n text)",
+            "CREATE INDEX names_u ON names (f_unaccent(n))",
+            "INSERT INTO names VALUES ('Hôtel'), ('Ærø')",
+        ],
+        &[
+            ("SELECT unaccent('Ærøskøbing ℃ 1½')", "AEroskobing °C 1 1/2"),
+            ("SELECT n FROM names WHERE f_unaccent(n) = 'AEro'", "Ærø"),
+            ("SELECT to_tsvector('fr', 'Hôtels de la Mer')::text", "'hotel':1 'mer':4"),
+            ("SELECT ts_lexize('intdict', '12')::text || ts_lexize('intdict', '12345')::text", "{12}{}"),
+            ("SELECT ts_lexize('xsyn', 'SuperNova')::text", "{sn,sne,1987a}"),
+        ],
+        &[
+            ("CREATE TEXT SEARCH DICTIONARY bad (TEMPLATE = unaccent)", "22023 missing Rules parameter"),
+            (
+                "DROP TEXT SEARCH DICTIONARY unaccent",
+                "2BP01 cannot drop text search dictionary unaccent because extension unaccent requires it",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn tablefunc_turns_rows_into_columns_and_walks_trees() {
+    check(
+        &[
+            "CREATE EXTENSION tablefunc",
+            "CREATE TABLE s (k text, c int, v text)",
+            "INSERT INTO s VALUES ('a', 1, 'x'), ('a', 3, 'y'), ('b', 2, 'z')",
+            "CREATE TABLE t (id int, p int)",
+            "INSERT INTO t VALUES (2, 1), (3, 1), (4, 2)",
+            "CREATE FUNCTION mine(text) RETURNS SETOF record AS '$libdir/tablefunc', 'crosstab' LANGUAGE c STRICT",
+        ],
+        &[
+            (
+                "SELECT string_agg(x::text, ' ') FROM crosstab('SELECT k, c, v FROM s ORDER BY 1, 2') AS x(k text, a text, b text)",
+                "(a,x,y) (b,z,)",
+            ),
+            (
+                "SELECT string_agg(x::text, ' ') FROM crosstab('SELECT k, c, v FROM s ORDER BY 1, 2', \
+                 'SELECT g FROM generate_series(1, 3) g') AS x(k text, a text, b text, c text)",
+                "(a,x,,y) (b,,z,)",
+            ),
+            ("SELECT string_agg(x::text, ' ') FROM mine('SELECT k, c, v FROM s ORDER BY 1, 2') AS x(k text, a text)", "(a,x) (b,z)"),
+            ("SELECT count(*)::text FROM crosstab2('SELECT k, c::text, v FROM s ORDER BY 1, 2')", "2"),
+            (
+                "SELECT string_agg(branch || ':' || level, ' ') FROM connectby('t', 'id', 'p', '1', 0, '/') \
+                 AS x(id int, p int, level int, branch text)",
+                "1:0 1/2:1 1/2/4:2 1/3:1",
+            ),
+            ("SELECT count(*)::text FROM normal_rand(7, 0, 1)", "7"),
+        ],
+        &[
+            ("SELECT * FROM normal_rand(-1, 0, 1)", "22023 number of rows cannot be negative"),
+            (
+                "SELECT * FROM connectby('t', 'id', 'p', '1', 0) AS x(id int, p int)",
+                "42804 invalid connectby return type",
+            ),
+        ],
+    );
+    check(&["CREATE EXTENSION tablefunc", "DROP EXTENSION tablefunc", "CREATE EXTENSION tablefunc"], &[], &[]);
+}
+
+#[test]
 fn pgcrypto_hashes_passwords_and_ciphers() {
     check(
         &["CREATE EXTENSION pgcrypto", "CREATE TABLE u (pw text)", "INSERT INTO u VALUES (crypt('secret', gen_salt('bf')))"],
@@ -702,40 +800,6 @@ fn only_a_superuser_sets_the_pgcrypto_switch() {
     execute(&mut s, "CREATE EXTENSION pgcrypto");
     execute(&mut s, "SET pgcrypto.builtin_crypto_enabled = off");
     assert_eq!(failure(&mut s, "SELECT gen_salt('bf')"), "XX000 use of built-in crypto functions is disabled");
-}
-
-#[test]
-fn the_dictionaries_of_extensions_work_in_text_search() {
-    check(
-        &[
-            "CREATE EXTENSION unaccent",
-            "CREATE EXTENSION dict_int",
-            "CREATE EXTENSION dict_xsyn",
-            "CREATE TEXT SEARCH CONFIGURATION fr (COPY = french)",
-            "ALTER TEXT SEARCH CONFIGURATION fr ALTER MAPPING FOR hword, hword_part, word WITH unaccent, french_stem",
-            "ALTER TEXT SEARCH DICTIONARY intdict (MAXLEN = 4, REJECTLONG = true)",
-            "ALTER TEXT SEARCH DICTIONARY xsyn (RULES = 'xsyn_sample', KEEPORIG = false)",
-            "CREATE FUNCTION f_unaccent(text) RETURNS text LANGUAGE sql IMMUTABLE STRICT \
-             AS $$ SELECT public.unaccent('public.unaccent', $1) $$",
-            "CREATE TABLE names (n text)",
-            "CREATE INDEX names_u ON names (f_unaccent(n))",
-            "INSERT INTO names VALUES ('Hôtel'), ('Ærø')",
-        ],
-        &[
-            ("SELECT unaccent('Ærøskøbing ℃ 1½')", "AEroskobing °C 1 1/2"),
-            ("SELECT n FROM names WHERE f_unaccent(n) = 'AEro'", "Ærø"),
-            ("SELECT to_tsvector('fr', 'Hôtels de la Mer')::text", "'hotel':1 'mer':4"),
-            ("SELECT ts_lexize('intdict', '12')::text || ts_lexize('intdict', '12345')::text", "{12}{}"),
-            ("SELECT ts_lexize('xsyn', 'SuperNova')::text", "{sn,sne,1987a}"),
-        ],
-        &[
-            ("CREATE TEXT SEARCH DICTIONARY bad (TEMPLATE = unaccent)", "22023 missing Rules parameter"),
-            (
-                "DROP TEXT SEARCH DICTIONARY unaccent",
-                "2BP01 cannot drop text search dictionary unaccent because extension unaccent requires it",
-            ),
-        ],
-    );
 }
 
 #[test]

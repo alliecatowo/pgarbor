@@ -34,10 +34,11 @@
 //!
 //! ## Rules
 //! * Strings are emitted with `MsgWriter::put_cstr` (interior NULs replaced by `?`).
-//! * Counts are `Int16`: a `RowDescription`/`DataRow`/`ParameterDescription` with more than
-//!   `i16::MAX` (32767) entries cannot be encoded: `encode_backend` returns `54000`
-//!   `program_limit_exceeded` with message `too many columns` (RowDescription/DataRow) or
-//!   `too many parameters` (ParameterDescription) and appends NOTHING to `out`.
+//! * Counts are `Int16`: a `RowDescription`/`DataRow` with more than `i16::MAX` (32767) entries,
+//!   or a `ParameterDescription` with more than 65535 (read unsigned), cannot be encoded:
+//!   `encode_backend` returns `54000` `program_limit_exceeded` with message `too many columns`
+//!   (RowDescription/DataRow) or `too many parameters` (ParameterDescription) and appends NOTHING
+//!   to `out`.
 //! * A DataRow column longer than `i32::MAX` bytes: `54000 value too long for wire format`.
 //! * On any error the buffer is left exactly as it was on entry (truncate back).
 use pgarbor::{FormatCode, TxnStatus};
@@ -224,7 +225,8 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
         Backend::DataRow(values) if values.len() > i16::MAX as usize => {
             return Err(limit("too many columns"));
         }
-        Backend::ParameterDescription(params) if params.len() > i16::MAX as usize => {
+        // The count is read unsigned (`pq_getmsgint`), so 65535 parameters fit.
+        Backend::ParameterDescription(params) if params.len() > usize::from(u16::MAX) => {
             return Err(limit("too many parameters"));
         }
         Backend::CopyInResponse(response)
@@ -343,7 +345,7 @@ pub fn encode_backend(msg: &Backend, codec: TextCodec, out: &mut Vec<u8>) -> Res
                 w.put_text(codec, payload)?;
             }
             Backend::ParameterDescription(params) => {
-                w.put_i16(params.len() as i16);
+                w.put_i16(params.len() as u16 as i16);
                 for oid in params {
                     w.put_u32(*oid);
                 }
@@ -439,7 +441,7 @@ mod tests {
             .err();
         assert_eq!(err.as_ref().map(|e| e.sqlstate.code()), Some("54000"));
         assert_eq!(out, vec![7, 8, 9]);
-        let err = encode_backend(&Backend::ParameterDescription(vec![0; i16::MAX as usize + 1]), TextCodec::default(), &mut out)
+        let err = encode_backend(&Backend::ParameterDescription(vec![0; usize::from(u16::MAX) + 1]), TextCodec::default(), &mut out)
             .err();
         assert_eq!(err.map(|e| e.message), Some("too many parameters".into()));
         assert_eq!(out, vec![7, 8, 9]);
