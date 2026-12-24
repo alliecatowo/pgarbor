@@ -138,6 +138,7 @@ mod enum_rename_persistence;
 mod enum_uncommitted_label;
 mod event_trigger_commands;
 mod group_by_row;
+mod group_key_sequence;
 mod hash_record_array;
 mod inheritance_not_null;
 mod large_objects;
