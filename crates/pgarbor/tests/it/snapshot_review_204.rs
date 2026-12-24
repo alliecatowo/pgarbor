@@ -66,6 +66,26 @@ fn a_statement_snapshot_exported_after_a_truncate_shows_it() {
 }
 
 #[test]
+fn an_imported_snapshot_keeps_knowing_the_rows_that_were_rekeyed() {
+    let db = Database::in_memory().expect("create");
+    let mut writer = session(&db, "main");
+    let mut exporter = session(&db, "main");
+    let mut importer = session(&db, "main");
+    execute(&mut writer, "CREATE TABLE p (id int PRIMARY KEY, v int)");
+    execute(&mut writer, "INSERT INTO p VALUES (1, 0)");
+    execute(&mut exporter, RR);
+    let id = text(&mut exporter, "SELECT pg_export_snapshot()").remove(0);
+    execute(&mut writer, "UPDATE p SET id = 2");
+    execute(&mut importer, RR);
+    execute(&mut importer, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+    execute(&mut exporter, "COMMIT");
+    // Another commit, which forgets what no transaction needs.
+    execute(&mut writer, "UPDATE p SET v = v");
+    let error = importer.simple_query("SELECT * FROM p FOR KEY SHARE").expect_err("rekeyed");
+    assert_eq!(error.sqlstate, SqlState::SERIALIZATION_FAILURE);
+}
+
+#[test]
 fn a_privilege_revoked_while_lock_table_waits_is_refused() {
     let db = Database::in_memory().expect("create");
     let mut owner = session(&db, "main");

@@ -369,9 +369,11 @@ impl Txn {
             marks.finish(&own, horizon, if committed { versions.ended } else { Vec::new() });
         }
         marks.prune(|| {
+            // Read first: an importer is listed before the exporter it copies is dropped.
+            let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
             let sessions = self.engine.sessions().all();
             let others = sessions.iter().filter(|s| s.id != self.session.id);
-            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX)
+            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX).min(imported)
         });
     }
 }
