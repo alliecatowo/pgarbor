@@ -24,4 +24,8 @@ fn the_keys_of_grouping_sets_follow_the_same_rule() {
     let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
     let plan = rows.iter().map(|row| format!("{:?}", row[0])).collect::<Vec<_>>().join("\n");
     assert!(plan.contains("Group Key: ((a + 1))"), "{plan}");
+    let out = s.simple_query("EXPLAIN (COSTS OFF) SELECT a + 1, b * 2, count(*) FROM sg GROUP BY CUBE (a + 1, b * 2)").unwrap();
+    let pgarbor::StatementResult::Rows { rows, .. } = &out[0].result else { panic!("expected rows") };
+    let plan = rows.iter().map(|row| format!("{:?}", row[0])).collect::<Vec<_>>().join("\n");
+    assert!(plan.contains("Sort Key: ((b * 2))"), "{plan}");
 }

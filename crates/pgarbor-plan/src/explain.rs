@@ -867,7 +867,8 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 // The node's keys are the ones that can be printed: they read its input.
                 for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
                     let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                    items.push(sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?);
+                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?;
+                    items.push(text.replacen(&render_one(st, expr, sc)?, &key_text(st, expr)?, 1));
                 }
                 props.push(prop_list("Sort Key", items));
                 indent = "  ";
