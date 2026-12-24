@@ -23,6 +23,7 @@ mod brin_opclasses;
 mod planner_review_repairs;
 mod concurrent_index_build;
 mod foreign_keys_beside_ddl;
+mod foreign_keys_referenced_partitions;
 mod key_share_locks;
 mod restarted_statements;
 mod enum_new_value;
