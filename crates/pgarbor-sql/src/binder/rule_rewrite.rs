@@ -44,31 +44,41 @@ fn event_code(kind: DmlKind) -> u8 {
     }
 }
 
-/// The rules that fire for `kind` on `rel`, in name order.
-fn firing(rel: &Relation, kind: DmlKind) -> Vec<Rule> {
+/// The rules that fire for `kind` on `rel`, in name order. PG `ExecUpdateRules`-style filtering on
+/// `ev_enabled`: `A` always, `R` only under `session_replication_role = replica`, `O` only otherwise.
+fn firing(rel: &Relation, kind: DmlKind, replica: bool) -> Vec<Rule> {
     let code = event_code(kind);
-    let mut rules: Vec<Rule> =
-        rel.rules.iter().filter(|r| r.event == code && matches!(r.enabled, b'O' | b'A')).cloned().collect();
+    let mut rules: Vec<Rule> = rel
+        .rules
+        .iter()
+        .filter(|r| r.event == code && match r.enabled {
+            b'A' => true,
+            b'R' => replica,
+            b'O' => !replica,
+            _ => false,
+        })
+        .cloned()
+        .collect();
     rules.sort_by(|a, b| a.name.cmp(&b.name));
     rules
 }
 
 /// Whether `rel` (a view) takes `kind` statements through its rules instead of automatic updating.
-pub fn has_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
-    firing(rel, kind).iter().any(|r| r.instead && r.qual.is_none())
+pub fn has_instead_rule(rel: &Relation, kind: DmlKind, replica: bool) -> bool {
+    firing(rel, kind, replica).iter().any(|r| r.instead && r.qual.is_none())
 }
 
 /// Whether `rel` (a view) has a conditional INSTEAD rule for `kind` and no unconditional one. PG
 /// never rewrites such a statement automatically, so it is refused rather than run on the base table.
-pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
-    let rules = firing(rel, kind);
+pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind, replica: bool) -> bool {
+    let rules = firing(rel, kind, replica);
     rules.iter().any(|r| r.instead && r.qual.is_some()) && !rules.iter().any(|r| r.instead && r.qual.is_none())
 }
 
 /// Whether a `kind` statement on view `rel` is bound against the view itself.
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
     b.plain_view == Some(rel.oid)
-        || has_instead_rule(rel, kind)
+        || has_instead_rule(rel, kind, b.env.replica_role())
         || match &b.merge_kinds {
             Some(kinds) => triggers_handle_merge(b, rel.oid, kinds),
             None => has_instead_of_trigger(b, rel.oid, kind),
@@ -105,7 +115,8 @@ pub(super) fn read_triggered_view(
     let env = b.env;
     let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
     // An unconditional INSTEAD rule replaces the statement; after any other rule it still runs.
-    let replaced = has_instead_rule(rel, kind) && !has_conditional_instead_rule(rel, kind);
+    let replica = b.env.replica_role();
+    let replaced = has_instead_rule(rel, kind, replica) && !has_conditional_instead_rule(rel, kind, replica);
     if !has_instead_of_trigger(b, view, kind) || replaced {
         return Ok(());
     }
@@ -129,7 +140,7 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
     let env = b.env;
     let mut ruled = false;
     for level in &info.levels {
-        let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind)).unwrap_or_default();
+        let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind, env.replica_role())).unwrap_or_default();
         if rules.iter().any(|r| r.instead) {
             return Err(super::view_dml::conditional_rule_error(kind, &level.view_name));
         }
@@ -138,7 +149,7 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
     let stops_at_view = info
         .base
         .and_then(|o| env.snapshot().relation(o))
-        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind).is_empty());
+        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind, b.env.replica_role()).is_empty());
     if ruled || stops_at_view {
         b.ruled_views = info.levels.iter().map(|l| l.view_oid).collect();
     }
@@ -176,7 +187,7 @@ fn rules_of(b: &Binder, mut targets: Vec<(Oid, DmlKind)>) -> Vec<Rule> {
     }
     targets
         .into_iter()
-        .filter_map(|(oid, kind)| b.env.snapshot().relation(oid).map(|r| firing(r, kind)))
+        .filter_map(|(oid, kind)| b.env.snapshot().relation(oid).map(|r| firing(r, kind, b.env.replica_role())))
         .flatten()
         .collect()
 }
@@ -234,7 +245,7 @@ pub fn rewrite_nested(b: &mut Binder, stmt: BoundStatement) -> Result<(BoundStat
     }
     let Some((target, kind)) = target_of(&stmt) else { return Ok((stmt, Vec::new())) };
     let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok((stmt, Vec::new())) };
-    check_on_conflict(&stmt, rel)?;
+    check_on_conflict(&stmt, rel, b.env.replica_role())?;
     // A retargeted view statement is subject to the rules of the views too, not only the base table's.
     let through_view = !views.is_empty();
     let mut rules = rules_of(b, views.into_iter().chain([target.oid]).map(|oid| (oid, kind)).collect());
@@ -282,8 +293,8 @@ pub fn rewrite(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
     let Some((target, kind)) = target_of(&levels.stmt) else { return Ok(levels.stmt) };
     if levels.updated.is_empty() {
         let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(levels.stmt) };
-        check_on_conflict(&levels.stmt, rel)?;
-        if firing(rel, kind).is_empty() {
+        check_on_conflict(&levels.stmt, rel, b.env.replica_role())?;
+        if firing(rel, kind, b.env.replica_role()).is_empty() {
             return Ok(levels.stmt);
         }
     }
@@ -302,7 +313,7 @@ pub fn rewrite(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
 /// actions of the MERGE are.
 pub(super) fn reject_merge(b: &Binder, target: Oid) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(target) else { return Ok(()) };
-    if [DmlKind::Insert, DmlKind::Update, DmlKind::Delete].iter().any(|kind| !firing(rel, *kind).is_empty()) {
+    if [DmlKind::Insert, DmlKind::Update, DmlKind::Delete].iter().any(|kind| !firing(rel, *kind, b.env.replica_role()).is_empty()) {
         return Err(feature(format!("cannot execute MERGE on relation \"{}\"", rel.name))
             .with_detail("MERGE is not supported for relations with rules."));
     }
@@ -379,9 +390,9 @@ fn target_privileges(stmt: &BoundStatement) -> Vec<RulePrivilege> {
 
 /// ON CONFLICT cannot be combined with an `INSERT` rule that produces a statement, nor with any `UPDATE`
 /// rule (the conflict action would bypass it), whether or not an `INSERT` rule exists.
-fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
+fn check_on_conflict(stmt: &BoundStatement, rel: &Relation, replica: bool) -> Result<()> {
     let BoundStatement::Insert(insert) = stmt else { return Ok(()) };
-    if insert.on_conflict.is_some() && rules_refuse_on_conflict(rel) {
+    if insert.on_conflict.is_some() && rules_refuse_on_conflict(rel, replica) {
         return Err(on_conflict_over_rules());
     }
     Ok(())
@@ -389,8 +400,8 @@ fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
 
 /// Whether `rel` has rules under which PG's rewriter refuses an `INSERT ... ON CONFLICT` (rules that
 /// would run an action, or any UPDATE rule).
-pub(super) fn rules_refuse_on_conflict(rel: &Relation) -> bool {
-    firing(rel, DmlKind::Insert).iter().any(|r| !r.actions.is_empty()) || !firing(rel, DmlKind::Update).is_empty()
+pub(super) fn rules_refuse_on_conflict(rel: &Relation, replica: bool) -> bool {
+    firing(rel, DmlKind::Insert, replica).iter().any(|r| !r.actions.is_empty()) || !firing(rel, DmlKind::Update, replica).is_empty()
 }
 
 /// PG `RewriteQuery`: the error of an `INSERT ... ON CONFLICT` into a table with such rules.
@@ -423,7 +434,7 @@ fn rewrite_one(
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
     // The privileges of the statement as written are checked before those of what replaces it.
     let requires_at = requires.len();
-    let rules = firing(rel, kind);
+    let rules = firing(rel, kind, env.replica_role());
     let updated = match updated {
         // The relation underneath decides about ON CONFLICT.
         Some(next) if rules.is_empty() => {
@@ -435,7 +446,7 @@ fn rewrite_one(
         }
         Some(next) => Some(next),
         None => {
-            check_on_conflict(&stmt, rel)?;
+            check_on_conflict(&stmt, rel, env.replica_role())?;
             if rules.is_empty() {
                 return Ok((vec![stmt], Some(0)));
             }

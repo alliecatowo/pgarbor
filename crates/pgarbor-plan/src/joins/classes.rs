@@ -233,7 +233,8 @@ impl Problem {
             return known;
         }
         let relids = self.relids(e);
-        let constant = relids.is_empty() && !is_volatile(e);
+        // A set-returning call gives each row of its set, whatever its arguments are.
+        let constant = relids.is_empty() && !is_volatile(e) && !e.contains_srf();
         self.classes.add(Class {
             families: families.clone(),
             collation,
@@ -425,7 +426,8 @@ impl Problem {
     fn join_equalities_of(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
         let members: Vec<(Relids, Oid, bool)> = self.classes.get(id).members.iter().map(|m| (m.relids, m.ty, is_column(&m.expr))).collect();
         let (mut outers, mut inners, mut others) = (Vec::new(), Vec::new(), Vec::new());
-        for (i, m) in members.iter().enumerate().filter(|(_, m)| m.0.within(join)) {
+        let gone = self.not_passed_on(outer).or(self.not_passed_on(inner));
+        for (i, m) in members.iter().enumerate().filter(|(_, m)| m.0.within(join) && !m.0.meets(gone)) {
             if m.0.within(outer) {
                 outers.push(i);
             } else if m.0.within(inner) {
@@ -462,10 +464,23 @@ impl Problem {
         Some(())
     }
 
+    /// The entries of `rel` that are on the right side of a semijoin done in it. Their columns are not in its rows, so
+    /// no condition above can read them: the semijoin's own condition made them equal to ones that are.
+    pub(super) fn not_passed_on(&self, rel: Relids) -> Relids {
+        let done = self.specials.iter().filter(|s| {
+            s.kind == super::problem::Kind::Semi && s.min_left.within(rel) && s.min_right.within(rel) && !rel.within(s.right)
+        });
+        done.fold(Relids::EMPTY, |all, s| all.or(s.right))
+    }
+
     /// Conditions that compare an expression of `entry` for which `wanted` holds with members of other entries (PG
     /// `generate_implied_equalities_for_column`).
     pub fn column_equalities(&mut self, st: &PlannerState, entry: u32, banned: Relids, wanted: &dyn Fn(&BoundExpr, Oid, &Class) -> bool) -> Vec<usize> {
         let own = Relids::one(entry);
+        // A column of a semijoin's right side that is inside the right side of another is in no row `entry` can join.
+        let semi = || self.specials.iter().filter(|s| s.kind == super::problem::Kind::Semi && !s.right.has(entry));
+        let nested = semi().filter(|inner| semi().any(|outer| inner.right != outer.right && inner.right.within(outer.right)));
+        let banned = nested.fold(banned, |all, s| all.or(s.right));
         let mut out = Vec::new();
         for id in self.classes.live.clone() {
             let class = self.classes.get(id);

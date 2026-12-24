@@ -77,7 +77,7 @@ pub fn delete_one(
             } else if let (None, Some(join)) = (&policy.quals, &policy.join) {
                 rowstore::mark_locked(ex, td.oid, rowid, LockMode::ForUpdate)?;
                 let row = crate::dml_update::latest_input(ex, td, &policy.system, &latest, input, rowid)?;
-                if join.run(ex, &row)?.is_none() {
+                if join.run(ex, &row, input)?.is_none() {
                     return Ok(None);
                 }
             } else {

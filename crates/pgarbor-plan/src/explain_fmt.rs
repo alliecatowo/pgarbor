@@ -726,7 +726,7 @@ impl<'a> Builder<'a> {
                         extra: Vec::new(),
                         rel: "InitPlan",
                         heading: Some(heading),
-                        cost: first.cost,
+                        cost: Some(crate::initplans::cte_estimate(&cte.body)).filter(|_| first.cost.is_some()),
                         actual: actual.map(NodeActual::per_loop),
                         aware: false,
                         disabled: false,
@@ -1042,6 +1042,9 @@ impl<'a> Builder<'a> {
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
+                if let Some(name) = crate::explain::table_function_name(s) {
+                    ("Table Function Scan", vec![("Table Function Name", vstr(name)), ("Alias", vstr(&s.alias))])
+                } else {
                 let mut x = Vec::new();
                 if let Some(name) = s.function_name() {
                     x.push(("Function Name", vstr(name)));
@@ -1051,6 +1054,7 @@ impl<'a> Builder<'a> {
                 }
                 x.push(("Alias", vstr(&s.alias)));
                 ("Function Scan", x)
+                }
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
             NodeKind::WorkTableScan(s) => ("WorkTable Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
@@ -1067,7 +1071,7 @@ impl<'a> Builder<'a> {
                 };
                 let strategy = match &a.strategy {
                     AggStrategy::Plain => "Plain",
-                    AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "Mixed",
+                    AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "Mixed",
                     AggStrategy::Hashed => "Hashed",
                     AggStrategy::Sorted => "Sorted",
                 };

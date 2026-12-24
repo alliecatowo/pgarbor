@@ -333,7 +333,7 @@ fn current_schemas(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     let path = ctx.env.path();
-    let order = if include_implicit { &path.effective } else { &path.explicit };
+    let order = if include_implicit { &path.effective_for_relations } else { &path.explicit };
     let items: Vec<Datum> = order.iter().filter_map(|ns| namespace_name(ctx, *ns)).map(Datum::Text).collect();
     Ok(Datum::Array(Box::new(Array::from_vec(oids::NAME, items))))
 }

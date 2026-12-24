@@ -819,6 +819,15 @@ impl<'a> CatalogTxn<'a> {
                 todo.extend(self.snapshot()?.inheritance_children(t));
             }
         }
+        // PG `ATExecAddInherit`: a child with row triggers that have transition tables cannot inherit.
+        let snap = self.snapshot()?;
+        if let Some(t) = snap.triggers_of(table).find(|t| t.row && (t.old_table.is_some() || t.new_table.is_some())) {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("trigger \"{}\" prevents table \"{}\" from becoming an inheritance child", t.name, child.name),
+            )
+            .with_detail("ROW triggers with transition tables are not supported in inheritance hierarchies."));
+        }
 
         self.merge_into_existing(&child, &par, false)
     }

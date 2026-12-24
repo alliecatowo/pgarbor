@@ -126,6 +126,11 @@ pub fn row_security(g: &GucTable) -> Result<bool> {
     bool_setting(g, "row_security")
 }
 
+/// `session_replication_role` is `replica`.
+pub fn replica_role(g: &GucTable) -> Result<bool> {
+    Ok(g.show("session_replication_role")? == "replica")
+}
+
 /// `check_function_bodies`.
 pub fn check_function_bodies(g: &GucTable) -> Result<bool> {
     bool_setting(g, "check_function_bodies")

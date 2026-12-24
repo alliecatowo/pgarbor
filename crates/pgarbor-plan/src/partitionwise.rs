@@ -15,7 +15,8 @@ use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 use crate::context::PlannerState;
 use crate::inherit::{self, Member, Translation};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::partprune::PartitionBounds;
+use crate::partition_agg::PartNode;
+use crate::partprune::{PartitionBounds, Side};
 use crate::paths::Goal;
 use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
 
@@ -112,9 +113,18 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
         if !EQUALITIES.iter().any(|(am, strategy)| !st.ctx.env.families_of(o.op.op, *am, *strategy).is_empty()) {
             continue;
         }
-        let of = |e: &BoundExpr| {
+        let column = |e: &BoundExpr| {
             let e = bare(e);
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
+        };
+        // The column that `FULL JOIN ... USING` makes of the keys of both sides is a key as well.
+        let of = |e: &BoundExpr| match &bare(e).kind {
+            ExprKind::Coalesce(args) => {
+                let mut found = args.iter().map(column);
+                let first = found.next().flatten()?;
+                found.all(|other| other.is_some_and(|(i, _)| i == first.0)).then_some(first)
+            }
+            _ => column(e),
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
             // Rows the comparison calls equal have to be rows the partitioning keeps together. PG
@@ -149,7 +159,7 @@ pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
         && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
 }
 
-fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
+pub(crate) fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Column(a), ExprKind::Column(b)) => a.levels_up == b.levels_up && a.rt_index == b.rt_index && a.attnum == b.attnum,
         _ => a == b,
@@ -186,6 +196,52 @@ fn tied(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], equal: &mut Equal
         LogicalNode::Scan(scan) => Some(vec![tables.iter().position(|t| t.scan.rt_index == scan.rt_index)?]),
         _ => None,
     }
+}
+
+/// The partitions that are joined, or `None` if the tables do not divide the keys in a way that lets their partitions be
+/// joined by pairs: the place of each table's partition in each pair.
+fn groups(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Member>]) -> Result<Option<Vec<Vec<Option<usize>>>>> {
+    let Some(first) = tables.first().map(|t| &*t.bounds) else { return Ok(None) };
+    if tables.iter().all(|t| first.same_as(&t.bounds)) {
+        return Ok(Some((0..first.parts.len()).map(|place| vec![Some(place); tables.len()]).collect()));
+    }
+    if !tables.iter().all(|t| first.mergeable(&t.bounds)) {
+        return Ok(None);
+    }
+    match side(st, lp, tables, members)? {
+        Some(side) => Ok(Some(side.groups(st.ctx.env, first)?)),
+        None => Ok(None),
+    }
+}
+
+/// The join tree `lp` as a side of a join, divided into partitions.
+fn side(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Member>]) -> Result<Option<Side>> {
+    pgarbor_common::stack::check()?;
+    Ok(match &lp.node {
+        LogicalNode::Join(j) => {
+            let (keep_left, keep_right) = match j.join_type {
+                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Left | JoinType::Anti => (true, false),
+                JoinType::Right => (false, true),
+                JoinType::Full => (true, true),
+            };
+            let (Some(left), Some(right)) = (side(st, &j.left, tables, members)?, side(st, &j.right, tables, members)?) else {
+                return Ok(None);
+            };
+            match tables.first() {
+                Some(t) => t.bounds.merge_sides(st.ctx.env, left, right, keep_left, keep_right)?,
+                None => None,
+            }
+        }
+        LogicalNode::Filter(f) => side(st, &f.input, tables, members)?,
+        LogicalNode::Scan(scan) => {
+            let Some(at) = tables.iter().position(|t| t.scan.rt_index == scan.rt_index) else { return Ok(None) };
+            let (Some(t), Some(of)) = (tables.get(at), members.get(at)) else { return Ok(None) };
+            let live: Vec<usize> = of.iter().map(|m| m.place).collect();
+            Some(t.bounds.side(at, tables.len(), &live))
+        }
+        _ => None,
+    })
 }
 
 /// `e` in terms of the members. `None` if it needs more of a table than its columns.
@@ -291,8 +347,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
     let members: Result<Vec<Vec<Member>>> = found.iter().map(|t| inherit::members(st, t.scan, t.table)).collect();
     st.cur_level = level;
     let members = members?;
-    let bounds: Vec<&PartitionBounds> = found.iter().map(|t| &*t.bounds).collect();
-    let Some(groups) = PartitionBounds::merge(st.ctx.env, &bounds)? else { return Ok(None) };
+    let Some(groups) = groups(st, lp, &found, &members)? else { return Ok(None) };
     let mut joins = Vec::with_capacity(groups.len());
     'groups: for group in groups {
         let mut parts = Vec::with_capacity(found.len());
@@ -350,13 +405,16 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         part.est = est;
         children.push(part);
     }
-    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part.
-    for t in found.iter().filter(|t| !t.nullable) {
-        let Some(key) = snap.relation(t.table.oid).and_then(|r| r.partition_key.as_ref()) else { continue };
+    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part. For the other
+    // tables the parts are aggregated only as far as their states.
+    for t in &found {
         let relation = snap.relation(t.table.oid);
-        if key.columns.iter().all(|a| *a > 0) && !flattened && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel)) {
-            st.partitioned_scans.insert((lp.level, t.scan.rt_index), key.columns.clone());
-        }
+        let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
+        let by_key = !t.nullable
+            && !flattened
+            && key.columns.iter().all(|a| *a > 0)
+            && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel));
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
     Ok(Some(inherit::append(st, children, rels, lp.vars.clone(), lp.out.clone())?))

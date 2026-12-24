@@ -5,7 +5,6 @@
 //! rows on each page as were counted. A table nobody has counted yet has at least ten pages filled with rows of
 //! its typical width. Where a column has no statistics the defaults of [`crate::cost`] hold.
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
 use pgarbor_catalog::model::stats::{
     ColumnStats, RelationStats, index_pages, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCELEM, KIND_MCV,
@@ -13,7 +12,7 @@ use pgarbor_catalog::model::stats::{
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
 use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
@@ -23,18 +22,23 @@ use crate::planner::CTID_ATTNUM;
 use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
+mod extended;
+
 /// Pages assumed for a table without statistics.
 const DEFAULT_PAGES: f64 = 10.0;
 /// `DEFAULT_NUM_DISTINCT`.
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+const DEFAULT_EQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
     /// How often the scan is repeated, each time for other values of an outer row.
     pub loops: f64,
     env: &'a CatalogEnv,
     params: Option<&'a [Datum]>,
+    /// The statistics are those over a whole tree of partitions.
+    inherited: bool,
     table: Oid,
     pub pages: f64,
     pub tuples: f64,
@@ -43,6 +47,7 @@ pub(crate) struct RelEstimate<'a> {
     /// Rows a full index has entries of, if that is known better than from its last count.
     entries: Option<f64>,
     stats: Option<&'a RelationStats>,
+    extended: extended::Extended<'a>,
 }
 
 /// `column OP value`, or the same condition written the other way round.
@@ -106,7 +111,21 @@ impl<'a> RelEstimate<'a> {
         };
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
-        Ok(Some(RelEstimate { loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        let extended = extended::Extended::load(st.ctx, table, stats, false);
+        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+    }
+
+    /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
+    /// over all of them.
+    pub fn of_partitioned(st: &PlannerState<'a>, table: Oid, tuples: f64) -> Option<RelEstimate<'a>> {
+        let env = st.ctx.env;
+        if !env.snapshot().is_partitioned(table) {
+            return None;
+        }
+        let stats = env.snapshot().relation_stats(table).map(|s| &**s)?;
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
+        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
@@ -140,9 +159,10 @@ impl<'a> RelEstimate<'a> {
     /// Groups that `rows` of the table's rows form on the columns `attnums` (`estimate_num_groups`).
     pub fn groups(&self, attnums: &[i16], rows: f64) -> f64 {
         let tuples = self.tuples.max(1.0);
-        let mut distinct: f64 = attnums.iter().map(|a| self.distinct(*a)).product();
-        if attnums.len() > 1 {
-            let largest = attnums.iter().map(|a| self.distinct(*a)).fold(1.0, f64::max);
+        let factors = self.distinct_factors(attnums);
+        let mut distinct: f64 = factors.iter().product();
+        if factors.len() > 1 {
+            let largest = factors.iter().copied().fold(1.0, f64::max);
             distinct = distinct.min((tuples * 0.1).max(largest));
         }
         let distinct = distinct.min(tuples).max(1.0);
@@ -174,16 +194,31 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn column(&self, attnum: i16) -> Option<&'a ColumnStats> {
-        self.stats?.column(attnum, false)
+        match self.extended.expression_stats(attnum) {
+            Some(stats) => stats,
+            None => self.stats?.column(attnum, self.inherited),
+        }
     }
 
     /// `clauselist_selectivity`: functional dependencies first, then the two ends of a range together, then
     /// every other condition as if independent.
     pub fn conjunction(&self, quals: &[BoundExpr]) -> f64 {
+        let rewritten: Vec<BoundExpr> = quals.iter().map(|q| self.with_expressions(q)).collect();
         let mut flat = Vec::new();
-        flatten(quals, &mut flat);
+        flatten(&rewritten, &mut flat);
         let mut used = vec![false; flat.len()];
-        let mut sel = self.dependencies(&flat, &mut used);
+        let mut sel = 1.0;
+        // A single condition is estimated alone (`clauselist_selectivity`).
+        if flat.len() > 1 && self.uses_objects() {
+            sel *= self.mcv_and(&flat, &mut used);
+            sel *= self.dependencies(&flat, &mut used);
+        }
+        (sel * self.independent(&flat, &mut used)).clamp(0.0, 1.0)
+    }
+
+    /// The conditions not `used` yet, without extended statistics over them together.
+    fn independent(&self, flat: &[&BoundExpr], used: &mut [bool]) -> f64 {
+        let mut sel = 1.0;
         let ends: Vec<Option<(i16, bool, f64, bool)>> = flat.iter().map(|q| self.range_end(q)).collect();
         for i in 0..flat.len() {
             let Some((attnum, ..)) = ends[i].filter(|_| !used[i]) else { continue };
@@ -212,7 +247,7 @@ impl<'a> RelEstimate<'a> {
                 [None, None] => 1.0,
             };
         }
-        for (q, used) in flat.iter().zip(&used) {
+        for (q, used) in flat.iter().zip(used.iter()) {
             if !used {
                 sel *= self.clause(q);
             }
@@ -224,10 +259,7 @@ impl<'a> RelEstimate<'a> {
         let sel = match &e.kind {
             ExprKind::Bool(b) => match (b.op, b.args.as_slice()) {
                 (BoolOp::And, args) => self.conjunction(args),
-                (BoolOp::Or, args) => args.iter().fold(0.0, |s, a| {
-                    let one = self.clause(a);
-                    s + one - s * one
-                }),
+                (BoolOp::Or, args) => self.disjunction(args),
                 (BoolOp::Not, [a]) => 1.0 - self.clause(a),
                 (BoolOp::Not, _) => cost::sel_of(e),
             },
@@ -239,16 +271,7 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => match &strip_relabel(&s.left).kind {
-                ExprKind::Column(c) => match &s.right.kind {
-                    ExprKind::Array(a) => a.elements.iter().map(|v| self.equal(c.attnum, self.value(v))).sum(),
-                    _ => match self.value(&s.right) {
-                        Some(Datum::Array(a)) => a.items.iter().map(|v| self.equal(c.attnum, Some(v))).sum(),
-                        _ => self.equal(c.attnum, None) * UNKNOWN_ARRAY_LENGTH,
-                    },
-                },
-                _ => cost::sel_of(e),
-            },
+            ExprKind::ScalarArrayOp(s) => self.array_selectivity(s).unwrap_or_else(|| cost::sel_of(e)),
             // `V` is `V = true` (`boolvarsel`).
             ExprKind::Column(c) => match self.column(c.attnum) {
                 Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
@@ -275,6 +298,65 @@ impl<'a> RelEstimate<'a> {
             },
         };
         sel.clamp(0.0, 1.0)
+    }
+
+    /// `scalararraysel` of a column compared with the elements of an array.
+    fn array_selectivity(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let column = match &strip_relabel(&s.left).kind {
+            ExprKind::Column(c) => Some(c.attnum),
+            _ => None,
+        };
+        let op = s.op.name.as_str();
+        if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
+            return None;
+        }
+        let elements: Vec<Option<&Datum>> = match &s.right.kind {
+            ExprKind::Array(a) => a.elements.iter().map(|v| self.value(v)).collect(),
+            _ => match self.value(&s.right) {
+                Some(Datum::Array(a)) => a.items.iter().map(Some).collect(),
+                _ => Vec::new(),
+            },
+        };
+        let each = |value: Option<&Datum>| {
+            let Some(attnum) = column else {
+                return match op {
+                    "=" => DEFAULT_EQ_SEL,
+                    "<>" => 1.0 - DEFAULT_EQ_SEL,
+                    _ => DEFAULT_INEQ_SEL,
+                };
+            };
+            match op {
+                "=" => self.equal(attnum, value),
+                "<>" => 1.0 - self.equal(attnum, value) - self.column(attnum).map_or(0.0, |x| f64::from(x.null_frac)),
+                _ => match value {
+                    Some(v) if v.is_null() => 0.0,
+                    Some(v) => self.against(attnum, op, v).unwrap_or(DEFAULT_INEQ_SEL),
+                    None => DEFAULT_INEQ_SEL,
+                },
+            }
+        };
+        let shares: Vec<f64> = if elements.is_empty() {
+            if matches!(self.value(&s.right), Some(Datum::Array(_) | Datum::Null)) {
+                Vec::new()
+            } else {
+                vec![each(None); UNKNOWN_ARRAY_LENGTH as usize]
+            }
+        } else {
+            elements.into_iter().map(each).collect()
+        };
+        let (mut sel, mut disjoint) = if s.use_or { (0.0, 0.0) } else { (1.0, 1.0) };
+        for share in shares {
+            if s.use_or {
+                sel = sel + share - sel * share;
+                disjoint += share;
+            } else {
+                sel *= share;
+                disjoint += share - 1.0;
+            }
+        }
+        // Equalities with distinct constants cannot both hold, so their shares add up.
+        let exclusive = if s.use_or { op == "=" } else { op == "<>" };
+        Some(if exclusive && (0.0..=1.0).contains(&disjoint) { disjoint } else { sel })
     }
 
     /// Selectivity of a test of a boolean column (`booltestsel`).
@@ -490,6 +572,11 @@ impl<'a> RelEstimate<'a> {
         self.inequality(&ColumnTest { attnum, op, value })
     }
 
+    fn against(&self, attnum: i16, op: &str, value: &Datum) -> Option<f64> {
+        let value = BoundExpr::new(ExprKind::Const(value.clone()), pgarbor_types::TypeId::UNKNOWN);
+        self.compared(attnum, op, &value)
+    }
+
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.
     fn inequality(&self, t: &ColumnTest) -> Option<f64> {
         if t.attnum == CTID_ATTNUM {
@@ -554,50 +641,6 @@ impl<'a> RelEstimate<'a> {
         let t = column_test(e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
         let sel = self.inequality(&t);
         Some((t.attnum, t.op.starts_with('>'), sel.unwrap_or(DEFAULT_INEQ_SEL), sel.is_some()))
-    }
-
-    /// `dependencies_clauselist_selectivity`: the selectivity of the equality conditions on columns that a
-    /// statistics object of kind `dependencies` relates, marking them used.
-    fn dependencies(&self, quals: &[&BoundExpr], used: &mut [bool]) -> f64 {
-        let Some(stats) = self.stats.filter(|s| s.extended.iter().any(|e| e.dependencies.is_some())) else { return 1.0 };
-        let mut columns: HashMap<i16, f64> = HashMap::new();
-        for q in quals {
-            if let Some(t) = column_test(q).filter(|t| t.op == "=" && self.value(t.value).is_some()) {
-                *columns.entry(t.attnum).or_insert(1.0) *= self.clause(q);
-            }
-        }
-        // Widest first, then strongest; a column already implied is not explained again.
-        let mut left: Vec<i16> = columns.keys().copied().collect();
-        let mut chosen: Vec<(&[i16], i16, f64)> = Vec::new();
-        while left.len() > 1 {
-            let best = stats
-                .extended
-                .iter()
-                .filter(|e| !e.inherited)
-                .flat_map(|e| e.dependencies.iter().flatten())
-                .filter(|d| d.attrs.len() > 1 && d.attrs.iter().all(|a| left.contains(a)))
-                .max_by(|a, b| a.attrs.len().cmp(&b.attrs.len()).then(a.degree.total_cmp(&b.degree)));
-            let Some((implied, from)) = best.and_then(|d| d.attrs.split_last()) else { break };
-            chosen.push((from, *implied, best.map_or(0.0, |d| d.degree)));
-            left.retain(|a| a != implied);
-        }
-        if chosen.is_empty() {
-            return 1.0;
-        }
-        let mut related: Vec<i16> = chosen.iter().flat_map(|(from, to, _)| from.iter().copied().chain([*to])).collect();
-        related.sort_unstable();
-        related.dedup();
-        for (from, implied, degree) in chosen.iter().rev() {
-            let s1: f64 = from.iter().filter_map(|a| columns.get(a)).product();
-            let s2 = columns.get(implied).copied().unwrap_or(1.0);
-            let s2 = if s1 <= s2 { degree + (1.0 - degree) * s2 } else { degree * s2 / s1 + (1.0 - degree) * s2 };
-            columns.insert(*implied, s2);
-        }
-        for (q, used) in quals.iter().zip(used) {
-            *used |= column_test(q)
-                .is_some_and(|t| t.op == "=" && self.value(t.value).is_some() && related.contains(&t.attnum));
-        }
-        related.iter().filter_map(|a| columns.get(a)).product::<f64>().clamp(0.0, 1.0)
     }
 }
 

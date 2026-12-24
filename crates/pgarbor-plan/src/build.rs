@@ -147,7 +147,9 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let (without, pulled) = match semijoin::pull_up(sel)?.filter(|_| q.locking.is_empty()) {
+    let listed = crate::values_any::convert_select(st, sel)?;
+    let sel = listed.as_ref().unwrap_or(sel);
+    let (without, pulled) = match semijoin::pull_up(sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
     };
@@ -219,7 +221,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
 }
 
 /// `plan` joined with what became of `EXISTS` and `IN` conditions on its rows.
-fn join_pulled(
+pub(crate) fn join_pulled(
     st: &mut PlannerState,
     mut plan: LogicalPlan,
     sel: &BoundSelect,
@@ -1105,7 +1107,7 @@ fn entry_at(entries: &[RangeEntry], rt_index: u32) -> Result<&RangeEntry> {
 }
 
 /// `(alias, column names by attnum-1)` of every entry, for `PlannerState::enter_level`.
-fn range_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> {
+pub(crate) fn range_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> {
     entries
         .iter()
         .map(|e| {

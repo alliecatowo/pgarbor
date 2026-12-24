@@ -23,6 +23,8 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// `session_replication_role = replica` (PG `SessionReplicationRole`): rules enabled `R` fire, `O` do not.
+    replica_role: bool,
     /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
     check_function_bodies: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
@@ -76,6 +78,7 @@ pub struct BindingContext {
     current_user: Oid,
     session_user: Oid,
     row_security: bool,
+    replica_role: bool,
 }
 
 /// The kind and OID of each `reg*` value named while writing values.
@@ -90,6 +93,7 @@ impl CatalogEnv {
             current_user: self.current_user,
             session_user: self.session_user,
             row_security: self.row_security,
+            replica_role: self.replica_role,
         }
     }
 
@@ -101,6 +105,7 @@ impl CatalogEnv {
             && context.current_user == self.current_user
             && context.session_user == self.session_user
             && context.row_security == self.row_security
+            && context.replica_role == self.replica_role
     }
 
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown
@@ -162,6 +167,7 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            replica_role: false,
             check_function_bodies: true,
             icu_validation_level: Some(Severity::Warning),
             plpgsql_extra_errors: 0,
@@ -351,6 +357,16 @@ impl CatalogEnv {
     pub fn with_row_security(mut self, on: bool) -> CatalogEnv {
         self.row_security = on;
         self
+    }
+
+    /// The `session_replication_role` GUC is `replica` as of statement start.
+    pub fn with_replica_role(mut self, on: bool) -> CatalogEnv {
+        self.replica_role = on;
+        self
+    }
+
+    pub fn replica_role(&self) -> bool {
+        self.replica_role
     }
 
     /// Same env with the last committed catalog of the branch. Without it every label of the

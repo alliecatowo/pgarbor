@@ -321,7 +321,11 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
         && policy.quals.is_none()
         && let Some(slot) = n.rowid_slot
     {
-        policy.join = crate::recheck::Recheck::of_join(&n.input, slot as usize).map(Rc::new);
+        let join = crate::recheck::Recheck::of_join(&n.input, slot as usize);
+        if let Some(join) = &join {
+            join.open(b)?;
+        }
+        policy.join = join.map(Rc::new);
     }
     // Anything else in the input row, a joined table's columns say, belongs to the version that was read.
     if n.input.width() != b.table_desc(oid)?.ncols() + 1 + policy.system.len() {

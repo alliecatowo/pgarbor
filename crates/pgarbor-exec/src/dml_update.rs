@@ -166,7 +166,7 @@ pub fn update_one(
                 if let (None, Some(join)) = (&policy.quals, &policy.join) {
                     rowstore::mark_locked(ex, td.oid, rowid, mode)?;
                     let rebuilt = latest_input(ex, td, &policy.system, &latest, input, rowid)?;
-                    let Some(rebuilt) = join.run(ex, &rebuilt)? else { return Ok(None) };
+                    let Some(rebuilt) = join.run(ex, &rebuilt, input)? else { return Ok(None) };
                     return update_locked(ex, td, target, spec, &rebuilt, rowid, latest, change);
                 }
                 let quals = match &policy.quals {

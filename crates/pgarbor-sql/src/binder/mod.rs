@@ -70,6 +70,7 @@ pub mod on_conflict;
 pub mod order;
 pub mod params;
 mod rights;
+mod record_shape;
 pub mod rls;
 pub mod routine;
 pub mod routine_alter;

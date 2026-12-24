@@ -114,6 +114,7 @@ pub fn build_lock_rows(node: &PlanNode, n: &LockRowsNode, b: &mut BuildCtx) -> R
         targets.push(LockTargetRt { td, members: members_of(t, &b.cx.se.env), slots: t.clone() });
     }
     let recheck = Recheck::of(&n.input);
+    recheck.open(b)?;
     Ok(Box::new(LockRowsOp { last: Vec::new(), input, targets, recheck, tables_locked: false }))
 }
 
@@ -239,7 +240,8 @@ fn lock_row_targets(
     recheck: &Recheck,
     mut row: Row,
 ) -> Result<Option<Row>> {
-    let mut changed = false;
+    // The row as it was read, once one of its tables turns out to have a later version.
+    let mut was = None;
     for (t, locked) in targets.iter().zip(rows) {
         // Outer-joined side without a match: nothing to lock.
         let Some((table, rowid)) = *locked else { continue };
@@ -262,9 +264,9 @@ fn lock_row_targets(
             RowLock::Changed(latest) => {
                 rowstore::mark_locked(ex, table, rowid, mode)?;
                 let latest = crate::partition::convert_row(&member, &t.td, &latest);
+                was.get_or_insert_with(|| row.clone());
                 replace_table_slots(&mut row, t.slots.start as usize, t.td.ncols(), latest)?;
                 ex.refresh_system_columns(&mut row, table, rowid, &t.slots.system)?;
-                changed = true;
             }
             RowLock::NotAvailable => match wait {
                 LockWait::SkipLocked => return Ok(None),
@@ -272,8 +274,8 @@ fn lock_row_targets(
             },
         }
     }
-    if changed {
-        return recheck.run(ex, &row);
+    if was.is_some() {
+        return recheck.run(ex, &row, was.as_deref().unwrap_or_default());
     }
     Ok(Some(row))
 }

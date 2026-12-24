@@ -168,9 +168,11 @@ fn resolve(env: &dyn TypeEnv, actual: &[Oid], declared: &[Oid], strict: bool) ->
         if a == oids::UNKNOWN {
             continue;
         }
-        // A polymorphic actual type equal to its declared type (aggregate transition-function lookup,
-        // PG allow_poly) constrains nothing: it passes through as the same pseudo-type.
-        if a == d && is_polymorphic(a) {
+        // A polymorphic actual type equal to its declared type (PG allow_poly, enforcement only) constrains
+        // nothing: it passes through as the same pseudo-type. Candidate matching (PG func_get_detail, which
+        // is not strict) compares it like any other type, so `tfp(int[], anyelement)` does not match
+        // `tfp(anyarray, anyelement)`.
+        if strict && a == d && is_polymorphic(a) {
             if !family2 {
                 r.simple.pseudo_input = true;
             }

@@ -704,6 +704,12 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
             cx.se.env = cx.se.env.clone().with_row_security(on);
             cx.stmt.tables.borrow_mut().clear();
         }
+    }
+    // `session_replication_role` decides which rules fire, so a statement analyzed from here on follows it.
+    if name.eq_ignore_ascii_case("session_replication_role") {
+        let on = cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
+        cx.se.env = cx.se.env.clone().with_replica_role(on);
+        cx.stmt.tables.borrow_mut().clear();
         return Ok(());
     }
     if !name.eq_ignore_ascii_case("search_path") {
@@ -718,6 +724,7 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
         .with_row_security(cx.se.env.row_security())
+        .with_replica_role(cx.se.env.replica_role())
         .with_committed(cx.se.env.committed().cloned())
         .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(cx.se.env.shared_record_shapes());

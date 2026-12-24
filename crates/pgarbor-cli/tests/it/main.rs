@@ -24,6 +24,7 @@ mod view_join_alias;
 mod view_record_fields;
 mod view_sql_syntax;
 mod sqljson;
+mod shell_base_io;
 mod shell_psql;
 mod shell_pty;
 mod shell_piped;
