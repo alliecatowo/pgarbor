@@ -1138,8 +1138,19 @@ pub fn bind_distinct_from(
         let test = NullTest { arg, is_null: negated, row_semantics: false };
         return Ok(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
     }
-    let l = bind_cmp_operand(b, left, ec)?;
-    let r = bind_cmp_operand(b, right, ec)?;
+    // PG `transformAExprDistinct` looks at the transformed operands, so a row behind a cast that does
+    // nothing (`ROW(..)::record`) is still compared field by field.
+    let written_or_cast = |operand: CmpOperand| match operand {
+        CmpOperand::Scalar(arg) => match &arg.expr.kind {
+            ExprKind::Row(row) if is_row(&arg.expr) => {
+                CmpOperand::Row(row.args.iter().map(|e| BoundArg::new(e.clone(), arg.pos)).collect(), arg.pos)
+            }
+            _ => CmpOperand::Scalar(arg),
+        },
+        row => row,
+    };
+    let l = written_or_cast(bind_cmp_operand(b, left, ec)?);
+    let r = written_or_cast(bind_cmp_operand(b, right, ec)?);
     // PG locates the A_Expr at the `IS` token.
     let pos = op_pos.or_else(|| b.pos(left));
     match (l, r) {

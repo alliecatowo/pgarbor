@@ -24,3 +24,20 @@ fn a_row_literal_field_has_no_type_until_something_gives_it_one() {
         assert!(!c.sql("main", failing).status.success(), "{failing}");
     }
 }
+
+#[test]
+fn a_cast_to_record_keeps_the_unknown_fields() {
+    let c = Cli::new();
+    c.init();
+    for failing in [
+        "SELECT ROW('a')::record = ROW('a')::record",
+        "SELECT ROW('a')::record <> ROW('b')",
+        "SELECT record_eq(ROW('a')::record, ROW('a')::record)",
+        "SELECT ROW(1, NULL)::record = ROW(1, NULL)",
+    ] {
+        assert!(!c.sql("main", failing).status.success(), "{failing}");
+    }
+    // `IS DISTINCT FROM` looks through the cast and compares field by field.
+    assert_eq!(c.rows("main", "SELECT ROW(1)::record = ROW(1)"), json!([[true]]));
+    assert_eq!(c.rows("main", "SELECT ROW('a')::record IS NOT DISTINCT FROM ROW('a')::record"), json!([[true]]));
+}
