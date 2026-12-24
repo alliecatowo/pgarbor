@@ -149,7 +149,7 @@ impl<'a> RelEstimate<'a> {
         }
         let params = st.ctx.param_values.as_deref();
         let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
-        Ok(Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) }))
+        Ok(Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) }))
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
