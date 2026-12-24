@@ -1087,6 +1087,7 @@ impl Interp {
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
     ) -> Result<Datum> {
+        crate::record_check::check_value(cx, t.oid, &v)?;
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);

@@ -325,7 +325,12 @@ fn run_trigger_function(
         Some(_) if !trigger.row => Ok(None),
         Some((Datum::Record(values), ty)) => {
             let var_fields = interp.retval_fields.take();
-            returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref())
+            let value = Datum::Record(values);
+            crate::record_check::check_value(cx, ty.oid, &value)
+                .and_then(|()| match value {
+                    Datum::Record(values) => returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref()),
+                    _ => Err(PgError::internal("trigger function returned a scalar")),
+                })
                 .map(Some)
                 .map_err(|e| e.with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)))
         }
