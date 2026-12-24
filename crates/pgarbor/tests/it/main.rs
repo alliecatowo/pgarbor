@@ -285,3 +285,4 @@ mod volatile_beside_sets;
 mod view_security_estimates;
 mod composite_constant_row;
 mod subplan_materialize;
+mod pseudoconstant_join;
