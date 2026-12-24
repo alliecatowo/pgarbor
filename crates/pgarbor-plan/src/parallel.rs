@@ -16,7 +16,7 @@ use pgarbor_types::catalog_data::proc_costs::builtin_parallel;
 use pgarbor_types::catalog_data::Volatility;
 
 use crate::context::PlannerState;
-use crate::plan::{AggregateNode, 
+use crate::plan::{AggregateNode,
     AggSplit, AggStrategy, DistinctStrategy, Estimate, GatherNode, JoinType, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SortKeySpec, SubPlanDef,
 };
 use crate::relstats::RelEstimate;

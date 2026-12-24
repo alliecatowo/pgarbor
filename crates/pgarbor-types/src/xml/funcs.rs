@@ -264,4 +264,3 @@ fn encode_special_chars(s: &str) -> String {
     }
     out
 }
-
