@@ -24,7 +24,9 @@ pub fn end(cx: &mut ExecContext, level: Level, abandoned: bool) -> pgarbor_commo
     crate::large_object::end_block(cx.se.services.backend_pid(), abandoned);
     cx.se.services.subtransaction_ended(abandoned);
     crate::cursors::end_block(cx.se.services.session_key(), abandoned);
-    match level.settings {
+    // A statement that ended the transaction it began in (CONCURRENTLY, COMMIT in a procedure) left its
+    // settings level behind with it.
+    match level.settings && !cx.stmt.ended_transaction {
         true if abandoned => cx.se.guc.pop_nest(),
         true => cx.se.guc.release_nest(),
         false => Ok(()),

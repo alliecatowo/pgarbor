@@ -602,6 +602,9 @@ pub fn catalog_change_concerns(kv: &TxnKv<'_>, relid: RelId) -> Result<bool> {
     if kv.txn().catalog_matches_head(&[&local, &shared])? {
         return Ok(false);
     }
+    if !kv.txn().storage_matches_head(relid) {
+        return Ok(true);
+    }
     // With catalog changes of its own the transaction holds the lock: nobody else commits any.
     let basis = kv.txn().statement_basis().filter(|_| !kv.txn().holds_key(&local));
     let Some(bound) = basis.as_ref().and_then(|b| b.0.downcast_ref::<CatalogSnapshot>()) else { return Ok(true) };
@@ -991,8 +994,12 @@ impl ExecTxn for TxnKv<'_> {
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
-        let stale_writer =
-            (mode == LockMode::RowExclusive || waited && keeps_snapshot) && catalog_change_concerns(self, relid)?;
+        // After a wait the holder's own changes are what a transaction snapshot must be bound against again.
+        let stale_writer = if waited && keeps_snapshot {
+            !self.txn().catalog_matches_head(&[&pgarbor_catalog::ddl_lock_key(), &pgarbor_catalog::shared_ddl_lock_key()])?
+        } else {
+            mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
+        };
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }

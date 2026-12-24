@@ -316,6 +316,7 @@ impl Session {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
+        self.copied = false;
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
@@ -327,7 +328,8 @@ impl Session {
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && !self.mid_statement_commit => continue,
+                        && !self.mid_statement_commit
+                        && !self.copied => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
                         txn.unpin_snapshot();
@@ -573,7 +575,7 @@ impl Session {
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
-        self.mid_statement_commit |= copied;
+        self.copied |= copied;
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);

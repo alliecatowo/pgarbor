@@ -205,3 +205,39 @@ pub fn writes_differ(old: &CatalogData, new: &CatalogData, table: Oid) -> bool {
     false
 }
 
+
+#[cfg(test)]
+mod writes_differ_tests {
+    use super::writes_differ;
+    use crate::ddl::spec::{ColumnSpec, CreateTableSpec};
+    use crate::model::relation::{Persistence, RelKind};
+    use crate::testing::{bootstrapped, run};
+    use pgarbor_types::TypeId;
+
+    fn table(name: &str, inherits: Vec<pgarbor_common::Oid>) -> CreateTableSpec {
+        CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::of(23))],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn only_changes_to_what_a_write_uses_count() {
+        let (mut kv, env) = bootstrapped().expect("catalog");
+        let env = run(&mut kv, &env, |t| t.create_table(&table("t", Vec::new())).map(|_| ())).expect("t").1;
+        let t = env.snapshot().user_relations().find(|r| r.name == "t").expect("t").oid;
+        let other = run(&mut kv, &env, |d| d.create_table(&table("u", Vec::new())).map(|_| ())).expect("u").1;
+        assert!(!writes_differ(env.snapshot().data(), other.snapshot().data(), t));
+        let child = run(&mut kv, &other, |d| d.create_table(&table("c", vec![t])).map(|_| ())).expect("c").1;
+        assert!(writes_differ(other.snapshot().data(), child.snapshot().data(), t));
+    }
+}

@@ -97,6 +97,8 @@ pub struct Session {
     pub(crate) mid_statement_commit: bool,
     /// Notices of the running statement already sent by attempts that were given up.
     pub(crate) notices_sent: usize,
+    /// The running statement has exchanged COPY data with the client, so it cannot be run again.
+    pub(crate) copied: bool,
 }
 
 impl Session {
