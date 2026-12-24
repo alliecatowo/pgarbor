@@ -25,7 +25,7 @@
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | the stored statistics, else 0 |
-//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
