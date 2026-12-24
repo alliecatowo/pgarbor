@@ -452,7 +452,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, free: FreeSlots::default(), fill: PageFill::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);
