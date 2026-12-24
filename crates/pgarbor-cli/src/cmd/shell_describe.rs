@@ -525,7 +525,9 @@ fn describe_sections(ctx: &mut Ctx, session: &mut Session, relation: &Relation, 
     }
     let foreign = format!(
         "SELECT conname, pg_catalog.pg_get_constraintdef(oid, true), conrelid::pg_catalog.regclass::text, \
-         (conparentid <> 0)::text FROM pg_catalog.pg_constraint WHERE conrelid = {oid}::oid AND contype = 'f' ORDER BY conname"
+         (conparentid <> 0)::text FROM pg_catalog.pg_constraint c WHERE conrelid = {oid}::oid AND contype = 'f' \
+         AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_constraint p WHERE p.oid = c.conparentid AND p.conrelid = c.conrelid) \
+         ORDER BY conname"
     );
     let found = rows(ctx, session, &foreign)?;
     if !found.is_empty() {

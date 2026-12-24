@@ -655,7 +655,7 @@ fn coercing_projection(
 ) -> Result<BoundQuery> {
     let mut range_columns: Vec<RangeColumn> = Vec::with_capacity(inner.output.len());
     for o in &inner.output {
-        range_columns.push(RangeColumn { name: o.name.clone(), ty: o.ty, dropped: false });
+        range_columns.push(RangeColumn { name: o.name.clone(), ty: o.ty, dropped: false, mark: Default::default() });
     }
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(attnums.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(attnums.len());

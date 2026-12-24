@@ -527,11 +527,13 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
     };
     let mut columns = Vec::with_capacity(entry.columns.len());
     for (i, col) in entry.columns.iter().enumerate() {
+        // A column added since the stored text was written has no name in it (no identifier is empty).
+        let newer = col.mark == crate::ir::ColumnMark::Newer;
         columns.push(NsColumn {
-            name: col.name.clone(),
+            name: if newer { String::new() } else { col.name.clone() },
             expr: BoundExpr::column(0, rt_index, attnum_of(i)?, col.ty),
             dropped: col.dropped,
-            hidden_from_star: false,
+            hidden_from_star: newer,
         });
     }
     Ok(NsItem {
@@ -1175,7 +1177,7 @@ mod tests {
             alias: alias.to_string(),
             columns: cols
                 .iter()
-                .map(|(n, dropped)| RangeColumn { name: n.to_string(), ty: TypeId::INT4, dropped: *dropped })
+                .map(|(n, dropped)| RangeColumn { name: n.to_string(), ty: TypeId::INT4, dropped: *dropped, mark: Default::default() })
                 .collect(),
             lateral: false,
             visible: true,

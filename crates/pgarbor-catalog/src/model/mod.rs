@@ -29,7 +29,7 @@ pub mod stats;
 pub mod types;
 
 pub use common::{
-    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, SecLabelKey, ObjClass, ObjectAddress, StoredCast, StoredExpr,
+    acl_mode, class_oid, Acl, AclItem, DepType, DescriptionKey, DropBehavior, SecLabelKey, ObjClass, ObjectAddress, StoredCast, StoredExpr, RelShape,
     ACL_ALL_RIGHTS_STR,
 };
 pub use ext::{

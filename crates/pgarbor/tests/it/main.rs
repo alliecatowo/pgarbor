@@ -118,6 +118,7 @@ mod timezone_views;
 mod record_shape_paths;
 mod record_shape_reassign;
 mod rename_stored_text;
+mod view_stored_columns;
 mod server_files;
 mod database_locale;
 mod shared_catalog_ddl;

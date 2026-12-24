@@ -100,7 +100,9 @@ fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option
     Ok(row)
 }
 
-fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+/// The values as they are stored, which is what a row no snapshot shows yet was written with: the bytes after the
+/// version header, or what [`encode_row`] makes.
+pub(crate) fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;

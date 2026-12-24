@@ -22,6 +22,7 @@
 //! ```
 
 mod announce;
+mod speculative;
 pub mod alloc;
 pub mod commit;
 pub mod diag;

@@ -180,7 +180,7 @@ impl CatalogData {
     pub fn max_oid(&self) -> Oid {
         let mut m: Oid = 0;
         let mut see = |o: Oid| {
-            if o > m {
+            if o > m && o < crate::ri_rows::UPGRADE_OIDS {
                 m = o;
             }
         };

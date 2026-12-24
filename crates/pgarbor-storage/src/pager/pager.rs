@@ -93,6 +93,7 @@ impl Pager {
     }
     pub(crate) fn count_sync(&self) {
         self.syncs.fetch_add(1, Ordering::Relaxed);
+        pgarbor_common::iocounts::note(|c| c.syncs += 1);
     }
 
     /// Disk read + verify of one page, bypassing the cache. Counts the read on success.
@@ -107,6 +108,7 @@ impl Pager {
             });
         }
         let page = decode_page(self.page_size, id, &buf)?;
+        pgarbor_common::iocounts::note(|c| (c.reads, c.read_bytes) = (c.reads + 1, c.read_bytes + ps as u64));
         self.page_reads.fetch_add(1, Ordering::Relaxed);
         self.bytes_read.fetch_add(ps as u64, Ordering::Relaxed);
         Ok(page)
@@ -148,6 +150,7 @@ impl Pager {
         let mut buf = vec![0u8; self.page_size as usize];
         let n = read_fill_at(self.file(), page_offset(self.page_size, id), &mut buf)
             .map_err(|e| error::read_failed(&self.path, &e))?;
+        pgarbor_common::iocounts::note(|c| (c.reads, c.read_bytes) = (c.reads + 1, c.read_bytes + n as u64));
         self.page_reads.fetch_add(1, Ordering::Relaxed);
         self.bytes_read.fetch_add(n as u64, Ordering::Relaxed);
         Ok(buf)
@@ -207,6 +210,9 @@ impl Pager {
                 self.file.write_all_at(offset, &run_buf)
             };
             result.map_err(|e| error::write_failed(&self.path, &e))?;
+            pgarbor_common::iocounts::note(|c| {
+                (c.writes, c.write_bytes) = (c.writes + count as u64, c.write_bytes + (count * ps) as u64)
+            });
             self.page_writes.fetch_add(count as u64, Ordering::Relaxed);
             self.bytes_written.fetch_add((count * ps) as u64, Ordering::Relaxed);
             start = end;

@@ -108,6 +108,7 @@ pub struct Engine {
     pub(crate) path: PathBuf,
     pub(crate) locks: LockManager,
     pub(crate) announcements: crate::announce::Announcements,
+    pub(crate) speculative: crate::speculative::Speculations,
     pub(crate) storage_changes: crate::later::StorageChanges,
     pub(crate) stats: Arc<pgarbor_common::relstats::StatsStore>,
     /// See [`crate::txn::Txn::mark_dead_entries`].
@@ -145,6 +146,7 @@ impl Engine {
             path,
             locks: LockManager::new(),
             announcements: Default::default(),
+            speculative: Default::default(),
             storage_changes: Default::default(),
             stats: Default::default(),
             dead_entry_marks: Default::default(),
@@ -309,6 +311,12 @@ impl Engine {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
         let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
+        if !req.internal {
+            // The counts of a session are those of its database on its branch.
+            pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (rec.id, req.database_oid))
+                .server()
+                .session_started((rec.id, req.database_oid), shared.id.0);
+        }
         let handle = SessionHandle { engine: Arc::clone(self), shared };
         // Registration waits out a drop of the database: look again (PG `InitPostgres`). Dropping
         // the handle unregisters the session.

@@ -411,6 +411,29 @@ pub trait ExecTxn: KvWrite {
     fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
         false
     }
+    /// Begin a speculative insertion: what is written until [`ExecTxn::speculative_end`] can be taken
+    /// back. A single-session implementation never has to.
+    fn speculative_begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Confirm the speculative insertion (`keep`), or take back its writes and key locks.
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        if keep {
+            Ok(())
+        } else {
+            Err(PgError::internal("this transaction cannot take back a speculative insertion"))
+        }
+    }
+    /// Show the encoded row behind the unique key `key` of the speculative insertion.
+    fn speculative_row(&mut self, _key: &[u8], _rowid: u64, _row: Vec<u8>) {}
+    /// Wait out another transaction's speculative insertion of `key`. False when there is none.
+    fn wait_for_speculative(&mut self, _key: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+    /// The rows other unfinished transactions have shown behind `key`, as `(rowid, encoded row)`.
+    fn rows_behind_key(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -441,6 +464,18 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// Make the following [`ExecTxn::lock_ddl`] calls share the lock with other parallel DDL (or not).
+    /// Returns the previous setting.
+    fn set_parallel_ddl(&mut self, _on: bool) -> bool {
+        false
+    }
+    fn parallel_ddl(&self) -> bool {
+        false
+    }
+    /// Keep other transactions from creating a relation or type of this name until this one ends.
+    fn lock_object_name(&mut self, _namespace: Oid, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Take the write lock of the shared catalogs (`pgarbor_catalog::shared_ddl_lock_key()`), which
     /// every database of the branch contends for. Same outcome as [`ExecTxn::lock_ddl`]. Taken after
     /// it, so the two locks are always acquired in one order.
@@ -634,14 +669,16 @@ fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
     }
     // With the lock on this database's catalog the statement may have written rows, which a restart
     // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().holds_key(&local) { Ok(false) } else { Err(crate::error::catalog_retry()) }
+    if kv.txn().catalog_written_this_statement() { Ok(false) } else { Err(crate::error::catalog_retry()) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
-/// statement's snapshot makes the statement start again.
-fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8]) -> Result<()> {
-    match kv.txn_mut().lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)? {
+/// statement's snapshot makes the statement start again, unless it has already written catalog rows. Parallel DDL shares the lock, everything else takes it alone.
+fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8], mode: LockMode) -> Result<()> {
+    let written = kv.txn().catalog_written_this_statement();
+    match kv.txn_mut().lock_key(key, mode, WaitPolicy::Block)? {
         LockOutcome::Unchanged => Ok(()),
+        LockOutcome::Changed(_) if written => Ok(()),
         LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
         LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
     }
@@ -993,6 +1030,26 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().wait_for_key(key, policy)
     }
 
+    fn speculative_begin(&mut self) -> Result<()> {
+        self.txn_mut().speculative_begin()
+    }
+
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        self.txn_mut().speculative_end(keep)
+    }
+
+    fn speculative_row(&mut self, key: &[u8], rowid: u64, row: Vec<u8>) {
+        self.txn_mut().speculative_row(key, rowid, row)
+    }
+
+    fn wait_for_speculative(&mut self, key: &[u8]) -> Result<bool> {
+        self.txn_mut().wait_for_speculative(key)
+    }
+
+    fn rows_behind_key(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().rows_behind_key(key)
+    }
+
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
         self.txn().check_not_failed()?;
         let outcome = self.txn_mut().lock_key(key, mode, policy)?;
@@ -1070,7 +1127,8 @@ impl ExecTxn for TxnKv<'_> {
                 &pgarbor_catalog::ddl_lock_key(),
                 &pgarbor_catalog::shared_ddl_lock_key(),
             ])?;
-        if stale_reader || stale_writer {
+        // A statement that holds a catalog lock may have written, so it cannot start again.
+        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(
@@ -1106,8 +1164,8 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                // A restart would not undo what the statement has written under the catalog lock.
-                return Err(match self.txn().holds_key(&pgarbor_catalog::ddl_lock_key()) {
+                // A restart would not undo what the statement has written to the catalog.
+                return Err(match self.txn().catalog_written_this_statement() {
                     true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
                     false => crate::error::catalog_retry(),
                 });
@@ -1163,9 +1221,27 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().write_if_unchanged(key, value, unchanged)
     }
 
+    fn set_parallel_ddl(&mut self, on: bool) -> bool {
+        self.txn_mut().set_parallel_ddl(on)
+    }
+
+    fn parallel_ddl(&self) -> bool {
+        self.txn().parallel_ddl()
+    }
+
+    fn lock_object_name(&mut self, namespace: Oid, name: &str) -> Result<()> {
+        self.txn().check_not_failed()?;
+        let mut key = b"cat:name:".to_vec();
+        key.extend_from_slice(&namespace.to_be_bytes());
+        key.extend_from_slice(name.as_bytes());
+        self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
+        Ok(())
+    }
+
     fn lock_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
-        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key())
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
     }
 
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
@@ -1178,7 +1254,7 @@ impl ExecTxn for TxnKv<'_> {
 
     fn lock_shared_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
-        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key())
+        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key(), LockMode::ForUpdate)
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
@@ -1271,6 +1347,9 @@ impl KvWrite for Reader<'_> {
 impl KvRead for Reader<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.kv.get(key)
+    }
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.kv.committed_get(key)
     }
     fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.kv.scan(lower, upper)
@@ -1472,6 +1551,9 @@ impl<'a> ExecCatalogStore<'a> {
 impl KvRead for ExecCatalogStore<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.txn.get(key)
+    }
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.txn.committed_get(key)
     }
     fn scan<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan(lower, upper)

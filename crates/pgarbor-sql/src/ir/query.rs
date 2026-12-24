@@ -91,6 +91,19 @@ pub struct AccessNeeded {
     pub lock: bool,
 }
 
+/// What a range column is to the query text that was bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnMark {
+    #[default]
+    Plain,
+    /// Named by a column alias list, so the name does not follow the relation's.
+    Aliased,
+    /// Added after the stored text being bound was written: that text cannot name it.
+    Newer,
+    /// Dropped after the stored text was written: it still takes its place in a column alias list.
+    DroppedSince,
+}
+
 /// A column visible through a range entry (after any column-alias list).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +112,7 @@ pub struct RangeColumn {
     pub ty: TypeId,
     /// Dropped table columns keep their slot (attnum stability) and are never matched by name.
     pub dropped: bool,
+    pub mark: ColumnMark,
 }
 
 /// One function in a FROM-clause function scan (`ROWS FROM(f(), g())` has several).

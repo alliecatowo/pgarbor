@@ -382,6 +382,10 @@ pub fn exec_maintenance(
         }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
+            // Every commit is durable already: the checkpoint that was asked for is complete.
+            if let Some(stats) = cx.txn.stats() {
+                stats.server().checkpoint();
+            }
             Ok(ExecResult::command("CHECKPOINT"))
         }
         // Every relation such a command names is one of the system, and those stay where they are.

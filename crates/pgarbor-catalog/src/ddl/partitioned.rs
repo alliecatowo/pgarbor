@@ -5,6 +5,7 @@ use super::alter_column::kind_plural;
 use super::spec::*;
 use crate::errors;
 use crate::model::*;
+use crate::naming::choose_constraint_name;
 use crate::partition::{self, PartitionBound, ResolvedBound};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -350,12 +351,12 @@ impl<'a> CatalogTxn<'a> {
                 if key.kind != ConstraintKind::ForeignKey || !key.enforced || key.parent != 0 {
                     continue;
                 }
-                let name = format!("{}{suffix}", key.name);
+                let name = snap.referenced_side_row(key.oid, child).map_or_else(|| key.name.clone(), |r| r.name.clone());
                 let referencing = snap.relation(key.table).map(|r| r.name.clone()).unwrap_or_default();
                 // The departing partition takes its derived copy of an ancestor's key with it, so
                 // its rows have to be checked apart from the rows that stay. Below an intermediate
                 // partition the copy derives from the key through that partition's copy.
-                let derived = snap.constraints_of(child).into_iter().find(|c| {
+                let derived = snap.constraints_of(child).into_iter().filter(|c| !c.referenced_side).find(|c| {
                     let mut above = c.parent;
                     while above != 0 && above != key.oid {
                         above = snap.constraint(above).map_or(0, |a| a.parent);
@@ -402,17 +403,61 @@ impl<'a> CatalogTxn<'a> {
 
     /// Give `partition` (and everything below it) a derived copy of every foreign key of `parent`.
     fn clone_parent_foreign_keys(&mut self, parent: Oid, partition: Oid, creating: bool) -> Result<()> {
+        // Keys that reference the parent get their rows for the new partition (PG `CloneFkReferenced`).
+        let snap = self.snapshot()?;
+        let mut referencing: Vec<Oid> = snap
+            .foreign_keys_referencing(parent)
+            .into_iter()
+            .filter(|c| c.kind == ConstraintKind::ForeignKey && (c.parent == 0 || c.referenced_side))
+            .map(|c| c.oid)
+            .collect();
+        referencing.sort_unstable();
+        for key in referencing {
+            self.add_referenced_rows(key, Some(partition))?;
+        }
         let mut keys: Vec<Constraint> = self
             .data()
             .constraints
             .values()
-            .filter(|c| c.table == parent && c.kind == ConstraintKind::ForeignKey)
+            .filter(|c| c.table == parent && c.kind == ConstraintKind::ForeignKey && !c.referenced_side)
             .cloned()
             .collect();
         keys.sort_by_key(|c| c.oid);
         for key in keys {
             // A new table is empty; an attached one has rows to check.
             self.clone_foreign_key(&key, partition, creating, !creating)?;
+        }
+        Ok(())
+    }
+
+    /// Give foreign key row `key` its rows for the partitions of the table it references.
+    pub(crate) fn add_referenced_rows(&mut self, key: Oid, only: Option<Oid>) -> Result<()> {
+        let Some(key) = self.data().constraints.get(&key).cloned() else { return Ok(()) };
+        let snap = self.snapshot()?;
+        let mut alloc = || self.new_oid();
+        let mut maker = crate::ri_rows::RowMaker { snap: &snap, taken: Vec::new(), alloc: &mut alloc, made: Vec::new() };
+        maker.referenced_rows(&key, &key.name, only)?;
+        for row in maker.made {
+            let oid = row.oid;
+            self.put(CatalogObject::Constraint(row))?;
+            self.record_created(ObjectAddress::constraint(oid));
+        }
+        Ok(())
+    }
+
+    /// Remove the rows `key` has for the partitions of the table it references, or for `only`.
+    fn drop_referenced_rows(&mut self, key: Oid, only: Option<Oid>) -> Result<()> {
+        let below: Vec<Oid> = self
+            .data()
+            .constraints
+            .values()
+            .filter(|c| c.referenced_side && c.parent == key)
+            .filter(|c| only.is_none_or(|t| c.fk.as_ref().is_some_and(|f| f.ref_table == t)))
+            .map(|c| c.oid)
+            .collect();
+        for oid in below {
+            self.drop_referenced_rows(oid, None)?;
+            self.remove(ObjKind::Constraint, oid)?;
         }
         Ok(())
     }
@@ -452,6 +497,20 @@ impl<'a> CatalogTxn<'a> {
         };
         let columns = remap(&key.columns)?;
         let Some(mut fk) = key.fk.clone() else { return Ok(()) };
+        if fk.ref_table == partition && !creating {
+            // PG only foresees this for the table being attached. Further down, the referenced table
+            // fails its check for being in use.
+            if key.parent != 0 {
+                return Err(PgError::new(
+                    SqlState::OBJECT_IN_USE,
+                    format!("cannot ALTER TABLE \"{}\" because it is being used by active queries in this session", to.name),
+                ));
+            }
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("cannot attach table \"{}\" as a partition because it is referenced by foreign key \"{}\"", to.name, key.name),
+            ));
+        }
         fk.delete_set_columns = remap(&fk.delete_set_columns)?;
         // PG `tryAttachPartitionForeignKey`: a partition's key on the same columns of the same table
         // is the candidate. Its enforceability must match (an error otherwise, checked before the
@@ -459,6 +518,7 @@ impl<'a> CatalogTxn<'a> {
         let candidate = |c: &Constraint| {
             c.table == partition
                 && c.kind == ConstraintKind::ForeignKey
+                && !c.referenced_side
                 && c.columns == columns
                 && c.fk.as_ref().is_some_and(|f| f.ref_table == fk.ref_table && f.ref_columns == fk.ref_columns)
         };
@@ -506,7 +566,12 @@ impl<'a> CatalogTxn<'a> {
         };
         let oid = match existing {
             Some(old) => {
+                // A key that becomes derived leaves the referenced side to the one above it.
+                self.drop_referenced_rows(old.oid, None)?;
                 self.update_constraint(old.oid, |c| {
+                    if c.triggers.len() == 4 {
+                        c.triggers.drain(..2);
+                    }
                     c.parent = key.oid;
                     c.is_local = false;
                     c.inh_count = 1;
@@ -526,10 +591,8 @@ impl<'a> CatalogTxn<'a> {
             None => {
                 let oid = self.new_oid()?;
                 let mut name = key.name.clone();
-                let mut n = 0;
-                while self.data().constraints.values().any(|c| c.table == partition && c.name == name) {
-                    n += 1;
-                    name = format!("{}_{n}", key.name);
+                if self.data().constraints.values().any(|c| c.table == partition && c.name == name) {
+                    name = choose_constraint_name(&self.snapshot()?, to.namespace, &key.name, None, "", &[])?;
                 }
                 let mut derived = key.clone();
                 derived.oid = oid;
@@ -537,6 +600,10 @@ impl<'a> CatalogTxn<'a> {
                 derived.namespace = to.namespace;
                 derived.table = partition;
                 derived.columns = columns;
+                fk.check_triggers = TriggerEnabled::Origin;
+                fk.action_triggers = TriggerEnabled::Origin;
+                fk.partition_check_triggers.clear();
+                fk.partition_action_triggers.clear();
                 derived.fk = Some(fk);
                 derived.parent = key.oid;
                 derived.is_local = false;
@@ -685,16 +752,35 @@ impl<'a> CatalogTxn<'a> {
 
     /// Make partition `child` of `par` a table of its own (PG `DetachPartitionFinalize`).
     fn remove_partition(&mut self, par: &Relation, child: Oid) -> Result<()> {
-        let constraints: Vec<Oid> =
-            self.snapshot()?.constraints_of(child).into_iter().filter(|k| k.inh_count > 0).map(|k| k.oid).collect();
+        let constraints: Vec<Oid> = self
+            .snapshot()?
+            .constraints_of(child)
+            .into_iter()
+            .filter(|k| k.inh_count > 0 && !k.referenced_side)
+            .map(|k| k.oid)
+            .collect();
+        let mut standalone_keys = Vec::new();
         for oid in constraints {
+            let acts_again = self
+                .data()
+                .constraints
+                .get(&oid)
+                .is_some_and(|k| k.kind == ConstraintKind::ForeignKey && k.parent != 0 && k.enforced);
+            // A key of its own acts on the referenced table with triggers of its own, too.
+            let actions = if acts_again { vec![self.new_oid()?, self.new_oid()?] } else { Vec::new() };
             self.update_constraint(oid, |k| {
                 k.inh_count = 0;
                 k.is_local = true;
                 k.detached |= k.parent != 0;
                 k.parent = 0;
+                if acts_again && k.triggers.len() == 2 {
+                    k.triggers.splice(0..0, actions);
+                }
                 Ok(())
             })?;
+            if self.data().constraints.get(&oid).is_some_and(|k| k.kind == ConstraintKind::ForeignKey) {
+                standalone_keys.push(oid);
+            }
         }
         let indexes: Vec<Oid> =
             self.data().indexes.values().filter(|i| i.table == child && i.parent != 0).map(|i| i.oid).collect();
@@ -719,7 +805,23 @@ impl<'a> CatalogTxn<'a> {
             r.partition_of = None;
             r.detach_pending = false;
             Ok(())
-        })
+        })?;
+        for key in standalone_keys {
+            self.add_referenced_rows(key, None)?;
+        }
+        // PG `DetachPartitionFinalize`: the departed partition is no longer part of what keys on the
+        // parent reference. Its rows go last, so that the names just chosen do not reuse theirs.
+        let above: Vec<Oid> = self
+            .snapshot()?
+            .foreign_keys_referencing(child)
+            .into_iter()
+            .filter(|c| c.referenced_side)
+            .map(|c| c.parent)
+            .collect();
+        for key in above {
+            self.drop_referenced_rows(key, Some(child))?;
+        }
+        Ok(())
     }
 }
 

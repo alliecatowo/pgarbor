@@ -6,9 +6,10 @@
 //! Counts of reads and of function calls stand however the transaction ends. The store lives in
 //! memory: a database opened again starts counting anew.
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use crate::serverstats::ServerStats;
 use crate::time::{SystemTime, UNIX_EPOCH};
 use crate::{BranchId, Oid};
 
@@ -59,6 +60,21 @@ struct Data {
 #[derive(Debug, Default)]
 pub struct StatsStore {
     data: Mutex<Data>,
+    server: ServerStats,
+    /// What transactions waiting for `COMMIT PREPARED` changed, by identifier.
+    prepared: Mutex<HashMap<(StatScope, String), Prepared>>,
+}
+
+impl StatsStore {
+    pub fn server(&self) -> &ServerStats {
+        &self.server
+    }
+}
+
+#[derive(Debug, Default)]
+struct Prepared {
+    changes: HashMap<Oid, RelPending>,
+    dropped: Vec<(u32, bool, Oid)>,
 }
 
 /// Reads of one relation by the running transaction, counted by the scans that hold it.
@@ -179,7 +195,7 @@ pub enum Consistency {
 }
 
 /// Now, in microseconds since 2000-01-01.
-fn now_us() -> i64 {
+pub(crate) fn now_us() -> i64 {
     const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_micros() as i64).unwrap_or(0) - PG_EPOCH_OFFSET_US
 }
@@ -192,6 +208,12 @@ pub struct TxnStats {
     store: Arc<StatsStore>,
     scope: StatScope,
     pending: Mutex<Pending>,
+    /// The process ID of the session; 0 for work of the engine's own.
+    backend: AtomicI32,
+    /// The end of the transaction was counted in its database.
+    ended: AtomicBool,
+    /// Counts as a commit whichever way it ends (`ROLLBACK PREPARED`).
+    ends_committed: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -200,7 +222,56 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl TxnStats {
     pub fn new(store: Arc<StatsStore>, scope: StatScope) -> TxnStats {
-        TxnStats { store, scope, pending: Mutex::default(), off: AtomicBool::new(false) }
+        TxnStats {
+            store,
+            scope,
+            pending: Mutex::default(),
+            off: AtomicBool::new(false),
+            backend: AtomicI32::new(0),
+            ended: AtomicBool::new(false),
+            ends_committed: AtomicBool::new(false),
+        }
+    }
+
+    /// The transaction is one of session `pid`: its end counts in the statistics of the database.
+    pub fn set_backend(&self, pid: i32) {
+        self.backend.store(pid, Ordering::Relaxed);
+    }
+
+    pub fn server(&self) -> &ServerStats {
+        &self.store.server
+    }
+
+    pub fn scope(&self) -> StatScope {
+        self.scope
+    }
+
+    pub fn count_as_commit(&self) {
+        self.ends_committed.store(true, Ordering::Relaxed);
+    }
+
+    /// `PREPARE TRANSACTION gid`: reads are flushed now, what was changed waits for the outcome.
+    pub fn prepare(&self, gid: &str) {
+        let (changes, dropped) = {
+            let mut pending = lock(&self.pending);
+            (std::mem::take(&mut pending.changes), std::mem::take(&mut pending.dropped))
+        };
+        lock(&self.store.prepared).insert((self.scope, gid.to_string()), Prepared { changes, dropped });
+        self.ended.store(true, Ordering::Relaxed);
+        self.finish(true);
+    }
+
+    /// The outcome of the prepared transaction `gid`, decided by a transaction of another session.
+    pub fn resolve_prepared(&self, gid: &str, committed: bool) {
+        let Some(Prepared { changes, dropped }) = lock(&self.store.prepared).remove(&(self.scope, gid.to_string())) else {
+            return;
+        };
+        let other = TxnStats::new(Arc::clone(&self.store), self.scope);
+        {
+            let mut pending = lock(&other.pending);
+            (pending.changes, pending.dropped) = (changes, dropped);
+        }
+        other.finish(committed);
     }
 
     // ---- counting ------------------------------------------------------------------------------
@@ -294,12 +365,15 @@ impl TxnStats {
     pub fn finish(&self, committed: bool) {
         let pending = std::mem::take(&mut *lock(&self.pending));
         let now = now_us();
+        let mut db = crate::serverstats::DbStats::default();
         let mut data = lock(&self.store.data);
         for (rel, counter) in &pending.reads {
             let [scans, returned, fetched, hot, newpage] = counter.load();
             if [scans, returned, fetched, hot, newpage] == [0; 5] || data.gone.contains(&(self.scope, false, *rel)) {
                 continue;
             }
+            db.tuples_returned += returned;
+            db.tuples_fetched += fetched;
             let s = data.relations.entry((self.scope, *rel)).or_default();
             s.numscans += scans;
             s.tuples_returned += returned;
@@ -316,6 +390,9 @@ impl TxnStats {
             }
             let s = data.relations.entry((self.scope, rel)).or_default();
             let Aborted { inserted, updated, deleted } = p.aborted;
+            db.tuples_inserted += inserted;
+            db.tuples_updated += updated;
+            db.tuples_deleted += deleted;
             s.tuples_inserted += inserted;
             s.tuples_updated += updated;
             s.tuples_deleted += deleted;
@@ -324,6 +401,9 @@ impl TxnStats {
                 if !committed {
                     c.untruncate();
                 }
+                db.tuples_inserted += c.inserted;
+                db.tuples_updated += c.updated;
+                db.tuples_deleted += c.deleted;
                 s.tuples_inserted += c.inserted;
                 s.tuples_updated += c.updated;
                 s.tuples_deleted += c.deleted;
@@ -358,6 +438,25 @@ impl TxnStats {
                 data.relations.remove(&(self.scope, oid));
             }
         }
+        drop(data);
+        self.flush_server(committed, db);
+    }
+
+    /// The end of the transaction for the statistics of its database and of the server.
+    fn flush_server(&self, committed: bool, tuples: crate::serverstats::DbStats) {
+        let pid = self.backend.load(Ordering::Relaxed);
+        let ends = pid != 0 && !self.ended.swap(true, Ordering::Relaxed);
+        let committed = committed || self.ends_committed.load(Ordering::Relaxed);
+        self.store.server.flush(self.scope, pid, crate::iocounts::take());
+        self.store.server.update_database(self.scope, |db| {
+            db.xact_commit += i64::from(ends && committed);
+            db.xact_rollback += i64::from(ends && !committed);
+            db.tuples_returned += tuples.tuples_returned;
+            db.tuples_fetched += tuples.tuples_fetched;
+            db.tuples_inserted += tuples.tuples_inserted;
+            db.tuples_updated += tuples.tuples_updated;
+            db.tuples_deleted += tuples.tuples_deleted;
+        });
     }
 
     /// VACUUM of a relation that now holds `live` rows. Not transactional.

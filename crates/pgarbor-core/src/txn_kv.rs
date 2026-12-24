@@ -132,6 +132,11 @@ impl<'t> TxnKv<'t> {
         if !lock || key.starts_with(&SpaceId::SEQUENCES.prefix()) {
             return Ok(None);
         }
+        // Parallel DDL shares the lock of the catalog version key and writes it without upgrading: the
+        // last commit wins, and `CatalogVersion::over` keeps the versions of the writers apart.
+        if self.txn.parallel_ddl() && key.ends_with(b"cat:version") && self.txn.holds_key(key) {
+            return Ok(None);
+        }
         let mode = if self.no_key_update { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
         let outcome = self.txn.lock_key(key, mode, WaitPolicy::Block)?;
         if !self.txn.isolation.uses_statement_snapshot() {
@@ -148,6 +153,7 @@ impl<'t> TxnKv<'t> {
     fn note_write(&mut self, key: &[u8]) {
         if key.starts_with(&SpaceId::CATALOG.prefix()) {
             self.txn.versions.use_command();
+            self.txn.note_catalog_write();
         }
         self.txn.wrote = true;
         self.txn.request_xid();
@@ -269,6 +275,12 @@ impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         self.get_untracked(key)
+    }
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.txn.committed_value(key)
+    }
+    fn has_uncommitted(&self, key: &[u8]) -> bool {
+        self.txn.has_written_key(key)
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;

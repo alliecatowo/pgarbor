@@ -241,6 +241,7 @@ pub fn deadlock_error(cycle: &[WaitForEdge]) -> Result<PgError> {
     for e in cycle {
         lines.push(format!("Process {} waits for {}; blocked by process {}.", e.waiter, describe_wait(e)?, e.blocker));
     }
+    pgarbor_common::iocounts::note(|c| c.deadlocks += 1);
     Ok(error::deadlock_detected(lines.join("\n")))
 }
 

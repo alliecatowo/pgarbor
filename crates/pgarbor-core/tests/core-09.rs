@@ -40,6 +40,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
         }),
         sequences: Mutex::new(Default::default()),
         running: Mutex::new(None),
+        io: Mutex::default(),
     })
 }
 

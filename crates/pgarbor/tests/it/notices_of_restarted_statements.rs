@@ -19,7 +19,8 @@ fn notices_after_a_wait(db: &Database, setup: &[&str], sql: &str) -> Vec<String>
         });
         is_ready.recv().expect("setup");
         execute(&mut other, "BEGIN");
-        execute(&mut other, "CREATE TABLE made_meanwhile()");
+        // DDL that keeps the catalog lock alone: a `CREATE TABLE` runs beside another one, as in PostgreSQL.
+        execute(&mut other, "CREATE VIEW made_meanwhile AS SELECT 1 AS a");
         go.send(()).expect("waiting session");
         let mut observer = session(db, "main");
         let started = std::time::Instant::now();

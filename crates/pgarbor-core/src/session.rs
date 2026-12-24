@@ -215,6 +215,8 @@ pub struct SessionShared {
     pub sequences: Mutex<SessionSequences>,
     /// What other sessions can wait for (`Txn::wait_for_lockers`, `Txn::wait_for_older_snapshots`).
     pub running: Mutex<Option<Running>>,
+    /// File work of this session that no statistics have taken over yet.
+    pub io: Mutex<pgarbor_common::iocounts::IoCounts>,
 }
 
 /// The transaction a session is in.
@@ -288,6 +290,7 @@ impl SessionShared {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            io: Mutex::default(),
         })
     }
 
@@ -298,7 +301,24 @@ impl SessionShared {
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
         let active = {
             let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, since) = (activity.state, activity.state_change_ms);
             f(&mut activity);
+            // What `pg_stat_database` sums: the time in the state the session leaves.
+            if before != activity.state {
+                let us = activity.state_change_ms.saturating_sub(since).saturating_mul(1000);
+                pgarbor_common::iocounts::note(|c| match before {
+                    BackendState::Active => c.active_us += us,
+                    BackendState::IdleInTransaction | BackendState::IdleInTransactionAborted => c.idle_in_xact_us += us,
+                    BackendState::Idle => {}
+                });
+                // Sessions may share a thread: what this one did stays with it until it runs again.
+                let mut kept = self.io.lock().unwrap_or_else(|e| e.into_inner());
+                if before == BackendState::Active {
+                    *kept = kept.plus(pgarbor_common::iocounts::take());
+                } else if activity.state == BackendState::Active {
+                    pgarbor_common::iocounts::give_back(std::mem::take(&mut *kept));
+                }
+            }
             activity.state == BackendState::Active
         };
         // A statement's snapshot ends with the statement, unless a cursor still reads under it.
@@ -446,6 +466,7 @@ impl SessionRegistry {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            io: Mutex::default(),
         });
         sessions.insert(id, Arc::clone(&shared));
         Ok(shared)
@@ -718,5 +739,6 @@ impl Drop for SessionHandle {
     fn drop(&mut self) {
         let _ = self.engine.locks().release_session(self.shared.id);
         let _ = self.engine.sessions().unregister(self.shared.id);
+        self.engine.stats.server().session_ended(self.shared.id.0);
     }
 }

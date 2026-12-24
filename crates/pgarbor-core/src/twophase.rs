@@ -200,6 +200,7 @@ impl Txn {
         let adopted = engine.locks().adopt_locks(Some(self.session.id), session.id, self.id, &record.locks);
         engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false }));
         reservation.kept = true;
+        self.stats.prepare(gid);
         self.finished = true;
         self.stop_running();
         engine.storage_changes.remove_reader(self.id);
@@ -333,11 +334,16 @@ impl Engine {
         txn.versions = fresh.versions;
         txn.storage_changes = fresh.storage_changes;
         txn.announced_keys = fresh.announced.into_iter().map(|(tag, ..)| tag).collect();
+        // The statement that decides is what commits, whichever way it decides.
+        txn.stats.count_as_commit();
+        let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (record.info.branch, record.info.database));
         if commit {
-            txn.commit().map(|_| ())
+            txn.commit()?;
         } else {
-            txn.rollback()
+            txn.rollback()?;
         }
+        stats.resolve_prepared(gid, commit);
+        Ok(())
     }
 
     /// Take up the transactions that were prepared when the file was last open.
@@ -462,7 +468,7 @@ impl Out {
                 self.u32(*objid);
                 self.u32(*objsubid as u32);
             }
-            LockTag::VirtualTransaction { .. } => {
+            LockTag::VirtualTransaction { .. } | LockTag::SpeculativeToken { .. } => {
                 return Err(PgError::internal("a transaction's own lock cannot be stored"));
             }
         }

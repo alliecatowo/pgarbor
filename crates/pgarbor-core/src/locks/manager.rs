@@ -320,12 +320,17 @@ fn tag_info(tag: &LockTag, locktype: &'static str) -> LockTagInfo {
         LockTag::Advisory { key1, key2, field4, .. } => (None, Some(*key1), Some(*key2), Some(i32::from(*field4))),
         LockTag::Object { classid, objid, objsubid, .. } => (None, Some(*classid), Some(*objid), Some(*objsubid)),
         LockTag::VirtualTransaction { .. } => (None, None, None, None),
+        LockTag::SpeculativeToken { token, .. } => (None, None, Some(*token), None),
     };
     let transaction = match tag {
         LockTag::VirtualTransaction { session, txn, .. } => Some((*session, *txn)),
         _ => None,
     };
-    LockTagInfo { locktype, database: tag.database(), relation, classid, objid, objsubid, transaction }
+    let xid = match tag {
+        LockTag::SpeculativeToken { xid, .. } => Some(*xid),
+        _ => None,
+    };
+    LockTagInfo { xid, locktype, database: tag.database(), relation, classid, objid, objsubid, transaction }
 }
 
 enum Step {

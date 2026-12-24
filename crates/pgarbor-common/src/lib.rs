@@ -8,8 +8,10 @@ pub mod error;
 pub mod time;
 pub mod ids;
 pub mod kv;
+pub mod iocounts;
 pub mod relstats;
 pub mod rowver;
+pub mod serverstats;
 pub mod shared_keys;
 pub mod stack;
 
