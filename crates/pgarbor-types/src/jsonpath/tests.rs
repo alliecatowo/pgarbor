@@ -13,7 +13,7 @@ fn run(doc: &str, path: &str) -> std::result::Result<Vec<String>, String> {
         &parse(path).unwrap(),
         Item::Json(Cow::Borrowed(&doc)),
         &Vars::default(),
-        Zone { io: &io, use_tz: false },
+        Zone { io: &io, use_tz: false, ctype: Default::default() },
         crate::text::encoding::UTF8,
         false,
     )
@@ -122,11 +122,22 @@ fn lax_existence_checks_stop_at_the_first_item() {
         let path = parse(path).ok()?;
         let vars = Vars::default();
         let io = IoConfig::default();
-        let zone = Zone { io: &io, use_tz: false };
+        let zone = Zone { io: &io, use_tz: false, ctype: Default::default() };
         super::exec::execute_exists(&path, Item::owned(doc), &vars, zone, crate::text::encoding::UTF8, false).ok().map(|f| !f.items.is_empty())
     };
     assert_eq!(exists(r#"[1, "x"]"#, "$[*].abs()"), Some(true));
     assert_eq!(exists(r#"[1, "x"]"#, "-$[*]"), Some(true));
     assert_eq!(exists(r#"["x", 1]"#, "$[*].abs()"), None);
     assert_eq!(exists(r#"[1, "x"]"#, "strict $[*].abs()"), None);
+}
+
+#[test]
+fn like_regex_classes_are_those_of_the_database_locale() {
+    // PostgreSQL 18.6, database with lc_ctype C: jsonb_path_exists('"é"', '$ ? (@ like_regex "^\\w$")') is false.
+    use crate::text::locale::Ctype;
+    let pattern = r"^\w$";
+    let ascii = crate::jsonpath::exec::compile_regex(pattern, "", Ctype::Ascii).expect("compiles");
+    let unicode = crate::jsonpath::exec::compile_regex(pattern, "", Ctype::Unicode).expect("compiles");
+    assert!(!crate::text::regex::is_match(&ascii, "\u{e9}").expect("runs"));
+    assert!(crate::text::regex::is_match(&unicode, "\u{e9}").expect("runs"));
 }

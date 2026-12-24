@@ -783,6 +783,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
         self.check_column_free_of_triggers(table, attnum, column)?;
+        self.check_column_free_of_policies(table, attnum, column)?;
         // Generated columns of the same table reading the column.
         for c in rel.columns.iter() {
             if c.dropped || c.attnum == attnum || c.generated.is_none() {

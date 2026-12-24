@@ -249,3 +249,96 @@ fn a_truncate_after_reopening_keeps_old_cleanup_off_new_rows() {
     execute(&mut old, "COMMIT");
     assert_eq!(show(&mut writer, "SELECT (xmax <> 0)::text FROM t"), "true");
 }
+
+/// Table `h` with two indexes, and rows that heap-only and other updates have moved.
+fn updated_rows(s: &mut Session) {
+    execute(
+        s,
+        "CREATE TABLE h (a int PRIMARY KEY, b int, c int); INSERT INTO h SELECT g, g % 2, g FROM generate_series(1, 6) g; \
+         CREATE INDEX ON h (b); UPDATE h SET c = 0 WHERE a = 1; UPDATE h SET b = b WHERE a = 3; \
+         UPDATE h SET b = 5 WHERE a = 2; UPDATE h SET b = 0 WHERE a = 2",
+    );
+}
+
+#[test]
+fn updated_rows_move_to_the_end() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    updated_rows(s);
+    assert_eq!(show(s, "SELECT a::text FROM h"), "4; 5; 6; 1; 3; 2");
+    // Index entries point at the first version of a chain of heap-only updates, and a bitmap has their order.
+    execute(s, "SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off");
+    assert_eq!(show(s, "SELECT a::text FROM h WHERE b = 1"), "1; 3; 5");
+    assert_eq!(show(s, "SELECT a::text FROM h WHERE b = 0"), "4; 6; 2");
+    execute(s, "RESET ALL");
+    // The order survives a new storage, and a rewrite by ALTER TABLE.
+    execute(s, "VACUUM FULL h");
+    assert_eq!(show(s, "SELECT ctid::text, a::text FROM h"), "(0,1) 4; (0,2) 5; (0,3) 6; (0,4) 1; (0,5) 3; (0,6) 2");
+    execute(s, "UPDATE h SET c = 1 WHERE a = 5; ALTER TABLE h ALTER c TYPE bigint");
+    assert_eq!(show(s, "SELECT ctid::text, a::text FROM h"), "(0,1) 4; (0,2) 6; (0,3) 1; (0,4) 3; (0,5) 2; (0,6) 5");
+    // A rolled back update leaves the row where it was.
+    execute(s, "BEGIN; UPDATE h SET c = 2 WHERE a = 4");
+    assert_eq!(show(s, "SELECT a::text FROM h"), "6; 1; 3; 2; 5; 4");
+    execute(s, "ROLLBACK");
+    assert_eq!(show(s, "SELECT a::text FROM h"), "4; 6; 1; 3; 2; 5");
+}
+
+#[test]
+fn vacuumed_space_is_filled_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reuse.pga");
+    let at = "SELECT ctid::text, a::text FROM h";
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        let s = &mut s;
+        updated_rows(s);
+        execute(s, "VACUUM h");
+        execute(s, "INSERT INTO h VALUES (7, 1, 7), (8, 1, 8), (9, 0, 9)");
+        let want = "(0,2) 7; (0,4) 4; (0,5) 5; (0,6) 6; (0,7) 1; (0,8) 3; (0,9) 8; (0,10) 2; (0,11) 9";
+        assert_eq!(show(s, at), want);
+        execute(s, "DELETE FROM h WHERE a IN (4, 5)");
+        execute(s, "VACUUM h");
+        execute(s, "UPDATE h SET c = 9 WHERE a = 6");
+    }
+    // The file knows which slots are still free.
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "INSERT INTO h VALUES (10, 1, 1), (11, 1, 1)");
+    let want = "(0,2) 7; (0,4) 6; (0,5) 10; (0,7) 1; (0,8) 3; (0,9) 8; (0,10) 2; (0,11) 9; (0,12) 11";
+    assert_eq!(show(&mut s, at), want);
+}
+
+/// The file was written by the build before rows were scanned in the order of their versions: it
+/// updated rows (one to a long value), deleted one, and ran VACUUM FULL on `u`.
+#[test]
+fn file_written_before_row_placement_returns_the_same_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/row-placement-v1.pga"), &path).unwrap();
+    let t = "SELECT ctid::text, id::text, left(v, 3) FROM t";
+    let u = "SELECT ctid::text, id::text, v::text FROM u";
+    // What that build returned.
+    let old_t = "(0,9) 1 one; (0,7) 2 two; (0,3) 3 v3; (0,8) 4 xxx; (0,6) 6 v6";
+    let old_u = "(0,3) 1 10; (0,1) 2 2; (0,2) 3 3";
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(show(&mut s, t), old_t);
+    assert_eq!(show(&mut s, u), old_u);
+    assert_eq!(show(&mut s, "SELECT length(v)::text FROM t WHERE id = 4"), "9000");
+    execute(&mut s, "UPDATE t SET v = 'new' WHERE id = 3");
+    execute(&mut s, "INSERT INTO t VALUES (7, 'v7')");
+    execute(&mut s, "VACUUM t");
+    execute(&mut s, "INSERT INTO t VALUES (8, 'v8')");
+    let ids = "SELECT string_agg(id::text, ',' ORDER BY id) FROM t";
+    assert_eq!(show(&mut s, ids), "1,2,3,4,6,7,8");
+    assert_eq!(show(&mut s, "SELECT count(*)::text || ' ' || count(DISTINCT ctid)::text FROM t"), "7 7");
+    assert_eq!(show(&mut s, "SELECT v FROM t WHERE id = 3"), "new");
+    let written = show(&mut s, t);
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    assert_eq!(show(&mut session(&db, "main"), t), written);
+}

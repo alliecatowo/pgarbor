@@ -336,11 +336,11 @@ impl<'a> Binder<'a> {
     }
     /// Folded + truncated identifier (pushes the truncation NOTICE).
     pub fn ident(&mut self, id: &Ident) -> String {
-        ident_name(id, &mut self.notices)
+        ident_name(id, self.env.database_text().encoding, &mut self.notices)
     }
     /// Qualified name conversion (`names::qual_name`), notices collected.
     pub fn qual(&mut self, name: &ObjectName) -> Result<QualName> {
-        qual_name(name, self.src, &mut self.notices)
+        qual_name(name, self.src, self.env.database_text().encoding, &mut self.notices)
     }
     /// Type input/output context with the statement timestamp.
     pub fn io_ctx(&self) -> IoCtx<'a> {

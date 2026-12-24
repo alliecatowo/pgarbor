@@ -13,6 +13,7 @@ pub mod ltree;
 pub mod pg_trgm;
 pub mod xml2;
 
+use crate::text::locale::Ctype;
 use crate::array::Array;
 use crate::context::{IoConfig, TypeEnv};
 use crate::datum::Datum;
@@ -140,7 +141,10 @@ impl Order {
     /// citext orders by the collation `env` carries.
     pub fn compare(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
         Ok(match self {
-            Order::Citext => citext::compare(env, &citext::fold(a), &citext::fold(b))?,
+            Order::Citext => {
+                let ctype = env.database_text().ctype;
+                citext::compare(env, &citext::fold(ctype, a), &citext::fold(ctype, b))?
+            }
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
             Order::Ltree => ltree::compare(a, b),
@@ -151,7 +155,10 @@ impl Order {
     /// while its order can call different ones equal under a nondeterministic collation.
     pub fn compare_equality(self, env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
         match self {
-            Order::Citext => Ok(citext::fold(a).cmp(&citext::fold(b))),
+            Order::Citext => {
+                let ctype = env.database_text().ctype;
+                Ok(citext::fold(ctype, a).cmp(&citext::fold(ctype, b)))
+            }
             _ => self.compare(env, a, b),
         }
     }
@@ -164,9 +171,9 @@ impl Order {
 
     /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
     /// not depend on the collation, so `keycodec` puts its sort key in front of them.
-    pub fn key(self, value: &str) -> Result<Vec<u8>> {
+    pub fn key(self, ctype: Ctype, value: &str) -> Result<Vec<u8>> {
         Ok(match self {
-            Order::Citext => citext::fold(value).into_bytes(),
+            Order::Citext => citext::fold(ctype, value).into_bytes(),
             Order::Cube => cube::Cube::parse(value)?.equality_key(),
             Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
             Order::Ltree => ltree::sort_key(value),
@@ -200,7 +207,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     };
     let found = match found {
         Some(out) => Some(out),
-        None => match ltree::call(symbol, args)? {
+        None => match ltree::call(session.env.database_text().encoding, symbol, args)? {
             Some(out) => Some(out),
             None => match pg_trgm::call(session, symbol, args)? {
                 Some(out) => Some(out),

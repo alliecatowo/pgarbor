@@ -4,8 +4,10 @@ use super::{arg, array_of, boolean, scalar, text, Output, Session};
 use crate::datum::Datum;
 use crate::oids;
 use crate::scalar::float::parse_float8;
-use crate::text::funcs::simple_lower;
+use crate::text::encoding::{server_bytes, server_text, UTF8};
+use crate::text::locale::DatabaseText;
 use pgarbor_common::{PgError, Result, SqlState};
+use std::borrow::Cow;
 
 /// Three bytes: the characters themselves when each is one byte, else the start of their hash. Signed, as
 /// PostgreSQL's `char` is on the reference platform; the order shows in `show_trgm`.
@@ -21,12 +23,13 @@ fn legacy_crc32(bytes: &[u8]) -> u32 {
     !bytes.iter().fold(u32::MAX, |crc, b| entry((crc >> 24) ^ u32::from(*b)) ^ (crc << 8))
 }
 
-fn trigram(chars: &[char]) -> Trigram {
+fn trigram(encoding: i32, chars: &[char]) -> Trigram {
     let s: String = chars.iter().collect();
-    match *s.as_bytes() {
+    let bytes = server_bytes(encoding, &s);
+    match *bytes {
         [a, b, c] => [a as i8, b as i8, c as i8],
         _ => {
-            let [a, b, c, _] = legacy_crc32(s.as_bytes()).to_le_bytes();
+            let [a, b, c, _] = legacy_crc32(&bytes).to_le_bytes();
             [a as i8, b as i8, c as i8]
         }
     }
@@ -40,23 +43,23 @@ struct Placed {
 }
 
 /// The trigrams of each word of `s`, lower-cased and padded with two spaces before and one after.
-fn placed(s: &str) -> Vec<Placed> {
+fn placed(db: DatabaseText, s: &str) -> Vec<Placed> {
     let mut out = Vec::new();
-    for word in s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()) {
+    for word in s.split(|c: char| !db.lc_ctype.is_alnum(c)).filter(|w| !w.is_empty()) {
         let mut padded = vec![' ', ' '];
-        padded.extend(word.chars().map(simple_lower));
+        padded.extend(db.ctype.lower(word).chars());
         padded.push(' ');
         let last = padded.len() - 3;
         for (i, w) in padded.windows(3).enumerate() {
-            out.push(Placed { trigram: trigram(w), starts_word: i == 0, ends_word: i == last });
+            out.push(Placed { trigram: trigram(db.encoding, w), starts_word: i == 0, ends_word: i == last });
         }
     }
     out
 }
 
 /// The distinct trigrams of `s`, sorted.
-fn distinct(s: &str) -> Vec<Trigram> {
-    let mut out: Vec<Trigram> = placed(s).into_iter().map(|p| p.trigram).collect();
+fn distinct(db: DatabaseText, s: &str) -> Vec<Trigram> {
+    let mut out: Vec<Trigram> = placed(db, s).into_iter().map(|p| p.trigram).collect();
     out.sort_unstable();
     out.dedup();
     out
@@ -67,8 +70,8 @@ fn ratio(shared: usize, a: usize, b: usize) -> f32 {
     shared as f32 / (a + b - shared) as f32
 }
 
-fn similarity(a: &str, b: &str) -> f32 {
-    let (a, b) = (distinct(a), distinct(b));
+fn similarity(db: DatabaseText, a: &str, b: &str) -> f32 {
+    let (a, b) = (distinct(db, a), distinct(db, b));
     if a.is_empty() || b.is_empty() {
         return 0.0;
     }
@@ -77,9 +80,9 @@ fn similarity(a: &str, b: &str) -> f32 {
 
 /// The greatest similarity between the trigrams of `a` and those of a continuous extent of `b`. With
 /// `strict` the extent begins and ends at word boundaries.
-fn word_similarity(a: &str, b: &str, strict: bool) -> f32 {
-    let wanted = distinct(a);
-    let extent = placed(b);
+fn word_similarity(db: DatabaseText, a: &str, b: &str, strict: bool) -> f32 {
+    let wanted = distinct(db, a);
+    let extent = placed(db, b);
     // Number the trigrams of `b`, so that equal ones share a number.
     let mut numbers: Vec<Trigram> = extent.iter().map(|p| p.trigram).collect();
     numbers.sort_unstable();
@@ -155,20 +158,24 @@ fn checked_threshold(name: &str, value: f64) -> Result<f64> {
     ))
 }
 
-/// A trigram as `show_trgm` prints it.
-fn shown(t: &Trigram) -> String {
+/// A trigram as `show_trgm` prints it. In a single-byte encoding its bytes are the three characters.
+fn shown(encoding: i32, t: &Trigram) -> Result<String> {
     let bytes = t.map(|b| b as u8);
-    if bytes.iter().all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || *b == 0x0b) {
-        return bytes.iter().map(|b| char::from(*b)).collect();
+    if encoding != UTF8 {
+        return server_text(encoding, &bytes).map(Cow::into_owned);
     }
-    format!("0x{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2])
+    if bytes.iter().all(|b| b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || *b == 0x0b) {
+        return Ok(bytes.iter().map(|b| char::from(*b)).collect());
+    }
+    Ok(format!("0x{:02x}{:02x}{:02x}", bytes[0], bytes[1], bytes[2]))
 }
 
 pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
+    let db = session.env.database_text();
     let number = |v: f32| scalar(Datum::Float4(v));
     match symbol {
         "show_trgm" => {
-            let items = distinct(text(args, 0)?).iter().map(|t| Datum::Text(shown(t))).collect();
+            let items = distinct(db, text(args, 0)?).iter().map(|t| shown(db.encoding, t).map(Datum::Text)).collect::<Result<_>>()?;
             return scalar(array_of(oids::TEXT, items));
         }
         "show_limit" => return number(threshold(session, SIMILARITY)? as f32),
@@ -180,11 +187,11 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
             (session.set_setting)(SIMILARITY.0, &limit.to_string())?;
             return number(*limit);
         }
-        "similarity" => return number(similarity(text(args, 0)?, text(args, 1)?)),
-        "similarity_dist" => return number(1.0 - similarity(text(args, 0)?, text(args, 1)?)),
+        "similarity" => return number(similarity(db, text(args, 0)?, text(args, 1)?)),
+        "similarity_dist" => return number(1.0 - similarity(db, text(args, 0)?, text(args, 1)?)),
         "similarity_op" => {
             let limit = threshold(session, SIMILARITY)?;
-            return boolean(f64::from(similarity(text(args, 0)?, text(args, 1)?)) >= limit);
+            return boolean(f64::from(similarity(db, text(args, 0)?, text(args, 1)?)) >= limit);
         }
         _ => {}
     }
@@ -197,14 +204,14 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
     };
     let (a, b) = (text(args, 0)?, text(args, 1)?);
     match form {
-        "" => number(word_similarity(a, b, strict)),
+        "" => number(word_similarity(db, a, b, strict)),
         "_op" | "_commutator_op" => {
             let limit = threshold(session, if strict { STRICT_WORD } else { WORD })?;
             let (a, b) = if form == "_op" { (a, b) } else { (b, a) };
-            boolean(f64::from(word_similarity(a, b, strict)) >= limit)
+            boolean(f64::from(word_similarity(db, a, b, strict)) >= limit)
         }
-        "_dist_op" => number(1.0 - word_similarity(a, b, strict)),
-        "_dist_commutator_op" => number(1.0 - word_similarity(b, a, strict)),
+        "_dist_op" => number(1.0 - word_similarity(db, a, b, strict)),
+        "_dist_commutator_op" => number(1.0 - word_similarity(db, b, a, strict)),
         _ => Ok(None),
     }
 }
@@ -215,7 +222,7 @@ mod tests {
 
     #[test]
     fn trigrams_of_words() {
-        let trigrams = |s: &str| distinct(s).iter().map(shown).collect::<Vec<_>>();
+        let trigrams = |s: &str| distinct(DatabaseText::default(), s).iter().map(|t| shown(UTF8, t).unwrap()).collect::<Vec<_>>();
         assert_eq!(trigrams("Word, ab"), ["  a", "  w", " ab", " wo", "ab ", "ord", "rd ", "wor"]);
         assert!(trigrams("").is_empty());
         let hashed = ["0xb96f40", "0xd8acd7", "  n", " na", "0x59a8da", "ve "];
@@ -224,12 +231,30 @@ mod tests {
 
     #[test]
     fn similarities() {
-        assert_eq!(similarity("word", "two words"), 0.36363637);
-        assert_eq!(word_similarity("word", "two words", false), 0.8);
-        assert_eq!(word_similarity("word", "two words", true), 0.5714286);
-        assert_eq!(word_similarity("ab cd", "xab cde ab", false), 0.625);
-        assert_eq!(word_similarity("ab cd", "xab cde ab", true), 0.625);
-        assert_eq!(similarity("", ""), 0.0);
-        assert_eq!(word_similarity("", "a", false), 0.0);
+        assert_eq!(similarity(DatabaseText::default(), "word", "two words"), 0.36363637);
+        assert_eq!(word_similarity(DatabaseText::default(), "word", "two words", false), 0.8);
+        assert_eq!(word_similarity(DatabaseText::default(), "word", "two words", true), 0.5714286);
+        assert_eq!(word_similarity(DatabaseText::default(), "ab cd", "xab cde ab", false), 0.625);
+        assert_eq!(word_similarity(DatabaseText::default(), "ab cd", "xab cde ab", true), 0.625);
+        assert_eq!(similarity(DatabaseText::default(), "", ""), 0.0);
+        assert_eq!(word_similarity(DatabaseText::default(), "", "a", false), 0.0);
+    }
+
+    #[test]
+    fn words_and_bytes_are_those_of_the_database() {
+        // PostgreSQL 18.6, LATIN1 database with lc_ctype C: show_trgm('a\u{e9}b') is {"  a","  b"," a "," b "}.
+        let db = DatabaseText { encoding: 8, ctype: crate::text::locale::Ctype::Ascii, lc_ctype: crate::text::locale::Ctype::Ascii, icu: false };
+        let got: Vec<String> = distinct(db, "a\u{e9}b").iter().map(|t| shown(db.encoding, t).unwrap()).collect();
+        assert_eq!(got, ["  a", "  b", " a ", " b "]);
+    }
+
+    /// PG `show_trgm` copies the three bytes of a single-byte encoding into the text (no locale of the
+    /// reference container gives such an encoding letters, so no database shows it end to end).
+    #[test]
+    fn a_trigram_of_a_single_byte_encoding_shows_its_characters() -> Result<()> {
+        for (encoding, letter) in [(8, 'é'), (23, 'й')] {
+            assert_eq!(shown(encoding, &trigram(encoding, &[' ', ' ', letter]))?, format!("  {letter}"));
+        }
+        Ok(())
     }
 }

@@ -5,6 +5,7 @@
 use super::{arg, array, comparison, text, Output};
 use crate::array::Array;
 use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
+use crate::text::encoding::server_bytes;
 use crate::datum::Datum;
 use crate::{json, oids};
 use pgarbor_common::{PgError, Result, SqlState};
@@ -128,14 +129,14 @@ impl Hstore {
 
     /// What PostgreSQL stores, which its hash functions read: the count, the end of every string with
     /// flags for the first one and for NULLs, and the strings.
-    fn stored(&self) -> Vec<u8> {
+    fn stored(&self, encoding: i32) -> Vec<u8> {
         const FIRST: u32 = 0x8000_0000;
         const NULL: u32 = 0x4000_0000;
         let mut out = (self.0.len() as u32 | FIRST).to_le_bytes().to_vec();
         let mut strings = Vec::new();
         for (k, v) in self.pairs() {
             for s in [Some(k), v] {
-                strings.extend_from_slice(s.unwrap_or_default().as_bytes());
+                strings.extend_from_slice(&server_bytes(encoding, s.unwrap_or_default()));
                 let first = if out.len() == 4 { FIRST } else { 0 };
                 let null = if s.is_none() { NULL } else { 0 };
                 out.extend_from_slice(&(strings.len() as u32 | first | null).to_le_bytes());
@@ -352,10 +353,10 @@ pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option
         }
         "hstore_from_arrays" => return scalar(from_arrays(args)?),
         "hstore_from_array" => return scalar(from_array(array(args, 0)?)?.datum()),
-        "hstore_hash" => return scalar(Datum::Int4(pg_hash_bytes(&store(args, 0)?.stored())? as i32)),
+        "hstore_hash" => return scalar(Datum::Int4(pg_hash_bytes(&store(args, 0)?.stored(encoding))? as i32)),
         "hstore_hash_extended" => {
             let Datum::Int8(seed) = arg(args, 1)? else { return Err(PgError::internal("hash seed is not int8")) };
-            let hash = pg_hash_bytes_extended(&store(args, 0)?.stored(), *seed as u64)?;
+            let hash = pg_hash_bytes_extended(&store(args, 0)?.stored(encoding), *seed as u64)?;
             return scalar(Datum::Int8(hash as i64));
         }
         "hstore_version_diag" | "hstore_from_record" | "hstore_populate_record" => return Ok(None),
@@ -438,15 +439,16 @@ pub(super) fn call(encoding: i32, symbol: &str, args: &[Datum]) -> Result<Option
 
 #[cfg(test)]
 mod tests {
+    use crate::text::encoding::UTF8;
     use super::Hstore;
     use crate::compare::{pg_hash_bytes, pg_hash_bytes_extended};
 
     #[test]
     fn hashes_and_binary_format() {
         let h = Hstore::parse("a=>1,b=>NULL").unwrap();
-        assert_eq!(pg_hash_bytes(&h.stored()).unwrap() as i32, 1954216632);
-        assert_eq!(pg_hash_bytes_extended(&h.stored(), 7).unwrap(), 7585184998059193976);
-        assert_eq!(pg_hash_bytes(&Hstore::default().stored()).unwrap() as i32, -1524351049);
+        assert_eq!(pg_hash_bytes(&h.stored(UTF8)).unwrap() as i32, 1954216632);
+        assert_eq!(pg_hash_bytes_extended(&h.stored(UTF8), 7).unwrap(), 7585184998059193976);
+        assert_eq!(pg_hash_bytes(&Hstore::default().stored(UTF8)).unwrap() as i32, -1524351049);
         assert_eq!(h.send(), b"\0\0\0\x02\0\0\0\x01a\0\0\0\x011\0\0\0\x01b\xff\xff\xff\xff");
         assert_eq!(Hstore::receive(&h.send()).unwrap().to_text(), h.to_text());
         assert!(Hstore::receive(b"\0\0\0\x01\0\0\0\x09a").is_err());

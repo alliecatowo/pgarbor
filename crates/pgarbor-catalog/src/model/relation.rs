@@ -367,6 +367,10 @@ pub struct PartitionKey {
     /// class of its type.
     #[serde(default)]
     pub opclasses: Vec<Oid>,
+    /// Rows are placed in the order of the key's collations (amendment `catalog-partition-collation-order`).
+    /// False in keys of older builds, which compared all text in byte order.
+    #[serde(default)]
+    pub placed_by_collation: bool,
 }
 
 /// OIDs of the TOAST table of a relation and of its index. Long values are stored with their row, so these
@@ -430,6 +434,7 @@ impl Relation {
             options: Vec::new(),
             persistence: self.persistence,
             parent: 0,
+            citext_by_ctype: true,
         };
         let table = Relation {
             oid: toast.table,

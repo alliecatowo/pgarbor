@@ -186,6 +186,16 @@ fn custom_operator_name(parts: &[String]) -> String {
     }
 }
 
+/// Operator name of `ORDER BY ... USING [OPERATOR(schema.)]op`, with its schema kept.
+pub(super) fn using_operator_name(name: &sqlparser::ast::ObjectName) -> String {
+    let parts: Vec<String> = name
+        .0
+        .iter()
+        .map(|p| p.as_ident().map_or_else(|| p.to_string(), |id| id.value.clone()))
+        .collect();
+    custom_operator_name(&parts)
+}
+
 /// Peel parentheses (`Expr::Nested`) off an AST node.
 fn strip_nested(e: &Expr) -> &Expr {
     match e {

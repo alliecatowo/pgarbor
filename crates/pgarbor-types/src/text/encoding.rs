@@ -38,6 +38,9 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
         "pg_convert_from" => convert_from,
         "pg_convert_to" => convert_to,
         "length_in_encoding" => length_in_encoding,
+        "to_ascii_default" => to_ascii_default,
+        "to_ascii_enc" => to_ascii_enc,
+        "to_ascii_encname" => to_ascii_encname,
         _ => return None,
     };
     Some(FuncImpl::Scalar(f))
@@ -123,6 +126,22 @@ pub fn server_bytes(encoding: i32, text: &str) -> Cow<'_, [u8]> {
 /// Number of bytes `text` has in a database with `encoding`.
 pub fn server_length(encoding: i32, text: &str) -> usize {
     if encoding == UTF8 { text.len() } else { text.chars().count() }
+}
+
+/// `name` cut to the length of an identifier, which is 63 bytes of the database encoding, on a character
+/// boundary (PG `truncate_identifier`).
+pub fn clip_identifier(encoding: i32, name: &str) -> &str {
+    let end = if encoding == UTF8 {
+        let mut end = name.len().min(63);
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    } else {
+        // A character of the other encodings kept here is one byte.
+        name.char_indices().nth(63).map_or(name.len(), |(i, _)| i)
+    };
+    &name[..end]
 }
 
 /// The string for `bytes`, which must be valid in the database encoding `encoding` (22021 if not).
@@ -391,12 +410,71 @@ fn length_in_encoding(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
         .map_err(|_| PgError::new(SqlState::NUMERIC_VALUE_OUT_OF_RANGE, "integer out of range"))
 }
 
+/// What `to_ascii` writes for the bytes 0x80 to 0xff, per encoding it knows.
+const ASCII_APPROXIMATIONS: [(i32, &[u8; 128]); 4] = [
+    (8, b"                                  cL Y  \"Ca  -R     'u .,      ?AAAAAAACEEEEIIII NOOOOOxOUUUUYTBaaaaaaaceeeeiiii nooooo/ouuuuyty"),
+    (9, b"                                 A L LS \"SSTZ-ZZ a,l'ls ,sstz\"zzRAAAALCCCEEEEIIDDNNOOOOxRUUUUYTBraaaalccceeeeiiddnnoooo/ruuuuyt."),
+    (16, b"                                  cL YS sCa  -R     Zu .z   EeY?AAAAAAACEEEEIIII NOOOOOxOUUUUYTBaaaaaaaceeeeiiii nooooo/ouuuuyty"),
+    (29, b"  ' \"    %S<STZZ `'\"\".--  s>stzz   L A  \"CS  -RZ  ,l'u .,as L\"lzRAAAALCCCEEEEIIDDNNOOOOxRUUUUYTBraaaalccceeeeiiddnnoooo/ruuuuyt "),
+];
+
+/// `to_ascii` of the bytes `text` has in the database, read as `encoding` (PG `ascii.c`).
+fn ascii_of(text: &str, server: i32, encoding: i32) -> Result<Datum> {
+    let Some((_, table)) = ASCII_APPROXIMATIONS.iter().find(|(id, _)| *id == encoding) else {
+        let e = format!("encoding conversion from {} to ASCII not supported", name_of(encoding));
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, e));
+    };
+    let ascii = |&b: &u8| char::from(b.checked_sub(0x80).and_then(|i| table.get(usize::from(i))).copied().unwrap_or(b));
+    Ok(Datum::Text(server_bytes(server, text).iter().map(ascii).collect()))
+}
+
+fn to_ascii_default(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let server = ctx.env.database_text().encoding;
+    ascii_of(text_arg(args, 0)?, server, server)
+}
+
+fn to_ascii_enc(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let Some(&Datum::Int4(encoding)) = args.get(1) else {
+        return Err(PgError::internal("to_ascii expects an integer encoding"));
+    };
+    if name_of(encoding).is_empty() {
+        let e = format!("{encoding} is not a valid encoding code");
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, e));
+    }
+    ascii_of(text_arg(args, 0)?, ctx.env.database_text().encoding, encoding)
+}
+
+fn to_ascii_encname(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let name = text_arg(args, 1)?;
+    let Some(encoding) = encoding_id(name) else {
+        let e = format!("{name} is not a valid encoding name");
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, e));
+    };
+    ascii_of(text_arg(args, 0)?, ctx.env.database_text().encoding, encoding)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn id(name: &str) -> i32 {
         encoding_id(name).unwrap()
+    }
+
+    #[test]
+    fn identifiers_are_cut_at_63_bytes_of_the_database_encoding() {
+        // PostgreSQL 18.6: a LATIN1 database keeps 63 of 70 "\u{e9}", a UTF8 one 31.
+        let name = "\u{e9}".repeat(70);
+        assert_eq!(clip_identifier(LATIN1, &name).chars().count(), 63);
+        assert_eq!(clip_identifier(UTF8, &name).chars().count(), 31);
+    }
+
+    #[test]
+    fn to_ascii_reads_the_bytes_as_the_named_encoding() {
+        // PostgreSQL 18.6: to_ascii('Karél', 'latin1') in a UTF8 database is 'KarACl'.
+        let Ok(Datum::Text(s)) = ascii_of("Kar\u{e9}l", UTF8, LATIN1) else { panic!("to_ascii failed") };
+        assert_eq!(s, "KarACl");
+        assert!(ascii_of("a", UTF8, UTF8).is_err());
     }
 
     #[test]

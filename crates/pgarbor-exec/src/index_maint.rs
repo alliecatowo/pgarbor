@@ -55,7 +55,7 @@
 //! duplicates among the rows themselves (hash set of probes; NOT through the transaction lock path,
 //! the table is being scanned under the DDL's AccessExclusive lock) and fail with
 //! `error::unique_build_violation(schema, table, index_name, key_description)` (`Key (a)=(1) is
-//! duplicated.`); the first duplicate in rowid order is reported. Entries are `put_fresh`-style bulk
+//! duplicated.`); the first duplicate in physical order is reported. Entries are `put_fresh`-style bulk
 //! writes (use plain `put` when the index already has entries, e.g. REINDEX).
 use std::collections::HashMap;
 use std::ops::Bound;
@@ -603,6 +603,7 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
             idx.key_cols.len()
         )));
     }
+    idx.check_usable()?;
     // NULLs are distinct in a unique index unless NULLS NOT DISTINCT: such a key never matches.
     if !idx.nulls_not_distinct && values.iter().any(|v| v.is_null()) {
         return Ok(None);
@@ -723,6 +724,7 @@ mod tests {
                 storage: None,
             }],
             indexes: vec![IndexDesc {
+                stale: false,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,

@@ -113,6 +113,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_collations,
                 collations: key.items.iter().map(|i| i.collation.unwrap_or(0)).collect(),
                 opclasses: key.items.iter().map(|i| i.opclass.unwrap_or(0)).collect(),
+                placed_by_collation: true,
             };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);
@@ -173,7 +174,7 @@ impl<'a> CatalogTxn<'a> {
             }
             existing.push((n, b.resolve(&env, &types)?));
         }
-        partition::check_new_partition_bound(&env, &types, name, &new_bound, &existing, positions)?;
+        partition::check_new_partition_bound(&env, &partition::key_orders(&env, &prel), name, &new_bound, &existing, positions)?;
         if let (Some(def), false) = (default_part, bound.is_default()) {
             self.follow_up(FollowUp::ValidatePartitionRows { table: def, default_update: true });
         }

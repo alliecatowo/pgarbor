@@ -662,7 +662,7 @@ fn encode_body(
             } else if let Some(order) = env.type_order(base) {
                 match d {
                     Datum::Text(value) => {
-                        let key = order.key(value)?;
+                        let key = order.key(env.database_text().ctype, value)?;
                         // citext sorts by the collation; its own bytes then tell unequal values apart.
                         if order == Order::Citext {
                             if let TextOrder::Icu(c) = env.text_order() {

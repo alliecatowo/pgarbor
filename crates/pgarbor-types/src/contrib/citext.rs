@@ -4,18 +4,20 @@ use super::{arg, text, Output};
 use crate::compare::{cmp_datums, pg_hash_bytes, pg_hash_bytes_extended};
 use crate::context::TypeEnv;
 use crate::datum::Datum;
-use crate::text::funcs::simple_lower;
+use crate::text::encoding::server_bytes;
+use crate::text::locale::Ctype;
 use crate::{oids, TypeId};
 use pgarbor_common::{PgError, Result};
 use std::cmp::Ordering;
 
 /// What decides equality and order.
-pub(super) fn fold(s: &str) -> String {
-    s.chars().map(simple_lower).collect()
+/// `str_tolower` under the default collation, whose classes `ctype` are those of the database.
+pub(super) fn fold(ctype: Ctype, s: &str) -> String {
+    ctype.lower(s)
 }
 
-fn folded(args: &[Datum], i: usize) -> Result<String> {
-    Ok(fold(text(args, i)?))
+fn folded(env: &dyn TypeEnv, args: &[Datum], i: usize) -> Result<String> {
+    Ok(fold(env.database_text().ctype, text(args, i)?))
 }
 
 /// `citext_cmp`: the folded strings under the input collation, which `env` carries.
@@ -26,18 +28,19 @@ pub(super) fn compare(env: &dyn TypeEnv, a: &str, b: &str) -> Result<Ordering> {
 pub(super) fn call(env: &dyn TypeEnv, symbol: &str, args: &[Datum]) -> Result<Option<Output>> {
     let one = |d| Ok(Some(Output::Scalar(d)));
     if symbol == "citext_hash" {
-        return one(Datum::Int4(pg_hash_bytes(folded(args, 0)?.as_bytes())? as i32));
+        return one(Datum::Int4(pg_hash_bytes(&server_bytes(env.database_text().encoding, &folded(env, args, 0)?))? as i32));
     }
     if symbol == "citext_hash_extended" {
         let &Datum::Int8(seed) = arg(args, 1)? else {
             return Err(PgError::internal("hash seed is not int8"));
         };
-        return one(Datum::Int8(pg_hash_bytes_extended(folded(args, 0)?.as_bytes(), seed as u64)? as i64));
+        return one(Datum::Int8(pg_hash_bytes_extended(&server_bytes(env.database_text().encoding, &folded(env, args, 0)?), seed as u64)? as i64));
     }
-    let (a, b) = (folded(args, 0)?, folded(args, 1)?);
+    let (a, b) = (folded(env, args, 0)?, folded(env, args, 1)?);
     // `text_pattern_ops` order: by bytes, not by collation.
     if let Some(op) = symbol.strip_prefix("citext_pattern_") {
-        let o = a.as_bytes().cmp(b.as_bytes());
+        let encoding = env.database_text().encoding;
+        let o = server_bytes(encoding, &a).cmp(&server_bytes(encoding, &b));
         return one(match op {
             "lt" => Datum::Bool(o.is_lt()),
             "le" => Datum::Bool(o.is_le()),

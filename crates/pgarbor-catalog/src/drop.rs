@@ -593,6 +593,19 @@ impl<'a> CatalogTxn<'a> {
                     }
                     true
                 }
+                ObjClass::Policy => {
+                    let owner = self.data.relations.values().find(|r| r.policies.iter().any(|x| x.oid == a.oid));
+                    if let Some(rel) = owner.map(|r| r.oid) {
+                        if !rel_set.contains(&rel) {
+                            self.update_relation(rel, |r| {
+                                r.policies.retain(|x| x.oid != a.oid);
+                                Ok(())
+                            })?;
+                        }
+                        self.clear_descriptions(class_oid::PG_POLICY, a.oid)?;
+                    }
+                    true
+                }
                 ObjClass::Role | ObjClass::Database => {
                     return Err(PgError::internal(format!(
                         "{:?} {} cannot be dropped through drop_objects",
@@ -631,7 +644,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::ForeignDataWrapper
                 | ObjClass::ForeignServer
                 | ObjClass::UserMapping => self.drop_ext_object(a)?,
-                ObjClass::Tablespace | ObjClass::Policy | ObjClass::ParameterAcl | ObjClass::DefaultAcl => {
+                ObjClass::Tablespace | ObjClass::ParameterAcl | ObjClass::DefaultAcl => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };
@@ -876,6 +889,7 @@ mod tests {
             options: Vec::new(),
             persistence: Persistence::Permanent,
             parent: 0,
+            citext_by_ctype: true,
         }
     }
 

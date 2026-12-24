@@ -665,7 +665,7 @@ fn index_usable(
     rt: u32,
     quals: &[BoundExpr],
 ) -> Result<Option<Usable>> {
-    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree {
+    if idx.table != table_oid || !idx.valid || idx.method != IndexMethod::Btree || idx.stale_citext_fold(st.ctx.env) {
         return Ok(None);
     }
     let mut predicate = Vec::new();

@@ -329,6 +329,10 @@ pub fn exec_maintenance(
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple),
         MaintenanceKind::ReindexEmptySchema { .. } => Ok(ExecResult::command("REINDEX")),
+        MaintenanceKind::ReindexNotOwner { schema, .. } => {
+            let name = cx.se.env.snapshot().namespace(schema).map(|n| n.name.clone()).unwrap_or_default();
+            Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("must be owner of schema {name}")))
+        }
     }
 }
 
@@ -478,7 +482,7 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     if taken.next().is_some() {
         return Err(PgError::internal(format!("index {index} does not cover every row of relation {}", td.oid)));
     }
-    ex.txn().new_storage(td.oid);
+    rowstore::start_storage(ex, td.oid)?;
     for (to, (version, row)) in writes {
         ex.tick(&mut ticks)?;
         rowstore::move_row(ex, td, to, *version, row)?;
@@ -915,7 +919,8 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let env = &ex.cx.se.env;
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
+        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_citext_fold(env));
+        if stale || keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }
     }
