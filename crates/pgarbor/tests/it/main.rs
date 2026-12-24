@@ -6,6 +6,7 @@ mod rescanned_functions;
 
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
+mod plpgsql_body_escape_warnings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
