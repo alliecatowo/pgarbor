@@ -353,3 +353,4 @@ mod added_foreign_column_options;
 mod record_array_unknown_equality;
 mod check_option_system_columns;
 mod viewdef_alias_and_json_default;
+mod explain_merge_returning;
