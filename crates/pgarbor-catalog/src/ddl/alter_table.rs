@@ -700,7 +700,11 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateNotNull { table, attnum });
         }
         // ADD ATTRIBUTE on a composite leaves stored values alone (oracle: succeeds with rows present).
-        if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
+        // PG `ATRewriteTables` passes over a relation without storage, so a partitioned table is not checked here.
+        if !composite
+            && rel.kind.has_storage()
+            && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default)
+        {
             self.refuse_row_type_use(&rel)?;
         }
         self.queue_composite_conform(&rel)?;

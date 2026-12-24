@@ -67,3 +67,13 @@ fn whole_row_partition_key_reads_bounds_as_the_table_row_type() {
         "0A000 cannot alter table \"at_ptab2\" because table at_ptab2 uses its row type"
     );
 }
+
+#[test]
+fn adding_a_column_with_a_default_to_a_whole_row_partitioned_table_is_allowed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "create table p(a int, b int) partition by range ((p))");
+    execute(&mut s, "alter table p add column d int default 1");
+    execute(&mut s, "alter table p add column f timestamptz default clock_timestamp()");
+    assert_eq!(seen(&mut s, "alter table p alter column a type bigint"), "0A000 cannot alter table \"p\" because table p uses its row type");
+}
