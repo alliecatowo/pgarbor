@@ -143,11 +143,19 @@ fn a_reload_loads_the_identity_values_of_a_partition_that_inherits_always() {
 fn a_reload_gives_a_serial_sequence_the_owner_and_grants_of_its_table() {
     // PostgreSQL 18.6: the owner of an owned sequence cannot be changed alone, and changing the table's owner
     // changes its sequences' owner too.
-    reloads_alike(
-        "CREATE ROLE ow; CREATE TABLE st(id serial, v int); ALTER TABLE st OWNER TO ow; \
-         GRANT USAGE ON SEQUENCE st_id_seq TO PUBLIC",
-        &["SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relname LIKE 'st%' ORDER BY 1"],
-    );
+    // Roles are not in a dump, so the copy has the role before the dump is loaded, as a server would.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE ROLE ow; CREATE TABLE st(id serial, v int); ALTER TABLE st OWNER TO ow; GRANT USAGE ON SEQUENCE st_id_seq TO PUBLIC"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["--json", "exec", path(&copy), "--branch", "main", "-c", "CREATE ROLE ow"]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let question = "SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relname LIKE 'st%' ORDER BY 1";
+    let ask = |db: &std::path::Path| json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone();
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
 }
 
 #[test]
