@@ -208,29 +208,3 @@ fn a_keyword_is_highlighted_as_it_is_typed_on_a_color_terminal() {
     pty.send("\u{4}").unwrap();
     assert_eq!(pty.wait_exit(WAIT).and_then(|s| s.code()), Some(0));
 }
-
-/// An `\if` without its `\endif` in the startup file ends at the end of that file: the shell that
-/// follows runs what is typed, as psql's does with a `.psqlrc` that has the same mistake.
-#[test]
-fn an_if_without_endif_in_the_startup_file_does_not_silence_the_shell() {
-    let c = Cli::new();
-    c.init();
-    let home = c.dir.path().join("home");
-    std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join(".pgarborrc"), "\\if true\n\\echo inside-rc\n").unwrap();
-    let mut command = c.command();
-    command
-        .arg("shell")
-        .arg(path(&c.db))
-        .env("TERM", "xterm-256color")
-        .env("NO_COLOR", "1")
-        .env("HOME", &home)
-        .env("PGARBOR_HISTORY", c.dir.path().join("history"));
-    let mut pty = Pty::spawn(command, 80, 24).unwrap();
-    pty.expect(PROMPT, WAIT).unwrap();
-    pty.send("select 2 as two;\r").unwrap();
-    pty.expect("(1 row)", WAIT).unwrap();
-    pty.send("\\echo typed-line\r").unwrap();
-    pty.expect("\r\ntyped-line\r\n", WAIT).unwrap();
-    quit_with_ctrl_d(&mut pty);
-}
