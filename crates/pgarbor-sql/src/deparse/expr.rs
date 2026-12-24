@@ -709,7 +709,25 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
         }
         ExprKind::Row(r) => {
             out.push_str("ROW(");
-            row_fields(ctx, &r.args, out)?;
+            // The fields of a row of a named type are those of its attributes: a dropped one is not
+            // written, and one that the type gained since is a bare NULL (PG `get_rule_expr`).
+            let attributes = ctx.env.composite_fields(registry::base_type(ctx.env, e.ty.oid));
+            let dropped = |i: usize| attributes.as_ref().is_some_and(|a| a.get(i).is_some_and(|f| f.dropped));
+            for (n, (_, field)) in r.args.iter().enumerate().filter(|(i, _)| !dropped(*i)).enumerate() {
+                if n > 0 {
+                    out.push_str(", ");
+                }
+                if field.ty == TypeId::UNKNOWN && matches!(field.kind, ExprKind::Const(Datum::Null)) {
+                    out.push_str("NULL");
+                    continue;
+                }
+                expr(ctx, field, out)?;
+                // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
+                if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
+                    out.push_str("::");
+                    out.push_str(&type_display_name(ctx, field.ty)?);
+                }
+            }
             out.push(')');
             if r.explicit_cast {
                 out.push_str("::");

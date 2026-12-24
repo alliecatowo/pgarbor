@@ -1205,7 +1205,8 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes: Vec::new(), null_const: false });
+    let shapes = b.env.shapes_of(&depends_on);
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 
@@ -1329,7 +1330,9 @@ fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
             .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
             .map(|a| a.type_oid)
             .collect();
-        return (!outs.is_empty()).then_some(outs);
+        // A function's only output parameter of type record says no more than `RETURNS record`.
+        let bare = f.kind != FuncKind::Procedure && outs == [oids::RECORD];
+        return (!bare && !outs.is_empty()).then_some(outs);
     }
     let base = pgarbor_types::registry::base_type(b.env, f.ret);
     let fields = b.env.composite_fields(base)?;

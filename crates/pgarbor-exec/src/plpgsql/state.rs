@@ -108,7 +108,7 @@ pub struct Interp {
     /// The query that runs next is that of a cursor or a loop, and is only opened.
     pub opening_cursor: bool,
     /// The cursors `OPEN` has made in this call.
-    pub(crate) opened_cursors: Vec<String>,
+    pub(crate) opened_cursors: Vec<(String, u64)>,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.
     pub retval_fields: Option<Vec<(String, TypeId)>>,
@@ -296,8 +296,8 @@ impl Interp {
         if self.transition_tables.is_empty() {
             return;
         }
-        for name in std::mem::take(&mut self.opened_cursors) {
-            crate::cursors::end_loop(crate::plpgsql::cursor::session(cx), &name);
+        for (name, serial) in std::mem::take(&mut self.opened_cursors) {
+            crate::cursors::drop_portal(crate::plpgsql::cursor::session(cx), &name, serial);
         }
     }
 

@@ -318,7 +318,7 @@ fn fire_action_on(
         FkAction::Restrict => {
             let fk_types = col_types(fk_td, &fk.cols)?;
             let ref_types = referenced_types(ex, fk)?;
-            let Some(fk_key) = referencing_key(ex, fk_td.oid, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+            let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
             if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
                 Ok(())
             } else {
@@ -595,13 +595,16 @@ fn mixed_nulls_error(fk: &FkDesc) -> PgError {
 /// behind an `int2` column is found by its value, and one out of `int2` range matches nothing.
 fn referencing_key(
     ex: &mut Executor,
-    fk_table: Oid,
+    fk: &FkDesc,
     old_key: &[Datum],
     ref_types: &[TypeId],
     fk_types: &[TypeId],
 ) -> Result<Option<Vec<Datum>>> {
-    // The query over the referencing table runs as its owner, so does a cast it calls (18.7 CVE-2026-116303).
-    as_owner(ex, fk_table, |ex| referencing_key_as_owner(ex, old_key, ref_types, fk_types))
+    // The query over the referencing table runs as the owner of the table that declares the key, so does
+    // a cast it calls (18.7 CVE-2026-116303). The owner of a partition of that table has no say.
+    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
+    let declared = declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    as_owner(ex, declared, |ex| referencing_key_as_owner(ex, old_key, ref_types, fk_types))
 }
 
 fn referencing_key_as_owner(ex: &mut Executor, old_key: &[Datum], ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<Option<Vec<Datum>>> {
@@ -838,7 +841,7 @@ fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     let ref_types = referenced_types(ex, fk)?;
     let cover = referenced_periods(ex, fk, &ref_types, old_key, true)?;
     let fk_types = col_types(fk_td, &fk.cols)?;
-    let Some(fk_key) = referencing_key(ex, fk_td.oid, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let uncovered = |ex: &Executor, row: &[Datum]| -> Result<bool> {
         let env = &ex.cx.se.env;
         match matching_period(env, fk_td, row, &fk.cols, &fk_types, &fk_key)? {
@@ -1041,7 +1044,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     }
     ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
-    let Some(fk_key) = referencing_key(ex, fk_td.oid, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
         return Ok(());
     }
@@ -1230,7 +1233,7 @@ fn change_referencing_rows(
 ) -> Result<()> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let ref_types = referenced_types(ex, fk)?;
-    let Some(fk_key) = referencing_key(ex, fk_td.oid, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let new_fk_vals: Option<Vec<Datum>> = match new_key {
         Some(nk) => Some(cast_all(ex, nk, &ref_types, &fk_types)?),
         None => None,
