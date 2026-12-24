@@ -321,14 +321,15 @@ pub struct Runtime {
     pub outside_epoch: u64,
     /// The last epoch given out.
     pub epochs: u64,
+    /// The rows that row sub-plans (by plan id) have returned for the input row being evaluated; `None`
+    /// outside such an evaluation, where every read runs its sub-plan ([`Executor::per_row`]).
+    pub(crate) row_reads: Option<Vec<(usize, Datum)>>,
     /// Resolved function handles (filled lazily by the evaluator), keyed by the role that passed the
     /// EXECUTE check, then the `pg_proc` OID.
     pub funcs: HashMap<(Oid, Oid), FuncHandle>,
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
-    /// Results of correlated `Row` sub-plans by plan id, while the new values of one row are computed.
-    pub row_memo: Option<Vec<(u32, Datum)>>,
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,
@@ -368,6 +369,15 @@ pub struct Executor<'r, 'c, 'a> {
 impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     pub fn new(rt: &'r mut Runtime, cx: &'c mut ExecContext<'a>) -> Executor<'r, 'c, 'a> {
         Executor { rt, cx }
+    }
+
+    /// Evaluate with `f` what reads fields of one row of a sub-select: each row sub-plan runs once, at its
+    /// first read (PG `ROWCOMPARE_SUBLINK` and `MULTIEXPR_SUBLINK`).
+    pub(crate) fn per_row<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = self.rt.row_reads.replace(Vec::new());
+        let result = f(self);
+        self.rt.row_reads = outer;
+        result
     }
 
     /// The lock the statement has, or wants, on `relation` because it is a target or below one.

@@ -186,6 +186,9 @@ pub struct PlannerState<'a> {
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
     pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Set while a row comparison with a sub-select is planned: the sub-plan its fields read, once one of them
+    /// has been planned.
+    pub(crate) row_shared: Option<Option<(std::sync::Arc<pgarbor_sql::ir::BoundQuery>, pgarbor_sql::ir::SubPlanRef)>>,
     pub(crate) planning_ahead: bool,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
@@ -281,6 +284,7 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             preplanned: Vec::new(),
+            row_shared: None,
             planning_ahead: false,
             wanted: None,
             orders_rows: false,
