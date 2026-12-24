@@ -834,10 +834,7 @@ fn format_base(env: &dyn TypeEnv, info: &registry::TypeInfo, typmod_v: i32, typm
         oids::JSON => "json".to_string(),
         _ => {
             let name: &str = &info.name;
-            let like = env.typmod_like(oid);
-            if with_typemod && like != oid {
-                print_typmod(&quote_ident(name), like, typmod_v)?
-            } else if env.type_by_name(None, name) == Some(oid) {
+            let written = if env.type_by_name(None, name) == Some(oid) {
                 quote_ident(name)
             } else {
                 let nsp = if info.namespace == oids::PG_CATALOG_NAMESPACE {
@@ -849,6 +846,13 @@ fn format_base(env: &dyn TypeEnv, info: &registry::TypeInfo, typmod_v: i32, typm
                     Some(n) => format!("{}.{}", n, quote_ident(name)),
                     None => quote_ident(name),
                 }
+            };
+            // A user type that took over another type's modifier functions prints modifiers as it does.
+            let like = env.typmod_like(oid);
+            if with_typemod && like != oid {
+                print_typmod(&written, like, typmod_v)?
+            } else {
+                written
             }
         }
     })
