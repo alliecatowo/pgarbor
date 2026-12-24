@@ -66,3 +66,31 @@ fn file_written_before_the_horizon_keeps_its_ids_and_rows() {
     assert_eq!(value(&mut s, "SELECT txid_status(3)"), "committed");
     assert!(value(&mut s, "SELECT txid_current()::text").parse::<u32>().expect("xid") < 100);
 }
+
+fn number(s: &mut Session, sql: &str) -> u64 {
+    value(s, sql).parse().expect("xid")
+}
+
+/// A table created or emptied while an older transaction writes takes that transaction's id as
+/// `relfrozenxid` (PostgreSQL's `RecentXmin`).
+#[test]
+fn new_storage_is_frozen_up_to_the_oldest_running_transaction() {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE w (a int)");
+    execute(&mut a, "CREATE TABLE tr (a int)");
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "INSERT INTO w VALUES (1)");
+    let older = number(&mut a, "SELECT txid_current()::text");
+    execute(&mut b, "CREATE TABLE c (a int)");
+    execute(&mut b, "CREATE TABLE made AS SELECT 1 AS a");
+    execute(&mut b, "TRUNCATE tr");
+    for table in ["c", "made", "tr"] {
+        let sql = format!("SELECT relfrozenxid::text FROM pg_class WHERE relname = '{table}'");
+        assert_eq!(number(&mut b, &sql), older, "{table}");
+    }
+    execute(&mut a, "INSERT INTO c VALUES (1)");
+    execute(&mut a, "COMMIT");
+    assert_eq!(number(&mut b, "SELECT xmin::text FROM c"), older);
+}
