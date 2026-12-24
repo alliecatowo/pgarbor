@@ -962,7 +962,7 @@ impl<'a> CatalogTxn<'a> {
                 )));
             }
         }
-        if gk == GeneratedKind::Stored {
+        if gk == GeneratedKind::Stored && rel.kind.has_storage() {
             self.refuse_row_type_use(&rel)?;
         }
         let oid = match &col.default {
