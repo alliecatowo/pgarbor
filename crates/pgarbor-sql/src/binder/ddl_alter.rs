@@ -1235,6 +1235,27 @@ fn cmd_rename_column(
     Ok(())
 }
 
+/// Whether a column of type `ty` would hold rows of the composite type `rowtype`: directly, through an array, a domain
+/// or an attribute of a composite (PG `CheckAttributeType`).
+fn holds_rows_of(env: &CatalogEnv, ty: Oid, rowtype: Oid, depth: usize) -> bool {
+    if ty == rowtype {
+        return true;
+    }
+    if depth > 64 {
+        return false;
+    }
+    let Some(info) = TypeEnv::type_info(env, ty) else { return false };
+    let next = depth + 1;
+    match info.typtype {
+        b'd' => holds_rows_of(env, info.basetype, rowtype, next),
+        b'c' => env
+            .snapshot()
+            .relation(info.relid)
+            .is_some_and(|r| r.visible_columns().any(|c| holds_rows_of(env, c.type_id.oid, rowtype, next))),
+        _ => info.is_array() && holds_rows_of(env, info.elem, rowtype, next),
+    }
+}
+
 /// `ALTER COLUMN x TYPE t [USING e]` (module docs). Returns the new column type.
 fn cmd_alter_column_type(
     b: &mut Binder,
@@ -1253,6 +1274,17 @@ fn cmd_alter_column_type(
             SqlState::INVALID_TABLE_DEFINITION,
             format!("column \"{col}\" has pseudo-type {}", b.type_name(rt.id)),
         ));
+    }
+    // PG checks this before the USING expression or the cast is looked at.
+    let snap = b.env.snapshot().clone();
+    if let Some(rowtype) = snap.relation(ev.oid).map(|r| r.rowtype).filter(|t| *t != 0) {
+        if holds_rows_of(b.env, rt.id.oid, rowtype, 0) {
+            let name = b.type_name(TypeId::of(rowtype));
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("composite type {name} cannot be made a member of itself"),
+            ));
+        }
     }
     let new_ty = rt.id;
     // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).
