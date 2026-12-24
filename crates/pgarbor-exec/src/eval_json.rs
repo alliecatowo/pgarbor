@@ -1,5 +1,6 @@
 //! SQL/JSON query functions, `JSON_TABLE`, `IS JSON` and the constructors (PG `ExecEvalJsonExpr`,
 //! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
+use crate::json_casts::{self, JsonArgs};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{
     BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
@@ -68,6 +69,9 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
                         // Any other type passes as its `to_jsonb` value (PG `transformJsonPassingArgs` gives
                         // such an argument FORMAT JSON), so an array or a point is a JSON value too.
                         None => {
+                            let args = std::slice::from_ref(other);
+                            let converted = json_casts::convert_args(ex.cx, JsonArgs::Values, args, &[e.ty])?;
+                            let other = converted.first().unwrap_or(other);
                             let json = with_func_ctx(&*ex.cx, &[], e.ty, |f| {
                                 pgarbor_types::json::build::datum_to_jsonb(other, e.ty, f)
                             })?;
@@ -553,6 +557,17 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     for a in &e.args {
         args.push(eval(ex, a, row)?);
         types.push(a.ty);
+    }
+    // The constructors and JSON_SCALAR build JSON from arbitrary values.
+    let layout = match e.kind {
+        JsonCtorKind::Object => Some(JsonArgs::Pairs),
+        JsonCtorKind::Array | JsonCtorKind::Scalar | JsonCtorKind::Format { .. } => Some(JsonArgs::Values),
+        _ => None,
+    };
+    if let Some(layout) = layout {
+        if let std::borrow::Cow::Owned(converted) = json_casts::convert_args(ex.cx, layout, &args, &types)? {
+            args = converted;
+        }
     }
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}

@@ -38,6 +38,7 @@ mod triggers;
 mod tsvector_trigger;
 pub mod build;
 mod hash_join_space;
+mod json_casts;
 mod gist_order;
 mod hash_memory;
 mod heap_space;

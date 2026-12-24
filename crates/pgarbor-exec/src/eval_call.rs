@@ -196,6 +196,11 @@ fn invoke_collated(
             ));
         }
     }
+    let converted = match crate::json_casts::builder(proc.name) {
+        Some(layout) => crate::json_casts::convert_args(ex.cx, layout, args, arg_types)?,
+        None => std::borrow::Cow::Borrowed(args),
+    };
+    let args = &*converted;
     let out = with_collated_ctx(&*ex.cx, collation, arg_types, result_type, |ctx| handle.call(args, ctx))?;
     if is_populate_record(proc.name) {
         check_populated_record(ex, result_type, &out)?;
