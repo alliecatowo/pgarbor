@@ -1118,9 +1118,11 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
 pub(crate) fn decide_null_tests(st: &PlannerState, tables: &[(u32, pgarbor_common::Oid)], quals: &mut Vec<BoundExpr>) {
     let never_null = |e: &BoundExpr| match &e.kind {
         ExprKind::Column(c) if c.levels_up == 0 => tables.iter().any(|&(rt, oid)| {
+            let snap = st.ctx.env.snapshot();
             c.rt_index == rt
-                && st.ctx.env.snapshot().relation(oid).is_some_and(|rel| {
-                    c.attnum < 0 || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null)
+                && snap.relation(oid).is_some_and(|rel| {
+                    c.attnum < 0
+                        || rel.columns.iter().any(|k| k.attnum == c.attnum && k.not_null && snap.not_null_proven(oid, k.attnum))
                 })
         }),
         _ => false,

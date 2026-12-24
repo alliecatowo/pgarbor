@@ -122,8 +122,11 @@ impl Problem {
                     }
                     quals.retain(|q| !own.policies.iter().any(|p| p.qual == *q));
                     if let ScanSource::Table { table, .. } = &own.source {
-                        let columns = st.ctx.env.snapshot().relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
-                        self.classes.not_null.extend(columns.iter().filter(|c| c.not_null).map(|c| (id, c.attnum)));
+                        let snap = st.ctx.env.snapshot();
+                        let columns = snap.relation(table.oid).map(|r| r.columns.as_slice()).unwrap_or_default();
+                        self.classes.not_null.extend(
+                            columns.iter().filter(|c| c.not_null && snap.not_null_proven(table.oid, c.attnum)).map(|c| (id, c.attnum)),
+                        );
                     }
                 }
                 let entry = Entry {
