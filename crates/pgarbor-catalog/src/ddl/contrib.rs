@@ -606,9 +606,14 @@ impl<'a> CatalogTxn<'a> {
         };
         // Objects in a temporary schema could be replaced by anyone who later gets that schema (18.7
         // `extension_search_path_element_check`, CVE-2026-6467).
-        if let Some(n) = env.snapshot().namespace(namespace) {
-            if n.name == "$user" || n.name == "pg_temp" || n.name.starts_with("pg_temp_") || n.name.starts_with("pg_toast_temp_") {
-                let message = format!("unacceptable extension schema name \"{}\"", n.name);
+        // The session's temporary schema has a name before it has a row: it is made for the first temporary object.
+        let schema = match env.snapshot().namespace(namespace) {
+            Some(n) => Some(n.name.clone()),
+            None => env.path().temp_namespace.filter(|t| *t == namespace).map(crate::search_path::temp_namespace_name),
+        };
+        if let Some(n) = schema {
+            if n == "$user" || n == "pg_temp" || n.starts_with("pg_temp_") || n.starts_with("pg_toast_temp_") {
+                let message = format!("unacceptable extension schema name \"{n}\"");
                 return Err(PgError::new(SqlState(*b"42939"), message));
             }
         }
