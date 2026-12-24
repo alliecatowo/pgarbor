@@ -663,8 +663,19 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         },
         other => other,
     };
-    let mut explain_options = match options {
-        Some(list) => parse_explain_options(b, list)?,
+    // PG `ExplainQuery` checks the option list when the statement runs, after the statement was analyzed
+    // (`transformExplainStmt`). A bad list is therefore kept and raised by the executor, once the body binds.
+    let (mut explain_options, option_error) = match options {
+        Some(list) => match parse_explain_options(b, list) {
+            Ok(o) => (o, None),
+            Err(e) => {
+                // The body still binds as GENERIC_PLAN says (its `$n` stay unbound).
+                let generic = list.iter().rev().find(|o| o.name.value.eq_ignore_ascii_case("generic_plan"));
+                let generic = generic.is_some_and(|o| matches!(option_bool("generic_plan", o.arg.as_ref()), Ok(true)));
+                let o = ExplainOptions { unbound_param: generic.then_some((0, None)), ..ExplainOptions::default() };
+                (o, Some(e))
+            }
+        },
         None => {
             // Legacy `EXPLAIN [ANALYZE] [VERBOSE] stmt`: the same defaults as the option list.
             let mut o = ExplainOptions::default();
@@ -673,7 +684,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o.timing = o.analyze;
             o.buffers = o.analyze;
             o.summary = o.analyze;
-            o
+            (o, None)
         }
     };
     let bound = if matches!(inner, Statement::Execute { .. }) {
@@ -708,7 +719,11 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         explain_options.unbound_param = b.first_param_ref;
     }
     explain_options.cursor = b.explained_cursor;
-    Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
+    Ok(BoundStatement::Explain(Box::new(BoundExplain {
+        options: explain_options,
+        statement: Box::new(bound),
+        option_error,
+    })))
 }
 
 // ---------------------------------------------------------------------------------------------

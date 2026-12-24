@@ -537,6 +537,7 @@ impl Session {
                     let explain_stmt = BoundStatement::Explain(Box::new(BoundExplain {
                         options: explain.options.clone(),
                         statement: Box::new(inner),
+                        option_error: explain.option_error.clone(),
                     }));
                     Some((explain_stmt, vals, ptypes, generic))
                 }
