@@ -56,6 +56,7 @@ use crate::oids;
 use crate::text::collate::{nondeterministic, refuse_nondeterministic, TextOrder};
 use crate::text::encoding::{server_bytes, server_length, server_text, unicode_to_server, UTF8};
 use crate::text::io::{bpchar_trimmed, truncate_name};
+use super::size_limit::MAX_ALLOC_SIZE;
 use pgarbor_common::{PgError, Result, SqlState};
 
 /// `ERRCODE_SUBSTRING_ERROR` (class 22, `negative substring length not allowed`).
