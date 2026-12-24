@@ -324,6 +324,8 @@ impl Planning<'_> {
 
         let input = crate::upper::paths(st, &self.a.input, goal.ordered(first_keys.clone(), true))?;
         self.input_rows = input.cheapest()?.rows.max(1.0);
+        // A key the input's conditions make constant, or equal to one before it, needs no sorting.
+        let first_keys = input.equal.needed(&first_keys);
         for set in self.a.grouping_sets.iter().flatten() {
             let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| self.a.group_exprs.get(i).cloned()).collect();
             let groups =
