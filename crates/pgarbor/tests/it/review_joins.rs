@@ -68,3 +68,21 @@ fn a_table_named_twice_is_refused_across_parenthesized_joins() {
         refused(&["t1", "t2", "t3"], &[(from, "42712", &message)]);
     }
 }
+
+#[test]
+fn an_aliased_join_in_a_second_pair_of_parentheses_is_a_syntax_error() {
+    let message = "syntax error at or near \")\"";
+    refused(
+        &["t1", "t2", "t3"],
+        &[
+            ("((t1 JOIN t2 USING (a)) AS j)", "42601", message),
+            ("(((t1 JOIN t2 USING (a)) j))", "42601", message),
+            ("(t1 CROSS JOIN ((t2 JOIN t3 USING (a)) AS j))", "42601", message),
+        ],
+    );
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t1 (a int); CREATE TABLE t2 (a int)");
+    execute(&mut s, "SELECT * FROM ((t1 JOIN t2 USING (a)))");
+    execute(&mut s, "SELECT * FROM ((t1 JOIN t2 USING (a)) AS j CROSS JOIN t1)");
+}

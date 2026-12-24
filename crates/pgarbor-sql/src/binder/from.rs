@@ -230,6 +230,12 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
+            // PG's grammar: parentheses hold a joined table, and an aliased one is no longer that.
+            if table_with_joins.joins.is_empty()
+                && matches!(table_with_joins.relation, TableFactor::NestedJoin { alias: Some(_), .. })
+            {
+                return Err(diag::syntax_error_near(")", None));
+            }
             let base = b.scope()?.namespace.len();
             let outer = b.scope()?.alias_floor;
             if alias.is_some() {
