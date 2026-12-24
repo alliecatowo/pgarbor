@@ -1,4 +1,5 @@
 //! What a statement counts for the cumulative statistics (`pgarbor_common::relstats`).
+use crate::tabledesc::TableDesc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +28,31 @@ pub(crate) fn reads(ex: &mut Executor, rel: Oid) -> Option<Arc<ScanCounter>> {
 pub(crate) fn add(counter: &Option<Arc<ScanCounter>>, of: fn(&ScanCounter) -> &AtomicI64) {
     if let Some(counter) = counter {
         of(counter).fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// What the thread had of pages before some work on a relation.
+pub(crate) struct PageMark((u64, u64));
+
+pub(crate) fn mark_pages() -> PageMark {
+    PageMark(pgarbor_common::iocounts::pages())
+}
+
+impl PageMark {
+    /// Count the pages asked for since as those of the relation `counter` counts for.
+    pub(crate) fn count(self, counter: &Option<Arc<ScanCounter>>, td: Option<&TableDesc>) {
+        let (hits, reads) = pgarbor_common::iocounts::pages();
+        let hit = hits.saturating_sub(self.0 .0);
+        let read = reads.saturating_sub(self.0 .1);
+        let fetched = hit + read;
+        // The pages of a temporary table are local buffers. The schema names that start so are reserved.
+        if fetched > 0 && td.is_some_and(|td| td.schema.starts_with("pg_temp_")) {
+            pgarbor_common::iocounts::made_local(hit, read);
+        }
+        if let Some(counter) = counter.as_ref().filter(|_| fetched > 0) {
+            counter.blocks_fetched.fetch_add(fetched as i64, Ordering::Relaxed);
+            counter.blocks_hit.fetch_add(hit as i64, Ordering::Relaxed);
+        }
     }
 }
 

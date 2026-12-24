@@ -9,6 +9,10 @@ use super::CatalogCallCtx;
 pub(super) const NAMES: &[&str] = &[
     "pg_stat_get_numscans",
     "pg_stat_get_lastscan",
+    "pg_stat_get_blocks_fetched",
+    "pg_stat_get_blocks_hit",
+    "pg_stat_get_xact_blocks_fetched",
+    "pg_stat_get_xact_blocks_hit",
     "pg_stat_get_tuples_returned",
     "pg_stat_get_tuples_fetched",
     "pg_stat_get_tuples_inserted",
@@ -84,6 +88,8 @@ fn relation_value(name: &str, s: &RelStats) -> Option<Datum> {
     Some(Datum::Int8(match name {
         "numscans" => s.numscans,
         "tuples_returned" => s.tuples_returned,
+        "blocks_fetched" => s.blocks_fetched,
+        "blocks_hit" => s.blocks_hit,
         "tuples_fetched" => s.tuples_fetched,
         "tuples_inserted" => s.tuples_inserted,
         "tuples_updated" => s.tuples_updated,
@@ -193,7 +199,10 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
                     Some(value)
                 } else {
                     let [numscans, returned, fetched, inserted, updated, deleted, hot, newpage] = stats.xact_relation(oid);
+                    let [blocks_fetched, blocks_hit] = stats.xact_blocks(oid);
                     let counts = RelStats {
+                        blocks_fetched,
+                        blocks_hit,
                         numscans,
                         tuples_returned: returned,
                         tuples_fetched: fetched,

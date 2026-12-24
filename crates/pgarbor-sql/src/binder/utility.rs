@@ -567,11 +567,7 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
             "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together",
         ));
     }
-    // Accepted by PostgreSQL but without an effect PGArbor can report yet: turning them on is an
-    // explicit 0A000 rather than a silent no-op.
-    if memory {
-        return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
-    }
+    o.memory = memory;
     // Marker read (and cleared) by `bind_explain`.
     o.unbound_param = generic_plan.then_some((0, None));
     Ok(o)

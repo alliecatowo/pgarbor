@@ -442,6 +442,7 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
+            let pages = crate::stat_counts::mark_pages();
             let item = match &mut self.found {
                 Some(found) => match found.pop_front() {
                     Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
@@ -452,6 +453,7 @@ impl RowSource for SeqScanSource {
                 },
                 None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
             };
+            pages.count(&self.reads, Some(&self.td));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
@@ -617,6 +619,8 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
 struct IndexScanSource {
     /// Where the index entries read and the rows fetched through them are counted.
     reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
+    /// Where the pages of the table are counted, apart from those of the index.
+    table_reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// The entries read so far, when the scan also goes backwards.
     trail: Option<Trail<Entry>>,
     /// Row id of the row returned last.
@@ -686,6 +690,7 @@ impl IndexScanSource {
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
         self.reads = crate::stat_counts::reads(ex, self.index_oid);
+        self.table_reads = crate::stat_counts::reads(ex, self.td.oid);
         crate::stat_counts::add(&self.reads, |c| &c.scans);
         self.buf.clear();
         let td = Rc::clone(&self.td);
@@ -804,7 +809,9 @@ impl IndexScanSource {
             if self.backward {
                 // Collect the whole interval (entries only), then consume it from the end.
                 loop {
+                    let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex)?;
+                    pages.count(&self.reads, Some(&self.td));
                     let short = batch.len() < SCAN_BATCH;
                     if let Some(last) = batch.last() {
                         self.after = Some(last.0.clone());
@@ -817,7 +824,9 @@ impl IndexScanSource {
                 self.cur_done = true;
                 ascending_postings(self.buf.make_contiguous());
             } else {
-                let batch = self.fetch_batch(ex)?;
+                let pages = crate::stat_counts::mark_pages();
+                    let batch = self.fetch_batch(ex)?;
+                    pages.count(&self.reads, Some(&self.td));
                 self.cur_done = batch.len() < SCAN_BATCH;
                 if let Some(last) = batch.last() {
                     self.after = Some(last.0.clone());
@@ -875,9 +884,18 @@ impl IndexScanSource {
         }
         let made = self.row_of_entry(ex, key, value)?;
         let unread = made.is_some();
+        let pages = crate::stat_counts::mark_pages();
+        let found = match made {
+            Some(_) => None,
+            None => {
+                let found = rowstore::get_row_for_query(ex, &self.td, rowid)?;
+                pages.count(&self.table_reads, Some(&self.td));
+                found
+            }
+        };
         let row = match made {
             Some(row) => row,
-            None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+            None => match found {
                 Some((version, mut row)) => {
                     if self.with_rowid {
                         row.push(tid::from_rowid(rowid)?);
@@ -1155,6 +1173,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .collect();
     Ok(IndexScanSource {
         reads: None,
+        table_reads: None,
         trail: None,
         last: None,
         relid: n.table.oid,

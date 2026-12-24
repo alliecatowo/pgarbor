@@ -224,7 +224,7 @@ EXTERNAL = [
     r'^pg_sleep$', r'^pg_notify$', r'^pg_advisory', r'^pg_try_advisory', r'^pg_cancel_backend$',
     r'^pg_terminate_backend$', r'^pg_is_in_recovery$', r'^pg_trigger_depth$', r'^pg_listening_channels$', r'^pg_notification_queue_usage$',
     r'^pg_sequence_last_value$', r'^pg_sequence_parameters$', r'^pg_cursor$', r'^pg_prepared_statement$',
-    r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$', r'^pg_relation_filepath$',
+    r'^pg_stat_get_(xact_)?blocks_(fetched|hit)$', r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$', r'^pg_relation_filepath$',
     r'^pg_relation_is_updatable$', r'^pg_relation_is_publishable$', r'^pg_column_is_updatable$',r'^pg_partition_', r'^pg_describe_object$',
     r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_database_collation_actual_version$', r'^pg_index_column_has_property$',
     r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_indexam_progress_phasename$', r'^pg_get_keywords$', r'^pg_timezone_',
