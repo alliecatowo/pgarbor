@@ -189,3 +189,53 @@ fn ordered_joins_of_partitions_are_merged() {
     let found = rows(&mut s, query);
     assert_eq!(found, [0, 1, 2].map(|n| vec![Datum::Int8(n), Datum::Int8(n)]).to_vec());
 }
+
+/// The column that `FULL JOIN ... USING` makes stays a partition key in the next join. The plan and the rows are
+/// PostgreSQL 18.6's.
+#[test]
+fn full_joins_using_the_key_are_joined_by_pairs() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE a (k int, v int) PARTITION BY RANGE (k);
+        CREATE TABLE a1 PARTITION OF a FOR VALUES FROM (0) TO (10);
+        CREATE TABLE a2 PARTITION OF a FOR VALUES FROM (10) TO (20);
+        INSERT INTO a SELECT g, g FROM generate_series(0,19,2) g;
+        CREATE TABLE b (k int, v int) PARTITION BY RANGE (k);
+        CREATE TABLE b1 PARTITION OF b FOR VALUES FROM (0) TO (10);
+        CREATE TABLE b2 PARTITION OF b FOR VALUES FROM (10) TO (20);
+        INSERT INTO b SELECT g, g FROM generate_series(0,19,3) g;
+        CREATE TABLE c (k int, v int) PARTITION BY RANGE (k);
+        CREATE TABLE c1 PARTITION OF c FOR VALUES FROM (0) TO (10);
+        CREATE TABLE c2 PARTITION OF c FOR VALUES FROM (10) TO (20);
+        INSERT INTO c SELECT g, g FROM generate_series(0,19,5) g;
+        ANALYZE;
+        SET enable_partitionwise_join = on;
+        SET max_parallel_workers_per_gather = 0");
+    let from = "FROM a FULL JOIN b USING (k) FULL JOIN c USING (k)";
+    let plan: Vec<Datum> =
+        rows(&mut s, &format!("EXPLAIN (COSTS OFF) SELECT k, a.v, b.v, c.v {from}")).into_iter().flatten().collect();
+    let want = [
+        "Append",
+        "  ->  Hash Full Join",
+        "        Hash Cond: (COALESCE(a_1.k, b_1.k) = c_1.k)",
+        "        ->  Hash Full Join",
+        "              Hash Cond: (a_1.k = b_1.k)",
+        "              ->  Seq Scan on a1 a_1",
+        "              ->  Hash",
+        "                    ->  Seq Scan on b1 b_1",
+        "        ->  Hash",
+        "              ->  Seq Scan on c1 c_1",
+        "  ->  Hash Full Join",
+        "        Hash Cond: (COALESCE(a_2.k, b_2.k) = c_2.k)",
+        "        ->  Hash Full Join",
+        "              Hash Cond: (a_2.k = b_2.k)",
+        "              ->  Seq Scan on a2 a_2",
+        "              ->  Hash",
+        "                    ->  Seq Scan on b2 b_2",
+        "        ->  Hash",
+        "              ->  Seq Scan on c2 c_2",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    let found = rows(&mut s, &format!("SELECT count(*), sum(k), sum(a.v), sum(b.v), sum(c.v) {from}"));
+    assert_eq!(found, vec![[14, 122, 90, 63, 30].map(Datum::Int8).to_vec()]);
+}
