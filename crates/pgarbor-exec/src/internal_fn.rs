@@ -178,6 +178,9 @@ pub(crate) fn call_extension(
         let value = unaccent(cx, f, args)?;
         return Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) });
     }
+    if f.body.starts_with("dblink_") {
+        return crate::fdw::dblink::call(cx, &f.body, args);
+    }
     let changes: RefCell<Vec<(String, String)>> = RefCell::default();
     let output = with_collation(&cx.se.env, collation, |env| contrib::call(&contrib::Session {
         env,
