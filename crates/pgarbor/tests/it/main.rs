@@ -281,3 +281,6 @@ mod review_parity_repairs;
 mod publication_rights;
 mod sql_form_reading;
 mod volatile_beside_sets;
+mod view_security_estimates;
+mod composite_constant_row;
+mod subplan_materialize;

@@ -22,7 +22,10 @@ use crate::planner::CTID_ATTNUM;
 use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
+mod access;
 mod extended;
+
+pub use access::StatReader;
 
 /// Pages assumed for a table without statistics.
 const DEFAULT_PAGES: f64 = 10.0;
@@ -48,11 +51,15 @@ pub(crate) struct RelEstimate<'a> {
     entries: Option<f64>,
     stats: Option<&'a RelationStats>,
     extended: extended::Extended<'a>,
+    /// The scans of the plan's tables, for who may see their statistics.
+    readers: Vec<StatReader>,
 }
 
 /// `column OP value`, or the same condition written the other way round.
 struct ColumnTest<'e> {
     attnum: i16,
+    /// The function of the operator.
+    proc: Oid,
     op: &'e str,
     value: &'e BoundExpr,
 }
@@ -112,7 +119,7 @@ impl<'a> RelEstimate<'a> {
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
         let extended = extended::Extended::load(st.ctx, table, stats, false);
-        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), readers: st.stat_readers.clone(), table, pages, tuples, visible, entries, stats }))
     }
 
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
@@ -125,7 +132,7 @@ impl<'a> RelEstimate<'a> {
         let stats = env.snapshot().relation_stats(table).map(|s| &**s)?;
         let params = st.ctx.param_values.as_deref();
         let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
-        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
+        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
@@ -422,15 +429,30 @@ impl<'a> RelEstimate<'a> {
     }
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
-        match column_test(e) {
-            Some(t) if t.op == "=" => self.equal(t.attnum, self.value(t.value)),
-            Some(t) if t.op == "<>" => {
+        let Some(t) = column_test(self.env, e) else {
+            // PG `restriction_selectivity`: a user's operator without an estimator selects half of the rows.
+            return match &e.kind {
+                ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 && access::estimated_as(self.env, &o.op).is_none() => 0.5,
+                _ => cost::sel_of(e),
+            };
+        };
+        let open = self.may_call(t.attnum, t.proc);
+        match t.op {
+            "=" if open => self.equal(t.attnum, self.value(t.value)),
+            "=" => 1.0 / self.distinct(t.attnum),
+            "<>" => {
                 let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                1.0 - self.equal(t.attnum, self.value(t.value)) - nulls
+                let equal = if open { self.equal(t.attnum, self.value(t.value)) } else { 1.0 / self.distinct(t.attnum) };
+                1.0 - equal - nulls
             }
-            Some(t) => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
-            None => cost::sel_of(e),
+            _ if open => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
+            _ => DEFAULT_INEQ_SEL,
         }
+    }
+
+    /// Whether `proc` may be shown values from the statistics of `attnum`.
+    fn may_call(&self, attnum: i16, proc: Oid) -> bool {
+        crate::qual_order::function_leakproof(self.env, proc) || access::readable(self.env, &self.readers, self.table, attnum)
     }
 
     /// The value of a constant or of a parameter known at planning time.
@@ -569,7 +591,7 @@ impl<'a> RelEstimate<'a> {
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
     pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
-        self.inequality(&ColumnTest { attnum, op, value })
+        self.inequality(&ColumnTest { attnum, proc: 0, op, value })
     }
 
     fn against(&self, attnum: i16, op: &str, value: &Datum) -> Option<f64> {
@@ -638,8 +660,8 @@ impl<'a> RelEstimate<'a> {
 
     /// One end of a range on a column: `(column, is lower end, selectivity, from statistics)`.
     fn range_end(&self, e: &BoundExpr) -> Option<(i16, bool, f64, bool)> {
-        let t = column_test(e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
-        let sel = self.inequality(&t);
+        let t = column_test(self.env, e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
+        let sel = if self.may_call(t.attnum, t.proc) { self.inequality(&t) } else { None };
         Some((t.attnum, t.op.starts_with('>'), sel.unwrap_or(DEFAULT_INEQ_SEL), sel.is_some()))
     }
 }
@@ -661,10 +683,11 @@ fn flatten<'e>(quals: &'e [BoundExpr], out: &mut Vec<&'e BoundExpr>) {
     }
 }
 
-fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
+fn column_test<'e>(env: &CatalogEnv, e: &'e BoundExpr) -> Option<ColumnTest<'e>> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let op = comparison_name(&o.op.name);
+    let op = comparison_name(access::estimated_as(env, &o.op)?);
+    let proc = o.op.proc;
     let flipped = match op {
         "=" | "<>" => op,
         "<" => ">",
@@ -678,8 +701,8 @@ fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
         _ => None,
     };
     match (column(l), column(r)) {
-        (Some(attnum), None) => Some(ColumnTest { attnum, op, value: r }),
-        (None, Some(attnum)) => Some(ColumnTest { attnum, op: flipped, value: l }),
+        (Some(attnum), None) => Some(ColumnTest { attnum, proc, op, value: r }),
+        (None, Some(attnum)) => Some(ColumnTest { attnum, proc, op: flipped, value: l }),
         _ => None,
     }
 }

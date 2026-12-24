@@ -91,6 +91,17 @@ impl<'a> Extended<'a> {
     pub fn load(plan: &PlanContext<'_>, table: Oid, stats: Option<&'a RelationStats>, inherited: bool) -> Extended<'a> {
         let mut out = Extended::default();
         let Some(stats) = stats else { return out };
+        // The statistics of an index expression (PG `examine_variable` looks at the indexes first).
+        for idx in plan.env.snapshot().indexes_of(table).into_iter().filter(|i| !inherited && i.predicate.is_none()) {
+            let Some(counted) = stats.index(idx.oid) else { continue };
+            for (at, key) in idx.keys.iter().enumerate() {
+                let Some(bound) = key.expr.as_ref().and_then(|stored| bind(plan, stored, table)) else { continue };
+                let found = counted.columns.iter().find(|c| usize::try_from(c.attnum).is_ok_and(|n| n == at + 1));
+                if found.is_some() && !out.exprs.iter().any(|(e, _)| *e == bound) {
+                    out.exprs.push((bound, found));
+                }
+            }
+        }
         for data in stats.extended.iter().filter(|e| e.inherited == inherited) {
             let Some(object) = plan.env.snapshot().statistic_ext(data.statistic) else { continue };
             let mut dims = object.keys.clone();
@@ -193,7 +204,7 @@ impl RelEstimate<'_> {
                 _ => false,
             },
             ExprKind::Column(_) => e.ty == TypeId::BOOL && column_of(e).map(|a| add(out, a)).is_some(),
-            _ => match column_test(e) {
+            _ => match column_test(self.env, e) {
                 Some(t) if self.value(t.value).is_some() => {
                     add(out, t.attnum);
                     true
@@ -251,7 +262,7 @@ impl RelEstimate<'_> {
                 }
             }
             ExprKind::Column(_) => column_of(e).and_then(at).is_some_and(|v| *v == Datum::Bool(true)),
-            _ => match column_test(e) {
+            _ => match column_test(self.env, e) {
                 Some(t) => match (at(t.attnum), self.value(t.value)) {
                     (Some(v), Some(value)) => self.holds(strip_relabel(t.value).ty, v, t.op, value),
                     _ => false,
@@ -361,7 +372,7 @@ impl RelEstimate<'_> {
             },
             ExprKind::Column(_) => column_of(e).filter(|_| e.ty == TypeId::BOOL),
             ExprKind::ScalarArrayOp(s) => column_of(&s.left).filter(|_| s.use_or && s.op.name == "=" && self.array(&s.right).is_some()),
-            _ => column_test(e).filter(|t| t.op == "=" && known(t.value)).map(|t| t.attnum),
+            _ => column_test(self.env, e).filter(|t| t.op == "=" && known(t.value)).map(|t| t.attnum),
         }
     }
 

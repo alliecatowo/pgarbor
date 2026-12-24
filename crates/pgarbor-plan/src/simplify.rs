@@ -412,12 +412,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;
             Ok(Some(Datum::Array(Box::new(arr))))
         }
-        ExprKind::Row(r) => {
-            if e.ty.oid != TypeId::RECORD.oid {
-                return Ok(None);
-            }
-            Ok(const_values(&r.args).map(Datum::Record))
-        }
+        ExprKind::Row(r) => Ok(const_values(&r.args).map(Datum::Record)),
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
             None => Ok(None),
             Some(Datum::Null) => Ok(Some(Datum::Null)),
