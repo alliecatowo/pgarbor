@@ -22,7 +22,7 @@ fn function_cost(env: &CatalogEnv, proc: Oid) -> f64 {
     }
 }
 
-fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
+pub(crate) fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
     match env.snapshot().function(proc) {
         Some(f) if builtin_proc(proc).is_none() => f.leakproof,
         _ => builtin_leakproof(proc),
