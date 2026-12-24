@@ -913,6 +913,7 @@ mod tests {
             type_len: 4,
             table_oid: 0,
             column_attnum: 0,
+            record_shape: -1,
         }
     }
 

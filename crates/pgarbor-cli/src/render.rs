@@ -44,7 +44,7 @@ pub fn rows_to_table(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datu
         if row.len() != columns.len() { return Err(CliError::internal("row column count does not match result description")); }
         let mut rendered = Vec::with_capacity(row.len());
         for (col, value) in columns.iter().zip(row) {
-            let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+            let encoded = session.encode_value(col.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
             rendered.push(encoded.map(|v| String::from_utf8_lossy(&v).into_owned()));
         }
         table.rows.push(rendered);
@@ -289,7 +289,7 @@ fn rows_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum>]) -> 
 /// One datum as JSON (module docs). `type_oid` is the column's type oid.
 pub fn datum_to_json(session: &Session, col: &ColumnInfo, value: &Datum) -> Result<serde_json::Value, CliError> {
     if matches!(value, Datum::Null) { return Ok(serde_json::Value::Null); }
-    let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+    let encoded = session.encode_value(col.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
     let text = String::from_utf8_lossy(encoded.as_deref().unwrap_or_default()).into_owned();
     Ok(json_for_text(col.type_oid, &text))
 }

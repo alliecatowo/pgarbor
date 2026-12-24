@@ -111,7 +111,7 @@ impl VarHook {
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
         let params: Vec<_> =
-            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].outer_value()))).collect();
         let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
@@ -180,7 +180,7 @@ impl VarHook {
             match &r {
                 VarRef::Var(i) => {
                     let v = &vars[*i];
-                    (v.value.clone(), v.ty)
+                    (v.outer_value(), v.ty)
                 }
                 // A field that kept its literal unknown (`r := row('a')`) is read as text.
                 VarRef::Field(i, f) => match field_of(&vars[*i], f)? {
@@ -315,7 +315,7 @@ impl Interp {
         let mut v = Vec::with_capacity(self.param_slots.len());
         for &i in &self.param_slots {
             t.push(vars[i].ty);
-            v.push(vars[i].value.clone());
+            v.push(vars[i].outer_value());
         }
         (t, v)
     }
@@ -547,7 +547,7 @@ impl Interp {
             types.push(TypeId::UNKNOWN);
         }
         let mut values = pvalues;
-        values.resize(types.len(), Datum::Null);
+        spi::pad_params(&bound.statement, &mut values, types.len());
         for (t, v) in hook.extra.borrow().iter() {
             types.push(*t);
             values.push(v.clone());
@@ -840,7 +840,7 @@ impl Interp {
                 let labelled = |e: PgError| if explain && e.position.is_none() { e } else { decorate(e) };
                 let ptypes = spi::merged_types(&types, &bound.param_types);
                 let mut vals = values.clone();
-                vals.resize(ptypes.len().max(vals.len()), Datum::Null);
+                spi::pad_params(&bound.statement, &mut vals, ptypes.len());
                 let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(labelled)?;
                 interp.announce_opening(cx, plan.as_ref());
                 let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
