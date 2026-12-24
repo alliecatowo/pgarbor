@@ -5,7 +5,7 @@ mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
 mod sorted_group_key_text;
-mod index_only_output;
+mod explain_gather_output;
 mod sqljson_domain_null;
 #[path = "../support/mod.rs"]
 mod support;
@@ -34,6 +34,7 @@ mod view_renamed_values;
 mod merge_insert_overriding;
 mod vacuum_full_toast_only;
 mod subscription_conninfo;
+mod index_only_output;
 mod subscription_stats_reset;
 mod indeterminate_collation_hashing;
 mod infinite_series_estimate;
