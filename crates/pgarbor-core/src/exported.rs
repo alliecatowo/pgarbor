@@ -66,6 +66,8 @@ impl Txn {
             snapshot,
             xids: self.xid_snapshot().seen_by_others(self.xid.map(|x| x.0)),
         };
+        // Storage changes are kept for it: an importer may read a relation this transaction never touched.
+        self.engine.storage_changes.keep_since(self.id, exported.snapshot.commit_seq);
         self.engine.exported.lock().insert(id.clone(), exported);
         Ok(id)
     }
@@ -78,7 +80,15 @@ impl Txn {
     /// Read what the transaction that exported `id` reads. The caller checked that nothing took a
     /// snapshot yet and that this transaction keeps one snapshot.
     pub fn import_snapshot(&mut self, id: &str) -> Result<()> {
-        let found = self.engine.exported.lock().get(id).cloned();
+        let found = {
+            let exported = self.engine.exported.lock();
+            let found = exported.get(id).cloned();
+            // While the exporter is still listed, and so keeps the changes this transaction has to know.
+            if let Some(found) = &found {
+                self.engine.storage_changes.keep_since(self.id, found.snapshot.commit_seq);
+            }
+            found
+        };
         let Some(found) = found.filter(|e| e.branch == self.branch && e.generation == self.generation) else {
             return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("snapshot \"{id}\" does not exist")));
         };

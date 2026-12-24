@@ -47,6 +47,13 @@ impl StorageChanges {
         self.inner().readers.insert(txn, taken);
     }
 
+    /// Transaction `txn` has to know the changes after `taken` until it ends.
+    pub(crate) fn keep_since(&self, txn: TxnId, taken: CommitSeq) {
+        let mut inner = self.inner();
+        let kept = inner.readers.entry(txn).or_insert(taken);
+        *kept = (*kept).min(taken);
+    }
+
     pub(crate) fn remove_reader(&self, txn: TxnId) {
         let mut inner = self.inner();
         if inner.readers.remove(&txn).is_none() {

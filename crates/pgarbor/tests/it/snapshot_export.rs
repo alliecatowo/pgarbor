@@ -112,3 +112,21 @@ fn a_wait_for_a_safe_snapshot_names_its_blockers() {
         assert_eq!(rows(&mut watcher, &blocked), [[Datum::Bool(false), Datum::Bool(false)]]);
     });
 }
+
+#[test]
+fn a_truncate_after_the_exporter_ended_empties_the_table_for_the_importer() {
+    let db = Database::in_memory().expect("create");
+    let (mut a, mut b, mut c) = (session(&db, "main"), session(&db, "main"), session(&db, "main"));
+    execute(&mut a, "CREATE TABLE t (a bigint)");
+    for level in ["REPEATABLE READ", "READ COMMITTED"] {
+        execute(&mut a, "INSERT INTO t VALUES (1)");
+        execute(&mut a, &format!("BEGIN ISOLATION LEVEL {level}"));
+        let id = export(&mut a);
+        execute(&mut b, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+        execute(&mut b, &format!("SET TRANSACTION SNAPSHOT '{id}'"));
+        execute(&mut a, "COMMIT");
+        execute(&mut c, "TRUNCATE t");
+        assert_eq!(rows(&mut b, "SELECT count(*) FROM t"), [[Datum::Int8(0)]], "{level}");
+        execute(&mut b, "COMMIT");
+    }
+}
