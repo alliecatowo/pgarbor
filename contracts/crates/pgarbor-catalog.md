@@ -134,7 +134,7 @@ Classification of all 213 relations (checked by `gen/classify_vrel.py`):
 
 ## Error conventions
 
-All user-facing errors/notices are built by `crate::errors` with PG 18.6 wording verified against the
+All user-facing errors/notices are built by `crate::errors` with PG 18.7 wording verified against the
 oracle (SQLSTATE always; message text deterministic). Catalog corruption is `XX001`
 (`PgError::corruption`). NOTICEs are `PgError`s with severity Notice collected in `DdlOutcome::notices`.
 
