@@ -345,3 +345,5 @@ mod index_build_statistics;
 
 mod vacuum_cost_delay;
 mod view_only;
+mod statement_restart;
+mod autovacuum;

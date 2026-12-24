@@ -56,7 +56,7 @@ fn a_session_belongs_to_the_role_that_logged_in_not_to_its_name() {
     let mut new = login("carol");
     // A new role of the same name reads nothing of the old session and may not signal it.
     text(&mut new, "DO $$ DECLARE other int; BEGIN
-        SELECT pid INTO STRICT other FROM pg_stat_activity WHERE usename IS NULL;
+        SELECT pid INTO STRICT other FROM pg_stat_activity WHERE usename IS NULL AND datname IS NOT NULL;
         IF (SELECT pg_stat_get_backend_activity(n) FROM pg_stat_get_backend_idset() n
               WHERE pg_stat_get_backend_pid(n) = other) <> '<insufficient privilege>' THEN
             RAISE EXCEPTION 'the old session is readable';

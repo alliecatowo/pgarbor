@@ -75,6 +75,7 @@ const POLL: Duration = Duration::from_millis(100);
 #[derive(Debug, Default)]
 pub struct LockManager {
     pub(crate) table: Mutex<LockTable>,
+    pub(crate) yielding: crate::autovacuum::Yielding,
 }
 
 fn unix_ms() -> u64 {
@@ -431,7 +432,7 @@ impl LockManager {
     ) -> Result<AcquireResult> {
         let sid = session.id;
         let start = Instant::now();
-        let deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
+        let mut deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
         let lock_deadline = (limits.lock_timeout_ms > 0).then(|| start + Duration::from_millis(limits.lock_timeout_ms));
         let mut deadlock_checked = false;
         // (Only reached when the lock was not free.)
@@ -479,6 +480,11 @@ impl LockManager {
                 }
                 Step::Deadlock => {
                     drop(guard);
+                    // A worker in the way leaves first; a cycle through it is not this waiter's to break.
+                    if self.cancel_yielding(sid) {
+                        deadlock_at = Instant::now() + Duration::from_millis(limits.deadlock_timeout_ms);
+                        continue;
+                    }
                     deadlock_checked = true;
                     match self.deadlock_check(sid, tag, slot) {
                         Ok(DeadlockOutcome::Clear) => {}

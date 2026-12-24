@@ -39,6 +39,26 @@ pub struct RelStats {
     /// Microseconds spent in VACUUM and in ANALYZE.
     pub total_vacuum_us: i64,
     pub total_analyze_us: i64,
+    /// The same for what autovacuum did, which is counted apart.
+    pub last_autovacuum: Option<i64>,
+    pub last_autoanalyze: Option<i64>,
+    pub autovacuum_count: i64,
+    pub autoanalyze_count: i64,
+    pub total_autovacuum_us: i64,
+    pub total_autoanalyze_us: i64,
+}
+
+impl RelStats {
+    fn count_vacuum(&mut self, auto: bool, elapsed_us: i64) {
+        let (last, count, total) = if auto {
+            (&mut self.last_autovacuum, &mut self.autovacuum_count, &mut self.total_autovacuum_us)
+        } else {
+            (&mut self.last_vacuum, &mut self.vacuum_count, &mut self.total_vacuum_us)
+        };
+        *last = Some(now_us());
+        *count += 1;
+        *total += elapsed_us;
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,11 +83,40 @@ pub struct StatsStore {
     server: ServerStats,
     /// What transactions waiting for `COMMIT PREPARED` changed, by identifier.
     prepared: Mutex<HashMap<(StatScope, String), Prepared>>,
+    /// The backend ids of running autovacuum workers.
+    autovacuum: Mutex<HashSet<i32>>,
 }
 
 impl StatsStore {
     pub fn server(&self) -> &ServerStats {
         &self.server
+    }
+
+    /// What the backend `pid` vacuums and analyzes counts as autovacuum's while `on`.
+    pub fn set_autovacuum_backend(&self, pid: i32, on: bool) {
+        let mut pids = lock(&self.autovacuum);
+        if on {
+            pids.insert(pid);
+        } else {
+            pids.remove(&pid);
+        }
+    }
+
+    /// What is counted of a relation now.
+    pub fn relation(&self, scope: StatScope, rel: Oid) -> Option<RelStats> {
+        lock(&self.data).relations.get(&(scope, rel)).copied()
+    }
+
+    /// The relations with changes that no VACUUM or ANALYZE has taken in yet, by database.
+    pub fn changed_relations(&self) -> HashMap<StatScope, Vec<(Oid, RelStats)>> {
+        let data = lock(&self.data);
+        let mut changed: HashMap<StatScope, Vec<(Oid, RelStats)>> = HashMap::new();
+        for ((scope, rel), s) in &data.relations {
+            if s.mod_since_analyze > 0 || s.dead_tuples > 0 || s.ins_since_vacuum > 0 {
+                changed.entry(*scope).or_default().push((*rel, *s));
+            }
+        }
+        changed
     }
 }
 
@@ -184,6 +233,42 @@ struct Pending {
     seen_relations: HashMap<Oid, Option<RelStats>>,
     seen_functions: HashMap<Oid, Option<FunctionStats>>,
     snapshot: Option<(i64, Arc<Data>)>,
+    /// VACUUM and ANALYZE of an autovacuum worker, counted when its transaction has committed.
+    maintenance: Vec<(Oid, Maintenance)>,
+}
+
+/// What a finished VACUUM or ANALYZE counts.
+#[derive(Clone, Copy, Debug)]
+enum Maintenance {
+    Vacuum { live: i64, dead: i64, elapsed_us: i64 },
+    ToastVacuum { elapsed_us: i64 },
+    Analyze { live: i64, dead: i64, elapsed_us: i64 },
+}
+
+impl Maintenance {
+    fn apply(self, s: &mut RelStats, auto: bool) {
+        match self {
+            Maintenance::Vacuum { live, dead, elapsed_us } => {
+                (s.live_tuples, s.dead_tuples, s.ins_since_vacuum) = (live, dead, 0);
+                s.count_vacuum(auto, elapsed_us);
+            }
+            Maintenance::ToastVacuum { elapsed_us } => {
+                s.ins_since_vacuum = 0;
+                s.count_vacuum(auto, elapsed_us);
+            }
+            Maintenance::Analyze { live, dead, elapsed_us } => {
+                (s.live_tuples, s.dead_tuples, s.mod_since_analyze) = (live, dead, 0);
+                let (last, count, total) = if auto {
+                    (&mut s.last_autoanalyze, &mut s.autoanalyze_count, &mut s.total_autoanalyze_us)
+                } else {
+                    (&mut s.last_analyze, &mut s.analyze_count, &mut s.total_analyze_us)
+                };
+                *last = Some(now_us());
+                *count += 1;
+                *total += elapsed_us;
+            }
+        }
+    }
 }
 
 /// `stats_fetch_consistency`.
@@ -421,6 +506,11 @@ impl TxnStats {
             }
             s.ins_since_vacuum += inserted;
         }
+        for (rel, work) in pending.maintenance.into_iter().filter(|_| committed) {
+            if !data.gone.contains(&(self.scope, false, rel)) {
+                work.apply(data.relations.entry((self.scope, rel)).or_default(), true);
+            }
+        }
         for (oid, f) in pending.functions {
             if data.gone.contains(&(self.scope, true, oid)) {
                 continue;
@@ -459,47 +549,48 @@ impl TxnStats {
         });
     }
 
-    /// VACUUM of a relation that now holds `live` rows. Not transactional.
-    pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
-        if !self.counting() {
+    /// Pruning of a page freed the line pointers of `removed` dead versions (PG `heap_page_prune_opt`). Not
+    /// transactional.
+    pub fn pruned(&self, rel: Oid, removed: usize) {
+        if removed == 0 || !self.counting() {
             return;
         }
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.live_tuples = live;
-        s.dead_tuples = dead;
-        s.ins_since_vacuum = 0;
-        s.last_vacuum = Some(now_us());
-        s.vacuum_count += 1;
-        s.total_vacuum_us += elapsed_us;
+        if let Some(s) = lock(&self.store.data).relations.get_mut(&(self.scope, rel)) {
+            s.dead_tuples = (s.dead_tuples - i64::try_from(removed).unwrap_or(i64::MAX)).max(0);
+        }
+    }
+
+    /// VACUUM of a relation that now holds `live` rows. Not transactional.
+    pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        self.maintained(rel, Maintenance::Vacuum { live, dead, elapsed_us });
     }
 
     /// VACUUM of a TOAST relation, whose rows are not counted.
     pub fn vacuum_counted(&self, rel: Oid, elapsed_us: i64) {
-        if !self.counting() {
-            return;
-        }
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.ins_since_vacuum = 0;
-        s.last_vacuum = Some(now_us());
-        s.vacuum_count += 1;
-        s.total_vacuum_us += elapsed_us;
+        self.maintained(rel, Maintenance::ToastVacuum { elapsed_us });
     }
 
     /// ANALYZE of a relation with `live` rows. Not transactional.
     pub fn analyzed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
+        self.maintained(rel, Maintenance::Analyze { live, dead, elapsed_us });
+    }
+
+    /// A client's command counts at once. An autovacuum worker's counts wait for its commit: who sees
+    /// them sees the estimates it wrote (PostgreSQL writes those in place, before it reports), and a
+    /// commit that fails leaves the table to be done again.
+    fn maintained(&self, rel: Oid, work: Maintenance) {
         if !self.counting() {
             return;
         }
-        let mut data = lock(&self.store.data);
-        let s = data.relations.entry((self.scope, rel)).or_default();
-        s.live_tuples = live;
-        s.dead_tuples = dead;
-        s.mod_since_analyze = 0;
-        s.last_analyze = Some(now_us());
-        s.analyze_count += 1;
-        s.total_analyze_us += elapsed_us;
+        if self.by_autovacuum() {
+            lock(&self.pending).maintenance.push((rel, work));
+            return;
+        }
+        work.apply(lock(&self.store.data).relations.entry((self.scope, rel)).or_default(), false);
+    }
+
+    fn by_autovacuum(&self) -> bool {
+        lock(&self.store.autovacuum).contains(&self.backend.load(Ordering::Relaxed))
     }
 
     // ---- reading -------------------------------------------------------------------------------

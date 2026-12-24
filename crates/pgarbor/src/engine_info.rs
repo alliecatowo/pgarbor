@@ -257,7 +257,9 @@ impl EngineServices for SessionServices<'_> {
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
-        Ok(rows.into_iter().map(activity_from_diag).collect())
+        let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        rows.extend(crate::autovacuum::launcher_row(self.db)?);
+        Ok(rows)
     }
     fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
         let engine: &Engine = self.db.engine();
@@ -439,6 +441,9 @@ impl EngineServices for SessionServices<'_> {
     }
     fn reload_config(&self) -> Result<()> {
         self.db.inner.server.load(&self.db.inner.engine)?;
+        if let Some(autovacuum) = &self.db.autovacuum {
+            autovacuum.reloaded();
+        }
         self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
         Ok(())
     }

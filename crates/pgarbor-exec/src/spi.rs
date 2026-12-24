@@ -280,8 +280,11 @@ pub(crate) fn in_own_snapshot<T>(
                 return Err(e);
             }
         };
-        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
+        let notices = cx.se.notices.borrow().len();
+        let caller_point = cx.txn.mark_restart_point();
         let out = statement(cx);
+        let restartable = cx.txn.may_restart_statement();
+        cx.txn.set_restart_point(caller_point);
         cx.stmt.catalog_behind = behind;
         let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
         let out = out.and_then(|value| popped.map(|()| value));
@@ -294,7 +297,7 @@ pub(crate) fn in_own_snapshot<T>(
             *cx.stmt.partitions.borrow_mut() = crate::partition::PartCache::default();
         }
         match out {
-            Err(e) if crate::error::is_catalog_retry(&e) && cx.txn.writes_so_far() == writes => {
+            Err(e) if crate::error::is_catalog_retry(&e) && restartable => {
                 cx.check_interrupts()?;
                 cx.se.notices.borrow_mut().truncate(notices);
                 retry = Some(e);
@@ -366,9 +369,13 @@ pub fn execute_bound(
 /// when another session has changed the catalog, so this statement does, if it has not written anything.
 pub(crate) fn run_current<T>(cx: &mut ExecContext, run: &mut dyn FnMut(&mut ExecContext) -> Result<T>) -> Result<T> {
     loop {
-        let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
-        match run(cx) {
-            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && cx.txn.writes_so_far() == writes => {
+        let notices = cx.se.notices.borrow().len();
+        let caller_point = cx.txn.mark_restart_point();
+        let result = run(cx);
+        let restartable = cx.txn.may_restart_statement();
+        cx.txn.set_restart_point(caller_point);
+        match result {
+            Err(e) if is_catalog_retry(&e) && cx.stmt.ended_transaction && restartable => {
                 cx.txn.check_interrupts()?;
                 cx.se.notices.borrow_mut().truncate(notices);
                 crate::concurrent_index::refresh(cx)?;

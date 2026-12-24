@@ -47,6 +47,8 @@ pub struct Savepoint {
     pub(crate) read_only: bool,
     /// [`Txn::require_feature`] bits at the savepoint.
     pub(crate) features: u64,
+    /// [`Txn::writes_so_far`] at the savepoint.
+    pub(crate) writes: u64,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
@@ -144,7 +146,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features, writes: self.overlay.writes };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -229,7 +231,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features, writes: self.overlay.writes };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -263,6 +265,10 @@ impl Txn {
         let mark = self.savepoints[idx].mark;
         let from = self.savepoints[idx].subxact;
         self.overlay.rollback_to(mark)?;
+        // What is undone here does not keep the statement that began the subtransaction from restarting.
+        if self.savepoints[idx].writes == self.restart_point {
+            self.restart_point = self.overlay.writes;
+        }
         self.features = self.savepoints[idx].features;
         let storages = self.savepoints[idx].storages.clone();
         self.rollback_versions(from, storages);

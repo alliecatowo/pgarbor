@@ -19,10 +19,16 @@ fn another_roles_query_is_hidden() {
         "query = '<insufficient privilege>' and query_id is null and state is null and backend_start is null and usename is not null"
     );
     for source in ["pg_stat_activity", "(select s.*, r.rolname as usename from pg_stat_get_activity(null) s join pg_roles r on r.oid = s.usesysid) a"] {
-        let sql = format!("select {other} from {source} where pid <> pg_backend_pid()");
+        // Background processes belong to no role and no database.
+        let sql = format!("select {other} from {source} where pid <> pg_backend_pid() and datid is not null");
         assert_eq!(rows(&mut viewer, &sql), rows(&mut viewer, "select true"), "{source}");
     }
+    // PG shows the launcher to everybody, hidden like any other process of another role.
+    let launcher = "select query = '<insufficient privilege>' and backend_type is null and state is null \
+                    and backend_start is null and datname is null from pg_stat_activity where usesysid is null";
+    assert_eq!(rows(&mut viewer, launcher), rows(&mut viewer, "select true"));
     owner.simple_query("grant pg_read_all_stats to viewer").expect("grant");
-    let seen = "select count(*) from pg_stat_activity where pid <> pg_backend_pid() and query <> '<insufficient privilege>'";
+    let seen = "select count(*) from pg_stat_activity where pid <> pg_backend_pid() \
+                and datid is not null and query <> '<insufficient privilege>'";
     assert_eq!(rows(&mut viewer, seen), rows(&mut viewer, "select 1::bigint"));
 }

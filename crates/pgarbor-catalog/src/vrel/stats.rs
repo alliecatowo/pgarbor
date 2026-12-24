@@ -123,17 +123,17 @@ impl Counted {
                 .set("n_mod_since_analyze", d::int8(own.mod_since_analyze))
                 .set("n_ins_since_vacuum", d::int8(own.ins_since_vacuum))
                 .set("last_vacuum", d::opt_tstz(own.last_vacuum))
-                .set("last_autovacuum", d::opt_tstz(None))
+                .set("last_autovacuum", d::opt_tstz(own.last_autovacuum))
                 .set("last_analyze", d::opt_tstz(own.last_analyze))
-                .set("last_autoanalyze", d::opt_tstz(None))
+                .set("last_autoanalyze", d::opt_tstz(own.last_autoanalyze))
                 .set("vacuum_count", d::int8(own.vacuum_count))
-                .set("autovacuum_count", d::int8(0))
+                .set("autovacuum_count", d::int8(own.autovacuum_count))
                 .set("analyze_count", d::int8(own.analyze_count))
-                .set("autoanalyze_count", d::int8(0))
+                .set("autoanalyze_count", d::int8(own.autoanalyze_count))
                 .set("total_vacuum_time", millis(own.total_vacuum_us))
-                .set("total_autovacuum_time", millis(0))
+                .set("total_autovacuum_time", millis(own.total_autovacuum_us))
                 .set("total_analyze_time", millis(own.total_analyze_us))
-                .set("total_autoanalyze_time", millis(0));
+                .set("total_autoanalyze_time", millis(own.total_autoanalyze_us));
         }
         Ok(vec![row.finish()?])
     }
