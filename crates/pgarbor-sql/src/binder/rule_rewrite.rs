@@ -498,6 +498,19 @@ fn rewrite_one(
             }
             None => None,
         };
+        // A set-operation action takes no condition, and the target is joined into it only when the
+        // statement has a jointree of its own: a WHERE, FROM or USING list, or an INSERT whose rows come
+        // from a query or from several VALUES rows (PG `AddQual` and `rewriteRuleAction`).
+        let statement_refuses_set_op = match &stmt {
+            BoundStatement::Update(u) => u.where_.is_some() || !u.from.is_empty(),
+            BoundStatement::Delete(d) => d.where_.is_some() || !d.using.is_empty(),
+            BoundStatement::Insert(i) => match &i.source {
+                InsertSource::Values(rows) => rows.len() > 1,
+                InsertSource::Query(_) => true,
+                InsertSource::DefaultValues => false,
+            },
+            _ => false,
+        };
         for text in &rule.exec_actions {
             let mut action = bind_action(&ctx, rel, text, false).map_err(without_position)?.bound;
             insert_select |= matches!(&action.stmt, BoundStatement::Insert(i) if matches!(i.source, InsertSource::Query(_)));
@@ -510,8 +523,12 @@ fn rewrite_one(
                     Ok(false)
                 })?;
                 source.carry_system(&system)?;
+                if matches!(level, BoundStatement::Query(q) if matches!(q.body, QueryBody::SetOp(_))) {
+                    if statement_refuses_set_op || qual.is_some() {
+                        return Err(feature("conditional UNION/INTERSECT/EXCEPT statements are not implemented"));
+                    }
                 // A utility action such as NOTIFY reads no rows (and cannot have a condition).
-                if !matches!(level, BoundStatement::Notify { .. }) {
+                } else if !matches!(level, BoundStatement::Notify { .. }) {
                     match &unread {
                         Some(unread) if !reads_rows(qual.as_ref(), level)? => {
                             attach(level, unread.source.as_ref(), [unread.where_.as_ref(), qual.as_ref()])?;
@@ -1119,7 +1136,7 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
 /// Join an action with the affected rows, if there are any to join, and apply conditions to it.
 fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&BoundExpr>; 2]) -> Result<()> {
     if let BoundStatement::Query(q) = action {
-        if !matches!(q.body, QueryBody::Select(_)) {
+        if matches!(q.body, QueryBody::Values(_)) {
             wrap_set_body(q)?;
         }
     }
@@ -1184,9 +1201,9 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
     source.map_or(Ok(()), |source| source.resolve(action, rt, home))
 }
 
-/// Make a VALUES or set-operation rule action a SELECT over one lateral subquery, so that it can read
-/// the affected rows as an action's OLD and NEW do. PG keeps such an action a query too; its rows are
-/// discarded, and only its evaluation has effects.
+/// Make a VALUES rule action a SELECT over one lateral subquery, so that it can read the affected rows
+/// as an action's OLD and NEW do. PG keeps such an action a query too; its rows are discarded, and only
+/// its evaluation has effects. A set-operation action is never joined (see `rewrite_one`).
 fn wrap_set_body(q: &mut BoundQuery) -> Result<()> {
     if !q.ctes.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
         return Err(unsupported("a VALUES or set operation rule action with WITH, ORDER BY, LIMIT or OFFSET"));

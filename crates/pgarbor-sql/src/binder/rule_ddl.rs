@@ -174,6 +174,22 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         | BoundStatement::Notify { .. } => {}
         _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
     }
+    // PG transformSetOperationTree: a member of a set operation cannot refer to OLD or NEW, which
+    // belong to the action's own query level.
+    if matches!(&bound.stmt, BoundStatement::Query(q) if matches!(q.body, QueryBody::SetOp(_))) {
+        let mut probe = bound.stmt.clone();
+        let mut refers = false;
+        rule_walk::walk_stmt(&mut probe, 0, &mut |e, depth| {
+            refers |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth && (c.rt_index == OLD_RT || c.rt_index == NEW_RT));
+            Ok(refers)
+        })?;
+        if refers {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "UNION/INTERSECT/EXCEPT member statement cannot refer to other relations of same query level",
+            ));
+        }
+    }
     Ok(BoundPart { bound, rows, notices: b.notices })
 }
 
