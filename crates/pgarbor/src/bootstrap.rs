@@ -171,10 +171,11 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
             format!("database \"{}\" is not supported: connecting to a built-in template database", database.name),
         ));
     }
-    // PG InitPostgres: superusers may connect to a database that does not allow connections.
-    if !database.allow_conn && !role.superuser {
+    // PG InitPostgres: a database that does not allow connections refuses everyone, superusers
+    // included. Only background processes override this (`override_allow_connections`).
+    if !database.allow_conn && !internal {
         return Err(fatal_err(
-            SqlState::INSUFFICIENT_PRIVILEGE,
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             format!("database \"{}\" is not currently accepting connections", database.name),
         ));
     }
