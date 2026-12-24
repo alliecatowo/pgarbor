@@ -903,7 +903,7 @@ impl PortalStore {
 impl Session {
     /// Run `f` for a cursor whose rows are read only now, under the limits of a statement of its own.
     fn read_on<R>(&mut self, f: impl FnOnce(&mut pgarbor_exec::ExecContext) -> Result<R>) -> Result<R> {
-        let limits = crate::guc_derive::wait_limits(&self.guc, std::time::Instant::now())?;
+        let limits = crate::guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         let run = self.read_within(limits, f);
         self.handle.shared().interrupts.end_statement();
