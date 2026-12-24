@@ -356,6 +356,7 @@ impl Session {
             }
         }
         let mut attempt = 0;
+        self.forget_kept_members();
         let (env, bound, param_types, columns, notices, bound_role, views) = loop {
             attempt += 1;
             if let Some(txn) = self.txn.as_mut().filter(|_| self.block != BlockState::Failed) {

@@ -345,6 +345,7 @@ impl Session {
         self.mid_statement_commit = false;
         self.rows_left = false;
         self.copied = false;
+        self.forget_kept_members();
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;

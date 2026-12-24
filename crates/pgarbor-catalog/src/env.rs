@@ -8,11 +8,15 @@ use pgarbor_common::{Oid, Result, Severity};
 use pgarbor_types::anon_record::RecordShapes;
 use std::sync::Arc;
 
+/// `(parent, children)` of plain inheritance, see [`CatalogEnv::with_kept_members`].
+pub type KeptMembers = std::sync::Arc<Vec<(Oid, Vec<Oid>)>>;
+
 /// Snapshot + session naming context.
 // CONTRACT
 #[derive(Clone, Debug)]
 pub struct CatalogEnv {
     snapshot: CatalogSnapshot,
+    kept_members: KeptMembers,
     /// The `search_path` setting behind `path`; `None` when the caller fixed the path itself.
     setting: Option<Arc<SearchPath>>,
     path: Arc<ResolvedSearchPath>,
@@ -161,6 +165,7 @@ impl CatalogEnv {
     pub fn with_resolved(snapshot: CatalogSnapshot, path: ResolvedSearchPath, current_user: Oid) -> CatalogEnv {
         let stored_path = Self::stored_search_path(path.temp_namespace);
         CatalogEnv {
+            kept_members: KeptMembers::default(),
             snapshot,
             setting: None,
             stored_path: Arc::new(stored_path),
@@ -244,6 +249,40 @@ impl CatalogEnv {
     /// The session's temporary namespace, when it has been created.
     /// The inheritance tree `tables`, its root first, without the temporary tables of other sessions below
     /// the root: no statement reads them through their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
+    /// The children that inheritance parents had when an earlier attempt at this statement listed them. PG lists
+    /// them before it locks them (`find_all_inheritors`) and does not look again after a wait.
+    pub fn with_kept_members(mut self, kept: KeptMembers) -> CatalogEnv {
+        self.kept_members = kept;
+        self
+    }
+
+    pub fn keeps_members(&self) -> bool {
+        !self.kept_members.is_empty()
+    }
+
+    /// `CatalogSnapshot::inheritance_tree`, with the kept children of a parent in place of its present ones. A
+    /// kept child that no longer exists is left out.
+    pub fn inheritance_members(&self, parent: Oid) -> Vec<Oid> {
+        if !self.keeps_members() {
+            return self.snapshot.inheritance_tree(parent);
+        }
+        let mut out = vec![parent];
+        let mut next = 0;
+        while let Some(&table) = out.get(next) {
+            next += 1;
+            let children = match self.kept_members.iter().find(|(p, _)| *p == table) {
+                Some((_, kept)) => kept.iter().copied().filter(|c| self.snapshot.relation(*c).is_some()).collect(),
+                None => self.snapshot.ordered_children(table),
+            };
+            for child in children {
+                if !out.contains(&child) {
+                    out.push(child);
+                }
+            }
+        }
+        out
+    }
+
     pub fn without_other_temp(&self, mut tables: Vec<Oid>) -> Vec<Oid> {
         let own = self.path.temp_namespace;
         let root = tables.first().copied();

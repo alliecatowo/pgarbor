@@ -22,6 +22,7 @@ mod numa_shmem_view;
 mod activity_query_id;
 mod catalog_lock_waits;
 mod view_limit_all;
+mod inherited_members_after_wait;
 mod update_waits_members;
 mod currtid_relation_kinds;
 mod review_215_sessions;

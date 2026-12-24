@@ -17,7 +17,7 @@ use std::rc::Rc;
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
-use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest, RowExpr};
 use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
@@ -49,6 +49,27 @@ pub fn attribute_map(parent: &Relation, member: &Relation) -> Vec<Option<i16>> {
         .iter()
         .map(|c| if c.dropped { None } else { member.column_by_name(&c.name).map(|m| m.attnum) })
         .collect()
+}
+
+/// PG `make_inh_translation_list`: a child that was kept from an earlier look at the catalog
+/// (`CatalogEnv::with_kept_members`) can have been altered since it left the parent.
+fn check_translation(parent: &Relation, member: &Relation) -> Result<()> {
+    for column in parent.columns.iter().filter(|c| !c.dropped) {
+        let of = |what: &str| format!("{what} \"{}\" of relation \"{}\"", column.name, member.name);
+        let Some(own) = member.column_by_name(&column.name) else {
+            return Err(PgError::internal(format!("could not find inherited {}", of("attribute"))));
+        };
+        let differs = if own.type_id != column.type_id {
+            "type"
+        } else if own.collation != column.collation {
+            "collation"
+        } else {
+            continue;
+        };
+        let message = format!("{} does not match parent's {differs}", of("attribute"));
+        return Err(PgError::new(SqlState::INVALID_COLUMN_DEFINITION, message));
+    }
+    Ok(())
 }
 
 /// Rewrite `Column{levels_up: 0, rt_index: rt, attnum > 0}` through `map` (parent attnum -> member attnum).
@@ -200,13 +221,16 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             }
         }
     } else {
-        tables.extend(st.ctx.env.without_other_temp(snap.inheritance_tree(rel.oid)).into_iter().enumerate());
+        tables.extend(st.ctx.env.without_other_temp(st.ctx.env.inheritance_members(rel.oid)).into_iter().enumerate());
     }
     let mut out = Vec::with_capacity(tables.len());
     for (place, table) in tables {
         let Some(child) = snap.relation(table) else { continue };
         st.note_relation(table)?;
         note_reader(st, rel.oid, table);
+        if !partitioned {
+            check_translation(rel, child)?;
+        }
         let map = attribute_map(rel, child);
         let own = Translation { from: rt, to: member_entry(st, rt, child, &map), map };
         let mut member = Member {
