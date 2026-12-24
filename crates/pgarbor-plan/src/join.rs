@@ -1066,10 +1066,33 @@ pub(crate) fn rewrite_lateral_tree(
             }
             _ => None,
         };
+        // `x` as `computed` writes it, if it reads columns of the outer rows and none of the inner side. A column
+        // of the inner side can have the number of an outer one: it must not be taken for it.
+        let outwards = |x: &BoundExpr| -> Result<Option<BoundExpr>> {
+            let (mut outer, mut inner) = (false, false);
+            let written = x.clone().transform(&mut |e| {
+                if let Some(column) = local(&e) {
+                    outer = true;
+                    return Ok(column);
+                }
+                let ExprKind::Column(c) = &e.kind else { return Ok(e) };
+                // A column of a query around the join is named by its distance from the join.
+                let at = st.level_above(level, c.levels_up);
+                let distance = std::iter::successors(st.level_above(owner, 1), |l| st.level_above(*l, 1))
+                    .position(|l| Some(l) == at);
+                let Some(distance) = distance else {
+                    inner = true;
+                    return Ok(e);
+                };
+                let column = ColumnRef { levels_up: distance as u32 + 1, ..*c };
+                Ok(BoundExpr { kind: ExprKind::Column(column), ty: e.ty, collation: e.collation })
+            })?;
+            Ok((outer && !inner).then_some(written))
+        };
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
             x.transform_down(&mut |x| {
-                if !computed.is_empty() {
-                    let as_outer = x.clone().transform(&mut |e| Ok(local(&e).unwrap_or(e)))?;
+                let as_outer = if computed.is_empty() { None } else { outwards(&x)? };
+                if let Some(as_outer) = as_outer {
                     // An index condition takes a value without the casts that only rename its type.
                     let value = computed.iter().find(|v| **v == as_outer).or_else(|| computed.iter().find(|v| *pgarbor_sql::predicate::strip_relabel(v) == as_outer));
                     if let Some(value) = value {
