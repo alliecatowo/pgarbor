@@ -3359,34 +3359,81 @@ fn all_column_privileges(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 
 /// `GRANT|REVOKE .. ON FUNCTION|PROCEDURE|ROUTINE f(..), g(..) ..`: the token ranges of the routines after the
 /// first, each with the comma before it. sqlparser knows only one.
-fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
+fn further_routines(toks: &[TokenWithSpan]) -> std::result::Result<Vec<std::ops::Range<usize>>, usize> {
     let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
     let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
     let mut found = Vec::new();
     if !matches!(word(0).as_deref(), Some("GRANT" | "REVOKE")) {
-        return found;
+        return Ok(found);
     }
-    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return found };
-    if !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
-        return found;
+    let Some(on) = (1..sig.len()).find(|&k| word(k).as_deref() == Some("ON")) else { return Ok(found) };
+    // `ON routine.t` and `ON function, u` name tables: the keyword is an object kind only before a name.
+    let name_follows = sig.get(on + 2).is_some_and(|&i| matches!(toks[i].token, Token::Word(_)));
+    if !name_follows || !matches!(word(on + 1).as_deref(), Some("FUNCTION" | "PROCEDURE" | "ROUTINE")) {
+        return Ok(found);
     }
     let mut depth = 0usize;
-    let mut comma = None;
-    for &i in sig.iter().skip(on + 2) {
+    // The comma that opens the routine being scanned, and the `sig` position just after it.
+    let mut open: Option<(usize, usize)> = None;
+    for k in on + 2..sig.len() {
+        let i = sig[k];
         match &toks[i].token {
             Token::LParen => depth += 1,
             Token::RParen => depth = depth.saturating_sub(1),
             Token::Comma if depth == 0 => {
-                found.extend(comma.replace(i).map(|from| from..i));
+                if let Some((from, start)) = open.replace((i, k + 1)) {
+                    found.push(routine_range(toks, from, &sig[start..=k])?);
+                }
             }
             t if depth == 0 && matches!(bare_word(t).as_deref(), Some("TO" | "FROM")) => {
-                found.extend(comma.map(|from| from..i));
-                return found;
+                if let Some((from, start)) = open {
+                    found.push(routine_range(toks, from, &sig[start..=k])?);
+                }
+                return Ok(found);
             }
             _ => {}
         }
     }
-    Vec::new()
+    Ok(Vec::new())
+}
+
+/// One later routine of a GRANT/REVOKE list, from the comma before it (`from`) to the token that ends it
+/// (`seg`'s last entry: the next comma, TO or FROM). Its name must be `ColId ( . ColId )*` with an optional
+/// argument list, as PostgreSQL's `function_with_argtypes` takes it. `Err` is the first token that is not.
+fn routine_range(toks: &[TokenWithSpan], from: usize, seg: &[usize]) -> std::result::Result<std::ops::Range<usize>, usize> {
+    let end = seg.len() - 1;
+    let tok = |p: usize| &toks[seg[p]].token;
+    let mut p = 0;
+    loop {
+        if p >= end || !matches!(tok(p), Token::Word(_)) {
+            return Err(seg[p]);
+        }
+        p += 1;
+        if p < end && matches!(tok(p), Token::Period) {
+            p += 1;
+        } else {
+            break;
+        }
+    }
+    if p < end && matches!(tok(p), Token::LParen) {
+        let mut depth = 0usize;
+        let close = (p..end).find(|&q| {
+            match tok(q) {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        });
+        match close {
+            Some(q) => p = q + 1,
+            None => return Err(seg[end]),
+        }
+    }
+    if p < end {
+        return Err(seg[p]);
+    }
+    Ok(from..seg[end])
 }
 
 /// The routines after the first that a GRANT/REVOKE statement names, each as a GRANT of its own for the
@@ -3394,7 +3441,7 @@ fn further_routines(toks: &[TokenWithSpan]) -> Vec<std::ops::Range<usize>> {
 pub fn grant_further_routines(text: &str) -> Vec<String> {
     let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
     let entry = |range: std::ops::Range<usize>| toks[range].iter().skip(1).map(|t| t.token.to_string()).collect::<String>();
-    further_routines(&toks).into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
+    further_routines(&toks).unwrap_or_default().into_iter().map(|range| format!("GRANT EXECUTE ON FUNCTION {} TO PUBLIC", entry(range))).collect()
 }
 
 /// `SET LOCAL|SESSION SESSION AUTHORIZATION ..` (gram.y `SET set_scope SESSION AUTHORIZATION`): sqlparser
@@ -9080,7 +9127,14 @@ pub(crate) fn parse_ast_tokens(toks: &[TokenWithSpan], src: &SourceMap) -> Resul
         None => toks,
     };
     let mut toks = toks;
-    for range in further_routines(&toks).into_iter().rev() {
+    let further = further_routines(&toks).map_err(|at| {
+        let err = PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{}\"", toks[at].token));
+        match src.char_pos(toks[at].span.start) {
+            Some(pos) => err.with_position(pos),
+            None => err,
+        }
+    })?;
+    for range in further.into_iter().rev() {
         toks.drain(range);
     }
     let toks = large_object_privilege_statement(&toks).unwrap_or(toks);
@@ -10211,6 +10265,29 @@ mod tests {
         let col = parse_one("GRANT DELETE (a) ON t TO r").err().map(|e| (e.sqlstate.code().to_string(), e.message));
         assert_eq!(col, Some(("0LP01".to_string(), "invalid privilege type DELETE for column".to_string())));
         assert!(parse_one("GRANT TEMP ON SCHEMA s TO r").is_ok());
+    }
+
+    #[test]
+    fn tables_named_like_routine_keywords_keep_every_target() {
+        // PG gram.y: `routine`, `function` and `procedure` are unreserved; before `.` or `,` they name a table.
+        assert!(parse_one("GRANT SELECT ON routine.t, public.u TO r").is_ok());
+        assert!(grant_further_routines("GRANT SELECT ON routine.t, public.u TO r").is_empty());
+        assert!(grant_further_routines("REVOKE SELECT ON function, public.u FROM r").is_empty());
+        assert!(grant_further_routines("GRANT SELECT ON procedure TO r").is_empty());
+        assert_eq!(grant_further_routines("GRANT EXECUTE ON ROUTINE routine.f(), public.g TO r").len(), 1);
+    }
+
+    #[test]
+    fn later_routine_names_are_syntax_checked_before_they_are_removed() {
+        // PG gram.y `function_with_argtypes`: each later routine is `func_name [ ( args ) ]`; the error names the
+        // first token that is not part of it, at its position.
+        let err = |sql: &str| parse_one(sql).err().map(|e| (e.sqlstate.code().to_string(), e.message, e.position));
+        let syntax = |at: &str, pos: u32| Some(("42601".to_string(), format!("syntax error at or near \"{at}\""), Some(pos)));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), 42 TO PUBLIC"), syntax("42", 32));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), g x TO r"), syntax("x", 34));
+        assert_eq!(err("GRANT EXECUTE ON ROUTINE f(), g. TO r"), syntax("TO", 34));
+        assert_eq!(err("GRANT EXECUTE ON FUNCTION f(), TO r"), syntax("TO", 32));
+        assert!(parse_one("GRANT EXECUTE ON FUNCTION f(), \"public\".g(int), h TO r").is_ok());
     }
 
     #[test]
