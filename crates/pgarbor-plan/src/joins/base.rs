@@ -884,7 +884,7 @@ impl Search {
         let own = Relids::one(id);
         let mut out: Vec<SortKeySpec> = Vec::new();
         for (_, class) in self.p.classes.each() {
-            for m in class.members.iter().filter(|m| m.relids == own && !is_column(&m.expr) && !is_volatile(&m.expr)) {
+            for m in class.members.iter().filter(|m| m.relids == own && (!is_column(&m.expr) || m.expr.ty == TypeId::BOOL) && !is_volatile(&m.expr)) {
                 if let Ok(expr) = self.p.plain(&m.expr).map(|e| crate::join::sort_key(&e, class.collation)) {
                     out.push(SortKeySpec { expr, descending: false, nulls_first: false, collation: class.collation, using_op: None });
                 }

@@ -18,7 +18,7 @@ use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, RowExpr};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
@@ -356,12 +356,12 @@ pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logical
     if st.ctx.options.enable_partitionwise_aggregate && snap.is_partitioned(parent.oid) {
         crate::partition_agg::note_scan(st, lp.level, scan.rt_index, parent.oid, &tree)?;
     }
-    let prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
+    let mut prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
     let partition_order = partition_order_of(st, scan.rt_index, parent, &tree, &vars, &quals, goal, &equal)?;
     let (inputs, partition_order) = match partition_order {
         Some(order) => {
             let shape = Shape { vars: vars.clone(), out: out.clone(), rels: vec![scan.rt_index], ..Shape::default() };
-            match by_partition(st, &tree, inputs, goal, &equal, &shape, prune.is_some())? {
+            match by_partition(st, &tree, inputs, goal, &equal, &shape, &mut prune)? {
                 Grouped::Yes(inputs) => (inputs, Some(order)),
                 Grouped::No(inputs) => (inputs, None),
             }
@@ -437,7 +437,7 @@ enum Grouped {
 }
 
 /// Make one input of the leaves of each partition that is partitioned itself, which the order of the table above does not
-/// reach into. The steps of run-time pruning count the leaves, so with them a partition of several stays as it is.
+/// reach into. The node of such a partition takes its levels of run-time pruning along.
 fn by_partition(
     st: &mut PlannerState,
     tree: &[Member],
@@ -445,7 +445,7 @@ fn by_partition(
     goal: &Goal,
     equal: &Rc<Equal>,
     shape: &Shape,
-    pruned_at_run: bool,
+    prune: &mut Option<Box<PruneTree>>,
 ) -> Result<Grouped> {
     let snap = st.ctx.env.snapshot().clone();
     let counts: Vec<usize> = tree
@@ -459,12 +459,14 @@ fn by_partition(
     if counts.iter().all(|c| *c <= 1) {
         return Ok(Grouped::Yes(inputs));
     }
-    if pruned_at_run || counts.iter().sum::<usize>() != inputs.len() {
+    if counts.iter().sum::<usize>() != inputs.len() {
         return Ok(Grouped::No(inputs));
     }
     let mut rest = inputs.into_iter();
+    let mut own_prune = prune.as_mut().map(|p| p.group(&counts)).unwrap_or_default().into_iter();
     let mut out = Vec::with_capacity(tree.len());
     for (member, count) in tree.iter().zip(counts) {
+        let pruning = own_prune.next().flatten();
         let mut own: Vec<Input> = rest.by_ref().take(count).collect();
         if own.len() < 2 {
             out.append(&mut own);
@@ -472,11 +474,20 @@ fn by_partition(
         }
         let keys = own.iter().map(|i| i.keys.len()).min().unwrap_or(0);
         let keys = goal.order[..keys].to_vec();
-        let inner = Shape { vars: shape.vars.clone(), out: shape.out.clone(), rels: vec![member.rt], ..Shape::default() };
+        let inner = Shape { vars: shape.vars.clone(), out: shape.out.clone(), rels: vec![member.rt], prune: pruning, ..Shape::default() };
         let rel = crate::append::paths(st, &own, goal, inner)?.with_equal(Rc::clone(equal));
         out.push(Input { rel, keys });
     }
     Ok(Grouped::Yes(out))
+}
+
+/// Whether the condition `q` leaves only one value of the boolean `key`.
+fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
+    let q = match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::Not => b.args.first().unwrap_or(q),
+        _ => q,
+    };
+    key.ty == TypeId::BOOL && crate::partitionwise::same(q, key)
 }
 
 /// The order in which the partitions `tree` follow each other, if their bounds do not interleave.
@@ -511,6 +522,10 @@ fn partition_order_of(
             },
             attnum => column_of(vars.iter().chain(goal.order.iter().map(|k| &k.expr)).chain(quals), rt, attnum),
         };
+        // A condition that is the key, or its negation, makes it a constant (PG `partkey_is_bool_constant_for_query`).
+        if expr.as_ref().is_some_and(|e| !goal.order.iter().any(|k| k.orders(e)) && quals.iter().any(|q| fixes_boolean(q, e))) {
+            continue;
+        }
         keys.push((expr, collation));
     }
     Ok(Some(PartitionOrder { keys, equal: Rc::clone(equal) }))
