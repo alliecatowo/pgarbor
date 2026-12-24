@@ -108,3 +108,21 @@ fn a_reload_keeps_the_generation_expression_of_a_partition() {
         ],
     );
 }
+
+#[test]
+fn a_schema_only_dump_creates_the_large_object_its_comment_names() {
+    // PostgreSQL 18.6: lo_create(42) makes an empty large object; the comment on it is part of the schema.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_create(42); COMMENT ON LARGE OBJECT 42 IS 'kept'"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--schema-only", "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT m.oid, d.description FROM pg_largeobject_metadata m LEFT JOIN pg_description d ON d.objoid = m.oid AND d.classoid = 'pg_largeobject'::regclass";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}

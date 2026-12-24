@@ -529,7 +529,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
-    let (large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
+    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
     if !args.data_only {
         let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));
@@ -913,7 +913,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         by_name.sort_by(|a,b|a.qualified.cmp(&b.qualified));
         for q in by_name {text.push_str(&sequence_position(s,q)?);}
     }
-    // Large object contents are data; their definitions below name objects that these create.
+    // Large objects are created by the schema, whatever the mode, and their contents are data. The
+    // definitions below name these objects, so a schema-only dump creates them too.
+    text.push_str(&large_creates);
     if !args.schema_only {text.push_str(&large_contents);}
     if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments).chain(super::dump_extras::event_triggers(s)?) {text.push_str(&c);}}
     Ok((text,tables.len(),rows))
