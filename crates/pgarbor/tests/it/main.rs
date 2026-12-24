@@ -221,3 +221,5 @@ mod secured_table_reads;
 mod multi_session;
 mod barrier_views;
 mod pg_suite_plpgsql;
+mod publication_rights;
+mod sql_form_reading;
