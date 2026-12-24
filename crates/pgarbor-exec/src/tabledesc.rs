@@ -250,11 +250,21 @@ impl RenamedLabels {
         (!labels.is_empty()).then(|| Rc::new(RenamedLabels { env: env.clone(), labels }))
     }
 
-    /// Give the values of `row`, a decoded row of `td`, the names of now.
-    pub(crate) fn apply(&self, td: &TableDesc, row: &mut [Datum]) -> Result<()> {
+    /// Give the values of `row`, a decoded row of `td` written by `xmin`, the names of now. A version that
+    /// the transaction's snapshot does not show was written with them.
+    pub(crate) fn apply(&self, td: &TableDesc, xmin: u64, row: &mut [Datum]) -> Result<()> {
+        if !self.env.snapshot_shows(xmin) {
+            return Ok(());
+        }
         for (value, col) in row.iter_mut().zip(&td.cols).filter(|(_, col)| !col.dropped) {
-            for (ty, old, new) in &self.labels {
-                enum_type::rename_stored_label(&self.env, col.ty.oid, *ty, old, new, value)?;
+            // One label may take the name another gave up, so all change at once: first to names that no
+            // label can have, then to their new ones.
+            let held = |at: usize| format!("\0{at}");
+            for (at, (ty, old, _)) in self.labels.iter().enumerate() {
+                enum_type::rename_stored_label(&self.env, col.ty.oid, *ty, old, &held(at), value)?;
+            }
+            for (at, (ty, _, new)) in self.labels.iter().enumerate() {
+                enum_type::rename_stored_label(&self.env, col.ty.oid, *ty, &held(at), new, value)?;
             }
         }
         Ok(())

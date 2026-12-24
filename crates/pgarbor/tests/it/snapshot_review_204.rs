@@ -111,3 +111,19 @@ fn a_privilege_revoked_while_lock_table_waits_is_refused() {
         assert_eq!(error, (SqlState::INSUFFICIENT_PRIVILEGE, "permission denied for table t".into()));
     });
 }
+
+#[test]
+fn rows_written_after_an_enum_rename_keep_their_labels() {
+    let db = Database::in_memory().expect("create");
+    let mut old = session(&db, "main");
+    let mut other = session(&db, "main");
+    execute(&mut other, "CREATE TYPE e AS ENUM ('a', 'b')");
+    execute(&mut other, "CREATE TABLE en (v e)");
+    execute(&mut other, "INSERT INTO en VALUES ('a'), ('b')");
+    execute(&mut old, RR);
+    execute(&mut old, "SELECT * FROM en");
+    execute(&mut other, "ALTER TYPE e RENAME VALUE 'a' TO 'c'");
+    execute(&mut other, "ALTER TYPE e RENAME VALUE 'b' TO 'a'");
+    execute(&mut old, "INSERT INTO en VALUES ('a')");
+    assert_eq!(text(&mut old, "SELECT v::text AS t FROM en ORDER BY en.v"), ["c", "a", "a"]);
+}
