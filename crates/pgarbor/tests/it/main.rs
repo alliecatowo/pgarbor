@@ -58,6 +58,7 @@ mod view_virtual_columns;
 mod partition_key_collation;
 mod partition_bound_folding;
 mod rule_set_operation_actions;
+mod sqljson_default_position;
 mod sqljson_passing_values;
 mod partition_move_concurrency;
 mod partition_old_order;
