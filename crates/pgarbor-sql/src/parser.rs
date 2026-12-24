@@ -11037,3 +11037,15 @@ mod grantee_and_index_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod merge_insert_default_values_tests {
+    use super::*;
+
+    #[test]
+    fn merge_insert_default_values_is_reported_per_action() {
+        let text = "MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT DEFAULT VALUES WHEN NOT MATCHED THEN INSERT (a) VALUES (1)";
+        let at = sqlparser::tokenizer::Location { line: 1, column: 1 };
+        assert_eq!(merge_insert_overriding(text, at), vec![(None, true), (None, false)]);
+    }
+}
