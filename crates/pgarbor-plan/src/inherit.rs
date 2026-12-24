@@ -364,6 +364,21 @@ pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logical
     Ok(rel.with_equal(equal))
 }
 
+/// The rows of the tree of `parent` from the first one in the order `key`, if its members have indexes for that (PG
+/// `build_minmax_path` over an append relation).
+pub(crate) fn first_in_order(
+    st: &mut PlannerState,
+    lp: &LogicalPlan,
+    scan: &LogicalScan,
+    parent: &TableRef,
+    key: SortKeySpec,
+) -> Result<Option<PlanNode>> {
+    let goal = Goal { order: vec![key.clone()], fraction: 1.0, ..Goal::default() };
+    let rel = scan_paths(st, lp, scan, parent, &goal, Rc::new(Equal::of(&scan.quals)))?;
+    let Some(path) = rel.sorted(std::slice::from_ref(&key), true).cloned() else { return Ok(None) };
+    Ok(Some(path.build(st)?))
+}
+
 /// The ways to scan one member that are of use for `goal`. The rows have the columns of the parent, and so their orders are
 /// in its terms.
 fn member_paths(
