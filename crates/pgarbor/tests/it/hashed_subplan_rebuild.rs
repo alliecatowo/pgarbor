@@ -16,6 +16,10 @@ fn a_hash_table_follows_outer_parameters_and_types() {
     let sql = "SELECT concat_ws(':', o.h, s.x, s.hit, coalesce(s.miss::text, '-')) FROM o CROSS JOIN LATERAL \
                (SELECT n.x, n.x IN (SELECT v FROM i WHERE v <= o.h) AS hit, n.x NOT IN (SELECT v FROM i WHERE v <= o.h OR v IS NULL) AS miss, \
                random() AS r FROM n) s ORDER BY 1";
+    let explain = s.simple_query(&format!("EXPLAIN (COSTS OFF) {sql}")).expect("explain");
+    let StatementResult::Rows { rows: plan, .. } = &explain[0].result else { panic!("rows") };
+    let plan: String = plan.iter().map(|r| r[0].as_str().unwrap_or("")).collect();
+    assert!(plan.contains("hashed SubPlan 1") && plan.contains("hashed SubPlan 2"), "{plan}");
     let out = s.simple_query(sql).expect("query");
     let StatementResult::Rows { rows, .. } = &out[0].result else { panic!("rows") };
     let got: Vec<_> = rows.iter().map(|r| r[0].as_str().unwrap_or("")).collect();

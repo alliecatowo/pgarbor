@@ -26,3 +26,13 @@ fn a_self_join_that_follows_from_two_conditions_is_removed() {
     assert_eq!(lines.iter().filter(|l| l.contains("Seq Scan on u")).count(), 2, "{lines:?}");
     assert_eq!(rows(&mut s, query), [[Datum::Int8(2)]]);
 }
+
+#[test]
+fn two_tables_equal_to_the_same_third_column_are_one_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE t(id int PRIMARY KEY, x int); CREATE TABLE u(id int PRIMARY KEY)").expect("setup");
+    let plan = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT count(*) FROM u JOIN t s1 ON s1.id = u.id JOIN t s2 ON s2.id = u.id");
+    let scans = plan.iter().filter(|r| matches!(&r[0], Datum::Text(line) if line.contains(" on t "))).count();
+    assert_eq!(scans, 1, "{plan:?}");
+}
