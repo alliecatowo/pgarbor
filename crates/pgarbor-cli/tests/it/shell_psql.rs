@@ -104,14 +104,16 @@ fn dump_keeps_schema_and_function_privileges_and_round_trips() {
     assert_eq!(std::fs::read_to_string(&second).unwrap(), text);
 }
 
+/// A column grant on a view is dumped as PostgreSQL 18.6 `pg_dump` writes it: `GRANT SELECT(a) ON TABLE`
+/// for the view (oracle: `pg_dump` of `grant select (a) on v to public`).
 #[test]
-fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
+fn dump_writes_a_column_grant_on_a_view_as_pg_dump_does() {
     let c = Cli::new();
     c.init();
     c.sql("main", "create view v as select 1 as a; grant select (a) on v to public");
     let out = c.run(&["dump", path(&c.db)]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("GRANT SELECT(a) ON TABLE public.v TO PUBLIC;"));
 }
 
 /// `\g`, `\gx`, `\gset` and `\gexec` end their statements; `\g` alone sends the previous query
