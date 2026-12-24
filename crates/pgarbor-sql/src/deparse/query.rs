@@ -325,7 +325,8 @@ fn current_name<'n>(env: &'n pgarbor_catalog::CatalogEnv, oid: Oid, bound: &'n s
 /// The refname of an entry: a relation's own name follows a rename, an alias stays.
 fn entry_alias(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> String {
     match &entry.kind {
-        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name => {
+        // An alias that is not written and is not the name is one a stored text was given.
+        RangeKind::Relation { oid, name, pseudo: None, .. } if entry.alias == *name || !entry.written_alias => {
             current_name(env, *oid, name).to_string()
         }
         _ => entry.alias.clone(),
@@ -704,11 +705,22 @@ fn direction_text(descending: bool, nulls_first: bool, using: Option<&OpRef>) ->
     s
 }
 
+#[derive(Default)]
+struct PrintedAliases {
+    /// Those the query wrote.
+    written: Vec<String>,
+    /// Those made up here.
+    generated: Vec<String>,
+}
+
+type SharedAliases = std::rc::Rc<std::cell::RefCell<PrintedAliases>>;
+
 /// Printer state handed to a nested `deparse_query_inline` call through [`INLINE_FRAMES`]: `DeparseCtx`
 /// cannot carry the layout, the enclosing names and the CTE scopes, so `Printer::expr` publishes them
 /// for the duration of one expression deparse.
 #[derive(Clone)]
 struct InlineFrame {
+    aliases: SharedAliases,
     pretty: bool,
     level: i32,
     enclosing: Vec<String>,
@@ -745,7 +757,7 @@ pub fn deparse_expr_in_lines(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> 
 pub(crate) fn deparse_expr_avoiding(ctx: &DeparseCtx, e: &BoundExpr, taken: &[String], level: i32) -> Result<String> {
     let mut enclosing = ctx.namer.refnames();
     enclosing.extend_from_slice(taken);
-    let frame = InlineFrame { pretty: true, level, enclosing, cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
+    let frame = InlineFrame { aliases: SharedAliases::default(), pretty: true, level, enclosing, cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
     INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
     let _pop = InlinePop;
     deparse_expr(ctx, e)
@@ -864,6 +876,8 @@ struct Printer<'e> {
     is_return: bool,
     /// Deparsing a routine body: output column names do not matter there (PG `colNamesVisible` false).
     routine_body: bool,
+    /// The relation aliases printed so far, shared with the printers of the sub-links.
+    aliases: SharedAliases,
 }
 
 impl<'e> Printer<'e> {
@@ -886,6 +900,7 @@ impl<'e> Printer<'e> {
             cur_enc: Vec::new(),
             is_return: false,
             routine_body: false,
+            aliases: SharedAliases::default(),
         }
     }
 
@@ -918,6 +933,7 @@ impl<'e> Printer<'e> {
     /// Run `f` with an expression-deparse context at this printer's level.
     fn with_ctx(&self, scope: &dyn ColumnNamer, f: impl FnOnce(&DeparseCtx) -> Result<String>) -> Result<String> {
         let frame = InlineFrame {
+            aliases: self.aliases.clone(),
             pretty: self.pretty,
             level: self.level,
             enclosing: self.cur_enc.clone(),
@@ -1540,7 +1556,13 @@ impl<'e> Printer<'e> {
                     }
                     differs.then_some(list)
                 });
-                if entry.written_alias || refname != current_name(self.env, *oid, name) || renamed.is_some() {
+                let plain = current_name(self.env, *oid, name);
+                if entry.written_alias {
+                    self.aliases.borrow_mut().written.push(refname.clone());
+                } else if refname != plain {
+                    self.aliases.borrow_mut().generated.push(refname.clone());
+                }
+                if entry.written_alias || refname != plain || renamed.is_some() {
                     self.push_alias(&refname)?;
                 }
                 if let Some(cols) = &renamed {
@@ -2203,6 +2225,18 @@ pub fn deparse_viewdef(
     opts: DeparseOptions,
     io: &IoConfig,
 ) -> Result<String> {
+    Ok(deparse_stored_viewdef(env, q, view_columns, opts, io)?.0)
+}
+
+/// [`deparse_viewdef`], also giving the aliases it made up (`StoredExpr::generated_aliases`). One that the
+/// query writes somewhere else too is left out: there it has to stay.
+pub(crate) fn deparse_stored_viewdef(
+    env: &pgarbor_catalog::CatalogEnv,
+    q: &BoundQuery,
+    view_columns: &[String],
+    opts: DeparseOptions,
+    io: &IoConfig,
+) -> Result<(String, Vec<String>)> {
     let mut p = Printer::new(env, io, opts, true);
     let names = if view_columns.is_empty() {
         None
@@ -2211,7 +2245,11 @@ pub fn deparse_viewdef(
     };
     p.query_def(q, None, &[], false, names, true)?;
     p.buf.push(';');
-    Ok(p.buf)
+    let PrintedAliases { written, mut generated } = p.aliases.take();
+    generated.retain(|a| !written.contains(a));
+    generated.sort();
+    generated.dedup();
+    Ok((p.buf, generated))
 }
 
 /// One action of a rule as `pg_get_ruledef` prints it (PG `get_query_def` from `make_ruledef`), with a
@@ -2246,6 +2284,7 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
             let mut p = Printer::new(ctx.catalog, ctx.io, ctx.opts, f.pretty);
             p.level = f.level;
             p.cte_stack = f.cte_stack;
+            p.aliases = f.aliases;
             p.query_def(q, Some(ctx.namer), &f.enclosing, true, None, false)?;
             Ok(p.buf)
         }

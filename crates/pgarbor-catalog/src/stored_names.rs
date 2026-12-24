@@ -63,7 +63,7 @@ impl Drop for StoredScope {
 }
 
 /// The recorded casts and XML name lists of one stored expression.
-type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>);
+type CastFrame = (Vec<StoredCast>, Vec<Vec<String>>, Vec<RelShape>, Vec<String>);
 
 /// Conversions and XML names of the stored expressions being re-bound. A clone starts from a copy, so an env never
 /// sees the frames of another one.
@@ -347,8 +347,13 @@ impl CatalogEnv {
     /// Until the result is dropped, the conversions a stored expression recorded (`StoredExpr::casts`)
     /// take the place of the `pg_cast` rows for the same types, and its `xml_names` are in force.
     pub fn enter_stored_casts(&self, stored: &StoredExpr) -> StoredCastScope<'_> {
-        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone()));
+        self.stored_casts.lock().push((stored.casts.clone(), stored.xml_names.clone(), stored.shapes.clone(), stored.generated_aliases.clone()));
         StoredCastScope(&self.stored_casts)
+    }
+
+    /// Whether the printer made up `alias` in the innermost stored text being re-bound.
+    pub fn stored_alias_is_generated(&self, alias: &str) -> bool {
+        self.stored_casts.lock().last().is_some_and(|f| f.3.iter().any(|a| a == alias))
     }
 
     /// The columns `rel` had when the innermost stored text being re-bound was written.

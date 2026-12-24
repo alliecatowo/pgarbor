@@ -338,7 +338,7 @@ pub(crate) fn store_expr_as(
     // same expression stored for two tables is still equal (a partition's index and its parent's).
     let types: Vec<ObjectAddress> = depends_on.iter().filter(|d| d.class != ObjClass::Relation).copied().collect();
     let shapes = b.env.shapes_of(&types);
-    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false })
+    Ok(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, generated_aliases: Vec::new(), null_const: false })
 }
 
 /// Add the conversions `plan` makes that a later CREATE or DROP CAST could change: those without a

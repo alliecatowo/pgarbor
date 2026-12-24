@@ -71,7 +71,7 @@ use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::select::bind_subselect;
 use crate::binder::stored::{bind_stored_expr, row_type_of, store_again, table_row_scope};
 use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::deparse_viewdef;
+use crate::deparse::query::{deparse_stored_viewdef, deparse_viewdef};
 use crate::deparse::{DeparseCtx, DeparseOptions, TableColumns};
 use crate::parser::{parse_expr_text, parse_one, Parsed};
 use crate::source::SourceMap;
@@ -87,8 +87,9 @@ impl ExprRewriter for SqlExprRewriter {
     }
 
     fn rewrite_query(&self, owner: Oid, expr: &StoredExpr, old: &CatalogEnv, new: &CatalogEnv) -> Result<StoredExpr> {
-        let (sql, _) = reprint(owner, expr, old, new, false)?;
-        Ok(StoredExpr { sql, bound: None, shapes: new.shapes_of_reprinted(&expr.shapes), ..expr.clone() })
+        let printed = reprint(owner, expr, old, new, false)?;
+        let shapes = new.shapes_of_reprinted(&expr.shapes);
+        Ok(StoredExpr { sql: printed.sql, bound: None, shapes, generated_aliases: printed.generated_aliases, ..expr.clone() })
     }
 
     fn rewrite_routine_body(
@@ -132,6 +133,13 @@ impl ExprRewriter for SqlExprRewriter {
     }
 }
 
+struct Reprinted {
+    sql: String,
+    /// `StoredExpr::generated_aliases` of `sql`.
+    generated_aliases: Vec<String>,
+    bare_outer: bool,
+}
+
 /// The view query or policy condition `stored` of relation `owner`, bound in `old` and printed with the names
 /// its objects have in `new`. With `bare_outer`, an unqualified name in a nested query is a column of the
 /// outermost level ([`Binder::bare_outer`]); the second result says whether there was one.
@@ -141,7 +149,7 @@ fn reprint(
     old: &CatalogEnv,
     new: &CatalogEnv,
     bare_outer: bool,
-) -> Result<(String, bool)> {
+) -> Result<Reprinted> {
     let rel = new
         .snapshot()
         .relation(owner)
@@ -159,12 +167,13 @@ fn reprint(
             b.keep_virtual_columns = true;
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
-            deparse_viewdef(new, &bound, &names, DeparseOptions::default(), &IoConfig::default())?
+            deparse_stored_viewdef(new, &bound, &names, DeparseOptions::default(), &IoConfig::default())?
         } else {
             let bound = bind_stored_expr(b, stored, owner, policy_ctx())?;
-            with_binder(new, &stored.sql, |printer| store_again(printer, &bound, Some(owner), &column))?.sql
+            (with_binder(new, &stored.sql, |printer| store_again(printer, &bound, Some(owner), &column))?.sql, Vec::new())
         };
-        Ok((sql, b.bare_outer == Some(true)))
+        let (sql, generated_aliases) = sql;
+        Ok(Reprinted { sql, generated_aliases, bare_outer: b.bare_outer == Some(true) })
     })
 }
 
@@ -205,8 +214,11 @@ pub fn qualify_stored_definitions(
         let policies = changed.policies.iter_mut().flat_map(|p| [&mut p.using, &mut p.with_check]).flatten();
         for expr in changed.view.iter_mut().map(|v| &mut v.query).chain(policies) {
             // A definition that no longer binds stays as it is; using it reports why.
-            if let Ok((sql, true)) = reprint(rel.oid, expr, &env, &env, true) {
-                expr.sql = sql;
+            if let Ok(printed) = reprint(rel.oid, expr, &env, &env, true) {
+                if printed.bare_outer {
+                    expr.sql = printed.sql;
+                    expr.generated_aliases = printed.generated_aliases;
+                }
             }
         }
         if changed != *rel {
@@ -234,7 +246,7 @@ pub fn rewrite_stored_expr(expr: &StoredExpr, change: &NameChange, env: &Catalog
     } else {
         rewrite_expression(&expr.sql, change, env, &expr.depends_on)?
     };
-    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), shapes: env.shapes_of_reprinted(&expr.shapes), null_const: expr.null_const })
+    Ok(StoredExpr { sql, bound: None, depends_on: expr.depends_on.clone(), casts: expr.casts.clone(), xml_names: expr.xml_names.clone(), shapes: env.shapes_of_reprinted(&expr.shapes), generated_aliases: expr.generated_aliases.clone(), null_const: expr.null_const })
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -355,6 +355,11 @@ pub struct StoredExpr {
     /// pgarbor-catalog-stored-shapes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<RelShape>,
+    /// The range table aliases in the text that the printer made up (`t_1` for a second `t`). PG stores
+    /// no such alias: it makes them up on every read, from the names of then. Empty for text written
+    /// before this was recorded (amendment pgarbor-catalog-generated-aliases).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub generated_aliases: Vec<String>,
     /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
     /// such a column default (`AddRelationNewConstraints`).
     #[serde(skip)]
@@ -392,7 +397,7 @@ pub struct StoredCast {
 impl StoredExpr {
     /// An expression without dependencies (constants).
     pub fn new(sql: impl Into<String>) -> StoredExpr {
-        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), null_const: false }
+        StoredExpr { sql: sql.into(), bound: None, depends_on: Vec::new(), casts: Vec::new(), xml_names: Vec::new(), shapes: Vec::new(), generated_aliases: Vec::new(), null_const: false }
     }
     /// Same expression with a dependency list.
     pub fn with_deps(mut self, deps: Vec<ObjectAddress>) -> StoredExpr {
