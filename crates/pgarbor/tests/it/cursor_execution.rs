@@ -286,3 +286,27 @@ fn a_zero_fetch_from_a_refcursor_over_a_data_change_still_runs_it() {
     assert_eq!(seen(&mut s, "FETCH FORWARD 0 FROM c"), "");
     execute(&mut s, "COMMIT");
 }
+
+#[test]
+fn a_for_loop_over_a_dynamic_cursor_command_is_refused_and_a_standalone_one_runs() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t212c (x int)");
+    execute(&mut s, "INSERT INTO t212c VALUES (1), (2)");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "DECLARE other212 CURSOR FOR SELECT x FROM t212c");
+    // PostgreSQL 18.6 `_SPI_cursor_open`: a cursor command cannot open a cursor. Each error is rolled back to a savepoint.
+    execute(&mut s, "SAVEPOINT s1");
+    assert_eq!(
+        seen(&mut s, "DO $$ DECLARE r record; BEGIN FOR r IN EXECUTE 'CLOSE other212' LOOP END LOOP; END $$"),
+        "42P11 cannot open CLOSE CURSOR query as cursor"
+    );
+    execute(&mut s, "ROLLBACK TO s1");
+    assert_eq!(seen(&mut s, "FETCH FORWARD 1 FROM other212"), "1");
+    // A standalone EXECUTE still runs the command.
+    execute(&mut s, "SAVEPOINT s2");
+    execute(&mut s, "DO $$ BEGIN EXECUTE 'CLOSE other212'; END $$");
+    assert_eq!(seen(&mut s, "FETCH FORWARD 1 FROM other212"), "34000 cursor \"other212\" does not exist");
+    execute(&mut s, "ROLLBACK TO s2");
+    execute(&mut s, "COMMIT");
+}
