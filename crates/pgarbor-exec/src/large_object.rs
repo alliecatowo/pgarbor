@@ -553,42 +553,72 @@ fn server_path(ex: &Executor, name: &str, action: &str) -> Result<PathBuf> {
 fn create_server_file(ex: &Executor, name: &str) -> Result<std::fs::File> {
     let path = server_path(ex, name, "create")?;
     match create_unless_database(&path, ex.cx.se.services.database_file().as_deref()) {
-        Ok(Some(file)) => Ok(file),
-        Ok(None) => Err(PgError::new(
+        Ok(Created::File(file)) => Ok(file),
+        Ok(Created::IsDatabase) => Err(PgError::new(
             SqlState::OBJECT_IN_USE,
             format!("could not create server file \"{name}\": it is the open database"),
         )),
+        Ok(Created::Unidentified) => Err(unidentified_file()),
         Err(e) => Err(file_error("create", name, &e)),
     }
 }
 
-/// [`std::fs::File::create`], or `None` when `path` is the file `database`, under whatever name. The file
-/// is opened as it is and emptied only once it is known to be another one.
-pub(crate) fn create_unless_database(path: &Path, database: Option<&Path>) -> std::io::Result<Option<std::fs::File>> {
-    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+/// What became of a server file that was to be created.
+pub(crate) enum Created {
+    File(std::fs::File),
+    /// The path is the open database, under whatever name.
+    IsDatabase,
+    /// The path exists, and this system cannot tell whether it is the open database.
+    Unidentified,
+}
+
+pub(crate) fn unidentified_file() -> PgError {
+    PgError::unimplemented("EXE-06", "writing over an existing server file on this system")
+}
+
+/// Whether the opened file `target` is the file `database`.
+type SameFile = fn(&std::fs::Metadata, &Path) -> bool;
+
+/// [`std::fs::File::create`], unless `path` is the file `database`.
+pub(crate) fn create_unless_database(path: &Path, database: Option<&Path>) -> std::io::Result<Created> {
+    create_identified(path, database, SAME_FILE)
+}
+
+/// The file is opened as it is and emptied only once it is known to be another one. Without `same_file`
+/// that cannot be known of a file that exists (a hard link has a path of its own), so only a new file is
+/// taken while there is a database to lose.
+fn create_identified(path: &Path, database: Option<&Path>, same_file: Option<SameFile>) -> std::io::Result<Created> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    if database.is_some() && same_file.is_none() {
+        return match options.create_new(true).open(path) {
+            Ok(file) => Ok(Created::File(file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(Created::Unidentified),
+            Err(e) => Err(e),
+        };
+    }
+    let file = options.open(path)?;
     let target = file.metadata()?;
-    if let Some(database) = database
-        && is_same_file(&target, path, database)
+    if let (Some(database), Some(same_file)) = (database, same_file)
+        && same_file(&target, database)
     {
-        return Ok(None);
+        return Ok(Created::IsDatabase);
     }
     // Opening with truncation leaves devices and pipes alone; `set_len` would fail on them.
     if target.is_file() {
         file.set_len(0)?;
     }
-    Ok(Some(file))
+    Ok(Created::File(file))
 }
 
 #[cfg(unix)]
-fn is_same_file(target: &std::fs::Metadata, _path: &Path, database: &Path) -> bool {
+const SAME_FILE: Option<SameFile> = Some(|target, database| {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(database).is_ok_and(|d| (d.dev(), d.ino()) == (target.dev(), target.ino()))
-}
+});
 
 #[cfg(not(unix))]
-fn is_same_file(_target: &std::fs::Metadata, path: &Path, database: &Path) -> bool {
-    matches!((path.canonicalize(), database.canonicalize()), (Ok(a), Ok(b)) if a == b)
-}
+const SAME_FILE: Option<SameFile> = None;
 
 /// PG `errcode_for_file_access`, with the system's message without Rust's `(os error N)`.
 fn file_error(action: &str, path: &str, e: &std::io::Error) -> PgError {
@@ -845,4 +875,28 @@ pub(crate) fn catalog_rows(
         }
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a system that names no file identity a hard link of the database cannot be told from another file.
+    #[test]
+    fn without_a_file_identity_an_existing_file_is_not_written_over() {
+        let dir = std::env::temp_dir().join(format!("pgarbor-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("directory");
+        let (database, link, new) = (dir.join("db"), dir.join("link"), dir.join("new"));
+        std::fs::write(&database, b"data").expect("database");
+        std::fs::hard_link(&database, &link).expect("link");
+        for path in [&database, &link] {
+            let made = create_identified(path, Some(&database), None).expect("open");
+            assert!(matches!(made, Created::Unidentified));
+            assert_eq!(std::fs::read(&database).expect("read"), b"data");
+        }
+        assert!(matches!(create_identified(&new, Some(&database), None), Ok(Created::File(_))));
+        // Without a database file there is nothing to protect.
+        assert!(matches!(create_identified(&new, None, None), Ok(Created::File(_))));
+        std::fs::remove_dir_all(&dir).expect("remove");
+    }
 }
