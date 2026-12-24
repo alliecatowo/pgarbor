@@ -48,14 +48,12 @@ pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPla
     wrap_setop(body.op, body.all, &body.types, &body.collations, left, right)
 }
 
-/// The plan of one input. PostgreSQL makes the partitions that an input reads inputs of the `UNION ALL` itself only
-/// where the input is one relation without conditions (`is_safe_append_member`).
+/// The plan of one input, noting what it is made of ([`PlannerState::setop_inputs`]).
 fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     let plan = build::build_query(st, q)?;
     if let QueryBody::Select(sel) = &q.body {
-        if sel.where_.is_some() || !matches!(sel.from.as_slice(), [FromItem::Range(_)]) {
-            st.nested_members.insert(plan.level);
-        }
+        let bare = sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
+        st.setop_inputs.insert(plan.level, bare);
     }
     Ok(plan)
 }
@@ -218,7 +216,7 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
         let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
         let below = Goal { order: keys.clone(), order_by: Vec::new(), every_order: false, ..goal.clone() };
         let mut rel = crate::upper::paths(st, lp, below)?;
-        if st.nested_members.contains(&lp.level) {
+        if st.setop_inputs.get(&lp.level) == Some(&false) {
             for path in &mut rel.paths {
                 *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
             }

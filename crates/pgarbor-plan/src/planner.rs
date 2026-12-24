@@ -1056,20 +1056,22 @@ pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel)
         share *= cost::selectivity(q)?;
     }
     let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
+    // The conditions belong to the block of their input, which is not the current one here.
+    let level = f.input.level;
     input.map(|path| {
         let cost = Cost { total: path.cost.total + per_row * path.rows, ..path.cost };
         let quals = Rc::clone(&shown);
-        let made = path.above(st, cost, move |st, child| filter_node(st, child, &quals));
+        let made = path.above(st, cost, move |st, child| filter_node(st, child, &quals, level));
         Ok(Path { rows: path.rows * share, ..made })
     })
 }
 
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
-    filter_node(st, child, &f.quals)
+    filter_node(st, child, &f.quals, f.input.level)
 }
 
-fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) -> Result<PlanNode> {
+fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], level: u32) -> Result<PlanNode> {
     let mut quals = Vec::with_capacity(f_quals.len());
     for q in f_quals {
         quals.push(subplan::process_sublinks_over(st, &child.vars, q.clone())?);
@@ -1085,7 +1087,10 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr]) ->
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));
     }
-    let gate = crate::gating::is_gate(&predicate);
+    // A condition pushed into a member of an appendrel reads the lateral row as any other of its conditions does.
+    let lateral = st.setop_inputs.get(&level) == Some(&true)
+        && predicate.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let gate = !lateral && crate::gating::is_gate(&predicate);
     let rows = child.est.rows * cost::selectivity(&predicate)?;
     // PG `create_gating_plan`: a condition asked once costs no more than the plan below it.
     let est = match gate {
