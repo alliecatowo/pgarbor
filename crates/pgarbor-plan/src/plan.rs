@@ -158,6 +158,11 @@ pub struct GatherNode {
     pub merge: Vec<SortKeySpec>,
     /// `debug_parallel_query = regress`: EXPLAIN leaves the node out.
     pub hidden: bool,
+    /// Places among the input's [`PlanNode::driving_scans`] of the members of a parallel Append that have no partial
+    /// path (`parallel_workers = 0`): EXPLAIN does not call them parallel.
+    pub serial: Vec<usize>,
+    /// Whether an Append below is a parallel one (`enable_parallel_append`).
+    pub append_aware: bool,
 }
 
 impl PlanNode {
@@ -910,6 +915,9 @@ pub struct WorkTableScan {
 pub struct FilterNode {
     pub input: PlanNode,
     pub predicate: BoundExpr,
+    /// The predicate reads no row of its level: it is evaluated once, before the input is read, and EXPLAIN shows a
+    /// `Result` with a `One-Time Filter` (PG gating `Result`).
+    pub gate: bool,
 }
 
 /// Projection: output row = `exprs` evaluated over the input row.
@@ -1280,6 +1288,8 @@ pub struct AppendNode {
     pub prune: Option<Box<crate::partprune::PruneTree>>,
     /// Children left out when the plan started (EXPLAIN `Subplans Removed`).
     pub removed: usize,
+    /// Planner scratch: the children are the aggregates of one partition each.
+    pub partitionwise: bool,
 }
 
 /// Materialize.

@@ -237,6 +237,11 @@ impl ObjectAddress {
     pub const fn type_(oid: Oid) -> ObjectAddress {
         ObjectAddress::new(ObjClass::Type, oid)
     }
+    /// A type that a stored text names although its object does not depend on it, as in `q.*::tt` over
+    /// a `FROM` function: renaming the type rewrites the text, and there is no `pg_depend` row.
+    pub const fn type_in_text(oid: Oid) -> ObjectAddress {
+        ObjectAddress { class: ObjClass::Type, oid, sub_id: -1 }
+    }
     pub const fn namespace(oid: Oid) -> ObjectAddress {
         ObjectAddress::new(ObjClass::Namespace, oid)
     }

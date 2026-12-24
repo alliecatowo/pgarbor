@@ -643,7 +643,16 @@ pub fn call_sql_function(
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
         let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline);
-        out.push(shaped?);
+        out.push(shaped.map_err(|e| {
+            // A shape mismatch is found where PG checks the body: while inlining it, else in the statement.
+            if e.sqlstate.code() != "42P13" || e.context.is_some() {
+                e
+            } else if inline {
+                body_error(e, f, Purpose::Inline)
+            } else {
+                sql_fn_context(e, f, n, None)
+            }
+        })?);
     }
     if f.retset || want_set {
         Ok(CallOutput::Set(out))

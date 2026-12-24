@@ -12,6 +12,7 @@ use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
 use super::classes::{Classes, Operators};
+use super::computed::Computed;
 use super::relids::{NullSets, Relids, ABOVE};
 use crate::context::PlannerState;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
@@ -84,6 +85,8 @@ pub(crate) struct Special {
     pub id: u32,
     /// What has to be joined on either side before.
     pub min_left: Relids,
+    /// The entries of the left side that the condition reads. `min_left` is the whole side where it reads none.
+    pub read_left: Relids,
     pub min_right: Relids,
     /// What the statement has on either side.
     pub left: Relids,
@@ -181,21 +184,6 @@ impl Clause {
     }
 }
 
-/// An expression of a sub-query that became part of this FROM clause, computed before an outer join can make it NULL
-/// (PG `PlaceHolderInfo`). It goes by the column of the range entry the sub-query had.
-#[derive(Clone, Debug)]
-pub(crate) struct Computed {
-    pub entry: u32,
-    pub attnum: i16,
-    pub expr: BoundExpr,
-    /// Members of the sub-query.
-    pub within: Relids,
-    /// Where it is computed.
-    pub at: Relids,
-    pub needed: Relids,
-    pub reads: Relids,
-}
-
 /// A node of the join tree with the members below it (PG `JoinTreeItem`).
 struct Item {
     parent: Option<usize>,
@@ -252,6 +240,10 @@ pub(crate) struct Problem {
     pub classes: Classes,
     pub ops: Operators,
     pub computed: Vec<Computed>,
+    /// The entries below each outer join, with its member number.
+    pub join_scopes: Vec<(Relids, u32)>,
+    /// How each entry reads at the last place looked at that can name it.
+    pub seen: Visible,
     /// Where each column is read.
     pub needed: HashMap<(u32, i16), Relids>,
     /// These columns, the first one named first.
@@ -345,10 +337,27 @@ impl Problem {
         for q in quals {
             let mut columns = Vec::new();
             q.collect_columns(0, &mut columns);
+            let mut inside = false;
             for c in columns {
                 let entry = NullSets::entry(c.rt_index);
-                if self.computed(entry, c.attnum).is_none() && !out.has(entry) && is_strict_for_rels(q, &[c.rt_index])? {
-                    out = out.with(entry);
+                let computed = self.computed(entry, c.attnum);
+                inside |= computed.is_some();
+                // A value of a sub-query over one entry is NULL when the columns of that are.
+                let of = computed.map_or(Some(entry), |c| c.within.single());
+                if let Some(of) = of.filter(|of| !out.has(*of)) {
+                    if is_strict_for_rels(q, &[c.rt_index])? {
+                        out = out.with(of);
+                    }
+                }
+            }
+            if inside {
+                let q = self.spread(q, &|_| false)?;
+                let mut columns = Vec::new();
+                q.collect_columns(0, &mut columns);
+                for c in columns {
+                    if !out.has(c.rt_index) && is_strict_for_rels(&q, &[c.rt_index])? {
+                        out = out.with(c.rt_index);
+                    }
                 }
             }
         }
@@ -618,6 +627,7 @@ impl Problem {
             kind,
             id,
             min_left: left,
+            read_left: Relids::EMPTY,
             min_right: right,
             left,
             right,
@@ -638,6 +648,7 @@ impl Problem {
         let strict = self.not_all_null(quals)?;
         out.strict = strict.meets(left);
         let mut min_left = named.and(left);
+        out.read_left = min_left;
         let mut min_right = named.or(inner).and(right);
         let (mut below_left, mut below_right) = (Relids::EMPTY, Relids::EMPTY);
         let half = matches!(kind, Kind::Semi | Kind::Anti);
@@ -775,7 +786,8 @@ impl Problem {
             clause.joins = !left.is_empty() && !right.is_empty() && !left.meets(right);
             (clause.left, clause.right) = (left, right);
             if let ExprKind::Op(o) = &clause.expr.kind {
-                let volatile = is_volatile(&clause.expr);
+                // PG `check_hashjoinable`: what a sub-plan runs is not looked into.
+                let volatile = clause.expr.is_volatile_around_sublinks();
                 if let Some(facts) = self.ops.facts(st, o.op.op).filter(|_| !volatile) {
                     clause.families = facts.families.clone();
                     clause.hashes = facts.hashes && clause.joins;
@@ -1026,10 +1038,12 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
             // The right rows of a semijoin are gone above it.
             lp.level == level && is_known(&j.left, level, seen) && is_known(&j.right, level, seen)
         }
-        LogicalNode::Filter(f) => lp.level == level && is_known(&f.input, level, seen),
+        // A gate stays above the joins: the search plans what is below it.
+        LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
+        LogicalNode::Project(p) => crate::build::marked_scan(lp).is_some() && is_known(&p.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
-            let known = rt != 0 && !seen.contains(&rt) && !matches!(scan.source, ScanSource::OneRow);
+            let known = rt != 0 && !seen.contains(&rt);
             seen.push(rt);
             known && lp.level == level
         }

@@ -178,6 +178,30 @@ pub fn check_stored_wco(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Da
     statement_wco(ex, td)?.check(ex, td, row, Some(rowid), kind)
 }
 
+/// PG returns a routed row from the slot the statement built, which has no system columns for a view's
+/// check option to read: an INSERT into a partition laid out as the target refuses it.
+pub(crate) fn check_routed_wco_system(ex: &Executor, td: &TableDesc) -> Result<()> {
+    let statement = statement_wco(ex, td)?;
+    let Some(target) = &statement.target else { return Ok(()) };
+    if !ex.cx.se.env.snapshot().is_partitioned(target.oid) {
+        return Ok(());
+    }
+    // The system columns but `tableoid`, the last, follow the row.
+    let first = target.ncols() as u32 + 1;
+    let system = first..first + WCO_SYSTEM_COLUMNS - 2;
+    let mut reads = false;
+    for w in statement.wco.iter().filter(|w| w.kind == WcoKind::ViewCheck) {
+        w.expr.walk(&mut |x| {
+            reads |= matches!(x.kind, pgarbor_sql::ir::ExprKind::InputRef(slot) if system.contains(&slot));
+            true
+        });
+    }
+    if reads {
+        crate::modify::check_routed_system(ex, target.oid, td.oid)?;
+    }
+    Ok(())
+}
+
 /// Evaluate the WITH CHECK OPTIONs of one kind.
 fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sql::ir::TargetWco], kind: WcoKind) -> Result<()> {
     for w in wco.iter().filter(|w| w.kind == kind) {

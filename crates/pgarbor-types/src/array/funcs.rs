@@ -298,8 +298,20 @@ fn random_index(ctx: &FuncCtx, span: usize) -> usize {
 // Comparison: array_eq / array_cmp
 // ---------------------------------------------------------------------------------------------
 
+/// The type the elements of two compared arrays are compared as. Anonymous records name their field types
+/// in the typmod of the argument arrays.
+fn compared_element(ctx: &FuncCtx, elem: pgarbor_common::Oid) -> TypeId {
+    let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
+    if elem == oids::RECORD && ctx.arg_types.iter().all(|t| t.typmod == shape) {
+        TypeId::new(elem, shape)
+    } else {
+        TypeId::of(elem)
+    }
+}
+
 /// PG `array_eq`: same dims and lower bounds, then element-wise equality.
-fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
+fn array_eq_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<bool> {
+    let env = ctx.env;
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
@@ -307,7 +319,7 @@ fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
     if x.dims != y.dims {
         return Ok(false);
     }
-    let elem = TypeId::of(x.elem);
+    let elem = compared_element(ctx, x.elem);
     for (a, b) in x.items.iter().zip(y.items.iter()) {
         if !elem_eq_nulls_equal(env, elem, a, b)? {
             return Ok(false);
@@ -322,14 +334,7 @@ fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
-    // Anonymous records name their field types in the typmod of the argument arrays.
-    let mut elem = TypeId::of(x.elem);
-    if x.elem == oids::RECORD {
-        let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
-        if ctx.arg_types.iter().all(|t| t.typmod == shape) {
-            elem = TypeId::new(x.elem, shape);
-        }
-    }
+    let elem = compared_element(ctx, x.elem);
     if !compare::is_orderable(env, elem)? || !compare::has_equality(env, x.elem) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
@@ -365,13 +370,13 @@ fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
 fn array_eq_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_eq_impl(ctx.env, x, y)?))
+    Ok(Datum::Bool(array_eq_impl(ctx, x, y)?))
 }
 
 fn array_ne_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(!array_eq_impl(ctx.env, x, y)?))
+    Ok(Datum::Bool(!array_eq_impl(ctx, x, y)?))
 }
 
 fn array_lt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {

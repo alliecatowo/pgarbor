@@ -1418,7 +1418,7 @@ mod tests {
             TypeId::BOOL,
         );
         let filter = PlanNode::new(
-            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate })),
+            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate, gate: false })),
             outs(2),
         );
         let mut plan = plan_of(filter);

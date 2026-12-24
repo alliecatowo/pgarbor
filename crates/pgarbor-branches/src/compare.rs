@@ -448,6 +448,10 @@ impl Acc<'_> {
         if pgarbor_common::rowver::is_version_key(key) {
             return true;
         }
+        // Planner statistics are no change anybody made: ANALYZE, and the background worker, write them.
+        if pgarbor_common::stats_keys::is_stats_key(key) {
+            return true;
+        }
         if self.total >= self.max {
             self.truncated = true;
             return false;

@@ -231,6 +231,8 @@ impl Interp {
     pub fn declare_var(&mut self, cx: &ExecContext, name: &str, ty: TypeId, value: Datum) -> Result<usize> {
         let rec_fields = if ty.oid == oids::RECORD { None } else { plfunc::composite_fields(cx, ty.oid) };
         let is_rec = ty.oid == oids::RECORD;
+        // A row variable holds the live attributes only.
+        let value = if rec_fields.is_some() { crate::record_check::live_values(cx, ty.oid, value) } else { value };
         let var = Var {
             name: name.to_string(),
             ty,
@@ -320,6 +322,11 @@ impl Interp {
     /// Assign a whole variable.
     pub fn assign_var(&mut self, cx: &mut ExecContext, idx: usize, value: Datum, from: TypeId) -> Result<()> {
         let var = self.var(idx).ok_or_else(|| PgError::internal("PL/pgSQL variable index out of range"))?;
+        let mut value = crate::record_check::readable(cx, from.oid, value)?;
+        // Record and row variables hold the live attributes of a composite type only.
+        if var.is_record() || var.rec_fields.is_some() {
+            value = crate::record_check::live_values(cx, from.oid, value);
+        }
         if var.is_record() {
             // A record takes the value and its row type.
             let fields = match &value {

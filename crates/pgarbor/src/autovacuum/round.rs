@@ -288,8 +288,7 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, database: &str
         state.running.push(Arc::clone(&worker));
     }
     // An error (a cancel, a table dropped meanwhile) ends this table only: its counts remain.
-    // PostgreSQL's workers write a table's estimates in place; ours update catalog rows, which an open
-    // transaction that changed the schema keeps. The worker does not queue behind it.
+    // The worker waits only for the table: what needs the lock of the schema is left for a later run.
     let patience = if may_wait { "0" } else { "200ms" };
     let _ = session.simple_query(&format!("SET lock_timeout = '{patience}'"));
     let counts = || engine.stats().relation((worker.branch, worker.database_oid), table.oid).unwrap_or_default();

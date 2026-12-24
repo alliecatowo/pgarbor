@@ -118,7 +118,7 @@ impl<'q> Walk<'_, '_, 'q> {
                     }
                 }
                 // A trigger's transition table carries no privileges of its own.
-                RangeKind::Transition { .. } => {}
+                RangeKind::Transition { .. } | RangeKind::Computed { .. } => {}
             }
         }
         for item in &sel.from {

@@ -120,6 +120,8 @@ fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, held: &mut SessionLo
 /// so the index of its TOAST table is replaced too.
 pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>, whole: bool) -> Result<()> {
     let mut held = SessionLocks::default();
+    // An index expression must not drop an index while it is rebuilt (PG `CheckTableNotInUse`).
+    let _open = crate::in_use::InUse::new(cx.se.services.session_key(), indexes.to_vec());
     let rebuilt = rebuild_under(cx, table, indexes, space, whole, &mut held);
     held.release(cx).and(rebuilt)
 }

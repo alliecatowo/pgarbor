@@ -2,7 +2,8 @@
 //!
 //! A left join gives the rows of its left side, each once, when a unique index lets at most one row of the other table
 //! match and nothing above the join reads a column of that table.
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::index_am::{default_opclass, opclass_family};
+use pgarbor_catalog::model::{acl_mode, IndexMethod};
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RulePrivilege};
 
@@ -15,14 +16,14 @@ use crate::pushdown::{expr_relids, is_volatile};
 
 /// Take the useless joins out of `plan`. `above` are the columns read outside of WHERE and ON.
 pub(crate) fn remove_useless_joins(st: &mut PlannerState, plan: &mut LogicalPlan, above: &[(u32, i16)]) -> Result<()> {
-    narrow::note_above(plan, above.to_vec());
+    narrow::note_above(st, plan, above.to_vec());
     // The columns a sub-query of a condition reads are not noted.
     if has_subquery(plan) {
         return Ok(());
     }
     // A removed join may have held the only reference to another table.
     while remove_one(st, plan)? {
-        narrow::note_above(plan, above.to_vec());
+        narrow::note_above(st, plan, above.to_vec());
     }
     Ok(())
 }
@@ -38,14 +39,15 @@ fn has_subquery(plan: &LogicalPlan) -> bool {
 
 fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
     pgarbor_common::stack::check()?;
-    let removed = match &mut plan.node {
+    let level = plan.level;
+    let mut removed = match &mut plan.node {
         LogicalNode::Filter(f) => return remove_one(st, &mut f.input),
         LogicalNode::Join(j) => {
             if remove_one(st, &mut j.left)? || remove_one(st, &mut j.right)? {
                 let mut rels = [j.left.rels.as_slice(), j.right.rels.as_slice()].concat();
                 rels.sort_unstable();
                 rels.dedup();
-                plan.rels.retain(|r| rels.contains(r));
+                plan.rels.retain(|r| rels.contains(r) || st.computed.contains_key(&(level, *r)));
                 return Ok(true);
             }
             let (kept, other) = match j.join_type {
@@ -56,7 +58,7 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
             let Some(above) = &j.above else { return Ok(false) };
             let LogicalNode::Scan(scan) = &other.node else { return Ok(false) };
             let rt = scan.rt_index;
-            if scan.with_rowid || above.iter().any(|c| c.0 == rt) {
+            if scan.with_rowid || above.iter().any(|c| other.rels.contains(&c.0)) {
                 return Ok(false);
             }
             // The columns of the other side that a condition equates with something from the kept side.
@@ -65,21 +67,7 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
             let mut tables = Vec::new();
             match &scan.source {
                 ScanSource::Table { table, is_virtual: false } if is_unique_by(st, other, &keys) => tables.push(table.clone()),
-                ScanSource::Subquery(query) => {
-                    let slot = |(k, _): &(BoundExpr, Vec<pgarbor_common::Oid>)| {
-                        let column = match &k.kind {
-                            ExprKind::Collate(c) => &c.arg,
-                            _ => k,
-                        };
-                        let ExprKind::Column(c) = &column.kind else { return None };
-                        let slot = usize::try_from(c.attnum - 1).ok()?;
-                        slot_collations(query, slot)?.into_iter().all(|u| collations_agree(st, u, k.collation)).then_some(slot)
-                    };
-                    let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
-                    if !is_distinct_for(query, &slots) || !plain_reads(query, &mut tables) {
-                        return Ok(false);
-                    }
-                }
+                ScanSource::Subquery(query) if is_unique_by(st, other, &keys) && plain_reads(query, &mut tables) => {}
                 _ => return Ok(false),
             }
             for table in tables {
@@ -93,8 +81,32 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
         }
         _ => return Ok(false),
     };
+    // The values of merged sub-queries that only the join had all members of are computed from what is left.
+    let computed = plan.rels.iter().filter(|rt| st.computed.contains_key(&(level, **rt)) && !removed.rels.contains(rt));
+    removed.rels.extend(computed.copied().collect::<Vec<u32>>());
+    removed.rels.sort_unstable();
     *plan = removed;
     Ok(true)
+}
+
+/// Whether at most one row of `query`, range entry `rt`, has given values of `keys`. Each key comes with the families
+/// of the operator that compares it, one of which has to be the family that the sub-query tells rows apart by.
+pub(crate) fn query_unique_by(st: &PlannerState, query: &LogicalPlan, rt: u32, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
+    let slot = |(k, families): &(BoundExpr, Vec<pgarbor_common::Oid>)| {
+        let column = match &k.kind {
+            ExprKind::Collate(c) => &c.arg,
+            _ => k,
+        };
+        let ExprKind::Column(c) = &column.kind else { return None };
+        let own = default_opclass(st.ctx.env, column.ty.oid, IndexMethod::Btree).and_then(|o| opclass_family(st.ctx.env, o));
+        if c.levels_up != 0 || c.rt_index != rt || !own.is_some_and(|f| families.contains(&f)) {
+            return None;
+        }
+        let slot = usize::try_from(c.attnum - 1).ok()?;
+        slot_collations(query, slot)?.into_iter().all(|u| collations_agree(st, u, k.collation)).then_some(slot)
+    };
+    let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
+    is_distinct_for(query, &slots)
 }
 
 /// The collations that the column at `slot` of the sub-query may be told apart by, `None` if they are not known.

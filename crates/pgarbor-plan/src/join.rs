@@ -495,12 +495,17 @@ pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid
     st.ctx.env.families_of(operator, IndexMethod::Btree.am_oid(), 3)
 }
 
-/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). Each key
+/// Whether a unique index, or how a sub-query is made, lets at most one row of `side` have given values of `keys`
+/// (`innerrel_is_unique`). Each key
 /// comes with the families of the operator that compares it: an index that tells values apart by another equality
 /// says nothing about this one (`relation_has_unique_index_for`).
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
-    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
+    let table = match &scan.source {
+        ScanSource::Table { table, is_virtual: false } => table,
+        ScanSource::Subquery(query) => return crate::join_removal::query_unique_by(st, query, scan.rt_index, keys),
+        _ => return false,
+    };
     // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
     let partitioned = || st.ctx.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
     if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
@@ -1004,8 +1009,12 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
     }
     let left = planner::plan_logical(st, &j.left)?;
     let mut right = planner::plan_logical(st, &j.right)?;
-    let mut param_exprs: Vec<BoundExpr> = Vec::new();
-    rewrite_lateral_tree(st, &mut right, 0, j.right.level, &j.left.rels, &[], &mut param_exprs)?;
+    let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
+    rewrite_lateral_tree(st, &mut right, 0, j.right.level, &j.left.rels, &mut params)?;
+    let param_exprs: Vec<BoundExpr> = params
+        .iter()
+        .map(|(c, ty)| BoundExpr::new(ExprKind::Column(*c), *ty))
+        .collect();
     let nother = quals.len();
     let qual = crate::qual_order::filter(st, quals);
     let (outer, inner) = (Input::of(&left), Input::of(&right));
@@ -1045,83 +1054,37 @@ fn plan_lateral_join(st: &mut PlannerState, j: &LogicalJoin, quals: Vec<BoundExp
 /// A derived table starts a query level: its local Column(0, ...) variables must remain local.
 /// Only references to the owning FROM level are parameters of this nested loop. `loops` counts the
 /// nested loops inside the right side whose inner side holds `node`: their parameters come first.
-///
-/// `computed` are the columns of the outer rows that are expressions, such as the key `relid::oid` that rows were
-/// made unique by. Such an expression is read from its column: what it was computed from may not be in the rows.
 pub(crate) fn rewrite_lateral_tree(
     st: &PlannerState,
     node: &mut PlanNode,
     loops: u32,
     owner: u32,
     rels: &[u32],
-    computed: &[BoundExpr],
-    params: &mut Vec<BoundExpr>,
+    params: &mut Vec<(ColumnRef, TypeId)>,
 ) -> Result<()> {
     let level = node.level;
     {
-        // `x` as the outer rows name it, if it is a column of theirs.
-        let local = |x: &BoundExpr| match &x.kind {
-            ExprKind::Column(c) if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner)) && rels.contains(&c.rt_index) => {
-                Some(BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty))
-            }
-            _ => None,
-        };
-        // `x` as `computed` writes it, if it reads columns of the outer rows and none of the inner side. A column
-        // of the inner side can have the number of an outer one: it must not be taken for it.
-        let outwards = |x: &BoundExpr| -> Result<Option<BoundExpr>> {
-            let (mut outer, mut inner) = (false, false);
-            let written = x.clone().transform(&mut |e| {
-                if let Some(column) = local(&e) {
-                    outer = true;
-                    return Ok(column);
-                }
-                let ExprKind::Column(c) = &e.kind else { return Ok(e) };
-                // A column of a query around the join is named by its distance from the join.
-                let at = st.level_above(level, c.levels_up);
-                let distance = std::iter::successors(st.level_above(owner, 1), |l| st.level_above(*l, 1))
-                    .position(|l| Some(l) == at);
-                let Some(distance) = distance else {
-                    inner = true;
-                    return Ok(e);
-                };
-                let column = ColumnRef { levels_up: distance as u32 + 1, ..*c };
-                Ok(BoundExpr { kind: ExprKind::Column(column), ty: e.ty, collation: e.collation })
-            })?;
-            Ok((outer && !inner).then_some(written))
-        };
         let mut rewrite = |x: BoundExpr| -> Result<BoundExpr> {
-            x.transform_down(&mut |x| {
-                let as_outer = if computed.is_empty() { None } else { outwards(&x)? };
-                if let Some(as_outer) = as_outer {
-                    // An index condition takes a value without the casts that only rename its type.
-                    let value = computed.iter().find(|v| **v == as_outer).or_else(|| computed.iter().find(|v| *pgarbor_sql::predicate::strip_relabel(v) == as_outer));
-                    if let Some(value) = value {
-                        let index = params.iter().position(|p| p == value).unwrap_or_else(|| {
-                            params.push(value.clone());
-                            params.len() - 1
-                        });
-                        let value_ref = ExprKind::OuterRef(OuterRef { levels_up: loops, index: index as u32 });
-                        return Ok((BoundExpr::new(value_ref, x.ty), false));
-                    }
+            match &x.kind {
+                ExprKind::Column(c) if (c.levels_up >= MARK_LEVEL || st.level_above(level, c.levels_up) == Some(owner)) && rels.contains(&c.rt_index) => {
+                    let local = BoundExpr::new(ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), x.ty);
+                    Ok(lateral_rewrite(local, loops, rels, params))
                 }
-                Ok(match local(&x) {
-                    Some(column) => (lateral_rewrite(column, loops, rels, params), false),
-                    None => (x, true),
-                })
-            })
+                _ => Ok(x),
+            }
         };
         for v in &mut node.vars { map_in_place(v, &mut rewrite)?; }
         map_kind_exprs(&mut node.kind, &mut rewrite)?;
     }
     for (c, loops) in node.children_mut_in_loops(loops) {
-        rewrite_lateral_tree(st, c, loops, owner, rels, computed, params)?;
+        rewrite_lateral_tree(st, c, loops, owner, rels, params)?;
     }
     Ok(())
 }
 
 /// Rewrite one outer column reference of a LATERAL right side into `OuterRef`, registering it as a
 /// parameter (deduplicated by column).
-fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<BoundExpr>) -> BoundExpr {
+fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec<(ColumnRef, TypeId)>) -> BoundExpr {
     let ty = x.ty;
     let found: Option<ColumnRef> = if let ExprKind::Column(c) = &x.kind {
         if c.levels_up == 0 && left_rels.contains(&c.rt_index) {
@@ -1136,10 +1099,10 @@ fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec
         Some(c) => c,
         None => return x,
     };
-    let index = match params.iter().position(|p| matches!(&p.kind, ExprKind::Column(p) if *p == c)) {
+    let index = match params.iter().position(|(p, _)| *p == c) {
         Some(i) => i,
         None => {
-            params.push(x);
+            params.push((c, ty));
             params.len() - 1
         }
     };
@@ -1153,11 +1116,10 @@ fn lateral_rewrite(x: BoundExpr, loops: u32, left_rels: &[u32], params: &mut Vec
 /// Apply `f` (bottom-up) to every expression of `node` and its children, including planner scratch
 /// `vars`.
 fn map_exprs_in_node(node: &mut PlanNode, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
-    let mut whole = |x: BoundExpr| x.transform(&mut *f);
     for v in node.vars.iter_mut() {
-        map_in_place(v, &mut whole)?;
+        map_in_place(v, f)?;
     }
-    map_kind_exprs(&mut node.kind, &mut whole)?;
+    map_kind_exprs(&mut node.kind, f)?;
     for c in node.children_mut() {
         map_exprs_in_node(c, f)?;
     }
@@ -1166,7 +1128,7 @@ fn map_exprs_in_node(node: &mut PlanNode, f: &mut dyn FnMut(BoundExpr) -> Result
 
 fn map_in_place(e: &mut BoundExpr, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
     let old = std::mem::replace(e, BoundExpr::bool_const(false));
-    *e = f(old)?;
+    *e = old.transform(&mut *f)?;
     Ok(())
 }
 
@@ -1488,7 +1450,7 @@ mod tests {
     #[test]
     fn lateral_rewrite_deduplicates_outer_columns() {
         let left_rels = [1u32];
-        let mut params: Vec<BoundExpr> = Vec::new();
+        let mut params: Vec<(ColumnRef, TypeId)> = Vec::new();
         let a = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
         let b = lateral_rewrite(col(1, 1), 0, &left_rels, &mut params);
         let c = lateral_rewrite(col(2, 1), 0, &left_rels, &mut params);

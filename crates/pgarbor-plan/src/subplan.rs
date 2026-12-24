@@ -63,12 +63,14 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
     // Bottom-up: the `test` expression of a sub-link is already processed when the sub-link itself
     // is turned into a sub-plan (`map_children` visits `SubLink::test`).
     let collation = e.collation;
-    let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
-    let done = match kind {
-        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
-        other => BoundExpr { kind: other, ty, collation: own },
-    };
-    Ok(done.keep_collation(collation))
+    sharing_row(st, row_comparison(&e), |st| {
+        let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
+        let done = match kind {
+            ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
+            other => BoundExpr { kind: other, ty, collation: own },
+        };
+        Ok(done.keep_collation(collation))
+    })
 }
 
 /// Does `e` hold a sub-select that is not a sub-plan yet?
@@ -83,11 +85,13 @@ pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: Bound
     if !has_sublink(&e) || vars.contains(&e) {
         return Ok(e);
     }
-    let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
-    match kind {
-        ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
-        kind => Ok(BoundExpr { kind, ty, collation }),
-    }
+    sharing_row(st, row_comparison(&e), |st| {
+        let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
+        match kind {
+            ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
+            kind => Ok(BoundExpr { kind, ty, collation }),
+        }
+    })
 }
 
 /// [`process_sublinks_over`] for the operands of `e`, a call that is evaluated here whatever its input has.
@@ -201,7 +205,55 @@ pub(crate) fn name_subplans(converted: &[(u32, BoundExpr, BoundExpr)], node: &mu
     node.ordering.iter_mut().try_for_each(|k| own(&mut k.expr))
 }
 
-fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+/// Is `e` a row comparison with a sub-select, as the binder builds it?
+fn row_comparison(e: &BoundExpr) -> bool {
+    matches!(&e.kind, ExprKind::SubLink(sl) if sl.kind == SubLinkKind::Row && sl.test.is_some())
+}
+
+/// Run `plan` over an expression. When it is a row comparison with a sub-select, the fields it reads are planned as
+/// reads of one sub-plan.
+fn sharing_row<T>(st: &mut PlannerState, comparison: bool, plan: impl FnOnce(&mut PlannerState) -> Result<T>) -> Result<T> {
+    if !comparison {
+        return plan(st);
+    }
+    let outer = st.row_shared.replace(None);
+    let planned = plan(st);
+    st.row_shared = outer;
+    planned
+}
+
+/// Plan a sub-link. A `SubLink{Row}` with a `test` is a row comparison: the sub-plan runs there for each input
+/// row, and the fields in the test read its row.
+fn plan_sublink(st: &mut PlannerState, mut sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+    if sl.kind != SubLinkKind::Row {
+        return plan_one_sublink(st, sl, ty);
+    }
+    let compared = sl.test.take();
+    let query = std::sync::Arc::clone(&sl.subquery);
+    let shared = st.row_shared.take();
+    let mut sub = match &shared {
+        Some(Some((planned, sub))) if *planned == query => sub.clone(),
+        _ => {
+            let BoundExpr { kind, .. } = plan_one_sublink(st, sl, TypeId::of(oids::RECORD))?;
+            let ExprKind::SubPlan(sub) = kind else {
+                return Err(PgError::internal("row sub-link without a sub-plan"));
+            };
+            *sub
+        }
+    };
+    let Some(compared) = compared else {
+        st.row_shared = shared.map(|_| Some((query, sub.clone())));
+        return Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty));
+    };
+    // An InitPlan runs once by itself: the comparison is an ordinary expression over its row.
+    if sub.args.is_empty() {
+        return Ok(*compared);
+    }
+    sub.test = Some(compared);
+    Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
+}
+
+fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     // One row answers EXISTS; ANY and ALL are expected to read half of them.

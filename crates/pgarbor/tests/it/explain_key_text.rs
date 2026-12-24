@@ -40,3 +40,16 @@ fn whole_row_of_a_values_list_is_a_row_of_its_columns() {
     let lines = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) SELECT r FROM (VALUES (1, 2), (3, 4)) r(a, b)");
     assert_eq!(lines[1], r#"  Output: ROW("*VALUES*".column1, "*VALUES*".column2)"#);
 }
+
+#[test]
+fn distinct_keys_that_are_not_columns_are_parenthesized() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(&mut s, "CREATE TABLE d (c text) PARTITION BY LIST (c);
+        CREATE TABLE d1 PARTITION OF d FOR VALUES IN ('a');
+        CREATE TABLE d2 PARTITION OF d FOR VALUES IN ('b')");
+    let lines = plan(&mut s, "EXPLAIN (COSTS OFF) SELECT DISTINCT lower(c) FROM d");
+    assert_eq!(lines[1], "  Group Key: (lower(d.c))");
+    let lines = plan(&mut s, "EXPLAIN (COSTS OFF) SELECT '123'::xid UNION SELECT '123'::xid");
+    assert_eq!(lines[1], "  Group Key: ('123'::xid)");
+}

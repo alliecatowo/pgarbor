@@ -63,6 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
+use crate::explain::HASH_OUTPUT;
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
@@ -859,6 +860,16 @@ impl<'a> Builder<'a> {
         if let NodeKind::Gather(g) = &node.kind {
             if !g.single_copy {
                 parallel_aware(&g.input, &mut self.aware);
+                if !g.append_aware {
+                    let mut appends = Vec::new();
+                    appends_below(&g.input, &mut appends);
+                    self.aware.retain(|found| !appends.contains(found));
+                }
+                let mut scans = Vec::new();
+                g.input.driving_scans(&mut scans);
+                for scan in g.serial.iter().filter_map(|&at| scans.get(at)) {
+                    self.aware.retain(|found| !std::ptr::eq(*found, *scan));
+                }
             }
         }
         let actual = match (own, above) {
@@ -903,8 +914,8 @@ impl<'a> Builder<'a> {
                     aware: false,
                     disabled: false,
                     members: Vec::new(),
-                    // It returns the rows of its input as they are.
-                    props: inner.props.iter().filter(|p| p.key == "Output").cloned().chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
+                    // It returns the rows of its input as they are, named as the values that this one computed.
+                    props: node.props.iter().filter(|p| p.key == HASH_OUTPUT).map(|p| Prop { key: "Output".into(), ..p.clone() }).chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
                     children: vec![inner],
                 });
             } else {
@@ -952,6 +963,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        props.retain(|p| p.key != HASH_OUTPUT);
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
@@ -1117,6 +1129,7 @@ impl<'a> Builder<'a> {
                 Some(ShownProject::Result) => ("Result", Vec::new()),
                 None => return Err(hidden_node()),
             },
+            NodeKind::Filter(f) if f.gate => ("Result", Vec::new()),
             NodeKind::Filter(_) | NodeKind::BindCtes(_) => return Err(hidden_node()),
         };
         Ok((name.to_string(), extra))
@@ -1181,6 +1194,13 @@ fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
     }
 }
 
+fn appends_below(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    if matches!(node.kind, NodeKind::Append(_)) {
+        found.push(node);
+    }
+    node.children().into_iter().for_each(|child| appends_below(child, found));
+}
+
 fn hidden_node() -> PgError {
     PgError::new(SqlState::INTERNAL_ERROR, "EXPLAIN: a hidden plan node reached the renderer")
 }
@@ -1189,7 +1209,7 @@ fn hidden_node() -> PgError {
 fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
-        NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::Filter(f) if !f.gate => Some(&f.input),
         NodeKind::Gather(g) if g.hidden => Some(&g.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,

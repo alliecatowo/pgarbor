@@ -39,7 +39,7 @@ pub(super) fn count(cx: &mut ExecContext, table: Oid) -> Result<Option<HeapCount
         own_rows(&mut Executor::new(&mut rt, cx), &td, 0, None)?
     };
     // A table never counted that has no rows stays never counted.
-    if own.total == 0 && snap.relation_stats(table).is_none_or(|s| s.tuples < 0.0) {
+    if own.total == 0 && super::store::latest(cx, table)?.is_none_or(|s| s.tuples < 0.0) {
         return Ok(None);
     }
     Ok(Some(HeapCount {

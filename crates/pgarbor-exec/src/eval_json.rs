@@ -380,6 +380,18 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
             Datum::Json(s) => parse::parse_jsonb_in(ex.cx.se.io_ctx().env.database_text().encoding, ex.cx.se.io.max_stack_depth_kb, &s)?,
             _ => return finish(ex, e, Datum::Null, row),
         };
+        // A JSON default that is a boolean reads `true` or `false` in a string result, where a matched item
+        // reads as the SQL boolean does.
+        let env: &dyn pgarbor_types::TypeEnv = &ex.cx.se.env;
+        let base = pgarbor_types::registry::base_type(env, d.ty.oid);
+        let json = match json {
+            pgarbor_types::json::Jsonb::Bool(b)
+                if e.op == pgarbor_sql::ir::SqlJsonOp::Value && pgarbor_types::registry::type_category(env, base) == b'S' =>
+            {
+                pgarbor_types::json::Jsonb::String(b.to_string())
+            }
+            other => other,
+        };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
     // With ERROR ON ERROR nothing here is a soft error.

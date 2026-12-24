@@ -524,7 +524,7 @@ fn ctid_range(ex: &mut Executor, search: &TidSearch) -> Result<Option<(u64, u64)
 }
 
 /// Row ids of the rows with a ctid that `wanted` accepts, in the order of their ctids. Reads the whole table.
-fn rows_by_slot(ex: &mut Executor, td: &TableDesc, wanted: &dyn Fn(u64) -> bool) -> Result<BTreeMap<u64, u64>> {
+pub(crate) fn rows_by_slot(ex: &mut Executor, td: &TableDesc, wanted: &dyn Fn(u64) -> bool) -> Result<BTreeMap<u64, u64>> {
     let mut at = BTreeMap::new();
     let mut cursor = HeapCursor::for_query(td.oid);
     let none = vec![false; td.ncols()];

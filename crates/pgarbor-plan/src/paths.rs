@@ -18,6 +18,7 @@ use std::rc::Rc;
 use pgarbor_common::{PgError, Result};
 
 use crate::context::PlannerState;
+use crate::partprune::PruneTree;
 use crate::plan::{Estimate, PlanNode, SortKeySpec};
 use crate::scan_cost::{Cost, SortSize, FUZZ};
 use crate::wanted::Equal;
@@ -39,6 +40,8 @@ pub(crate) struct Path {
     pub level: u32,
     /// The inputs of an `Append`, each with the columns of the whole: a node of the same kind above it takes these instead.
     pub parts: Vec<Rc<Path>>,
+    /// The run-time pruning of `parts`, whose children it counts.
+    pub prune: Option<Rc<PruneTree>>,
     /// Builds the node, see [`Path::build`].
     pub make: Make,
 }
@@ -51,7 +54,7 @@ impl std::fmt::Debug for Path {
 
 impl Path {
     pub fn new(st: &PlannerState<'_>, cost: Cost, rows: f64, width: f64, make: impl Fn(&mut PlannerState<'_>) -> Result<PlanNode> + 'static) -> Path {
-        Path { disabled: 0, cost, rows, width, order: Vec::new(), level: st.cur_level, parts: Vec::new(), make: Rc::new(make) }
+        Path { disabled: 0, cost, rows, width, order: Vec::new(), level: st.cur_level, parts: Vec::new(), prune: None, make: Rc::new(make) }
     }
 
     /// The only way there is: its node is made already.
@@ -321,7 +324,7 @@ mod tests {
     fn path(startup: f64, total: f64, disabled: u32) -> Path {
         let make: Make = Rc::new(|_: &mut PlannerState<'_>| Err(pgarbor_common::PgError::internal("not to be built")));
         let cost = Cost { startup, total };
-        Path { disabled, cost, rows: 100.0, width: 4.0, order: Vec::new(), level: 0, parts: Vec::new(), make }
+        Path { disabled, cost, rows: 100.0, width: 4.0, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, make }
     }
 
     fn totals(rel: &Rel) -> Vec<f64> {

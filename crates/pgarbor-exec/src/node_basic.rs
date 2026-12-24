@@ -319,6 +319,9 @@ impl RowSource for MaterializeOp {
 /// Builds a Filter operator (module docs).
 pub fn build_filter(_node: &PlanNode, n: &FilterNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let input = b.child(&n.input)?;
+    if n.gate {
+        return Ok(Box::new(crate::node_gate::GateOp::new(input, n.predicate.clone())));
+    }
     Ok(Box::new(FilterOp { input, predicate: n.predicate.clone(), ticks: 0 }))
 }
 

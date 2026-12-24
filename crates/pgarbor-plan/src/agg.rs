@@ -44,7 +44,7 @@ use crate::paths::{Goal, Path, Rel};
 use crate::plan::AppendNode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
+use pgarbor_sql::ir::{Aggref, BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
@@ -162,7 +162,8 @@ fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr
 /// the key, so a key without any, such as `now()` or `(SELECT 1)`, is NULL only where it is the grouping
 /// target itself; the same expression anywhere else keeps its value (but not a bare column of an
 /// enclosing query, nor a volatile or set-returning key). Such a target, and the window keys equal to
-/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]).
+/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]). Elsewhere it is read from a row of the group, so it
+/// is NULL in the one group that has none, that of the empty grouping set over no rows ([`read_fixed_keys`]).
 pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<()> {
     if sel.group_by.sets.is_none() {
         return Ok(());
@@ -194,6 +195,61 @@ pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<(
         st.fixed_keys.push(key);
     }
     Ok(())
+}
+
+/// `sel` with the grouping keys that read no row, where it uses them for something else than the key, as an aggregate that
+/// is NULL over no rows (PG `substitute_grouped_columns` makes them columns of the grouped rows). `None` if it has none.
+pub(crate) fn read_fixed_keys(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    if !sel.group_by.sets.as_ref().is_some_and(|sets| sets.iter().any(Vec::is_empty)) {
+        return Ok(None);
+    }
+    let mut keys: Vec<BoundExpr> = Vec::new();
+    for idx in &sel.group_by.exprs {
+        let Some(e) = sel.target_list.get(*idx).map(|t| &t.expr) else { continue };
+        if !keys.contains(e) && !matches!(e.kind, ExprKind::Column(_)) && !e.contains_srf() && !calls_volatile(e) && !reads_row(e)? {
+            keys.push(e.clone());
+        }
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut out = sel.clone();
+    let mut found = false;
+    const ANY_VALUE: u32 = 6291;
+    let mut replace = |e: BoundExpr| match &e.kind {
+        ExprKind::Aggref(_) | ExprKind::Grouping(_) | ExprKind::SubLink(_) if !keys.contains(&e) => Ok((e, false)),
+        _ if keys.contains(&e) => {
+            let aggref = Aggref {
+                agg: ANY_VALUE,
+                name: "any_value".into(),
+                args: vec![e.clone()],
+                direct_args: Vec::new(),
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: false,
+                variadic: false,
+                levels_up: 0,
+                json: None,
+            };
+            let value = BoundExpr { kind: ExprKind::Aggref(Box::new(aggref)), ty: e.ty, collation: e.collation };
+            found = true;
+            if !st.fixed_values.iter().any(|(known, _)| *known == value) {
+                st.fixed_values.push((value.clone(), e));
+            }
+            Ok((value, false))
+        }
+        _ => Ok((e, true)),
+    };
+    let is_key = |i: usize| sel.group_by.exprs.contains(&i);
+    let targets = out.target_list.iter_mut().enumerate().filter(|(i, _)| !is_key(*i)).map(|(_, t)| &mut t.expr);
+    for e in targets.chain(&mut out.having) {
+        let own = std::mem::replace(e, BoundExpr::null(e.ty));
+        *e = own.transform_down(&mut replace)?;
+    }
+    out.has_aggs |= found;
+    Ok(found.then_some(out))
 }
 
 /// Whether `e` reads a column of its own query level, in a sub-select too.
@@ -852,7 +908,7 @@ mod tests {
                 name: name.to_string(),
                 args,
                 direct_args: Vec::new(),
-                kind: AggKind::Normal,
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
                 distinct: false,
                 filter: None,
                 order_by: Vec::new(),

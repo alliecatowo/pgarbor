@@ -250,7 +250,7 @@ impl Search {
             if semi && ((s.right.within(x) && s.right != x) || (s.right.within(y) && s.right != y)) {
                 continue;
             }
-            let (s_kind, s_right) = (s.kind, s.right);
+            let (s_kind, s_right, read_left) = (s.kind, s.right, s.read_left);
             let matched = if left.within(x) && right.within(y) {
                 Some((i, false, false))
             } else if left.within(y) && right.within(x) {
@@ -264,7 +264,7 @@ impl Search {
             };
             if let Some((_, swapped, _)) = matched {
                 // The condition reads its left side, which may not have done a semijoin that leaves out what it reads.
-                if left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
+                if read_left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
                     return Ok(None);
                 }
                 if found.is_some() {
@@ -355,6 +355,7 @@ impl Search {
                 kind: Kind::Inner,
                 id: 0,
                 min_left: left,
+                read_left: left,
                 min_right: right,
                 left,
                 right,
@@ -384,7 +385,8 @@ impl Search {
     fn build(&mut self, st: &PlannerState, relids: Relids, a: usize, b: usize, special: &Special, clauses: &[usize]) -> Result<usize> {
         let (x, y) = (&self.rels[a], &self.rels[b]);
         let rows = self.p.join_rows(st, special, relids, clauses, (x.rows, y.rows))?;
-        let mut rel = Rel::new(relids, rows, self.p.width(relids));
+        let mut rel = Rel::new(relids, rows, self.p.width(st, relids));
+        rel.computes = self.p.computed_cost(st, relids, &[self.rels[a].relids, self.rels[b].relids]);
         rel.first_rows = self.first_rows;
         rel.reads = x.reads.or(y.reads).minus(relids);
         rel.reads_directly = x.reads_directly.or(y.reads_directly).minus(relids);
@@ -392,6 +394,10 @@ impl Search {
             if !self.p.clauses[*c].required.within(relids) && !rel.joins.contains(c) {
                 rel.joins.push(*c);
             }
+        }
+        // Else no order would be found in which the rows that a value computed here reads come first.
+        for c in self.p.computed.iter().filter(|c| c.at.within(relids) && !c.at.within(self.rels[a].relids) && !c.at.within(self.rels[b].relids)) {
+            rel.reads_directly = rel.reads_directly.or(c.reads.minus(relids));
         }
         rel.class_joins = self.p.classes_leave(relids);
         self.rels.push(rel);
@@ -430,7 +436,7 @@ impl Search {
             disabled: 0,
             width: r.width,
             keys: Vec::new(),
-            needs: Relids::EMPTY,
+            needs: r.reads,
             checks: Vec::new(),
             searches: false,
             keeps_rows: true,
@@ -1128,7 +1134,8 @@ impl Search {
             return Ok(None);
         }
         let y = self.rels[inner].relids;
-        let reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        let mut reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        reads.extend(self.p.computed_reads(y));
         if (i.checks.is_empty() && reads.is_empty()) || (!extra.unique && matches!(how, Match::Semi | Match::Anti)) {
             return Ok(None);
         }

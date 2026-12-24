@@ -549,6 +549,7 @@ impl Assign<'_, '_> {
                     self.relation_columns(*oid)
                 }
                 RangeKind::Transition { table, .. } => self.relation_columns(table.relation),
+                RangeKind::Computed { exprs, .. } => exprs.iter().map(|(_, e)| e.collation).collect(),
                 RangeKind::Subquery { query } => self.query(query)?.into_iter().map(State::collation).collect(),
                 RangeKind::Values { values } => self.values(&mut values.rows)?,
                 RangeKind::Cte { cte_index, levels_up, collations, .. } => {

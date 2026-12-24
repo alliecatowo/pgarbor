@@ -112,7 +112,8 @@ pub fn push_down_quals(
     // Outer-join reduction, then distribution of the quals through the join tree.
     let mut plan = plan;
     let mut ctx: Vec<BoundExpr> = work.clone();
-    reduce_outer_joins(&mut plan, &mut ctx);
+    reduce_outer_joins(st, &mut plan, &mut ctx);
+    let plan = crate::one_row::drop_one_rows(st, plan)?;
     let plan = distribute(plan, work)?;
     Ok(wrap_residual(plan, top))
 }
@@ -286,28 +287,37 @@ fn column_in_rels(c: &ColumnRef, rels: &[u32]) -> bool {
 // ---------------------------------------------------------------------------------------------
 
 /// Does some non-volatile qual in `ctx` reject rows whose `rels` columns are all NULL?
-fn null_rejected(ctx: &[BoundExpr], rels: &[u32]) -> bool {
+fn null_rejected(st: &PlannerState, level: u32, ctx: &[BoundExpr], rels: &[u32]) -> bool {
     if rels.is_empty() {
         return false;
     }
-    ctx.iter()
-        .any(|q| !is_volatile(q) && touches(&expr_relids(q), rels) && not_true(q, rels))
+    let rejects = |q: &BoundExpr, rels: &[u32]| touches(&expr_relids(q), rels) && not_true(q, rels);
+    // A value of a merged sub-query is NULL with the row of its only entry, and otherwise where the expression is (PG
+    // `find_nonnullable_rels`).
+    let several = |rt: &u32| st.computed.get(&(level, *rt)).is_some_and(|c| c.members.len() > 1);
+    let known: Vec<u32> = rels.iter().copied().filter(|rt| !several(rt)).collect();
+    ctx.iter().filter(|q| !is_volatile(q)).any(|q| {
+        rejects(q, &known) || {
+            let reads_value = !st.computed.is_empty() && expr_relids(q).iter().any(|rt| st.computed.contains_key(&(level, *rt)));
+            reads_value && crate::placeholder::spread(st, level, q.clone(), &|_| false).is_ok_and(|q| rejects(&q, rels))
+        }
+    })
 }
 
 /// Reduce outer joins that are null-rejected by a qual applied above them (module docs). `ctx` holds
 /// the quals that filter every row of `plan` (WHERE conjuncts, quals of enclosing inner joins and of
 /// enclosing filters). Top-down: a join reduced to INNER contributes its own quals to its children.
-pub(crate) fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
+pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr>) {
     match &mut plan.node {
         LogicalNode::Filter(f) => {
             let mark = ctx.len();
             ctx.extend(f.quals.iter().cloned());
-            reduce_outer_joins(&mut f.input, ctx);
+            reduce_outer_joins(st, &mut f.input, ctx);
             ctx.truncate(mark);
         }
         LogicalNode::Join(j) => {
-            let kill_left = null_rejected(ctx.as_slice(), &j.left.rels);
-            let kill_right = null_rejected(ctx.as_slice(), &j.right.rels);
+            let kill_left = null_rejected(st, plan.level, ctx.as_slice(), &j.left.rels);
+            let kill_right = null_rejected(st, plan.level, ctx.as_slice(), &j.right.rels);
             j.join_type = match j.join_type {
                 JoinType::Left if kill_right => JoinType::Inner,
                 JoinType::Right if kill_left => JoinType::Inner,
@@ -325,12 +335,12 @@ pub(crate) fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr
             if matches!(j.join_type, JoinType::Inner | JoinType::Right) {
                 ctx.extend(j.quals.iter().cloned());
             }
-            reduce_outer_joins(&mut j.left, ctx);
+            reduce_outer_joins(st, &mut j.left, ctx);
             ctx.truncate(mark);
             if matches!(j.join_type, JoinType::Inner | JoinType::Left) {
                 ctx.extend(j.quals.iter().cloned());
             }
-            reduce_outer_joins(&mut j.right, ctx);
+            reduce_outer_joins(st, &mut j.right, ctx);
             ctx.truncate(mark);
         }
         // Leaves and every other node are boundaries: sub-plans are separate query levels.
@@ -344,7 +354,7 @@ pub(crate) fn reduce_outer_joins(plan: &mut LogicalPlan, ctx: &mut Vec<BoundExpr
 
 /// Push `quals` (WHERE-level: each holds for every output row of `plan`) as deep as legal. Quals that
 /// cannot move are returned as a `Filter` above the node.
-fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
+pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<LogicalPlan> {
     let LogicalPlan {
         node,
         vars,

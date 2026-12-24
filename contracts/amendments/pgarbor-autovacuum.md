@@ -10,8 +10,9 @@ PostgreSQL 18.6 vacuums and analyzes changed tables in the background.
   deadlock check of its own.
 - Drop or copy of a database and deletion of a branch terminate its workers and wait for them.
 - `RelStats` counts autovacuum's runs apart (`autovacuum_count`, `last_autoanalyze`, ...).
-- A worker waits 200 ms at most for another lock (except against wraparound): catalog rows changed by an
-  open schema change are held, where PostgreSQL's workers update estimates in place.
+- A worker waits 200 ms at most for another lock (except against wraparound). Statistics need only the table's
+  lock ([pgarbor-catalog-statistics-writes](pgarbor-catalog-statistics-writes.md)); what still needs the schema's
+  lock is a sticky flag of `pg_class` and `datfrozenxid`.
 
 ## The server log and the launcher
 

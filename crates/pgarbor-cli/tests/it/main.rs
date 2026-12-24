@@ -30,4 +30,5 @@ mod shell_base_io;
 mod shell_psql;
 mod shell_pty;
 mod shell_piped;
+mod replica_identity_footer;
 mod sugar_suggest;

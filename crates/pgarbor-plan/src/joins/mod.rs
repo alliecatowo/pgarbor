@@ -7,7 +7,9 @@
 //! | the ways to read each range entry | [`base`] |
 //! | all orders and methods of joins, by cost | [`search`], [`paths`], [`sizes`] |
 //! | the plan nodes of the cheapest one | [`make`] |
+//! | values of merged sub-queries, which keep their place | [`computed`] |
 mod base;
+mod computed;
 pub(crate) mod classes;
 mod make;
 mod paths;
@@ -44,6 +46,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
     p.note_above(lp);
     let groups = p.deconstruct(st, tree)?;
     p.base_equalities(st)?;
+    p.note_sources();
     p.settle_entries(st)?;
     let specs = equal.needed(&goal.order);
     let mut keys = Vec::new();

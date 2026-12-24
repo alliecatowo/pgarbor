@@ -70,7 +70,7 @@ pub fn diff(old: &CatalogSnapshot, new: &CatalogSnapshot) -> Invalidation {
     if !old.reads_same_partitions(new) {
         inv.changed.extend(old.still_read().chain(new.still_read()).map(ObjectAddress::relation));
     }
-    if old.ptr_eq(new) || old.version() == new.version() {
+    if old.ptr_eq(new) || (old.version() == new.version() && old.data().stats_stamp == new.data().stats_stamp) {
         return inv;
     }
     let (o, n) = (old.data(), new.data());

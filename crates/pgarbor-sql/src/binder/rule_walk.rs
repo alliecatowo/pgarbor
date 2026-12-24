@@ -59,6 +59,11 @@ pub fn walk_range(entries: &mut [crate::ir::RangeEntry], depth: u32, f: &mut Vis
                     walk_expr(e, depth, f)?;
                 }
             }
+            RangeKind::Computed { exprs, .. } => {
+                for (_, e) in exprs {
+                    walk_expr(e, depth, f)?;
+                }
+            }
             RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
         }
     }

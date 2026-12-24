@@ -55,7 +55,7 @@ use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{AggCall, AggSplit, AggStrategy, AggregateNode, NodeKind, PlanNode, SortKeySpec, WindowCall};
 use crate::node_window::WindowInput;
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::agg::{make_aggregate, AggSpec, AggState, SortOrder};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind, AGGREGATES};
@@ -567,8 +567,14 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         _ => &[],
     };
     if n.split == AggSplit::Final {
+        // Append's keys are read off the rows of a part, which start with its group keys; the group keys here are the
+        // part's own, read off the rows below it. Gather's are written as the group keys are.
         for spec in merged_by {
-            if let Some(at) = n.group_keys.iter().position(|k| *k == spec.expr) {
+            let at = match (&n.input.kind, &spec.expr.kind) {
+                (NodeKind::Append(_), ExprKind::InputRef(slot)) => Some(*slot as usize).filter(|at| *at < nkeys),
+                _ => n.group_keys.iter().position(|k| *k == spec.expr),
+            };
+            if let Some(at) = at {
                 merge.push((at, SortKeyRt::from_spec(spec)));
             }
         }

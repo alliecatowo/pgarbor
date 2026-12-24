@@ -491,10 +491,8 @@ fn stage_tokens(
         let (toks, cte_ov) = extract_cte_overriding(toks, src)?;
         cte_overriding = cte_ov;
         policy_as_option(&toks, src)?;
-        let (toks, merge_ov) = merge_insert_forms(toks);
-        if merge_ov.is_some() {
-            overriding = merge_ov;
-        }
+        // The OVERRIDING clauses of MERGE INSERT actions are read per action by the binder.
+        let (toks, _) = merge_insert_forms(toks);
         let (toks, layout) = table_layout::extract(toks, src)?;
         table_layout = layout;
         if foreign.is_some() {
@@ -6070,56 +6068,104 @@ fn statement_head(toks: &[TokenWithSpan]) -> Option<usize> {
     Some(at)
 }
 
+/// Record the indirected targets of the UPDATE, INSERT or MERGE whose keyword is token `head`; `toks` ends
+/// where that statement does.
+fn scan_statement_targets(toks: &[TokenWithSpan], head: usize, found: &mut Vec<IndirectedTarget>) {
+    match bare_word(&toks[head].token).as_deref() {
+        Some("UPDATE") => {
+            if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
+                scan_target_list(toks, set + 1, &["WHERE", "FROM", "RETURNING"], false, found);
+            }
+        }
+        Some("INSERT") => {
+            if let Some(open) = insert_column_list_open(toks, head) {
+                scan_target_list(toks, open, &[], true, found);
+            }
+            if let Some(do_at) = find_depth0_word(toks, head + 1, "DO") {
+                if let Some(upd) = next_significant(toks, do_at + 1) {
+                    if bare_word(&toks[upd].token).as_deref() == Some("UPDATE") {
+                        if let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
+                            scan_target_list(toks, set + 1, &["WHERE", "RETURNING"], false, found);
+                        }
+                    }
+                }
+            }
+        }
+        Some("MERGE") => {
+            let mut at = head + 1;
+            while let Some(upd) = find_depth0_word(toks, at, "UPDATE") {
+                if let Some(set) = next_significant(toks, upd + 1).filter(|&set| bare_word(&toks[set].token).as_deref() == Some("SET")) {
+                    scan_target_list(toks, set + 1, &["RETURNING"], false, found);
+                }
+                at = upd + 1;
+            }
+            let mut at = head + 1;
+            while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
+                if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
+                    scan_target_list(toks, open + 1, &[], true, found);
+                }
+                at = ins + 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The data-modifying statements a command holds, as (keyword, end): the command itself, also below
+/// `PREPARE .. AS` and `EXPLAIN`, and those of a `WITH` list, main statement and bodies alike.
+fn data_modifying_statements(toks: &[TokenWithSpan]) -> Vec<(usize, usize)> {
+    let head = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
+        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
+        _ => Some(head),
+    });
+    let mut out = Vec::new();
+    let mut pending: Vec<(usize, usize)> = head.map(|head| (head, toks.len())).into_iter().collect();
+    while let Some((head, end)) = pending.pop() {
+        match bare_word(&toks[head].token).as_deref() {
+            Some("UPDATE" | "INSERT" | "MERGE") => out.push((head, end)),
+            Some("WITH") => {
+                // The bodies are parenthesized; the main statement is the first of these words outside them.
+                let mut depth = 0usize;
+                let mut open = 0usize;
+                for i in head + 1..end {
+                    match toks[i].token {
+                        Token::LParen => {
+                            if depth == 0 {
+                                open = i;
+                            }
+                            depth += 1;
+                        }
+                        Token::RParen => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                pending.extend(next_significant(toks, open + 1).filter(|&k| k < i).map(|k| (k, i)));
+                            }
+                        }
+                        _ if depth == 0 => {
+                            if matches!(bare_word(&toks[i].token).as_deref(), Some("SELECT" | "UPDATE" | "INSERT" | "DELETE" | "MERGE")) {
+                                // `SEARCH .. SET column` is a word of the list itself, never one of these.
+                                pending.push((i, end));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Rewrite the indirected column targets of UPDATE `SET` lists, of INSERT column lists and of the
 /// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
 /// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
 /// is returned as it is.
 fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
-    // `PREPARE name [(types)] AS statement` writes its targets as the statement itself would.
-    let prepared = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
-        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
-        _ => Some(head),
-    });
-    if let Some(head) = prepared {
-        match bare_word(&toks[head].token).as_deref() {
-            Some("UPDATE") => {
-                if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
-                    scan_target_list(toks, set + 1, &["WHERE", "FROM", "RETURNING"], false, &mut found);
-                }
-            }
-            Some("INSERT") => {
-                if let Some(open) = insert_column_list_open(toks, head) {
-                    scan_target_list(toks, open, &[], true, &mut found);
-                }
-                if let Some(do_at) = find_depth0_word(toks, head + 1, "DO") {
-                    if let Some(upd) = next_significant(toks, do_at + 1) {
-                        if bare_word(&toks[upd].token).as_deref() == Some("UPDATE") {
-                            if let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
-                                scan_target_list(toks, set + 1, &["WHERE", "RETURNING"], false, &mut found);
-                            }
-                        }
-                    }
-                }
-            }
-            Some("MERGE") => {
-                let mut at = head + 1;
-                while let Some(upd) = find_depth0_word(toks, at, "UPDATE") {
-                    if let Some(set) = next_significant(toks, upd + 1).filter(|&set| bare_word(&toks[set].token).as_deref() == Some("SET")) {
-                        scan_target_list(toks, set + 1, &["RETURNING"], false, &mut found);
-                    }
-                    at = upd + 1;
-                }
-                let mut at = head + 1;
-                while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
-                    if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
-                        scan_target_list(toks, open + 1, &[], true, &mut found);
-                    }
-                    at = ins + 1;
-                }
-            }
-            _ => {}
-        }
+    for (head, end) in data_modifying_statements(toks) {
+        scan_statement_targets(&toks[..end], head, &mut found);
     }
     if found.is_empty() {
         return Ok(toks.to_vec());
@@ -6391,13 +6437,13 @@ fn policy_as_option(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
 /// becomes `THEN INSERT VALUES (DEFAULT)` (same effect with the implicit column list: the first column gets its
 /// default, every other column too), and `THEN INSERT [(cols)] OVERRIDING {SYSTEM|USER} VALUE` loses the clause,
 /// which is returned for the binder (one clause per statement; the last one wins).
-fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<crate::ir::stmt::Overriding>) {
+fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Vec<Option<crate::ir::stmt::Overriding>>) {
     let has_merge = toks.iter().any(|t| bare_word(&t.token).as_deref() == Some("MERGE"));
     if !has_merge {
-        return (toks, None);
+        return (toks, Vec::new());
     }
     let mut out: Vec<TokenWithSpan> = Vec::with_capacity(toks.len() + 2);
-    let mut overriding = None;
+    let mut overriding_of_insert = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
         let is_insert = bare_word(&toks[i].token).as_deref() == Some("INSERT")
@@ -6405,13 +6451,17 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
                 .iter()
                 .rev()
                 .find(|t| !matches!(t.token, Token::Whitespace(_)))
-                .is_some_and(|t| bare_word(&t.token).as_deref() == Some("THEN"));
+                .is_some_and(|t| bare_word(&t.token).as_deref() == Some("THEN"))
+            && next_significant(&toks, i + 1).is_some_and(|n| {
+                matches!(toks[n].token, Token::LParen) || matches!(bare_word(&toks[n].token).as_deref(), Some("DEFAULT" | "OVERRIDING" | "VALUES"))
+            });
         if !is_insert {
             out.push(toks[i].clone());
             i += 1;
             continue;
         }
         out.push(toks[i].clone());
+        overriding_of_insert.push(None);
         let mut k = next_significant(&toks, i + 1);
         // `DEFAULT VALUES`
         if let Some(d) = k {
@@ -6469,7 +6519,9 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
                 let value_at = kind_at.and_then(|x| next_significant(&toks, x + 1));
                 if let (Some(kind), Some(v)) = (kind, value_at) {
                     if bare_word(&toks[v].token).as_deref() == Some("VALUE") {
-                        overriding = Some(kind);
+                        if let Some(last) = overriding_of_insert.last_mut() {
+                            *last = Some(kind);
+                        }
                         j = v + 1;
                     }
                 }
@@ -6477,7 +6529,31 @@ fn merge_insert_forms(toks: Vec<TokenWithSpan>) -> (Vec<TokenWithSpan>, Option<c
         }
         i = j;
     }
-    (out, overriding)
+    (out, overriding_of_insert)
+}
+
+/// The `OVERRIDING` of each `INSERT` action of the MERGE that starts at `merge_at` in `text`, in order: the
+/// actions up to the end of that statement, a `;` or the parenthesis that closes around it. Empty if `text`
+/// does not tokenize.
+pub(crate) fn merge_insert_overriding(text: &str, merge_at: sqlparser::tokenizer::Location) -> Vec<Option<crate::ir::stmt::Overriding>> {
+    let Ok(toks) = Tokenizer::new(&PostgreSqlDialect {}, text).tokenize_with_location() else { return Vec::new() };
+    let at = |t: &TokenWithSpan| (t.span.start.line, t.span.start.column);
+    let start = (merge_at.line, merge_at.column);
+    let mut depth = 0usize;
+    let own: Vec<TokenWithSpan> = toks
+        .into_iter()
+        .skip_while(|t| at(t) < start)
+        .take_while(|t| match t.token {
+            Token::LParen => {
+                depth += 1;
+                true
+            }
+            Token::RParen => depth.checked_sub(1).map(|d| depth = d).is_some(),
+            Token::SemiColon => depth > 0,
+            _ => true,
+        })
+        .collect();
+    merge_insert_forms(own).1
 }
 
 /// `OVERRIDING` clauses of data-modifying CTEs, keyed by where their `INSERT` keyword starts.
@@ -7566,6 +7642,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
         return Ok(toks.to_vec());
     }
+    let toks = &crate::added_column_options::mark(toks, src)?;
     let mut out = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {

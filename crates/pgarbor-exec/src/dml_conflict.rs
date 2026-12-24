@@ -197,7 +197,7 @@ fn resolve_conflict(
         }
     }
     let mut new_row = target;
-    dml_update::with_row_memo(ex, |ex| {
+    ex.per_row(|ex| {
         for (attnum, expr) in assignments.iter() {
             let value = eval::eval(ex, expr, &eval_row)?;
             let slot = slot_index(root.ncols(), *attnum)?;

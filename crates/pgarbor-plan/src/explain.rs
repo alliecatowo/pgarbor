@@ -151,6 +151,9 @@ impl ColumnNamer for PlanColumnNamer {
             return None;
         }
         let (alias, cols) = self.ranges.get((col.rt_index as usize).checked_sub(1)?)?;
+        if alias == "*MERGE ACTION*" {
+            return Some("MERGE_ACTION()".to_string());
+        }
         let name = pgarbor_types::text::format::quote_identifier(cols.get(col.attnum as usize - 1)?).ok()?;
         if self.qualify {
             Some(format!("{}.{}", pgarbor_types::text::format::quote_identifier(alias).ok()?, name))
@@ -270,6 +273,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The CTE name lives in `Plan::ctes`, which a node label cannot reach (see contract_breaks).
             return Err(PgError::unimplemented("PLN-15", "EXPLAIN of a CTE scan (CTE name not available to the label)"));
         }
+        NodeKind::Filter(f) if f.gate => "Result".to_string(),
         NodeKind::Filter(f) => label_of(&f.input, verbose)?,
         NodeKind::Project(p) => match &p.shown {
             Some(ShownProject::Subquery { alias }) => format!("Subquery Scan on {}", quote_identifier(alias)?),
@@ -409,7 +413,23 @@ struct PropNamer<'x, 'p> {
 
 impl PropNamer<'_, '_> {
     fn known(&self, e: &BoundExpr) -> Option<String> {
-        self.sc.below.iter().find(|k| k.level == self.sc.level && k.expr == *e).map(|k| k.text(self.sc))
+        let known = self.sc.below.iter().find(|k| k.level == self.sc.level && k.expr == *e).map(|k| k.text(self.sc));
+        // A grouping key without columns is read from the rows of the group.
+        known.or_else(|| {
+            let (_, key) = self.st.fixed_values.iter().find(|(value, _)| value == e)?;
+            render_one(self.st, key, self.sc).ok().map(|text| format!("({text})"))
+        })
+    }
+
+    /// The value of a merged sub-query: as a node below calls it, or the expression where this one computes it.
+    fn value(&self, col: &ColumnRef) -> Option<String> {
+        let computed = self.st.computed.get(&(self.sc.level, col.rt_index))?;
+        let (_, expr) = computed.exprs.iter().find(|(attnum, _)| *attnum == col.attnum)?;
+        let known = |k: &&Known| k.level == self.sc.level && matches!(&k.expr.kind, ExprKind::Column(c) if c == col);
+        match self.sc.below.iter().find(known) {
+            Some(known) => Some(known.text(self.sc)),
+            None => render_one(self.st, expr, self.sc).ok(),
+        }
     }
 
     /// The column of a sub-select whose scan is not shown.
@@ -462,6 +482,9 @@ impl ColumnNamer for PropNamer<'_, '_> {
             if let Some((_, text)) = self.computed.iter().find(|(at, _)| *at == (col.rt_index, col.attnum)) {
                 return Some(text.clone());
             }
+        }
+        if let Some(text) = self.value(col) {
+            return Some(text);
         }
         if col.attnum > 0 {
             if col.rt_index == 0 {
@@ -866,6 +889,9 @@ fn prop_text(key: &str, text: String) -> Prop {
     Prop { key: key.to_string(), value: PropValue::Text(text) }
 }
 
+/// What [`hash_output`] leaves with the join for the node that only the printed plan has.
+pub(crate) const HASH_OUTPUT: &str = "Hash Output";
+
 fn prop_list(key: &str, items: Vec<String>) -> Prop {
     Prop { key: key.to_string(), value: PropValue::List(items) }
 }
@@ -929,9 +955,9 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
 
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    // PG's range table holds a FROM (VALUES ...) twice: as a subquery and as the values inside it.
-    let entries = |names: &[(String, Vec<String>)]| names.iter().map(|(name, _)| if name == "*VALUES*" { 2 } else { 1 }).sum::<usize>();
-    st.range_names.iter().map(|names| entries(names)).sum::<usize>() > 1 || !st.inherit_scans.is_empty()
+    // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
+    st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>() > 1
+        || !st.inherit_scans.is_empty()
 }
 
 /// Every expression a node owns (not its children's), used to find the sub-plans it references.
@@ -1264,7 +1290,7 @@ fn ann(
     pgarbor_common::stack::check()?;
     let drops_junk = drops_junk(node);
     let given = match &mut node.kind {
-        NodeKind::Filter(f) => {
+        NodeKind::Filter(f) if !f.gate => {
             pend.filters.push((f.predicate.clone(), terms_level(&f.input)));
             ann(st, &mut f.input, pend, outer, visited)?
         }
@@ -1302,6 +1328,7 @@ fn ann(
                 given.out = node.vars.iter().zip(&exprs).filter_map(value).collect();
                 given
             } else {
+                let named = computed_columns(st, within, &node.vars, &exprs);
                 if !drops_junk && pend.output.is_none() {
                     pend.output = Some((exprs, within));
                 }
@@ -1318,7 +1345,14 @@ fn ann(
                     let known = |v: &BoundExpr| given.out.iter().find(|k| k.level == within && k.expr == *v).cloned();
                     node.vars.iter().filter_map(known).collect()
                 } else {
-                    values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?
+                    let mut out = Vec::new();
+                    for (v, e) in named {
+                        let (bare, qualified) = both_texts(st, &e, scope, &given.windows)?;
+                        let texts = if matches!(e.kind, ExprKind::Column(_)) { (bare, qualified) } else { (format!("({bare})"), format!("({qualified})")) };
+                        out.push(Known { level: within, expr: v, bare: texts.0, qualified: texts.1 });
+                    }
+                    out.extend(values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?);
+                    out
                 };
                 given
             }
@@ -1337,6 +1371,12 @@ fn ann(
     node.props.clear();
     ann_owned_subplans(st, node, &given.under, outer, visited)?;
     Ok(given)
+}
+
+/// The values of merged sub-queries that a projection computes ([`crate::placeholder`]).
+fn computed_columns(st: &PlannerState<'_>, level: u32, vars: &[BoundExpr], exprs: &[BoundExpr]) -> Vec<(BoundExpr, BoundExpr)> {
+    let is_name = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)));
+    vars.iter().zip(exprs).filter(|(v, e)| v != e && is_name(v)).map(|(v, e)| (v.clone(), e.clone())).collect()
 }
 
 /// `e` with bare and with qualified column names.
@@ -1372,6 +1412,11 @@ fn values_of(
         let (bare, qualified) = match &v.kind {
             ExprKind::Const(_) => continue,
             ExprKind::Column(c) if c.attnum == 0 && is_values(st, level, c.rt_index) => both_texts(st, v, scope, windows)?,
+            // The value of a merged sub-query, computed in the target list of this node.
+            ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)) => {
+                let known = |c: ColumnRef| out.iter().chain(below).any(|k| k.level == level && matches!(&k.expr.kind, ExprKind::Column(x) if *x == c));
+                both_texts(st, &crate::placeholder::spread(st, level, v.clone(), &known)?, scope, windows)?
+            }
             ExprKind::Column(c) => match scan_term(st, level, c) {
                 Some(term) if !term.simple && computed(v) => (term.bare.clone(), term.qualified.clone()),
                 _ => continue,
@@ -1505,7 +1550,13 @@ fn ann_shown(
     for scan in std::mem::take(&mut pend.scans).iter().rev() {
         note_terms(st, scan, Scope { level: scan.within, qualify, outer: outer.as_slice(), below: &under, reads }, &windows)?;
     }
-    let props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
+    let mut props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
+    if let NodeKind::HashJoin(h) = &node.kind
+        && st.ctx.options.verbose
+    {
+        let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
+        props.extend(hash_output(st, &h.inner, scope)?);
+    }
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;
     let computed = |v: &BoundExpr| match &node.kind {
@@ -1530,6 +1581,26 @@ fn ann_shown(
         }
     }
     Ok(Given { under, out, windows, reads })
+}
+
+/// The output of the `Hash` node over `inner`: the same columns, by the names that `scope` has for what is computed there.
+fn hash_output(st: &PlannerState<'_>, inner: &PlanNode, scope: Scope<'_>) -> Result<Option<Prop>> {
+    let shown = |p: &&Prop| p.key == "Output";
+    // A projection has no node of its own, the one below it shows its columns.
+    let mut below = inner;
+    while let (None, NodeKind::Project(p)) = (below.props.iter().find(shown), &below.kind) {
+        below = &p.input;
+    }
+    let Some(own) = below.props.iter().find(shown) else { return Ok(None) };
+    let columns: Vec<&BoundExpr> = inner.vars.iter().filter(|e| !crate::index::is_unread(e)).collect();
+    let same = matches!(&own.value, PropValue::List(items) if items.len() == columns.len());
+    let value = if same {
+        let scope = Scope { qualify: multi_relation(st), ..scope };
+        PropValue::List(columns.into_iter().map(|e| render_one(st, e, scope)).collect::<Result<_>>()?)
+    } else {
+        own.value.clone()
+    };
+    Ok(Some(Prop { key: HASH_OUTPUT.into(), value }))
 }
 
 /// Note what the columns of the sub-select read by `scan` are called, now that the node `scope` is known for that computes
@@ -1644,6 +1715,12 @@ fn node_props(
         props.push(Prop { key: INNER_UNIQUE.to_string(), value: PropValue::Bool(unique) });
     }
     match &node.kind {
+        NodeKind::Filter(f) if f.gate => {
+            if let Some(text) = all_of(st, &[(f.predicate.clone(), level)], sc_up)? {
+                props.push(prop_text("One-Time Filter", text));
+            }
+            push_filter(st, &mut props, "Filter", None, &pend_var, sc_up)?;
+        }
         NodeKind::Result(r) => {
             let once: Vec<(BoundExpr, u32)> = r.one_time_filter.iter().map(|f| (f.clone(), level)).chain(pend_const).collect();
             if let Some(text) = all_of(st, &once, sc_up)? {
@@ -1800,7 +1877,11 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(render_one(st, e, sc_keys)?);
+                    // A constant stays one above a scan or an inheritance tree (PG `fix_upper_expr`). Above the
+                    // members of a set operation it is a column of theirs, shown in parentheses like any other.
+                    let constant = matches!(e.kind, ExprKind::Const(_))
+                        && !matches!(&d.input.kind, NodeKind::Append(a) if a.rels.is_empty());
+                    items.push(if constant { render_one(st, e, sc_keys)? } else { key_text(st, e, sc_keys)? });
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
@@ -1986,7 +2067,8 @@ pub fn explain_plan(
 pub fn is_shown(kind: &NodeKind) -> bool {
     match kind {
         NodeKind::Project(p) => p.shown.is_some(),
-        NodeKind::Filter(_) | NodeKind::BindCtes(_) => false,
+        NodeKind::Filter(f) => f.gate,
+        NodeKind::BindCtes(_) => false,
         _ => true,
     }
 }
@@ -2152,7 +2234,7 @@ mod tests {
 
     #[test]
     fn filter_label_is_the_child_label() {
-        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true) };
+        let filter = FilterNode { input: seq("t", "t"), predicate: BoundExpr::bool_const(true), gate: false };
         let node = PlanNode::new(NodeKind::Filter(Box::new(filter)), Vec::new());
         assert_eq!(node_label(&node, false).unwrap(), "Seq Scan on t");
     }

@@ -176,21 +176,26 @@ pub fn builtin_opfamilies() -> Vec<OpFamilyInfo> {
 
 /// Builtin operator classes (`builtin::OPCLASSES`).
 pub fn builtin_opclasses() -> Vec<OpClassInfo> {
-    builtin::OPCLASSES
-        .rows
-        .iter()
-        .map(|r| OpClassInfo {
-            oid: cell_oid(r.first().copied().flatten()),
-            method: cell_oid(r.get(1).copied().flatten()),
-            name: cell_str(r.get(2).copied().flatten()),
-            namespace: cell_oid(r.get(3).copied().flatten()),
-            owner: cell_oid(r.get(4).copied().flatten()),
-            family: cell_oid(r.get(5).copied().flatten()),
-            input_type: cell_oid(r.get(6).copied().flatten()),
-            is_default: r.get(7).copied().flatten() == Some("t"),
-            key_type: cell_oid(r.get(8).copied().flatten()),
-        })
-        .collect()
+    builtin::OPCLASSES.rows.iter().map(|r| opclass_of_row(r)).collect()
+}
+
+/// The built-in operator class `oid`, without making the others: the planner asks for one class many times over.
+fn builtin_opclass(oid: Oid) -> Option<OpClassInfo> {
+    builtin::OPCLASSES.rows.iter().find(|r| cell_oid(r.first().copied().flatten()) == oid).map(|r| opclass_of_row(r))
+}
+
+fn opclass_of_row(r: &[Option<&str>]) -> OpClassInfo {
+    OpClassInfo {
+        oid: cell_oid(r.first().copied().flatten()),
+        method: cell_oid(r.get(1).copied().flatten()),
+        name: cell_str(r.get(2).copied().flatten()),
+        namespace: cell_oid(r.get(3).copied().flatten()),
+        owner: cell_oid(r.get(4).copied().flatten()),
+        family: cell_oid(r.get(5).copied().flatten()),
+        input_type: cell_oid(r.get(6).copied().flatten()),
+        is_default: r.get(7).copied().flatten() == Some("t"),
+        key_type: cell_oid(r.get(8).copied().flatten()),
+    }
 }
 
 fn coll_from_builtin(c: &builtin::BuiltinCollation) -> CollInfo {
@@ -1127,7 +1132,7 @@ impl CatalogEnv {
             });
         }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
-            return builtin_opclasses().into_iter().find(|c| c.oid == oid).map(|c| self.current_opclass(c));
+            return builtin_opclass(oid).map(|c| self.current_opclass(c));
         }
         None
     }

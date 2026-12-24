@@ -318,7 +318,8 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
 /// Record `dependent -> referenced (deptype)` unless the referenced object is pinned or the edge is
 /// a self-reference.
 fn push(out: &mut Vec<DepEntry>, dependent: ObjectAddress, referenced: ObjectAddress, deptype: DepType) {
-    if referenced.is_pinned() || dependent == referenced {
+    let text_only = referenced == ObjectAddress::type_in_text(referenced.oid);
+    if referenced.is_pinned() || dependent == referenced || text_only {
         return;
     }
     out.push(DepEntry { dependent, referenced, deptype });

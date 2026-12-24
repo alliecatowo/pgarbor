@@ -489,7 +489,9 @@ impl Session {
         let new_version = snap.version();
         let rebound: Option<Rebound> = {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
-            let version_changed = ps.catalog_version != new_version;
+            // New statistics are a change too: the plan is made again, as after PostgreSQL's invalidation.
+            let new_statistics = ps.bound_snapshot.as_ref().is_some_and(|old| old.data().stats_stamp != snap.data().stats_stamp);
+            let version_changed = ps.catalog_version != new_version || new_statistics;
             let path_changed = ps.bound_path != *env.path();
             let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
             let replica_changed = ps.bound_replica != env.replica_role();

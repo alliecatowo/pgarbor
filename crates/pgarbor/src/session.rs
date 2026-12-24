@@ -196,7 +196,16 @@ impl Session {
     /// Drain notices that were raised outside statement output (rare; statement notices travel in
     /// `StatementOutput::notices`).
     pub fn take_notices(&mut self) -> Vec<PgError> {
-        std::mem::take(&mut self.pending_notices)
+        let mut notices = std::mem::take(&mut self.pending_notices);
+        notices.extend(self.record_shapes.take_warnings());
+        notices
+    }
+
+    /// The warnings that converting result rows for the client raised.
+    pub fn take_output_warnings(&self) -> Vec<PgError> {
+        let mut warnings = self.record_shapes.take_warnings();
+        self.filter_client_notices(&mut warnings);
+        warnings
     }
 
     /// [`Session::take_notices`] without those below `client_min_messages`. The wire layer sends them

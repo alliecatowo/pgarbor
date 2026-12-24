@@ -530,7 +530,7 @@ fn bind_using(
         let value = match kind {
             // PG `buildMergedJoinVar`: an inner join reads whichever side needs no coercion.
             JoinKind::Inner if lc != lexpr && rc == rexpr => rc,
-            JoinKind::Inner | JoinKind::Left => lc,
+            JoinKind::Inner | JoinKind::Left | JoinKind::Semi | JoinKind::Anti => lc,
             JoinKind::Right => rc,
             JoinKind::Full => BoundExpr::new(ExprKind::Coalesce(vec![lc, rc]), common),
         };

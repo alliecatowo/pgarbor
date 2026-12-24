@@ -1134,7 +1134,10 @@ fn cmd_add_column(
     } else {
         cd
     };
-    let BoundColDef { spec, constraints } = bind_column_def(b, cd, ev)?;
+    let mut plain = cd.clone();
+    let options = take_column_options(&mut plain);
+    let BoundColDef { mut spec, constraints } = bind_column_def(b, &plain, ev)?;
+    spec.fdw_options = super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
     if exists && !if_not_exists {
@@ -1162,6 +1165,36 @@ fn cmd_add_column(
         out.push(AlterTableCmd::AddConstraint(c));
     }
     Ok(())
+}
+
+/// Remove the marker of `OPTIONS (..)` from the column definition and return what it carries.
+fn take_column_options(cd: &mut ColumnDef) -> Vec<crate::ext_stmt::OptionElem> {
+    let mut options = Vec::new();
+    cd.options.retain(|option| {
+        let ColumnOption::Check(check) = &option.option else { return true };
+        let Expr::Function(call) = check.expr.as_ref() else { return true };
+        let marked = call.name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| i.value == crate::added_column_options::MARKER);
+        let FunctionArguments::List(list) = &call.args else { return !marked };
+        if marked {
+            let values: Vec<&Expr> = list
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            for pair in values.chunks(2) {
+                let [Expr::Identifier(name), Expr::Value(value)] = pair else { continue };
+                if let Value::SingleQuotedString(value) = &value.value {
+                    let action = pgarbor_catalog::ddl::foreign::OptionAction::Add;
+                    options.push(crate::ext_stmt::OptionElem { action, name: name.clone(), value: value.clone() });
+                }
+            }
+        }
+        !marked
+    });
+    options
 }
 
 fn cmd_drop_columns(

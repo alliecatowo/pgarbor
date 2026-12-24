@@ -43,6 +43,8 @@ pub struct Portal {
     serial: u64,
     /// A running FOR loop reads it (PG `PinPortal`): it is held when a procedure ends the transaction in the loop.
     pub pinned: bool,
+    /// Its query is still being opened (PG `PORTAL_NEW`/`PORTAL_DEFINED`): it is listed, but cannot be closed.
+    pub setting_up: bool,
     /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
     level: usize,
     /// Source text (`pg_cursors.statement`).
@@ -378,6 +380,7 @@ impl Portal {
             txn_id,
             serial: 0,
             pinned: false,
+            setting_up: false,
             level: 0,
             statement: String::new(),
             creation_ts: 0,
@@ -651,6 +654,31 @@ pub fn open(session: SessionKey, mut portal: Portal) -> Result<u64> {
     })
 }
 
+/// PG `PortalDefineQuery`: list cursor `name` while its query is opened, so that a command run by that query sees
+/// it and cannot close it yet. [`complete`] puts the opened cursor in its place; [`drop_portal`] removes it after an
+/// error. Returns the serial that identifies it.
+pub(crate) fn reserve(session: SessionKey, txn_id: u64, name: &str) -> Result<u64> {
+    let mut portal = Portal::new(name, Vec::new(), Source::rows(Vec::new()), false, txn_id);
+    portal.setting_up = true;
+    open(session, portal)
+}
+
+/// Replace the cursor that [`reserve`] made, keeping its serial and savepoint level.
+pub(crate) fn complete(session: SessionKey, name: &str, serial: u64, mut portal: Portal) -> Result<()> {
+    REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let key = (session, name.to_string());
+        let level = match registry.get(&key) {
+            Some(p) if p.serial == serial => p.level,
+            _ => return Err(missing(name)),
+        };
+        portal.serial = serial;
+        portal.level = level;
+        registry.insert(key, portal);
+        Ok(())
+    })
+}
+
 /// Give cursor `name`, opened without a query, what it reads.
 pub(crate) fn start(session: SessionKey, txn_id: u64, name: &str, columns: Vec<ColumnDesc>, source: Source) -> Result<()> {
     with_portal(session, txn_id, name, |p| {
@@ -680,6 +708,8 @@ pub fn with_portal<T>(session: SessionKey, txn_id: u64, name: &str, f: impl FnOn
 fn busy(portal: &Portal) -> Option<PgError> {
     let state = if portal.pinned {
         "pinned"
+    } else if portal.setting_up {
+        return Some(cursor_state(format!("cannot drop portal \"{}\" while it is being set up", portal.name)));
     } else if matches!(&*portal.source.borrow(), Source::Running) {
         "active"
     } else {

@@ -119,6 +119,24 @@ pub fn bind_row_operand_subquery(
     Ok(fields)
 }
 
+/// The sub-link a field of [`bind_row_operand_subquery`] selects from.
+pub(super) fn selected_row_link(field: &BoundExpr) -> Option<SubLink> {
+    let ExprKind::FieldSelect(select) = &field.kind else { return None };
+    match &select.arg.kind {
+        ExprKind::SubLink(link) => Some((**link).clone()),
+        _ => None,
+    }
+}
+
+/// The comparison of a row with the one row of a sub-select, as one sub-link: `test` of a `SubLink{Row}` is
+/// the whole comparison, whose fields read `link` (the same sub-query). The sub-select runs once however
+/// many of its columns the comparison reads (PG `ROWCOMPARE_SUBLINK` and its `testexpr`).
+pub(super) fn row_compare_link(link: SubLink, compared: BoundExpr) -> BoundExpr {
+    let ty = compared.ty;
+    let link = SubLink { test: Some(Box::new(compared)), ..link };
+    BoundExpr::new(ExprKind::SubLink(Box::new(link)), ty)
+}
+
 /// `Expr::InSubquery { expr, subquery, negated }`; `op_pos` is the position of `IN` (or `NOT`).
 pub fn bind_in_subquery(b: &mut Binder, e: &Expr, q: &Query, negated: bool, op_pos: Option<u32>, ec: ExprCtx) -> Result<BoundExpr> {
     check_sublinks_allowed(ec, op_pos)?;

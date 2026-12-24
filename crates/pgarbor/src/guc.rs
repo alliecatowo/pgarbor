@@ -1046,6 +1046,9 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
     if name.eq_ignore_ascii_case("createrole_self_grant") {
         check_key_words(def, text, &["set", "inherit"])?;
     }
+    if name.eq_ignore_ascii_case("output_plugin_libraries") {
+        check_list_syntax(def, text)?;
+    }
     let value = guc_value::normalize(def, text)?;
     // PG `check_default_with_oids`: tables cannot be declared WITH OIDS, so only `off` is accepted.
     if name.eq_ignore_ascii_case("default_with_oids") && value == "on" {
@@ -1055,6 +1058,16 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
         return Ok(clean_ascii(&value));
     }
     Ok(value)
+}
+
+/// The hook of a list of names that only has its syntax checked (PG `check_output_plugin_libraries`): the
+/// plugins themselves are not looked for.
+fn check_list_syntax(def: &GucDef, text: &str) -> Result<()> {
+    match pgarbor_catalog::search_path::split_identifier_string(text) {
+        Some(_) => Ok(()),
+        None => Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{}\": \"{text}\"", def.name))
+            .with_detail("List syntax is invalid.")),
+    }
 }
 
 /// The hook of a setting that lists key words (PG `check_createrole_self_grant`).
