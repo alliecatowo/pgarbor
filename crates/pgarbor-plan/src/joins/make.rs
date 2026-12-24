@@ -8,7 +8,11 @@ use super::paths::{Joined, Key, Match, Path, Unique, What};
 use super::problem::{Clause, Problem, UniqueBy};
 use super::relids::Relids;
 use super::search::{join_type, Search};
+use pgarbor_catalog::index_am::default_opclass;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::TypeId;
 
 use crate::pushdown::is_volatile;
 use crate::context::PlannerState;
@@ -171,9 +175,11 @@ impl Search {
         let exprs = self.plain_all(&by.exprs)?;
         match how {
             Unique::Already => Ok(input),
-            Unique::Hashed if exprs.iter().all(super::problem::is_column) => {
-                let mut group_keys = exprs;
-                for e in self.plain_all(&by.same)? {
+            // The columns a key only renames the type of are returned as they are (PG's plan does), as what is above
+            // can read them. Columns inside another expression are kept by the other way of doing this.
+            Unique::Hashed if exprs.iter().all(|e| matches!(renamed_column(st, e.clone()).kind, ExprKind::Column(_))) => {
+                let mut group_keys: Vec<BoundExpr> = Vec::new();
+                for e in exprs.into_iter().chain(self.plain_all(&by.same)?).map(|e| renamed_column(st, e)) {
                     if !group_keys.contains(&e) {
                         group_keys.push(e);
                     }
@@ -362,6 +368,16 @@ impl Search {
         let kind = MergeJoinNode { join_type: how, inner_unique: join.unique, left: outer, right: inner, left_keys, right_keys, qual };
         Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, padding, above, path))
     }
+}
+
+/// The column that `e` only gives another type, where rows are grouped alike by either: `regclass` as `oid`.
+fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
+    let column = strip_relabel(&e);
+    let class = |ty: TypeId| default_opclass(st.ctx.env, ty.oid, IndexMethod::Hash);
+    if matches!(column.kind, ExprKind::Column(_)) && column.ty != e.ty && class(column.ty).is_some() && class(column.ty) == class(e.ty) {
+        return column.clone();
+    }
+    e
 }
 
 /// `input` with a sort on top.
