@@ -53,3 +53,30 @@ fn a_plain_role_gets_the_same_catalog_plan() {
     s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("setup");
     assert_eq!(lines(&mut s, sql), superuser);
 }
+
+/// A locked row of `pg_class` is known by its `oid`, so no index-only scan answers it.
+#[test]
+fn rows_of_pg_class_are_locked_through_an_index_scan() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE t5 (a int)").expect("setup");
+    for (lock, name) in [("FOR UPDATE", "pg_type"), ("FOR SHARE", "t5")] {
+        let sql = format!("SELECT relname::text FROM pg_class WHERE relname = '{name}' {lock}");
+        assert_eq!(lines(&mut s, &sql), [name]);
+        assert_eq!(
+            lines(&mut s, &format!("EXPLAIN (COSTS OFF) {sql}")),
+            [
+                "LockRows".to_string(),
+                "  ->  Index Scan using pg_class_relname_nsp_index on pg_class".to_string(),
+                format!("        Index Cond: (relname = '{name}'::name)"),
+            ]
+        );
+    }
+    assert_eq!(
+        lines(&mut s, "EXPLAIN (COSTS OFF) SELECT oid FROM pg_class WHERE oid = 1259 FOR UPDATE"),
+        ["LockRows", "  ->  Index Scan using pg_class_oid_index on pg_class", "        Index Cond: (oid = '1259'::oid)"]
+    );
+    s.simple_query("CREATE ROLE plain; SET ROLE plain").expect("role");
+    let refused = s.simple_query("SELECT relname FROM pg_class WHERE relname = 't5' FOR UPDATE").expect_err("no privilege");
+    assert_eq!(refused.to_string(), "ERROR: permission denied for table pg_class (42501)");
+}
