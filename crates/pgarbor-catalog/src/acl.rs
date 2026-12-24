@@ -54,7 +54,6 @@
 //!   (all). `has_grant_option` variant for `has_*_privilege(..., 'SELECT WITH GRANT OPTION')`.
 //! - [`SchemaRights`]: the same for schemas, where `pg_read_all_data` and `pg_write_all_data` also
 //!   give USAGE. Name lookup asks it, for the search path and for schemas named explicitly.
-use crate::builtin::BOOTSTRAP_SUPERUSER;
 use crate::model::*;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -877,7 +876,7 @@ pub struct SchemaRights<'a> {
 
 impl<'a> SchemaRights<'a> {
     pub fn new(snapshot: &'a CatalogSnapshot, database: Oid, role: Oid) -> SchemaRights<'a> {
-        let superuser = role == BOOTSTRAP_SUPERUSER || snapshot.role(role).is_some_and(|r| r.superuser);
+        let superuser = snapshot.role(role).is_some_and(|r| r.superuser);
         SchemaRights { snapshot, database, role, superuser, graph: OnceCell::new() }
     }
 
