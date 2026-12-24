@@ -675,3 +675,24 @@ fn a_row_argument_default_follows_the_attributes_of_its_type() {
         ],
     );
 }
+
+/// A range or shell type may be the first temporary object of a session, and the range type is refused to a
+/// security-restricted operation like any other temporary type.
+#[test]
+fn a_range_or_shell_type_creates_the_temporary_schema() {
+    let db = Database::in_memory().expect("create");
+    for create in [
+        "CREATE TYPE pg_temp.r AS RANGE (subtype = int4)",
+        "CREATE TYPE pg_temp.sh",
+        "CREATE TYPE public.r2 AS RANGE (subtype = int4, multirange_type_name = pg_temp.m2)",
+    ] {
+        check(&mut session(&db, "main"), &[(create, "")]);
+    }
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE FUNCTION mk() RETURNS int LANGUAGE plpgsql AS 'begin execute ''CREATE TYPE pg_temp.r5 AS RANGE (subtype = int4)''; return 1; end'");
+    execute(&mut s, "ALTER FUNCTION mk() OWNER TO u");
+    check(
+        &mut s,
+        &[("CREATE MATERIALIZED VIEW mv AS SELECT mk()", "42501 cannot create a type in a temporary schema within security-restricted operation")],
+    );
+}
