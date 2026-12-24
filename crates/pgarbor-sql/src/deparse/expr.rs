@@ -536,7 +536,8 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
         }
         _ => {
             simple_quote_literal(out, &text);
-            true
+            // A literal still of type unknown is written as it was.
+            ty.oid != oids::UNKNOWN
         }
     };
     if showtype < 0 {
@@ -1154,7 +1155,12 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        SubLinkKind::Row => return Err(PgError::unimplemented("SQL-43", "row sub-select deparse")),
+        // Only `(a, b) = (SELECT ..)` of an UPDATE holds one.
+        SubLinkKind::Row => {
+            out.push('(');
+            push_query(ctx, &s.subquery, out)?;
+            out.push(')');
+        }
     }
     Ok(())
 }

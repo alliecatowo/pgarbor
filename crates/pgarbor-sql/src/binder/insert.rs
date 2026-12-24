@@ -525,7 +525,7 @@ fn evaluate_then_fold(
 
 /// One source cell of an entry. A whole column takes the usual identity and generated rules; a part
 /// of a column cannot be DEFAULT (PG `transformAssignedExpr`).
-fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, overriding: Option<Overriding>) -> Result<BoundExpr> {
+pub(super) fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, overriding: Option<Overriding>) -> Result<BoundExpr> {
     if entry.path.is_empty() {
         return bind_value_cell(target, entry.attnum, cell, overriding);
     }
@@ -541,7 +541,7 @@ fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, ove
 
 /// The cells of one row, one per distinct target column: the indirected entries of a column fold into
 /// one value; a whole column keeps its cell.
-fn fold_cells(
+pub(super) fn fold_cells(
     b: &mut Binder,
     target: &TargetTable,
     used: &[InsertCol],

@@ -585,7 +585,7 @@ pub fn bind_cast(
         Some(fields) => {
             let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
             if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
-                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+                expr_misc::bind_row_literal_as(b, &fields, target, ec)?
             } else {
                 bind_expr(b, operand, ec)?
             }
@@ -617,8 +617,9 @@ pub fn bind_cast(
         coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
     };
     // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
-    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`.
-    if resolved.id.typmod < 0 && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
+    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`. The typmod of a
+    // `record` names its column types, which a cast to `record` keeps.
+    if resolved.id.typmod < 0 && resolved.id.oid != pgarbor_types::oids::RECORD && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
         if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;

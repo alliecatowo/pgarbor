@@ -25,12 +25,22 @@ enum Level<'a> {
     Query(&'a BoundQuery),
 }
 
-/// Field names and types of the record that `arg` produces, when the structure is known.
-pub(super) fn record_fields(b: &Binder<'_>, arg: &BoundExpr) -> Option<Vec<(String, TypeId)>> {
-    let ExprKind::Column(var) = &arg.kind else { return None };
-    let top = b.scopes.len().checked_sub(1)?;
+/// What the walk finds out about a record.
+pub(super) enum Shape {
+    /// Its field names and types.
+    Fields(Vec<(String, TypeId)>),
+    /// It is made by something PostgreSQL cannot describe either.
+    Undescribed,
+    /// The walk does not cover the way it is made.
+    Unknown,
+}
+
+/// The structure of the record that the column `arg` produces.
+pub(super) fn record_fields(b: &Binder<'_>, arg: &BoundExpr) -> Shape {
+    let ExprKind::Column(var) = &arg.kind else { return Shape::Unknown };
+    let Some(top) = b.scopes.len().checked_sub(1) else { return Shape::Unknown };
     let levels: Vec<Level<'_>> = (0..=top).map(Level::Scope).collect();
-    var_fields(b, &levels, *var, 0)
+    var_fields(b, &levels, *var, 0).unwrap_or(Shape::Unknown)
 }
 
 /// Fields of the record that the `Var` `var` produces, seen from the innermost level of `levels`.
@@ -39,7 +49,7 @@ fn var_fields<'a>(
     levels: &[Level<'a>],
     var: ColumnRef,
     depth: u32,
-) -> Option<Vec<(String, TypeId)>> {
+) -> Option<Shape> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -57,6 +67,7 @@ fn var_fields<'a>(
             inner.push(Level::Query(body));
             output_fields(b, &inner, body, var.attnum, depth)
         }
+        RangeKind::Values { .. } | RangeKind::Function { .. } => Some(Shape::Undescribed),
         _ => None,
     }
 }
@@ -104,22 +115,36 @@ fn output_fields<'a>(
     query: &'a BoundQuery,
     attnum: i16,
     depth: u32,
-) -> Option<Vec<(String, TypeId)>> {
+) -> Option<Shape> {
     if attnum == 0 {
-        return Some(query.output.iter().map(|c| (c.name.clone(), c.ty)).collect());
+        return Some(Shape::Fields(query.output.iter().map(|c| (c.name.clone(), c.ty)).collect()));
     }
-    let QueryBody::Select(select) = &query.body else { return None };
+    let select = match &query.body {
+        QueryBody::Select(select) => select,
+        // PG describes a set operation by its leftmost query.
+        QueryBody::SetOp(set) if depth <= MAX_DEPTH => {
+            let mut inner = levels.to_vec();
+            inner.push(Level::Query(set.left.as_ref()));
+            return output_fields(b, &inner, set.left.as_ref(), attnum, depth + 1);
+        }
+        _ => return None,
+    };
     let column = usize::try_from(attnum).ok()?.checked_sub(1)?;
     let target = select.target_list.iter().filter(|t| !t.junk).nth(column)?;
     match &target.expr.kind {
-        ExprKind::Row(row) => Some(row.names.iter().cloned().zip(row.args.iter().map(|a| a.ty)).collect()),
+        ExprKind::Row(row) => Some(Shape::Fields(row.names.iter().cloned().zip(row.args.iter().map(|a| a.ty)).collect())),
         ExprKind::Column(inner) => var_fields(b, levels, *inner, depth + 1),
         ExprKind::FuncCall(call) => {
             let outs = super::from::function_out_columns(b, Some(call.func), &target.expr);
             // A polymorphic OUT column whose type the call does not fix stays unknown: not a field type.
             let known = outs.iter().all(|(_, ty)| !pgarbor_types::registry::is_polymorphic(*ty));
-            (known && !outs.is_empty()).then(|| outs.into_iter().map(|(name, ty)| (name, TypeId::of(ty))).collect())
+            if outs.is_empty() {
+                Some(Shape::Undescribed)
+            } else {
+                known.then(|| Shape::Fields(outs.into_iter().map(|(name, ty)| (name, TypeId::of(ty))).collect()))
+            }
         }
-        _ => None,
+        ExprKind::Cast(_) => None,
+        _ => Some(Shape::Undescribed),
     }
 }

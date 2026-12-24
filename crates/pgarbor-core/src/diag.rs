@@ -16,7 +16,6 @@ use std::collections::{BTreeSet, HashSet};
 use std::ops::Bound;
 
 /// `pg_authid` OID of the bootstrap superuser `postgres` (every v1 session runs as it).
-const BOOTSTRAP_SUPERUSER_OID: u32 = 10;
 
 /// Whether a session belongs to the viewer's branch (`None` = no filter, every branch).
 fn in_scope(s: &SessionShared, branch_filter: Option<pgarbor_common::BranchId>) -> bool {
@@ -30,10 +29,10 @@ fn current_txn(s: &SessionShared) -> Option<TxnId> {
 
 /// `<pid>/<txn>` virtual transaction id; a session with no open transaction reports local id 0
 /// (PG's `InvalidLocalTransactionId`), which is what session-level advisory locks show.
-fn vxid_of(session: SessionId, txn: Option<TxnId>) -> String {
+fn vxid_of(engine: &Engine, session: SessionId, txn: Option<TxnId>) -> String {
     // PG shows -1 for the backend of a prepared transaction.
-    let session = SessionId(session.0.max(-1));
-    format!("{}/{}", session.0, txn.map_or(0, |t| t.0))
+    let number = engine.sessions().get(session).map_or(-1, |s| s.number);
+    format!("{number}/{}", txn.map_or(0, |t| t.0))
 }
 
 // CONTRACT
@@ -42,6 +41,9 @@ pub struct ActivityRow {
     pub datid: u32,
     pub datname: String,
     pub pid: i32,
+    /// `ProcNumber` (`pg_stat_get_backend_idset`).
+    #[serde(skip)]
+    pub number: i32,
     /// Always None in v1 (no parallel workers).
     pub leader_pid: Option<i32>,
     /// Role OID of `usename` (10 for postgres; resolved by the caller when other roles exist).
@@ -107,7 +109,8 @@ pub struct CopyRow {
     pub pid: i32,
     pub datid: pgarbor_common::Oid,
     pub datname: String,
-    pub usename: String,
+    /// The role that logged in.
+    pub usesysid: pgarbor_common::Oid,
     pub progress: crate::session::CopyProgress,
 }
 
@@ -120,7 +123,7 @@ pub fn copy_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         .filter(|s| in_scope(s, branch_filter))
         .filter_map(|s| {
             let progress = s.activity().copy?;
-            Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usename: s.user.clone(), progress })
+            Some(CopyRow { pid: s.id.0, datid: s.database_oid, datname: s.database_name.clone(), usesysid: s.authenticated_role, progress })
         })
         .collect()
 }
@@ -141,8 +144,10 @@ pub fn activity_rows(engine: &Engine, branch_filter: Option<pgarbor_common::Bran
             datid: s.database_oid,
             datname: s.database_name.clone(),
             pid: s.id.0,
+            number: s.number,
             leader_pid: None,
-            usesysid: BOOTSTRAP_SUPERUSER_OID,
+            // The role that logged in, by OID: a new role of the same name is another role.
+            usesysid: s.authenticated_role,
             usename: s.user.clone(),
             application_name: s.application_name.lock().unwrap_or_else(|e| e.into_inner()).clone(),
             client_addr: s.client_addr.clone(),
@@ -185,7 +190,7 @@ fn row_slot_in(engine: &Engine, branch: &pgarbor_common::BranchId, database: u32
 }
 
 /// A `pg_locks` row that names no object yet.
-fn lock_row(locktype: &str, session: SessionId, txn: Option<TxnId>, mode: LockMode) -> Result<LockRow> {
+fn lock_row(engine: &Engine, locktype: &str, session: SessionId, txn: Option<TxnId>, mode: LockMode) -> Result<LockRow> {
     Ok(LockRow {
         locktype: locktype.to_string(),
         database: None,
@@ -196,7 +201,7 @@ fn lock_row(locktype: &str, session: SessionId, txn: Option<TxnId>, mode: LockMo
         classid: None,
         objid: None,
         objsubid: None,
-        virtualtransaction: Some(vxid_of(session, txn)),
+        virtualtransaction: Some(vxid_of(engine, session, txn)),
         // NULL for a prepared transaction.
         pid: (session.0 > 0).then_some(session.0),
         mode: mode.pg_name()?.to_string(),
@@ -251,7 +256,7 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
             database: (info.tag.transaction.is_none() && info.tag.xid.is_none()).then_some(info.tag.database),
             transactionid: info.tag.xid,
             relation: info.tag.relation,
-            virtualxid: info.tag.transaction.map(|(session, txn)| vxid_of(session, Some(txn))),
+            virtualxid: info.tag.transaction.map(|(session, txn)| vxid_of(engine, session, Some(txn))),
             classid: info.tag.classid,
             objid: info.tag.objid,
             // PG stores objsubid as uint16 and reports it through int2: truncate like PG.
@@ -262,7 +267,7 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
                 && info.mode < LockMode::ShareUpdateExclusive
                 && !strong.contains(&(owner.as_ref().map(|s| s.branch), info.tag.database, info.tag.relation)),
             waitstart_ms: if info.granted { None } else { info.wait_start_unix_ms },
-            ..lock_row(info.tag.locktype, info.session, owner.as_deref().and_then(current_txn), info.mode)?
+            ..lock_row(engine, info.tag.locktype, info.session, owner.as_deref().and_then(current_txn), info.mode)?
         });
     }
 
@@ -287,11 +292,11 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         }
         let a = s.activity();
         if a.txn.is_some() && s.id.0 > 0 {
-            let row = lock_row("virtualxid", s.id, a.txn, LockMode::Exclusive)?;
+            let row = lock_row(engine, "virtualxid", s.id, a.txn, LockMode::Exclusive)?;
             rows.push(LockRow { virtualxid: row.virtualtransaction.clone(), fastpath: true, ..row });
         }
         if let Some(xid) = a.backend_xid {
-            let row = lock_row("transactionid", s.id, a.txn, LockMode::Exclusive)?;
+            let row = lock_row(engine, "transactionid", s.id, a.txn, LockMode::Exclusive)?;
             rows.push(LockRow { transactionid: Some(xid.0), ..row });
         }
     }
@@ -332,7 +337,7 @@ fn siread_rows(engine: &Engine, holder: &SireadHolder, rows: &mut Vec<LockRow>) 
             }
         }
     }
-    let vxid = vxid_of(holder.session, Some(holder.txn));
+    let vxid = vxid_of(engine, holder.session, Some(holder.txn));
     // PG shows the pid of the backend only; a prepared transaction has none.
     let pid = (holder.session.0 > 0).then_some(holder.session.0);
     let row = |locktype: &str, relation: u32, slot: Option<u64>| LockRow {
@@ -369,7 +374,7 @@ fn key_wait_rows(engine: &Engine, s: &SessionShared, wait: &KeyWait, rows: &mut 
             slot: Some(slot),
             granted: !waits_for_tuple,
             waitstart_ms: waits_for_tuple.then_some(wait.since_unix_ms),
-            ..lock_row("tuple", s.id, txn, wait.mode)?
+            ..lock_row(engine, "tuple", s.id, txn, wait.mode)?
         });
     }
     if !waits_for_tuple {
@@ -379,7 +384,7 @@ fn key_wait_rows(engine: &Engine, s: &SessionShared, wait: &KeyWait, rows: &mut 
             transactionid: holder.and_then(|h| h.activity().backend_xid).map(|xid| xid.0),
             granted: false,
             waitstart_ms: Some(wait.since_unix_ms),
-            ..lock_row("transactionid", s.id, txn, LockMode::Share)?
+            ..lock_row(engine, "transactionid", s.id, txn, LockMode::Share)?
         });
     }
     Ok(())

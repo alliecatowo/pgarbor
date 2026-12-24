@@ -98,37 +98,44 @@ enum Piece {
 /// carries its source text (`name`, then `.field` and `[subs]` accesses).
 pub(super) fn bind_entry(b: &mut Binder, target: &TargetTable, obj: &ObjectName) -> Result<InsertCol> {
     let pos = b.pos(obj);
-    let text = match obj.0.as_slice() {
-        [ObjectNamePart::Identifier(id)] => match id.value.strip_prefix(INSERT_TARGET_MARKER) {
-            Some(text) => text,
-            None => return bind_path(b, target, id.clone(), std::iter::empty(), pos, false),
+    match written_entry(obj)? {
+        Some((root, chain)) => bind_path(b, target, root, chain.into_iter(), pos, false),
+        None => match obj.0.as_slice() {
+            [ObjectNamePart::Identifier(id)] => bind_path(b, target, id.clone(), std::iter::empty(), pos, false),
+            _ => Err(diag::unsupported_construct("this form of INSERT column target", pos)),
         },
-        _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
+    }
+}
+
+/// The column and indirection path of a target that the parser handed over as its text
+/// ([`INSERT_TARGET_MARKER`]); `None` for an ordinary name.
+pub(super) fn written_entry(obj: &ObjectName) -> Result<Option<(Ident, Vec<AccessExpr>)>> {
+    let [ObjectNamePart::Identifier(id)] = obj.0.as_slice() else { return Ok(None) };
+    let Some(text) = id.value.strip_prefix(INSERT_TARGET_MARKER) else { return Ok(None) };
+    let fields = |ids: std::vec::IntoIter<Ident>| ids.map(|id| AccessExpr::Dot(Expr::Identifier(id)));
+    let split = |ids: Vec<Ident>| -> Result<(Ident, Vec<AccessExpr>)> {
+        let mut it = ids.into_iter();
+        let first = it.next().ok_or_else(|| PgError::internal("empty column entry"))?;
+        Ok((first, fields(it).collect()))
     };
-    let expr = parse_expr_text(text)?;
-    let (root, chain): (Ident, Vec<AccessExpr>) = match expr {
+    let unsupported = || diag::unsupported_construct("this form of column target", None);
+    let (mut root, chain) = match parse_expr_text(text)? {
         Expr::Identifier(id) => (id, Vec::new()),
-        Expr::CompoundIdentifier(ids) => {
-            let mut it = ids.into_iter();
-            let root = it.next().ok_or_else(|| PgError::internal("empty INSERT column entry"))?;
-            (root, it.map(|id| AccessExpr::Dot(Expr::Identifier(id))).collect())
-        }
+        Expr::CompoundIdentifier(ids) => split(ids)?,
         Expr::CompoundFieldAccess { root, access_chain } => {
-            let root = match *root {
-                Expr::Identifier(id) => id,
-                Expr::CompoundIdentifier(ids) => {
-                    let mut it = ids.into_iter();
-                    let first = it.next().ok_or_else(|| PgError::internal("empty INSERT column entry"))?;
-                    let rest: Vec<AccessExpr> = it.map(|id| AccessExpr::Dot(Expr::Identifier(id))).collect();
-                    return bind_path(b, target, first, rest.into_iter().chain(access_chain), pos, false);
-                }
-                _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
+            let (root, mut chain) = match *root {
+                Expr::Identifier(id) => (id, Vec::new()),
+                Expr::CompoundIdentifier(ids) => split(ids)?,
+                _ => return Err(unsupported()),
             };
-            return bind_path(b, target, root, access_chain.into_iter(), pos, false);
+            chain.extend(access_chain);
+            (root, chain)
         }
-        _ => return Err(diag::unsupported_construct("this form of INSERT column target", pos)),
+        _ => return Err(unsupported()),
     };
-    bind_path(b, target, root, chain.into_iter(), pos, false)
+    // Errors about the column point at the entry in the statement, not into its copied text.
+    root.span = id.span;
+    Ok(Some((root, chain)))
 }
 
 /// Bind an indirection path below column `root`, for an INSERT column entry or an UPDATE `SET` target.
@@ -323,6 +330,9 @@ pub(super) fn coerce_indirect(
     match coerce::try_coerce(b, arg, required, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(value) => Ok(value),
         None => {
+            if let Some(error) = coerce::record_to_composite_error(b, arg, required) {
+                return Err(error);
+            }
             let msg = match &kind.kind {
                 IndirectKind::Element => format!(
                     "subscripted assignment to \"{column}\" requires type {} but expression is of type {}",

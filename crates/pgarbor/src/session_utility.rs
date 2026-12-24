@@ -545,7 +545,7 @@ impl Session {
             kv.advisory_unlock_all()?;
         }
         self.reset_sequence_state();
-        self.run_temp_action("DISCARD ALL", pgarbor_exec::temp::drop_temp_objects)?;
+        self.run_temp_action("DISCARD ALL", pgarbor_exec::temp::discard_temp_objects)?;
         self.set_session_auth_impl(None, GucScope::Session)
     }
 
@@ -649,7 +649,7 @@ impl Session {
             }
             DiscardKind::Temp => {
                 self.ensure_txn()?;
-                self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects)?;
+                self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::discard_temp_objects)?;
                 "DISCARD TEMP"
             }
         };
