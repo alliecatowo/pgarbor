@@ -152,11 +152,15 @@ pub(crate) fn reference_lost_wait(cx: &ExecContext, refs: &[Reference], err: PgE
     }
 }
 
-/// The system catalog whose unique name index a `CREATE` collides on.
+/// The catalog rows of a new object, which tell the unique name index its `CREATE` can collide on.
 #[derive(Clone, Copy)]
 pub(crate) enum NameIndex {
+    /// A type alone (enum, domain).
     Type,
+    /// A sequence or an index: a relation without a row type.
     Class,
+    /// A table, view or composite type: the row type is inserted first, then the relation.
+    Relation,
 }
 
 /// [`schema_lost_wait`] for an object named within a schema: a relation or type of this name that
@@ -175,20 +179,26 @@ pub(crate) fn name_lost_wait(cx: &ExecContext, index: NameIndex, namespace: Oid,
         Err(e) => return e,
     };
     let env = &cx.se.env;
+    // A relation with a row type; sequences and indexes have none.
     let new_relation = data
         .relations
         .iter()
-        .any(|(oid, r)| r.namespace == namespace && r.name == name && env.snapshot().relation(*oid).is_none())
+        .any(|(oid, r)| r.namespace == namespace && r.name == name && env.snapshot().relation(*oid).is_none());
+    let new_untyped = data
+        .indexes
+        .iter()
+        .any(|(oid, i)| i.namespace == namespace && i.name == name && env.snapshot().index(*oid).is_none())
         || data
-            .indexes
+            .sequences
             .iter()
-            .any(|(oid, i)| i.namespace == namespace && i.name == name && env.snapshot().index(*oid).is_none());
-    let new_type = data.types.iter().any(|(oid, t)| {
-        t.namespace == namespace && t.name == name && pgarbor_types::TypeEnv::type_info(env, *oid).is_none()
-    });
+            .any(|(oid, s)| s.namespace == namespace && s.name == name && env.snapshot().sequence(*oid).is_none());
+    let new_type = new_relation
+        || data.types.iter().any(|(oid, t)| {
+            t.namespace == namespace && t.name == name && pgarbor_types::TypeEnv::type_info(env, *oid).is_none()
+        });
     let (catalog, prefix) = match index {
-        NameIndex::Type if new_relation || new_type => ("pg_type", "typ"),
-        NameIndex::Class if new_relation => ("pg_class", "rel"),
+        NameIndex::Type | NameIndex::Relation if new_type => ("pg_type", "typ"),
+        NameIndex::Class | NameIndex::Relation if new_relation || new_untyped => ("pg_class", "rel"),
         _ => return err,
     };
     pgarbor_catalog::errors::object_name_committed_while_waiting(catalog, prefix, name, namespace)
@@ -418,7 +428,7 @@ pub fn exec_create_view(cx: &mut ExecContext, v: &BoundCreateView) -> Result<Exe
         }
     }
     let (_, outcome) = run_ddl(cx, |ddl| ddl.create_view(&spec))
-        .map_err(|e| name_lost_wait(cx, NameIndex::Type, spec.namespace, &spec.name, e))?;
+        .map_err(|e| name_lost_wait(cx, NameIndex::Relation, spec.namespace, &spec.name, e))?;
     let mut populated = None;
     for follow_up in &outcome.follow_ups {
         match follow_up {
@@ -447,7 +457,7 @@ pub fn exec_create_domain(cx: &mut ExecContext, spec: &CreateDomainSpec) -> Resu
 
 pub fn exec_create_composite(cx: &mut ExecContext, spec: &CreateCompositeSpec) -> Result<ExecResult> {
     ddl_command(cx, "CREATE TYPE", |ddl| ddl.create_composite(spec))
-        .map_err(|e| name_lost_wait(cx, NameIndex::Type, spec.namespace, &spec.name, e))
+        .map_err(|e| name_lost_wait(cx, NameIndex::Relation, spec.namespace, &spec.name, e))
 }
 
 pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Result<ExecResult> {

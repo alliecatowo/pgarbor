@@ -213,7 +213,8 @@ fn check_new_names(cx: &mut ExecContext, snapshot: &CatalogSnapshot, created: &[
         .filter_map(|a| {
             let relation = data.relations.get(&a.oid).map(|r| (r.namespace, r.name.as_str()));
             let index = data.indexes.get(&a.oid).map(|i| (i.namespace, i.name.as_str()));
-            relation.or(index).map(|(namespace, name)| (a.oid, namespace, name))
+            let sequence = data.sequences.get(&a.oid).map(|s| (s.namespace, s.name.as_str()));
+            relation.or(index).or(sequence).map(|(namespace, name)| (a.oid, namespace, name))
         })
         .collect();
     names.sort();
@@ -227,7 +228,8 @@ fn check_new_names(cx: &mut ExecContext, snapshot: &CatalogSnapshot, created: &[
     let latest = pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn })?;
     for (oid, namespace, name) in names {
         let taken = latest.relations.values().any(|r| r.oid != oid && r.namespace == namespace && r.name == name)
-            || latest.indexes.values().any(|i| i.oid != oid && i.namespace == namespace && i.name == name);
+            || latest.indexes.values().any(|i| i.oid != oid && i.namespace == namespace && i.name == name)
+            || latest.sequences.values().any(|s| s.oid != oid && s.namespace == namespace && s.name == name);
         if taken {
             return Err(pgarbor_catalog::errors::object_name_committed_while_waiting("pg_class", "rel", name, namespace));
         }

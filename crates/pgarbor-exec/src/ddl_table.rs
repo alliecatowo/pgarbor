@@ -85,7 +85,7 @@ fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResu
     crate::rel_locks::lock_create_table(cx, spec)?;
     let locked = lock_new_name(cx, spec.namespace, &spec.name);
     let (created, outcome) = locked.and_then(|()| run_ddl(cx, |ddl| ddl.create_table(spec))).map_err(|e| {
-        let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Type, spec.namespace, &spec.name, e);
+        let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Relation, spec.namespace, &spec.name, e);
         let types: Vec<_> = spec.columns.iter().map(|c| crate::ddl_objects::Reference::Type(c.type_id.oid)).collect();
         crate::ddl_objects::reference_lost_wait(cx, &types, e)
     })?;

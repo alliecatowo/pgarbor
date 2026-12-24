@@ -30,3 +30,39 @@ fn two_open_transactions_change_different_objects() {
         assert_eq!(error.sqlstate.code(), "42P01", "{gone}");
     }
 }
+
+/// PostgreSQL 18.6: a `CREATE` that waits for a transaction creating a relation of the same name fails on
+/// `pg_class_relname_nsp_index`, whether the name is a sequence's, chosen by `serial` or given.
+#[test]
+fn a_sequence_or_index_name_taken_while_waiting_is_a_unique_violation() {
+    let cases = [
+        ("CREATE TABLE x(c serial)", "CREATE TABLE x_c_seq(i int)"),
+        ("CREATE TABLE y(i serial)", "CREATE SEQUENCE y_i_seq"),
+        ("CREATE SEQUENCE z_i_seq", "CREATE TABLE z_i_seq(i serial)"),
+        ("CREATE TABLE t(i int PRIMARY KEY)", "CREATE TABLE t_pkey(i int)"),
+        ("CREATE SEQUENCE s", "CREATE TABLE s(i int)"),
+        ("CREATE SEQUENCE v", "CREATE VIEW v AS SELECT 1 AS a"),
+        ("CREATE TABLE u(i int)", "CREATE SEQUENCE u"),
+    ];
+    for (first, second) in cases {
+        let db = std::sync::Arc::new(Database::in_memory().expect("database"));
+        let mut a = db.session("main", SessionOptions::default()).expect("session a");
+        let mut watch = db.session("main", SessionOptions::default()).expect("session c");
+        a.simple_query("BEGIN").expect("begin");
+        a.simple_query(first).expect(first);
+        let of = std::sync::Arc::clone(&db);
+        let waiter = std::thread::spawn(move || {
+            let mut b = of.session("main", SessionOptions::default()).expect("session b");
+            b.simple_query(second).err()
+        });
+        let started = std::time::Instant::now();
+        while format!("{:?}", watch.simple_query("SELECT 1 FROM pg_locks WHERE NOT granted").expect("pg_locks")).contains("rows: []") {
+            assert!(!waiter.is_finished() && started.elapsed() < std::time::Duration::from_secs(30), "{second} did not wait");
+            std::thread::yield_now();
+        }
+        a.simple_query("COMMIT").expect("commit");
+        let error = waiter.join().expect("waiter").expect(second);
+        assert_eq!(error.sqlstate.code(), "23505", "{second}: {}", error.message);
+        assert_eq!(error.message, "duplicate key value violates unique constraint \"pg_class_relname_nsp_index\"", "{second}");
+    }
+}
