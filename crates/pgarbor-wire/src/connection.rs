@@ -233,7 +233,7 @@ mod duplex_e2e {
         let mut input=startup();
         for sql in ["SHOW server_version","CREATE TABLE t(id int)","BEGIN","INSERT INTO t VALUES(1)","ROLLBACK","SELECT count(*) FROM t"] {query(&mut input,sql);}
         let out=exchange(input);no_errors(&out);
-        assert_eq!(rows(&out),vec![vec![Some("18.6".into())],vec![Some("0".into())]]);
+        assert_eq!(rows(&out),vec![vec![Some("18.7".into())],vec![Some("0".into())]]);
         assert!(out.iter().any(|(t,b)|*t==b'Z' && b==b"T"));
         assert_eq!(out.iter().filter(|f|f.0==b'Z').count(),7);
     }

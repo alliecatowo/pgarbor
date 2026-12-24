@@ -46,10 +46,10 @@ Options: `BUILD=1` also builds the workspace (slow), `STRICT=1` fails the setup 
 
 ## Caveats
 
-- The PG18.6 oracle is not kept across sessions. The script is idempotent, so rerun it (or use the hook below) each session.
+- The PG18.7 oracle is not kept across sessions. The script is idempotent, so rerun it (or use the hook below) each session.
 - The container path needs `docker` (preinstalled) and Docker Hub access. Not confirmed here: that `dockerd` starts without help on a fresh VM, and the PG18 image in the VM. The PGDG apt fallback needs apt.postgresql.org on a Custom allowlist.
 - The harness shells out to a container CLI: `podman`, or `docker` when podman is not on PATH (auto-detected; override with `PGARBOR_CONTAINER_RUNTIME`). In the cloud, docker is preinstalled, so the harness picks it up. Unverified.
-- Harness `PG_SERVER_VERSION` expects the Debian build string, so a non-Debian 18.6 build will fail the fingerprint check. The script prints the version it got.
+- Harness `PG_SERVER_VERSION` expects the Debian build string, so a non-Debian 18.7 build will fail the fingerprint check. The script prints the version it got.
 - Timeouts: commands 2 min by default, up to 10 min. SessionStart hooks 600 s. [Time limits](https://code.claude.com/docs/en/cloud-environments#time-limits)
 - Codex is not available in the cloud environment.
 - Not tested end-to-end in a cloud VM. Lint-checked only (`bash -n`, shellcheck).

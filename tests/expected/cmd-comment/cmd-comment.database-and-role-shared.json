@@ -3,9 +3,9 @@
   "case_sha256": "1f226d7f10db8c467b20e57b41a2aa0a09d21ad96d40aaf47cbe19199da17c2c",
   "format": "pgarbor-expected/1",
   "reference": {
-    "fingerprint_sha256": "a5e824bf315f4edbd08adcbfb5b67a1baab6ee2362116cafd8ae9536187ecaf2",
-    "image_digest": "sha256:74935e72241653ca55e0414067e6d8763aceb8a810eb51b452253ec3dcfc4336",
-    "server_version": "18.6 (Debian 18.6-1.pgdg13+2)"
+    "fingerprint_sha256": "82a9a7e194943a12cfaa7f6ee9cd7b14f94708926ebc2a1ff02c75f6b68e7f0e",
+    "image_digest": "sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    "server_version": "18.7 (Debian 18.7-1.pgdg13+5)"
   },
   "transcript": {
     "case_id": "cmd-comment.database-and-role-shared",

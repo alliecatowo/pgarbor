@@ -3009,6 +3009,7 @@ oid,proallargtypes,proargmodes,proargnames,proargdefaults
 4547,"","","",""
 4548,"","","",""
 4549,"","","",""
+4551,"","","",""
 4566,{26},{o},{oid},""
 4567,"","","",""
 4568,"{26,26,23,25,25,25,25,16,32}","{o,o,o,o,o,o,o,o,o}","{classid,objid,objsubid,command_tag,object_type,schema_name,object_identity,in_extension,command}",""

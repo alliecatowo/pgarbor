@@ -327,3 +327,14 @@ fn a_recomputed_long_value_gets_a_new_chunk_id() {
     execute(&mut s, "INSERT INTO tt VALUES (1, 'a') ON CONFLICT (id) DO UPDATE SET v = tt.v");
     assert_eq!(rows(&mut s, id), held);
 }
+
+/// PostgreSQL 18.7 adds this pg_upgrade function, parallel unsafe like its siblings that write.
+#[test]
+fn the_attribute_versions_function_is_unsafe_and_described() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_eq!(
+        rows(&mut s, "SELECT proparallel::text, obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'binary_upgrade_set_next_attribute_versions'"),
+        vec![vec![text("u"), text("for use by pg_upgrade (per-attribute versions)")]]
+    );
+}

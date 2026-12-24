@@ -1,7 +1,7 @@
 # Differential case corpus (`pgarbor-case/1`)
 
 Each YAML file here is one differential test case: SQL and protocol actions run on the pinned
-PostgreSQL 18.6 oracle and on PGArbor, and the two runs are compared exactly.
+PostgreSQL 18.7 oracle and on PGArbor, and the two runs are compared exactly.
 
 - Schema: `contracts/oracle/case.schema.json`.
 - Python model: `harness/pgarbor_harness/cases/model.py`.
