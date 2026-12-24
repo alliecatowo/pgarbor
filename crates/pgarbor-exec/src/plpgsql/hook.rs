@@ -881,7 +881,6 @@ fn not_read_only(command: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
 }
 
-/// Append a CONTEXT line to the notices queued since index `from`.
 /// Notices raised while lexing `SELECT <expr>` (the `escape_string_warning` ones) name the expression, as
 /// PG lexes the bare expression: its position and query text are the expression's.
 fn rebase_expr_notices(cx: &ExecContext, from: usize, text: &str, expr: &str) {
@@ -895,6 +894,7 @@ fn rebase_expr_notices(cx: &ExecContext, from: usize, text: &str, expr: &str) {
     }
 }
 
+/// Append a CONTEXT line to the notices queued since index `from`.
 pub fn annotate_notices(cx: &ExecContext, from: usize, line: &str) {
     let mut n = cx.se.notices.borrow_mut();
     let len = n.len();

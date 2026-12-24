@@ -53,13 +53,13 @@ pub fn load_library(cx: &ExecContext) {
 /// here was created with `check_function_bodies` off, or names an object that is gone.
 fn compile(cx: &ExecContext, body: &str, routine: &Routine) -> Result<Rc<PlFunction>> {
     load_library(cx);
-    // The session env may predate a SET of standard_conforming_strings: the body is lexed under the current one.
-    let standard = crate::spi::lexing(cx).standard_conforming_strings;
-    let key = format!("{routine:?}\n{standard}\n{body}");
+    // As PG, a compiled body keeps the literals of its first compile whatever is SET afterwards.
+    let key = format!("{routine:?}\n{body}");
     if let Some(f) = COMPILED.with(|p| p.borrow().get(&key).cloned()) {
         return Ok(f);
     }
-    let env = cx.se.env.clone().with_standard_strings(standard);
+    // The session env may predate a SET of standard_conforming_strings: the body is lexed under the current one.
+    let env = cx.se.env.clone().with_standard_strings(crate::spi::lexing(cx).standard_conforming_strings);
     let compiled = compile_body(body, &Compile { env: &env, routine, check_syntax: false });
     let f = Rc::new(compiled.map_err(|e| e.report(body, &routine.name, None))?);
     COMPILED.with(|p| {
