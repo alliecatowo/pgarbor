@@ -4,6 +4,7 @@
 pub mod codec;
 pub mod keys;
 pub mod meta;
+pub mod stats;
 
 pub use codec::{
     delete_description, delete_object, delete_seclabel, load_data, put_description, put_description_version, put_object,

@@ -153,7 +153,10 @@ impl<'t> TxnKv<'t> {
     fn note_write(&mut self, key: &[u8]) {
         if key.starts_with(&SpaceId::CATALOG.prefix()) {
             self.txn.versions.use_command();
-            self.txn.note_catalog_write();
+            // Statistics are no change of the schema: the statement can still be started again.
+            if !pgarbor_common::stats_keys::is_stats_row_key(key) {
+                self.txn.note_catalog_write();
+            }
         }
         self.txn.wrote = true;
         self.txn.request_xid();

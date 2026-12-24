@@ -6070,56 +6070,104 @@ fn statement_head(toks: &[TokenWithSpan]) -> Option<usize> {
     Some(at)
 }
 
+/// Record the indirected targets of the UPDATE, INSERT or MERGE whose keyword is token `head`; `toks` ends
+/// where that statement does.
+fn scan_statement_targets(toks: &[TokenWithSpan], head: usize, found: &mut Vec<IndirectedTarget>) {
+    match bare_word(&toks[head].token).as_deref() {
+        Some("UPDATE") => {
+            if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
+                scan_target_list(toks, set + 1, &["WHERE", "FROM", "RETURNING"], false, found);
+            }
+        }
+        Some("INSERT") => {
+            if let Some(open) = insert_column_list_open(toks, head) {
+                scan_target_list(toks, open, &[], true, found);
+            }
+            if let Some(do_at) = find_depth0_word(toks, head + 1, "DO") {
+                if let Some(upd) = next_significant(toks, do_at + 1) {
+                    if bare_word(&toks[upd].token).as_deref() == Some("UPDATE") {
+                        if let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
+                            scan_target_list(toks, set + 1, &["WHERE", "RETURNING"], false, found);
+                        }
+                    }
+                }
+            }
+        }
+        Some("MERGE") => {
+            let mut at = head + 1;
+            while let Some(upd) = find_depth0_word(toks, at, "UPDATE") {
+                if let Some(set) = next_significant(toks, upd + 1).filter(|&set| bare_word(&toks[set].token).as_deref() == Some("SET")) {
+                    scan_target_list(toks, set + 1, &["RETURNING"], false, found);
+                }
+                at = upd + 1;
+            }
+            let mut at = head + 1;
+            while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
+                if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
+                    scan_target_list(toks, open + 1, &[], true, found);
+                }
+                at = ins + 1;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The data-modifying statements a command holds, as (keyword, end): the command itself, also below
+/// `PREPARE .. AS` and `EXPLAIN`, and those of a `WITH` list, main statement and bodies alike.
+fn data_modifying_statements(toks: &[TokenWithSpan]) -> Vec<(usize, usize)> {
+    let head = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
+        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
+        _ => Some(head),
+    });
+    let mut out = Vec::new();
+    let mut pending: Vec<(usize, usize)> = head.map(|head| (head, toks.len())).into_iter().collect();
+    while let Some((head, end)) = pending.pop() {
+        match bare_word(&toks[head].token).as_deref() {
+            Some("UPDATE" | "INSERT" | "MERGE") => out.push((head, end)),
+            Some("WITH") => {
+                // The bodies are parenthesized; the main statement is the first of these words outside them.
+                let mut depth = 0usize;
+                let mut open = 0usize;
+                for i in head + 1..end {
+                    match toks[i].token {
+                        Token::LParen => {
+                            if depth == 0 {
+                                open = i;
+                            }
+                            depth += 1;
+                        }
+                        Token::RParen => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                pending.extend(next_significant(toks, open + 1).filter(|&k| k < i).map(|k| (k, i)));
+                            }
+                        }
+                        _ if depth == 0 => {
+                            if matches!(bare_word(&toks[i].token).as_deref(), Some("SELECT" | "UPDATE" | "INSERT" | "DELETE" | "MERGE")) {
+                                // `SEARCH .. SET column` is a word of the list itself, never one of these.
+                                pending.push((i, end));
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Rewrite the indirected column targets of UPDATE `SET` lists, of INSERT column lists and of the
 /// `ON CONFLICT .. DO UPDATE SET` list of an INSERT, so that sqlparser accepts them (see
 /// [`SUBSCRIPT_TARGET_MARKER`]). Every other token is unchanged, so a statement without such a target
 /// is returned as it is.
 fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
-    // `PREPARE name [(types)] AS statement` writes its targets as the statement itself would.
-    let prepared = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
-        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
-        _ => Some(head),
-    });
-    if let Some(head) = prepared {
-        match bare_word(&toks[head].token).as_deref() {
-            Some("UPDATE") => {
-                if let Some(set) = find_depth0_word(toks, head + 1, "SET") {
-                    scan_target_list(toks, set + 1, &["WHERE", "FROM", "RETURNING"], false, &mut found);
-                }
-            }
-            Some("INSERT") => {
-                if let Some(open) = insert_column_list_open(toks, head) {
-                    scan_target_list(toks, open, &[], true, &mut found);
-                }
-                if let Some(do_at) = find_depth0_word(toks, head + 1, "DO") {
-                    if let Some(upd) = next_significant(toks, do_at + 1) {
-                        if bare_word(&toks[upd].token).as_deref() == Some("UPDATE") {
-                            if let Some(set) = find_depth0_word(toks, upd + 1, "SET") {
-                                scan_target_list(toks, set + 1, &["WHERE", "RETURNING"], false, &mut found);
-                            }
-                        }
-                    }
-                }
-            }
-            Some("MERGE") => {
-                let mut at = head + 1;
-                while let Some(upd) = find_depth0_word(toks, at, "UPDATE") {
-                    if let Some(set) = next_significant(toks, upd + 1).filter(|&set| bare_word(&toks[set].token).as_deref() == Some("SET")) {
-                        scan_target_list(toks, set + 1, &["RETURNING"], false, &mut found);
-                    }
-                    at = upd + 1;
-                }
-                let mut at = head + 1;
-                while let Some(ins) = find_depth0_word(toks, at, "INSERT") {
-                    if let Some(open) = next_significant(toks, ins + 1).filter(|&k| toks[k].token == Token::LParen) {
-                        scan_target_list(toks, open + 1, &[], true, &mut found);
-                    }
-                    at = ins + 1;
-                }
-            }
-            _ => {}
-        }
+    for (head, end) in data_modifying_statements(toks) {
+        scan_statement_targets(&toks[..end], head, &mut found);
     }
     if found.is_empty() {
         return Ok(toks.to_vec());
@@ -7566,6 +7614,7 @@ fn mark_expression_alters(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec
     if !matches!(head.as_slice(), [a, b] if a == "ALTER" && b == "TABLE") {
         return Ok(toks.to_vec());
     }
+    let toks = &crate::added_column_options::mark(toks, src)?;
     let mut out = Vec::with_capacity(toks.len());
     let mut i = 0;
     while i < toks.len() {

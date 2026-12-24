@@ -347,6 +347,12 @@ impl Interp {
         }
     }
 
+    /// Whether `stmt` is an EXPLAIN opened for a cursor or a loop. PG plans what it explains when the portal
+    /// runs, outside SPI, so its errors carry no `SQL statement` line.
+    fn opens_explain(&self, stmt: &BoundStatement) -> bool {
+        self.opening_cursor && matches!(stmt, BoundStatement::Explain(_))
+    }
+
     /// Bind one statement of the body, or reuse its earlier binding while that still holds: PG keeps
     /// the analyzed statement for the session (`plancache.c`), so a constant such as `'now'` keeps
     /// the value of the first execution. Only queries and data changes are kept. `site` tells equal
@@ -544,11 +550,13 @@ impl Interp {
         // PG plans a statement that is not a simple expression with the variables' current values as constants
         // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
         let folded = (!simple).then_some(values.as_slice());
-        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
+        let explain = self.opens_explain(&bound.statement);
+        let labelled = |e: PgError, add: bool| if explain && e.position.is_none() { e } else { decorate(e, add) };
+        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| labelled(e, true))?;
         self.announce_opening(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
-        let r = r.map_err(|e| decorate(e, false || !simple))?;
+        let r = r.map_err(|e| labelled(e, false || !simple))?;
         Ok((r, simple))
     }
 
@@ -794,25 +802,45 @@ impl Interp {
                 let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32, RefCell::default())) as Rc<dyn PlVarHook>;
                 let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
                 // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
+                // Neither are the arguments of EXECUTE.
                 if !types.is_empty()
                     && matches!(
                         bound.statement,
-                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
+                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_) | BoundStatement::Execute(_)
                     )
                 {
                     bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
                 }
                 // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+                if matches!(bound.statement, BoundStatement::Execute(_)) {
+                    interp.check_read_only(&bound.statement).map_err(decorate)?;
+                    let Some(prepared) = crate::execute_prepared::resolve(cx, &bound.statement).map_err(decorate)? else {
+                        return Err(PgError::internal("EXECUTE without a prepared statement"));
+                    };
+                    if opening && !crate::plpgsql::stmt::stmt_returns_rows(&prepared.statement) {
+                        let message = "cannot open EXECUTE query as cursor";
+                        return Err(PgError::new(SqlState(*b"42P11"), message));
+                    }
+                    // What it runs is what has to return rows.
+                    check(&prepared.statement)?;
+                    let plan = prepared.plan(cx).map_err(decorate)?;
+                    interp.announce_opening(cx, plan.as_ref());
+                    let r = prepared.run(cx, plan.as_ref());
+                    cx.stmt.for_cursor = false;
+                    return r.map_err(decorate);
+                }
                 check(&bound.statement)?;
                 interp.check_read_only(&bound.statement).map_err(decorate)?;
+                let explain = interp.opens_explain(&bound.statement);
+                let labelled = |e: PgError| if explain && e.position.is_none() { e } else { decorate(e) };
                 let ptypes = spi::merged_types(&types, &bound.param_types);
                 let mut vals = values.clone();
                 vals.resize(ptypes.len().max(vals.len()), Datum::Null);
-                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(labelled)?;
                 interp.announce_opening(cx, plan.as_ref());
                 let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
                 cx.stmt.for_cursor = false;
-                r.map_err(decorate)
+                r.map_err(labelled)
             };
             if read_only { run(cx) } else { spi::in_own_snapshot(cx, run) }
         });

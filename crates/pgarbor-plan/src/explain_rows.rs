@@ -15,9 +15,30 @@ pub(crate) struct DmlRows {
     /// The columns of the FROM items that follow the target's row.
     from: Vec<BoundExpr>,
     system: Vec<i16>,
+    /// MERGE lays its RETURNING input out itself; empty for the other statements.
+    merged: Vec<BoundExpr>,
 }
 
 impl DmlRows {
+    /// The RETURNING input of MERGE: image, old and new row, the input row, the action, the two `tableoid`s
+    /// and the system columns of the three rows.
+    pub(crate) fn merge_returning(
+        &mut self,
+        target: &ModifyTarget,
+        [target_rt, old_rt, new_rt, action_rt]: [u32; 4],
+        input: &[BoundExpr],
+        system: &[i16],
+    ) {
+        let rows = [target_rt, old_rt, new_rt];
+        let mut row: Vec<BoundExpr> = rows.iter().flat_map(|&rt| version(target, rt)).collect();
+        row.extend(input.iter().cloned());
+        row.push(BoundExpr::column(0, action_rt, 1, pgarbor_types::TypeId::TEXT));
+        let column = |rt, attnum| BoundExpr::column(0, rt, attnum, pgarbor_types::TypeId::OID);
+        row.extend([old_rt, new_rt].map(|rt| column(rt, TABLEOID_ATTNUM)));
+        row.extend(rows.iter().flat_map(|&rt| system.iter().map(move |&attnum| column(rt, attnum))));
+        self.merged = row;
+    }
+
     pub(crate) fn returning(&mut self, target_rt: u32, old_rt: u32, new_rt: u32, from: Vec<BoundExpr>, system: &[i16]) {
         (self.target_rt, self.old_rt, self.new_rt) = (target_rt, old_rt, new_rt);
         self.from = from;
@@ -38,6 +59,9 @@ impl DmlRows {
 
     /// The row RETURNING reads.
     pub(crate) fn returning_row(&self, target: &ModifyTarget) -> Vec<BoundExpr> {
+        if !self.merged.is_empty() {
+            return self.merged.clone();
+        }
         let mut row = version(target, self.target_rt);
         row.extend(self.from.iter().cloned());
         for rt in [self.target_rt, self.old_rt, self.new_rt] {
