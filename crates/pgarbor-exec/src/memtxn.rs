@@ -238,6 +238,9 @@ impl ExecTxn for MemTxn {
         Ok(cur)
     }
     fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        if above > i64::MAX as u64 {
+            return Err(PgError::internal("version of attribute is not increasing"));
+        }
         self.attribute_version = self.attribute_version.max(above) + 1;
         Ok(self.attribute_version)
     }

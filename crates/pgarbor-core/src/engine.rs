@@ -295,6 +295,10 @@ impl Engine {
     /// A new version for attributes of a composite type (PG `GetNextAttributeVersion`): above `above`, the
     /// durable end of the commit log and every version this file gave out, committed or not.
     pub fn next_attribute_version(&self, above: u64) -> Result<u64> {
+        // No count of versions gets this far: it was written into the catalog by hand (PG `elog`).
+        if above > i64::MAX as u64 {
+            return Err(PgError::internal("version of attribute is not increasing"));
+        }
         let stored = match self.attribute_version.load(Ordering::SeqCst) {
             0 => directory::attribute_version(&self.container.snapshot().directory())?.unwrap_or(0),
             _ => 0,
