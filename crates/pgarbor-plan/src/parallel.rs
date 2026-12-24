@@ -574,7 +574,9 @@ fn split_aggregate(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
         per_worker(&mut s.input, shared.divisor);
     }
     partial_node.props.retain(|prop| prop.key != "Filter");
-    partial_node.est = Estimate { total_cost: partial_cost, rows: (groups / shared.divisor).round().max(1.0), ..est };
+    // Groups come out of a sorted input as it is read; a plain or hashed step reads all of it first.
+    let startup_cost = if sorted { est.startup_cost.min(partial_cost) } else { partial_cost };
+    partial_node.est = Estimate { startup_cost, total_cost: partial_cost, rows: (groups / shared.divisor).round().max(1.0), ..est };
     // The final step names the group keys as columns of what it reads.
     for prop in &mut final_node.props {
         if prop.key == "Group Key" {
