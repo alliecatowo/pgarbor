@@ -63,3 +63,17 @@ fn prepared_transactions_count_when_they_are_resolved() {
     same(s, "SELECT 2::int8, 1::int8, 1::int8");
     let _ = std::fs::remove_file(&path);
 }
+
+/// PostgreSQL 18.6 matches SLRU names exactly: another spelling resets `other`.
+#[test]
+fn an_slru_name_in_another_case_resets_other() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    let reset = |s: &mut _, name: &str| format!("{:?}", rows(s, &format!("SELECT stats_reset FROM pg_stat_slru WHERE name = '{name}'")));
+    let (transaction, other) = (reset(s, "transaction"), reset(s, "other"));
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    execute(s, "SELECT pg_stat_reset_slru('TRANSACTION')");
+    assert_eq!(reset(s, "transaction"), transaction);
+    assert_ne!(reset(s, "other"), other);
+}

@@ -187,7 +187,7 @@ impl ServerStats {
 
     /// `pg_stat_reset_slru(target)`: a name PostgreSQL does not know resets `other`.
     pub fn reset_slru(&self, name: &str) {
-        let at = SLRU_NAMES.iter().position(|n| n.eq_ignore_ascii_case(name)).unwrap_or(SLRU_NAMES.len() - 1);
+        let at = SLRU_NAMES.iter().position(|n| *n == name).unwrap_or(SLRU_NAMES.len() - 1);
         self.lock().server.slru_reset[at] = crate::relstats::now_us();
     }
 }
