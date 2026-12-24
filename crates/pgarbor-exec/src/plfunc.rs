@@ -635,6 +635,8 @@ pub fn call_sql_function(
     }
     let fields = result_fields(cx, f, result_type, arg_types);
     let col_types: Vec<TypeId> = last.columns.iter().map(|c| c.type_id).collect();
+    // A scan of the function gives the columns it expects.
+    let as_returned = record_desc.is_some();
     // A `record` function takes its row shape from the caller's column definition list.
     let fields = match fields {
         None if result_type.oid == oids::RECORD => match record_desc {
@@ -651,7 +653,7 @@ pub fn call_sql_function(
     let mut out = Vec::new();
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
-        let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline);
+        let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline, as_returned);
         out.push(shaped.map_err(|e| {
             // A shape mismatch is found where PG checks the body: while inlining it, else in the statement.
             if e.sqlstate.code() != "42P13" || e.context.is_some() {
@@ -714,6 +716,7 @@ fn shape_result_row(
     result_type: TypeId,
     fields: Option<&[(String, TypeId)]>,
     inline: bool,
+    as_returned: bool,
 ) -> Result<Datum> {
     let mismatch = |cx: &ExecContext, actual: TypeId| {
         let e = PgError::new(
@@ -764,8 +767,9 @@ fn shape_result_row(
                 }
             }
             // A ROW(...) final column keeps its field types in its typmod: each field converts to the
-            // declared field by assignment, as PG coerces a ROW to the composite it is returned as.
-            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD {
+            // declared field by assignment, as PG coerces a ROW to the composite it is returned as. A `record`
+            // result (OUT parameters) read in FROM is returned as it is: the scan checks its fields' types.
+            if row.len() == 1 && fields.len() != 1 && t.oid == oids::RECORD && !(as_returned && result_type.oid == oids::RECORD) {
                 let shape = pgarbor_types::anon_record::field_types(&cx.se.env, t);
                 if let (Datum::Record(inner), Some(src)) = (&row[0], shape) {
                     if inner.len() == fields.len() && src.len() == fields.len() {

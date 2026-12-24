@@ -327,6 +327,8 @@ fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
         ExprKind::DistinctFrom(d) if d.negated => bool_is_simple(BoolOp::Not, parent),
         ExprKind::IsJson(j) if j.negated => bool_is_simple(BoolOp::Not, parent),
         ExprKind::Xml(x) if matches!(x.op, crate::ir::XmlOp::IsDocument { negated: true }) => bool_is_simple(BoolOp::Not, parent),
+        // PG: a postfix test like `IS NULL`, unlike the other XML constructs.
+        ExprKind::Xml(x) if matches!(x.op, crate::ir::XmlOp::IsDocument { .. }) => under_bool,
         ExprKind::SubLink(_)
         | ExprKind::NullTest(_)
         | ExprKind::BooleanTest(_)
@@ -1177,7 +1179,7 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
                     }
                     out.push(')');
                 }
-                _ => argument(ctx, test, out)?,
+                _ => operand(ctx, test, Parent::Other, true, out)?,
             }
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),

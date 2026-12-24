@@ -183,6 +183,7 @@ mod plan_paths;
 mod partition_review_fixes;
 mod unread_outputs;
 mod pretty_viewdef;
+mod view_deparse_parens;
 mod composite_domain_null;
 mod stored_definitions;
 mod maintenance_rights;
