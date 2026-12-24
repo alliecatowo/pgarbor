@@ -393,6 +393,13 @@ impl<'a> CatalogTxn<'a> {
                             continue;
                         }
                     }
+                    // A constraint also depends on its domain; only its expression counts.
+                    ObjClass::Constraint => {
+                        let check = snapshot.constraint(dependent.oid).and_then(|c| c.check.as_ref());
+                        if !check.is_some_and(|e| uses(e, ty)) {
+                            continue;
+                        }
+                    }
                     ObjClass::Operator | ObjClass::Cast => continue,
                     _ => {}
                 }
