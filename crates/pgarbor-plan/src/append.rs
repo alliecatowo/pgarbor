@@ -87,6 +87,9 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
     }
     for order in orders {
         let ways: &[bool] = if goal.first_rows() { &[false, true] } else { &[false] };
+        // A limit bounds the sort of an input only when the merge has all of the wanted order: rows that tie on a part of
+        // it are still to be told apart above (PG `create_merge_append_path`).
+        let kept = goal.kept.filter(|_| !goal.any_sequence && order == goal.order);
         for by_startup in ways {
             let mut sorted = Vec::with_capacity(inputs.len());
             for Input { rel, keys } in inputs {
@@ -94,7 +97,7 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
                 let own = rel.equal.needed(&own.collect::<Vec<_>>());
                 sorted.push(match rel.sorted(&own, *by_startup) {
                     Some(path) => Rc::clone(path),
-                    None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, goal.kept)),
+                    None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, kept)),
                 });
             }
             out.add(append(st, sorted, order.clone(), &shape));

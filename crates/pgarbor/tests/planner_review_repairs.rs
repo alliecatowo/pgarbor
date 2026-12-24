@@ -20,3 +20,12 @@ fn a_sub_select_in_the_target_list_is_costed() {
     let got = plan(s, &format!("EXPLAIN {query} ORDER BY id LIMIT 3"));
     assert!(got.starts_with("Limit  (cost=0.14..5.86 rows=3 width=8)"), "{got}");
 }
+
+#[test]
+fn a_limit_over_inheritance_breaks_ties_by_every_key() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    execute(s, "CREATE TABLE t1 (id int, k int, v int); CREATE TABLE t2 () INHERITS (t1); CREATE INDEX ON t1 (v, k)");
+    execute(s, "INSERT INTO t2 VALUES (2011, 1, 2), (2006, 4, 2)");
+    assert_eq!(seen(s, "SELECT id, k, v FROM t1 ORDER BY v, id LIMIT 1"), "2006|4|2");
+}
