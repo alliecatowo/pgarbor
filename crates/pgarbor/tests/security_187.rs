@@ -406,3 +406,13 @@ fn repeat_stops_at_the_size_limit_of_a_value() {
     let mut s = session(&db, "main");
     check(&mut s, &[("SELECT repeat('x', 1073741820)", "54000 requested length too large")]);
 }
+
+/// No extension goes into a temporary schema that the session has not used yet either.
+#[test]
+fn no_extension_in_a_temporary_schema_without_objects() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET search_path = pg_temp, public");
+    let seen = seen(&mut s, "CREATE EXTENSION pg_trgm");
+    assert!(seen.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{seen}");
+}
