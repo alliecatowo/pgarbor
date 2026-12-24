@@ -471,14 +471,11 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         }
         return;
     }
-    // The words after the name are joined with no space between them and their quotes are removed,
-    // as psql reads a `\set` value. A bare ON_ERROR_STOP turns it on.
+    // The words after the name are joined with no space between them, as psql reads a `\set` value. A bare
+    // ON_ERROR_STOP turns it on.
     let words = shell_echo::words(arg);
     let Some((name, parts)) = words.split_first() else { return };
-    let value = match parts {
-        [] if name == "ON_ERROR_STOP" => "on".to_owned(),
-        parts => parts.concat(),
-    };
+    let value = crate::pset::bool_substitute(name, parts.concat());
     // psql's hook for ON_ERROR_STOP refuses a value that is not a boolean and leaves the variable as it was.
     if name == "ON_ERROR_STOP" && crate::pset::parse_bool(&value, Some(name)).is_none() {
         let _ = writeln!(ctx.err, "unrecognized value \"{value}\" for \"{name}\": Boolean expected");
