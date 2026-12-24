@@ -16,9 +16,6 @@ use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::TableDesc;
 
-/// Half of `autovacuum_freeze_max_age`, the most `vacuum_freeze_min_age` counts for.
-const MAX_FREEZE_MIN_AGE: u64 = 100_000_000;
-
 /// How far one relation is frozen after a VACUUM.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Frozen {
@@ -32,7 +29,10 @@ fn freeze_min_age(cx: &ExecContext, v: &BoundVacuum) -> u64 {
         return 0;
     }
     let setting = cx.se.guc.get("vacuum_freeze_min_age").and_then(|t| t.parse::<u64>().ok());
-    setting.unwrap_or(50_000_000).min(MAX_FREEZE_MIN_AGE)
+    let max_age = cx.se.guc.get("autovacuum_freeze_max_age").and_then(|t| t.parse::<u64>().ok());
+    // PG `vacuum_get_cutoffs`: half of `autovacuum_freeze_max_age` at the most, or a vacuum forced by a
+    // table's age would not make it young enough.
+    setting.unwrap_or(50_000_000).min(max_age.unwrap_or(200_000_000) / 2)
 }
 
 /// What VACUUM records for the table `td` whose rows it has just read.

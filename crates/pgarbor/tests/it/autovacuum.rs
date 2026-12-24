@@ -233,3 +233,30 @@ fn rows_inserted_after_an_autovacuum_take_the_room_it_freed() {
     execute(&mut s, "INSERT INTO t SELECT i, repeat('x', 100) FROM generate_series(1, 1900) i");
     assert_eq!(count(&mut s, size), full);
 }
+
+/// Use up two transaction ids `count` times.
+fn burn_ids(s: &mut Session, count: u32) {
+    execute(s, &format!("DO $$ BEGIN FOR i IN 1..{count} LOOP PERFORM pg_current_xact_id(); COMMIT; END LOOP; END $$"));
+}
+
+/// PG `vacuum_get_cutoffs`: VACUUM freezes rows older than half of `autovacuum_freeze_max_age` when that
+/// is less than `vacuum_freeze_min_age`.
+#[test]
+fn vacuum_freezes_at_half_of_a_low_freeze_max_age() {
+    let mut options = OpenOptions::in_memory();
+    options.settings.push(("autovacuum".into(), "off".into()));
+    options.settings.push(("autovacuum_freeze_max_age".into(), "100000".into()));
+    let db = Database::create("freeze.pga", options).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "INSERT INTO t VALUES (1)");
+    burn_ids(&mut s, 10_000);
+    execute(&mut s, "INSERT INTO t VALUES (2)");
+    burn_ids(&mut s, 20_000);
+    let age = "SELECT age(relfrozenxid)::bigint FROM pg_class WHERE relname = 't'";
+    assert!(count(&mut s, age) > 50_000);
+    execute(&mut s, "VACUUM t");
+    let after = count(&mut s, age);
+    // The first row is frozen and the second, 40000 ids old, is not.
+    assert!((40_000..=40_020).contains(&after), "{after}");
+}
