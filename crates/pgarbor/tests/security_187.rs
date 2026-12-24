@@ -181,3 +181,36 @@ fn sql_functions_have_no_pseudo_type_arguments() {
         ],
     );
 }
+
+/// CVE-2026-116335: commutators and negators return the type of their partner, and a shell is filled in by
+/// the role that made it.
+#[test]
+fn operator_partners_return_one_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f1(int, text) RETURNS bool LANGUAGE sql AS 'select true'");
+    execute(&mut s, "CREATE FUNCTION f2(text, int) RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = f1)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR === (LEFTARG = text, RIGHTARG = int, FUNCTION = f2, COMMUTATOR = ===)",
+            "42P13 commutator operator === does not return the same data type as operator ===",
+        )],
+    );
+    // The partner named first is a shell; its type is checked when it is filled in.
+    execute(&mut s, "CREATE OPERATOR <+> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = <->)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR <-> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)",
+            "42P13 commutator operator <+> does not return the same data type as operator <->",
+        )],
+    );
+    execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u; SET ROLE u");
+    execute(&mut s, "CREATE OPERATOR <*> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = </>); RESET ROLE");
+    check(
+        &mut s,
+        &[("CREATE OPERATOR </> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)", "42501 must be owner of operator </>")],
+    );
+}
