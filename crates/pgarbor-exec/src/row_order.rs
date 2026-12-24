@@ -23,7 +23,7 @@ use std::ops::{Bound, Range};
 use pgarbor_common::page::{block_of, offset_of, slot_at, CAPACITY, LINE_POINTER, ROWS_PER_BLOCK};
 use pgarbor_common::rowver::{encode_page_room, page_room_key, PageRoom};
 use pgarbor_common::rowver::{
-    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated,
+    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated, vacated_end,
     vacated_key,
 };
 use pgarbor_common::{Oid, Result, RowHeader};
@@ -92,7 +92,7 @@ pub(crate) struct MovedRows {
     /// The list of free slots, once read.
     free: Option<Vec<Range<u64>>>,
     /// Slots that were left, from `below` on.
-    vacated: VecDeque<u64>,
+    vacated: VecDeque<Range<u64>>,
     /// How many of them to read next: more while they follow one another, so that a long run takes few reads.
     reach: usize,
     /// Key of the last record read.
@@ -135,22 +135,25 @@ impl MovedRows {
                 self.below = run.end;
                 continue;
             }
-            while self.vacated.front().is_some_and(|slot| *slot < self.below) {
+            while self.vacated.front().is_some_and(|run| run.end <= self.below) {
                 self.vacated.pop_front();
             }
             if self.vacated.is_empty() {
                 ex.check_interrupts()?;
                 let (from, end) = (vacated_key(relid, self.below), vacated_key(relid, u64::MAX));
                 self.reach = (self.reach * 4).clamp(16, VACATED_BATCH);
-                for (key, _) in read_range(ex, query, Bound::Included(&from), Bound::Included(&end), self.reach)? {
-                    self.vacated.push_back(split_vacated(&key)?);
+                for (key, value) in read_range(ex, query, Bound::Included(&from), Bound::Included(&end), self.reach)? {
+                    let slot = split_vacated(&key)?;
+                    self.vacated.push_back(slot..vacated_end(slot, &value));
                 }
             }
-            if self.vacated.front() != Some(&self.below) {
-                self.reach = 0;
-                return Ok(false);
+            match self.vacated.front().filter(|run| run.contains(&self.below)) {
+                Some(run) => self.below = run.end,
+                None => {
+                    self.reach = 0;
+                    return Ok(false);
+                }
             }
-            self.below += 1;
         }
         Ok(true)
     }
@@ -418,15 +421,15 @@ mod tests {
 
     #[test]
     fn a_redirected_slot_is_not_free() {
-        let mut used = UsedSlots { end: 14, runs: Vec::new(), free: vec![9..10, 12..13] };
+        let mut used = UsedSlots { bytes: BTreeMap::new(), end: 14, runs: Vec::new(), free: vec![9..10, 12..13] };
         let at = |slot, root| RowHeader { root, ..RowHeader::new(9, 0, slot) };
         // The rows of PostgreSQL 18's answer to the statements of `vacuumed_space_is_filled_first`.
         for version in [at(7, 1), at(10, 10), at(8, 3), at(4, 4), at(5, 5), at(6, 6)] {
-            used.add(&version);
+            used.add(&version, 32);
         }
         let runs = used.runs.clone();
-        assert_eq!(used.free(false), [2..3, 9..10, 11..14]);
-        assert_eq!(UsedSlots { end: 14, runs, free: vec![9..10, 12..13] }.free(true), [9..10, 12..13]);
+        assert_eq!(used.free(false).runs, [2..3, 9..10, 11..14]);
+        assert_eq!(UsedSlots { bytes: BTreeMap::new(), end: 14, runs, free: vec![9..10, 12..13] }.free(true).runs, [9..10, 12..13]);
         assert_eq!(gaps(Vec::new(), 1), []);
         // A version written since VACUUM started.
         assert_eq!(gaps(vec![5..6], 3), [1..3]);

@@ -60,6 +60,8 @@ pub(crate) struct RowCounters {
     /// Slots below `slot` that versions fill first.
     space: PageSpace,
     target: Target,
+    /// Ends of pages the table has grown past that no version ever had, not yet saved.
+    gaps: Vec<Range<u64>>,
     /// Fill of the page of the last slot.
     fill: PageFill,
 }
@@ -127,6 +129,10 @@ impl IdAllocator {
         }
     }
 
+    pub(crate) fn take_gaps(&self, table: &TableKey) -> Vec<Range<u64>> {
+        self.tables().get_mut(table).map(|c| std::mem::take(&mut c.gaps)).unwrap_or_default()
+    }
+
     pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
         if let Some(c) = self.tables().get_mut(table) {
             c.saved = Some(next);
@@ -175,7 +181,7 @@ impl IdAllocator {
                     Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
                 };
                 let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), fill: PageFill::default() })
+                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
             }
         };
         c.rowid = c.rowid.max(rowid);
@@ -286,6 +292,12 @@ impl RowCounters {
         if let (Some(free), Some(last)) = (free, last.filter(|last| *last != page::block_of(slot))) {
             self.space.left(last, free, page::offset_of(next - 1) + 1, false);
         }
+        if let Some(last) = last.filter(|last| *last != page::block_of(slot)) {
+            let unused = next..page::slot_at(last + 1, 1);
+            if !unused.is_empty() {
+                self.gaps.push(unused);
+            }
+        }
         self.space.appended(page::block_of(slot), page::offset_of(slot));
         self.slot = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
         Ok((slot, false))
@@ -386,7 +398,7 @@ fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters)
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
             let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), fill: PageFill::default() })
+            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default() })
         }
     };
     take(c)
@@ -572,7 +584,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), fill: PageFill::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default() };
         a.tables().insert((b1, 1, 16384), counters(7));
         a.tables().insert((b2, 1, 16384), counters(9));
         a.oids.lock().unwrap().insert((b1, 1), 20000);

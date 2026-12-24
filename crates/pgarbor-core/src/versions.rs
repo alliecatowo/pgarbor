@@ -359,6 +359,12 @@ impl Txn {
                 saved.push((*relid, reserve(next)));
             }
         }
+        // Scans in physical order pass over these without looking for rows in place.
+        for relid in &self.versions.moved {
+            for gap in self.engine.ids().take_gaps(&(self.branch, self.database, *relid)) {
+                self.overlay.put(&pgarbor_common::rowver::vacated_key(*relid, gap.start), &gap.end.to_be_bytes())?;
+            }
+        }
         for (relid, next) in &saved {
             self.overlay.put(&pgarbor_common::rowver::slot_counter_key(*relid), &next.to_be_bytes())?;
         }
