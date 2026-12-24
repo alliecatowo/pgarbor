@@ -5,7 +5,7 @@
 //! PREPARED`, which builds a transaction from the record and commits it as any other; the same storage
 //! transaction removes the record. A restart therefore changes nothing but who holds the memory.
 use std::ops::Bound;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pgarbor_branches::directory;
@@ -61,6 +61,8 @@ struct Held {
     record: Arc<Record>,
     session: Arc<SessionShared>,
     busy: bool,
+    /// Read from the file: it was prepared before this process.
+    restored: bool,
 }
 
 #[derive(Debug, Default)]
@@ -76,6 +78,10 @@ struct Inner {
 pub(crate) struct Prepared(Mutex<Inner>);
 
 impl Prepared {
+    pub(crate) fn has_restored(&self) -> bool {
+        self.lock().held.values().flatten().any(|h| h.restored)
+    }
+
     fn lock(&self) -> MutexGuard<'_, Inner> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -198,7 +204,7 @@ impl Txn {
         let session = engine.prepared.stand_in(self.branch, &self.branch_name, self.database);
         publish(&session, &record);
         let adopted = engine.locks().adopt_locks(Some(self.session.id), session.id, self.id, &record.locks);
-        engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false }));
+        engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false, restored: false }));
         reservation.kept = true;
         self.stats.prepare(gid);
         self.finished = true;
@@ -271,6 +277,10 @@ impl Engine {
     }
 
     /// The registered sessions and the stand-ins of prepared transactions: whoever may be running one.
+    pub(crate) fn running_transactions(&self) -> HashSet<TxnId> {
+        self.transaction_sessions().iter().filter_map(|s| s.activity().txn).collect()
+    }
+
     pub(crate) fn transaction_sessions(&self) -> Vec<Arc<SessionShared>> {
         // Stand-ins first: a transaction being prepared is in one of the two lists at any time.
         let mut all = self.prepared.sessions();
@@ -387,7 +397,7 @@ impl Engine {
             let ids = record.versions.own.iter().copied().chain([record.id.0, record.info.xid]);
             let next = ids.max().unwrap_or(0).saturating_add(1);
             self.next_txn.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
-            let held = Held { record, session, busy: false };
+            let held = Held { record, session, busy: false, restored: true };
             self.prepared.lock().held.insert(gid, Some(held));
         }
         Ok(())

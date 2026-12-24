@@ -669,7 +669,7 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         share *= cost::selectivity(q)?;
     }
     let width = f64::from(width_of(lp));
-    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, quals });
+    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, copied: st.copied_scans.contains(&(lp.level, scan.rt_index)), quals });
     let mut rel = Rel::new(goal.first_rows(), equal);
     for path in &child.paths {
         let mut cost = path.cost;
@@ -698,6 +698,7 @@ struct SubqueryShown {
     out: Vec<OutCol>,
     outs: Vec<BoundExpr>,
     merged: bool,
+    copied: bool,
     quals: Vec<BoundExpr>,
 }
 
@@ -726,7 +727,7 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
         _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
-    let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false };
+    let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false, copied: shown.copied };
     let mut projection = ProjectNode::new(child, passed);
     projection.scan = Some(Box::new(boundary));
     let kind = NodeKind::Project(Box::new(projection));
@@ -843,7 +844,7 @@ fn push_into_subquery(
                 })
             });
             let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
-            match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+            match safe.then(|| window::run_condition(env, &st.pulled_sublinks, &project.input, &project.exprs, scan.1, q)).flatten() {
                 Some((condition, keep)) => {
                     run.push(condition);
                     keep

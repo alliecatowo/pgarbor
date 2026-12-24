@@ -753,7 +753,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
         }
         (None, Some((body, link))) => {
             if lang.oid == LANG_C {
-                if !pgarbor_catalog::native::any() {
+                if !pgarbor_catalog::native::any() && pgarbor_catalog::native::bundled(&body.value).is_none() {
                     return Err(PgError::unimplemented("SQL-37", "C language functions"));
                 }
                 // PG `interpret_AS_clause`: the file, then the symbol, else the function's name.

@@ -15,10 +15,11 @@ use crate::builtin;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
+use super::spec::{ColumnSpec, CreateCompositeSpec};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::array::Array;
 use pgarbor_types::names::TypeName;
-use pgarbor_types::{oids, Datum};
+use pgarbor_types::{oids, Datum, TypeId};
 
 const LEASE: &str = "CAT-EXT-05";
 
@@ -164,6 +165,8 @@ pub(crate) struct Control {
     /// Statements run through the SQL layer after the objects of `scripts` exist: functions with SQL
     /// bodies and what is built on them.
     pub sql: &'static [&'static str],
+    /// Row types made before the functions of `scripts`: name, then (column, type).
+    pub composites: &'static [(&'static str, &'static [(&'static str, &'static str)])],
 }
 
 impl Control {
@@ -206,6 +209,7 @@ const NOTHING: Control = Control {
     requires: &[],
     scripts: &[],
     sql: &[],
+    composites: &[],
 };
 
 pub(crate) static CONTROLS: &[Control] = &[
@@ -240,6 +244,23 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "dict_int",
+        versions: &["1.0"],
+        comment: "text search dictionary template for integers",
+        scripts: scripts::dict_int::SCRIPTS,
+        sql: super::contrib_sql::DICT_INT,
+        ..NOTHING
+    },
+    Control {
+        name: "dict_xsyn",
+        versions: &["1.0"],
+        comment: "text search dictionary template for extended synonym processing",
+        scripts: scripts::dict_xsyn::SCRIPTS,
+        trusted: false,
+        sql: super::contrib_sql::DICT_XSYN,
+        ..NOTHING
+    },
+    Control {
         name: "earthdistance",
         versions: &["1.1", "1.2"],
         comment: "calculate great-circle distances on the surface of the Earth",
@@ -247,6 +268,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         requires: &["cube"],
         scripts: scripts::earthdistance::SCRIPTS,
         sql: super::contrib_sql::EARTHDISTANCE,
+        ..NOTHING
+    },
+    Control {
+        name: "fuzzystrmatch",
+        versions: &["1.1", "1.2"],
+        comment: "determine similarities and distance between strings",
+        scripts: scripts::fuzzystrmatch::SCRIPTS,
         ..NOTHING
     },
     Control {
@@ -284,6 +312,26 @@ pub(crate) static CONTROLS: &[Control] = &[
         comment: "PL/pgSQL procedural language",
         relocatable: false,
         schema: Some("pg_catalog"),
+        ..NOTHING
+    },
+    Control {
+        name: "tablefunc",
+        versions: &["1.0"],
+        comment: "functions that manipulate whole tables, including crosstab",
+        scripts: scripts::tablefunc::SCRIPTS,
+        composites: &[
+            ("tablefunc_crosstab_2", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text")]),
+            ("tablefunc_crosstab_3", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text"), ("category_3", "text")]),
+            ("tablefunc_crosstab_4", &[("row_name", "text"), ("category_1", "text"), ("category_2", "text"), ("category_3", "text"), ("category_4", "text")]),
+        ],
+        ..NOTHING
+    },
+    Control {
+        name: "unaccent",
+        versions: &["1.1"],
+        comment: "text search dictionary that removes accents",
+        scripts: scripts::unaccent::SCRIPTS,
+        sql: super::contrib_sql::UNACCENT,
         ..NOTHING
     },
     Control {
@@ -660,7 +708,14 @@ impl<'a> CatalogTxn<'a> {
             auto_dependents: Vec::new(),
             requires,
         }))?;
+        self.comment_extension(oid, control.comment)?;
         Ok(control.sql)
+    }
+
+    /// PG `CreateExtensionInternal` comments the extension with the `comment` of its control file.
+    fn comment_extension(&mut self, oid: Oid, comment: &str) -> Result<()> {
+        let key = DescriptionKey { objoid: oid, classoid: ObjClass::Extension.classid(), objsubid: 0 };
+        self.set_description(key, Some(comment))
     }
 
     /// Make the functions and types that exist now but not in `before` members of the planned
@@ -673,7 +728,15 @@ impl<'a> CatalogTxn<'a> {
             let array = (t.array_type != 0).then_some(t.array_type);
             std::iter::once(*o).chain(array).map(ObjectAddress::type_)
         });
-        let created: Vec<ObjectAddress> = functions.chain(types).collect();
+        let dictionaries = snap.data().ext.iter().filter_map(|(o, object)| {
+            let class = match object {
+                ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                ExtObject::TsTemplate(_) => ObjClass::TsTemplate,
+                _ => return None,
+            };
+            (!before.data().ext.contains_key(o)).then(|| ObjectAddress::new(class, *o))
+        });
+        let created: Vec<ObjectAddress> = functions.chain(types).chain(dictionaries).collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)
@@ -710,15 +773,39 @@ impl<'a> CatalogTxn<'a> {
             members: Vec::new(),
             auto_dependents: Vec::new(),
             requires: Vec::new(),
-        }))
+        }))?;
+        self.comment_extension(builtin::EXTENSION_PLPGSQL, plan.control.comment)
     }
 
     /// Run the object lists of `control`'s version in schema `namespace` and return the members.
     fn install_objects(&mut self, control: &Control, version: usize, namespace: Oid) -> Result<Vec<ObjectAddress>> {
         let mut x = self.installing(control, namespace)?;
         let all = control.contents(version);
+        for (name, columns) in control.composites {
+            self.install_composite(&mut x, name, columns)?;
+        }
         self.install_contents(&mut x, &all, &all)?;
         Ok(x.members)
+    }
+
+    fn install_composite(&mut self, x: &mut Installing, name: &'static str, columns: &[(&str, &str)]) -> Result<()> {
+        let mut attributes = Vec::with_capacity(columns.len());
+        for (column, ty) in columns {
+            attributes.push(ColumnSpec::new(*column, TypeId::of(self.script_type(x, ty)?)));
+        }
+        let owner = self.current_user();
+        let spec = CreateCompositeSpec { namespace: x.namespace, name: name.to_string(), owner, attributes };
+        // It answers with the OID of the relation, not of the type.
+        self.create_composite(&spec)?;
+        x.own.push((name, 0));
+        let env = self.env()?;
+        let oid = super::ext_operator::resolve_tn(&env, &x.type_name(name))?;
+        let array = pgarbor_types::registry::array_type_of(&env, oid);
+        if let Some(own) = x.own.last_mut() {
+            own.1 = oid;
+        }
+        x.members.extend(std::iter::once(oid).chain(array).map(ObjectAddress::type_));
+        Ok(())
     }
 
     fn installing(&mut self, control: &Control, namespace: Oid) -> Result<Installing> {

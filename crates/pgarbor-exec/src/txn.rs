@@ -57,6 +57,10 @@ pub enum LatestRead {
     NotAvailable,
 }
 
+/// The first slot no version has had, the slots known to be empty, and those of versions of running
+/// transactions with their bytes (core `Txn::begin_free_slots`).
+pub type FreeSlots = (u64, Vec<Range<u64>>, Vec<(Range<u64>, u32)>);
+
 /// The transaction as the executor sees it (module docs). Object-safe; `KvWrite` is a supertrait so
 /// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
 // CONTRACT
@@ -185,11 +189,15 @@ pub trait ExecTxn: KvWrite {
     }
     fn unpin_pages(&mut self, _mark: usize) {}
     /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
-    fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+    fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<FreeSlots>> {
         Ok(None)
     }
+    /// See `Txn::has_restored_prepared`.
+    fn has_restored_prepared(&self) -> bool {
+        false
+    }
     /// It found these, given as ranges (core `Txn::free_slots`).
-    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
+    fn free_slots(&mut self, _relid: RelId, _end: u64, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
     /// The table is about to be written again from empty: its slots start at 1.
     fn new_storage(&mut self, _relid: RelId) {}
     /// Id of the current (sub)transaction, which stamps the rows it writes.
@@ -361,6 +369,10 @@ pub trait ExecTxn: KvWrite {
     /// See `Txn::removable_before`.
     fn removable_before(&self, _temporary: bool) -> u64 {
         u64::MAX
+    }
+    /// See `Txn::vacuum_removable_before`.
+    fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        self.removable_before(temporary)
     }
     /// See `Txn::dead_entries_marked_before`.
     fn dead_entries_marked_before(&self, _index: Oid) -> u64 {
@@ -909,6 +921,10 @@ macro_rules! read_methods {
         self.txn().removable_before(temporary)
     }
 
+    fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        self.txn().vacuum_removable_before(temporary)
+    }
+
     fn dead_entries_marked_before(&self, index: Oid) -> u64 {
         self.txn().dead_entries_marked_before(index)
     }
@@ -1082,11 +1098,15 @@ impl ExecTxn for TxnKv<'_> {
     fn unpin_pages(&mut self, mark: usize) {
         self.txn_mut().unpin_pages(mark);
     }
-    fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
-        self.txn_mut().begin_free_slots(relid)
+    fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<FreeSlots>> {
+        self.txn_mut().begin_free_slots(relid).map(Some)
     }
-    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
-        self.txn_mut().free_slots(relid, runs, rooms);
+
+    fn has_restored_prepared(&self) -> bool {
+        self.txn().has_restored_prepared()
+    }
+    fn free_slots(&mut self, relid: RelId, end: u64, runs: &[Range<u64>], rooms: &[PageRoom]) {
+        self.txn_mut().free_slots(relid, end, runs, rooms);
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)

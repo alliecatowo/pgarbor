@@ -112,3 +112,20 @@ pub(super) static INTARRAY: &[&str] = &[
     "COMMENT ON FUNCTION _int_same(int4[], int4[]) IS 'same as'",
     "COMMENT ON FUNCTION _int_different(int4[], int4[]) IS 'different'",
 ];
+
+pub(super) const UNACCENT: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE unaccent (INIT = unaccent_init, LEXIZE = unaccent_lexize)",
+    "CREATE TEXT SEARCH DICTIONARY unaccent (TEMPLATE = unaccent, RULES = 'unaccent')",
+];
+
+pub(super) const DICT_INT: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE intdict_template (LEXIZE = dintdict_lexize, INIT = dintdict_init)",
+    "CREATE TEXT SEARCH DICTIONARY intdict (TEMPLATE = intdict_template)",
+    "COMMENT ON TEXT SEARCH DICTIONARY intdict IS 'dictionary for integers'",
+];
+
+pub(super) const DICT_XSYN: &[&str] = &[
+    "CREATE TEXT SEARCH TEMPLATE xsyn_template (LEXIZE = dxsyn_lexize, INIT = dxsyn_init)",
+    "CREATE TEXT SEARCH DICTIONARY xsyn (TEMPLATE = xsyn_template)",
+    "COMMENT ON TEXT SEARCH DICTIONARY xsyn IS 'eXtended synonym dictionary'",
+];

@@ -4,7 +4,7 @@
 //! (`crate::resolve`, CAT-04). Cheap to clone (Arc'd parts). Fully implemented.
 use crate::search_path::{resolve_search_path, ResolvedSearchPath, SearchPath};
 use crate::snapshot::CatalogSnapshot;
-use pgarbor_common::{Oid, Result, Severity};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::anon_record::RecordShapes;
 use std::sync::Arc;
 
@@ -29,6 +29,7 @@ pub struct CatalogEnv {
     row_security: bool,
     /// `session_replication_role = replica` (PG `SessionReplicationRole`): rules enabled `R` fire, `O` do not.
     replica_role: bool,
+    restricted_kinds: (bool, bool),
     /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
     check_function_bodies: bool,
     /// The `standard_conforming_strings` GUC; `false` lexes plain `'...'` literals of PL/pgSQL bodies with backslash escapes.
@@ -86,6 +87,7 @@ pub struct BindingContext {
     session_user: Oid,
     row_security: bool,
     replica_role: bool,
+    restricted_kinds: (bool, bool),
 }
 
 /// The kind and OID of each `reg*` value named while writing values.
@@ -101,6 +103,7 @@ impl CatalogEnv {
             session_user: self.session_user,
             row_security: self.row_security,
             replica_role: self.replica_role,
+            restricted_kinds: self.restricted_kinds,
         }
     }
 
@@ -176,6 +179,7 @@ impl CatalogEnv {
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
             replica_role: false,
+            restricted_kinds: (false, false),
             check_function_bodies: true,
             standard_strings: true,
             escape_string_warning: true,
@@ -432,6 +436,34 @@ impl CatalogEnv {
     }
 
     /// The `session_replication_role` GUC is `replica` as of statement start.
+    /// `restrict_nonsystem_relation_kind`: whether views and foreign tables of users are refused.
+    pub fn with_restricted_kinds(mut self, views_and_foreign_tables: (bool, bool)) -> CatalogEnv {
+        self.restricted_kinds = views_and_foreign_tables;
+        self
+    }
+
+    /// Fails if `restrict_nonsystem_relation_kind` refuses the user's view `name`.
+    pub fn check_view_access(&self, oid: Oid, name: &str) -> Result<()> {
+        if self.restricted_kinds.0 && oid >= pgarbor_common::ids::FIRST_NORMAL_OID {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("access to non-system view \"{name}\" is restricted"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Fails if `restrict_nonsystem_relation_kind` refuses the user's foreign table `oid`.
+    pub fn check_foreign_table_access(&self, oid: Oid) -> Result<()> {
+        if self.restricted_kinds.1 && oid >= pgarbor_common::ids::FIRST_NORMAL_OID {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "access to non-system foreign table is restricted",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn with_replica_role(mut self, on: bool) -> CatalogEnv {
         self.replica_role = on;
         self

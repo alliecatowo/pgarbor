@@ -1,10 +1,8 @@
 //! The multibyte client encodings of PostgreSQL (`wchar.c`): how long a character is (`pg_*_mblen`), whether
 //! a byte sequence is a valid character (`pg_*_verifychar`), and the conversion tables to and from UTF-8.
 //!
-//! Only conversion tables for the East Asian encodings listed in [`has_table`] exist; the others verify but do
-//! not convert, and the caller reports them as unimplemented.
 
-use super::encoding_mb_data::{has_table as blob_has_table, tables};
+use super::encoding::MULE_INTERNAL;
 
 pub const EUC_JP: i32 = 1;
 pub const EUC_CN: i32 = 2;
@@ -24,12 +22,17 @@ pub fn is_multibyte(encoding: i32) -> bool {
     matches!(
         encoding,
         EUC_JP | EUC_CN | EUC_KR | EUC_TW | EUC_JIS_2004 | SJIS | BIG5 | GBK | UHC | GB18030 | JOHAB | SHIFT_JIS_2004
-    )
+    ) || encoding == MULE_INTERNAL
 }
 
-/// Whether PGArbor has conversion tables to and from UTF-8 for `encoding`.
-pub fn has_table(encoding: i32) -> bool {
-    blob_has_table(encoding)
+/// The length the lead byte of a UTF-8 character announces (PG `pg_utf_mblen`).
+pub fn utf8_length(s: &[u8]) -> usize {
+    match s.first() {
+        Some(b) if b & 0xe0 == 0xc0 => 2,
+        Some(b) if b & 0xf0 == 0xe0 => 3,
+        Some(b) if b & 0xf8 == 0xf0 => 4,
+        _ => 1,
+    }
 }
 
 fn high(c: u8) -> bool {
@@ -89,13 +92,19 @@ pub fn mblen(encoding: i32, s: &[u8]) -> usize {
                 2
             }
         }
+        MULE_INTERNAL => match c {
+            0x81..=0x8d => 2,
+            0x9a | 0x9b | 0x90..=0x99 => 3,
+            0x9c | 0x9d => 4,
+            _ => 1,
+        },
         _ => 1,
     }
 }
 
 /// The length of the valid character at the start of `s`, or `None` if there is none (PG `pg_*_verifychar`).
 /// `s` is not empty and does not start with NUL.
-fn verifychar(encoding: i32, s: &[u8]) -> Option<usize> {
+pub(super) fn verifychar(encoding: i32, s: &[u8]) -> Option<usize> {
     let c = *s.first()?;
     match encoding {
         EUC_JP | EUC_JIS_2004 => match c {
@@ -160,6 +169,10 @@ fn verifychar(encoding: i32, s: &[u8]) -> Option<usize> {
                 None
             }
         }
+        MULE_INTERNAL => {
+            let l = mblen(encoding, s);
+            s.get(1..l)?.iter().all(|&b| high(b)).then_some(l)
+        }
         _ => None,
     }
 }
@@ -181,22 +194,6 @@ pub fn check(encoding: i32, bytes: &[u8]) -> Result<usize, usize> {
     Ok(chars)
 }
 
-/// Looks `key` up in `(key, value)` pairs sorted by key.
-fn lookup(pairs: &[(u32, u32)], key: u32) -> Option<u32> {
-    let index = pairs.binary_search_by_key(&key, |&(k, _)| k).ok()?;
-    Some(pairs.get(index)?.1)
-}
-
-/// The code of the character `key` (its bytes as a big-endian number) in Unicode, if the table has it.
-pub fn to_unicode(encoding: i32, key: u32) -> Option<u32> {
-    lookup(&tables(encoding)?.to_unicode, key)
-}
-
-/// The bytes (as a big-endian number) PostgreSQL uses for the Unicode code point `code` in `encoding`.
-pub fn from_unicode(encoding: i32, code: u32) -> Option<u32> {
-    lookup(&tables(encoding)?.from_unicode, code)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,14 +205,6 @@ mod tests {
         assert_eq!(check(EUC_JP, &[0xa4, 0xa2]), Ok(1));
         assert_eq!(check(EUC_KR, &[b'a', 0xbc, 0xf6]), Ok(2));
         assert_eq!(check(EUC_KR, &[b'a', 0xbc, 0x20]), Err(1));
-    }
-
-    #[test]
-    fn euc_kr_hangul_maps_to_utf8() {
-        // convert_from('\xbcf6', 'EUC_KR') is U+C218 in PostgreSQL 18.6.
-        assert_eq!(to_unicode(EUC_KR, 0xbcf6), Some(0xc218));
-        assert_eq!(from_unicode(EUC_KR, 0xc218), Some(0xbcf6));
-        assert_eq!(to_unicode(EUC_KR, 0x0001), None);
     }
 
     #[test]

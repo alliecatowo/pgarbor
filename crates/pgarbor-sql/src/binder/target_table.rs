@@ -266,6 +266,7 @@ pub fn build_target_table(b: &mut Binder, rel: &Relation, bind_defaults: bool) -
 /// access flags for `kind`).
 pub fn target_range_entry(b: &mut Binder, rel: &Relation, alias: Option<&str>, kind: DmlKind) -> Result<RangeEntry> {
     let mut entry = relation_range_entry(b, rel, alias, false)?;
+    entry.written_alias = alias.is_some();
     entry.visible = true;
     // A DML target is not read unless an expression references it; PG checks SELECT per column
     // reference, not for the whole target.

@@ -746,7 +746,13 @@ impl<'a> CatalogTxn<'a> {
                     let relation = snap.relation(member.oid).map(|r| r.namespace);
                     relation.or_else(|| snap.sequence(member.oid).map(|s| s.namespace))
                 }
-                ObjClass::Operator | ObjClass::OpClass | ObjClass::OpFamily | ObjClass::Conversion | ObjClass::Collation => {
+                ObjClass::Operator
+                | ObjClass::OpClass
+                | ObjClass::OpFamily
+                | ObjClass::Conversion
+                | ObjClass::Collation
+                | ObjClass::TsDictionary
+                | ObjClass::TsTemplate => {
                     Some(self.ext_ns_owner(&member)?.0)
                 }
                 ObjClass::Cast | ObjClass::Namespace => None,
