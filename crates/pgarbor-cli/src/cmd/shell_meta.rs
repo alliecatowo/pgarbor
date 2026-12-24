@@ -100,6 +100,14 @@ pub fn run_meta(
     }
     let (command, plus, arg) = crate::meta::parse(line);
     let arg = arg.trim();
+    // psql evaluates backticks in the argument before anything reads it, but not in a skipped branch.
+    let substituted;
+    let arg = if arg.contains('`') && !settings.skipping() {
+        substituted = substitute_backticks(ctx, settings, arg);
+        substituted.as_str()
+    } else {
+        arg
+    };
     // The `S` modifier (system objects too) follows the kind letters: `\dtS`, `\dS`.
     let system = command.len() >= 2 && command.len() <= 3 && command.starts_with('d') && command.ends_with('S');
     let command = if system { command[..command.len() - 1].to_owned() } else { command };
@@ -464,7 +472,7 @@ fn set_variable(ctx: &mut Ctx, settings: &mut ShellSettings, arg: &str) {
         return;
     }
     let (name, value) = match arg.split_once(char::is_whitespace) {
-        Some((name, value)) => (name, value.trim()),
+        Some((name, value)) => (name, value.trim_start()),
         None => (arg, ""),
     };
     settings.variables.insert(name.to_owned(), unquote_value(value));
@@ -612,6 +620,62 @@ fn run_shell_command(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str)
         }
     };
     set_shell_result(settings, status);
+}
+
+/// psql's backtick substitution in a backslash argument (`psqlscanslash.l`): the text between two
+/// backticks, outside single quotes, runs in `sh -c` and is replaced by its output without one
+/// final newline. Each run sets SHELL_ERROR and SHELL_EXIT_CODE as `\!` does. A command that cannot
+/// run leaves nothing in its place.
+fn substitute_backticks(ctx: &mut Ctx, settings: &mut ShellSettings, text: &str) -> String {
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut quoted = false;
+    let mut open: Option<usize> = None;
+    for (index, c) in text.char_indices() {
+        if let Some(start) = open {
+            if c == '`' {
+                out.push_str(&run_for_output(ctx, settings, &text[start..index]));
+                open = None;
+                copied = index + 1;
+            }
+        } else if c == '\'' {
+            quoted = !quoted;
+        } else if c == '`' && !quoted {
+            out.push_str(&text[copied..index]);
+            open = Some(index + 1);
+        }
+    }
+    match open {
+        // An unclosed backtick stays as typed.
+        Some(start) => out.push_str(&text[start - 1..]),
+        None => out.push_str(&text[copied..]),
+    }
+    out
+}
+
+fn run_for_output(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str) -> String {
+    let _ = ctx.out.flush();
+    let run = Command::new("sh")
+        .arg("-c")
+        .arg(command)
+        .stdin(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .output();
+    match run {
+        Ok(output) => {
+            set_shell_result(settings, Some(output.status));
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            text
+        }
+        Err(error) => {
+            write_diagnostic(ctx, &format!("could not run command \"{command}\": {}", io_reason(&error)));
+            set_shell_result(settings, None);
+            String::new()
+        }
+    }
 }
 
 /// `\cd [DIR]` changes the working directory of the shell; without DIR it goes to `$HOME`.

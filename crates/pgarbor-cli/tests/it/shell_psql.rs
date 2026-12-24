@@ -171,3 +171,13 @@ fn output_piped_to_a_command_reaches_its_stdin_and_sets_the_exit_status() {
     assert_eq!(code, 0);
     assert_eq!(out, "   W   \n-------\n PIPED\n(1 ROW)\n\n[false] [0]\n[true] [3]\n");
 }
+
+/// A backtick in a backslash argument runs its command and takes the output without one final
+/// newline; the exit status sets SHELL_ERROR and SHELL_EXIT_CODE. Backticks inside single quotes
+/// stay as typed (oracle: psql 18.6 on the same input).
+#[test]
+fn backticks_in_a_backslash_argument_take_the_command_output() {
+    let (code, out, _) = shell("\\set bt `echo hi`\n\\echo [:bt]\n\\set n `echo 5; exit 2`\n\\echo [:n] [:SHELL_ERROR] [:SHELL_EXIT_CODE]\n\\set q 'a`b`c'\n\\echo [:q]\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "[hi]\n[5] [true] [2]\n[a`b`c]\n");
+}
