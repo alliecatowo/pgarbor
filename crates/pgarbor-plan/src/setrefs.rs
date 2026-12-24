@@ -56,7 +56,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::agg::grouping_mask;
 use crate::plan::{
-    AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
+    AggSplit, AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
     ProjectNode, TableRef,
 };
 
@@ -920,6 +920,10 @@ pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
 
 /// Translate every expression of `node` (against its children's `vars`), then recurse into the
 /// children, drop identity projections among them and clear the planner scratch fields.
+fn combines_partitions(kind: &NodeKind) -> bool {
+    matches!(kind, NodeKind::Aggregate(n) if n.split == AggSplit::Final && matches!(n.input.kind, NodeKind::Append(_)))
+}
+
 fn fix_node(node: &mut PlanNode) -> Result<()> {
     pgarbor_common::stack::check()?;
     ensure_out(node)?;
@@ -986,6 +990,14 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
             *e = translate(taken, scopes.get(scope))?;
             Ok(())
         };
+        // A final step over the partitions of a partitionwise aggregation computes nothing from their rows: its
+        // keys and calls are those of the parts, which are resolved below.
+        if combines_partitions(&node.kind) {
+            if let NodeKind::Aggregate(n) = &mut node.kind {
+                n.group_keys.clear();
+                n.aggs.clear();
+            }
+        }
         match &mut node.kind {
             // A projection that hands its input on column by column, as a sub-query scan does, reads them by
             // position: two of them may be written the same way (`SELECT random() x, random() y`).
@@ -1006,6 +1018,16 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     }
     for child in node.children_mut() {
         elide_identity_project(child);
+    }
+    if combines_partitions(&node.kind) {
+        if let NodeKind::Aggregate(n) = &mut node.kind {
+            if let NodeKind::Append(append) = &n.input.kind {
+                if let Some(NodeKind::Aggregate(part)) = append.children.first().map(|c| &c.kind) {
+                    n.group_keys.clone_from(&part.group_keys);
+                    n.aggs.clone_from(&part.aggs);
+                }
+            }
+        }
     }
     node.vars.clear();
     node.ordering.clear();

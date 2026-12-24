@@ -58,6 +58,7 @@ mod relstats;
 mod scan_cost;
 mod pull_up;
 mod semijoin;
+mod partition_agg;
 mod partitionwise;
 mod self_join;
 pub mod partprune;

@@ -35,6 +35,8 @@ pub(crate) struct RelEstimate<'a> {
     pub loops: f64,
     env: &'a CatalogEnv,
     params: Option<&'a [Datum]>,
+    /// The statistics are those over a whole tree of partitions.
+    inherited: bool,
     table: Oid,
     pub pages: f64,
     pub tuples: f64,
@@ -106,7 +108,19 @@ impl<'a> RelEstimate<'a> {
         };
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
-        Ok(Some(RelEstimate { loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        Ok(Some(RelEstimate { inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+    }
+
+    /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
+    /// over all of them.
+    pub fn of_partitioned(st: &PlannerState<'a>, table: Oid, tuples: f64) -> Option<RelEstimate<'a>> {
+        let env = st.ctx.env;
+        if !env.snapshot().is_partitioned(table) {
+            return None;
+        }
+        let stats = env.snapshot().relation_stats(table).map(|s| &**s)?;
+        let params = st.ctx.param_values.as_deref();
+        Some(RelEstimate { inherited: true, loops: 1.0, env, params, table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
@@ -174,7 +188,7 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn column(&self, attnum: i16) -> Option<&'a ColumnStats> {
-        self.stats?.column(attnum, false)
+        self.stats?.column(attnum, self.inherited)
     }
 
     /// `clauselist_selectivity`: functional dependencies first, then the two ends of a range together, then

@@ -1624,7 +1624,9 @@ fn node_props(
         }
         NodeKind::Aggregate(a) => {
             agg_key_props(st, &mut props, a, sc_keys)?;
-            push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_up)?;
+            // The parts below a final step hand on states, so its aggregates are not columns of its input.
+            let sc_having = if a.split == AggSplit::Final { Scope { below: &[], ..sc_up } } else { sc_up };
+            push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_having)?;
         }
         NodeKind::WindowAgg(w) => {
             // PG deparses a key in the input node's terms: a key the input computes itself has one pair of

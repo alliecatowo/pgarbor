@@ -128,6 +128,11 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attn
         }
     }
     let tuples = cost::table_rows(st, scan)?;
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+        if let Some(rel) = RelEstimate::of_partitioned(st, table.oid, tuples) {
+            return Ok(Values { tuples, rows, unique: false, column: Some((rel, attnum)) });
+        }
+    }
     if let ScanSource::Subquery(child) = &scan.source {
         let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
         if let Some((e, input, unique)) = output_of(child, slot) {
