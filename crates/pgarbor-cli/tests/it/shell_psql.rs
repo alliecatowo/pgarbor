@@ -211,3 +211,45 @@ fn a_failed_copy_and_a_misplaced_else_stop_a_script_that_stops_on_errors() {
     let (code, out, _) = shell("\\if false\n\\else\n\\else\nselect 1 as a;\n\\endif\n");
     assert_eq!((code, out.as_str()), (0, " a \n---\n 1\n(1 row)\n\n"));
 }
+
+#[test]
+fn shells_that_save_at_the_same_time_keep_every_query() {
+    let c = Cli::new();
+    let store = c.dir.path().join("queries.json");
+    let shells: Vec<_> = (0..8)
+        .map(|shell| {
+            let db = c.dir.path().join(format!("{shell}.pgarbor"));
+            ok(c.run(&["init", path(&db)]));
+            let script = c.dir.path().join(format!("{shell}.sql"));
+            std::fs::write(&script, (0..25).map(|n| format!("\\save q{shell}_{n} select 1\n")).collect::<String>()).unwrap();
+            (db, script)
+        })
+        .collect();
+    let running: Vec<_> = shells
+        .iter()
+        .map(|(db, script)| {
+            c.command().env("PGARBOR_QUERIES", &store).args(["shell", path(db), "-f", path(script)])
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    for shell in running {
+        let out = shell.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+    }
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), 200);
+}
+
+/// A new export file is created, never opened: whatever took the name since it was looked at is kept. A link to a
+/// file that does not exist yet stands for that, since it looks free and is not.
+#[cfg(unix)]
+#[test]
+fn export_does_not_write_into_a_name_that_is_taken() {
+    let c = Cli::new();
+    c.init();
+    let (link, target) = (c.dir.path().join("out.csv"), c.dir.path().join("other"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = c.input(&["shell", path(&c.db)], &format!("select 1 as a;\n\\export {}\n", path(&link)));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!target.exists());
+}

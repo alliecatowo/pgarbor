@@ -235,16 +235,28 @@ fn load_store() -> CliResult<(PathBuf, BTreeMap<String, String>)> {
     }
 }
 
-/// Write to a sibling temporary file and rename it over the store, so a failed write keeps the old file.
-fn write_store(path: &Path, queries: &BTreeMap<String, String>) -> CliResult<()> {
-    let text = render_store(queries).map_err(|e| CliError::internal(format!("saved queries serialization failed: {e}")))?;
-    let mut tmp_name = path.as_os_str().to_owned();
-    tmp_name.push(".tmp");
-    let tmp = PathBuf::from(tmp_name);
+/// Hold the store for one read, change and replace, so that no shell writes over what another just saved. The lock is
+/// on a file of its own, as the store is replaced, and ends when the returned file is dropped.
+fn lock_store(path: &Path) -> CliResult<std::fs::File> {
     if let Some(folder) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(folder).map_err(|e| CliError::io(&format!("could not create \"{}\"", folder.display()), &e))?;
     }
-    std::fs::write(&tmp, text).map_err(|e| CliError::io(&format!("could not write \"{}\"", tmp.display()), &e))?;
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let name = PathBuf::from(name);
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&name)
+        .and_then(|file| file.lock().map(|()| file));
+    lock.map_err(|e| CliError::io(&format!("could not lock \"{}\"", name.display()), &e))
+}
+
+/// Write to a sibling temporary file and rename it over the store, so a failed write keeps the old file.
+fn write_store(path: &Path, queries: &BTreeMap<String, String>) -> CliResult<()> {
+    let text = render_store(queries).map_err(|e| CliError::internal(format!("saved queries serialization failed: {e}")))?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".{}-{nanos}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    create_file(&tmp, text.as_bytes()).map_err(|e| CliError::io(&format!("could not write \"{}\"", tmp.display()), &e))?;
     std::fs::rename(&tmp, path).map_err(|e| CliError::io(&format!("could not replace \"{}\"", path.display()), &e))
 }
 
@@ -259,6 +271,7 @@ fn save(ctx: &mut Ctx, settings: &ShellSettings, arg: &str) -> CliResult<MetaOut
     } else {
         rest.to_owned()
     };
+    let _lock = lock_store(&store_path()?)?;
     let (path, mut queries) = load_store()?;
     let replaced = queries.insert(name.to_owned(), sql).is_some();
     write_store(&path, &queries)?;
@@ -395,16 +408,29 @@ fn export(ctx: &mut Ctx, session: &mut Session, settings: &ShellSettings, arg: &
             text
         }
     };
-    confirm_overwrite(ctx, path)?;
-    std::fs::write(path, text).map_err(|e| CliError::io(&format!("could not write \"{path}\""), &e))?;
+    let written = if confirm_overwrite(ctx, path)? {
+        std::fs::write(path, text)
+    } else {
+        create_file(Path::new(path), text.as_bytes())
+    };
+    written.map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => CliError::refused(format!("\"{path}\" already exists: not overwritten")),
+        _ => CliError::io(&format!("could not write \"{path}\""), &e),
+    })?;
     ctx.out_line(&format!("Exported {} row{} to {path}.", rows.len(), if rows.len() == 1 { "" } else { "s" }));
     Ok(MetaOutcome::Continue)
 }
 
-/// An existing file is replaced only after the user types `yes`. Without a terminal, never.
-fn confirm_overwrite(ctx: &mut Ctx, path: &str) -> CliResult<()> {
+/// Write a file that must not exist yet.
+fn create_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(data)
+}
+
+/// An existing file is replaced only after the user types `yes`. Without a terminal, never. Returns whether there is
+/// one to replace.
+fn confirm_overwrite(ctx: &mut Ctx, path: &str) -> CliResult<bool> {
     if !Path::new(path).exists() {
-        return Ok(());
+        return Ok(false);
     }
     if !std::io::stdin().is_terminal() {
         return Err(CliError::refused(format!("\"{path}\" already exists: not overwritten")).with_hint("choose another file name"));
@@ -413,7 +439,7 @@ fn confirm_overwrite(ctx: &mut Ctx, path: &str) -> CliResult<()> {
     let _ = ctx.err.flush();
     let mut line = String::new();
     match std::io::stdin().lock().read_line(&mut line) {
-        Ok(_) if line.trim() == "yes" => Ok(()),
+        Ok(_) if line.trim() == "yes" => Ok(true),
         _ => Err(CliError::refused(format!("\"{path}\" not overwritten"))),
     }
 }
