@@ -26,6 +26,7 @@ mod deparse_18_7;
 mod shell_return_types;
 mod view_sql_syntax;
 mod sqljson;
+mod shell_base_io;
 mod shell_psql;
 mod shell_pty;
 mod shell_piped;

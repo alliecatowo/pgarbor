@@ -246,6 +246,7 @@ impl Session {
             .with_temp_namespace(self.temp_namespace_oid(), &path)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_replica_role(crate::guc_derive::replica_role(&self.guc)?)
             .with_io_config(crate::guc_derive::io_config(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
             .with_plpgsql_extra_checks(crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"), crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"))
@@ -327,6 +328,7 @@ impl Session {
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_replica_role(crate::guc_derive::replica_role(&self.guc)?)
                 .with_io_config(crate::guc_derive::io_config(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
                 .with_plpgsql_extra_checks(crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"), crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"))

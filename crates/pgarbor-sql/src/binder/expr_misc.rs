@@ -817,8 +817,24 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
     let env: &dyn TypeEnv = b.env;
     let base = registry::base_type(env, arg.ty.oid);
     if base == oids::RECORD {
+        // A call of a function with several OUT parameters has their row type.
+        if let ExprKind::FuncCall(call) = &arg.kind {
+            let outs = super::from::function_out_columns(b, Some(call.func), arg);
+            if !outs.is_empty() {
+                return Ok(outs
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty: TypeId::of(ty), dropped: false })
+                    .collect());
+            }
+        }
         if let Some(fields) = super::record_fields::fields_of(b, arg) {
             return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
+        }
+        if let Some(fields) = super::record_shape::record_fields(b, arg) {
+            return Ok(fields
+                .into_iter()
+                .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
+                .collect());
         }
         return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
     }

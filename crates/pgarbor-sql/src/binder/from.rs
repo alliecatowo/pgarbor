@@ -441,6 +441,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                     levels_up: cr.levels_up,
                     recursive_self: cr.recursive_self,
                     collations: cr.collations,
+                    frame: cr.frame,
                 },
                 alias: alias_name.clone().unwrap_or_else(|| qn.name.clone()),
                 columns: range_columns(&cr.columns),
@@ -837,8 +838,32 @@ fn bind_function_factor(
     let is_record = ret.oid == oids::RECORD;
     let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
     let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
+    // PG `get_expr_result_type`: a pseudo-type result (not void, cstring, record or composite) gives the
+    // call no row description, so the function cannot be called in FROM (PG `get_type_func_class` treats
+    // void and cstring as scalars). Pseudo-typed arrays such as `_record` are ordinary arrays.
+    let pseudo_result = !is_record && !composite && outs.is_empty() && ret.oid != oids::VOID && ret.oid != oids::CSTRING
+        && b.env.type_info(ret.oid).is_some_and(|t| t.typtype == b'p' && t.elem == 0);
     // Errors about a column definition list that must not be there point at its first column.
     let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
+    if pseudo_result {
+        // PG checks the column definition list first: for any result that is not a record or a composite
+        // type, a list is refused as only allowed for "record" (parse_relation.c, the coldeflist switch).
+        if any_typed {
+            return Err(only_record_error(defs_pos));
+        }
+        let fname = func_oid
+            .and_then(|f| match b.env.snapshot().function(f) {
+                Some(func) => Some(func.name.clone()),
+                None => pgarbor_types::catalog_data::builtin_proc(f).map(|p| p.name.to_string()),
+            })
+            .unwrap_or_default();
+        let mut e = PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("function \"{fname}\" in FROM has unsupported return type {}", pgarbor_types::names::display_name(b.env, ret.oid)),
+        );
+        e.position = pos;
+        return Err(e);
+    }
 
     let mut names_from_defs = false;
     let mut fn_columns: Vec<RangeColumn> = if let Some(columns) = branch_columns {
@@ -867,8 +892,11 @@ fn bind_function_factor(
             };
             let col_name = b.ident(&d.name);
             let ty = types::resolve_data_type(b, dt, types::custom_type_pos(b, dt))?.id;
-            // PG `BuildDescForRelation` -> `CheckAttributeType`: a column of a pseudo-type is refused (no position).
-            if pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
+            // PG `addRangeTableEntryForFunction` -> `CheckAttributeNamesTypes(CHKATYPE_ANYRECORD)`: a column
+            // of a pseudo-type is refused (no position), except `record` and `record[]`, whose values
+            // carry their own structure at run time.
+            let anon_record = matches!(ty.oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
+            if !anon_record && pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
                 let shown = b.type_name(ty);
                 return Err(pgarbor_catalog::errors::column_has_pseudo_type(&col_name, &shown));
             }

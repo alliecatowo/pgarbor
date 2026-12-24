@@ -72,6 +72,8 @@ impl Polymorphs {
             // A range's subtype is not tied to an element argument here, so the two do not mix.
             ANYRANGE => typtype(ty) == Some(b'r') && self.element.is_none() && bind(&mut self.range, ty),
             ANYMULTIRANGE => typtype(ty) == Some(b'm') && self.element.is_none() && bind(&mut self.multirange, ty),
+            // A user base type over a builtin's I/O has that builtin's values, so the builtin takes it.
+            _ if physical(env, ty) == builtin => true,
             _ => false,
         }
     }
@@ -88,7 +90,7 @@ impl Polymorphs {
             oids::TEXT => ty == oids::VARCHAR || physical(env, ty) == oids::TEXT,
             oids::VARCHAR => ty == oids::VARCHAR || ty == oids::TEXT,
             oids::VOID => ty == oids::VOID || zero(ty).is_some(),
-            _ => ty == builtin,
+            _ => ty == builtin || physical(env, ty) == builtin,
         }
     }
 }

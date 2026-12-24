@@ -289,6 +289,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
         .with_committed(cx.se.env.committed().cloned())
         .with_row_security(cx.se.env.row_security())
+        .with_replica_role(cx.se.env.replica_role())
         .with_io_config(cx.se.env.io_config().clone())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
@@ -435,6 +436,7 @@ pub(crate) fn with_restricted_search_path<T>(
     let restricted = restricted
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
+        .with_replica_role(caller.replica_role())
         .with_io_config(caller.io_config().clone())
         .with_check_function_bodies(caller.check_function_bodies())
         .with_icu_validation_level(caller.icu_validation_level())
