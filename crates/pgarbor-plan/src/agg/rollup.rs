@@ -172,6 +172,7 @@ fn lightest(weights: &[(usize, f64)], mut capacity: f64) -> Vec<usize> {
 fn varies(e: &BoundExpr) -> bool {
     e.any(&mut |n: &BoundExpr| matches!(n.kind, ExprKind::Column(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_)))
         || e.volatility() == Volatility::Volatile
+        || e.contains_srf()
 }
 
 /// One way to run the rollups over `below`, in the order PostgreSQL prints and runs them.

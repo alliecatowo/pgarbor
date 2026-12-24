@@ -360,6 +360,10 @@ impl<'a> CatalogTxn<'a> {
     /// `composite`. Column types are [`Self::row_type_use`]'s business; signatures of functions, operators and
     /// casts stay good, since they hold no values.
     fn row_type_expression_use(&mut self, composite: &Relation) -> Result<Option<String>> {
+        // PG `check_composite_type_dependency`: a partition key of the table's own row is a dependency of the table.
+        if keys_by_own_row(composite) {
+            return Ok(Some(format!("table {}", composite.name)));
+        }
         let containing = self.types_containing(composite)?;
         let env = self.env()?;
         let snapshot = env.snapshot();
@@ -1301,6 +1305,12 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `rel` keys itself by its own row (`PARTITION BY LIST ((rel))`): its partition bounds are row literals
+/// of its rowtype.
+fn keys_by_own_row(rel: &Relation) -> bool {
+    rel.rowtype != 0 && rel.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == rel.rowtype))
 }
 
 /// Whether a column is a partition key column of `rel`, directly or inside a key expression.

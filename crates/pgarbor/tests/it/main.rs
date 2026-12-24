@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod partition_whole_row_key;
 mod group_key_unique_index;
 mod pushdown_below_windows;
 mod set_operation_column_names;
@@ -161,6 +162,7 @@ mod enum_uncommitted_label;
 mod event_trigger_commands;
 mod group_by_row;
 mod group_key_sequence;
+mod grouped_set_returning;
 mod having_over_group_keys;
 mod hash_record_array;
 mod inheritance_not_null;
