@@ -487,3 +487,12 @@ fn a_watch_ends_when_its_statement_fails() {
     assert!(out.ends_with("still-here\n"), "{out}");
     assert_eq!(out.matches("(every 1s)").count(), 1, "{out}");
 }
+
+/// `\echo` reads the escapes of a single-quoted word as psql does: `\n`, octal and hex codes, and a
+/// backslash before any other character stands for that character.
+#[test]
+fn echo_reads_backslash_escapes_inside_single_quotes_as_psql_does() {
+    let (code, out, _) = shell("\\echo 'a\\nb' 'x\\\\y' 'q\\'r' 'c\\101d' '\\x41'\n");
+    assert_eq!(code, 0);
+    assert_eq!(out, "a\nb x\\y q'r cAd A\n");
+}
