@@ -52,9 +52,10 @@ fn bytea(value: Vec<u8>) -> Result<Option<Output>> {
     scalar(Datum::Bytea(value))
 }
 
-fn string(value: Vec<u8>) -> Result<Option<Output>> {
+fn string(session: &Session, value: Vec<u8>) -> Result<Option<Output>> {
     // PostgreSQL 18.7 checks that what becomes text is text.
-    scalar(Datum::Text(crate::text::io::verify_utf8(&value)?.to_string()))
+    let encoding = session.env.database_text().encoding;
+    scalar(Datum::Text(crate::text::encoding::server_text(encoding, &value)?.into_owned()))
 }
 
 /// PG `find_provider` for `digest` and `hmac`.
@@ -75,12 +76,12 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
         }
         "pg_crypt" => {
             builtin_crypto(session)?;
-            string(crypt::crypt(session, &bytes(session, args, 0)?, &bytes(session, args, 1)?)?)
+            string(session, crypt::crypt(session, &bytes(session, args, 0)?, &bytes(session, args, 1)?)?)
         }
         "pg_gen_salt" | "pg_gen_salt_rounds" => {
             builtin_crypto(session)?;
             let rounds = if symbol == "pg_gen_salt" { 0 } else { int4(args, 1)? };
-            string(crypt::gen_salt(text(args, 0)?, rounds)?)
+            string(session, crypt::gen_salt(text(args, 0)?, rounds)?)
         }
         "pg_encrypt" | "pg_decrypt" | "pg_encrypt_iv" | "pg_decrypt_iv" => {
             let encrypting = symbol.starts_with("pg_encrypt");
@@ -113,7 +114,7 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
                 3 => armor::headers(array(args, 1)?, array(args, 2)?)?,
                 _ => Vec::new(),
             };
-            string(armor::encode(&bytes(session, args, 0)?, &headers))
+            string(session, armor::encode(&bytes(session, args, 0)?, &headers))
         }
         "pg_dearmor" => bytea(armor::decode(&bytes(session, args, 0)?)?),
         "pgp_armor_headers" => armor::header_rows(&bytes(session, args, 0)?).map(Some),

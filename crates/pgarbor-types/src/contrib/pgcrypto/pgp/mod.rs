@@ -130,7 +130,7 @@ impl Options {
         }
     }
 
-    fn set(&mut self, key: &str, value: &str, expect: &mut Expect, decrypting: bool) -> std::result::Result<(), Error> {
+    fn set(&mut self, key: &str, value: &str, expect: &mut Expect) -> std::result::Result<(), Error> {
         let number = atoi(value);
         let flag = number != 0;
         match key {
@@ -146,8 +146,8 @@ impl Options {
             "convert-crlf" => self.crlf = flag,
             "unicode-mode" => self.unicode = flag,
             "ignore-cipher-failure" => self.ignore_cipher_failure = flag,
-            "debug" if decrypting => expect.debug = flag,
-            _ if decrypting => {
+            "debug" => expect.debug = flag,
+            _ => {
                 let name = match key {
                     "expect-cipher-algo" => "cipher_algo",
                     "expect-disable-mdc" => "disable_mdc",
@@ -167,13 +167,12 @@ impl Options {
                 };
                 expect.wanted.push((name, value));
             }
-            _ => return Err(Fault::Argument.into()),
         }
         Ok(())
     }
 
     /// PG `parse_args`: `key=value` pairs separated by commas.
-    fn parse(&mut self, args: &str, expect: &mut Expect, decrypting: bool) -> std::result::Result<(), Error> {
+    fn parse(&mut self, args: &str, expect: &mut Expect) -> std::result::Result<(), Error> {
         let text = args.split('\0').next().unwrap_or_default().to_ascii_lowercase();
         let blank = |c: char| matches!(c, ' ' | '\t' | '\n');
         // A word, and what follows it and the blanks after it.
@@ -202,7 +201,7 @@ impl Options {
             if key.is_empty() || value.is_empty() {
                 return Err(Fault::Argument.into());
             }
-            self.set(key, value, expect, decrypting)?;
+            self.set(key, value, expect)?;
         }
         Ok(())
     }
@@ -228,7 +227,7 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
         return Ok(None);
     };
     let (public, decrypting, text) = (kind == "pub", direction == "decrypt", form == "text");
-    let data = bytes_of(session, args, 0)?;
+    let mut data = bytes_of(session, args, 0)?;
     let key = bytes_of(session, args, 1)?;
     // A secret key may have a password before the options.
     let with_password = public && decrypting;
@@ -242,7 +241,11 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
     let mut options = Options::new(text);
     let mut expect = Expect::default();
     if let Some(args) = options_text {
-        options.parse(args, &mut expect, decrypting).map_err(|e| e.0)?;
+        options.parse(args, &mut expect).map_err(|e| e.0)?;
+    }
+    // In unicode mode the message holds UTF-8 whatever the database is encoded in.
+    if options.unicode && text && !decrypting {
+        data = std::borrow::Cow::Borrowed(super::text(args, 0)?.as_bytes());
     }
     let out = if decrypting {
         decrypt::decrypt(session, &mut options, &expect, &secret, &data)
@@ -251,7 +254,11 @@ pub(super) fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Op
     };
     let out = out.map_err(|e| e.0)?;
     match decrypting && text {
-        true => super::string(out),
+        // A `String` holds any character, so there is nothing to convert from UTF-8 to.
+        true if options.unicode => {
+            super::scalar(Datum::Text(crate::text::io::verify_utf8(&out)?.to_string()))
+        }
+        true => super::string(session, out),
         false => super::bytea(out),
     }
 }

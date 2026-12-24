@@ -737,3 +737,39 @@ fn the_dictionaries_of_extensions_work_in_text_search() {
         ],
     );
 }
+
+#[test]
+fn pgcrypto_openpgp_messages() {
+    // A message of pgcrypto's own tests, written with AES, SHA-1 and a modification detection code.
+    let armored = "-----BEGIN PGP MESSAGE-----\n\njA0EBwMCci97v0Q6Z0Zg0kQBsVf5Oe3iC+FBzUmuMV9KxmAyOMyjCc/5i8f1Eest\nUTAsG35A1vYs02VARKzGz6xI2UHwFUirP+brPBg3Ee7muOx8pA==\n=XtrP\n-----END PGP MESSAGE-----\n";
+    let read = format!("SELECT pgp_sym_decrypt(dearmor('{armored}'), 'foobar')");
+    check(
+        &["CREATE EXTENSION pgcrypto"],
+        &[
+            (read.as_str(), "Secret message."),
+        ],
+        &[
+            ("SELECT pgp_sym_encrypt('a', 'k', 'cipher-algo=bf')", "39000 encrypt error: Cipher cannot be initialized"),
+            ("SELECT pgp_sym_decrypt(pgp_sym_encrypt('a', 'k'), 'wrong')", "39000 Wrong key or corrupt data"),
+            ("SELECT pgp_sym_encrypt('a', 'k', 'nope=1')", "39000 Illegal argument to function"),
+        ],
+    );
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION pgcrypto");
+    for options in ["", "compress-algo=1", "compress-algo=2,disable-mdc=1", "sess-key=1,cipher-algo=3des", "s2k-mode=0"] {
+        let sql = format!(
+            "SELECT (pgp_sym_decrypt(pgp_sym_encrypt(repeat('abc', 20000), 'k', '{options}'), 'k') = repeat('abc', 20000))::text"
+        );
+        assert_eq!(text(&mut s, &sql), "true", "{options}");
+    }
+    // Damaged messages are errors.
+    execute(&mut s, "CREATE TABLE m AS SELECT pgp_sym_encrypt('hello', 'k', 's2k-count=1024') AS b");
+    let length = text(&mut s, "SELECT length(b)::text FROM m").parse::<usize>().expect("length");
+    for at in 0..length {
+        let _ = s.simple_query(&format!("SELECT pgp_sym_decrypt(substr(b, 1, {at}), 'k') FROM m"));
+        let _ = s.simple_query(&format!("SELECT pgp_sym_decrypt(set_byte(b, {at}, 255), 'k') FROM m"));
+        let _ = s.simple_query(&format!("SELECT pgp_key_id(set_byte(b, {at}, 255)) FROM m"));
+    }
+    assert_eq!(text(&mut s, "SELECT pgp_key_id(b) FROM m"), "SYMKEY");
+}
