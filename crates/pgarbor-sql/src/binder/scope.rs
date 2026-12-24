@@ -305,11 +305,13 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
             // PG checkNameSpaceConflicts: two visible relation items with the same name in one FROM list.
             // Names outside an aliased join are hidden by its alias, so they do not clash with names inside it.
             let scope = b.scope()?;
-            let clash = scope
-                .namespace
-                .iter()
-                .skip(scope.alias_floor)
-                .any(|ns| ns.rel_visible && ns.alias.as_deref() == Some(alias));
+            // Two relations written without an alias clash only when they are one relation (SQL rule).
+            let relid = plain_relation(scope, &item);
+            let clash = scope.namespace.iter().skip(scope.alias_floor).any(|ns| {
+                ns.rel_visible
+                    && ns.alias.as_deref() == Some(alias)
+                    && (relid.is_none() || plain_relation(scope, ns).is_none_or(|other| Some(other) == relid))
+            });
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }
@@ -780,31 +782,49 @@ fn named_relation(b: &Binder, schema: Option<&str>, name: &str) -> Option<pgarbo
     }
 }
 
-/// Does the namespace item name relation `schema.name` (3-part references)?
-fn item_in_schema(b: &Binder, scope: &QueryScope, item: &NsItem, schema: &str, name: &str) -> bool {
+/// The relation a namespace item stands for when the statement wrote it without an alias (PG: `RTE_RELATION`
+/// with `rte->alias == NULL`). Only such items share a name with another one, and only they are found by
+/// `schema.table`.
+fn plain_relation(scope: &QueryScope, item: &NsItem) -> Option<pgarbor_common::Oid> {
+    let entry = entry_at(scope, item.rt_index?)?;
+    if entry.written_alias || matches!(entry.kind, RangeKind::Relation { pseudo: Some(_), .. }) {
+        return None;
+    }
+    match item.view {
+        Some(view) => Some(view.oid),
+        None => entry.relation_oid(),
+    }
+}
+
+/// Does the namespace item name relation `schema.name` (3-part references)? `relid` is that relation.
+fn item_in_schema(scope: &QueryScope, item: &NsItem, relid: Option<pgarbor_common::Oid>, schema: &str, name: &str) -> bool {
+    if let Some(found) = plain_relation(scope, item) {
+        return relid == Some(found);
+    }
+    // The table of a constraint or default in CREATE TABLE has no OID yet.
     match item.rt_index.and_then(|rt| entry_at(scope, rt)) {
-        Some(RangeEntry { kind: RangeKind::Relation { name: rel, .. }, .. }) => {
+        Some(RangeEntry { kind: RangeKind::Relation { oid: 0, name: rel, pseudo: None, .. }, written_alias: false, .. }) => {
             item.schema.as_deref() == Some(schema) && rel.as_str() == name
         }
-        // A view, or a table with row security.
-        Some(entry) => entry.relation_oid().is_some_and(|oid| named_relation(b, Some(schema), name) == Some(oid)),
-        None => false,
+        _ => false,
     }
 }
 
 /// Find the relation item named `name` (optionally `schema.name`) visible by name, innermost level
 /// first. Returns (scope index, namespace index). Two matches on one level are 42P09.
 pub(super) fn find_rel_item(b: &Binder, schema: Option<&str>, name: &str, pos: Option<u32>) -> Result<Option<(usize, usize)>> {
+    let relid = schema.and_then(|s| named_relation(b, Some(s), name));
     for (level, scope) in b.scopes.iter().enumerate().rev() {
         let mut hit: Option<usize> = None;
         for (ii, item) in scope.namespace.iter().enumerate() {
-            if !item.rel_visible || lateral_hidden(item) || item.alias.as_deref() != Some(name) {
+            if !item.rel_visible || lateral_hidden(item) {
                 continue;
             }
-            if let Some(s) = schema {
-                if !item_in_schema(b, scope, item, s, name) {
-                    continue;
-                }
+            // A qualified name finds the relation whatever it is called now (a stored text may rename it).
+            match schema {
+                Some(s) if !item_in_schema(scope, item, relid, s, name) => continue,
+                None if item.alias.as_deref() != Some(name) => continue,
+                _ => {}
             }
             if hit.is_some() {
                 return Err(at(PgError::new(AMBIGUOUS_ALIAS, format!("table reference \"{name}\" is ambiguous")), pos));

@@ -1096,6 +1096,21 @@ impl<'e> Printer<'e> {
         result
     }
 
+    /// PG `generate_relation_name`: the name under which the text reads relation `oid`. A WITH query of this or an
+    /// enclosing level that is called the same would be read instead, so the schema is written then.
+    fn relation_name(&self, oid: Oid, now: &str) -> Result<String> {
+        if !self.opts.qualify_non_visible {
+            return quote_identifier(now);
+        }
+        if self.cte_stack.iter().flatten().any(|cte| cte == now) {
+            let snapshot = self.env.snapshot();
+            if let Some(ns) = snapshot.class_identity(oid).and_then(|(ns, ..)| snapshot.namespace(ns)) {
+                return Ok(format!("{}.{}", quote_identifier(&ns.name)?, quote_identifier(now)?));
+            }
+        }
+        self.env.qualified_class_name(oid)
+    }
+
     fn query_body(
         &mut self,
         q: &BoundQuery,
@@ -1526,11 +1541,7 @@ impl<'e> Printer<'e> {
                     self.buf.push_str("ONLY ");
                 }
                 let now = current_name(self.env, *oid, name).to_string();
-                let rel = if self.opts.qualify_non_visible {
-                    self.env.qualified_class_name(*oid)?
-                } else {
-                    quote_identifier(&now)?
-                };
+                let rel = self.relation_name(*oid, &now)?;
                 self.buf.push_str(&rel);
                 // PG `get_rte_alias`: a relation whose columns show other names than it has now needs the
                 // column alias list, which keeps those names for the references above it.
@@ -1580,11 +1591,7 @@ impl<'e> Printer<'e> {
                 // A view reference was expanded at bind time; the definition names the view.
                 let view = self.expanded_view(query).ok_or_else(|| PgError::internal("view vanished"))?;
                 let name = view.name.clone();
-                let rel = if self.opts.qualify_non_visible {
-                    self.env.qualified_class_name(view.oid)?
-                } else {
-                    quote_identifier(&name)?
-                };
+                let rel = self.relation_name(view.oid, &name)?;
                 self.buf.push_str(&rel);
                 if entry.written_alias || refname != name {
                     self.push_alias(&refname)?;
