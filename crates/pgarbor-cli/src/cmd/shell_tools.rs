@@ -257,7 +257,14 @@ fn run_saved(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
     }
     let (_, queries) = load_store()?;
     let sql = queries.get(name).cloned().ok_or_else(|| CliError::not_found(format!("no saved query named \"{name}\"")))?;
-    execute_text(ctx, session, settings, branch, &sql)
+    // Running it again from inside itself would recurse until the stack overflows.
+    if settings.running_saved.iter().any(|running| running == name) {
+        return Err(CliError::usage(format!("saved query \"{name}\" is already running; \\run does not re-enter it")));
+    }
+    settings.running_saved.push(name.to_owned());
+    let outcome = execute_text(ctx, session, settings, branch, &sql);
+    settings.running_saved.pop();
+    outcome
 }
 
 /// The first `LIST_WIDTH` characters of the query on one line.
