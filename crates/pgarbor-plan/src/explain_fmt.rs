@@ -1028,6 +1028,7 @@ impl<'a> Builder<'a> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
         props.retain(|p| p.key != HASH_OUTPUT);
+        props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
@@ -1121,6 +1122,7 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapIndexScan(s) => ("Bitmap Index Scan", vec![("Index Name", vstr(&s.index.name))]),
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
             NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
+            NodeKind::ForeignScan(s) => ("Foreign Scan", table_extra(&s.table, verbose)),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
             NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
@@ -1326,6 +1328,7 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
             v.extend(n.bounds.iter().flat_map(|b| b.values()));
         }
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(s) => v.extend(s.filter.iter()),
         NodeKind::VirtualScan(n) => {
             for (_, e) in n.eq_filters.iter() {
                 v.push(e);

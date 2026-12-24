@@ -440,7 +440,9 @@ impl<'a> PlannerState<'a> {
     /// 55000 `foreign-data wrapper "x" has no handler` for a foreign table: planning needs its wrapper.
     pub fn note_relation(&mut self, oid: Oid) -> pgarbor_common::Result<()> {
         let snap = self.ctx.env.snapshot();
-        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable) {
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::ForeignTable)
+            && pgarbor_catalog::ddl::foreign::table_handler(snap, oid).is_none()
+        {
             return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
         }
         self.note_dependency(oid);

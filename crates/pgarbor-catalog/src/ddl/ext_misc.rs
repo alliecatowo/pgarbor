@@ -36,7 +36,7 @@ fn typtype(env: &CatalogEnv, t: Oid) -> u8 {
 /// Contrib extensions shipped in the reference container that PGArbor cannot provide.
 pub(super) const CONTRIB_EXTENSIONS: &[&str] = &[
     "adminpack", "amcheck", "autoinc", "bloom", "btree_gin", "btree_gist", "citext", "cube", "dblink", "dict_int",
-    "dict_xsyn", "earthdistance", "file_fdw", "fuzzystrmatch", "hstore", "insert_username", "intagg", "intarray",
+    "dict_xsyn", "earthdistance", "fuzzystrmatch", "hstore", "insert_username", "intagg", "intarray",
     "isn", "lo", "ltree", "moddatetime", "old_snapshot", "pageinspect", "pg_buffercache", "pg_freespacemap",
     "pg_prewarm", "pg_stat_statements", "pg_surgery", "pg_trgm", "pg_visibility", "pg_walinspect", "pgcrypto",
     "pgrowlocks", "pgstattuple", "postgres_fdw", "refint", "seg", "sslinfo", "tablefunc", "tcn", "tsm_system_rows",

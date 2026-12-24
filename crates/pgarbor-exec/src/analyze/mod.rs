@@ -724,6 +724,9 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     if kind == RelKind::ForeignTable && !v.vacuum {
+        if pgarbor_catalog::ddl::foreign::table_handler(&snap, oid).is_some() {
+            return Err(PgError::unimplemented("FDW-1", "ANALYZE of a foreign table"));
+        }
         return Err(pgarbor_catalog::ddl::foreign::no_access(&snap, oid));
     }
     let table = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable));

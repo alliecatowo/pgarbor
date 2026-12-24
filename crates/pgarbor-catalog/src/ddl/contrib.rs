@@ -250,6 +250,15 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "file_fdw",
+        versions: &["1.0"],
+        comment: "foreign-data wrapper for flat file access",
+        trusted: false,
+        scripts: scripts::file_fdw::SCRIPTS,
+        sql: &["CREATE FOREIGN DATA WRAPPER file_fdw HANDLER file_fdw_handler VALIDATOR file_fdw_validator"],
+        ..NOTHING
+    },
+    Control {
         name: "hstore",
         versions: &["1.4", "1.5", "1.6", "1.7", "1.8"],
         comment: "data type for storing sets of (key, value) pairs",
@@ -400,6 +409,10 @@ pub struct ExtensionPlan {
 }
 
 impl ExtensionPlan {
+    pub fn name(&self) -> &'static str {
+        self.control.name
+    }
+
     pub fn is_update(&self) -> bool {
         self.from.is_some()
     }
@@ -673,7 +686,11 @@ impl<'a> CatalogTxn<'a> {
             let array = (t.array_type != 0).then_some(t.array_type);
             std::iter::once(*o).chain(array).map(ObjectAddress::type_)
         });
-        let created: Vec<ObjectAddress> = functions.chain(types).collect();
+        let wrappers = snap
+            .foreign_wrappers()
+            .filter(|w| before.foreign_wrapper(w.oid).is_none())
+            .map(|w| ObjectAddress { class: ObjClass::ForeignDataWrapper, oid: w.oid, sub_id: 0 });
+        let created: Vec<ObjectAddress> = functions.chain(types).chain(wrappers).collect();
         let mut extension = snap
             .user_extensions()
             .find(|e| e.name == plan.control.name)

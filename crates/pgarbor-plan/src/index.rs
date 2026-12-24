@@ -1335,7 +1335,7 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
+pub(crate) fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
 
@@ -1929,6 +1929,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     if matches!(scan.source, ScanSource::Sample { .. }) {
         return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    }
+    if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
+        return Ok(Some(n));
     }
 
     if is_virtual {

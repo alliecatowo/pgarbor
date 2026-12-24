@@ -175,6 +175,12 @@ pub(crate) fn note_compiled_name(cx: &ExecContext, func: Oid) -> Result<()> {
 /// Call the user function that validates the options of a foreign object. No options are an empty array;
 /// the result is ignored.
 pub(crate) fn validate_options(cx: &mut ExecContext, check: &pgarbor_catalog::ddl::foreign::OptionCheck) -> Result<()> {
+    let symbol = pgarbor_catalog::ddl::foreign::c_symbol(cx.se.env.snapshot(), check.validator).map(str::to_string);
+    if let Some(symbol) = symbol {
+        if crate::fdw::validate_options(cx, &symbol, check)? {
+            return Ok(());
+        }
+    }
     let f = lookup(cx, check.validator)?;
     let null_is_void = f.ret == pgarbor_types::oids::VOID && f.language != pgarbor_catalog::builtin::LANG_SQL;
     let ret = TypeId::of(f.ret);

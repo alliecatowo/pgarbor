@@ -87,6 +87,7 @@ mod eval_srf;
 pub mod exec_session;
 pub mod execute;
 pub mod explain_exec;
+mod fdw;
 pub mod fk;
 pub mod index_key;
 pub mod large_object;

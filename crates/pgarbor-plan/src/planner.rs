@@ -1290,6 +1290,7 @@ pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelati
         NodeKind::IndexScan(n) => out.push(scan(&n.table, false)),
         NodeKind::BitmapHeapScan(n) => out.push(scan(&n.table, false)),
         NodeKind::VirtualScan(n) => out.push(scan(&n.table, true)),
+        NodeKind::ForeignScan(n) => out.push(scan(&n.table, false)),
         NodeKind::Result(n) => out.extend(n.unscanned.iter().cloned()),
         _ => {}
     }
@@ -1301,6 +1302,10 @@ pub(crate) fn unscanned_relations(node: &PlanNode, out: &mut Vec<UnscannedRelati
 pub(crate) fn lock_rows_node(st: &mut PlannerState, tables: &[LockedTable], child: PlanNode) -> Result<PlanNode> {
     let mut targets = Vec::with_capacity(tables.len());
     for LockedTable { table, rt_index, strength, wait, check_as } in tables {
+        // A foreign row has no identity, and its wrapper takes no lock (PG `ROW_MARK_COPY`).
+        if st.ctx.env.snapshot().relation(*table).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            continue;
+        }
         // A row of `pg_class` is known by its `oid`, its first column.
         let found = if *table == crate::build::PG_CLASS {
             let oid = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == *rt_index && c.attnum == 1);
@@ -1479,6 +1484,7 @@ fn map_ordering(keys: &[SortKeySpec], exprs: &[BoundExpr], outs: &[BoundExpr]) -
 fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
     let rowid_scan = match &node.kind {
         NodeKind::SeqScan(s) => s.with_rowid.then_some(s.system.len()),
+        NodeKind::ForeignScan(s) => s.with_rowid.then_some(s.system.len()),
         NodeKind::IndexScan(s) => s.with_rowid.then_some(s.system.len()),
         NodeKind::BitmapHeapScan(s) => s.with_rowid.then_some(s.system.len()),
         _ => None,

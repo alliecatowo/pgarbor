@@ -14,6 +14,7 @@ pub(crate) fn scanned_table(node: &PlanNode) -> Option<(&TableRef, u32)> {
         NodeKind::SeqScan(s) => &s.table,
         NodeKind::IndexScan(s) => &s.table,
         NodeKind::BitmapHeapScan(s) => &s.table,
+        NodeKind::ForeignScan(s) => &s.table,
         NodeKind::VirtualScan(s) => &s.table,
         _ => return None,
     };
@@ -28,6 +29,7 @@ fn scanned_entry(node: &PlanNode) -> Option<u32> {
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapHeapScan(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::CteScan(_)
@@ -56,6 +58,7 @@ fn scan_alias(node: &mut PlanNode) -> Option<&mut String> {
         NodeKind::IndexScan(s) => Some(&mut s.table.alias),
         NodeKind::BitmapHeapScan(s) => Some(&mut s.table.alias),
         NodeKind::VirtualScan(s) => Some(&mut s.table.alias),
+        NodeKind::ForeignScan(s) => Some(&mut s.table.alias),
         NodeKind::ValuesScan(v) => Some(&mut v.alias),
         NodeKind::FunctionScan(f) => Some(&mut f.alias),
         NodeKind::CteScan(c) => Some(&mut c.alias),

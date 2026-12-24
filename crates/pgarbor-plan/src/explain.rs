@@ -247,6 +247,7 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
         NodeKind::BitmapIndexScan(s) => format!("Bitmap Index Scan on {}", s.index.name),
         NodeKind::BitmapOr(_) => "BitmapOr".to_string(),
         NodeKind::BitmapAnd(_) => "BitmapAnd".to_string(),
+        NodeKind::ForeignScan(s) => format!("Foreign Scan on {}", rel_display(&s.table, verbose)?),
         NodeKind::VirtualScan(v) => format!("Seq Scan on {}", rel_display(&v.table, verbose)?),
         NodeKind::ValuesScan(v) => format!("Values Scan on {}", quote_identifier(&v.alias)?),
         NodeKind::FunctionScan(f) => {
@@ -1017,6 +1018,7 @@ fn owned_subplan_refs(node: &PlanNode) -> Vec<SubPlanRef> {
         }
         NodeKind::BitmapIndexScan(s) => exprs.extend(s.index_cond.iter()),
         NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
         NodeKind::VirtualScan(v) => {
             exprs.extend(v.eq_filters.iter().map(|(_, e)| e));
             exprs.extend(v.filter.iter());
@@ -1956,6 +1958,15 @@ fn node_props(
                 props.push(prop_text("Index Cond", text));
             }
         }
+        NodeKind::ForeignScan(s) => {
+            push_filter(st, &mut props, "Filter", s.filter.as_ref(), pend_all, sc_scan)?;
+            for (label, value) in &s.explain {
+                props.push(prop_text(label, value.clone()));
+            }
+            if let Some(size) = s.file_size {
+                props.push(prop_text("Foreign File Size", format!("{size} b")));
+            }
+        }
         NodeKind::VirtualScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
         NodeKind::ValuesScan(v) => push_filter(st, &mut props, "Filter", v.filter.as_ref(), pend_all, sc_scan)?,
         NodeKind::FunctionScan(f) => {
@@ -2004,7 +2015,7 @@ fn node_props(
             // parentheses, one it only passes on from further down has two.
             let computes = node.children().first().is_some_and(|c| {
                 use NodeKind as K;
-                matches!(c.kind, K::SeqScan(_) | K::IndexScan(_) | K::BitmapHeapScan(_) | K::VirtualScan(_) | K::ValuesScan(_) | K::FunctionScan(_) | K::CteScan(_) | K::Result(_) | K::Project(_) | K::Aggregate(_))
+                matches!(c.kind, K::SeqScan(_) | K::IndexScan(_) | K::BitmapHeapScan(_) | K::ForeignScan(_) | K::VirtualScan(_) | K::ValuesScan(_) | K::FunctionScan(_) | K::CteScan(_) | K::Result(_) | K::Project(_) | K::Aggregate(_))
             });
             let sc_window = if computes { Scope { below: &input.under, ..sc_up } } else { sc_up };
             props.push(prop_text("Window", window_text(st, w, sc_window)?));
