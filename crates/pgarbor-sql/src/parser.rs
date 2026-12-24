@@ -4484,7 +4484,8 @@ fn mark_paren_star(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
 /// sqlparser ends an expression at the `*`, so the reference is parenthesized there.
 fn parenthesize_operand_star(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let is_operator = |j: usize| {
-        matches!(toks[j].token, Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq | Token::DoubleColon | Token::StringConcat)
+        // Every other punctuation that can follow is an operator, one the user made (`<<<`) included.
+        !matches!(toks[j].token, Token::Comma | Token::RParen | Token::RBracket | Token::SemiColon | Token::Period | Token::Word(_) | Token::EOF)
             || matches!(
                 bare_word(&toks[j].token).as_deref(),
                 Some("IS" | "ISNULL" | "NOTNULL" | "IN" | "NOT" | "BETWEEN" | "AND" | "OR" | "WHEN" | "THEN" | "ELSE" | "END" | "OPERATOR")
