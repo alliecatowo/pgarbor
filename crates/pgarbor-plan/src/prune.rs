@@ -63,7 +63,9 @@ impl Key {
         let env = st.ctx.env;
         let mut exprs = key.exprs.iter();
         let mut columns = Vec::with_capacity(key.columns.len());
-        for (attnum, item) in key.columns.iter().zip(partition::key_items(env, rel)) {
+        for (attnum, mut item) in key.columns.iter().zip(partition::key_items(env, rel)) {
+            // Only a comparison in the order the rows were placed in can rule a partition out.
+            item.collation = partition::placement_collation(env, rel, item.collation);
             let expr = match *attnum {
                 a if a > 0 => Some(BoundExpr::column(0, rt, a, item.ty)),
                 _ => match exprs.next() {

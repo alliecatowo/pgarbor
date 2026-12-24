@@ -51,6 +51,7 @@ mod rule_enable;
 mod view_virtual_columns;
 mod partition_key_collation;
 mod partition_move_concurrency;
+mod partition_old_order;
 mod agg_user_moving;
 mod sql_access_paths;
 mod atomic_body;
