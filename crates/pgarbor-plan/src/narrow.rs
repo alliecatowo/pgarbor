@@ -583,6 +583,7 @@ fn plain_write(node: &PlanNode) -> bool {
             match &input.kind {
                 NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => return true,
                 NodeKind::Filter(f) => input = &f.input,
+                NodeKind::Project(p) if p.scan.is_none() => input = &p.input,
                 _ => return false,
             }
         }
