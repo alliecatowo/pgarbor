@@ -186,6 +186,49 @@ pub fn key_values(ex: &mut Executor, keyrel: Oid, row_rel: Oid, row: &[Datum]) -
     Ok(out)
 }
 
+/// Lock the partitions of `table`, which is locked, that can hold a row with `values` in the columns
+/// `attnums`, and return the leaves among them: what PG's pruning leaves of the query of a foreign key. Each
+/// table is locked before it is described. A level whose partition key takes more than those columns, or
+/// that has a partition being detached, keeps all its partitions.
+pub(crate) fn lock_for_key(ex: &mut Executor, table: Oid, attnums: &[i16], values: &[Datum], mode: LockMode) -> Result<Vec<Oid>> {
+    if relation(&*ex.cx, table)?.kind != RelKind::PartitionedTable {
+        return Ok(vec![table]);
+    }
+    let td = table_desc(&*ex.cx, table)?;
+    let info = part_info(&*ex.cx, table)?;
+    let items = key_items(&*ex.cx, table, table)?;
+    let given = |item: &KeyItem| matches!(item, KeyItem::Slot(s) if attnums.iter().any(|a| *a as usize == s + 1));
+    let children = if info.leaving.is_none() && items.iter().all(given) {
+        let mut row = vec![Datum::Null; td.cols.len()];
+        for (attnum, value) in attnums.iter().zip(values) {
+            set_column(&mut row, *attnum, value.clone())?;
+        }
+        let key = key_values(ex, table, table, &row)?;
+        find_partition(ex, &info, &key, false)?.into_iter().collect()
+    } else {
+        ex.cx.se.env.snapshot().inheritance_children(table)
+    };
+    let mut leaves = Vec::new();
+    for child in children {
+        crate::fk::lock_checked_table(ex, child, mode)?;
+        // The partition can lay out its columns differently.
+        let child_td = table_desc(&*ex.cx, child)?;
+        let own: Option<Vec<i16>> = attnums
+            .iter()
+            .map(|a| td.cols.iter().find(|c| c.attnum == *a).and_then(|c| child_td.col_by_name(&c.name)).map(|c| c.attnum))
+            .collect();
+        let own = own.ok_or_else(|| PgError::internal("partition column is missing"))?;
+        leaves.extend(lock_for_key(ex, child, &own, values, mode)?);
+    }
+    Ok(leaves)
+}
+
+fn set_column(row: &mut [Datum], attnum: i16, value: Datum) -> Result<()> {
+    let slot = usize::try_from(attnum - 1).ok().and_then(|i| row.get_mut(i));
+    *slot.ok_or_else(|| PgError::internal("partition key column is missing"))? = value;
+    Ok(())
+}
+
 /// PG `compute_partition_hash_value`.
 fn row_hash(ex: &mut Executor, info: &PartInfo, key: &[Datum]) -> Result<u64> {
     let mut h: u64 = 0;

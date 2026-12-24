@@ -203,3 +203,26 @@ fn a_new_row_is_checked_against_the_referenced_table_as_committed() {
         }
     }
 }
+
+#[test]
+fn a_key_locks_only_the_partitions_that_can_hold_it() {
+    let (_dir, db, mut s) = database(&[
+        "CREATE TABLE p (k int PRIMARY KEY) PARTITION BY RANGE (k)",
+        "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE ch (id int, k int REFERENCES p ON DELETE CASCADE, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+        "CREATE TABLE ch1 PARTITION OF ch FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE ch2 PARTITION OF ch FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO p VALUES (1), (2), (11)",
+        "INSERT INTO ch VALUES (1, 1), (2, 11)",
+    ]);
+    let mut other = session(&db, "main");
+    execute(&mut other, "BEGIN");
+    execute(&mut other, "LOCK TABLE ONLY p2, ch2");
+    execute(&mut s, "SET lock_timeout = '500ms'");
+    execute(&mut s, "INSERT INTO ch VALUES (3, 2)");
+    execute(&mut s, "UPDATE ch SET k = 2 WHERE k = 1");
+    execute(&mut s, "DELETE FROM p WHERE k = 2");
+    execute(&mut other, "ROLLBACK");
+    assert_eq!(keys(&mut s), [11]);
+}

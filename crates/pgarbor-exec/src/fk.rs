@@ -238,7 +238,7 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], p
         return Err(mixed_nulls_error(fk));
     }
     let before = ex.cx.se.env.snapshot().clone();
-    lock_checked_tree(ex, fk.ref_table, LockMode::RowShare)?;
+    lock_checked_table(ex, fk.ref_table, LockMode::RowShare)?;
     if before.ptr_eq(ex.cx.se.env.snapshot()) {
         return check_child_key(ex, fk_td, fk, &key, per_row);
     }
@@ -251,7 +251,7 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], p
 /// Fire an [`AfterEvent::FkAction`]: run the referential action of `fk` for a referenced key that was
 /// deleted (`new_key` None) or updated to `new_key` (module docs).
 pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
-    lock_referencing(ex, fk, new_key.is_some())?;
+    let leaves = lock_referencing(ex, fk, old_key, new_key.is_some())?;
     let ref_td = table_desc(&*ex.cx, table)?;
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
     // A referential action is not checked against the running statement's WITH CHECK OPTIONs.
@@ -266,7 +266,7 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
             ex.output_command()?;
             as_owner(ex, *declared, |ex| crate::triggers::before_statement_once(ex.cx, *declared, *event, updated))?;
         }
-        for fk in &referencing {
+        for fk in referencing.iter().filter(|f| leaves.as_ref().is_none_or(|l| l.contains(&f.fk_table))) {
             let fk_td = table_desc(&*ex.cx, fk.fk_table)?;
             fire_action_on(ex, &fk_td, fk, old_key, new_key)?;
         }
@@ -280,15 +280,29 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     result
 }
 
-/// The table lock of the query that the action of `fk` runs on the referencing table.
-fn lock_referencing(ex: &mut Executor, fk: Oid, update: bool) -> Result<()> {
-    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref().map(|f| (c.table, f)));
-    let (table, f) = found.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+/// The table locks of the query that the action of `fk` runs on the referencing table. For a partitioned one
+/// they are returned: the partitions that can hold a row that references `old_key`.
+fn lock_referencing(ex: &mut Executor, fk: Oid, old_key: &[Datum], update: bool) -> Result<Option<Vec<Oid>>> {
+    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref().map(|f| (c, f)));
+    let (c, f) = found.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    let (table, ref_table) = (c.table, f.ref_table);
+    // The last column of a temporal key is not compared for equality.
+    let equal = c.columns.len().saturating_sub(usize::from(c.period));
+    let cols: Vec<i16> = c.columns.iter().take(equal).copied().collect();
+    let ref_cols: Vec<i16> = f.ref_columns.iter().take(equal).copied().collect();
     let mode = match if update { f.on_update } else { f.on_delete } {
         FkAction::NoAction | FkAction::Restrict => LockMode::RowShare,
         FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => LockMode::RowExclusive,
     };
-    lock_checked_tree(ex, table, mode)
+    lock_checked_table(ex, table, mode)?;
+    let td = table_desc(&*ex.cx, table)?;
+    if td.kind != RelKind::PartitionedTable {
+        return Ok(None);
+    }
+    // A key of another type would have to be converted first, so it excludes no partition here.
+    let ref_td = table_desc(&*ex.cx, ref_table)?;
+    let cols = if col_types(&td, &cols)? == col_types(&ref_td, &ref_cols)? { cols } else { Vec::new() };
+    crate::partition::lock_for_key(ex, table, &cols, old_key, mode).map(Some)
 }
 
 /// Run `body` as the owner of `table`, as PG runs referential actions.
@@ -838,11 +852,10 @@ fn referenced_periods(ex: &mut Executor, fk: &FkDesc, ref_types: &[TypeId], key:
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let mut sides = Vec::new();
     if ref_td.kind == RelKind::PartitionedTable {
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
-            let mut on_leaf = fk.clone();
-            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
-            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf.ref_cols));
-        }
+        // The period is the last column, and is not compared for equality.
+        let scalar = key.get(..key.len().saturating_sub(1)).unwrap_or_default();
+        let found = referenced_partitions(ex, fk, scalar)?;
+        sides.extend(found.into_iter().map(|(td, on_leaf)| (td, on_leaf.ref_cols)));
     } else {
         sides.push((ref_td, fk.ref_cols.clone()));
     }
@@ -895,10 +908,7 @@ fn check_period_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
 fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types: &[TypeId], probe_ref: &[Datum]) -> Result<bool> {
     Ok(if ref_td.kind == RelKind::PartitionedTable {
         let mut found = false;
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
-            let mut on_leaf = fk.clone();
-            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
-            let leaf_td = table_desc(&*ex.cx, leaf)?;
+        for (leaf_td, on_leaf) in referenced_partitions(ex, fk, probe_ref)? {
             if referenced_row_exists(ex, &leaf_td, &on_leaf, ref_types, probe_ref, true)? {
                 found = true;
                 break;
@@ -944,26 +954,10 @@ fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[
     ))
 }
 
-/// Lock `relid` and the partitions it has by then, before anything of them is described for the query.
-fn lock_checked_tree(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
-    if ex.rt.checked_tables.contains(&(relid, mode)) {
-        return Ok(());
-    }
-    lock_checked_table(ex, relid, mode)?;
-    let env = ex.cx.se.env.clone();
-    let snapshot = env.snapshot();
-    if snapshot.is_partitioned(relid) {
-        for member in snapshot.inheritance_tree(relid).into_iter().skip(1) {
-            lock_checked_table(ex, member, mode)?;
-        }
-    }
-    Ok(())
-}
-
 /// The table lock of a check's query, once for each statement: ROW SHARE for `SELECT ... FOR KEY SHARE`, ROW
 /// EXCLUSIVE for an action that writes. What holders of conflicting locks committed counts from here on, so a
 /// caller describes the table only after this.
-fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
+pub(crate) fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
     if ex.rt.checked_tables.contains(&(relid, mode)) {
         return Ok(());
     }
@@ -976,6 +970,22 @@ fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<(
     crate::utility::follow_definitions(ex.cx)?;
     ex.rt.checked_tables.push((relid, mode));
     Ok(())
+}
+
+/// The partitions of the referenced table that can have `key`, the values of the leading columns of the
+/// referenced key, each locked and then described, with `fk` as it applies to it.
+fn referenced_partitions(ex: &mut Executor, fk: &FkDesc, key: &[Datum]) -> Result<Vec<(Rc<TableDesc>, FkDesc)>> {
+    let cols = fk.ref_cols.get(..key.len()).ok_or_else(|| PgError::internal("foreign key without columns"))?;
+    let held = crate::partition::lock_for_key(ex, fk.ref_table, cols, key, LockMode::RowShare)?;
+    let mut sides = Vec::new();
+    for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
+        if held.contains(&leaf) {
+            let mut on_leaf = fk.clone();
+            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
+            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf));
+        }
+    }
+    Ok(sides)
 }
 
 /// Find and lock the row of `ref_td` holding the referenced key `probe_ref`.
@@ -1062,11 +1072,7 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     // its leaves' partitions of the index.
     let mut sides = Vec::new();
     if ref_td.kind == RelKind::PartitionedTable {
-        for leaf in leaf_partitions(ex.cx.se.env.snapshot(), fk.ref_table)? {
-            let mut on_leaf = fk.clone();
-            move_referenced_side(ex.cx.se.env.snapshot(), &mut on_leaf, leaf)?;
-            sides.push((table_desc(&*ex.cx, leaf)?, on_leaf));
-        }
+        sides = referenced_partitions(ex, fk, old_key)?;
     } else {
         sides.push((ref_td, fk.clone()));
     }
