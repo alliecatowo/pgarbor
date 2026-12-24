@@ -315,6 +315,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "seg",
+        versions: &["1.4"],
+        comment: "data type for representing line segments or floating-point intervals",
+        scripts: scripts::seg::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "tablefunc",
         versions: &["1.0"],
         comment: "functions that manipulate whole tables, including crosstab",

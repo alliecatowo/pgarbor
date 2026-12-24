@@ -712,3 +712,27 @@ fn tablefunc_turns_rows_into_columns_and_walks_trees() {
     );
     check(&["CREATE EXTENSION tablefunc", "DROP EXTENSION tablefunc", "CREATE EXTENSION tablefunc"], &[], &[]);
 }
+
+#[test]
+fn seg_keeps_the_precision_its_ends_were_written_with() {
+    check(
+        &[
+            "CREATE EXTENSION seg",
+            "CREATE TABLE s (v seg UNIQUE)",
+            "INSERT INTO s VALUES ('1'), ('1.00'), ('~5 (+-) 1'), ('5 ..'), ('.. 0')",
+        ],
+        &[
+            (
+                "SELECT string_agg(v::text, ', ' ORDER BY v) FROM s",
+                ".. 0, 1, 1.00, 4 .. 6, 5 ..",
+            ),
+            ("SELECT '1.0e2 .. 102'::seg::text || '|' || '1.5e-7'::seg", "1.0e2 .. 1.02e2|1.5e-07"),
+            ("SELECT count(*) FROM s WHERE v && '0.5 .. 4'", "3"),
+        ],
+        &[
+            ("SELECT '5 .. 1'::seg", "22023 swapped boundaries: 5 is greater than 1"),
+            ("SELECT '1 x'::seg", "42601 bad seg representation"),
+            ("INSERT INTO s VALUES ('1.0'), ('1')", "23505 duplicate key value"),
+        ],
+    );
+}

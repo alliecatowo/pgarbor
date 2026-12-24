@@ -15,6 +15,7 @@ pub mod hstore;
 pub mod intarray;
 pub mod ltree;
 pub mod pg_trgm;
+pub mod seg;
 pub mod xml2;
 
 use crate::text::locale::Ctype;
@@ -56,6 +57,7 @@ const IO_SYMBOLS: &[&str] = &[
     "ltree_gist_in", "ltree_gist_out",
     "ltree_in", "ltree_out", "ltree_recv", "ltree_send",
     "ltxtq_in", "ltxtq_out", "ltxtq_recv", "ltxtq_send",
+    "seg_in", "seg_out",
 ];
 
 /// The `TypeInfo` I/O name of an extension type's I/O symbol.
@@ -72,6 +74,7 @@ pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
         "ltree_in" => ltree::parse_ltree(s)?,
         "lquery_in" => ltree::Lquery::parse(s)?.to_text(),
         "ltxtq_in" => ltree::Ltxtquery::parse(s)?.to_text(),
+        "seg_in" => seg::Seg::parse(s)?.encode(),
         // Index key types: no values outside an index.
         _ => {
             return Err(PgError::new(
@@ -86,6 +89,9 @@ pub fn input(symbol: &str, type_name: &str, s: &str) -> Result<Datum> {
 pub fn output(symbol: &str, value: &str, io: &IoConfig) -> Result<String> {
     if symbol == "cube_in" && io.extra_float_digits < 1 {
         return cube::Cube::parse(value)?.to_text(io.extra_float_digits);
+    }
+    if symbol == "seg_in" {
+        return Ok(seg::Seg::decode(value)?.show());
     }
     Ok(value.to_string())
 }
@@ -131,6 +137,7 @@ pub enum Order {
     Cube,
     Hstore,
     Ltree,
+    Seg,
 }
 
 impl Order {
@@ -141,6 +148,7 @@ impl Order {
             "cube_cmp" => Order::Cube,
             "hstore_cmp" => Order::Hstore,
             "ltree_cmp" => Order::Ltree,
+            "seg_cmp" => Order::Seg,
             _ => return None,
         })
     }
@@ -155,6 +163,7 @@ impl Order {
             Order::Cube => cube::Cube::parse(a)?.compare(&cube::Cube::parse(b)?),
             Order::Hstore => hstore::Hstore::parse(a)?.sort_key().cmp(&hstore::Hstore::parse(b)?.sort_key()),
             Order::Ltree => ltree::compare(a, b),
+            Order::Seg => seg::Seg::decode(a)?.compare(&seg::Seg::decode(b)?),
         })
     }
 
@@ -173,7 +182,7 @@ impl Order {
     /// Whether [`Self::key`] sorts as [`Self::compare`] does. The order of cubes with different numbers of
     /// dimensions is not transitive, so no key can express it.
     pub fn has_sort_key(self) -> bool {
-        !matches!(self, Order::Cube)
+        !matches!(self, Order::Cube | Order::Seg)
     }
 
     /// Bytes that are equal exactly for equal values (see [`Self::has_sort_key`]). For citext they do
@@ -184,6 +193,8 @@ impl Order {
             Order::Cube => cube::Cube::parse(value)?.equality_key(),
             Order::Hstore => hstore::Hstore::parse(value)?.sort_key(),
             Order::Ltree => ltree::sort_key(value),
+            // Equal segments differ at most in the sign of a zero.
+            Order::Seg => value.replace("80000000", "00000000").into_bytes(),
         })
     }
 }
@@ -203,6 +214,9 @@ fn call_io(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Out
 /// Run the extension function `symbol`; strictness is the caller's.
 pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     if let Some(out) = call_io(session, symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = seg::call(symbol, args)? {
         return Ok(out);
     }
     if let Some(out) = fuzzystrmatch::call(symbol, args)? {
