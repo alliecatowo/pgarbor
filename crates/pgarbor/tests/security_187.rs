@@ -188,6 +188,19 @@ fn operator_partners_return_one_type() {
             "42P13 commutator operator <+> does not return the same data type as operator <->",
         )],
     );
+    // An operator that has its partner says so before its type is looked at.
+    execute(&mut s, "CREATE FUNCTION fb(int, int) RETURNS bool LANGUAGE sql AS 'select true'");
+    execute(&mut s, "CREATE FUNCTION fi(int, int) RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE OPERATOR ==== (LEFTARG = int, RIGHTARG = int, FUNCTION = fb)");
+    execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = fb, COMMUTATOR = ====)");
+    execute(&mut s, "CREATE OPERATOR @@@ (LEFTARG = int, RIGHTARG = int, FUNCTION = fi)");
+    check(
+        &mut s,
+        &[(
+            "ALTER OPERATOR @@@(int, int) SET (COMMUTATOR = ===)",
+            "42P13 commutator operator === is already the commutator of operator ====",
+        )],
+    );
     execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u; SET ROLE u");
     execute(&mut s, "CREATE OPERATOR <*> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = </>); RESET ROLE");
     check(

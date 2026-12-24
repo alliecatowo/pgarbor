@@ -578,6 +578,14 @@ impl<'a> CatalogTxn<'a> {
             let current = if is_comm { info.commutator } else { info.negator };
             let refreshed = self.snapshot()?.user_operator(other).cloned();
             let current = refreshed.as_ref().map(|o| if is_comm { o.commutator } else { o.negator }).unwrap_or(current);
+            if current != 0 && current != base {
+                let third = env.operator_info(current).map(|o| o.name).unwrap_or_else(|| current.to_string());
+                let (what, which) = if is_comm { ("commutator", "commutator") } else { ("negator", "negator") };
+                return Err(PgError::new(
+                    INVALID_FUNCTION_DEFINITION,
+                    format!("{what} operator {} is already the {which} of operator {third}", info.name),
+                ));
+            }
             // The planner puts a partner in the operator's place, so both return one type. A shell has no
             // result yet and is checked when it is filled in (18.7 `UpdateOperatorLinks`).
             let result = refreshed.as_ref().map_or(info.result, |o| o.result);
@@ -593,14 +601,6 @@ impl<'a> CatalogTxn<'a> {
             }
             if current == base {
                 continue;
-            }
-            if current != 0 {
-                let third = env.operator_info(current).map(|o| o.name).unwrap_or_else(|| current.to_string());
-                let (what, which) = if is_comm { ("commutator", "commutator") } else { ("negator", "negator") };
-                return Err(PgError::new(
-                    INVALID_FUNCTION_DEFINITION,
-                    format!("{what} operator {} is already the {which} of operator {third}", info.name),
-                ));
             }
             match refreshed {
                 Some(mut o) => {
