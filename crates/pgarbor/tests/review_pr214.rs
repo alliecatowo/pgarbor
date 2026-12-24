@@ -150,3 +150,30 @@ fn only_the_select_rule_of_a_view_is_named_return() {
         assert_eq!(seen(&mut s, &sql), want, "{sql}");
     }
 }
+
+#[test]
+fn self_join_removal_merges_volatile_conditions_as_postgresql_does() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE q; CREATE TABLE t (id int PRIMARY KEY); CREATE TABLE u (k int); INSERT INTO t VALUES (1); INSERT INTO u VALUES (1)");
+    // PostgreSQL merges equal conditions that need the same tables once one of the pair is gone. Others it runs each.
+    const N: &str = "nextval('q') > 0";
+    for (from, calls) in [
+        ("t a JOIN t b ON a.id = b.id AND {n} JOIN u ON u.k = a.id AND {n}", "2"),
+        ("u JOIN (t a JOIN t b ON a.id = b.id AND {n}) ON u.k = a.id AND {n}", "2"),
+        ("t a JOIN t b ON a.id = b.id AND {n}, u WHERE {n}", "2"),
+        ("t a JOIN t b ON a.id = b.id WHERE {n} AND {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id AND {n} WHERE {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id JOIN u ON u.k = a.id AND {n} AND {n}", "1"),
+        ("t a JOIN u ON u.k = a.id AND {n} JOIN t b ON a.id = b.id AND {n}", "1"),
+        ("t a JOIN t b ON a.id = b.id AND nextval('q') > a.id - 100 JOIN u ON u.k = a.id AND nextval('q') > b.id - 100", "1"),
+        // No table is removed here.
+        ("u, t a WHERE u.k = a.id AND {n} AND {n}", "2"),
+        ("u JOIN t a ON u.k = a.id AND nextval('q') > u.k - 9 AND nextval('q') > u.k - 9", "2"),
+    ] {
+        execute(&mut s, "SELECT setval('q', 1, false)");
+        let sql = format!("SELECT count(*) FROM {}", from.replace("{n}", N));
+        assert_eq!(seen(&mut s, &sql), "1", "{sql}");
+        assert_eq!(seen(&mut s, "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM q"), calls, "{sql}");
+    }
+}

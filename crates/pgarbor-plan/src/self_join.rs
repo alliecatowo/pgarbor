@@ -227,13 +227,54 @@ fn tested(st: &PlannerState, mut q: BoundExpr) -> BoundExpr {
     }
 }
 
+/// Drop the second of two equal volatile conditions that need the same tables once `a` is `b`: those of its columns,
+/// or else those of the join that states it, as PostgreSQL does. This runs while the joins still tell them apart.
+fn merge_volatile(sel: &mut BoundSelect, a: u32, b: u32) {
+    let mut said = Vec::new();
+    let mut all = Vec::new();
+    sel.from.iter().for_each(|item| ranges_of(item, &mut all));
+    sel.from.iter_mut().for_each(|item| merge_item(item, a, b, &mut said));
+    sel.where_ = say_once(sel.where_.take(), all, a, b, &mut said);
+}
+
+fn merge_item(item: &mut FromItem, a: u32, b: u32, said: &mut Vec<(ExprKind, Vec<u32>)>) {
+    let mut level = Vec::new();
+    ranges_of(item, &mut level);
+    let FromItem::Join(j) = item else { return };
+    merge_item(&mut j.left, a, b, said);
+    merge_item(&mut j.right, a, b, said);
+    if j.kind == JoinKind::Inner {
+        j.quals = say_once(j.quals.take(), level, a, b, said);
+    }
+}
+
+fn say_once(quals: Option<BoundExpr>, mut level: Vec<u32>, a: u32, b: u32, said: &mut Vec<(ExprKind, Vec<u32>)>) -> Option<BoundExpr> {
+    level.iter_mut().filter(|rt| **rt == a).for_each(|rt| *rt = b);
+    level.sort_unstable();
+    level.dedup();
+    let mut out = quals.map(split_conjuncts).unwrap_or_default();
+    out.retain(|q| {
+        if !is_volatile(q) {
+            return true;
+        }
+        let columns = expr_relids(q);
+        let key = (q.kind.clone(), if columns.is_empty() { level.clone() } else { columns });
+        let new = !said.contains(&key);
+        if new {
+            said.push(key);
+        }
+        new
+    });
+    conjunction(out)
+}
+
 /// Rewrite the conditions of one place: the tied columns are tested, and a condition is not said twice.
 fn tidy(st: &PlannerState, quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -> Option<BoundExpr> {
     let mut out = Vec::new();
     for q in quals.map(split_conjuncts).unwrap_or_default() {
         let q = tested(st, q);
         let repeats = matches!(&q.kind, ExprKind::Bool(b) if b.op == BoolOp::And);
-        if repeats || !seen.contains(&q.kind) {
+        if repeats || is_volatile(&q) || !seen.contains(&q.kind) {
             seen.push(q.kind.clone());
             out.push(q);
         }
@@ -276,6 +317,7 @@ fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a:
         kept.access.select_cols.sort_unstable();
         kept.access.select_cols.dedup();
     }
+    merge_volatile(sel, a, b);
     let mut new = Some((Vec::new(), Vec::new()));
     let mut above: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
     sel.from = std::mem::take(&mut sel.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
