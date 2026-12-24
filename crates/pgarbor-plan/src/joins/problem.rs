@@ -795,7 +795,9 @@ impl Problem {
             }
             out.ops.push(op);
             // Rows are made unique as the condition tells them apart.
-            let agree = crate::join::collations_agree(st, e.collation, o.op.collation);
+            // A comparison without a collation, or with conflicting ones, is left to fail where it runs.
+            let collated = st.ctx.env.collation_info(o.op.collation).is_some();
+            let agree = !collated || crate::join::collations_agree(st, e.collation, o.op.collation);
             out.exprs.push(if agree { e.clone() } else { sort_key(e, o.op.collation) });
         }
         Ok((!out.exprs.is_empty()).then_some(out))
