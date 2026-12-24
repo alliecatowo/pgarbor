@@ -1548,7 +1548,7 @@ mod tests {
     #[test]
     fn show_all_excludes_hidden_and_is_sorted() {
         let rows = GucTable::new(true).show_all().expect("rows");
-        assert_eq!(rows.len(), 399);
+        assert_eq!(rows.len(), 400);
         assert!(rows.iter().all(|r| r.0 != "is_superuser"));
         assert!(rows.windows(2).all(|w| name_cmp(&w[0].0, &w[1].0) != Ordering::Greater));
     }
