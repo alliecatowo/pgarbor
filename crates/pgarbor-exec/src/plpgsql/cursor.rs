@@ -156,15 +156,24 @@ impl Interp {
 
     /// Register the cursor whose query [`Self::open_query`] has just opened. Without SCROLL or NO SCROLL the plan
     /// decides which it is (PG `SPI_cursor_open_internal`).
-    fn open_portal(&mut self, cx: &mut ExecContext, name: &str, rows: SpiResult, scroll: Option<bool>, text: String) -> Result<()> {
+    /// `reserved`: the serial of the placeholder that [`cursors::reserve`] listed while the query was opened.
+    fn open_portal(&mut self, cx: &mut ExecContext, name: &str, rows: SpiResult, scroll: Option<bool>, text: String, reserved: Option<u64>) -> Result<()> {
         let source = cx.stmt.cursor_source.take().unwrap_or_else(|| cursors::Source::rows(rows.rows));
         let mut portal = Portal::new(name, rows.columns, source, scroll.unwrap_or(cx.stmt.cursor_backward), cx.txn.txn_id());
         portal.statement = text;
         portal.creation_ts = cx.se.statement_ts;
-        if cursors::exists(session(cx), cx.txn.txn_id(), name) {
-            return Err(cursors::already_in_use(name));
-        }
-        let serial = cursors::open(session(cx), portal)?;
+        let serial = match reserved {
+            Some(serial) => {
+                cursors::complete(session(cx), name, serial, portal)?;
+                serial
+            }
+            None => {
+                if cursors::exists(session(cx), cx.txn.txn_id(), name) {
+                    return Err(cursors::already_in_use(name));
+                }
+                cursors::open(session(cx), portal)?
+            }
+        };
         self.opened_cursors.push((name.to_string(), serial));
         Ok(())
     }
@@ -227,25 +236,32 @@ impl Interp {
         if let Some(name) = named.as_ref().filter(|n| cursors::exists(session(cx), txn, n)) {
             return Err(cursors::already_in_use(name));
         }
-        let (rows, scroll, text) = match query {
+        let name = named.unwrap_or_else(|| cursors::unnamed_name(session(cx), txn));
+        let (rows, scroll, text, reserved) = match query {
             Some(q) => {
                 if let PlQuery::Static(s) = q {
                     check_scroll_for_update(scroll, &s.text)?;
                 }
+                // The cursor is listed while its query is opened (PG `PortalDefineQuery`).
+                let serial = cursors::reserve(session(cx), txn, &name)?;
                 self.opening_cursor = true;
-                let rows = self.open_query(cx, q);
+                let opened = self.open_query(cx, q);
                 self.opening_cursor = false;
-                let (rows, text) = rows?;
-                (rows, scroll, text)
+                match opened {
+                    Ok((rows, text)) => (rows, scroll, text, Some(serial)),
+                    Err(error) => {
+                        cursors::drop_portal(session(cx), &name, serial);
+                        return Err(error);
+                    }
+                }
             }
             None => {
                 let (r, s, t) = self.bound_cursor_rows(cx, idx, args, &|_| {})?;
                 check_scroll_for_update(s, &t)?;
-                (r, s, t)
+                (r, s, t, None)
             }
         };
-        let name = named.unwrap_or_else(|| cursors::unnamed_name(session(cx), txn));
-        self.open_portal(cx, &name, rows, scroll, text)?;
+        self.open_portal(cx, &name, rows, scroll, text, reserved)?;
         self.vars.borrow_mut()[idx].value = Datum::Text(name);
         Ok(Flow::Normal)
     }
@@ -323,7 +339,7 @@ impl Interp {
         let (rows, scroll, text) = self.bound_cursor_rows(cx, idx, args, &|stmt| writes.set(modifies(stmt)))?;
         let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
         let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
-        self.open_portal(cx, &name, rows, scroll, text)?;
+        self.open_portal(cx, &name, rows, scroll, text, None)?;
         cursors::with_portal(session(cx), txn, &name, |p| {
             p.pinned = true;
             Ok(())
