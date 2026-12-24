@@ -54,7 +54,7 @@ fn places(item: &FromItem, at: &Place, out: &mut Vec<Place>) {
 /// `sel` with the simple sub-queries of its `FROM` clause merged into it, `None` if there are none.
 pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
     pgarbor_common::stack::check()?;
-    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. });
+    let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Function { .. });
     if !sel.range_table.iter().any(candidate) {
         return Ok(None);
     }
@@ -111,6 +111,18 @@ fn simple_part(st: &mut PlannerState, entry: &RangeEntry, place: &Place) -> Resu
             };
             let outputs = std::mem::take(&mut sub.target_list).into_iter().filter(|t| !t.junk).map(|t| t.expr).collect();
             Part { sel: sub, outputs, same_level: false }
+        }
+        // PG `pull_up_constant_function`: a scalar function that folds to a constant is that constant.
+        RangeKind::Function { funcs, with_ordinality: false } => {
+            let [only] = funcs.as_slice() else { return Ok(None) };
+            if only.columns.len() != 1 {
+                return Ok(None);
+            }
+            let folded = crate::simplify::simplify_expr(st, only.expr.clone())?;
+            if !matches!(folded.kind, ExprKind::Const(_)) {
+                return Ok(None);
+            }
+            Part { sel: BoundSelect::empty(), outputs: vec![folded], same_level: true }
         }
         _ => return Ok(None),
     };
