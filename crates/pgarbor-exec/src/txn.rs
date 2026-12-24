@@ -531,6 +531,15 @@ pub trait ExecTxn: KvWrite {
     fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) -> Result<()> {
         Ok(())
     }
+    /// See `Txn::may_restart_statement`.
+    fn may_restart_statement(&self) -> bool {
+        true
+    }
+    /// See `Txn::mark_restart_point`.
+    fn mark_restart_point(&mut self) -> u64 {
+        0
+    }
+    fn set_restart_point(&mut self, _point: u64) {}
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -664,7 +673,7 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Ok(());
     }
     kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
-    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().snapshot_matches_head(None)? {
+    if kv.txn().isolation().uses_statement_snapshot() && kv.txn().may_restart_statement() && !kv.txn().snapshot_matches_head(None)? {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
@@ -683,7 +692,7 @@ fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
     }
     // With the lock on this database's catalog the statement may have written rows, which a restart
     // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().catalog_written_this_statement() { Ok(false) } else { Err(crate::error::catalog_retry()) }
+    if kv.txn().may_restart_statement() { Err(crate::error::catalog_retry()) } else { Ok(false) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
@@ -916,6 +925,18 @@ macro_rules! read_methods {
 
 impl ExecTxn for TxnKv<'_> {
     read_methods!();
+
+    fn may_restart_statement(&self) -> bool {
+        self.txn().may_restart_statement()
+    }
+
+    fn mark_restart_point(&mut self) -> u64 {
+        self.txn_mut().mark_restart_point()
+    }
+
+    fn set_restart_point(&mut self, point: u64) {
+        self.txn_mut().set_restart_point(point)
+    }
     fn check_interrupts(&self) -> Result<()> {
         self.txn().check_interrupts()
     }
@@ -1150,8 +1171,8 @@ impl ExecTxn for TxnKv<'_> {
                 &pgarbor_catalog::ddl_lock_key(),
                 &pgarbor_catalog::shared_ddl_lock_key(),
             ])?;
-        // A statement that holds a catalog lock may have written, so it cannot start again.
-        if (stale_reader || stale_writer) && !self.txn().catalog_written_this_statement() {
+        // A statement that has written something cannot start again.
+        if (stale_reader || stale_writer) && self.txn().may_restart_statement() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(
@@ -1187,8 +1208,8 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                // A restart would not undo what the statement has written to the catalog.
-                return Err(match self.txn().catalog_written_this_statement() {
+                // A restart would not undo what the statement has written.
+                return Err(match !self.txn().may_restart_statement() {
                     true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
                     false => crate::error::catalog_retry(),
                 });

@@ -137,3 +137,18 @@ fn sizes_follow_the_ctids_through_updates_and_vacuum() {
     query(&mut s, "insert into s select g, 'z' from generate_series(1, 3000) g");
     assert!(query(&mut s, size)[0].starts_with("24 (23,"));
 }
+
+/// PostgreSQL 18.6 keeps about 20 dead rows of a row updated 500 times: pruning takes the others out of
+/// `n_dead_tup`, which autovacuum goes by.
+#[test]
+fn versions_that_pruning_removed_are_no_longer_counted_dead() {
+    let db = pgarbor::Database::create("pruned.pga", pgarbor::OpenOptions::in_memory()).unwrap();
+    let mut s = crate::support::session(&db, "main");
+    crate::support::execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, n int, pad text) WITH (autovacuum_enabled = off)");
+    crate::support::execute(&mut s, "INSERT INTO t VALUES (1, 0, repeat('x', 200))");
+    for _ in 0..500 {
+        crate::support::execute(&mut s, "UPDATE t SET n = n + 1");
+    }
+    let dead = crate::support::rows(&mut s, "SELECT n_dead_tup < 100 FROM pg_stat_user_tables WHERE relname = 't'");
+    assert_eq!(dead, vec![vec![pgarbor::Datum::Bool(true)]]);
+}

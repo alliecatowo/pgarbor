@@ -96,15 +96,17 @@ fn relation_value(name: &str, s: &RelStats) -> Option<Datum> {
         "ins_since_vacuum" => s.ins_since_vacuum,
         "vacuum_count" => s.vacuum_count,
         "analyze_count" => s.analyze_count,
-        // No autovacuum runs.
-        "autovacuum_count" | "autoanalyze_count" => 0,
+        "autovacuum_count" => s.autovacuum_count,
+        "autoanalyze_count" => s.autoanalyze_count,
         "lastscan" => return Some(time(s.lastscan)),
         "last_vacuum_time" => return Some(time(s.last_vacuum)),
         "last_analyze_time" => return Some(time(s.last_analyze)),
-        "last_autovacuum_time" | "last_autoanalyze_time" => return Some(Datum::Null),
+        "last_autovacuum_time" => return Some(time(s.last_autovacuum)),
+        "last_autoanalyze_time" => return Some(time(s.last_autoanalyze)),
         "total_vacuum_time" => return Some(millis(s.total_vacuum_us)),
         "total_analyze_time" => return Some(millis(s.total_analyze_us)),
-        "total_autovacuum_time" | "total_autoanalyze_time" => return Some(millis(0)),
+        "total_autovacuum_time" => return Some(millis(s.total_autovacuum_us)),
+        "total_autoanalyze_time" => return Some(millis(s.total_autoanalyze_us)),
         _ => return None,
     }))
 }

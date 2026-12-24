@@ -19,6 +19,8 @@ fn sess(id: i32) -> Arc<SessionShared> {
         user: "postgres".into(),
         authenticated_role: 10,
         internal: false,
+        autovacuum: false,
+        autovacuum_task: Default::default(),
         application_name: Mutex::new(String::new()),
         client_addr: None,
         client_port: None,

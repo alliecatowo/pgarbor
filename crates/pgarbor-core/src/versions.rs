@@ -191,6 +191,7 @@ impl Txn {
                 let horizon = self.removable_before(false);
                 (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(horizon))?;
             }
+            self.stats.pruned(relid, freed.len());
             self.forget_reused(relid, freed.into_iter());
             if let Some(slot) = slot {
                 self.versions.moved.insert(relid);
