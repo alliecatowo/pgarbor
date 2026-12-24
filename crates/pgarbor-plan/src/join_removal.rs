@@ -15,14 +15,14 @@ use crate::pushdown::{expr_relids, is_volatile};
 
 /// Take the useless joins out of `plan`. `above` are the columns read outside of WHERE and ON.
 pub(crate) fn remove_useless_joins(st: &mut PlannerState, plan: &mut LogicalPlan, above: &[(u32, i16)]) -> Result<()> {
-    narrow::note_above(plan, above.to_vec());
+    narrow::note_above(st, plan, above.to_vec());
     // The columns a sub-query of a condition reads are not noted.
     if has_subquery(plan) {
         return Ok(());
     }
     // A removed join may have held the only reference to another table.
     while remove_one(st, plan)? {
-        narrow::note_above(plan, above.to_vec());
+        narrow::note_above(st, plan, above.to_vec());
     }
     Ok(())
 }
@@ -56,7 +56,7 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
             let Some(above) = &j.above else { return Ok(false) };
             let LogicalNode::Scan(scan) = &other.node else { return Ok(false) };
             let rt = scan.rt_index;
-            if scan.with_rowid || above.iter().any(|c| c.0 == rt) {
+            if scan.with_rowid || above.iter().any(|c| other.rels.contains(&c.0)) {
                 return Ok(false);
             }
             // The columns of the other side that a condition equates with something from the kept side.

@@ -125,6 +125,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         }
         _ => return Err(PgError::internal("statement is not plannable")),
     };
+    crate::placeholder::merge_projections(&mut st, &mut root)?;
     narrow::cut_plan(&mut st, &mut root)?;
     if ctx.options.cursor_scroll && !root.supports_backward_scan() {
         root = crate::join::materialized(&st, root)?;

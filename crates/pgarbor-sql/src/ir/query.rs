@@ -169,6 +169,15 @@ pub enum RangeKind {
     /// A transition table of the trigger function that runs the statement, by its REFERENCING name
     /// (amendment pgarbor-sql-transition-tables). PG `RTE_NAMEDTUPLESTORE`.
     Transition { name: String, table: TransitionTable },
+    /// What is left of a sub-query that the planner merged into the query around it, for the columns whose values must be
+    /// those the sub-query gave them: `Column { rt_index, attnum }` of this entry stands for the expression (PG
+    /// `PlaceHolderVar`), which reads the same query level. The entry is in no `FROM` clause, and the binder never makes
+    /// one (amendment pgarbor-sql-computed-range).
+    Computed {
+        exprs: Vec<(i16, BoundExpr)>,
+        /// The range entries that took the place of the sub-query (PG `phrels`).
+        members: Vec<u32>,
+    },
 }
 
 /// The rows a statement changed, as an AFTER trigger function reads them (`REFERENCING OLD TABLE` /

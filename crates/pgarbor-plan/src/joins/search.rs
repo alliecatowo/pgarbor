@@ -384,7 +384,8 @@ impl Search {
     fn build(&mut self, st: &PlannerState, relids: Relids, a: usize, b: usize, special: &Special, clauses: &[usize]) -> Result<usize> {
         let (x, y) = (&self.rels[a], &self.rels[b]);
         let rows = self.p.join_rows(st, special, relids, clauses, (x.rows, y.rows))?;
-        let mut rel = Rel::new(relids, rows, self.p.width(relids));
+        let mut rel = Rel::new(relids, rows, self.p.width(st, relids));
+        rel.computes = self.p.computed_cost(st, relids, &[self.rels[a].relids, self.rels[b].relids]);
         rel.first_rows = self.first_rows;
         rel.reads = x.reads.or(y.reads).minus(relids);
         rel.reads_directly = x.reads_directly.or(y.reads_directly).minus(relids);

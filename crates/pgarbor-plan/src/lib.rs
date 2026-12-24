@@ -60,6 +60,7 @@ mod join_size;
 mod qual_order;
 mod relstats;
 mod scan_cost;
+mod placeholder;
 mod pull_up;
 mod semijoin;
 mod partition_agg;

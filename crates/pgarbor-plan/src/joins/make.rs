@@ -80,6 +80,11 @@ impl Search {
     /// The plan for `path`.
     pub fn make(&mut self, st: &mut PlannerState, path: &Path) -> Result<PlanNode> {
         pgarbor_common::stack::check()?;
+        let node = self.make_node(st, path)?;
+        if matches!(path.what, What::Unique { .. }) { Ok(node) } else { self.with_computed(st, node, path.relids) }
+    }
+
+    fn make_node(&mut self, st: &mut PlannerState, path: &Path) -> Result<PlanNode> {
         match &path.what {
             What::Table(s) => {
                 let plan = match self.p.entry(s.entry) {
@@ -220,8 +225,9 @@ impl Search {
     /// The conditions that decide about partners, and those on the joined rows.
     fn split(&self, join: &Joined) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
         let (mut own, mut above) = (Vec::new(), Vec::new());
+        let there = |c: &super::computed::Computed| c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
         for c in join.clauses.iter().map(|c| &self.p.clauses[*c]) {
-            let e = self.p.plain(&c.expr)?;
+            let e = self.p.spread(&c.expr, &there)?;
             if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
                 continue;
             }
@@ -265,7 +271,7 @@ impl Search {
         let (own, above) = self.split(join)?;
         let mut params = Vec::new();
         if join.inner.needs.meets(join.outer.relids) {
-            let rels: Vec<u32> = join.outer.relids.and(self.p.base).iter().collect();
+            let rels = self.p.rts_of(join.outer.relids);
             crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
         }
         let inner_params = params.into_iter().map(|(c, ty)| BoundExpr::new(ExprKind::Column(c), ty)).collect();

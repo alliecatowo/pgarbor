@@ -167,6 +167,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         false => None,
     };
     let sel = single.as_ref().unwrap_or(sel);
+    crate::placeholder::register(st, &sel.range_table)?;
     let extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
@@ -261,6 +262,12 @@ fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
     }
     let mut sel = sel.clone();
     let mut conditions: Vec<BoundExpr> = sel.where_.take().into_iter().collect();
+    // What the columns of merged sub-queries stand for is read where these are computed.
+    for entry in &mut sel.range_table {
+        if let RangeKind::Computed { exprs, .. } = &mut entry.kind {
+            conditions.extend(std::mem::take(exprs).into_iter().map(|(_, e)| e));
+        }
+    }
     for item in &mut sel.from {
         take_join_conditions(item, &mut conditions);
     }
@@ -653,6 +660,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let (source, _columns) = cte::plan_cte_reference(st, &entry.kind)?;
             source
         }
+        RangeKind::Computed { .. } => return Err(internal("the columns of a merged sub-query are not scanned")),
         RangeKind::Transition { name, table } => ScanSource::Transition { name: name.clone(), table: table.clone() },
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
@@ -777,7 +785,9 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
     match item {
         FromItem::Range(rt_index) => {
             let scan = build_range_scan(st, entries, *rt_index, extras)?;
-            scan_to_plan(st, entries, scan)
+            let mut plan = scan_to_plan(st, entries, scan)?;
+            crate::placeholder::add_to(entries, &mut plan);
+            Ok(plan)
         }
         FromItem::Join(join_item) => {
             let left = build_from_item(st, entries, &join_item.left, extras)?;
@@ -793,7 +803,9 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 JoinKind::Right => JoinType::Right,
                 JoinKind::Full => JoinType::Full,
             };
-            Ok(make_join(st, left, right, join_type, quals, lateral))
+            let mut plan = make_join(st, left, right, join_type, quals, lateral);
+            crate::placeholder::add_to(entries, &mut plan);
+            Ok(plan)
         }
     }
 }
@@ -979,7 +991,8 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
             for item in &sel.from {
                 items.push(build_from_item(st, &sel.range_table, item, extras)?);
             }
-            let (plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
+            let (mut plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
+            crate::placeholder::add_to(&sel.range_table, &mut plan);
             if leftover.is_empty() {
                 Ok(plan)
             } else {

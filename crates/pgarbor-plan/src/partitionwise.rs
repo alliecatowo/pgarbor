@@ -305,6 +305,10 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         return Ok(None);
     }
     pgarbor_common::stack::check()?;
+    // The values of merged sub-queries are not told apart by partition.
+    if lp.rels.iter().any(|rt| st.computed.contains_key(&(lp.level, *rt))) {
+        return Ok(None);
+    }
     let mut scans = Vec::new();
     if !tables(lp, lp.level, false, &mut scans) || scans.len() < 2 {
         return Ok(None);

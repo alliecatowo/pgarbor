@@ -413,6 +413,17 @@ impl PropNamer<'_, '_> {
         self.sc.below.iter().find(|k| k.level == self.sc.level && k.expr == *e).map(|k| k.text(self.sc))
     }
 
+    /// The value of a merged sub-query: as a node below calls it, or the expression where this one computes it.
+    fn value(&self, col: &ColumnRef) -> Option<String> {
+        let computed = self.st.computed.get(&(self.sc.level, col.rt_index))?;
+        let (_, expr) = computed.exprs.iter().find(|(attnum, _)| *attnum == col.attnum)?;
+        let known = |k: &&Known| k.level == self.sc.level && matches!(&k.expr.kind, ExprKind::Column(c) if c == col);
+        match self.sc.below.iter().find(known) {
+            Some(known) => Some(known.text(self.sc)),
+            None => render_one(self.st, expr, self.sc).ok(),
+        }
+    }
+
     /// The column of a sub-select whose scan is not shown.
     fn term(&self, col: &ColumnRef) -> Option<String> {
         let term = scan_term(self.st, self.sc.level, col)?;
@@ -463,6 +474,9 @@ impl ColumnNamer for PropNamer<'_, '_> {
             if let Some((_, text)) = self.computed.iter().find(|(at, _)| *at == (col.rt_index, col.attnum)) {
                 return Some(text.clone());
             }
+        }
+        if let Some(text) = self.value(col) {
+            return Some(text);
         }
         if col.attnum > 0 {
             if col.rt_index == 0 {
@@ -1303,6 +1317,7 @@ fn ann(
                 given.out = node.vars.iter().zip(&exprs).filter_map(value).collect();
                 given
             } else {
+                let named = computed_columns(st, within, &node.vars, &exprs);
                 if !drops_junk && pend.output.is_none() {
                     pend.output = Some((exprs, within));
                 }
@@ -1319,7 +1334,14 @@ fn ann(
                     let known = |v: &BoundExpr| given.out.iter().find(|k| k.level == within && k.expr == *v).cloned();
                     node.vars.iter().filter_map(known).collect()
                 } else {
-                    values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?
+                    let mut out = Vec::new();
+                    for (v, e) in named {
+                        let (bare, qualified) = both_texts(st, &e, scope, &given.windows)?;
+                        let texts = if matches!(e.kind, ExprKind::Column(_)) { (bare, qualified) } else { (format!("({bare})"), format!("({qualified})")) };
+                        out.push(Known { level: within, expr: v, bare: texts.0, qualified: texts.1 });
+                    }
+                    out.extend(values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?);
+                    out
                 };
                 given
             }
@@ -1338,6 +1360,12 @@ fn ann(
     node.props.clear();
     ann_owned_subplans(st, node, &given.under, outer, visited)?;
     Ok(given)
+}
+
+/// The values of merged sub-queries that a projection computes ([`crate::placeholder`]).
+fn computed_columns(st: &PlannerState<'_>, level: u32, vars: &[BoundExpr], exprs: &[BoundExpr]) -> Vec<(BoundExpr, BoundExpr)> {
+    let is_name = |v: &BoundExpr| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && st.computed.contains_key(&(level, c.rt_index)));
+    vars.iter().zip(exprs).filter(|(v, e)| v != e && is_name(v)).map(|(v, e)| (v.clone(), e.clone())).collect()
 }
 
 /// `e` with bare and with qualified column names.

@@ -48,6 +48,12 @@ pub(crate) fn pull_up(env: &pgarbor_catalog::CatalogEnv, sel: &BoundSelect) -> R
     let (mut pulled, mut rest) = (Vec::new(), Vec::new());
     let mut rels = Vec::new();
     sel.from.iter().for_each(|item| ranges_of(item, &mut rels));
+    // The columns of merged sub-queries are there as well.
+    for (rt, entry) in (1u32..).zip(&sel.range_table) {
+        if matches!(&entry.kind, RangeKind::Computed { members, .. } if members.iter().all(|m| rels.contains(m))) {
+            rels.push(rt);
+        }
+    }
     for q in split_conjuncts(where_.clone()) {
         match pull(env, &q, &rels, &mut out, &mut pulled)? {
             Some(p) => pulled.push(p),
