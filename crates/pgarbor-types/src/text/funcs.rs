@@ -61,9 +61,6 @@ use pgarbor_common::{PgError, Result, SqlState};
 /// `ERRCODE_SUBSTRING_ERROR` (class 22, `negative substring length not allowed`).
 const SUBSTRING_ERROR: SqlState = SqlState(*b"22011");
 
-/// PG `MaxAllocSize` minus one: the largest allocation whose size check passes.
-const MAX_ALLOC_SIZE: usize = 0x3FFF_FFFF;
-
 /// Function registry hook (see `crate::func`).
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = if proc.prosrc.is_empty() {
@@ -783,9 +780,7 @@ fn pad_impl(s: &str, len: i32, fill: &str, left: bool) -> Result<String> {
     if fill.is_empty() {
         return Ok(base.to_string());
     }
-    if target > MAX_ALLOC_SIZE / 4 {
-        return Err(requested_length_too_large());
-    }
+    super::size_limit::padded_result_check(target)?;
     let m = target - base.chars().count();
     let fill_chars: Vec<char> = fill.chars().collect();
     let mut pad = String::with_capacity(m);
@@ -839,9 +834,7 @@ fn repeat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
     let count = n as usize;
     let total = s.len().checked_mul(count).ok_or_else(requested_length_too_large)?;
-    if total > MAX_ALLOC_SIZE {
-        return Err(requested_length_too_large());
-    }
+    super::size_limit::text_result_check(total)?;
     Ok(Datum::Text(s.repeat(count)))
 }
 
@@ -890,6 +883,7 @@ fn translate(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let s = text_arg(a, 0)?;
     let from: Vec<char> = text_arg(a, 1)?.chars().collect();
     let to: Vec<char> = text_arg(a, 2)?.chars().collect();
+    super::size_limit::translate_result_check(s.len())?;
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         match from.iter().position(|&f| f == c) {

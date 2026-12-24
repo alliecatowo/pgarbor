@@ -327,18 +327,27 @@ fn value_str<'a>(ioc: &IoCtx, ty: TypeId, d: &'a Datum) -> Result<Cow<'a, str>> 
 // ---------------------------------------------------------------------------------------------
 
 fn quote_ident_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(quote_identifier(text_of(first(args)?)?)?))
+    let s = text_of(first(args)?)?;
+    let quoted = quote_identifier(s)?;
+    super::size_limit::quote_ident_check(quoted.len(), s.len())?;
+    Ok(Datum::Text(quoted))
 }
 
 fn quote_literal_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
-    Ok(Datum::Text(quote_literal(text_of(first(args)?)?)?))
+    let s = text_of(first(args)?)?;
+    super::size_limit::quote_literal_text_check(s.len())?;
+    Ok(Datum::Text(quote_literal(s)?))
 }
 
 /// `quote_nullable(text)`: NULL → unquoted `NULL`. Not strict.
 fn quote_nullable_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     match args.first() {
         None | Some(Datum::Null) => Ok(Datum::Text("NULL".to_string())),
-        Some(d) => Ok(Datum::Text(quote_literal(text_of(d)?)?)),
+        Some(d) => {
+            let s = text_of(d)?;
+            super::size_limit::quote_literal_cstr_check(s.len())?;
+            Ok(Datum::Text(quote_literal(s)?))
+        }
     }
 }
 
@@ -349,6 +358,7 @@ fn quote_literal_any(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         return Ok(Datum::Null);
     }
     let s = value_str(&ctx.io_ctx(), ctx.arg_type(0), d)?;
+    super::size_limit::quote_literal_cstr_check(s.len())?;
     Ok(Datum::Text(quote_literal(&s)?))
 }
 
@@ -359,6 +369,7 @@ fn quote_nullable_any(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         return Ok(Datum::Text("NULL".to_string()));
     }
     let s = value_str(&ctx.io_ctx(), ctx.arg_type(0), d)?;
+    super::size_limit::quote_literal_cstr_check(s.len())?;
     Ok(Datum::Text(quote_literal(&s)?))
 }
 

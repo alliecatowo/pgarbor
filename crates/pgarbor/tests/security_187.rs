@@ -226,6 +226,25 @@ fn built_strings_stop_at_the_limit() {
     }
 }
 
+/// Release note item 37 (the padding and quoting functions): the worst-case result of
+/// `lpad`/`repeat`/`translate` plus its header must be a valid allocation, `4 * len + 4` for a
+/// UTF-8 target. The 18.7 server says `54000 requested length too large` for each of these.
+#[test]
+fn padding_and_repeat_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(
+        &mut s,
+        &[
+            ("SELECT length(lpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(rpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870912))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870910))", "54000 requested length too large"),
+            ("SELECT length(translate(repeat('x', 268435455), 'x', 'y'))", "54000 requested length too large"),
+        ],
+    );
+}
+
 /// CVE-2026-6467: no extension goes into a temporary schema.
 #[test]
 fn extensions_are_not_installed_in_temporary_schemas() {
