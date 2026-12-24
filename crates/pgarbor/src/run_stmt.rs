@@ -41,6 +41,8 @@
 //!    is_catalog_retry(&e)` and fewer than `MAX_CATALOG_ATTEMPTS`
 //!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
+//!    What the given-up attempt did is undone first, inside `with_exec` (amendment pgarbor-restart-01). A
+//!    statement that has exchanged COPY data with the client is not run again.
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
 //!    stay queued until commit. Row-returning results are materialized (`Vec<Vec<Datum>>`).
 //! Statement text for `pg_stat_activity.query`: the WHOLE submitted string (`raw.source.text()`).

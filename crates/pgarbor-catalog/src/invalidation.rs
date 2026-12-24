@@ -166,6 +166,11 @@ pub fn writes_differ(old: &CatalogData, new: &CatalogData, table: Oid) -> bool {
     if old.functions != new.functions || old.ext != new.ext || old.roles != new.roles || old.memberships != new.memberships {
         return true;
     }
+    // A relation of the same name that was not there may be the one the name means now.
+    let name = old.relations.get(&table).map(|r| r.name.as_str());
+    if new.relations.iter().any(|(oid, r)| Some(r.name.as_str()) == name && !old.relations.contains_key(oid)) {
+        return true;
+    }
     let mut tables = vec![table];
     let mut at = 0;
     while let Some(table) = tables.get(at).copied() {

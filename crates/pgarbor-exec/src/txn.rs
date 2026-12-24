@@ -18,7 +18,7 @@
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
 use pgarbor_catalog::CatalogSnapshot;
-use pgarbor_core::attempt::Effect;
+use pgarbor_core::attempt::{AttemptMark, Effect};
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -490,6 +490,15 @@ pub trait ExecTxn: KvWrite {
     fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()>;
     /// The latest committed rows of another database, `None` for one that stores none.
     fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>>;
+
+    /// See `Txn::mark_attempt`; `None` where there is nothing to undo with.
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        Ok(None)
+    }
+    /// Keep or abandon what was done since the mark.
+    fn end_attempt(&mut self, _mark: Option<AttemptMark>, _abandoned: bool) -> Result<()> {
+        Ok(())
+    }
 
     /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
     fn catalog_change_concerns(&self, _relid: RelId) -> Result<bool> {
@@ -1020,6 +1029,17 @@ impl ExecTxn for TxnKv<'_> {
 
     fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
         catalog_change_concerns(self, relid)
+    }
+
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        self.txn_mut().mark_attempt().map(Some)
+    }
+    fn end_attempt(&mut self, mark: Option<AttemptMark>, abandoned: bool) -> Result<()> {
+        match mark {
+            Some(mark) if abandoned => self.txn_mut().abandon_attempt(mark),
+            Some(mark) => self.txn_mut().keep_attempt(mark),
+            None => Ok(()),
+        }
     }
 
     fn pin_snapshot(&mut self) {

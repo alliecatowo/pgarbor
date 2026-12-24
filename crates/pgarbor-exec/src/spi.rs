@@ -274,7 +274,11 @@ pub(crate) fn in_own_snapshot<T>(
             }
         };
         let (writes, notices) = (cx.txn.writes_so_far(), cx.se.notices.borrow().len());
+        let mark = cx.txn.mark_attempt()?;
         let out = statement(cx);
+        // Run again here, the statement is handed the sequence values and locks it took the first time.
+        let again = matches!(&out, Err(e) if crate::error::is_catalog_retry(e)) && cx.txn.writes_so_far() == writes;
+        cx.txn.end_attempt(mark, again)?;
         outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
         // What the statement itself did to the catalog stays.
         if let Some((env, followed)) = caller
