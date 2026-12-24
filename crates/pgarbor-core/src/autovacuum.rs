@@ -28,21 +28,25 @@ impl LockManager {
         }
     }
 
-    /// Cancel the workers that stand in the way of `waiter`, which has waited `deadlock_timeout`.
-    pub(crate) fn cancel_yielding(&self, waiter: SessionId) {
+    /// Cancel the workers that stand in the way of `waiter`, which has waited `deadlock_timeout`;
+    /// whether there was one.
+    pub(crate) fn cancel_yielding(&self, waiter: SessionId) -> bool {
         if self.yielding.workers.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-            return;
+            return false;
         }
         // A failure to list the blockers leaves the waiter waiting, as it was.
-        let Ok(blockers) = self.blocking_sessions(waiter) else { return };
+        let Ok(blockers) = self.blocking_sessions(waiter) else { return false };
+        let mut cancelled = false;
         for blocker in blockers {
             let worker = self.yielding.workers.lock().unwrap_or_else(|e| e.into_inner()).get(&blocker).cloned();
             if let Some(worker) = worker.and_then(|w| w.upgrade()) {
+                cancelled = true;
                 worker.interrupts.request_cancel();
                 // A failed wake only delays the worker until its next poll.
                 let _ = self.wake(blocker);
             }
         }
+        cancelled
     }
 }
 

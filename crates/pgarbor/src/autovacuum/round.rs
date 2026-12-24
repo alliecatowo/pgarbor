@@ -150,7 +150,6 @@ fn one_database(
     for (name, value) in [
         ("statement_timeout", "0"),
         ("transaction_timeout", "0"),
-        ("lock_timeout", "0"),
         ("default_transaction_isolation", "read committed"),
         ("default_transaction_read_only", "off"),
     ] {
@@ -206,6 +205,10 @@ fn work_on(shared: &Shared, db: &Database, session: &mut Session, table: &Table)
         state.running = Some(Arc::clone(&worker));
     }
     // An error (a cancel, a table dropped meanwhile) ends this table only: its counts remain.
+    // PostgreSQL's workers write a table's estimates in place; ours update catalog rows, which an open
+    // transaction that changed the schema keeps. The worker does not queue behind it.
+    let patience = if wraparound { "0" } else { "200ms" };
+    let _ = session.simple_query(&format!("SET lock_timeout = '{patience}'"));
     let _ = session.simple_query(&sql);
     shared.state().running = None;
     engine.locks().set_yielding(&worker, false);

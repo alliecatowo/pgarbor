@@ -115,3 +115,19 @@ fn a_worker_stops_for_drop_database() {
     execute(&mut s, "DROP DATABASE other");
     assert!(start.elapsed() < Duration::from_secs(20), "{:?}", start.elapsed());
 }
+
+#[test]
+fn a_worker_does_not_queue_behind_an_open_schema_change() {
+    let db = open();
+    let mut s = session(&db, "main");
+    let mut other = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "CREATE TABLE v (a int)");
+    execute(&mut other, "INSERT INTO t SELECT generate_series(1, 3000)");
+    std::thread::sleep(Duration::from_millis(2500));
+    // It would otherwise be a deadlock: the worker holding `t` and waiting for this transaction.
+    execute(&mut s, "ALTER TABLE t ADD COLUMN b int");
+    execute(&mut s, "COMMIT");
+    wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'");
+}
