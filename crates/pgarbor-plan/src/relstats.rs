@@ -306,7 +306,7 @@ impl<'a> RelEstimate<'a> {
             ExprKind::Column(c) => Some(c.attnum),
             _ => None,
         };
-        let op = s.op.name.as_str();
+        let op = comparison_name(&s.op.name);
         if !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
             return None;
         }
@@ -664,7 +664,7 @@ fn flatten<'e>(quals: &'e [BoundExpr], out: &mut Vec<&'e BoundExpr>) {
 fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let op = o.op.name.as_str();
+    let op = comparison_name(&o.op.name);
     let flipped = match op {
         "=" | "<>" => op,
         "<" => ">",
@@ -681,6 +681,18 @@ fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
         (Some(attnum), None) => Some(ColumnTest { attnum, op, value: r }),
         (None, Some(attnum)) => Some(ColumnTest { attnum, op: flipped, value: l }),
         _ => None,
+    }
+}
+
+/// The comparison an operator estimates as. The pattern operators (`text_pattern_ops`, `bpchar_pattern_ops`) compare
+/// byte by byte and have the estimators of `<` and the like.
+pub(crate) fn comparison_name(op: &str) -> &str {
+    match op {
+        "~<~" => "<",
+        "~<=~" => "<=",
+        "~>~" => ">",
+        "~>=~" => ">=",
+        other => other,
     }
 }
 
