@@ -236,21 +236,39 @@ impl Interp {
         if let Some(name) = named.as_ref().filter(|n| cursors::exists(session(cx), txn, n)) {
             return Err(cursors::already_in_use(name));
         }
-        let name = named.unwrap_or_else(|| cursors::unnamed_name(session(cx), txn));
-        let (rows, scroll, text, reserved) = match query {
+        let key = session(cx);
+        // PG makes the portal between the analysis of its query and the planning: a query that fails analysis
+        // takes no `<unnamed portal N>` number.
+        let name_for = || named.clone().unwrap_or_else(|| cursors::unnamed_name(key, txn));
+        let (name, rows, scroll, text, reserved) = match query {
             Some(q) => {
-                if let PlQuery::Static(s) = q {
-                    check_scroll_for_update(scroll, &s.text)?;
-                }
+                let listed = RefCell::new(None);
                 // The cursor is listed while its query is opened (PG `PortalDefineQuery`).
-                let serial = cursors::reserve(session(cx), txn, &name)?;
+                let list = |_: &BoundStatement| {
+                    listed.borrow_mut().get_or_insert_with(|| {
+                        let name = name_for();
+                        let serial = cursors::reserve(key, txn, &name);
+                        (name, serial)
+                    });
+                };
                 self.opening_cursor = true;
-                let opened = self.open_query(cx, q);
+                let opened = self.open_query(cx, q, &list);
                 self.opening_cursor = false;
-                match opened {
-                    Ok((rows, text)) => (rows, scroll, text, Some(serial)),
-                    Err(error) => {
-                        cursors::drop_portal(session(cx), &name, serial);
+                let listed = listed.into_inner();
+                // PG checks SCROLL against FOR UPDATE with the portal already there.
+                let opened = opened.and_then(|opened| {
+                    if let PlQuery::Static(s) = q {
+                        check_scroll_for_update(scroll, &s.text)?;
+                    }
+                    Ok(opened)
+                });
+                match (opened, listed) {
+                    (Ok((rows, text)), Some((name, serial))) => (name, rows, scroll, text, Some(serial?)),
+                    (Ok((rows, text)), None) => (name_for(), rows, scroll, text, None),
+                    (Err(error), listed) => {
+                        if let Some((name, Ok(serial))) = listed {
+                            cursors::drop_portal(key, &name, serial);
+                        }
                         return Err(error);
                     }
                 }
@@ -258,7 +276,7 @@ impl Interp {
             None => {
                 let (r, s, t) = self.bound_cursor_rows(cx, idx, args, &|_| {})?;
                 check_scroll_for_update(s, &t)?;
-                (r, s, t, None)
+                (name_for(), r, s, t, None)
             }
         };
         self.open_portal(cx, &name, rows, scroll, text, reserved)?;

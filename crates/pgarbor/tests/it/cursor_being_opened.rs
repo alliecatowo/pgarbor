@@ -40,3 +40,23 @@ fn a_locking_select_opened_by_a_non_volatile_function_is_named_by_its_lock() {
         ("0A000", "SELECT FOR UPDATE is not allowed in a non-volatile function")
     );
 }
+
+/// PG makes the portal between the analysis of the query and its planning.
+#[test]
+fn an_open_that_fails_analysis_takes_no_unnamed_portal_number() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (name, query) in [("f", "SELECT nosuch FROM nowhere"), ("g", "SELECT 1/0 FROM generate_series(1, 1)")] {
+        execute(
+            &mut s,
+            &format!(
+                "CREATE FUNCTION {name}() RETURNS text LANGUAGE plpgsql AS $$ DECLARE c refcursor; \
+                 BEGIN BEGIN OPEN c FOR {query}; EXCEPTION WHEN OTHERS THEN NULL; END; \
+                 OPEN c FOR SELECT 1; RETURN c::text; END $$"
+            ),
+        );
+    }
+    assert_eq!(seen(&mut s, "SELECT f()"), "<unnamed portal 1>");
+    // A failure in planning comes after the portal.
+    assert_eq!(seen(&mut s, "SELECT g()"), "<unnamed portal 3>");
+}
