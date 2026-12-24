@@ -35,6 +35,7 @@ pub(crate) fn pull_up(
     if let Some(names) = st.range_names.get_mut(level) {
         *names = crate::build::range_names(&out.range_table);
     }
+    crate::placeholder::register(st, &out.range_table)?;
     let (mut inner_from, mut quals) = (Vec::new(), Vec::new());
     pulled.iter().for_each(|p| p.collect(&mut inner_from, &mut quals));
     let read: Vec<&BoundExpr> = quals.iter().collect();

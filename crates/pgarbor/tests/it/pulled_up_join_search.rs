@@ -52,3 +52,35 @@ fn a_semijoin_below_another_join_leaves_an_order_for_that_join() {
 fn a_full_join_tells_the_side_of_a_value_that_simplifies_to_a_constant() {
     check(&[("SELECT count(*)::text FROM (SELECT coalesce(1, q2.a) AS k3 FROM t1 q2) q4 FULL JOIN e q7 ON q4.k3 = q7.a", "6")]);
 }
+
+#[test]
+fn delete_and_update_compute_the_values_of_the_sub_queries_that_their_conditions_merge() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE b (id int PRIMARY KEY); CREATE TABLE c (id int, z int);
+         CREATE TABLE vg (id int, p int, g int GENERATED ALWAYS AS (coalesce(p, 0)) VIRTUAL);
+         INSERT INTO a VALUES (1), (2); INSERT INTO b VALUES (1); INSERT INTO c VALUES (1, 1), (2, 2), (7, NULL), (8, 7);
+         INSERT INTO vg VALUES (1, 1);",
+    );
+    let q = "SELECT q.k FROM a LEFT JOIN (SELECT id, 1 AS k FROM b) q USING (id)";
+    let exists = "EXISTS (SELECT 1 FROM a LEFT JOIN (SELECT id, 1 AS k FROM b) q USING (id) WHERE q.k = c.z)";
+    let cases = [
+        (format!("DELETE FROM c WHERE z IN ({q}) RETURNING id::text"), "1"),
+        (format!("UPDATE c SET z = z WHERE z IN ({q}) RETURNING id::text"), "1"),
+        (format!("DELETE FROM c WHERE {exists} RETURNING id::text"), "1"),
+        (format!("DELETE FROM c WHERE NOT {exists} RETURNING id::text"), "2 7 8"),
+        (
+            "DELETE FROM c WHERE z IN (SELECT coalesce(q.k, 2) FROM a LEFT JOIN (SELECT id, 1 AS k FROM b) q USING (id)) RETURNING id::text".into(),
+            "1 2",
+        ),
+        ("DELETE FROM c WHERE z IN (SELECT q.g FROM a LEFT JOIN vg q USING (id)) RETURNING id::text".into(), "1"),
+        (format!("WITH d AS (DELETE FROM c WHERE z IN ({q}) RETURNING id) SELECT id::text FROM d"), "1"),
+    ];
+    for (sql, expected) in &cases {
+        execute(&mut s, "BEGIN");
+        assert_eq!(rows(&mut s, sql), *expected, "{sql}");
+        execute(&mut s, "ROLLBACK");
+    }
+}
