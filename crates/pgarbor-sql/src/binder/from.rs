@@ -1604,11 +1604,11 @@ mod tests {
     }
 
     fn col(name: &str) -> RangeColumn {
-        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: false }
+        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: false, mark: Default::default() }
     }
 
     fn dropped(name: &str) -> RangeColumn {
-        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: true }
+        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: true, mark: Default::default() }
     }
 
     fn entry_with(columns: Vec<RangeColumn>) -> RangeEntry {
