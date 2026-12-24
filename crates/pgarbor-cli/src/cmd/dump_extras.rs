@@ -183,8 +183,9 @@ pub(super) fn row_security(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
 /// `CREATE EVENT TRIGGER` for every event trigger, with its tag filter and its enabled state. They
 /// come last, so that no trigger fires while the rest of the dump is loaded.
 pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT e.evtname, e.evtevent, array_to_string(e.evttags, ','), e.evtenabled, pn.nspname, p.proname FROM pg_event_trigger e JOIN pg_proc p ON p.oid=e.evtfoid JOIN pg_namespace pn ON pn.oid=p.pronamespace ORDER BY e.oid")? {
+    for r in text_rows(s, "SELECT e.evtname, e.evtevent, array_to_string(e.evttags, ','), e.evtenabled, pn.nspname, p.proname, e.evtowner FROM pg_event_trigger e JOIN pg_proc p ON p.oid=e.evtfoid JOIN pg_namespace pn ON pn.oid=p.pronamespace ORDER BY e.oid")? {
         let name = quote_ident(required(&r, 0)?)?;
         let mut sql = format!("CREATE EVENT TRIGGER {name} ON {}", required(&r, 1)?);
         if let Some(tags) = r.get(2).and_then(|v| v.as_deref()).filter(|t| !t.is_empty()) {
@@ -205,6 +206,12 @@ pub(super) fn event_triggers(s: &mut pgarbor::Session) -> CliResult<Vec<String>>
         };
         if let Some(state) = state {
             statements.push(format!("ALTER EVENT TRIGGER {name} {state};\n"));
+        }
+        // The owner comes after the state, as pg_dump writes it. The bootstrap superuser is the default owner.
+        let owner = required(&r, 6)?;
+        if owner != OWNER {
+            let role = roles.get(owner).ok_or_else(|| CliError::internal("event trigger names a missing owner"))?;
+            statements.push(format!("ALTER EVENT TRIGGER {name} OWNER TO {};\n", quote_ident(role)?));
         }
     }
     Ok(statements)
