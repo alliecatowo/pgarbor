@@ -3627,6 +3627,8 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
     let mut remove: Vec<usize> = Vec::new();
     let mut user_am: Option<String> = None;
     let mut tablespace: Option<String> = None;
+    // gram.y order: `USING am`, then the options (`WITH (...)`, `ON COMMIT`), then `TABLESPACE name`, last.
+    let (mut am_seen, mut options_seen, mut tablespace_seen) = (false, false, false);
     // The relation name is not a clause: `public.tablespace` names a table called tablespace, so the scan
     // starts after the name, which is one identifier or several joined by dots.
     let is_name = |n: usize| sig.get(n).is_some_and(|&j| ident_text(&toks[j].token).is_some());
@@ -3647,7 +3649,17 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
             Token::RParen => depth = depth.saturating_sub(1),
             t if depth == 0 => match bare_word(t).as_deref() {
                 Some("AS") => break,
+                Some("WITH" | "ON") => {
+                    if tablespace_seen {
+                        return Err(unexpected_token(toks, i, src));
+                    }
+                    options_seen = true;
+                }
                 Some(kw @ ("USING" | "TABLESPACE")) => {
+                    let misplaced = if kw == "USING" { am_seen || options_seen || tablespace_seen } else { tablespace_seen };
+                    if misplaced {
+                        return Err(unexpected_token(toks, i, src));
+                    }
                     if let Some(name) = sig.get(n + 1).and_then(|&j| ident_text(&toks[j].token)) {
                         if kw == "USING" {
                             match name.as_str() {
@@ -3663,6 +3675,11 @@ fn table_storage_clauses(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<
                             }
                         } else {
                             tablespace = Some(name);
+                        }
+                        if kw == "USING" {
+                            am_seen = true;
+                        } else {
+                            tablespace_seen = true;
                         }
                         remove.push(i);
                         remove.push(sig[n + 1]);

@@ -1,0 +1,40 @@
+//! Storage clauses of CREATE TABLE, CREATE TABLE AS and CREATE MATERIALIZED VIEW come in gram.y order (`USING`,
+//! then the options, then `TABLESPACE` last). `USING` is reserved, so it names no column, and `ALTER TABLE ONLY
+//! (name)` names one relation. Messages and outcomes are from PostgreSQL 18.6.
+use crate::support::{execute, session};
+use pgarbor::Database;
+
+#[test]
+fn storage_clauses_out_of_gram_y_order_are_syntax_errors() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for (sql, at) in [
+        ("CREATE TABLE tsx1 (x int) TABLESPACE pg_default WITH (fillfactor=70)", "WITH"),
+        ("CREATE TABLE m5 (x int) TABLESPACE pg_default USING heap", "USING"),
+        ("CREATE TABLE m6 (x int) WITH (fillfactor=70) USING heap", "USING"),
+        ("CREATE TABLE m7 (x int) USING heap USING heap", "USING"),
+        ("CREATE TABLE m8 (x int) TABLESPACE pg_default TABLESPACE pg_default", "TABLESPACE"),
+        ("CREATE TABLE m10 (x int) TABLESPACE pg_default ON COMMIT PRESERVE ROWS", "ON"),
+        ("CREATE TABLE ctas_m (x) TABLESPACE pg_default WITH (fillfactor=70) AS SELECT 1", "WITH"),
+        ("CREATE MATERIALIZED VIEW mv2 TABLESPACE pg_default USING heap AS SELECT 1", "USING"),
+        ("CREATE MATERIALIZED VIEW mv4 TABLESPACE pg_default WITH (fillfactor=70) AS SELECT 1", "WITH"),
+    ] {
+        let message = s.simple_query(sql).expect_err(sql).message;
+        assert_eq!(message, format!("syntax error at or near \"{at}\""), "{sql}");
+    }
+}
+
+#[test]
+fn storage_clauses_in_gram_y_order_are_accepted() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE m1 (x int) WITH (fillfactor=70) TABLESPACE pg_default",
+        "CREATE TABLE m4 (x int) USING heap WITH (fillfactor=70) TABLESPACE pg_default",
+        "CREATE TEMP TABLE m11 (x int) ON COMMIT DROP",
+        "CREATE MATERIALIZED VIEW mv1 USING heap TABLESPACE pg_default AS SELECT 1",
+        "CREATE MATERIALIZED VIEW mv3 WITH (fillfactor=70) TABLESPACE pg_default AS SELECT 1",
+    ] {
+        execute(&mut s, sql);
+    }
+}
