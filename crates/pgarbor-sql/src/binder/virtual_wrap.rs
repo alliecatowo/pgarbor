@@ -4,17 +4,17 @@
 //! sub-select that computes them. The planner merges that sub-select into the query where this cannot change a result.
 use pgarbor_common::Result;
 use pgarbor_types::TypeId;
-use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableWithJoins, Expr};
+use sqlparser::ast::{GroupByExpr, JoinOperator, Select, TableFactor, TableWithJoins, Expr};
 
 use super::context::Binder;
 use super::inline::is_strict_in_all;
-use super::rule_walk::{walk_expr, walk_select, walk_delete, walk_update};
-use super::returning::null_unless;
-use super::scope::{TABLEOID_ATTNUM, system_name, system_type};
+use super::rule_walk::{walk_expr, walk_from, walk_range, walk_select, walk_delete, walk_update};
+use super::scope::{system_name, system_type};
 use super::stored::virtual_generation_exprs;
 use crate::ir::{
-    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundUpdate, ColumnOrigin, ExprKind, FromItem, OutputColumn, QueryBody, RangeKind,
-    TargetEntry, RangeColumn, BoundMerge, MergeActionKind, RowExpr,
+    AccessNeeded, BoundExpr, BoundQuery, BoundSelect, BoundDelete, BoundMerge, BoundUpdate, ColumnOrigin, ExprKind, FromItem, MergeActionKind,
+    OutputColumn, QueryBody, RangeEntry, RangeKind, RowExpr,
+    TargetEntry, RangeColumn,
 };
 
 /// Every table of a `SELECT` with grouping sets is wrapped; one a join can fill with NULLs is in any query.
@@ -38,14 +38,15 @@ pub(super) fn allow_beside_target(b: &mut Binder, allow: bool) -> Result<()> {
     Ok(())
 }
 
-/// Whether the tables of the source of `MERGE` are wrapped, all of them: an action or `RETURNING` can read the
-/// source where the target has no row for it, and the other way round.
-pub(super) fn allow_merge_source(b: &mut Binder, allow: bool) -> Result<()> {
-    let allowed = allow && !b.storing_definition;
+/// Which tables of the source of `MERGE` are wrapped. An action or `RETURNING` can read the source where the target has
+/// no row for it. PostgreSQL has a single table NULL there; the tables of a join are only what that join makes of them.
+pub(super) fn allow_merge_source(b: &mut Binder, source: Option<&TableFactor>) -> Result<()> {
+    let allowed = !b.storing_definition && source.is_some();
     let wrap = &mut b.scope_mut()?.virtual_wrap;
     wrap.allowed = allowed;
     // Stays set after the source is bound: `wrap_marked` reads it.
-    wrap.all |= allowed;
+    wrap.all |= allowed && matches!(source, Some(TableFactor::Table { .. }));
+    wrap.in_merge_join = allowed && matches!(source, Some(TableFactor::NestedJoin { .. }));
     Ok(())
 }
 
@@ -91,16 +92,12 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             continue;
         }
         // The sub-select returns the system columns that are read after those of the table, and the references are
-        // moved there. A whole row of the sub-select would take them in, so one that is read beside them is put
-        // together from the table's columns again; `tableoid` tells whether a join left a row.
-        let mut system: Vec<i16> = read.iter().copied().filter(|attnum| *attnum < 0).collect();
-        let row_type = match b.env.snapshot().relation(oid) {
-            Some(rel) if !system.is_empty() && whole.contains(&rt) => Some(TypeId::of(rel.rowtype)),
-            _ => None,
-        };
-        if row_type.is_some() && !system.contains(&TABLEOID_ATTNUM) {
-            system.push(TABLEOID_ATTNUM);
+        // moved there. A whole row would take them in, so then it is one of the columns, too.
+        let mut added_columns: Vec<i16> = read.iter().copied().filter(|attnum| *attnum < 0).collect();
+        if !added_columns.is_empty() && (whole.contains(&rt) || read.contains(&0)) {
+            added_columns.push(0);
         }
+        let row_type = super::scope::whole_row_type(b, b.scope()?, &entry, None)?;
         let mut targets = Vec::with_capacity(entry.columns.len());
         let mut output = Vec::with_capacity(entry.columns.len());
         for (slot, column) in entry.columns.iter().enumerate() {
@@ -114,26 +111,26 @@ pub(super) fn wrap_marked(b: &mut Binder) -> Result<Expansions> {
             targets.push(TargetEntry { expr, name: column.name.clone(), junk: false, origin });
             output.push(OutputColumn { name: column.name.clone(), ty, origin });
         }
-        let mut moved = Vec::with_capacity(system.len());
-        let mut added = Vec::with_capacity(system.len());
-        for attnum in system {
-            let (ty, name) = (system_type(attnum), system_name(attnum).unwrap_or("?column?").to_string());
+        let columns = targets.len();
+        let mut moved = Vec::with_capacity(added_columns.len());
+        let mut added = Vec::with_capacity(added_columns.len());
+        for attnum in added_columns {
+            let ty = if attnum == 0 { row_type } else { system_type(attnum) };
+            let name = system_name(attnum).unwrap_or("?column?").to_string();
             let place = i16::try_from(targets.len() + 1).unwrap_or(i16::MAX);
             let origin = Some(ColumnOrigin { table: oid, attnum });
-            targets.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
+            let expr = if attnum == 0 {
+                let own = targets.iter().take(columns).zip(&entry.columns);
+                let args = own.map(|(t, c)| if c.dropped { BoundExpr::null(TypeId::TEXT) } else { t.expr.clone() }).collect();
+                let names = entry.columns.iter().map(|c| c.name.clone()).collect();
+                BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty)
+            } else {
+                BoundExpr::column(0, 1, attnum, ty)
+            };
+            targets.push(TargetEntry { expr, name: name.clone(), junk: false, origin });
             output.push(OutputColumn { name: name.clone(), ty, origin });
             added.push(RangeColumn { name, ty, dropped: false, mark: Default::default() });
             moved.push((attnum, BoundExpr::column(0, rt, place, ty)));
-        }
-        let identity = moved.iter().find(|(attnum, _)| *attnum == TABLEOID_ATTNUM).map(|(_, e)| e.clone());
-        if let (Some(ty), Some(identity)) = (row_type, identity) {
-            let args = entry.columns.iter().enumerate().map(|(slot, column)| match i16::try_from(slot + 1) {
-                Ok(attnum) if !column.dropped => BoundExpr::column(0, rt, attnum, column.ty),
-                _ => BoundExpr::null(TypeId::TEXT),
-            });
-            let names = entry.columns.iter().map(|c| c.name.clone()).collect();
-            let row = RowExpr { args: args.collect(), names, explicit_cast: false, join_alias: None };
-            moved.push((0, null_unless(BoundExpr::new(ExprKind::Row(Box::new(row)), ty), identity)));
         }
         if !moved.is_empty() {
             expansions.push((rt, moved));
@@ -193,28 +190,29 @@ pub(super) fn expand_update(u: &mut BoundUpdate, expansions: &Expansions) -> Res
     walk_update(u, 0, &mut |e, depth| replace(expansions, e, depth))
 }
 
-pub(super) fn expand_merge(m: &mut BoundMerge, expansions: &Expansions) -> Result<()> {
+pub(super) fn expand_delete(d: &mut BoundDelete, expansions: &Expansions) -> Result<()> {
+    walk_delete(d, 0, &mut |e, depth| replace(expansions, e, depth))
+}
+
+pub(super) fn expand_merge(m: &mut BoundMerge, range_table: &mut [RangeEntry], expansions: &Expansions) -> Result<()> {
     if expansions.is_empty() {
         return Ok(());
     }
-    let mut roots: Vec<&mut BoundExpr> = vec![&mut m.join_condition];
-    roots.extend(m.returning.iter_mut().map(|t| &mut t.expr));
+    let mut put = |e: &mut BoundExpr, depth: u32| replace(expansions, e, depth);
+    walk_range(range_table, 0, &mut put)?;
+    walk_from(&mut m.source, 0, &mut put)?;
+    walk_expr(&mut m.join_condition, 0, &mut put)?;
     for when in &mut m.whens {
-        roots.extend(when.condition.as_mut());
+        for e in &mut when.condition {
+            walk_expr(e, 0, &mut put)?;
+        }
         match &mut when.action {
-            MergeActionKind::Update { assignments } => roots.extend(assignments.iter_mut().map(|a| &mut a.value)),
-            MergeActionKind::Insert { values, .. } => roots.extend(values.iter_mut()),
+            MergeActionKind::Update { assignments } => assignments.iter_mut().try_for_each(|a| walk_expr(&mut a.value, 0, &mut put))?,
+            MergeActionKind::Insert { values, .. } => values.iter_mut().try_for_each(|e| walk_expr(e, 0, &mut put))?,
             MergeActionKind::Delete | MergeActionKind::DoNothing => {}
         }
     }
-    for root in roots {
-        walk_expr(root, 0, &mut |e, depth| replace(expansions, e, depth))?;
-    }
-    Ok(())
-}
-
-pub(super) fn expand_delete(d: &mut BoundDelete, expansions: &Expansions) -> Result<()> {
-    walk_delete(d, 0, &mut |e, depth| replace(expansions, e, depth))
+    m.returning.iter_mut().try_for_each(|t| walk_expr(&mut t.expr, 0, &mut put))
 }
 
 /// Put the expansion of the column that `e`, `depth` levels down, refers to in its place.

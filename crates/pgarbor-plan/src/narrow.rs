@@ -27,7 +27,7 @@ use crate::setrefs::{ensure_out, for_each_expr_mut, Scope};
 
 /// Note at every join and table scan of the FROM and WHERE part `plan` of a query which columns are read above it, for the
 /// width of its rows (PG `attr_needed`). `above` are those read outside of WHERE and ON.
-pub(crate) fn note_above(plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
+pub(crate) fn note_above(st: &PlannerState, plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
     above.sort_unstable();
     above.dedup();
     let columns = |quals: &[BoundExpr]| {
@@ -40,15 +40,17 @@ pub(crate) fn note_above(plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
             let mut below = above.clone();
             j.above = Some(above);
             below.extend(columns(&j.quals));
-            note_above(&mut j.left, below.clone());
-            note_above(&mut j.right, below);
+            below.extend(crate::placeholder::sources(st, plan.level, &below));
+            note_above(st, &mut j.left, below.clone());
+            note_above(st, &mut j.right, below);
         }
         LogicalNode::Filter(f) => {
             above.extend(columns(&f.quals));
-            note_above(&mut f.input, above);
+            note_above(st, &mut f.input, above);
         }
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
+            above.extend(crate::placeholder::sources(st, plan.level, &above));
             if let Some(reads) = &mut scan.reads {
                 reads.above = above.into_iter().filter(|c| c.0 == rt).map(|c| c.1).collect();
             }

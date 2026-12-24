@@ -149,12 +149,13 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     let sel = with_forms.as_ref().unwrap_or(sel);
     let listed = crate::values_any::convert_select(st, sel)?;
     let sel = listed.as_ref().unwrap_or(sel);
-    let (without, pulled) = match semijoin::pull_up(st.ctx.env, sel)? {
+    let (without, pulled) = match semijoin::pull_up(st, sel)? {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
     };
+    let joined_more = without.is_some();
     let sel = without.as_ref().unwrap_or(sel);
-    if !pulled.is_empty() {
+    if joined_more {
         let level = st.current_level() as usize;
         if let Some(names) = st.range_names.get_mut(level) {
             *names = range_names(&sel.range_table);
@@ -167,6 +168,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         false => None,
     };
     let sel = single.as_ref().unwrap_or(sel);
+    crate::placeholder::register(st, &sel.range_table)?;
     let extras = if pulled.is_empty() {
         select_extras(sel)?
     } else {
@@ -189,7 +191,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
             note_columns_only_tested(st, &mut plan, sel)?;
         }
     } else {
-        pushdown::reduce_outer_joins(&mut plan, &mut Vec::new());
+        pushdown::reduce_outer_joins(st, &mut plan, &mut Vec::new());
+        plan = crate::one_row::drop_one_rows(st, plan)?;
     }
     row_marks::check_outer_joins(&plan, &q.locking)?;
     plan = join_pulled(st, plan, sel, &pulled, &extras)?;
@@ -207,6 +210,8 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     if grouped || !sel.windows.is_empty() {
         // Aggregate and window calls are collected from the target list and matched structurally
         // against the final projection, so both must see the same (simplified) expressions.
+        let with_keys = agg::read_fixed_keys(st, sel)?;
+        let sel = with_keys.as_ref().unwrap_or(sel);
         let mut simplified = simplify_select_exprs(st, sel)?;
         let lifted = if sel.has_aggs { agg::lift_outer_aggregates(st, &mut simplified)? } else { Vec::new() };
         if grouped {
@@ -238,18 +243,24 @@ pub(crate) fn join_pulled(
         let mut right = build_from_clause(st, &BoundSelect { from: p.from.clone(), ..sel.clone() }, extras)?;
         add_table_identity(&mut right, &extras.identity, false);
         let quals = simplify::simplify_quals(st, p.quals.clone())?;
-        let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
-            let rels = pushdown::expr_relids(q);
-            !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
-        });
-        if !own.is_empty() {
-            right = pushdown::push_down_quals(st, right, own)?;
-        }
+        let joining;
+        (right, joining) = with_own_quals(st, right, quals)?;
         right = join_pulled(st, right, sel, &p.below, extras)?;
         let join_type = if p.anti { JoinType::Anti } else { JoinType::Semi };
-        plan = make_join(st, plan, right, join_type, joining, false);
+        let lateral = p.from.iter().any(|item| item_is_lateral(&sel.range_table, item));
+        plan = make_join(st, plan, right, join_type, joining, lateral);
     }
     Ok(plan)
+}
+
+/// `right`, the input of a semijoin with the conditions `quals`, with those that are about its rows alone, and the others.
+fn with_own_quals(st: &mut PlannerState, right: LogicalPlan, quals: Vec<BoundExpr>) -> Result<(LogicalPlan, Vec<BoundExpr>)> {
+    let (own, joining): (Vec<BoundExpr>, Vec<BoundExpr>) = quals.into_iter().partition(|q| {
+        let rels = pushdown::expr_relids(q);
+        !rels.is_empty() && rels.iter().all(|r| right.rels.contains(r))
+    });
+    let right = if own.is_empty() { right } else { pushdown::push_down_quals(st, right, own)? };
+    Ok((right, joining))
 }
 
 /// What `sel` reads of its range entries. Sublinks and LATERAL items see the same rows as the level itself, so their
@@ -261,6 +272,12 @@ fn select_extras(sel: &BoundSelect) -> Result<ScanExtras> {
     }
     let mut sel = sel.clone();
     let mut conditions: Vec<BoundExpr> = sel.where_.take().into_iter().collect();
+    // What the columns of merged sub-queries stand for is read where these are computed.
+    for entry in &mut sel.range_table {
+        if let RangeKind::Computed { exprs, .. } = &mut entry.kind {
+            conditions.extend(std::mem::take(exprs).into_iter().map(|(_, e)| e));
+        }
+    }
     for item in &mut sel.from {
         take_join_conditions(item, &mut conditions);
     }
@@ -480,6 +497,16 @@ pub(crate) fn add_table_identity(plan: &mut LogicalPlan, refs: &[(u32, i16)], nu
     }
 }
 
+/// The scan under the projection that [`add_table_identity`] puts on a row source without an identity: for the join search
+/// the two are one range entry.
+pub(crate) fn marked_scan(plan: &LogicalPlan) -> Option<&LogicalScan> {
+    let LogicalNode::Project(p) = &plan.node else { return None };
+    let LogicalNode::Scan(scan) = &p.input.node else { return None };
+    let marks = plan.vars.last().is_some_and(|v| matches!(&v.kind, ExprKind::Column(c) if c.rt_index == scan.rt_index && c.attnum == -6));
+    let table = matches!(scan.source, ScanSource::Table { .. } | ScanSource::Sample { .. });
+    (marks && !table && plan.vars.len() == p.input.vars.len() + 1).then_some(scan)
+}
+
 /// Project a non-null constant under the identity column of range entry `rt`.
 fn add_presence_marker(plan: &mut LogicalPlan, rt: u32) {
     let input = plan.clone();
@@ -656,6 +683,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let (source, _columns) = cte::plan_cte_reference(st, &entry.kind)?;
             source
         }
+        RangeKind::Computed { .. } => ScanSource::OneRow,
         RangeKind::Transition { name, table } => ScanSource::Transition { name: name.clone(), table: table.clone() },
     };
     // Row-id slots are only meaningful for base tables (UPDATE/DELETE targets, FOR UPDATE).
@@ -780,7 +808,9 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
     match item {
         FromItem::Range(rt_index) => {
             let scan = build_range_scan(st, entries, *rt_index, extras)?;
-            scan_to_plan(st, entries, scan)
+            let mut plan = scan_to_plan(st, entries, scan)?;
+            crate::placeholder::add_to(entries, &mut plan);
+            Ok(plan)
         }
         FromItem::Join(join_item) => {
             let left = build_from_item(st, entries, &join_item.left, extras)?;
@@ -795,8 +825,13 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 JoinKind::Left => JoinType::Left,
                 JoinKind::Right => JoinType::Right,
                 JoinKind::Full => JoinType::Full,
+                JoinKind::Semi => JoinType::Semi,
+                JoinKind::Anti => JoinType::Anti,
             };
-            Ok(make_join(st, left, right, join_type, quals, lateral))
+            let (right, quals) = if matches!(join_type, JoinType::Semi | JoinType::Anti) { with_own_quals(st, right, quals)? } else { (right, quals) };
+            let mut plan = make_join(st, left, right, join_type, quals, lateral);
+            crate::placeholder::add_to(entries, &mut plan);
+            Ok(plan)
         }
     }
 }
@@ -979,7 +1014,9 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
                 quals: Vec::new(),
                 with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
             };
-            scan_to_plan(st, &sel.range_table, scan)
+            let mut plan = scan_to_plan(st, &sel.range_table, scan)?;
+            crate::placeholder::add_to(&sel.range_table, &mut plan);
+            Ok(plan)
         }
         1 => build_from_item(st, &sel.range_table, &sel.from[0], extras),
         _ => {
@@ -987,7 +1024,8 @@ fn build_from_clause(st: &mut PlannerState, sel: &BoundSelect, extras: &ScanExtr
             for item in &sel.from {
                 items.push(build_from_item(st, &sel.range_table, item, extras)?);
             }
-            let (plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
+            let (mut plan, leftover) = join::order_join_tree(st, items, Vec::new())?;
+            crate::placeholder::add_to(&sel.range_table, &mut plan);
             if leftover.is_empty() {
                 Ok(plan)
             } else {

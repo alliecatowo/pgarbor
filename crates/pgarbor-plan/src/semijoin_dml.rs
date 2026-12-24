@@ -28,13 +28,14 @@ pub(crate) fn pull_up(
     sel.where_ = where_.cloned();
     sel.has_sublinks = true;
     let mut extras = extras.clone();
-    let Some((out, pulled)) = crate::semijoin::pull_up(st.ctx.env, &sel)? else {
+    let Some((out, pulled)) = crate::semijoin::pull_up(st, &sel)? else {
         return Ok(DmlPulled { sel, pulled: Vec::new(), extras });
     };
     let level = st.current_level() as usize;
     if let Some(names) = st.range_names.get_mut(level) {
         *names = crate::build::range_names(&out.range_table);
     }
+    crate::placeholder::register(st, &out.range_table)?;
     let (mut inner_from, mut quals) = (Vec::new(), Vec::new());
     pulled.iter().for_each(|p| p.collect(&mut inner_from, &mut quals));
     let read: Vec<&BoundExpr> = quals.iter().collect();

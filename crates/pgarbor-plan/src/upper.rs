@@ -81,6 +81,9 @@ fn rows(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
         if let Some(rel) = if looked_up { None } else { crate::joins::paths(st, lp, &goal, &equal)? } {
             return Ok(rel);
         }
+        if let Some(lp) = crate::placeholder::in_projections(st, lp)? {
+            return paths(st, &lp, goal);
+        }
         if let LogicalNode::Scan(scan) = &lp.node {
             match &scan.source {
                 ScanSource::Subquery(child) => return planner::subquery_paths(st, lp, scan, child, &goal, equal),

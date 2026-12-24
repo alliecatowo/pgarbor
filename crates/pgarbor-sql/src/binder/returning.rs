@@ -161,12 +161,8 @@ fn version_reads(items: &mut [TargetEntry], rts: &[u32]) -> Result<bool> {
 
 /// `expr` when row `rt` exists, else NULL.
 pub(super) fn null_unless_row(expr: BoundExpr, rt: u32) -> BoundExpr {
-    null_unless(expr, BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID))
-}
-
-/// `expr`, or NULL where `identity` is.
-pub(super) fn null_unless(expr: BoundExpr, identity: BoundExpr) -> BoundExpr {
     let ty = expr.ty;
+    let identity = BoundExpr::column(0, rt, TABLEOID_ATTNUM, TypeId::OID);
     let missing = NullTest { arg: identity, is_null: true, row_semantics: false };
     let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
     let case = CaseExpr {

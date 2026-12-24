@@ -52,7 +52,7 @@ jobs:
   gate:
     name: build, Rust tests, corpus
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25  # runners differ: 11 to 15 minutes for the same work
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -77,14 +77,14 @@ jobs:
       - name: Rust tests
         id: test
         continue-on-error: true
-        timeout-minutes: 8
+        timeout-minutes: 12
         run: |
           set -o pipefail
           cargo nextest run --locked --workspace --no-fail-fast --retries 1 2>&1 | tee out/nextest.log
 
       - name: Recorded corpus
         id: corpus
-        timeout-minutes: 8
+        timeout-minutes: 12
         working-directory: harness
         run: |
           uv run --frozen python -m pgarbor_harness.runner.embedded --json \
