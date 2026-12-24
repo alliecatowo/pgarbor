@@ -75,7 +75,8 @@ pub fn width_for(display: &Display) -> usize {
 
 /// Write the lines of one result to stdout, through the pager when `pager` asks for it.
 pub fn emit_text(ctx: &mut Ctx, text: &str, pager: PagerMode) {
-    let size = if pager == PagerMode::Off { None } else { terminal_size() };
+    // Output that `\o` redirects goes to its file or pipe, never to a pager on the terminal.
+    let size = if pager == PagerMode::Off || ctx.saved_out.is_some() { None } else { terminal_size() };
     let line_count = text.lines().count();
     let page = match (pager, size) {
         (PagerMode::Off, _) | (_, None) => false,
