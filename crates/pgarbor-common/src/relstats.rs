@@ -549,6 +549,17 @@ impl TxnStats {
         });
     }
 
+    /// Pruning of a page freed the line pointers of `removed` dead versions (PG `heap_page_prune_opt`). Not
+    /// transactional.
+    pub fn pruned(&self, rel: Oid, removed: usize) {
+        if removed == 0 || !self.counting() {
+            return;
+        }
+        if let Some(s) = lock(&self.store.data).relations.get_mut(&(self.scope, rel)) {
+            s.dead_tuples = (s.dead_tuples - i64::try_from(removed).unwrap_or(i64::MAX)).max(0);
+        }
+    }
+
     /// VACUUM of a relation that now holds `live` rows. Not transactional.
     pub fn vacuumed(&self, rel: Oid, live: i64, dead: i64, elapsed_us: i64) {
         self.maintained(rel, Maintenance::Vacuum { live, dead, elapsed_us });
