@@ -939,7 +939,11 @@ impl<'a> Builder<'a> {
         let mut members = Vec::new();
         if let NodeKind::ModifyTable(m) = &node.kind {
             let verb = label.split(' ').next().unwrap_or_default();
-            for table in m.target.members.iter().map(|m| &m.table) {
+            // PG leaves the result relations of subplans pruned when the plan starts out too.
+            let (mut scanned, mut removed) = (Vec::new(), false);
+            scans_below(node, &mut scanned, &mut removed);
+            let shown = m.target.members.iter().map(|m| &m.table).filter(|t| !removed || scanned.contains(&t.oid));
+            for table in shown {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
             }
         }
@@ -1777,6 +1781,15 @@ fn yaml_scalar(v: &Val) -> String {
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
+
+/// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
+fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
+    tables.extend(crate::explain_names::scanned_table(node).map(|(table, _)| table.oid));
+    *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
+    for child in node.children() {
+        scans_below(child, tables, removed);
+    }
+}
 
 #[cfg(test)]
 mod tests {
