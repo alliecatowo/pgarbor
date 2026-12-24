@@ -245,7 +245,9 @@ impl CatalogCall {
         }
         let state_type = TypeId::of(state_oid);
         for ty in std::iter::once(&state_type).chain(arg_types).chain(std::iter::once(&result_type)) {
-            if registry::type_info(env, ty.oid)?.typtype == b'p' {
+            // `_record` is pseudo-typed in the catalog but is an ordinary array (it has an element type).
+            let info = registry::type_info(env, ty.oid)?;
+            if info.typtype == b'p' && info.elem == 0 {
                 return Err(PgError::unimplemented("EXE-19", "pseudo-types in user-defined aggregates"));
             }
         }
