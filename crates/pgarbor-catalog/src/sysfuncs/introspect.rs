@@ -348,7 +348,7 @@ fn filenode_relation(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
 /// The tablespace that holds the relation or index `oid`.
 fn relation_tablespace(env: &CatalogEnv, oid: Oid) -> Oid {
     let snap = env.snapshot();
-    if crate::vrel::pg_class::SHARED_CATALOGS.contains(&oid) {
+    if crate::builtin::is_shared_relation(oid) {
         return GLOBAL_TABLESPACE;
     }
     let index = || snap.index(oid).or_else(|| snap.toast_indexes().find(|i| i.oid == oid)).map(|i| i.tablespace);
