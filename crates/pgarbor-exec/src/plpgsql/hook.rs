@@ -1,6 +1,7 @@
 //! Variables in SQL text (PG `plpgsql_pre/post_column_ref` + `plpgsql_param_ref`) and the evaluation
 //! of expressions and statements through [`crate::spi`] with PG's error decoration
 //! (`_SPI_error_callback`, `exec_eval_expr`).
+use pgarbor_types::TypeEnv;
 use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
@@ -61,7 +62,7 @@ pub struct KeptStatement {
 pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
 
 /// Session (backend pid), function, trigger (else 0) and input types.
-type KeptKey = (i32, Oid, Oid, Vec<TypeId>);
+type KeptKey = (i32, Oid, Oid, Vec<TypeId>, Oid);
 
 thread_local! {
     static KEPT: RefCell<HashMap<KeptKey, Rc<KeptStatements>>> = RefCell::new(HashMap::new());
@@ -90,6 +91,8 @@ pub struct VarHook {
     /// Every name the binder asked about and the type it got (`None` = not a variable).
     lookups: RefCell<Vec<Lookup>>,
     conflict: PlConflict,
+    /// Collation of the function call, or 0.
+    collation: Oid,
     tables: Rc<TransitionTables>,
 }
 
@@ -108,7 +111,7 @@ impl VarHook {
         let refs = self.refs.borrow();
         let extra = self.extra.borrow();
         let params: Vec<_> =
-            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].value.clone()))).collect();
+            self.used_params.borrow().iter().map(|&i| ((VarRef::Var(i), None), (vars[i].ty, vars[i].outer_value()))).collect();
         let mut found: Vec<_> = refs.iter().zip(extra.iter()).chain(params.iter().map(|(r, v)| (r, v))).collect();
         // The binder does not resolve references in text order.
         found.sort_by_key(|((r, pos), _)| match r {
@@ -177,9 +180,13 @@ impl VarHook {
             match &r {
                 VarRef::Var(i) => {
                     let v = &vars[*i];
-                    (v.value.clone(), v.ty)
+                    (v.outer_value(), v.ty)
                 }
-                VarRef::Field(i, f) => field_of(&vars[*i], f)?,
+                // A field that kept its literal unknown (`r := row('a')`) is read as text.
+                VarRef::Field(i, f) => match field_of(&vars[*i], f)? {
+                    (value, ty) if ty.oid == pgarbor_types::oids::UNKNOWN => (value, TypeId::TEXT),
+                    other => other,
+                },
             }
         };
         // Every use of one variable in a statement is the same `$n` (PG `replace_nonsql_param` maps a datum
@@ -214,6 +221,25 @@ impl PlVarHook for VarHook {
     }
     fn conflict(&self) -> PlConflict {
         self.conflict
+    }
+    fn call_collation(&self) -> Oid {
+        self.collation
+    }
+    fn param_collation(&self, number: u32, env: &dyn TypeEnv) -> Option<Oid> {
+        let slot = number.checked_sub(1)?;
+        let variable = match self.param_slots.get(slot as usize) {
+            Some(&i) => i,
+            None => match self.refs.borrow().get((slot - self.base) as usize)? {
+                (VarRef::Var(i), _) => *i,
+                // A field of a variable of a composite type (a rowtype, NEW, OLD) has its column's collation.
+                (VarRef::Field(i, field), _) => {
+                    let vars = self.vars.borrow();
+                    let fields = env.composite_fields(vars.get(*i)?.ty.oid)?;
+                    return fields.iter().find(|f| !f.dropped && f.name == *field).map(|f| f.collation).filter(|c| *c != 0);
+                }
+            },
+        };
+        self.vars.borrow().get(variable).map(|v| v.collation).filter(|c| *c != 0)
     }
 }
 
@@ -277,6 +303,7 @@ impl Interp {
             used_params: RefCell::new(Vec::new()),
             lookups: RefCell::new(Vec::new()),
             conflict,
+            collation: self.collation,
             tables: Rc::clone(&self.transition_tables),
         })
     }
@@ -288,7 +315,7 @@ impl Interp {
         let mut v = Vec::with_capacity(self.param_slots.len());
         for &i in &self.param_slots {
             t.push(vars[i].ty);
-            v.push(vars[i].value.clone());
+            v.push(vars[i].outer_value());
         }
         (t, v)
     }
@@ -307,7 +334,12 @@ impl Interp {
         if read_only {
             return Ok(());
         }
-        Err(not_read_only(&stmt.tag()))
+        // PG names the statement as CreateCommandName does: a locking SELECT is "SELECT FOR UPDATE" and so on.
+        let command = match stmt {
+            BoundStatement::Query(q) => pgarbor_plan::cte::read_only_violation(q).map_or_else(|| stmt.tag(), String::from),
+            _ => stmt.tag(),
+        };
+        Err(not_read_only(&command))
     }
 
     /// Ask the execution that follows only to open its query when that is the one of a cursor or a loop, and note
@@ -318,6 +350,12 @@ impl Interp {
             cx.stmt.cursor_source = None;
             cx.stmt.for_cursor = true;
         }
+    }
+
+    /// Whether `stmt` is an EXPLAIN opened for a cursor or a loop. PG plans what it explains when the portal
+    /// runs, outside SPI, so its errors carry no `SQL statement` line.
+    fn opens_explain(&self, stmt: &BoundStatement) -> bool {
+        self.opening_cursor && matches!(stmt, BoundStatement::Explain(_))
     }
 
     /// Bind one statement of the body, or reuse its earlier binding while that still holds: PG keeps
@@ -424,7 +462,7 @@ impl Interp {
                 return Rc::default();
             }
             // As in PostgreSQL's function cache, each trigger and each set of input types has its own.
-            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0);
+            let key = (cx.se.services.backend_pid(), self.fn_oid, self.trigger_oid, self.param_values().0, self.collation);
             KEPT.with(|k| Rc::clone(k.borrow_mut().entry(key).or_default()))
         }))
     }
@@ -509,7 +547,7 @@ impl Interp {
             types.push(TypeId::UNKNOWN);
         }
         let mut values = pvalues;
-        values.resize(types.len(), Datum::Null);
+        spi::pad_params(&bound.statement, &mut values, types.len());
         for (t, v) in hook.extra.borrow().iter() {
             types.push(*t);
             values.push(v.clone());
@@ -517,12 +555,53 @@ impl Interp {
         // PG plans a statement that is not a simple expression with the variables' current values as constants
         // (custom plan), so a strict operator on a NULL variable leaves its other side unevaluated.
         let folded = (!simple).then_some(values.as_slice());
-        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| decorate(e, true))?;
+        let explain = self.opens_explain(&bound.statement);
+        let labelled = |e: PgError, add: bool| if explain && e.position.is_none() { e } else { decorate(e, add) };
+        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| labelled(e, true))?;
         self.announce_opening(cx, plan.as_ref());
         let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
         cx.stmt.for_cursor = false;
-        let r = r.map_err(|e| decorate(e, false || !simple))?;
+        let r = r.map_err(|e| labelled(e, false || !simple))?;
         Ok((r, simple))
+    }
+
+    /// Evaluate a select list of PL/pgSQL expressions in one query (`SELECT <list>`, PG `read_cursor_args`):
+    /// one value and type per column, in order. Errors name the whole list as the expression.
+    pub fn eval_select_list(&mut self, cx: &mut ExecContext, e: &PlSql) -> Result<Vec<(Datum, TypeId)>> {
+        let text = format!("SELECT {}", e.text);
+        let label = format!("PL/pgSQL expression \"{}\"", e.text);
+        let qt = e.text.clone();
+        let decorate_label = label.clone();
+        let decorate = move |mut err: PgError, add: bool| -> PgError {
+            if let Some(p) = err.position.take() {
+                err.internal_position = Some(p.saturating_sub(7).max(1));
+                err.internal_query = Some(qt.clone());
+                return err;
+            }
+            if add {
+                err.with_context_line(decorate_label.clone())
+            } else {
+                err
+            }
+        };
+        let mark = cx.se.notices.borrow().len();
+        let (r, simple) = self.run_bound_text(cx, &text, e.offset, &decorate, &|stmt| {
+            if !matches!(stmt, BoundStatement::Query(_)) {
+                return Err(PgError::new(SqlState::SYNTAX_ERROR, "query is not a SELECT"));
+            }
+            Ok(())
+        })?;
+        if !simple {
+            annotate_notices(cx, mark, &label);
+        }
+        match r.rows.len() {
+            0 => Ok(r.columns.iter().map(|c| (Datum::Null, c.type_id)).collect()),
+            1 => {
+                let row = r.rows.into_iter().next().unwrap_or_default();
+                Ok(row.into_iter().zip(r.columns.iter().map(|c| c.type_id)).collect())
+            }
+            _ => Err(PgError::new(SqlState::CARDINALITY_VIOLATION, "query returned more than one row").with_context_line(format!("query: {}", e.text))),
+        }
     }
 
     /// Evaluate a PL/pgSQL expression (`SELECT <expr>`): one column, at most one row (NULL when none).
@@ -728,25 +807,45 @@ impl Interp {
                 let dynhook = Rc::new(DynamicHook(Rc::clone(&interp.transition_tables), types.len() as u32, RefCell::default())) as Rc<dyn PlVarHook>;
                 let mut bound = spi::bind(cx, raw, &types, Some(dynhook)).map_err(decorate)?;
                 // Utility DDL is analysed without parameters: `$1` in a DEFAULT or CHECK is 42P02.
+                // Neither are the arguments of EXECUTE.
                 if !types.is_empty()
                     && matches!(
                         bound.statement,
-                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_)
+                        BoundStatement::CreateTable(_) | BoundStatement::AlterTable(_) | BoundStatement::CreateIndex(_) | BoundStatement::CreateView(_) | BoundStatement::Execute(_)
                     )
                 {
                     bound = spi::bind(cx, raw, &[], Some(Rc::new(NoParams))).map_err(decorate)?;
                 }
                 // PL/pgSQL's refusal, not the statement's error: no `SQL statement` line.
+                if matches!(bound.statement, BoundStatement::Execute(_)) {
+                    interp.check_read_only(&bound.statement).map_err(decorate)?;
+                    let Some(prepared) = crate::execute_prepared::resolve(cx, &bound.statement).map_err(decorate)? else {
+                        return Err(PgError::internal("EXECUTE without a prepared statement"));
+                    };
+                    if opening && !crate::plpgsql::stmt::stmt_returns_rows(&prepared.statement) {
+                        let message = "cannot open EXECUTE query as cursor";
+                        return Err(PgError::new(SqlState(*b"42P11"), message));
+                    }
+                    // What it runs is what has to return rows.
+                    check(&prepared.statement)?;
+                    let plan = prepared.plan(cx).map_err(decorate)?;
+                    interp.announce_opening(cx, plan.as_ref());
+                    let r = prepared.run(cx, plan.as_ref());
+                    cx.stmt.for_cursor = false;
+                    return r.map_err(decorate);
+                }
                 check(&bound.statement)?;
                 interp.check_read_only(&bound.statement).map_err(decorate)?;
+                let explain = interp.opens_explain(&bound.statement);
+                let labelled = |e: PgError| if explain && e.position.is_none() { e } else { decorate(e) };
                 let ptypes = spi::merged_types(&types, &bound.param_types);
                 let mut vals = values.clone();
-                vals.resize(ptypes.len().max(vals.len()), Datum::Null);
-                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(decorate)?;
+                spi::pad_params(&bound.statement, &mut vals, ptypes.len());
+                let plan = spi::plan(cx, &bound.statement, &ptypes).map_err(labelled)?;
                 interp.announce_opening(cx, plan.as_ref());
                 let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &ptypes, &vals);
                 cx.stmt.for_cursor = false;
-                r.map_err(decorate)
+                r.map_err(labelled)
             };
             if read_only { run(cx) } else { spi::in_own_snapshot(cx, run) }
         });

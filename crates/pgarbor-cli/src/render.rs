@@ -32,7 +32,7 @@ use crate::cli::FormatArg;
 use crate::ctx::{CliError, Ctx};
 use crate::reports::{ErrorJson, ExecColumnJson, ExecRowsJson, ExecStatementJson};
 use crate::display::{self, Display};
-use crate::table::{self, Expanded, Table};
+use crate::table::{self, Expanded, Format, Table};
 use std::io::Write;
 
 use unicode_width::UnicodeWidthChar;
@@ -44,7 +44,7 @@ pub fn rows_to_table(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datu
         if row.len() != columns.len() { return Err(CliError::internal("row column count does not match result description")); }
         let mut rendered = Vec::with_capacity(row.len());
         for (col, value) in columns.iter().zip(row) {
-            let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+            let encoded = session.encode_value(col.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
             rendered.push(encoded.map(|v| String::from_utf8_lossy(&v).into_owned()));
         }
         table.rows.push(rendered);
@@ -64,7 +64,6 @@ pub fn rows_to_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum
     Ok(objects)
 }
 
-/// Print one statement's result and notices (module docs), plain output.
 pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg) -> Result<(), CliError> {
     print_result_with(ctx, session, out, fmt, &Display::plain())
 }
@@ -72,18 +71,23 @@ pub fn print_result(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt
 /// [`print_result`] with the terminal display options of `display` (`\pset`, `\x`, `\a`, pager).
 pub fn print_result_with(ctx: &mut Ctx, session: &Session, out: &StatementOutput, fmt: FormatArg, display: &Display) -> Result<(), CliError> {
     ctx.progress_clear();
-    for notice in &out.notices {
+    print_notices(ctx, &out.notices);
+    for result in out.earlier.iter().chain([&out.result]) {
+        let text = result_text(session, result, fmt, display)?;
+        display::emit_text(ctx, &text, display.pager);
+    }
+    let _ = ctx.err.flush();
+    Ok(())
+}
+
+/// Writes notices to the error stream, as the server sent them.
+pub fn print_notices(ctx: &mut Ctx, notices: &[PgError]) {
+    for notice in notices {
         let severity = severity_label(ctx, notice.severity.as_str());
         let _ = writeln!(ctx.err, "{}{severity}:  {}", ctx.at, notice.message);
         if let Some(detail) = &notice.detail { let _ = writeln!(ctx.err, "DETAIL:  {detail}"); }
         if let Some(hint) = &notice.hint { let _ = writeln!(ctx.err, "{}:  {hint}", hint_label(ctx)); }
     }
-    for result in out.earlier.iter().chain([&out.result]) {
-        let lines = result_lines(session, result, fmt, display)?;
-        display::emit(ctx, &lines, display.pager);
-    }
-    let _ = ctx.err.flush();
-    Ok(())
 }
 
 /// The severity word of a message, colored on a color terminal: `ERROR` (and the worse ones) and
@@ -102,28 +106,40 @@ fn hint_label(ctx: &Ctx) -> String {
 }
 
 /// The stdout lines of one result (empty for `Empty`).
-fn result_lines(session: &Session, result: &StatementResult, fmt: FormatArg, display: &Display) -> Result<Vec<String>, CliError> {
+/// The text of one result as it is written: psql's bytes, so a table's own separators and
+/// blank lines are kept exactly (a zero record separator ends the text without a newline).
+fn result_text(session: &Session, result: &StatementResult, fmt: FormatArg, display: &Display) -> Result<String, CliError> {
     match result {
-        StatementResult::Empty => Ok(Vec::new()),
-        StatementResult::Command { tag } => Ok(vec![tag.clone()]),
-        StatementResult::Rows { columns, rows, .. } => match fmt {
+        StatementResult::Empty => Ok(String::new()),
+        StatementResult::Command { tag } => Ok(format!("{tag}\n")),
+        StatementResult::Rows { columns, rows, tag } => match fmt {
             FormatArg::Table => {
                 let t = rows_to_table(session, columns, rows)?;
-                let width = if display.style.expanded == Expanded::Auto || display.style.wrapped { display::width_for(display) } else { 0 };
-                Ok(table::render(&t, &display.style, width)?.split_terminator('\n').map(str::to_string).collect())
+                let width = if display.style.expanded == Expanded::Auto || display.style.format == crate::table::Format::Wrapped { display::width_for(display) } else { 0 };
+                Ok(with_dml_tag(table::render(&t, &display.style, width)?, tag))
             }
             FormatArg::Csv => {
                 let t = rows_to_table(session, columns, rows)?;
-                let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
-                Ok(text.split_terminator('\n').map(str::to_string).collect())
+                let text = if display.style.format == Format::Csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
+                Ok(with_dml_tag(text, tag))
             }
             FormatArg::Json => {
                 let objects = rows_to_json(session, columns, rows)?;
                 let value = serde_json::to_string(&objects).map_err(|e| CliError::internal(format!("json serialization failed: {e}")))?;
-                Ok(vec![value])
+                Ok(format!("{value}\n"))
             }
         },
     }
+}
+
+/// psql prints the command tag after the rows of an INSERT, UPDATE, DELETE or MERGE that has
+/// RETURNING (`INSERT 0 1`); the tag of a SELECT is not printed.
+fn with_dml_tag(mut text: String, tag: &str) -> String {
+    if ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|word| tag.starts_with(word)) {
+        text.push_str(tag);
+        text.push('\n');
+    }
+    text
 }
 
 /// Print an error for statement text `sql` (module docs).
@@ -273,7 +289,7 @@ fn rows_json(session: &Session, columns: &[ColumnInfo], rows: &[Vec<Datum>]) -> 
 /// One datum as JSON (module docs). `type_oid` is the column's type oid.
 pub fn datum_to_json(session: &Session, col: &ColumnInfo, value: &Datum) -> Result<serde_json::Value, CliError> {
     if matches!(value, Datum::Null) { return Ok(serde_json::Value::Null); }
-    let encoded = session.encode_value(TypeId { oid: col.type_oid, typmod: col.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+    let encoded = session.encode_value(col.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
     let text = String::from_utf8_lossy(encoded.as_deref().unwrap_or_default()).into_owned();
     Ok(json_for_text(col.type_oid, &text))
 }

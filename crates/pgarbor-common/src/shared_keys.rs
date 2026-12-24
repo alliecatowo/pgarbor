@@ -15,6 +15,7 @@ pub const SHARED_CLASSES: [Oid; 7] = [1213, 1260, 1261, 1262, 6000, 6100, 6243];
 /// parameter privileges, subscription. Sorted.
 pub const SHARED_KINDS: [u8; 6] = [b'T', b'a', b'd', b'm', b'p', b'u'];
 pub const DESCRIPTION_KIND: u8 = b'D';
+pub const SECLABEL_KIND: u8 = b'L';
 
 pub fn shared_version_key() -> Vec<u8> {
     let mut k = SpaceId::BRANCH_META.prefix().to_vec();
@@ -26,7 +27,7 @@ pub fn shared_version_key() -> Vec<u8> {
 pub fn is_shared_key(key: &[u8]) -> bool {
     if let Some(rest) = key.strip_prefix(&SpaceId::CATALOG.prefix()) {
         return match rest.split_first() {
-            Some((&DESCRIPTION_KIND, d)) => d
+            Some((&DESCRIPTION_KIND | &SECLABEL_KIND, d)) => d
                 .get(..4)
                 .and_then(|b| b.try_into().ok())
                 .is_some_and(|b| SHARED_CLASSES.contains(&u32::from_be_bytes(b))),

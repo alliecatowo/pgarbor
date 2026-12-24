@@ -173,6 +173,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     let on = |name: &str| g.get(name).map(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1")).unwrap_or(true);
     let standard = PlanOptions::default();
     PlanOptions {
+        parallel: pgarbor_plan::parallel::ParallelOptions::from_settings(|name| g.get(name)),
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
         enable_self_join_elimination: on("enable_self_join_elimination"),
@@ -184,8 +185,15 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_nestloop: on("enable_nestloop"),
         enable_hashagg: on("enable_hashagg"),
         enable_sort: on("enable_sort"),
+        enable_incremental_sort: on("enable_incremental_sort"),
+        enable_presorted_aggregate: on("enable_presorted_aggregate"),
+        enable_group_by_reordering: on("enable_group_by_reordering"),
+        enable_distinct_reordering: on("enable_distinct_reordering"),
         enable_material: on("enable_material"),
         enable_memoize: on("enable_memoize"),
+        from_collapse_limit: g.get("from_collapse_limit").and_then(|v| v.parse().ok()).unwrap_or(standard.from_collapse_limit),
+        join_collapse_limit: g.get("join_collapse_limit").and_then(|v| v.parse().ok()).unwrap_or(standard.join_collapse_limit),
+        geqo_threshold: if on("geqo") { g.get("geqo_threshold").and_then(|v| v.parse().ok()).unwrap_or(standard.geqo_threshold) } else { usize::MAX },
         enable_partition_pruning: on("enable_partition_pruning"),
         enable_partitionwise_join: on("enable_partitionwise_join"),
         enable_partitionwise_aggregate: on("enable_partitionwise_aggregate"),
@@ -265,21 +273,28 @@ pub(crate) fn in_own_snapshot<T>(
         if let (Some(e), None) = (retry.take(), &outer) {
             return Err(e);
         }
-        let caller = match outer.is_some().then(|| follow_catalog(cx)).transpose() {
+        let behind = std::mem::take(&mut cx.stmt.catalog_behind);
+        let caller = match (outer.is_some() || behind).then(|| follow_catalog(cx)).transpose() {
             Ok(caller) => caller.flatten(),
             Err(e) => {
-                outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+                cx.stmt.catalog_behind = behind;
+                outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o))?;
                 return Err(e);
             }
         };
-        let writes = cx.txn.writes_so_far();
         // Run again here, the statement is handed the sequence values and locks it took the first time.
-        let attempted = crate::restart::attempt(cx, |cx| cx.txn.writes_so_far() == writes, &mut statement);
+        // Where rows have left the query around it, only this statement can be run again.
+        let left = cx.txn.set_output_left(false);
+        let writes = cx.txn.writes_so_far();
+        let attempted = crate::restart::attempt(cx, |cx| left || cx.txn.writes_so_far() == writes, &mut statement);
+        cx.txn.set_output_left(left);
         let (out, again) = match attempted {
             Ok(attempted) => attempted,
             Err(e) => (Err(e), false),
         };
-        outer.into_iter().for_each(|o| cx.txn.pop_statement_snapshot(o));
+        cx.stmt.catalog_behind = behind;
+        let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
+        let out = out.and_then(|value| popped.map(|()| value));
         // What the statement itself did to the catalog stays.
         if let Some((env, followed)) = caller
             && cx.se.env.snapshot().ptr_eq(&followed)
@@ -329,6 +344,10 @@ pub fn execute_bound(
     use BoundStatement as S;
     if !matches!(stmt, S::Set(_) | S::SetRole { .. } | S::Show(_) | S::Transaction(_)) {
         cx.stmt.snapshot_unused = false;
+    }
+    if let Some(prepared) = crate::execute_prepared::resolve(cx, stmt)? {
+        let plan = prepared.plan(cx)?;
+        return prepared.run(cx, plan.as_ref());
     }
     if let Some(r) = session_statement(cx, stmt)? {
         return Ok(r);
@@ -457,6 +476,14 @@ pub fn merged_types(declared: &[TypeId], bound: &[TypeId]) -> Vec<TypeId> {
     out
 }
 
+/// Give every `$n` of `stmt` up to `len` a value. EXPLAIN is left with those it was handed: only GENERIC_PLAN
+/// has parameters without a value, and a NULL in their place would be planned as that constant.
+pub fn pad_params(stmt: &BoundStatement, values: &mut Vec<Datum>, len: usize) {
+    if values.len() < len && !matches!(stmt, BoundStatement::Explain(_)) {
+        values.resize(len, Datum::Null);
+    }
+}
+
 /// Transaction-control statements are not executed here; `None` for anything else.
 pub fn is_transaction_control(stmt: &BoundStatement) -> bool {
     matches!(stmt, BoundStatement::Transaction(_))
@@ -535,6 +562,18 @@ fn reject_restricted_identity_change(cx: &ExecContext, name: &str) -> Result<()>
         SqlState::INSUFFICIENT_PRIVILEGE,
         format!("cannot set parameter \"{name}\" within {context}"),
     ))
+}
+
+/// PG `CheckRestrictedOperation`: a command that touches session state is refused in a security-restricted
+/// operation (a maintenance command or a materialized view refresh run for another owner).
+pub(crate) fn restricted_operation(cx: &ExecContext, command: &str) -> Result<()> {
+    if cx.stmt.security_restricted {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("cannot execute {command} within security-restricted operation"),
+        ));
+    }
+    Ok(())
 }
 
 /// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
@@ -646,17 +685,28 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reset_role(cx)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
+        S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),
+        S::Discard(_) => {
+            restricted_operation(cx, "DISCARD")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
+        S::Listen(_) => {
+            restricted_operation(cx, "LISTEN")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
+        S::Unlisten(_) => {
+            restricted_operation(cx, "UNLISTEN")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
         S::Reset(_)
-        | S::Show(None)
-        | S::Execute(_)
-        | S::Discard(_)
-        | S::Listen(_)
-        | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        | S::Show(None) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
         S::Deallocate(name) => {
+            restricted_operation(cx, "DEALLOCATE")?;
             cx.se.services.deallocate_statement(name.as_deref())?;
             Ok(Some(SpiResult { tag: stmt.tag(), ..SpiResult::default() }))
         }
         S::Prepare(p) => {
+            restricted_operation(cx, "PREPARE")?;
             cx.se.services.prepare_statement((**p).clone())?;
             Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))
         }
@@ -678,6 +728,12 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
             cx.se.env = cx.se.env.clone().with_row_security(on);
             cx.stmt.tables.borrow_mut().clear();
         }
+    }
+    // `session_replication_role` decides which rules fire, so a statement analyzed from here on follows it.
+    if name.eq_ignore_ascii_case("session_replication_role") {
+        let on = cx.se.guc.get("session_replication_role").as_deref() == Some("replica");
+        cx.se.env = cx.se.env.clone().with_replica_role(on);
+        cx.stmt.tables.borrow_mut().clear();
         return Ok(());
     }
     if !name.eq_ignore_ascii_case("search_path") {
@@ -692,6 +748,7 @@ pub fn refresh_search_path(cx: &mut ExecContext, name: &str) -> Result<()> {
     let env = env
         .with_session(cx.se.env.session_user(), cx.se.env.database())
         .with_row_security(cx.se.env.row_security())
+        .with_replica_role(cx.se.env.replica_role())
         .with_committed(cx.se.env.committed().cloned())
         .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
         .with_record_shapes(cx.se.env.shared_record_shapes());

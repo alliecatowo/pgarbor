@@ -112,6 +112,13 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
             tokens[at + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)))
         });
     }
+    // In a CREATE TABLE column list, `NOT` starts a column constraint and only `NULL` may follow it
+    // (gram.y `ColConstraintElem`), so bison fails on the token after `NOT`, not on `NOT` itself.
+    if let Some(at) = found.and_then(|t| tokens.iter().position(|x| std::ptr::eq(x, t))) {
+        if is_not_in_create_table_column_list(tokens, at) {
+            found = tokens[at + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)));
+        }
+    }
     if let Some(error) = found.and_then(|t| extra_numeric_modifier(t, src, tokens)) {
         return error;
     }
@@ -120,6 +127,37 @@ fn parser_problem(msg: &str, src: &SourceMap, tokens: &[TokenWithSpan]) -> PgErr
         // No token starts here: fall back to the character at the location (EOF when past the text).
         None => error_at_location(loc, src),
     }
+}
+
+/// True when `tokens[at]` is an unquoted `NOT` that sits directly inside the column list of a
+/// `CREATE [TEMP|UNLOGGED|...] TABLE name (...)` statement (paren depth 1, before any `AS`).
+fn is_not_in_create_table_column_list(tokens: &[TokenWithSpan], at: usize) -> bool {
+    let is_not = matches!(&tokens[at].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("NOT"));
+    if !is_not {
+        return false;
+    }
+    let word = |t: &Token, name: &str| matches!(t, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(name));
+    let before: Vec<&Token> = tokens[..at].iter().map(|t| &t.token).filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+    if !before.first().is_some_and(|t| word(t, "CREATE")) {
+        return false;
+    }
+    let mut k = 1;
+    while before.get(k).is_some_and(|t| ["TEMP", "TEMPORARY", "LOCAL", "GLOBAL", "UNLOGGED"].iter().any(|n| word(t, n))) {
+        k += 1;
+    }
+    if !before.get(k).is_some_and(|t| word(t, "TABLE")) {
+        return false;
+    }
+    let mut depth = 0usize;
+    for t in &before[k + 1..] {
+        match t {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && word(t, "AS") => return false,
+            _ => {}
+        }
+    }
+    depth == 1
 }
 
 /// sqlparser reads at most a precision and a scale after `numeric`. PG reads any list there and

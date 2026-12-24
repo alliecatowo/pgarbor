@@ -90,7 +90,7 @@ use super::literal;
 use crate::diag;
 use crate::ir::{
     ArrayExpr, BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CoercionForm, DistinctFrom,
-    ExprKind, NullTest, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
+    ExprKind, FuncCallExpr, NullTest, OpExpr, OpRef, RowCompare, RowCompareKind, ScalarArrayOp,
 };
 
 /// PG operator name for a binary operator that is a plain `make_op` call (`None` for the forms
@@ -352,6 +352,32 @@ pub fn make_op(
     } else {
         resolved.result
     };
+    let retset = match catalog_data::builtin_proc(op.proc) {
+        Some(p) => p.retset,
+        None => b.env.snapshot().function(op.proc).is_some_and(|f| f.retset),
+    };
+    if retset {
+        // Only a call runs a function that returns a set, so the operator is bound as the call it stands for.
+        b.last_srf_pos = pos;
+        let call = FuncCallExpr {
+            func: op.proc,
+            name: op.name.clone(),
+            args,
+            variadic: false,
+            retset,
+            volatility: op.volatility,
+            strict: op.strict,
+            is_cast_call: false,
+            sql_extract: false,
+            sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            input_collation: 0,
+            packed_arg: false,
+            identity_next: false, written_args: None,
+        };
+        return Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), result));
+    }
     Ok(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), result))
 }
 
@@ -504,16 +530,24 @@ fn bind_plain_binary(
     ec: ExprCtx,
 ) -> Result<BoundExpr> {
     let l = bind_cmp_operand(b, left, ec)?;
+    let mut row_link = None;
     let r = match (&l, strip_nested(right)) {
         (CmpOperand::Row(fields, _), Expr::Subquery(q)) => {
             // PG `transformAExprOp`: a row constructor beside a sub-select is `ROWCOMPARE_SUBLINK`.
             let row = expr_sublink::bind_row_operand_subquery(b, q, fields.len(), op_pos, ec)?;
+            row_link = row.first().and_then(expr_sublink::selected_row_link);
             CmpOperand::Row(row.into_iter().map(|x| BoundArg::new(x, op_pos)).collect(), op_pos)
         }
         _ => bind_cmp_operand(b, right, ec)?,
     };
     let (l, r) = match (l, r) {
-        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => return row_comparison(b, name, l, r, op_pos),
+        (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => {
+            let compared = row_comparison(b, name, l, r, op_pos)?;
+            return Ok(match row_link {
+                Some(link) => expr_sublink::row_compare_link(link, compared),
+                None => compared,
+            });
+        }
         (l, r) => (l.into_arg(b)?, r.into_arg(b)?),
     };
     check_operator_collations(b, &l, &r, right)?;
@@ -722,7 +756,11 @@ fn bind_overlaps(
     for e in lhs.iter().chain(rhs.iter()) {
         args.push(bind_operand(b, e, ec)?);
     }
-    expr_func::call_function_by_name(b, "overlaps", args, op_pos, ec)
+    let mut call = expr_func::call_function_by_name(b, "overlaps", args, op_pos, ec)?;
+    if let ExprKind::FuncCall(f) = &mut call.kind {
+        f.sql_normalize = true;
+    }
+    Ok(call)
 }
 
 /// `UnaryOp` including `NOT`.
@@ -784,7 +822,11 @@ fn prefix_op(
 ) -> Result<BoundExpr> {
     let a = bind_operand(b, operand, ec)?;
     let pos = op_pos.or_else(|| b.pos(operand));
-    make_op(b, name, None, a, pos)
+    let bound = make_op(b, name, None, a, pos)?;
+    if !ec.srf_ok && matches!(&bound.kind, ExprKind::FuncCall(f) if f.retset) {
+        return Err(diag::srf_not_allowed(ec.clause, pos));
+    }
+    Ok(bound)
 }
 
 /// The lower bound of `x BETWEEN SYMMETRIC low AND high`: `parser::mark_between_symmetric` wraps it in a call of
@@ -891,13 +933,30 @@ fn bind_in_items(
         }
     }
     for item in separate {
-        parts.push(compare(b, name, x.clone(), item, pos)?);
+        let (l, r) = match (row_fields_of(&x), row_fields_of(&item)) {
+            (Some(l), Some(r)) => (CmpOperand::Row(l, pos), CmpOperand::Row(r, pos)),
+            _ => (x.clone(), item),
+        };
+        parts.push(compare(b, name, l, r, pos)?);
     }
     Ok(if negated {
         BoundExpr::and_all(parts)
     } else {
         BoundExpr::or_all(parts)
     })
+}
+
+/// The fields of a row operand as PG's `transformAExprIn` and `transformAExprDistinct` see it: both test the
+/// transformed operands for `RowExpr`. A `ROW(...)` is one, and so is a composite cast of a row constructor
+/// (`ROW(1,NULL)::ct1`, bound as a row with coerced fields). The `=` operator tests raw syntax, so it does not.
+fn row_fields_of(op: &CmpOperand) -> Option<Vec<BoundArg>> {
+    match op {
+        CmpOperand::Row(fields, _) => Some(fields.clone()),
+        CmpOperand::Scalar(arg) => match &arg.expr.kind {
+            ExprKind::Row(row) => Some(row.args.iter().map(|e| BoundArg::new(e.clone(), arg.pos)).collect()),
+            _ => None,
+        },
+    }
 }
 
 /// Does the expression use a column of the query being bound (PG `contain_vars_of_level(.., 0)`)?
@@ -1108,6 +1167,10 @@ pub fn bind_distinct_from(
     let r = bind_cmp_operand(b, right, ec)?;
     // PG locates the A_Expr at the `IS` token.
     let pos = op_pos.or_else(|| b.pos(left));
+    let (l, r) = match (row_fields_of(&l), row_fields_of(&r)) {
+        (Some(lf), Some(rf)) => (CmpOperand::Row(lf, pos), CmpOperand::Row(rf, pos)),
+        _ => (l, r),
+    };
     match (l, r) {
         (CmpOperand::Row(l, _), CmpOperand::Row(r, _)) => {
             // PG `make_row_distinct_op`: zero-length rows are not distinct.

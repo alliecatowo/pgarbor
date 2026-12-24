@@ -139,7 +139,11 @@ pub fn rule_definition(ctx_env: &crate::env::CatalogEnv, rel: &Relation, rule: &
     match rule.actions.as_slice() {
         [] => s.push_str(" NOTHING;"),
         [one] => {
-            s.push(' ');
+            // A pretty-printed action or a utility command starts on its own line, as PG's NOTIFY
+            // and `removeStringInfoSpaces` do: no space before it.
+            if !one.starts_with('\n') {
+                s.push(' ');
+            }
             s.push_str(one);
             s.push(';');
         }
@@ -182,6 +186,20 @@ impl VirtualRelation for PgRules {
                     .set("definition", Datum::Text(def));
                 out.push(b.finish()?);
             }
+        }
+        // System views' rules are not user relations; `pg_settings` has two that make it updatable.
+        for sys in crate::system_objects::SYSTEM_RULES {
+            let rel = crate::builtin::SYSTEM_RELS
+                .iter()
+                .find(|r| r.oid == sys.relation)
+                .ok_or_else(|| PgError::internal("system rule on a relation that is not a system relation"))?;
+            let schemaname = schema_name(snap, rel.namespace)?;
+            let mut b = RowBuilder::new(schema);
+            b.set("schemaname", d::name(&schemaname))
+                .set("tablename", d::name(rel.name))
+                .set("rulename", d::name(sys.name))
+                .set("definition", Datum::Text(sys.definition(false)));
+            out.push(b.finish()?);
         }
         Ok(out)
     }

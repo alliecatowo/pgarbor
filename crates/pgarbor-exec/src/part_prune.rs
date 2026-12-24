@@ -20,8 +20,8 @@ use crate::runtime::Executor;
 struct AtStart<'c, 'a>(&'c mut ExecContext<'a>);
 
 impl PruneCalls for AtStart<'_, '_> {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
-        eval::eval_standalone(self.0, e, &[])
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>> {
+        eval::eval_standalone(self.0, e, &[]).map(Some)
     }
 
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
@@ -34,8 +34,8 @@ impl PruneCalls for AtStart<'_, '_> {
 struct InScan<'e, 'r, 'c, 'a>(&'e mut Executor<'r, 'c, 'a>);
 
 impl PruneCalls for InScan<'_, '_, '_, '_> {
-    fn value(&mut self, e: &BoundExpr) -> Result<Datum> {
-        eval::eval(self.0, e, &[])
+    fn value(&mut self, e: &BoundExpr) -> Result<Option<Datum>> {
+        eval::eval(self.0, e, &[]).map(Some)
     }
 
     fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {

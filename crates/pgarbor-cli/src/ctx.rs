@@ -25,6 +25,8 @@ pub struct Ctx {
     pub err: Box<dyn Write>,
     /// The real stdout while `\o FILE` redirects `out` (shell only); restored by `\o`.
     pub saved_out: Option<Box<dyn Write>>,
+    /// The `\o |COMMAND` process whose stdin is `out` (shell only); `\o` waits for it.
+    pub pipe: Option<std::process::Child>,
     /// True when stdout is a terminal that can show decoration (`TERM` is not `dumb`). Only the
     /// extras that are off for pipes and files (hints, the first-run guide) look at it.
     pub terminal: bool,
@@ -50,11 +52,11 @@ impl Ctx {
         let color_out = enabled(when, Stream::Stdout);
         let color_err = enabled(when, Stream::Stderr);
         let progress = crate::style::ansi_terminal(Stream::Stderr) && !quiet && !json;
-        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()), color_out, color_err, progress, progress_at: None, saved_out: None, terminal, at: String::new(), failed: false }
+        Ctx { json, quiet, verbose, out: Box::new(std::io::stdout()), err: Box::new(std::io::stderr()), color_out, color_err, progress, progress_at: None, saved_out: None, pipe: None, terminal, at: String::new(), failed: false }
     }
     /// Sinks supplied by a test. Never a terminal, so extras stay off.
     pub fn with_sinks(json: bool, out: Box<dyn Write>, err: Box<dyn Write>) -> Ctx {
-        Ctx { json, quiet: false, verbose: 0, out, err, saved_out: None, terminal: false, color_out: false, color_err: false, progress: false, progress_at: None, at: String::new(), failed: false }
+        Ctx { json, quiet: false, verbose: 0, out, err, saved_out: None, pipe: None, terminal: false, color_out: false, color_err: false, progress: false, progress_at: None, at: String::new(), failed: false }
     }
     /// A suggested next command, printed on stdout only on a terminal (never with `--json` or
     /// `--quiet`). Pipes and files get nothing extra.

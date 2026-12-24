@@ -786,7 +786,7 @@ mod tests {
     fn int4_index(unique: bool, nulls_not_distinct: bool) -> IndexDesc {
         IndexDesc {
             valid: true,
-            stale: false,
+            stale: None,
             oid: 16401,
             name: "t_a_idx".to_string(),
             unique,
@@ -810,6 +810,7 @@ mod tests {
             without_overlaps: false,
             checks: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            key_options: Vec::new(),
             returned: Vec::new(),
             support: vec![None],
             options: Vec::new(),

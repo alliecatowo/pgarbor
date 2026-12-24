@@ -337,7 +337,8 @@ fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "cannot truncate only a partitioned table")
             .with_hint("Do not specify the ONLY keyword, or use TRUNCATE ONLY on the partitions directly."));
     }
-    if rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
+    // PG truncate_check_rel: `IsSystemRelation` is the catalog OID range. A user table moved into pg_catalog is not one.
+    if rel.oid < pgarbor_common::FIRST_NORMAL_OID || rel.namespace == builtin::INFORMATION_SCHEMA_NAMESPACE {
         return Err(errors::system_catalog_permission(&q.name));
     }
     Ok(oid)
@@ -374,6 +375,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
     let cascade = matches!(t.cascade, Some(CascadeOption::Cascade));
     let env = b.env;
     let mut tables: Vec<Oid> = Vec::with_capacity(t.table_names.len());
+    let mut named: Vec<Oid> = Vec::with_capacity(t.table_names.len());
     for target in &t.table_names {
         // PG's grammar takes `ONLY name` or `name [*]`, never both: the `*` is the syntax error.
         if target.only && target.has_asterisk {
@@ -381,6 +383,9 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
         }
         let q = name_of(b, &target.name)?;
         let oid = truncate_target(env, &q, target.only)?;
+        if !named.contains(&oid) {
+            named.push(oid);
+        }
         // Without ONLY the statement also truncates every inheritance and partition descendant
         // (PG `find_all_inheritors`), appended after the named table in tree order.
         let members = if target.only { vec![oid] } else { env.without_other_temp(env.snapshot().inheritance_tree(oid)) };
@@ -390,7 +395,7 @@ pub fn bind_truncate(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement>
             }
         }
     }
-    Ok(BoundStatement::Truncate(BoundTruncate { tables, restart_identity, cascade }))
+    Ok(BoundStatement::Truncate(BoundTruncate { tables, named, restart_identity, cascade }))
 }
 
 /// Result of resolving a COMMENT target: the address to comment, or a skipped object (IF EXISTS).
@@ -512,8 +517,9 @@ fn comment_column(b: &mut Binder, name: &ObjectName, if_exists: bool) -> Result<
     };
     let snap = env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| at(errors::cache_lookup_failed("relation", oid), pos))?;
-    match rel.column_by_name(column) {
-        Some(col) => Ok(Resolved::Addr(ObjectAddress::column(oid, col.attnum))),
+    // PG's attribute lookup also finds the system columns (ctid, xmin, ...) of relations that have rows.
+    match rel.column_by_name(column).map(|col| col.attnum).or_else(|| rel.system_column(column)) {
+        Some(attnum) => Ok(Resolved::Addr(ObjectAddress::column(oid, attnum))),
         None => {
             if if_exists {
                 return Ok(Resolved::Skip(errors::column_of_relation_does_not_exist_skipping(column, &rel.name)));

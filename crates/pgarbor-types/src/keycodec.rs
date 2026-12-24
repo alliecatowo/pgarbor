@@ -57,6 +57,7 @@
 use crate::anon_record;
 use crate::array::Array;
 use crate::context::TypeEnv;
+use crate::datum::Record;
 use crate::datum::{type_mismatch, Datum, TypeId};
 use crate::enum_type;
 use crate::names;
@@ -111,6 +112,33 @@ pub fn encode_key(env: &dyn TypeEnv, cols: &[KeyColumn], values: &[Datum], out: 
         encode_value(env, col, value, out)?;
     }
     Ok(())
+}
+
+/// What PostgreSQL reports when it would hash (not compare) a string of indeterminate collation: a key
+/// built only to find equal values calls this before encoding.
+pub fn refuse_indeterminate_hash(cols: &[KeyColumn], values: &[Datum]) -> Result<()> {
+    let indeterminate_string = |(col, value): (&KeyColumn, &Datum)| {
+        col.collation == crate::oids::INDETERMINATE_COLLATION && matches!(value, Datum::Text(_))
+    };
+    match cols.iter().zip(values).any(indeterminate_string) {
+        true => Err(indeterminate("hashing")),
+        false => Ok(()),
+    }
+}
+
+/// The type whose keys stand for the values of both `a` and `b`, where their `=` across the two types holds exactly
+/// when those keys are equal.
+pub fn common_hash_type(a: TypeId, b: TypeId) -> Option<TypeId> {
+    let among = |types: &[u32]| types.contains(&a.oid) && types.contains(&b.oid);
+    if among(&[oids::INT2, oids::INT4, oids::INT8]) {
+        Some(TypeId::INT8)
+    } else if among(&[oids::FLOAT4, oids::FLOAT8]) {
+        Some(TypeId::of(oids::FLOAT8))
+    } else if among(&[oids::NAME, oids::TEXT]) {
+        Some(TypeId::of(oids::TEXT))
+    } else {
+        None
+    }
 }
 
 /// Convenience: encode into a new vector.
@@ -726,8 +754,11 @@ fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u
         out.push(0x00);
         return Ok(());
     };
-    let subtype = range_info(env, r.type_oid)?.subtype;
+    let info = range_info(env, r.type_oid)?;
+    let subtype = info.subtype;
     out.push(0x01);
+    // The bounds are ordered by the collation of the range type, whatever that of the column.
+    with_collation(env, info.collation, |env| {
     match &lower.value {
         None => out.push(0x00),
         Some(v) => {
@@ -744,41 +775,22 @@ fn put_range(env: &dyn TypeEnv, r: &Range, declared_elems: bool, out: &mut Vec<u
             out.push(u8::from(upper.inclusive));
         }
     }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn put_record(
     env: &dyn TypeEnv,
     type_oid: Oid,
-    fields: &[Datum],
+    value: &Record,
     declared_elems: bool,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let defs = env
-        .composite_fields(type_oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {type_oid}")))?;
-    let live = defs.iter().filter(|f| !f.dropped).count();
-    let include_dropped = fields.len() == defs.len();
-    if !include_dropped && fields.len() != live {
-        return Err(PgError::internal(format!(
-            "record value has {} fields but composite type {} has {}",
-            fields.len(),
-            type_oid,
-            live
-        )));
-    }
-    let mut vals = fields.iter();
-    for def in defs.iter() {
-        if def.dropped && !include_dropped {
-            continue;
-        }
-        let v = vals.next().ok_or_else(|| PgError::internal("record field count mismatch"))?;
-        if def.dropped {
-            continue;
-        }
+    // An attribute the value was made without counts as NULL, as in a comparison.
+    for ((ty, collation), v) in crate::record_version::attributes_as(env, type_oid, value, |f| (f.type_id, f.collation))? {
         // Composite keys outside an anonymous record are persisted: their encoding must not change.
-        with_collation(env, def.collation, |env| {
-            encode_typed_value(env, &KeyColumn::asc(def.type_id), v, declared_elems, out)
+        with_collation(env, collation, |env| {
+            encode_typed_value(env, &KeyColumn::asc(ty), v, declared_elems, out)
         })?;
     }
     Ok(())
@@ -856,7 +868,7 @@ mod tests {
         let ty = anon_record::record_type(env(), [TypeId::of(oids::BPCHAR_ARRAY)]).unwrap();
         let key = |value: &str| {
             let array = Array::from_vec(oids::TEXT, vec![Datum::text(value)]);
-            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::Record(vec![Datum::array(array)])]).unwrap()
+            encode_key_vec(env(), &[KeyColumn::asc(ty)], &[Datum::record(vec![Datum::array(array)])]).unwrap()
         };
         assert_eq!(key("x "), key("x"));
     }
@@ -865,7 +877,7 @@ mod tests {
     fn record_of_another_width_than_its_descriptor_has_no_shape() {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
         for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1); 3]] {
-            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut Vec::new()).unwrap_err();
+            let err = encode_value(env(), &KeyColumn::asc(ty), &Datum::record(fields), &mut Vec::new()).unwrap_err();
             assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         }
     }
@@ -875,7 +887,7 @@ mod tests {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::INT4]).unwrap();
         let mut out = vec![42];
         for fields in [vec![Datum::Int4(1)], vec![Datum::Int4(1), Datum::Int8(2)]] {
-            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::Record(fields), &mut out).is_err());
+            assert!(encode_value(env(), &KeyColumn::asc(ty), &Datum::record(fields), &mut out).is_err());
             assert_eq!(out, [42]);
         }
     }
@@ -884,7 +896,7 @@ mod tests {
     fn shaped_record_needs_a_comparison_for_a_null_column_too() {
         let ty = anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::JSON)]).unwrap();
         let mut out = vec![42];
-        let value = Datum::Record(vec![Datum::Int4(1), Datum::Null]);
+        let value = Datum::record(vec![Datum::Int4(1), Datum::Null]);
         let err = encode_value(env(), &KeyColumn::asc(ty), &value, &mut out).unwrap_err();
         assert_eq!(err.sqlstate, SqlState::UNDEFINED_FUNCTION);
         assert_eq!(out, [42]);

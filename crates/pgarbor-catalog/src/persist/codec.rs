@@ -100,6 +100,7 @@ pub fn decode_object(kind: ObjKind, key: &[u8], bytes: &[u8]) -> Result<CatalogO
         ObjKind::Ext | ObjKind::Subscription => CatalogObject::Ext(decode(key, bytes)?),
         ObjKind::Stats => CatalogObject::Stats(std::sync::Arc::new(decode(key, bytes)?)),
         ObjKind::Description => return Err(PgError::internal("description rows are not objects")),
+        ObjKind::SecLabel => return Err(PgError::internal("security label rows are not objects")),
     })
 }
 
@@ -139,6 +140,21 @@ pub fn delete_description(kv: &mut dyn KvWrite, key: &DescriptionKey) -> Result<
     kv.delete(&keys::description_key(key))
 }
 
+/// Write a security label (SECURITY LABEL). Callers delete instead of writing a NULL label.
+pub fn put_seclabel_version(
+    kv: &mut dyn KvWrite,
+    key: &SecLabelKey,
+    label: &str,
+    version: Option<RowVersion>,
+) -> Result<()> {
+    kv.put(&keys::seclabel_key(key), &with_versions(encode(&label)?, version.map(ObjectVersions::created).as_ref()))
+}
+
+/// Delete a security label row.
+pub fn delete_seclabel(kv: &mut dyn KvWrite, key: &SecLabelKey) -> Result<bool> {
+    kv.delete(&keys::seclabel_key(key))
+}
+
 /// Load every persisted catalog row of the branch state visible through `kv` (one prefix scan
 /// of space 1). Rows are validated: key/value kind mismatch (value OID ≠ key OID) → XX001
 /// `catalog row key/oid mismatch for <kind> <oid>`.
@@ -165,8 +181,23 @@ pub fn load_data(kv: &dyn KvRead) -> Result<CatalogData> {
                 }
                 data.descriptions.insert(d, text);
             }
+            CatalogKey::SecLabel(l) => {
+                let label: String = decode(&k, &v)?;
+                if let (Some(versions), _) = split(&v)? {
+                    data.versions.seclabels.insert(l.clone(), versions.main());
+                }
+                data.seclabels.insert(l, label);
+            }
         }
     }
+    let indexes: Vec<(pgarbor_common::Oid, pgarbor_common::Oid)> = data.indexes.values().map(|i| (i.oid, i.table)).collect();
+    for (index, table) in indexes {
+        if let Some(own) = data.stats.remove(&index) {
+            let row = data.stats.entry(table).or_insert_with(|| std::sync::Arc::new(RelationStats::new(table)));
+            super::stats::put_index_size(std::sync::Arc::make_mut(row), index, &own);
+        }
+    }
+    data.stats_stamp = super::stats::read_stats_stamp(kv)?;
     Ok(data)
 }
 

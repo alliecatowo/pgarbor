@@ -27,13 +27,23 @@ pub struct PlanOptions {
     pub enable_mergejoin: bool,
     pub enable_nestloop: bool,
     pub enable_hashagg: bool,
+    pub enable_incremental_sort: bool,
     pub enable_sort: bool,
+    pub enable_presorted_aggregate: bool,
+    pub enable_group_by_reordering: bool,
+    pub enable_distinct_reordering: bool,
     pub enable_material: bool,
     pub enable_memoize: bool,
+    /// How long a FROM list may get by merging its parts, how long a list of explicit joins, and from how many items
+    /// on the search is not exhaustive (`geqo`, `geqo_threshold`; `usize::MAX` with `geqo` off).
+    pub from_collapse_limit: usize,
+    pub join_collapse_limit: usize,
+    pub geqo_threshold: usize,
     pub enable_partition_pruning: bool,
     pub enable_partitionwise_join: bool,
     pub enable_partitionwise_aggregate: bool,
     pub constraint_exclusion: ConstraintExclusion,
+    pub parallel: crate::parallel::ParallelOptions,
     /// Collect EXPLAIN properties (`explain::annotate_plan` runs before setrefs). Set when planning the
     /// inner statement of EXPLAIN.
     pub for_explain: bool,
@@ -88,9 +98,16 @@ impl Default for PlanOptions {
             enable_mergejoin: true,
             enable_nestloop: true,
             enable_hashagg: true,
+            enable_incremental_sort: true,
             enable_sort: true,
+            enable_presorted_aggregate: true,
+            enable_group_by_reordering: true,
+            enable_distinct_reordering: true,
             enable_material: true,
             enable_memoize: true,
+            from_collapse_limit: 8,
+            join_collapse_limit: 8,
+            geqo_threshold: 12,
             enable_partition_pruning: true,
             enable_partitionwise_join: false,
             enable_partitionwise_aggregate: false,
@@ -99,6 +116,7 @@ impl Default for PlanOptions {
             verbose: false,
             default_table_rows: 1000.0,
             cursor_fraction: 0.0,
+            parallel: Default::default(),
             cursor_scroll: false,
             work_mem: 4_194_304.0,
             hash_mem: 8_388_608.0,
@@ -164,12 +182,24 @@ pub struct CteScope {
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
+    /// FROM lists met so far (`LogicalJoin::from_list`).
+    pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
     /// CTEs planned so far (index = `cte_id`).
     pub ctes: Vec<CteDef>,
+    /// What the initplans of the query level being planned cost (`initplans::charged`).
+    pub(crate) initplan_cost: f64,
+    /// The rows of the first term of each recursive query, by `cte_id`.
+    pub(crate) recursion_seeds: std::collections::HashMap<u32, f64>,
     /// For EXPLAIN: `(level, sub-link, sub-plan)` of every conversion (`subplan::name_subplans`).
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
+    pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Set while a row comparison with a sub-select is planned: the sub-plan its fields read, once one of them
+    /// has been planned.
+    pub(crate) row_shared: Option<Option<(std::sync::Arc<pgarbor_sql::ir::BoundQuery>, pgarbor_sql::ir::SubPlanRef)>>,
+    pub(crate) planning_ahead: bool,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
     pub cte_binds: Vec<CteBind>,
@@ -185,6 +215,8 @@ pub struct PlannerState<'a> {
     pub partitioned: Vec<pgarbor_common::Oid>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// Who scans each table, for who may see its statistics.
+    pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
     pub depends_on_role: bool,
     pub dep_relations: Vec<Oid>,
@@ -193,6 +225,14 @@ pub struct PlannerState<'a> {
     /// Range table names of EVERY query level seen so far, indexed by level id (never popped):
     /// (alias, column names by attnum-1). Registered by `build::build_query` via [`PlannerState::enter_level`].
     pub range_names: Vec<Vec<(String, Vec<String>)>>,
+    /// The table behind a range entry, by `(level, rt_index)`: EXPLAIN reads the collation of its columns.
+    pub(crate) range_tables: std::collections::HashMap<(u32, u32), Oid>,
+    /// What the columns of merged sub-queries stand for, by `(level, rt_index)` ([`crate::placeholder`]).
+    pub(crate) computed: std::collections::HashMap<(u32, u32), std::rc::Rc<crate::placeholder::Computed>>,
+    /// Which `LATERAL` entries read which values of merged sub-queries that are computed at one entry: `(level, value, reader)`.
+    pub(crate) value_readers: Vec<(u32, u32, u32)>,
+    /// Some `FROM` clause has the row of a sub-query without one ([`crate::one_row`]).
+    pub(crate) has_one_rows: bool,
     /// Parent query level for resolving correlated references across derived-table boundaries.
     pub level_parents: Vec<Option<u32>>,
     /// Levels of set operations. The binder opens no scope for them: an arm's `levels_up` count skips
@@ -204,6 +244,8 @@ pub struct PlannerState<'a> {
     /// Keys of grouping sets that read no row, such as `now()` (`agg::name_fixed_keys`); a reference to the
     /// key as the groups have it is `Column{rt_index: FIXED_KEY_RT + index}`.
     pub fixed_keys: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// Aggregates that stand for such a key as the rows of a group have it, with the key.
+    pub(crate) fixed_values: Vec<(pgarbor_sql::ir::BoundExpr, pgarbor_sql::ir::BoundExpr)>,
     /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
     pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
     /// Level ids of the query blocks currently being built (innermost last).
@@ -222,7 +264,7 @@ pub struct PlannerState<'a> {
     /// The bounds of the partitioned tables of the plan.
     /// Partitioned tables scanned partition by partition: by query level and range entry, the columns of the
     /// partition key. Only those with one level of partitions and plain columns as keys.
-    pub(crate) partitioned_scans: HashMap<(u32, u32), Vec<i16>>,
+    pub(crate) partitioned_scans: HashMap<(u32, u32), crate::partition_agg::PartNode>,
     bounds: HashMap<Oid, std::rc::Rc<crate::partprune::PartitionBounds>>,
     /// For EXPLAIN: see `explain_names::stand_ins`, for the node that is shown next.
     pub(crate) stand_ins: HashMap<(u32, u32), u32>,
@@ -233,6 +275,9 @@ pub struct PlannerState<'a> {
     pub row_secured: bool,
     /// Levels of the sub-selects that PostgreSQL makes part of the query around them. Only for EXPLAIN.
     pub merged_levels: std::collections::HashSet<u32>,
+    /// Levels of the inputs of set operations, each with whether it is one relation without conditions, which
+    /// PostgreSQL makes a member of the `UNION ALL` itself (`is_safe_append_member`).
+    pub(crate) setop_inputs: std::collections::HashMap<u32, bool>,
     /// `(level, rt_index)` of the views whose conditions must not mix with those of the query around them.
     pub barrier_scans: std::collections::HashSet<(u32, u32)>,
     /// What the columns of the sub-selects in FROM are called that EXPLAIN shows no node for.
@@ -245,32 +290,47 @@ pub struct PlannerState<'a> {
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
+    /// The statement has an `ORDER BY` somewhere.
+    pub orders_rows: bool,
 }
 
 impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {
         PlannerState {
+            from_lists: 0,
             ctx,
             subplans: Vec::new(),
+            initplan_cost: 0.0,
+            recursion_seeds: Default::default(),
             ctes: Vec::new(),
             cte_binds: Vec::new(),
             converted: Vec::new(),
+            preplanned: Vec::new(),
+            row_shared: None,
+            planning_ahead: false,
             wanted: None,
+            orders_rows: false,
             result_outputs: Default::default(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),
             view_access: Vec::new(),
+            stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,
             dep_relations: Vec::new(),
             dep_types: Vec::new(),
             dep_functions: Vec::new(),
             range_names: Vec::new(),
+            range_tables: Default::default(),
+            computed: Default::default(),
+            value_readers: Vec::new(),
+            has_one_rows: false,
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
             fixed_keys: Vec::new(),
+            fixed_values: Vec::new(),
             group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
@@ -283,6 +343,7 @@ impl<'a> PlannerState<'a> {
             named_columns: Default::default(),
             row_secured: false,
             merged_levels: Default::default(),
+            setop_inputs: Default::default(),
             barrier_scans: Default::default(),
             scan_terms: Default::default(),
             dml_rows: Default::default(),
@@ -325,10 +386,11 @@ impl<'a> PlannerState<'a> {
         }
         Some(at)
     }
-    /// How many levels deeper `level` is than `root`, whose plan holds it. A WITH query put in the place of its reader is
-    /// not below `root` when that is the query with the WITH clause, but beside it: the levels are then counted from the
-    /// query around both. The members of a set operation are as deep as the set operation.
-    pub fn levels_below(&self, level: u32, root: u32) -> u32 {
+    /// How many levels out of `root`, whose plan holds it, a column is that a node of `level` names with `levels_up`;
+    /// 0 for a column of that plan. A WITH query put in the place of its reader is not below `root` when that is the
+    /// query with the WITH clause or one inside it, but beside it: it is then shallower than where it runs (PG
+    /// `inline_cte` shifts the references instead). The members of a set operation are as deep as the set operation.
+    pub fn levels_out(&self, level: u32, root: u32, levels_up: u32) -> u32 {
         // The levels from `from` outwards with their distance; the last one is what is around the statement.
         let outwards = |from: u32| {
             let next = |(at, depth): &(Option<u32>, u32)| (*at).map(|l| (self.level_parent(l), depth + 1));
@@ -336,10 +398,11 @@ impl<'a> PlannerState<'a> {
         };
         for (at, depth) in outwards(level) {
             if let Some((_, above)) = outwards(root).find(|(l, _)| *l == at) {
-                return depth.saturating_sub(above);
+                // `at` is where the two ways out meet. A target short of it is inside the plan.
+                return if levels_up < depth { 0 } else { above + (levels_up - depth) };
             }
         }
-        0
+        levels_up
     }
     fn level_parent(&self, level: u32) -> Option<u32> {
         let mut parent = self.level_parents.get(level as usize).copied().flatten()?;

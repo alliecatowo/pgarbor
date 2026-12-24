@@ -75,6 +75,9 @@ pub enum ForeignDdl {
     Drop { kind: ForeignKind, if_exists: bool, names: Vec<String>, cascade: bool },
     /// `ALTER [FOREIGN] TABLE` with OPTIONS actions: on the table (`None`) or on a column.
     TableOptions { foreign: bool, if_exists: bool, table: QName, changes: Vec<(Option<String>, Vec<OptionChange>)> },
+    /// `IMPORT FOREIGN SCHEMA` from `server` into `local_schema`: the checks that come before the wrapper's
+    /// handler is called. The handler (a C function) is what lists the tables, and PGArbor has none.
+    ImportSchema { server: String, local_schema: String, options: Vec<OptionChange> },
 }
 
 impl ForeignDdl {
@@ -88,6 +91,7 @@ impl ForeignDdl {
             ForeignDdl::CreateServer { .. } => "CREATE SERVER",
             ForeignDdl::AlterServer { .. } | ForeignDdl::Alter { kind: ForeignKind::Server, .. } => "ALTER SERVER",
             ForeignDdl::CreateMapping { .. } => "CREATE USER MAPPING",
+            ForeignDdl::ImportSchema { .. } => "IMPORT FOREIGN SCHEMA",
             ForeignDdl::AlterMapping { .. } => "ALTER USER MAPPING",
             ForeignDdl::DropMapping { .. } => "DROP USER MAPPING",
             ForeignDdl::Drop { kind: ForeignKind::Wrapper, .. } => "DROP FOREIGN DATA WRAPPER",
@@ -466,6 +470,24 @@ impl<'a> CatalogTxn<'a> {
             ForeignDdl::Drop { kind, if_exists, names, cascade } => {
                 return self.drop_foreign(*kind, *if_exists, names, *cascade).map(|()| None);
             }
+            ForeignDdl::ImportSchema { server, local_schema, .. } => {
+                // PG `ImportForeignSchema`: the server and USAGE on it, the schema, then the wrapper's handler.
+                let snap = self.snapshot()?;
+                let s = snap.foreign_server_by_name(server).ok_or_else(|| server_does_not_exist(server))?.clone();
+                self.require_server_usage(self.current_user(), &s)?;
+                let ns = self.env()?.namespace_oid(local_schema)?;
+                self.require_schema_create(ns)?;
+                let Some(w) = snap.foreign_wrapper(s.wrapper) else {
+                    return Err(errors::cache_lookup_failed("foreign-data wrapper", s.wrapper));
+                };
+                if w.handler == 0 {
+                    return Err(PgError::new(
+                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                        format!("foreign-data wrapper \"{}\" has no handler", w.name),
+                    ));
+                }
+                return Err(PgError::unimplemented("CAT-13", "IMPORT FOREIGN SCHEMA through a foreign-data wrapper handler"));
+            }
             ForeignDdl::TableOptions { foreign, if_exists, table, changes } => {
                 return self.alter_foreign_options(*foreign, *if_exists, table, changes).map(|()| None);
             }
@@ -769,6 +791,18 @@ impl<'a> CatalogTxn<'a> {
         foreign_table_checks(&self.env()?, table).map(|_| ())
     }
 
+    /// `OPTIONS (..)` of a column ALTER TABLE has just added, which only a foreign table takes.
+    pub(crate) fn set_added_column_options(&mut self, table: Oid, attnum: i16, changes: &[OptionChange]) -> Result<()> {
+        let options = apply_option_changes(&[], changes)?;
+        self.update_relation(table, |r| {
+            let Some(foreign) = r.foreign.as_mut() else {
+                return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a foreign table", r.name)));
+            };
+            foreign.columns.insert(attnum, options);
+            Ok(())
+        })
+    }
+
     fn alter_foreign_options(
         &mut self,
         foreign: bool,
@@ -864,6 +898,10 @@ pub fn altered_option_checks(
 
 fn foreign_column(snap: &CatalogSnapshot, table: Oid, name: &str) -> Result<i16> {
     let rel = snap.relation(table).ok_or_else(|| errors::cache_lookup_failed("relation", table))?;
+    // PG `ATExecAlterColumnGenericOptions`: a system attribute is found by name and refused.
+    if rel.kind.has_system_columns() && super::common::is_system_column_name(name) {
+        return Err(errors::cannot_alter_system_column(name));
+    }
     rel.columns.iter().find(|c| !c.dropped && c.name == name).map(|c| c.attnum).ok_or_else(|| {
         PgError::new(
             SqlState::UNDEFINED_COLUMN,

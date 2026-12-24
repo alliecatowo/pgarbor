@@ -236,3 +236,26 @@ fn each_sub_plan_and_cte_shows_its_own_loops() {
         ],
     );
 }
+
+#[test]
+fn a_table_function_stores_all_its_rows_before_the_first_one() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(SETUP).expect("setup");
+    for sql in [
+        "SELECT * FROM json_table((SELECT jsonb_agg(repeat('a', 100)) FROM es), '$[*]' COLUMNS (v text PATH '$')) LIMIT 1",
+        "SELECT * FROM xmltable('/r/a' PASSING (SELECT xmlelement(name r, xmlagg(xmlelement(name a, repeat('a', 100)))) FROM es) \
+         COLUMNS v text PATH '.') LIMIT 1",
+    ] {
+        shows(&mut s, sql, &["Storage: Memory  Maximum Storage: 1379kB"]);
+    }
+    shows(&mut s, "SELECT * FROM json_table(jsonb '[]', '$[*]' COLUMNS (v text PATH '$'))", &["Storage: Memory  Maximum Storage: 17kB"]);
+    // A row that the parent never asks for fails all the same.
+    for sql in [
+        "SELECT * FROM json_table(jsonb '[\"1\", \"x\"]', '$[*]' COLUMNS (v int PATH '$' ERROR ON ERROR)) LIMIT 1",
+        "SELECT * FROM xmltable('/r/a' PASSING (XMLPARSE(DOCUMENT '<r><a>1</a><a>x</a></r>')) COLUMNS v int PATH '.') LIMIT 1",
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.message, "invalid input syntax for type integer: \"x\"", "{sql}");
+    }
+}

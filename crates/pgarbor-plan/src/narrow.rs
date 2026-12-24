@@ -20,14 +20,14 @@ use crate::context::PlannerState;
 use crate::explain::drops_junk;
 use crate::index::unread_attnum;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::{CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::plan::{AggSplit, CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
 use crate::pushdown::is_volatile;
 use crate::relstats::RelEstimate;
 use crate::setrefs::{ensure_out, for_each_expr_mut, Scope};
 
 /// Note at every join and table scan of the FROM and WHERE part `plan` of a query which columns are read above it, for the
 /// width of its rows (PG `attr_needed`). `above` are those read outside of WHERE and ON.
-pub(crate) fn note_above(plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
+pub(crate) fn note_above(st: &PlannerState, plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
     above.sort_unstable();
     above.dedup();
     let columns = |quals: &[BoundExpr]| {
@@ -40,15 +40,17 @@ pub(crate) fn note_above(plan: &mut LogicalPlan, mut above: Vec<(u32, i16)>) {
             let mut below = above.clone();
             j.above = Some(above);
             below.extend(columns(&j.quals));
-            note_above(&mut j.left, below.clone());
-            note_above(&mut j.right, below);
+            below.extend(crate::placeholder::sources(st, plan.level, &below));
+            note_above(st, &mut j.left, below.clone());
+            note_above(st, &mut j.right, below);
         }
         LogicalNode::Filter(f) => {
             above.extend(columns(&f.quals));
-            note_above(&mut f.input, above);
+            note_above(st, &mut f.input, above);
         }
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
+            above.extend(crate::placeholder::sources(st, plan.level, &above));
             if let Some(reads) = &mut scan.reads {
                 reads.above = above.into_iter().filter(|c| c.0 == rt).map(|c| c.1).collect();
             }
@@ -248,6 +250,7 @@ impl Cutter<'_, '_> {
         }
         let marks = read_slots(node)?;
         let (cut, mode) = match &mut node.kind {
+            NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
                 let (table, needed) = match &mut node.kind {
                     NodeKind::SeqScan(n) => (&n.table, &mut n.needed),
@@ -341,6 +344,12 @@ impl Cutter<'_, '_> {
                 let cut = self.cut_join(node, need, &marks.input)?;
                 (cut, if mode == Mode::Loose { Mode::Small } else { mode })
             }
+            // The final step of a partitionwise aggregation reads all the states of its parts, not columns of rows.
+            NodeKind::Aggregate(n) if n.split == AggSplit::Final => {
+                let all: Vec<usize> = (0..n.input.width()).collect();
+                self.cut(&mut n.input, &all, Mode::Exact)?;
+                (self.keep(node), mode)
+            }
             NodeKind::Aggregate(n) => {
                 let cut = self.cut(&mut n.input, &marks.input.0, Mode::Loose)?;
                 let vars = n.input.vars.clone();
@@ -400,12 +409,15 @@ impl Cutter<'_, '_> {
                 (pass(node, cut), if mode == Mode::Exact { mode } else { Mode::Projects })
             }
             NodeKind::Append(n) => {
-                let mut widths = vec![0f64; need.len()];
+                // The keys it merges by come from the children, too, behind the columns that are wanted.
+                let mut read = need.to_vec();
+                read.extend(marks.own.0.iter().filter(|s| !need.contains(s)));
+                let mut widths = vec![0f64; read.len()];
                 for child in &mut n.children {
-                    let cut = self.cut(child, need, Mode::Exact)?;
+                    let cut = self.cut(child, &read, Mode::Exact)?;
                     widths.iter_mut().zip(&cut.widths).for_each(|(w, c)| *w = w.max(*c));
                 }
-                (retarget(node, need, widths), mode)
+                (retarget(node, &read, widths), mode)
             }
             NodeKind::SetOp(n) => {
                 for child in [&mut n.left, &mut n.right] {
@@ -664,8 +676,11 @@ fn renumber(kind: &mut NodeKind, cut: &Cut) -> Result<()> {
     if cut.map.iter().enumerate().all(|(i, s)| *s == Some(i)) {
         return Ok(());
     }
+    let window = matches!(kind, NodeKind::WindowAgg(_));
     for_each_expr_mut(kind, &mut |e, scope| {
-        if scope != Scope::Input || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
+        // A window's conditions read its own row, which is the input's and then the results.
+        let read = scope == Scope::Input || (window && scope == Scope::Own);
+        if !read || !e.any(&mut |x| matches!(x.kind, ExprKind::InputRef(_))) {
             return Ok(());
         }
         let old = std::mem::replace(e, BoundExpr::bool_const(false));

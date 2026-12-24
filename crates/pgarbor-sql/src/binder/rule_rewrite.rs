@@ -44,31 +44,41 @@ fn event_code(kind: DmlKind) -> u8 {
     }
 }
 
-/// The rules that fire for `kind` on `rel`, in name order.
-fn firing(rel: &Relation, kind: DmlKind) -> Vec<Rule> {
+/// The rules that fire for `kind` on `rel`, in name order. PG `ExecUpdateRules`-style filtering on
+/// `ev_enabled`: `A` always, `R` only under `session_replication_role = replica`, `O` only otherwise.
+fn firing(rel: &Relation, kind: DmlKind, replica: bool) -> Vec<Rule> {
     let code = event_code(kind);
-    let mut rules: Vec<Rule> =
-        rel.rules.iter().filter(|r| r.event == code && matches!(r.enabled, b'O' | b'A')).cloned().collect();
+    let mut rules: Vec<Rule> = rel
+        .rules
+        .iter()
+        .filter(|r| r.event == code && match r.enabled {
+            b'A' => true,
+            b'R' => replica,
+            b'O' => !replica,
+            _ => false,
+        })
+        .cloned()
+        .collect();
     rules.sort_by(|a, b| a.name.cmp(&b.name));
     rules
 }
 
 /// Whether `rel` (a view) takes `kind` statements through its rules instead of automatic updating.
-pub fn has_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
-    firing(rel, kind).iter().any(|r| r.instead && r.qual.is_none())
+pub fn has_instead_rule(rel: &Relation, kind: DmlKind, replica: bool) -> bool {
+    firing(rel, kind, replica).iter().any(|r| r.instead && r.qual.is_none())
 }
 
 /// Whether `rel` (a view) has a conditional INSTEAD rule for `kind` and no unconditional one. PG
 /// never rewrites such a statement automatically, so it is refused rather than run on the base table.
-pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind) -> bool {
-    let rules = firing(rel, kind);
+pub fn has_conditional_instead_rule(rel: &Relation, kind: DmlKind, replica: bool) -> bool {
+    let rules = firing(rel, kind, replica);
     rules.iter().any(|r| r.instead && r.qual.is_some()) && !rules.iter().any(|r| r.instead && r.qual.is_none())
 }
 
 /// Whether a `kind` statement on view `rel` is bound against the view itself.
 pub(super) fn takes_view_as_written(b: &Binder, rel: &Relation, kind: DmlKind) -> bool {
     b.plain_view == Some(rel.oid)
-        || has_instead_rule(rel, kind)
+        || has_instead_rule(rel, kind, b.env.replica_role())
         || match &b.merge_kinds {
             Some(kinds) => triggers_handle_merge(b, rel.oid, kinds),
             None => has_instead_of_trigger(b, rel.oid, kind),
@@ -105,10 +115,18 @@ pub(super) fn read_triggered_view(
     let env = b.env;
     let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
     // An unconditional INSTEAD rule replaces the statement; after any other rule it still runs.
-    let replaced = has_instead_rule(rel, kind) && !has_conditional_instead_rule(rel, kind);
+    let replica = b.env.replica_role();
+    let replaced = has_instead_rule(rel, kind, replica) && !has_conditional_instead_rule(rel, kind, replica);
     if !has_instead_of_trigger(b, view, kind) || replaced {
         return Ok(());
     }
+    read_view(b, view, range_table, target_rt)
+}
+
+/// Make the target's range-table entry the query of view `view`.
+pub(super) fn read_view(b: &mut Binder, view: Oid, range_table: &mut [RangeEntry], target_rt: u32) -> Result<()> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
     let query = super::from::bind_view_query(b, rel, None)?;
     let entry = (target_rt as usize)
         .checked_sub(1)
@@ -118,10 +136,6 @@ pub(super) fn read_triggered_view(
     Ok(())
 }
 
-pub(super) fn unsupported_instead_of() -> PgError {
-    PgError::unimplemented("SQL-04", "MERGE into a view with INSTEAD OF triggers")
-}
-
 /// Called before a `kind` statement is retargeted through the views of `info`. A conditional INSTEAD rule
 /// makes a view not updatable; when other rules have to fire on the way, the views are remembered for
 /// [`bind_levels`].
@@ -129,7 +143,7 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
     let env = b.env;
     let mut ruled = false;
     for level in &info.levels {
-        let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind)).unwrap_or_default();
+        let rules = env.snapshot().relation(level.view_oid).map(|r| firing(r, kind, env.replica_role())).unwrap_or_default();
         if rules.iter().any(|r| r.instead) {
             return Err(super::view_dml::conditional_rule_error(kind, &level.view_name));
         }
@@ -138,7 +152,7 @@ pub(super) fn check_auto_update(b: &mut Binder, info: &ViewInfo, kind: DmlKind) 
     let stops_at_view = info
         .base
         .and_then(|o| env.snapshot().relation(o))
-        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind).is_empty());
+        .is_some_and(|r| r.kind == RelKind::View && !firing(r, kind, b.env.replica_role()).is_empty());
     if ruled || stops_at_view {
         b.ruled_views = info.levels.iter().map(|l| l.view_oid).collect();
     }
@@ -176,7 +190,7 @@ fn rules_of(b: &Binder, mut targets: Vec<(Oid, DmlKind)>) -> Vec<Rule> {
     }
     targets
         .into_iter()
-        .filter_map(|(oid, kind)| b.env.snapshot().relation(oid).map(|r| firing(r, kind)))
+        .filter_map(|(oid, kind)| b.env.snapshot().relation(oid).map(|r| firing(r, kind, b.env.replica_role())))
         .flatten()
         .collect()
 }
@@ -223,32 +237,54 @@ fn is_dml(stmt: &BoundStatement) -> bool {
     target_of(stmt).is_some()
 }
 
-/// Reject a data-modifying statement in WITH that rules would rewrite.
-pub fn check_nested(b: &mut Binder, stmt: &BoundStatement) -> Result<()> {
+/// Apply the rules to a data-modifying statement in WITH (PG `RewriteQuery` on the CTEs): the one action of an
+/// unconditional DO INSTEAD rule takes its place, and whatever else rules would do is refused. Returns the statement
+/// to run and what the one written needs on its target.
+pub fn rewrite_nested(b: &mut Binder, stmt: BoundStatement) -> Result<(BoundStatement, Vec<RulePrivilege>)> {
     let views = std::mem::take(&mut b.ruled_views);
-    if let BoundStatement::Merge(m) = stmt {
-        return reject_merge(b, m.target.oid);
+    if let BoundStatement::Merge(m) = &stmt {
+        reject_merge(b, m.target.oid)?;
+        return Ok((stmt, Vec::new()));
     }
-    let Some((target, kind)) = target_of(stmt) else { return Ok(()) };
-    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(()) };
-    check_on_conflict(stmt, rel)?;
+    let Some((target, kind)) = target_of(&stmt) else { return Ok((stmt, Vec::new())) };
+    let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok((stmt, Vec::new())) };
+    check_on_conflict(&stmt, rel, b.env.replica_role())?;
     // A retargeted view statement is subject to the rules of the views too, not only the base table's.
+    let through_view = !views.is_empty();
     let mut rules = rules_of(b, views.into_iter().chain([target.oid]).map(|oid| (oid, kind)).collect());
     rules.retain(|r| r.instead || !r.actions.is_empty());
     if rules.is_empty() {
-        return Ok(());
+        return Ok((stmt, Vec::new()));
     }
-    Err(feature(if rules.iter().any(|r| r.instead && r.actions.is_empty() && r.qual.is_none()) {
-        "DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH"
+    let refused = if rules.iter().any(|r| r.instead && r.actions.is_empty() && r.qual.is_none()) {
+        Some("DO INSTEAD NOTHING rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().any(|r| r.instead && r.qual.is_some()) {
-        "conditional DO INSTEAD rules are not supported for data-modifying statements in WITH"
+        Some("conditional DO INSTEAD rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().any(|r| !r.instead) {
-        "DO ALSO rules are not supported for data-modifying statements in WITH"
+        Some("DO ALSO rules are not supported for data-modifying statements in WITH")
     } else if rules.iter().map(|r| r.actions.len()).sum::<usize>() > 1 {
-        "multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH"
+        Some("multi-statement DO INSTEAD rules are not supported for data-modifying statements in WITH")
     } else {
-        return Err(unsupported("a data-modifying statement in WITH on a table with rules"));
-    }))
+        None
+    };
+    if let Some(message) = refused {
+        return Err(feature(message));
+    }
+    if through_view {
+        return Err(unsupported("a data-modifying statement in WITH on a view with rules"));
+    }
+    let levels = Levels { stmt, updated: Vec::new() };
+    let BoundStatement::Rewritten(rewritten) = rewrite(b, levels)? else {
+        return Err(PgError::internal("a statement with an INSTEAD rule was not rewritten"));
+    };
+    let BoundRewritten { mut queries, requires, .. } = *rewritten;
+    match (queries.pop(), queries.is_empty()) {
+        (Some(BoundStatement::Notify { .. }), true) => {
+            Err(feature("DO INSTEAD NOTIFY rules are not supported for data-modifying statements in WITH"))
+        }
+        (Some(query), true) if target_of(&query).is_some() => Ok((query, requires)),
+        _ => Err(unsupported("this rule action for a data-modifying statement in WITH")),
+    }
 }
 
 /// Rewrite a top-level statement; statements no rule applies to are returned unchanged.
@@ -260,8 +296,8 @@ pub fn rewrite(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
     let Some((target, kind)) = target_of(&levels.stmt) else { return Ok(levels.stmt) };
     if levels.updated.is_empty() {
         let Some(rel) = b.env.snapshot().relation(target.oid) else { return Ok(levels.stmt) };
-        check_on_conflict(&levels.stmt, rel)?;
-        if firing(rel, kind).is_empty() {
+        check_on_conflict(&levels.stmt, rel, b.env.replica_role())?;
+        if firing(rel, kind, b.env.replica_role()).is_empty() {
             return Ok(levels.stmt);
         }
     }
@@ -280,7 +316,7 @@ pub fn rewrite(b: &mut Binder, levels: Levels) -> Result<BoundStatement> {
 /// actions of the MERGE are.
 pub(super) fn reject_merge(b: &Binder, target: Oid) -> Result<()> {
     let Some(rel) = b.env.snapshot().relation(target) else { return Ok(()) };
-    if [DmlKind::Insert, DmlKind::Update, DmlKind::Delete].iter().any(|kind| !firing(rel, *kind).is_empty()) {
+    if [DmlKind::Insert, DmlKind::Update, DmlKind::Delete].iter().any(|kind| !firing(rel, *kind, b.env.replica_role()).is_empty()) {
         return Err(feature(format!("cannot execute MERGE on relation \"{}\"", rel.name))
             .with_detail("MERGE is not supported for relations with rules."));
     }
@@ -315,6 +351,32 @@ pub(super) fn rewrite_copy_query(b: &mut Binder, levels: Levels) -> Result<(Boun
 /// What `stmt` itself needs on its target, whatever its rules replace it with. PG keeps the original
 /// range table in every query it produces, so these checks stay with the invoking role.
 fn privileges_of(stmt: &BoundStatement) -> Vec<RulePrivilege> {
+    let mut needs = target_privileges(stmt);
+    // PG checks the whole range table of the statement as written, in order: the FROM relations that
+    // a rule replaces away still need SELECT before anything a rule action needs.
+    let (range_table, target_rt) = match stmt {
+        BoundStatement::Update(u) => (&u.range_table, u.target_rt),
+        BoundStatement::Delete(d) => (&d.range_table, d.target_rt),
+        _ => return needs,
+    };
+    for (at, entry) in (1u32..).zip(range_table) {
+        if at == target_rt || !entry.access.select {
+            continue;
+        }
+        if let RangeKind::Relation { oid, pseudo: None, .. } = &entry.kind {
+            needs.push(RulePrivilege {
+                table: *oid,
+                mode: acl_mode::SELECT,
+                columns: entry.access.select_cols.clone(),
+                check_as: entry.access.check_as,
+            });
+        }
+    }
+    needs
+}
+
+/// The target's own privileges, and what it requires of its relation first.
+fn target_privileges(stmt: &BoundStatement) -> Vec<RulePrivilege> {
     let (target, mode, columns) = match stmt {
         BoundStatement::Insert(i) => (&i.target, acl_mode::INSERT, i.columns.clone()),
         BoundStatement::Update(u) => {
@@ -331,9 +393,9 @@ fn privileges_of(stmt: &BoundStatement) -> Vec<RulePrivilege> {
 
 /// ON CONFLICT cannot be combined with an `INSERT` rule that produces a statement, nor with any `UPDATE`
 /// rule (the conflict action would bypass it), whether or not an `INSERT` rule exists.
-fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
+fn check_on_conflict(stmt: &BoundStatement, rel: &Relation, replica: bool) -> Result<()> {
     let BoundStatement::Insert(insert) = stmt else { return Ok(()) };
-    if insert.on_conflict.is_some() && rules_refuse_on_conflict(rel) {
+    if insert.on_conflict.is_some() && rules_refuse_on_conflict(rel, replica) {
         return Err(on_conflict_over_rules());
     }
     Ok(())
@@ -341,8 +403,8 @@ fn check_on_conflict(stmt: &BoundStatement, rel: &Relation) -> Result<()> {
 
 /// Whether `rel` has rules under which PG's rewriter refuses an `INSERT ... ON CONFLICT` (rules that
 /// would run an action, or any UPDATE rule).
-pub(super) fn rules_refuse_on_conflict(rel: &Relation) -> bool {
-    firing(rel, DmlKind::Insert).iter().any(|r| !r.actions.is_empty()) || !firing(rel, DmlKind::Update).is_empty()
+pub(super) fn rules_refuse_on_conflict(rel: &Relation, replica: bool) -> bool {
+    firing(rel, DmlKind::Insert, replica).iter().any(|r| !r.actions.is_empty()) || !firing(rel, DmlKind::Update, replica).is_empty()
 }
 
 /// PG `RewriteQuery`: the error of an `INSERT ... ON CONFLICT` into a table with such rules.
@@ -375,7 +437,7 @@ fn rewrite_one(
     let Some(rel) = env.snapshot().relation(target.oid) else { return Ok((vec![stmt], Some(0))) };
     // The privileges of the statement as written are checked before those of what replaces it.
     let requires_at = requires.len();
-    let rules = firing(rel, kind);
+    let rules = firing(rel, kind, env.replica_role());
     let updated = match updated {
         // The relation underneath decides about ON CONFLICT.
         Some(next) if rules.is_empty() => {
@@ -387,7 +449,7 @@ fn rewrite_one(
         }
         Some(next) => Some(next),
         None => {
-            check_on_conflict(&stmt, rel)?;
+            check_on_conflict(&stmt, rel, env.replica_role())?;
             if rules.is_empty() {
                 return Ok((vec![stmt], Some(0)));
             }
@@ -450,6 +512,19 @@ fn rewrite_one(
             }
             None => None,
         };
+        // A set-operation action takes no condition, and the target is joined into it only when the
+        // statement has a jointree of its own: a WHERE, FROM or USING list, or an INSERT whose rows come
+        // from a query or from several VALUES rows (PG `AddQual` and `rewriteRuleAction`).
+        let statement_refuses_set_op = match &stmt {
+            BoundStatement::Update(u) => u.where_.is_some() || !u.from.is_empty(),
+            BoundStatement::Delete(d) => d.where_.is_some() || !d.using.is_empty(),
+            BoundStatement::Insert(i) => match &i.source {
+                InsertSource::Values(rows) => rows.len() > 1,
+                InsertSource::Query(_) => true,
+                InsertSource::DefaultValues => false,
+            },
+            _ => false,
+        };
         for text in &rule.exec_actions {
             let mut action = bind_action(&ctx, rel, text, false).map_err(without_position)?.bound;
             insert_select |= matches!(&action.stmt, BoundStatement::Insert(i) if matches!(i.source, InsertSource::Query(_)));
@@ -462,8 +537,12 @@ fn rewrite_one(
                     Ok(false)
                 })?;
                 source.carry_system(&system)?;
+                if matches!(level, BoundStatement::Query(q) if matches!(q.body, QueryBody::SetOp(_))) {
+                    if statement_refuses_set_op || qual.is_some() {
+                        return Err(feature("conditional UNION/INTERSECT/EXCEPT statements are not implemented"));
+                    }
                 // A utility action such as NOTIFY reads no rows (and cannot have a condition).
-                if !matches!(level, BoundStatement::Notify { .. }) {
+                } else if !matches!(level, BoundStatement::Notify { .. }) {
                     match &unread {
                         Some(unread) if !reads_rows(qual.as_ref(), level)? => {
                             attach(level, unread.source.as_ref(), [unread.where_.as_ref(), qual.as_ref()])?;
@@ -648,12 +727,27 @@ struct Source {
     system: Vec<i16>,
 }
 
-/// The value an UPDATE assigns to column `attnum`; `None` when a sub-SELECT yields it with other columns.
+/// The new value of column `attnum` as one expression of its own (PG `ReplaceVarFromTargetList`, which
+/// refuses a column whose value reads the output of a multiple assignment's sub-select).
 fn assigned_value(a: &Assignment, attnum: i16) -> Option<&BoundExpr> {
-    match &a.value.kind {
+    let value = match &a.value.kind {
         _ if a.targets.len() == 1 => Some(&a.value),
         ExprKind::Row(row) => a.targets.iter().position(|t| t.attnum == attnum).and_then(|i| row.args.get(i)),
         _ => None,
+    };
+    value.filter(|v| !reads_row_source(v))
+}
+
+/// Whether `value` stores output of a `(..) = (SELECT ..)` item, as a whole or into a part of the column.
+/// A comparison of a row with a sub-select reads its sub-select's fields too, but stores none of them.
+fn reads_row_source(value: &BoundExpr) -> bool {
+    match &value.kind {
+        ExprKind::SubLink(link) => link.kind == crate::ir::SubLinkKind::Row,
+        ExprKind::FieldSelect(select) => reads_row_source(&select.arg),
+        ExprKind::SubscriptAssign(s) => reads_row_source(&s.value) || reads_row_source(&s.container),
+        ExprKind::FieldAssign(f) => reads_row_source(&f.value) || reads_row_source(&f.container),
+        ExprKind::Row(row) => row.args.iter().any(reads_row_source),
+        _ => false,
     }
 }
 
@@ -695,7 +789,7 @@ impl Source {
             let name = super::scope::system_name(attnum).unwrap_or_default().to_string();
             sel.target_list.push(output(expr, name.clone()));
             query.output.push(OutputColumn { name: name.clone(), ty, origin: None });
-            self.entry.columns.push(RangeColumn { name, ty, dropped: false });
+            self.entry.columns.push(RangeColumn { name, ty, dropped: false, mark: Default::default() });
             self.system.push(attnum);
         }
         Ok(())
@@ -749,7 +843,7 @@ impl Source {
             return Err(set_together_error());
         }
         let skip = if new { self.width } else { 0 };
-        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false };
+        let mut row = RowExpr { args: Vec::new(), names: Vec::new(), explicit_cast: false, join_alias: None, version: None };
         for (i, _) in (1..=self.width).zip(&self.dropped).filter(|(_, dropped)| !**dropped) {
             let attnum = skip + i;
             let column = usize::try_from(attnum - 1)
@@ -860,7 +954,7 @@ impl Source {
             .iter()
             .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: None })
             .collect();
-        let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+        let columns = output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect();
         // The statement's WITH list goes with the rows it produces: references from `sel` keep their
         // level, and the action that reads the rows runs each CTE once.
         let mut rows = query_of(QueryBody::Select(Box::new(sel)), output);
@@ -871,6 +965,7 @@ impl Source {
             columns,
             lateral: false,
             visible: false,
+            written_alias: false,
             access: AccessNeeded::default(),
         };
         let dropped = rel.columns.iter().map(|c| c.dropped).collect();
@@ -927,6 +1022,34 @@ fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Rela
 
 fn column_default(target: &TargetTable, attnum: i16, ty: pgarbor_types::TypeId) -> BoundExpr {
     target.column(attnum).and_then(|c| c.default.clone()).unwrap_or_else(|| BoundExpr::null(ty))
+}
+
+/// The NEW value of a stored generated column that the rule's UPDATE does not set: its generation
+/// expression over the NEW values of the other columns (PG adds generated columns to the target list
+/// before rules are fired, so a rule condition reads the recomputed value). `None` for other columns.
+fn new_generated(
+    target: &TargetTable,
+    attnum: i16,
+    target_rt: u32,
+    assignments: &[Assignment],
+    depth: u32,
+) -> Result<Option<BoundExpr>> {
+    let Some((_, generation)) = target.column(attnum).and_then(|c| c.generated.as_ref()) else { return Ok(None) };
+    let expr = generation.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+        let ExprKind::Column(c) = &x.kind else { return Ok(x) };
+        if c.levels_up != 0 || c.rt_index != 1 {
+            return Ok(x);
+        }
+        if c.attnum == -6 {
+            return Ok(BoundExpr::constant(pgarbor_types::Datum::Oid(target.oid), x.ty));
+        }
+        let assigned = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == c.attnum));
+        match assigned {
+            Some(a) => deepen(assigned_value(a, c.attnum).ok_or_else(set_together_error)?.clone(), depth),
+            None => Ok(BoundExpr::column(depth, target_rt, c.attnum, x.ty)),
+        }
+    })?;
+    Ok(Some(expr))
 }
 
 /// Fill in the NEW values of generated columns: each is its generation expression over the other NEW
@@ -986,7 +1109,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
         let columns = query
             .output
             .iter()
-            .map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false })
+            .map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() })
             .collect();
         sel.range_table.push(RangeEntry {
             kind: RangeKind::Subquery { query: Box::new(query) },
@@ -994,6 +1117,7 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
             columns,
             lateral: false,
             visible: false,
+            written_alias: false,
             access: AccessNeeded::default(),
         });
         sel.from.push(FromItem::Range(1));
@@ -1042,6 +1166,11 @@ fn conjoin(where_: Option<BoundExpr>, extra: BoundExpr) -> BoundExpr {
 
 /// Join an action with the affected rows, if there are any to join, and apply conditions to it.
 fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&BoundExpr>; 2]) -> Result<()> {
+    if let BoundStatement::Query(q) = action {
+        if matches!(q.body, QueryBody::Values(_)) {
+            wrap_set_body(q)?;
+        }
+    }
     let join = |range_table: &mut Vec<RangeEntry>, from: &mut Vec<FromItem>| -> Result<u32> {
         let Some(source) = source else { return Ok(0) };
         range_table.push(source.entry.clone());
@@ -1070,11 +1199,16 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
         BoundStatement::Query(q) => match &mut q.body {
             QueryBody::Select(s) => {
                 let rt = join(&mut s.range_table, &mut s.from)?;
+                // The rows of a wrapped VALUES or set operation read OLD and NEW laterally, so those come first.
+                if source.is_some() && s.range_table.first().is_some_and(|r| r.alias == ACTION_VALUES) {
+                    s.from.rotate_right(1);
+                }
                 filter(&mut s.where_);
                 s.has_sublinks = true;
                 (rt, 0)
             }
-            _ => return Err(unsupported("a set operation or VALUES as a rule action")),
+            // Only a SELECT is left here: `wrap_set_body` made a VALUES or set operation one.
+            _ => return Err(PgError::internal("rule action query without a SELECT body")),
         },
         BoundStatement::Insert(ins) => {
             as_query_source(ins)?;
@@ -1096,6 +1230,35 @@ fn attach(action: &mut BoundStatement, source: Option<&Source>, quals: [Option<&
         _ => return Err(unsupported("this rule action")),
     };
     source.map_or(Ok(()), |source| source.resolve(action, rt, home))
+}
+
+/// Make a VALUES rule action a SELECT over one lateral subquery, so that it can read the affected rows
+/// as an action's OLD and NEW do. PG keeps such an action a query too; its rows are discarded, and only
+/// its evaluation has effects. A set-operation action is never joined (see `rewrite_one`).
+fn wrap_set_body(q: &mut BoundQuery) -> Result<()> {
+    if !q.ctes.is_empty() || !q.order_by.is_empty() || q.limit.is_some() || q.offset.is_some() {
+        return Err(unsupported("a VALUES or set operation rule action with WITH, ORDER BY, LIMIT or OFFSET"));
+    }
+    let mut sel = BoundSelect::empty();
+    let mut columns = Vec::new();
+    for (n, c) in (1i16..).zip(&q.output) {
+        sel.target_list.push(output(BoundExpr::column(0, 1, n, c.ty), c.name.clone()));
+        columns.push(RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() });
+    }
+    let output = q.output.clone();
+    let body = std::mem::replace(&mut q.body, QueryBody::Select(Box::new(BoundSelect::empty())));
+    sel.range_table.push(RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new(query_of(body, output)) },
+        alias: ACTION_VALUES.to_string(),
+        columns,
+        lateral: true,
+        visible: false,
+        written_alias: false,
+        access: AccessNeeded::default(),
+    });
+    sel.from.push(FromItem::Range(1));
+    q.body = QueryBody::Select(Box::new(sel));
+    Ok(())
 }
 
 /// Turn a single-row `VALUES` / `DEFAULT VALUES` insert into `INSERT ... SELECT`, which can join.
@@ -1125,7 +1288,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
             for (n, (ty, a)) in (1i16..).zip(types.iter().zip(&ins.columns)) {
                 let name = ins.target.column(*a).map_or_else(String::new, |c| c.name.clone());
                 sel.target_list.push(output(BoundExpr::column(0, 1, n, *ty), name.clone()));
-                columns.push(RangeColumn { name, ty: *ty, dropped: false });
+                columns.push(RangeColumn { name, ty: *ty, dropped: false, mark: Default::default() });
             }
             let output = types.iter().map(|t| OutputColumn { name: "column".into(), ty: *t, origin: None }).collect();
             let values = query_of(QueryBody::Values(BoundValues { types, rows }), output);
@@ -1135,6 +1298,7 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
                 columns,
                 lateral: true,
                 visible: false,
+                written_alias: false,
                 access: AccessNeeded::default(),
             });
             sel.from.push(FromItem::Range(1));
@@ -1263,6 +1427,12 @@ fn restrict(mut stmt: BoundStatement, source: &Source, conditions: Vec<BoundExpr
                     c.rt_index = target_rt;
                     c.levels_up = depth;
                     if new {
+                        if let Some(t) = &target {
+                            if let Some(generated) = new_generated(t, attnum, target_rt, &assignments, depth)? {
+                                *e = generated;
+                                return Ok(true);
+                            }
+                        }
                         let value = assignments.iter().find(|a| a.targets.iter().any(|t| t.attnum == attnum));
                         if let Some(a) = value {
                             let value = assigned_value(a, attnum).ok_or_else(set_together_error)?;

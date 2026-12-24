@@ -15,8 +15,9 @@
 //! ## Deferrable unique indexes
 //! The copy REINDEX CONCURRENTLY makes of one is deferrable too, but no constraint names it, so nobody
 //! queues a recheck of its suffixed entries (`index_maint`, "Deferrable unique indexes"). They are
-//! settled together with the recheck of the index it was copied from: a key that has another row there
-//! has one here.
+//! settled together with the recheck of the index it was copied from (`Index::checked_with`): a key that
+//! has another row there has one here. The recheck of another constraint leaves them alone. The same link
+//! leads from the index that was swapped out to the one that has its constraint now.
 use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
@@ -300,10 +301,21 @@ pub(crate) fn look<'a>(ex: &mut Executor, td: &'a TableDesc, row: &[Datum]) -> R
     Ok(Look::Clear)
 }
 
+/// The index whose deferred rechecks `index` follows: itself, unless REINDEX CONCURRENTLY made or
+/// replaced it.
+pub(crate) fn checked_with(ex: &Executor, index: Oid) -> Oid {
+    ex.cx.se.env.snapshot().index(index).map(|i| i.checked_with).filter(|&other| other != 0).unwrap_or(index)
+}
+
 /// The deferred uniqueness check of row `rowid`, stored as `row` (module docs, "Deferrable unique
-/// indexes"): 23505 if another row has its key, else it becomes the owner of the key.
-pub(crate) fn settle(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
+/// indexes"), in the unfinished indexes that follow `index`: 23505 if another row has its key, else it
+/// becomes the owner of the key.
+pub(crate) fn settle(ex: &mut Executor, td: &TableDesc, index: Oid, rowid: u64, row: &[Datum]) -> Result<()> {
+    let root = checked_with(ex, index);
     for idx in td.unfinished.iter().filter(|i| i.unique) {
+        if checked_with(ex, idx.oid) != root {
+            continue;
+        }
         if idx.is_compared() {
             check_compared(ex, td, idx, rowid, row)?;
             continue;

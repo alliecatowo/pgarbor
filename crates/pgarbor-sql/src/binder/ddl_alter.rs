@@ -68,7 +68,7 @@ use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::registry;
-use pgarbor_types::cast::apply_cast;
+use pgarbor_types::cast::{apply_cast, cast_datum};
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
 use pgarbor_types::io::output_opt;
@@ -88,7 +88,7 @@ use crate::ext_stmt::{AttributeAction, AttributeChange};
 use crate::extra_stmt::RelOptionAction;
 use crate::ir::{
     AlterAction, AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, BoundStatement,
-    CoercionForm, ExprKind,
+    CoercionForm, ExprKind, SqlValueOp,
 };
 use crate::names::QualName;
 use crate::table_layout::{ConstraintAttrs, TableElement};
@@ -685,6 +685,7 @@ fn fold_ctx<'x>(
 fn fold_call(
     b: &Binder,
     ts: &TestSession,
+    stable: bool,
     proc_oid: Oid,
     args: &[BoundExpr],
     result: TypeId,
@@ -692,7 +693,7 @@ fn fold_call(
     let mut vals: Vec<Datum> = Vec::with_capacity(args.len());
     let mut tys: Vec<TypeId> = Vec::with_capacity(args.len());
     for a in args {
-        match fold_const(b, ts, a)? {
+        match fold_const(b, ts, stable, a)? {
             Some(v) => vals.push(v),
             None => return Ok(None),
         }
@@ -702,14 +703,28 @@ fn fold_call(
     Ok(Some(pgarbor_types::func::call(proc_oid, &vals, &ctx)?))
 }
 
+/// Whether a call of volatility `v` may be folded: immutable ones always, stable ones when the
+/// caller evaluates at statement time (a partition bound is evaluated once, by DDL).
+fn foldable(v: Volatility, stable: bool) -> bool {
+    matches!(v, Volatility::Immutable) || (stable && matches!(v, Volatility::Stable))
+}
+
+/// Evaluates a partition bound expression at DDL time (PG `transformPartitionBoundValue` runs
+/// `evaluate_expr`): constants, built-in functions and operators, including stable ones such as
+/// `current_timestamp`, which see the statement's time. `None` when a row or a volatile call is needed.
+pub(super) fn fold_bound_value(b: &Binder, e: &BoundExpr) -> Result<Option<Datum>> {
+    let ts = TestSession { now: b.ctx.statement_timestamp, ..TestSession::default() };
+    fold_const(b, &ts, true, e)
+}
+
 /// Evaluates a bound expression that needs no row, when it is built from constants, immutable
 /// built-in functions and casts. `None` when it cannot be folded here (the default is then
 /// evaluated per row by the executor).
-fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datum>> {
+fn fold_const(b: &Binder, ts: &TestSession, stable: bool, e: &BoundExpr) -> Result<Option<Datum>> {
     match &e.kind {
         ExprKind::Const(d) => Ok(Some(d.clone())),
         ExprKind::Cast(c) => {
-            let v = match fold_const(b, ts, &c.arg)? {
+            let v = match fold_const(b, ts, stable, &c.arg)? {
                 Some(v) => v,
                 None => return Ok(None),
             };
@@ -721,24 +736,35 @@ fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datu
             Ok(Some(apply_cast(&c.plan, v, &ctx)?))
         }
         ExprKind::FuncCall(f) => {
-            if !matches!(f.volatility, Volatility::Immutable)
+            if !foldable(f.volatility, stable)
                 || f.retset
                 || !is_builtin_callable(f.func)
             {
                 return Ok(None);
             }
-            fold_call(b, ts, f.func, &f.args, e.ty)
+            fold_call(b, ts, stable, f.func, &f.args, e.ty)
         }
         ExprKind::Op(o) => {
-            if !matches!(o.op.volatility, Volatility::Immutable) || !is_builtin_callable(o.op.proc)
+            if !foldable(o.op.volatility, stable) || !is_builtin_callable(o.op.proc)
             {
                 return Ok(None);
             }
-            fold_call(b, ts, o.op.proc, &o.args, e.ty)
+            fold_call(b, ts, stable, o.op.proc, &o.args, e.ty)
         }
         // A domain without constraints adds nothing to check (PG `DomainHasConstraints`), so its
         // value is still a constant missing value; a constrained one is rewritten per row.
-        ExprKind::CoerceToDomain(c) if !domain_has_constraints(b, c.domain) => fold_const(b, ts, &c.arg),
+        // The statement's time, cast to the value function's type (PG `ExecEvalSQLValueFunction`).
+        ExprKind::SqlValue(
+            SqlValueOp::CurrentDate
+            | SqlValueOp::CurrentTime
+            | SqlValueOp::CurrentTimestamp
+            | SqlValueOp::LocalTime
+            | SqlValueOp::LocalTimestamp,
+        ) if stable => {
+            let ctx = fold_ctx(b, ts, &[TypeId::TIMESTAMPTZ], e.ty);
+            Ok(Some(cast_datum(Datum::TimestampTz(ts.now), TypeId::TIMESTAMPTZ, e.ty, CastContext::Explicit, &ctx)?))
+        }
+        ExprKind::CoerceToDomain(c) if !domain_has_constraints(b, c.domain) => fold_const(b, ts, stable, &c.arg),
         _ => Ok(None),
     }
 }
@@ -790,7 +816,7 @@ fn fast_default_of(b: &Binder, e: &BoundExpr) -> Result<(Option<String>, bool)> 
         now: b.ctx.statement_timestamp,
         ..TestSession::default()
     };
-    match fold_const(b, &ts, e)? {
+    match fold_const(b, &ts, false, e)? {
         None => Ok((None, true)),
         Some(Datum::Null) => Ok((None, false)),
         Some(d) => {
@@ -978,6 +1004,10 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                                 ),
                             ));
                     }
+                    // heap.c CheckAttributeType with CHKATYPE_IS_VIRTUAL: a VIRTUAL column needs a plain type.
+                    if !matches!(generation_expr_mode, Some(GeneratedExpressionMode::Stored)) {
+                        super::ddl_table::check_virtual_generated_type(b.env, &name, type_id.oid)?;
+                    }
                     let oid = ev.oid;
                     let ty = type_id;
                     let col_names = |attnum: i16| scope_col_name(&base_cols, attnum);
@@ -1029,8 +1059,9 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             "identity column type must be smallint, integer, or bigint",
                         ));
                     }
-                    let (opts, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-                    let options = seq_options(&opts)?;
+                    let (opts, sequence_name, logged) = identity_option_list(b, sequence_options.as_deref())?;
+                    let mut options = seq_options(&opts)?;
+                    options.logged = logged;
                     spec.identity = Some(IdentitySpec { kind, options, sequence_name });
                     is_identity = true;
                 }
@@ -1103,7 +1134,10 @@ fn cmd_add_column(
     } else {
         cd
     };
-    let BoundColDef { spec, constraints } = bind_column_def(b, cd, ev)?;
+    let mut plain = cd.clone();
+    let options = take_column_options(&mut plain);
+    let BoundColDef { mut spec, constraints } = bind_column_def(b, &plain, ev)?;
+    spec.fdw_options = super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
     if exists && !if_not_exists {
@@ -1131,6 +1165,36 @@ fn cmd_add_column(
         out.push(AlterTableCmd::AddConstraint(c));
     }
     Ok(())
+}
+
+/// Remove the marker of `OPTIONS (..)` from the column definition and return what it carries.
+fn take_column_options(cd: &mut ColumnDef) -> Vec<crate::ext_stmt::OptionElem> {
+    let mut options = Vec::new();
+    cd.options.retain(|option| {
+        let ColumnOption::Check(check) = &option.option else { return true };
+        let Expr::Function(call) = check.expr.as_ref() else { return true };
+        let marked = call.name.0.last().and_then(|p| p.as_ident()).is_some_and(|i| i.value == crate::added_column_options::MARKER);
+        let FunctionArguments::List(list) = &call.args else { return !marked };
+        if marked {
+            let values: Vec<&Expr> = list
+                .args
+                .iter()
+                .filter_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect();
+            for pair in values.chunks(2) {
+                let [Expr::Identifier(name), Expr::Value(value)] = pair else { continue };
+                if let Value::SingleQuotedString(value) = &value.value {
+                    let action = pgarbor_catalog::ddl::foreign::OptionAction::Add;
+                    options.push(crate::ext_stmt::OptionElem { action, name: name.clone(), value: value.clone() });
+                }
+            }
+        }
+        !marked
+    });
+    options
 }
 
 fn cmd_drop_columns(
@@ -1204,6 +1268,34 @@ fn cmd_rename_column(
     Ok(())
 }
 
+/// Whether a column of type `ty` would hold rows of the composite type `rowtype`: directly, through an array, a domain
+/// or an attribute of a composite (PG `CheckAttributeType`). The walk is iterative over a visited set: PG's
+/// types form no cycles, and a chain of any depth is followed to its end.
+fn holds_rows_of(env: &CatalogEnv, ty: Oid, rowtype: Oid) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(t) = pending.pop() {
+        if t == rowtype {
+            return true;
+        }
+        if !seen.insert(t) {
+            continue;
+        }
+        let Some(info) = TypeEnv::type_info(env, t) else { continue };
+        match info.typtype {
+            b'd' => pending.push(info.basetype),
+            b'c' => {
+                if let Some(rel) = env.snapshot().relation(info.relid) {
+                    pending.extend(rel.visible_columns().map(|c| c.type_id.oid));
+                }
+            }
+            _ if info.is_array() => pending.push(info.elem),
+            _ => {}
+        }
+    }
+    false
+}
+
 /// `ALTER COLUMN x TYPE t [USING e]` (module docs). Returns the new column type.
 fn cmd_alter_column_type(
     b: &mut Binder,
@@ -1222,6 +1314,17 @@ fn cmd_alter_column_type(
             SqlState::INVALID_TABLE_DEFINITION,
             format!("column \"{col}\" has pseudo-type {}", b.type_name(rt.id)),
         ));
+    }
+    // PG checks this before the USING expression or the cast is looked at.
+    let snap = b.env.snapshot().clone();
+    if let Some(rowtype) = snap.relation(ev.oid).map(|r| r.rowtype).filter(|t| *t != 0) {
+        if holds_rows_of(b.env, rt.id.oid, rowtype) {
+            let name = b.type_name(TypeId::of(rowtype));
+            return Err(PgError::new(
+                SqlState::INVALID_TABLE_DEFINITION,
+                format!("composite type {name} cannot be made a member of itself"),
+            ));
+        }
     }
     let new_ty = rt.id;
     // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).
@@ -1254,6 +1357,11 @@ fn cmd_alter_column_type(
     let generated = generated_kind(b, ev.oid, col);
     if generated == Some(GeneratedKind::Virtual) {
         super::ddl_table::check_virtual_generated_type(b.env, col, new_ty.oid)?;
+    }
+    // PG `ATPrepAlterColumnType`: only a table has the storage that a USING expression is rewritten into.
+    let storage = b.env.snapshot().relation(ev.oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::PartitionedTable));
+    if had_using && !storage && generated != Some(GeneratedKind::Virtual) {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table", ev.rel_name)));
     }
     // A stored generated column is computed anew from its expression, not converted from its old value.
     let generation = match generated {
@@ -1525,8 +1633,9 @@ fn cmd_alter_column(
                 Some(GeneratedAs::ByDefault) => IdentityKind::ByDefault,
                 _ => return Err(syntax_at("AS")),
             };
-            let (opts, sequence_name) = identity_option_list(b, sequence_options.as_deref())?;
-            let options = seq_options(&opts)?;
+            let (opts, sequence_name, logged) = identity_option_list(b, sequence_options.as_deref())?;
+            let mut options = seq_options(&opts)?;
+            options.logged = logged;
             out.push(AlterTableCmd::AddIdentity {
                 column: col,
                 identity: IdentitySpec { kind, options, sequence_name },
@@ -1783,6 +1892,22 @@ fn bind_op(
             constraint,
             not_valid,
         } => {
+            // PG `transformTableConstraint`: a foreign table has no index constraints nor foreign keys.
+            let foreign = b.env.snapshot().relation(ev.oid).is_some_and(|r| r.kind == RelKind::ForeignTable);
+            let kind = match constraint {
+                sqlparser::ast::TableConstraint::PrimaryKey(_) | sqlparser::ast::TableConstraint::PrimaryKeyUsingIndex(_) => {
+                    Some("primary key")
+                }
+                sqlparser::ast::TableConstraint::Unique(_) | sqlparser::ast::TableConstraint::UniqueUsingIndex(_) => {
+                    Some("unique")
+                }
+                _ => None,
+            };
+            if let (true, Some(kind)) = (foreign, kind) {
+                let pos = ev.added.as_ref().and_then(|e| e.clauses.first()).map(|c| c.body_pos);
+                let message = format!("{kind} constraints are not supported on foreign tables");
+                return Err(diag::with_position(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message), pos));
+            }
             let tctx = ev.constraint_ctx(None);
             let check = matches!(constraint, sqlparser::ast::TableConstraint::Check(_));
             let bound = bind_table_constraint(b, constraint, &tctx);
@@ -2152,7 +2277,7 @@ pub fn bind_attach_partition(
         return Err(b.env.missing_relation(child.schema_str(), &child.name));
     };
     match child_kind {
-        RelKind::Table | RelKind::PartitionedTable => {}
+        RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable => {}
         RelKind::Index | RelKind::PartitionedIndex | RelKind::CompositeType => {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot open relation \"{}\"", child.name))
                 .with_detail(format!("This operation is not supported for {}.", kind_plural(child_kind))));
@@ -2260,6 +2385,20 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         .with_hint("Use ALTER TYPE instead."));
     }
 
+    // RENAME is a statement of its own in PostgreSQL's grammar, never one of a list of actions.
+    let renames = |op: &AlterTableOperation| {
+        matches!(
+            op,
+            AlterTableOperation::RenameTable { .. }
+                | AlterTableOperation::RenameColumn { .. }
+                | AlterTableOperation::RenameConstraint { .. }
+        )
+    };
+    if at.operations.len() > 1 {
+        if let Some(at_rename) = at.operations.iter().position(renames) {
+            return Err(syntax_at(if at_rename == 0 { "," } else { "RENAME" }));
+        }
+    }
     let standalone = at.operations.iter().any(|op| {
         matches!(
             op,
@@ -2480,7 +2619,8 @@ pub fn bind_alter_index_column_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     match alter_target(b, &qn)? {
-        Some((_, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+        Some((oid, kind @ (RelKind::Index | RelKind::PartitionedIndex))) => {
+            let kind = b.env.snapshot().class_identity(oid).map_or(kind, |(_, _, kind)| kind);
             let verb = if set { "SET" } else { "RESET" };
             Err(PgError::new(
                 SqlState::WRONG_OBJECT_TYPE,

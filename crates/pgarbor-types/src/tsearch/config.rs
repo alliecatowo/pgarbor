@@ -24,6 +24,8 @@ pub const LANGUAGES: [&str; 29] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConfigDef {
     pub mappings: BTreeMap<i32, Vec<Oid>>,
+    /// Whether the configuration's parser has a headline method.
+    pub headline: bool,
 }
 
 /// The builtin configuration with this OID.
@@ -52,7 +54,7 @@ pub fn builtin_config(oid: Oid) -> Option<ConfigDef> {
             (token, vec![dict])
         })
         .collect();
-    Some(ConfigDef { mappings })
+    Some(ConfigDef { mappings, headline: true })
 }
 
 /// The builtin dictionary with this OID, initialized.

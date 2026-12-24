@@ -63,7 +63,7 @@ use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::copy::CopyChannel;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
+use pgarbor_exec::{execute_with_channel, vacuum_relation, finish_vacuum, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
@@ -157,7 +157,12 @@ impl Session {
     ) -> Result<StatementOutput> {
         let shared = Arc::clone(self.handle.shared());
         let text = raw.source.text().to_string();
+        let setting = |name| self.guc.show(name).ok();
+        let identified = matches!(setting("compute_query_id").as_deref(), Some("on" | "regress"))
+            && setting("track_activities").as_deref() != Some("off");
+        let query_id = identified.then(|| crate::query_id::query_id(&text));
         shared.update_activity(|a| {
+            a.query_id = query_id;
             a.state = BackendState::Active;
             a.query = text;
             a.query_start_us = Some(started);
@@ -231,7 +236,7 @@ impl Session {
     /// ACCESS SHARE on the views a statement reads, held to the end of the transaction, so DROP and
     /// ALTER of a view wait for its readers. A wait means the statement was bound against a catalog
     /// the lock holder may have changed: bind it again.
-    fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
+    pub(crate) fn lock_views(&mut self, views: &[pgarbor_common::Oid]) -> Result<()> {
         self.lock_named(views.iter().map(|view| (*view, LockMode::AccessShare)).collect())
     }
 
@@ -298,6 +303,7 @@ impl Session {
 
     /// Everything of `run_statement` between the activity bookkeeping (module docs, steps 1-8).
     fn run_statement_inner(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<StatementOutput> {
+        self.follow_server_settings()?;
         let limits = guc_derive::wait_limits(&self.guc, Instant::now())?;
         self.handle.shared().interrupts.begin_statement(limits.statement_deadline);
         if let Some(txn) = self.txn.as_mut() {
@@ -328,6 +334,7 @@ impl Session {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
+        self.rows_left = false;
         self.copied = false;
         let queued = self.pending_notices.len();
         let result = loop {
@@ -341,6 +348,7 @@ impl Session {
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
                         && !self.mid_statement_commit
+                        && !self.rows_left
                         && !self.copied => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
@@ -365,7 +373,7 @@ impl Session {
         // transaction-control layer queued while running this statement.
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
-        let param_status = self.guc.take_reported_changes();
+        let param_status = self.take_reported_changes();
         Ok(StatementOutput { earlier: Vec::new(), result, notices, param_status, result_formats: Vec::new() })
     }
 
@@ -444,6 +452,16 @@ impl Session {
             return Ok(result);
         }
 
+        // PG refuses a schema change in a read-only transaction before it asks whether the command may run
+        // inside a transaction block.
+        if matches!(statement, BoundStatement::CreateIndex(_) | BoundStatement::AlterTable(_)
+            | BoundStatement::Alter(_) | BoundStatement::Ext(_) | BoundStatement::CreateDatabase(_)
+            | BoundStatement::DropDatabase { .. } | BoundStatement::CreateTablespace(_)
+            | BoundStatement::DropTablespace { .. })
+        {
+            self.txn.as_ref().map_or(Ok(()), |t| t.check_writable(&statement.tag()))?;
+        }
+
         match &statement {
             BoundStatement::SetConstraints(_) => self.warn_no_transaction_block("SET CONSTRAINTS"),
             BoundStatement::Maintenance { kind: MaintenanceKind::Cluster { .. }, targets, .. } if targets.is_empty() => {
@@ -467,7 +485,7 @@ impl Session {
                 | MaintenanceKind::ReindexNotOwner { command, .. }, .. } => {
                 self.prevent_in_transaction_block(command)?
             }
-            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently }, .. } => {
+            BoundStatement::Maintenance { kind: MaintenanceKind::ReindexEmptySchema { concurrently, .. }, .. } => {
                 let command = if *concurrently { "REINDEX CONCURRENTLY" } else { "REINDEX SCHEMA" };
                 self.prevent_in_transaction_block(command)?
             }
@@ -519,6 +537,7 @@ impl Session {
                     let explain_stmt = BoundStatement::Explain(Box::new(BoundExplain {
                         options: explain.options.clone(),
                         statement: Box::new(inner),
+                        option_error: explain.option_error.clone(),
                     }));
                     Some((explain_stmt, vals, ptypes, generic))
                 }
@@ -560,7 +579,13 @@ impl Session {
         let command = command_name(&statement);
         // COPY sends data while it runs, so it also gets the notices that come before that data.
         let mut earlier: Vec<PgError> = Vec::new();
-        if matches!(statement, BoundStatement::Copy(_)) {
+        let outlet = match (&statement, plan.as_ref()) {
+            (BoundStatement::Query(_), Some(plan)) if self.declaring.is_none() && self.row_sink.is_some() => {
+                self.row_outlet(self.column_infos(&env, &plan.output)?, &[], true)?
+            }
+            _ => None,
+        };
+        if matches!(statement, BoundStatement::Copy(_)) || outlet.is_some() {
             earlier.append(notices);
             earlier.append(&mut self.pending_notices);
         }
@@ -577,16 +602,19 @@ impl Session {
             cx.stmt.rule_rows = rule_rows.take();
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
-            let result = match channel.as_deref_mut() {
+            cx.stmt.outlet = outlet.as_ref().map(crate::row_stream::as_exec);
+            let mut result = match channel.as_deref_mut() {
                 Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, &mut Watched { chan, used: &mut copied }),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
+            crate::row_stream::put_last(outlet.as_ref(), cx, &mut result);
             source = cx.stmt.cursor_source.take();
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
+        self.rows_left |= outlet.as_ref().is_some_and(|o| o.borrow().sent);
         self.copied |= copied;
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
@@ -636,6 +664,7 @@ impl Session {
         }
         for item in &work {
             let mut attempt = 0;
+            let queued = self.pending_notices.len();
             loop {
                 attempt += 1;
                 if own_transactions || attempt > 1 {
@@ -653,6 +682,8 @@ impl Session {
                     // Only this relation is redone: the ones before it are committed. The name is not looked up again
                     // either: a relation dropped while its lock was waited for is skipped with a warning.
                     Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) && self.read_committed() => {
+                        // The attempt that finishes reports them again.
+                        self.pending_notices.truncate(queued);
                         self.end_transaction(false)?;
                     }
                     Err(e) => return Err(e),
@@ -664,6 +695,14 @@ impl Session {
         }
         // The caller ends the statement's transaction as it does for any other.
         self.ensure_txn()?;
+        if own_transactions {
+            let txn = self.live_txn()?;
+            txn.set_limits(limits);
+            txn.begin_statement()?;
+        }
+        let env = self.refresh_env()?;
+        let ((), side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v))?;
+        notices.extend(side.notices);
         Ok(StatementResult::Command { tag: command.to_string() })
     }
 
@@ -708,7 +747,14 @@ impl Session {
         let BoundStatement::Query(query) = inner else {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, "prepared statement is not a SELECT"));
         };
-        ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+        ctas.table.columns = {
+            let env = self
+                .env
+                .as_ref()
+                .ok_or_else(|| PgError::internal("CREATE TABLE AS EXECUTE without a catalog environment"))?;
+            let ctx = self.bind_context(env, Vec::new())?;
+            pgarbor_sql::binder::ddl_table::ctas_columns_in(&ctx, &query, &aliases)?
+        };
         ctas.query = query;
         ctas.from_execute = true;
         Ok(Some((values, types)))
@@ -812,6 +858,7 @@ fn command_name(stmt: &BoundStatement) -> &'static str {
         S::Update(_) => "UPDATE",
         S::Delete(_) => "DELETE",
         S::Merge(_) => "MERGE",
+        S::CreateTableAs(c) if c.select_into => "SELECT INTO",
         S::CreateTableAs(_) => "CREATE TABLE AS",
         S::Truncate(_) => "TRUNCATE",
         S::CreateSchema { .. } => "CREATE SCHEMA",

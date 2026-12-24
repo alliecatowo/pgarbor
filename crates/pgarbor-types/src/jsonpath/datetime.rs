@@ -109,20 +109,23 @@ impl Dt {
         }
     }
 
-    pub fn from_datum(d: &Datum, z: &Zone) -> Result<Option<Dt>> {
+    pub fn from_datum(d: &Datum) -> Result<Option<Dt>> {
         Ok(Some(match *d {
             Datum::Date(v) => Dt::Date(v),
             Datum::Time(t) => Dt::Time(t),
             Datum::TimeTz(t, w) => Dt::TimeTz(t, w),
             Datum::Timestamp(t) => Dt::Timestamp(t),
-            Datum::TimestampTz(t) => Dt::TimestampTz(t, tz::offset_at_utc(&z.io.time_zone, t)?.wrapping_neg()),
+            // PG `JsonItemFromDatum` sets the item's time zone to 0: JSON shows the instant in UTC. The text
+            // output and the zone-reading casts take the session zone, not this offset.
+            Datum::TimestampTz(t) => Dt::TimestampTz(t, 0),
             _ => return Ok(None),
         }))
     }
 
     /// `.datetime(template)`: the template's fields pick the type.
     pub fn parse_template(input: &str, template: &str) -> Result<Dt> {
-        let p = crate::formatting::parse_templated(input, template)?;
+        // The jsonpath walker carries no session zone, so only the UTC zone is consulted for TZ names here.
+        let p = crate::formatting::parse_templated(input, template, &crate::context::TimeZoneSetting::Utc)?;
         let (year, mon, mday) = p.date;
         let (hour, min, sec, fsec) = p.time;
         let tm = Tm { year, mon, mday, hour, min, sec, fsec, ..Tm::default() };
@@ -406,5 +409,12 @@ mod template_tests {
         assert_eq!(message("2015/02/01", "YYYY-MM-DD"), "unmatched format separator \"-\"");
         assert_eq!(message("2015-02-01 x", "YYYY-MM-DD"), "trailing characters remain in input string after datetime format");
         assert_eq!(message("2015-02", "YYYY-MM-DD"), "input string is too short for datetime format");
+    }
+
+    /// A PASSING timestamptz is an item in UTC (PG `JsonItemFromDatum` sets tz = 0), whatever the session zone.
+    #[test]
+    fn passing_timestamptz_item_is_utc() {
+        let t = 0i64;
+        assert_eq!(Dt::from_datum(&Datum::TimestampTz(t)).unwrap(), Some(Dt::TimestampTz(t, 0)));
     }
 }

@@ -18,7 +18,7 @@ fn texts(s: &mut Session, sql: &str) -> Vec<String> {
 }
 
 /// Remove the mark of every partition key, as a file of an older build has it.
-fn forget_the_mark(db: &Database) -> usize {
+pub(crate) fn forget_the_mark(db: &Database) -> usize {
     let engine = db.engine();
     let raw = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
     let mut txn = engine.begin(&raw, &TxnOptions::default()).unwrap();
@@ -85,12 +85,20 @@ fn a_table_of_an_older_build_keeps_byte_order() {
     assert_eq!(error.sqlstate.code(), "23514", "{}", error.message);
     execute(&mut s, "CREATE TABLE q PARTITION OF t FOR VALUES FROM ('D') TO ('F')");
     execute(&mut s, "INSERT INTO t VALUES ('E')");
+    // Planning rules no partition out by the collation's order, by either form of a comparison.
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a = 'E'"), ["E"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a > '9' AND a < 'd' ORDER BY a"), ["a", "A", "c", "C"]);
+    assert_eq!(texts(&mut s, "SELECT a FROM t WHERE a < 'a' COLLATE \"C\" ORDER BY a"), ["A", "C", "E"]);
+    execute(&mut s, "SET enable_partitionwise_aggregate = on; SET enable_partitionwise_join = on");
+    assert_eq!(texts(&mut s, "SELECT a FROM t GROUP BY a ORDER BY a"), ["a", "A", "c", "C", "E"]);
+    assert_eq!(texts(&mut s, "SELECT x.a FROM t x JOIN t y USING (a) ORDER BY a"), ["a", "A", "c", "C", "E"]);
     execute(&mut s, "INSERT INTO l VALUES ('b'), ('B')");
     assert_eq!(texts(&mut s, "SELECT a FROM l WHERE a = 'B'"), ["B"]);
     // A bound that is empty in the collation's order.
     execute(&mut s, "CREATE TABLE m1 PARTITION OF m FOR VALUES FROM ('Z') TO ('a')");
     execute(&mut s, "INSERT INTO m VALUES ('_')");
-    execute(&mut s, "ALTER TABLE m DETACH PARTITION m1");
+    assert_eq!(texts(&mut s, "SELECT a FROM m WHERE a = '_'"), ["_"]);
+    execute(&mut s, "ALTER TABLE m DETACH PARTITION m1 CONCURRENTLY");
     assert_eq!(texts(&mut s, "SELECT a FROM m1"), ["_"]);
     execute(&mut s, "ALTER TABLE m ATTACH PARTITION m1 FOR VALUES FROM ('Z') TO ('a')");
 }

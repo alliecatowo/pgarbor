@@ -78,7 +78,7 @@ fn sizes(s: &mut Session, prefix: &str) -> String {
 /// Values recorded from PostgreSQL 18.6 with `autovacuum = off`.
 #[test]
 fn commands_with_new_storage_change_the_recorded_sizes() {
-    let db = Database::in_memory().unwrap();
+    let db = autovacuum_off();
     let mut s = session(&db, "main");
     for (sql, expected) in [
         ("CREATE TABLE sz (a int)", "sz 0 -1"),

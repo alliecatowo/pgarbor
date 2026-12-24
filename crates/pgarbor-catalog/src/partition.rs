@@ -79,23 +79,26 @@ pub enum ResolvedBound {
     Hash { modulus: u32, remainder: u32 },
 }
 
-fn io_config() -> IoConfig {
+/// The settings the stored bound values are read and written with.
+pub fn io_config() -> IoConfig {
     IoConfig::default()
 }
 
 /// True for types whose literals PG prints without quotes in a partition bound.
-fn unquoted_type(oid: Oid) -> bool {
-    matches!(oid, 20 | 21 | 23 | 700 | 701 | 1700 | 16 | 26)
-}
-
 fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
-/// Text of one bound value.
+/// Text of one bound value (PG `get_const_expr` without a type label): only `integer`, `numeric`
+/// and `boolean` print bare.
 fn value_sql(ty: TypeId, v: &str) -> String {
-    let negative = v.starts_with('-');
-    if unquoted_type(ty.oid) && !negative && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-')) {
+    let bare = match ty.oid {
+        23 | 1700 => v.starts_with(|c: char| c.is_ascii_digit()) && v.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | 'e' | 'E')),
+        // The stored text is the boolean's output form.
+        16 => return if v.starts_with('t') { "true" } else { "false" }.to_string(),
+        _ => false,
+    };
+    if bare {
         v.to_string()
     } else {
         quote_literal(v)
@@ -189,6 +192,70 @@ impl PartitionBound {
 
     pub fn is_default(&self) -> bool {
         matches!(self, PartitionBound::Default)
+    }
+
+    /// Text of the bound as PostgreSQL prints it for a session: every value is converted to
+    /// its key type's datum and printed again with the session's output settings (DateStyle,
+    /// ...), because PostgreSQL keeps the datum and not the text it was written with. A value
+    /// that its type no longer reads (a `regclass` of a dropped table) keeps the stored text:
+    /// a scan of `pg_class` must not fail on it.
+    pub fn to_sql_in(&self, env: &dyn TypeEnv, key_types: &[TypeId], out: &IoConfig) -> String {
+        let ty = |i: usize| key_types.get(i).copied().unwrap_or(TypeId::TEXT);
+        let shown = |i: usize, s: &str| -> String {
+            let cfg = io_config();
+            let text = io::input(&IoCtx::new(env, &cfg), ty(i), s)
+                .and_then(|datum| io::output(&IoCtx::new(env, out), ty(i), &datum));
+            value_sql(ty(i), text.as_deref().unwrap_or(s))
+        };
+        match self {
+            PartitionBound::List(vals) => {
+                let items: Vec<String> = vals.iter().map(|v| v.as_ref().map_or_else(|| "NULL".to_string(), |s| shown(0, s))).collect();
+                format!("FOR VALUES IN ({})", items.join(", "))
+            }
+            PartitionBound::Range { lower, upper } => {
+                let fmt = |vals: &[RangeValue]| -> String {
+                    let items: Vec<String> = vals
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| match v {
+                            RangeValue::MinValue => "MINVALUE".to_string(),
+                            RangeValue::MaxValue => "MAXVALUE".to_string(),
+                            RangeValue::Value(s) => shown(i, s),
+                        })
+                        .collect();
+                    items.join(", ")
+                };
+                format!("FOR VALUES FROM ({}) TO ({})", fmt(lower), fmt(upper))
+            }
+            PartitionBound::Default | PartitionBound::Hash { .. } => self.to_sql(key_types),
+        }
+    }
+
+    /// Replace each value by what `change` gives for it and its key column, if it gives one.
+    /// Returns whether any value changed.
+    pub fn change_values(&mut self, mut change: impl FnMut(usize, &str) -> Result<Option<String>>) -> Result<bool> {
+        let mut changed = false;
+        let mut apply = |i: usize, s: &mut String| -> Result<()> {
+            if let Some(new) = change(i, s)? {
+                *s = new;
+                changed = true;
+            }
+            Ok(())
+        };
+        match self {
+            PartitionBound::List(vals) => vals.iter_mut().flatten().try_for_each(|s| apply(0, s))?,
+            PartitionBound::Range { lower, upper } => {
+                for vals in [lower, upper] {
+                    for (i, v) in vals.iter_mut().enumerate() {
+                        if let RangeValue::Value(s) = v {
+                            apply(i, s)?;
+                        }
+                    }
+                }
+            }
+            PartitionBound::Default | PartitionBound::Hash { .. } => {}
+        }
+        Ok(changed)
     }
 
     /// Convert the text values to datums of `key_types`.
@@ -446,15 +513,46 @@ pub fn key_method(key: &PartitionKey) -> IndexMethod {
 const PATTERN_COMPARE: [Oid; 2] = [2166, 2180];
 
 /// Whether partitions can be told apart by `opclass`. A hash class needs its extended hash function, which is called for
-/// every row. A btree class must order `ty` the way partition bounds are compared: with the comparison of the type's
-/// default class.
+/// every row. A btree class must order its keys the way partition bounds are compared: with the comparison of the default
+/// class of the type, or of the type the class takes where the column is binary-coercible to it (`oid_ops` on `int4`).
 pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMethod) -> bool {
     if method == IndexMethod::Hash {
         return index_am::support_proc(env, opclass, HASH_EXTENDED_PROC).is_some();
     }
     let Some(proc) = index_am::support_proc(env, opclass, 1) else { return false };
-    let default = index_am::type_opclass(env, ty, method.am_oid());
-    PATTERN_COMPARE.contains(&proc) || default.and_then(|class| index_am::support_proc(env, class, 1)) == Some(proc)
+    PATTERN_COMPARE.contains(&proc) || default_compare(env, ty, method) == Some(proc) || input_order(env, ty, opclass).is_some()
+}
+
+/// The comparison of the default btree class of `ty`.
+fn default_compare(env: &CatalogEnv, ty: Oid, method: IndexMethod) -> Option<Oid> {
+    index_am::type_opclass(env, ty, method.am_oid()).and_then(|class| index_am::support_proc(env, class, 1))
+}
+
+/// The input type of btree class `opclass`, if the class orders values of `ty` as that other type does.
+fn input_order(env: &CatalogEnv, ty: Oid, opclass: Oid) -> Option<Oid> {
+    let method = IndexMethod::Btree;
+    let proc = index_am::support_proc(env, opclass, 1)?;
+    let input = index_am::opclass_input_type(env, opclass).filter(|input| *input != ty)?;
+    (default_compare(env, ty, method) != Some(proc) && default_compare(env, input, method) == Some(proc)).then_some(input)
+}
+
+/// How the values of one key item are ordered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyOrder {
+    /// The type of the item, which bounds and rows have.
+    pub ty: TypeId,
+    /// The type whose comparison orders them.
+    pub by: TypeId,
+    pub collation: Oid,
+}
+
+/// `value` as a value of `ty`, a type that its own is binary-coercible to.
+fn read_as(value: &Datum, ty: TypeId) -> Datum {
+    match (ty.oid, value) {
+        (pgarbor_types::oids::INT4, Datum::Oid(v)) => Datum::Int4(*v as i32),
+        (pgarbor_types::oids::OID, Datum::Int4(v)) => Datum::Oid(*v as u32),
+        _ => value.clone(),
+    }
 }
 
 /// Collations and operator classes of the items of `rel`'s partition key.
@@ -488,14 +586,24 @@ pub fn key_items(env: &CatalogEnv, rel: &Relation) -> Vec<KeyItem> {
 }
 
 /// The type and collation of each key item, which the order of bounds and rows depends on.
-pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<(TypeId, Oid)> {
-    key_items(env, rel).iter().map(|item| (item.ty, placement_collation(env, rel, item.collation))).collect()
+pub fn key_orders(env: &CatalogEnv, rel: &Relation) -> Vec<KeyOrder> {
+    let btree = rel.partition_key.as_ref().is_some_and(|key| key_method(key) == IndexMethod::Btree);
+    let order = |item: &KeyItem| {
+        let by = input_order(env, item.ty.oid, item.opclass).filter(|_| btree).map_or(item.ty, TypeId::of);
+        KeyOrder { ty: item.ty, by, collation: placement_collation(env, rel, item.collation) }
+    };
+    key_items(env, rel).iter().map(order).collect()
+}
+
+/// Whether `rel` is a table of an older build whose rows are not where a collation of its key orders them.
+pub fn keeps_byte_order(env: &CatalogEnv, rel: &Relation) -> bool {
+    key_items(env, rel).iter().any(|item| placement_collation(env, rel, item.collation) != item.collation)
 }
 
 /// The collation that decides where the rows of `rel` go: the key's own `collation`, except in a table of an
 /// older build, whose rows were placed in byte order. Those keep it (`C`) where the collation is an ICU one,
 /// since rows are not moved.
-fn placement_collation(env: &CatalogEnv, rel: &Relation, collation: Oid) -> Oid {
+pub fn placement_collation(env: &CatalogEnv, rel: &Relation, collation: Oid) -> Oid {
     match &rel.partition_key {
         Some(key) if !key.placed_by_collation && env.is_icu_collation(collation) => oids::C_COLLATION,
         _ => collation,
@@ -816,7 +924,8 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
                     }
                     let mut failed = None;
                     values.sort_by(|a, b| {
-                        with_collation(env, k.collation, |env| cmp_datums(env, k.ty, &a.0, &b.0)).unwrap_or_else(|e| {
+                        let by = input_order(env, k.ty.oid, k.opclass).map_or(k.ty, TypeId::of);
+                        cmp_key(env, &[KeyOrder { ty: k.ty, by, collation: k.collation }], 0, &a.0, &b.0).unwrap_or_else(|e| {
                             failed = Some(e);
                             Ordering::Equal
                         })
@@ -873,18 +982,22 @@ pub fn all_partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid
 // ---------------------------------------------------------------------------------------------
 
 /// `a` against `b` as values of key item `i`, in the order of its collation.
-pub fn cmp_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
-    let (ty, collation) = keys.get(i).copied().unwrap_or((TypeId::TEXT, 0));
-    with_collation(env, collation, |env| cmp_datums(env, ty, a, b))
+pub fn cmp_key(env: &dyn TypeEnv, keys: &[KeyOrder], i: usize, a: &Datum, b: &Datum) -> Result<Ordering> {
+    let text = KeyOrder { ty: TypeId::TEXT, by: TypeId::TEXT, collation: 0 };
+    let key = keys.get(i).copied().unwrap_or(text);
+    if key.by == key.ty {
+        return with_collation(env, key.collation, |env| cmp_datums(env, key.by, a, b));
+    }
+    with_collation(env, key.collation, |env| cmp_datums(env, key.by, &read_as(a, key.by), &read_as(b, key.by)))
 }
 
-fn key_types_only(keys: &[(TypeId, Oid)]) -> Vec<TypeId> {
-    keys.iter().map(|k| k.0).collect()
+fn key_types_only(keys: &[KeyOrder]) -> Vec<TypeId> {
+    keys.iter().map(|k| k.ty).collect()
 }
 
 /// Compare a range bound value list with a key tuple's prefix: `bound` vs `key` (PG
 /// `partition_rbound_datum_cmp`, sign reversed: this returns the ordering of the BOUND).
-fn cmp_bound_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], bound: &[RangeDatum], key: &[Datum]) -> Result<Ordering> {
+fn cmp_bound_key(env: &dyn TypeEnv, keys: &[KeyOrder], bound: &[RangeDatum], key: &[Datum]) -> Result<Ordering> {
     for (i, b) in bound.iter().enumerate() {
         let o = match b {
             RangeDatum::MinValue => Ordering::Less,
@@ -902,7 +1015,7 @@ fn cmp_bound_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], bound: &[RangeDatum]
 }
 
 /// Compare two range bound value lists (MINVALUE < any value < MAXVALUE).
-pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
+pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
     for i in 0..a.len().max(b.len()) {
         let rank = |d: Option<&RangeDatum>| match d {
             Some(RangeDatum::MinValue) => 0,
@@ -931,7 +1044,7 @@ pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b
 /// treats it as "no other partition matched"). `hash` computes the combined row hash.
 pub fn bound_accepts(
     env: &dyn TypeEnv,
-    keys: &[(TypeId, Oid)],
+    keys: &[KeyOrder],
     bound: &ResolvedBound,
     key: &[Datum],
     row_hash: &mut dyn FnMut() -> Result<u64>,
@@ -1038,7 +1151,7 @@ pub fn hash_extended_proc(env: &dyn TypeEnv, ty: Oid) -> Option<Oid> {
 /// `existing` lists `(name, bound)` of the parent's current partitions; `pos` gives error cursors.
 pub fn check_new_partition_bound(
     env: &dyn TypeEnv,
-    keys: &[(TypeId, Oid)],
+    keys: &[KeyOrder],
     new_name: &str,
     new_bound: &ResolvedBound,
     existing: &[(String, ResolvedBound)],
@@ -1211,7 +1324,7 @@ fn existing_lower<'a>(existing: &'a [(String, ResolvedBound)], name: &str) -> &'
 }
 
 /// Index of the first column where `a` and `b` differ (None when equal).
-fn diff_index(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
+fn diff_index(env: &dyn TypeEnv, keys: &[KeyOrder], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Option<usize>> {
     for i in 0..a.len().min(b.len()) {
         if cmp_bounds(env, keys.get(i..).unwrap_or_default(), &a[i..=i], &b[i..=i])? != Ordering::Equal {
             return Ok(Some(i));
@@ -1222,7 +1335,7 @@ fn diff_index(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[
 
 /// For an empty range check: the column index where `lower >= upper` is decided, `None` when
 /// lower < upper.
-fn first_difference_gt(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], lower: &[RangeDatum], upper: &[RangeDatum]) -> Result<Option<usize>> {
+fn first_difference_gt(env: &dyn TypeEnv, keys: &[KeyOrder], lower: &[RangeDatum], upper: &[RangeDatum]) -> Result<Option<usize>> {
     if cmp_bounds(env, keys, lower, upper)? == Ordering::Less {
         return Ok(None);
     }
@@ -1238,7 +1351,10 @@ pub fn range_text(env: &dyn TypeEnv, types: &[TypeId], vals: &[RangeDatum]) -> R
         parts.push(match v {
             RangeDatum::MinValue => "MINVALUE".to_string(),
             RangeDatum::MaxValue => "MAXVALUE".to_string(),
-            RangeDatum::Value(d) => io::output(&ctx, types.get(i).copied().unwrap_or(TypeId::TEXT), d)?,
+            RangeDatum::Value(d) => {
+                let ty = types.get(i).copied().unwrap_or(TypeId::TEXT);
+                value_sql(ty, &io::output(&ctx, ty, d)?)
+            }
         });
     }
     Ok(format!("({})", parts.join(", ")))

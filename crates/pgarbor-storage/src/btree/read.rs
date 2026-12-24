@@ -255,6 +255,12 @@ impl<'a> RangeIter<'a> {
     /// until an internal frame has `next_child <= len`, descend into that child down to its
     /// leftmost leaf (pushing frames, checking levels), and continue. Empty stack → None.
     pub fn advance(&mut self) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        self.advance_loading(&|_| true)
+    }
+
+    /// [`RangeIter::advance`] that reads the value only of a key `load` wants; the others come with an
+    /// empty value, and their overflow pages are not read.
+    pub(crate) fn advance_loading(&mut self, load: &dyn Fn(&[u8]) -> bool) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
         if self.done {
             return Ok(None);
         }
@@ -274,7 +280,7 @@ impl<'a> RangeIter<'a> {
                             self.done = true;
                             return Ok(None);
                         }
-                        let val = materialize(src, span_value(&page.payload, span));
+                        let val = if load(key) { materialize(src, span_value(&page.payload, span)) } else { Ok(Vec::new()) };
                         let key = key.to_vec();
                         *next += 1;
                         return match val {

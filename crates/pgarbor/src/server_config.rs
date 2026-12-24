@@ -1,0 +1,128 @@
+//! The settings of the server: those given at start ([`crate::OpenOptions::settings`], PostgreSQL's `-c`)
+//! and those `ALTER SYSTEM` stored in the file, which take effect at `pg_reload_conf()` and at the next
+//! open. A running session follows a reload when its next statement starts.
+use std::sync::{Arc, Mutex};
+
+use pgarbor_catalog::acl;
+use pgarbor_catalog::model::acl_mode;
+use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_core::Engine;
+
+use crate::guc::GucTable;
+use crate::guc_def::{find_def, GucContext};
+use crate::session::Session;
+
+/// The `ALTER SYSTEM` settings in force, shared by all sessions of a database.
+#[derive(Default)]
+pub(crate) struct ServerSettings {
+    loaded: Mutex<Loaded>,
+}
+
+/// One load of the stored settings.
+#[derive(Clone, Default)]
+pub(crate) struct Loaded {
+    generation: u64,
+    pub(crate) entries: Arc<Vec<(String, String)>>,
+}
+
+impl ServerSettings {
+    /// Read what is stored (PG `ProcessConfigFile`).
+    pub(crate) fn load(&self, engine: &Engine) -> Result<()> {
+        let entries = Arc::new(engine.branches().auto_conf()?);
+        let mut loaded = self.loaded.lock().unwrap_or_else(|e| e.into_inner());
+        *loaded = Loaded { generation: loaded.generation + 1, entries };
+        Ok(())
+    }
+
+    pub(crate) fn current(&self) -> Loaded {
+        self.loaded.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Refuse to open with a setting that does not exist or has a value it cannot take.
+pub(crate) fn check_start_settings(settings: &[(String, String)]) -> Result<()> {
+    let table = GucTable::new(true);
+    settings.iter().try_for_each(|(name, value)| table.apply_command_line(name, value))
+}
+
+impl Session {
+    /// Take over what a reload changed since the last statement.
+    pub(crate) fn follow_server_settings(&mut self) -> Result<()> {
+        let now = self.db.inner.server.current();
+        if now.generation != self.server_settings.generation {
+            self.guc.reload_file_settings(&self.server_settings.entries, &now.entries)?;
+            self.server_settings = now;
+        }
+        Ok(())
+    }
+
+    /// `ALTER SYSTEM SET name = value` (`values` None: `RESET name`; `name` None: `RESET ALL`).
+    pub(crate) fn alter_system(&mut self, name: Option<&str>, values: Option<&[String]>) -> Result<()> {
+        self.prevent_in_transaction_block("ALTER SYSTEM")?;
+        if self.guc.show("allow_alter_system")? == "off" {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "ALTER SYSTEM is not allowed in this environment"));
+        }
+        let env = self.refresh_env()?;
+        let graph = acl::RoleGraph::build(env.snapshot(), self.database_oid)?;
+        let Some(name) = name else {
+            if !graph.is_superuser(self.user_oid) {
+                return Err(denied("permission denied to perform ALTER SYSTEM RESET ALL".into()));
+            }
+            return self.db.engine().branches().alter_auto_conf(Vec::clear);
+        };
+        if !acl::has_parameter_privilege(env.snapshot(), &graph, self.user_oid, name, acl_mode::ALTER_SYSTEM)? {
+            return Err(denied(format!("permission denied to set parameter \"{name}\"")));
+        }
+        // Custom parameters (`extension.name`) have no definition and are stored as given.
+        let def = find_def(name);
+        if def.is_some_and(|d| NOT_IN_FILES.contains(&d.name)) {
+            return Err(PgError::new(SqlState(*b"55P02"), format!("parameter \"{name}\" cannot be changed")));
+        }
+        match def.map(|d| d.context) {
+            Some(GucContext::Internal) => {
+                return Err(PgError::new(
+                    SqlState(*b"55P02"),
+                    format!("parameter \"{name}\" cannot be changed"),
+                ));
+            }
+            Some(GucContext::Postmaster) => {
+                return Err(PgError::unimplemented(
+                    "GUC-ALTER-SYSTEM-RESTART",
+                    format!("ALTER SYSTEM for parameter \"{name}\", which takes a restart,"),
+                ));
+            }
+            _ => {}
+        }
+        let name = def.map_or_else(|| name.to_ascii_lowercase(), |d| d.name.to_string());
+        // Validated, and stored in the form SHOW gives.
+        let value = match values {
+            Some(values) => Some(GucTable::new(true).file_value(&name, values)?),
+            None => {
+                GucTable::new(true).show_known(&name)?;
+                None
+            }
+        };
+        self.db.engine().branches().alter_auto_conf(|settings| {
+            settings.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+            settings.extend(value.map(|v| (name, v)));
+        })
+    }
+}
+
+/// The parameters that are set in a session and never in a configuration file: those `guc_tables.c`
+/// marks `GUC_DISALLOW_IN_FILE` or `GUC_DISALLOW_IN_AUTO_FILE`, besides the internal ones.
+const NOT_IN_FILES: &[&str] = &[
+    "allow_alter_system",
+    "config_file",
+    "data_directory",
+    "role",
+    "seed",
+    "session_authorization",
+    "transaction_deferrable",
+    "transaction_isolation",
+    "transaction_read_only",
+];
+
+fn denied(message: String) -> PgError {
+    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message)
+}

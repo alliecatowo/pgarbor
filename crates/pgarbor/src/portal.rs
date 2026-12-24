@@ -47,6 +47,8 @@ use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::{open_plan, PlanStream, Row};
+use std::cell::RefCell;
+use crate::row_stream::Outlet;
 use pgarbor_plan::plan::{Plan, PlanKind};
 use pgarbor_sql::ir::BoundStatement;
 use pgarbor_sql::{parse_client, RawStatement};
@@ -83,6 +85,7 @@ pub struct Portal {
     /// The statement's cursor command, when it is one.
     pub(crate) cursor: Option<Rc<SimpleStatement>>,
     pub statement: Option<BoundStatement>,
+    pub(crate) views: Vec<pgarbor_common::Oid>,
     pub plan: Option<Rc<Plan>>,
     pub params: ParamValues,
     pub result_formats: Vec<FormatCode>,
@@ -180,7 +183,7 @@ fn portal_output(
 
 /// Per-column result formats from the Bind message (PG `exec_bind_message`): empty = all text, one entry
 /// = all columns, otherwise exactly one per column.
-fn column_formats(ncols: usize, formats: &[FormatCode]) -> Result<Vec<FormatCode>> {
+pub(crate) fn column_formats(ncols: usize, formats: &[FormatCode]) -> Result<Vec<FormatCode>> {
     match formats {
         [] => Ok(vec![FormatCode::Text; ncols]),
         [one] => Ok(vec![*one; ncols]),
@@ -211,7 +214,7 @@ fn encode_datum(ctx: &IoCtx, ty: TypeId, value: &Datum, format: FormatCode) -> R
 }
 
 /// One DataRow. `formats` must hold one entry per column (see [`column_formats`]).
-fn encode_row_with(
+pub(crate) fn encode_row_with(
     ctx: &IoCtx,
     columns: &[ColumnInfo],
     formats: &[FormatCode],
@@ -227,7 +230,7 @@ fn encode_row_with(
     }
     let mut out: EncodedRow = Vec::with_capacity(row.len());
     for ((col, value), format) in columns.iter().zip(row.iter()).zip(formats.iter()) {
-        let ty = TypeId { oid: col.type_oid, typmod: col.type_mod };
+        let ty = col.value_type();
         out.push(encode_datum(ctx, ty, value, *format)?);
     }
     Ok(out)
@@ -313,6 +316,7 @@ impl Session {
             text: ps.text.clone(),
             cursor: ps.cursor.clone(),
             statement: ps.bound.clone(),
+            views: ps.views.clone(),
             plan,
             params,
             result_formats,
@@ -453,7 +457,13 @@ impl Session {
                 Ok((PortalState::Done { tag }, output))
             }
             PortalState::Buffered { rows, tag } => self.serve_buffered(portal, rows, tag, limit, notices, Vec::new()),
-            PortalState::Streaming(stream) => self.fetch_stream(portal, stream, limit, notices, Vec::new()),
+            PortalState::Streaming(stream) => {
+                // Its first rows have left: what it meets from here on cannot start it again.
+                self.set_output_left(true);
+                let out = self.fetch_stream(portal, stream, limit, notices, Vec::new());
+                self.set_output_left(false);
+                out
+            }
             PortalState::Ready => match (portal.plan.as_ref(), portal.statement.as_ref()) {
                 (Some(_), Some(BoundStatement::Query(_))) => self.start_stream(portal, limit, notices),
                 _ => self.run_once(portal, limit, notices),
@@ -471,9 +481,13 @@ impl Session {
         notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
         let mut attempt = 0;
+        let queued = self.pending_notices.len();
+        self.rows_left = false;
         self.notices_sent = 0;
         let outcome = loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
+            self.pending_notices.truncate(queued);
             let mut raised = notices.clone();
             let run = self
                 .open_stream(portal, limit.is_some(), &mut raised)
@@ -483,7 +497,8 @@ impl Session {
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
                         && self.read_committed()
-                        && !self.mid_statement_commit => {}
+                        && !self.mid_statement_commit
+                        && !self.rows_left => {}
                 other => break other,
             }
         };
@@ -523,6 +538,8 @@ impl Session {
     ) -> Result<PlanStream> {
         let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("portal executed outside a transaction"))?;
         txn.begin_statement()?;
+        // Bind took no lock that lasts: each execution holds the views to the end of the transaction.
+        self.lock_views(&portal.views)?;
         let env = self.refresh_env()?;
         self.replan_portal(portal, &env)?;
         let plan = portal.plan.clone().ok_or_else(|| PgError::internal("the portal has no plan"))?;
@@ -544,21 +561,37 @@ impl Session {
         Ok(stream)
     }
 
+    fn set_output_left(&mut self, left: bool) {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.set_output_left(left);
+        }
+    }
+
     fn pull_stream(
         &mut self,
         portal: &Portal,
         stream: &mut PlanStream,
         limit: Option<usize>,
         notices: &mut Vec<PgError>,
+        outlet: Option<&Rc<RefCell<Outlet>>>,
     ) -> Result<Vec<Row>> {
         let env = self.refresh_env()?;
-        let (rows, side) = self.with_exec(
+        let mut queued = outlet.map(|_| std::mem::take(notices)).unwrap_or_default();
+        let done = self.with_exec(
             plan_command(stream.kind),
             &env,
             portal.params.values.clone(),
             portal.params.types.clone(),
-            |cx| stream.fetch(cx, limit),
-        )?;
+            |cx| match outlet {
+                Some(outlet) if stream.kind == PlanKind::Select => {
+                    cx.se.notices.borrow_mut().append(&mut queued);
+                    pgarbor_exec::outlet::fetch_through(stream, cx, limit, &crate::row_stream::as_exec(outlet))
+                }
+                _ => stream.fetch(cx, limit),
+            },
+        );
+        self.rows_left |= outlet.is_some_and(|o| o.borrow().sent);
+        let (rows, side) = done?;
         notices.extend(side.notices);
         Ok(rows)
     }
@@ -575,7 +608,7 @@ impl Session {
             }
             _ => return Err(PgError::internal("the portal does not stream rows")),
         };
-        let rows = self.pull_stream(&portal, &mut stream, Some(limit), &mut notices)?;
+        let rows = self.pull_stream(&portal, &mut stream, Some(limit), &mut notices, None)?;
         let done = stream.is_done();
         if !done {
             portal.state = PortalState::Streaming(stream);
@@ -652,7 +685,10 @@ impl Session {
                         }
                     },
                 };
-                let rows = self.pull_stream(portal, &mut stream, wanted, &mut notices)?;
+                self.set_output_left(true);
+                let rows = self.pull_stream(portal, &mut stream, wanted, &mut notices, None);
+                self.set_output_left(false);
+                let rows = rows?;
                 self.pending_notices.append(&mut notices);
                 if !stream.is_done() {
                     portal.state = PortalState::Streaming(stream);
@@ -674,13 +710,18 @@ impl Session {
         mut notices: Vec<PgError>,
         param_status: Vec<(String, String)>,
     ) -> Result<(PortalState, PortalOutput)> {
-        let rows = self.pull_stream(portal, &mut stream, limit, &mut notices)?;
+        let outlet = match portal.columns.as_ref() {
+            Some(columns) if self.row_sink.is_some() => self.row_outlet(columns.clone(), &portal.result_formats, false)?,
+            _ => None,
+        };
+        let rows = self.pull_stream(portal, &mut stream, limit, &mut notices, outlet.as_ref())?;
+        let left = outlet.map_or(0, |o| o.borrow().rows);
         let encoded = self.encode_portal_rows(portal, &rows)?;
         if stream.is_done() {
             // PG `PortalRunSelect`: a SELECT is tagged with the rows of this Execute only, and running
             // a finished portal again returns none.
             let (tag, done) = match stream.kind {
-                PlanKind::Select => (format!("SELECT {}", rows.len()), "SELECT 0".to_string()),
+                PlanKind::Select => (format!("SELECT {}", left + rows.len()), "SELECT 0".to_string()),
                 _ => (stream.command_tag(), stream.command_tag()),
             };
             Ok((PortalState::Done { tag: done }, portal_output(encoded, status_for(&tag), notices, param_status)))
@@ -740,7 +781,11 @@ impl Session {
                         portal_output(Vec::new(), PortalStatus::Empty, notices, Vec::new()),
                     ));
                 };
-                self.run_statement(raw, &portal.params)?
+                // An Execute has no RowDescription to send: what runs here returns its rows whole.
+                let sink = self.row_sink.take();
+                let run = self.run_statement(raw, &portal.params);
+                self.row_sink = sink;
+                run?
             }
         };
         notices.extend(out.notices);
@@ -854,6 +899,7 @@ mod tests {
                 type_len: 4,
                 table_oid: 0,
                 column_attnum: 0,
+                record_shape: -1,
             },
             ColumnInfo {
                 name: "b".to_string(),
@@ -862,6 +908,7 @@ mod tests {
                 type_len: 4,
                 table_oid: 0,
                 column_attnum: 0,
+                record_shape: -1,
             },
         ];
         let formats = [FormatCode::Binary, FormatCode::Text];
@@ -1072,7 +1119,7 @@ impl Session {
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
         };
         Ok(StatementOutput {
-            earlier: Vec::new(), result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(), result_formats,
+            earlier: Vec::new(), result, notices: self.take_notices(), param_status: self.take_reported_changes(), result_formats,
         })
     }
 }

@@ -57,7 +57,7 @@ fn copy_import_stream_preserves_rows() {
 #[test]
 fn unsupported_dump_inventory_never_publishes_partial_file() {
     let c=Cli::new();c.init();
-    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int); GRANT SELECT (a) ON unsupported TO PUBLIC; CREATE TABLE also_unsupported(a int); GRANT SELECT (a) ON also_unsupported TO PUBLIC"));
+    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int GENERATED ALWAYS AS (1) STORED); CREATE TABLE also_unsupported(a int GENERATED ALWAYS AS (2) STORED)"));
     let dump=c.dir.path().join("must-not-exist.sql");
     let output=c.run(&["dump",path(&c.db),"--output",path(&dump)]);
     code(&output,8);
@@ -236,9 +236,7 @@ fn dump_import_replays_multi_schema_forward_and_self_fks_indexes_and_special_lit
 #[test]
 fn dump_safely_refuses_what_it_cannot_write_without_publishing() {
     let cases = [
-        ("column_grant", "CREATE TABLE t(a int); GRANT SELECT (a) ON t TO PUBLIC;"),
-        ("default_privileges", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;"),
-        ("function_comment", "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; COMMENT ON FUNCTION f() IS 'one';"),
+        ("access_method", "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler;"),
     ];
     for (label, sql) in cases {
         let c = Cli::new();
@@ -560,8 +558,8 @@ fn dump_import_restores_statistics_text_search_and_column_settings() {
     let rows=|sql:&str| json_ok(c.run(&["--json","exec",path(&dest),"-c",sql]))["statements"][0]["rows"].clone();
     assert_eq!(rows("SELECT stxname::text, stxstattarget::text, stxkind::text FROM pg_statistic_ext ORDER BY 1"),json!([["St2",null,"{d,f,m,e}"],["st","77","{d}"]]));
     assert_eq!(rows("SELECT mapdict::regdictionary::text FROM pg_ts_config_map WHERE mapcfg='cfg'::regconfig AND maptokentype=1 ORDER BY mapseqno"),json!([["simp"],["s2.\"Syn\""],["english_stem"]]));
-    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, attoptions::text FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
-        json!([["a","55","p","","{n_distinct=5}"],["c",null,"e","p",null]]));
+    assert_eq!(rows("SELECT attname::text, attstattarget::text, attstorage::text, attcompression::text, regexp_replace(attoptions::text, 'pg_attver=[0-9]+', 'pg_attver=N') FROM pg_attribute WHERE attrelid='t'::regclass AND attname IN ('a','c') ORDER BY 1"),
+        json!([["a","55","p","","{pg_attver=N,n_distinct=5}"],["c",null,"e","p","{pg_attver=N}"]]));
     let again=c.dir.path().join("again.sql");
     ok(c.run(&["dump",path(&dest),"--output",path(&again)]));
     assert_eq!(std::fs::read_to_string(&again).expect("second dump"),std::fs::read_to_string(&dump).expect("first dump"));

@@ -258,7 +258,15 @@ fn custom_type_name(b: &mut Binder, name: &ObjectName, mods: &[String], pos: Opt
         let v = m.trim().parse::<i32>().map_err(|_| diag::syntax_error_near(m, pos))?;
         typmods.push(v);
     }
-    Ok(TypeName { schema: qn.schema, name: qn.name, quoted, typmods, array_dims: 0, interval_range: None })
+    Ok(TypeName {
+        schema: qn.schema,
+        name: qn.name,
+        quoted,
+        typmods,
+        array_dims: 0,
+        interval_range: None,
+        deferred_typmod: None,
+    })
 }
 
 /// `elem[]`, `elem ARRAY`, `elem ARRAY[n]`, `ARRAY<elem>`: the element name with one more dimension.
@@ -341,7 +349,7 @@ fn float_precision_position(src: &crate::source::SourceMap, pos: Option<u32>) ->
 }
 
 /// The parts of a `rel.col%TYPE` reference (`parser::pct_type_refs` writes it as one marker identifier).
-fn pct_type_parts(name: &ObjectName) -> Option<Vec<String>> {
+pub(super) fn pct_type_parts(name: &ObjectName) -> Option<Vec<String>> {
     match name.0.as_slice() {
         [ObjectNamePart::Identifier(id)] => id
             .value

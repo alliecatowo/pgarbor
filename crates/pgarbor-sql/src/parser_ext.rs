@@ -34,7 +34,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     let h = heads(tokens);
     let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
     let verb = at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP");
-    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY") || (at(0, "DROP") && (at(3, "PARSER") || at(3, "TEMPLATE"))))
+    if verb && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "CONFIGURATION") || at(3, "DICTIONARY") || at(3, "PARSER") || at(3, "TEMPLATE"))
     {
         return true;
     }
@@ -51,7 +51,7 @@ pub(super) fn is_ext_statement(tokens: &[TokenWithSpan]) -> bool {
     if (at(0, "CREATE") || at(0, "ALTER") || at(0, "DROP")) && (at(1, "PUBLICATION") || at(1, "SUBSCRIPTION")) {
         return true;
     }
-    if is_foreign_object(&h) || alters_table_options(tokens) {
+    if is_foreign_object(&h) || alters_table_options(tokens) || is_import_foreign_schema(&h) {
         return true;
     }
     if is_depends_on_extension(tokens) {
@@ -268,19 +268,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         cx.finish()?;
         return Ok(stmt);
     }
-    if at(0, "DROP") && at(1, "TEXT") && at(2, "SEARCH") && (at(3, "PARSER") || at(3, "TEMPLATE")) {
-        for word in ["DROP", "TEXT", "SEARCH"] {
-            cx.expect_word(word)?;
-        }
-        let template = !cx.word("PARSER");
-        if template {
-            cx.expect_word("TEMPLATE")?;
-        }
-        let if_exists = parse_if_exists(cx)?;
-        let names = cx.comma_list(|cx| cx.object_name())?;
-        parse_drop_behavior(cx);
+    if at(1, "TEXT") && at(2, "SEARCH") && (at(3, "PARSER") || at(3, "TEMPLATE")) {
+        let stmt = parse_ts_support(cx, at(0, "CREATE"), at(0, "DROP"))?;
         cx.finish()?;
-        return Ok(ExtStmt::DropTsParsers { template, names, if_exists });
+        return Ok(stmt);
     }
     if at(0, "CREATE") && at(1, "ACCESS") && at(2, "METHOD") {
         let stmt = parse_create_access_method(cx)?;
@@ -296,6 +287,11 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<ExtStmt> {
         let cascade = parse_drop_behavior(cx);
         cx.finish()?;
         return Ok(ExtStmt::DropAccessMethod { if_exists, names, cascade });
+    }
+    if is_import_foreign_schema(&h) {
+        let stmt = parse_import_foreign_schema(cx)?;
+        cx.finish()?;
+        return Ok(ExtStmt::Foreign(stmt));
     }
     if is_foreign_object(&h) || alters_table_options(&cx.tokens) {
         let stmt = parse_foreign_object(cx)?;
@@ -1111,6 +1107,41 @@ fn alter_table_options(cx: &mut Cx<'_>, foreign: bool) -> Result<ForeignStmt> {
         Ok((Some(column), alter_options(c)?))
     })?;
     Ok(ForeignStmt::TableOptions { foreign, if_exists, table, actions })
+}
+
+/// `IMPORT FOREIGN SCHEMA`.
+fn is_import_foreign_schema(h: &[String]) -> bool {
+    let at = |i: usize, w: &str| h.get(i).is_some_and(|x| x == w);
+    at(0, "IMPORT") && at(1, "FOREIGN") && at(2, "SCHEMA")
+}
+
+/// `IMPORT FOREIGN SCHEMA remote [LIMIT TO (..) | EXCEPT (..)] FROM SERVER server INTO local [OPTIONS (..)]`.
+fn parse_import_foreign_schema(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
+    cx.expect_word("IMPORT")?;
+    cx.expect_word("FOREIGN")?;
+    cx.expect_word("SCHEMA")?;
+    let remote_schema = cx.ident()?;
+    let names = |cx: &mut Cx<'_>| -> Result<Vec<Ident>> {
+        cx.expect_token(&Token::LParen)?;
+        let names = cx.comma_list(|c| c.ident())?;
+        cx.expect_token(&Token::RParen)?;
+        Ok(names)
+    };
+    let limit = if cx.word("LIMIT") {
+        cx.expect_word("TO")?;
+        ImportLimit::Only(names(cx)?)
+    } else if cx.word("EXCEPT") {
+        ImportLimit::Except(names(cx)?)
+    } else {
+        ImportLimit::All
+    };
+    cx.expect_word("FROM")?;
+    cx.expect_word("SERVER")?;
+    let server = cx.ident()?;
+    cx.expect_word("INTO")?;
+    let local_schema = cx.ident()?;
+    let options = create_options(cx)?;
+    Ok(ForeignStmt::ImportSchema { server, remote_schema, limit, local_schema, options })
 }
 
 fn parse_foreign_object(cx: &mut Cx<'_>) -> Result<ForeignStmt> {
@@ -1987,9 +2018,10 @@ fn object_ref(cx: &mut Cx<'_>) -> Result<ObjectRef> {
                 named(cx, "TEXT SEARCH DICTIONARY")?
             } else if cx.word("CONFIGURATION") {
                 named(cx, "TEXT SEARCH CONFIGURATION")?
-            } else if cx.word("PARSER") || cx.word("TEMPLATE") {
-                cx.object_name()?;
-                ObjectRef::Other { keyword: "TEXT SEARCH".into() }
+            } else if cx.word("PARSER") {
+                named(cx, "TEXT SEARCH PARSER")?
+            } else if cx.word("TEMPLATE") {
+                named(cx, "TEXT SEARCH TEMPLATE")?
             } else {
                 return Err(cx.fail_here());
             }
@@ -2026,13 +2058,11 @@ fn parse_security_label(cx: &mut Cx<'_>) -> Result<ExtStmt> {
     cx.expect_word("LABEL")?;
     let provider = if cx.word("FOR") { Some(non_reserved_word_or_sconst(cx)?) } else { None };
     cx.expect_word("ON")?;
-    security_label_object(cx)?;
+    let object = security_label_object(cx)?;
     cx.expect_word("IS")?;
-    if !cx.word("NULL") {
-        sconst(cx)?;
-    }
+    let label = if cx.word("NULL") { None } else { Some(sconst(cx)?) };
     cx.finish()?;
-    Ok(ExtStmt::SecurityLabel { provider })
+    Ok(ExtStmt::SecurityLabel { provider, object, label })
 }
 
 /// `NonReservedWord_or_Sconst` kept as an identifier (a string constant is a quoted one).
@@ -2044,16 +2074,15 @@ fn non_reserved_word_or_sconst(cx: &mut Cx<'_>) -> Result<Ident> {
 }
 
 /// The object designator of SECURITY LABEL, which has its own list of kinds (no OPERATOR, CAST or TRANSFORM).
-fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
+fn security_label_object(cx: &mut Cx<'_>) -> Result<ObjectRef> {
     let t = cx.peek();
     if cx.word("COLUMN") {
-        cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Column(cx.object_name()?));
     }
     if cx.word("LARGE") {
         cx.expect_word("OBJECT")?;
         cx.numeric()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "LARGE OBJECT".into() });
     }
     if cx.word("TEXT") {
         cx.expect_word("SEARCH")?;
@@ -2061,11 +2090,16 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
             return Err(cx.fail_here());
         }
         cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "TEXT SEARCH".into() });
     }
     if cx.word("STATISTICS") {
         cx.object_name()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "STATISTICS".into() });
+    }
+    for kw in ["DATABASE", "ROLE", "TABLESPACE"] {
+        if cx.word(kw) {
+            return Ok(ObjectRef::Named { keyword: kw.into(), name: ObjectName::from(vec![cx.ident()?]) });
+        }
     }
     let named = if cx.word("ACCESS") {
         cx.expect_word("METHOD")?;
@@ -2081,13 +2115,13 @@ fn security_label_object(cx: &mut Cx<'_>) -> Result<()> {
     };
     if named {
         cx.ident()?;
-        return Ok(());
+        return Ok(ObjectRef::Other { keyword: "NAMED".into() });
     }
     // `OPERATOR` and `CAST` have comments but no security labels.
     if is_word(&t, "OPERATOR") || is_word(&t, "CAST") || is_word(&t, "TRANSFORM") {
         return Err(cx.fail_at(&t));
     }
-    object_ref(cx).map(|_| ())
+    object_ref(cx)
 }
 
 /// Helper used by tests: the folded name of an ObjectName part list.
@@ -2270,6 +2304,27 @@ fn parse_ts_dictionary(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtS
         return Ok(ExtStmt::AlterTsDictionaryOptions { name, defs: definition(cx)? });
     }
     Ok(ExtStmt::AlterTsDictionary { name, action: alter_act(cx, true, true, true)? })
+}
+
+fn parse_ts_support(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {
+    cx.expect_word(if create { "CREATE" } else if drop { "DROP" } else { "ALTER" })?;
+    cx.expect_word("TEXT")?;
+    cx.expect_word("SEARCH")?;
+    let template = !cx.word("PARSER");
+    if template {
+        cx.expect_word("TEMPLATE")?;
+    }
+    if drop {
+        let if_exists = parse_if_exists(cx)?;
+        let names = cx.comma_list(|c| c.object_name())?;
+        let cascade = parse_drop_behavior(cx);
+        return Ok(ExtStmt::DropTsParsers { template, names, if_exists, cascade });
+    }
+    let name = cx.object_name()?;
+    if create {
+        return Ok(ExtStmt::CreateTsSupport { template, name, defs: definition(cx)? });
+    }
+    Ok(ExtStmt::AlterTsSupport { template, name, action: alter_act(cx, true, false, true)? })
 }
 
 fn parse_ts_config(cx: &mut Cx<'_>, create: bool, drop: bool) -> Result<ExtStmt> {

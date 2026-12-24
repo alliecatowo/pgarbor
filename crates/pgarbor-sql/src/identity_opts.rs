@@ -28,6 +28,8 @@ pub struct IdentityGroup {
     pub sequence_schema: Option<String>,
     /// `SEQUENCE NAME` had more than two name parts (catalog-qualified); bound as unimplemented.
     pub sequence_name_multipart: bool,
+    /// `LOGGED` / `UNLOGGED`: the identity sequence's persistence, where it is not the table's.
+    pub logged: Option<bool>,
     /// The other options, in written order (`sequence.rs`-style: `IncrementBy(expr, has_by)`, ...).
     pub options: Vec<AstSeqOpt>,
 }
@@ -119,7 +121,12 @@ fn fold(id: &sqlparser::ast::Ident) -> String {
 fn parse_group(p: &mut Parser) -> std::result::Result<IdentityGroup, ParserError> {
     let mut g = IdentityGroup::default();
     while !matches!(p.peek_token().token, Token::EOF) {
-        if is_word(&p.peek_token().token, "SEQUENCE") {
+        if is_word(&p.peek_token().token, "LOGGED") || is_word(&p.peek_token().token, "UNLOGGED") {
+            let logged = is_word(&p.next_token().token, "LOGGED");
+            if g.logged.replace(logged).is_some() {
+                return Err(ParserError::ParserError("conflicting or redundant options".into()));
+            }
+        } else if is_word(&p.peek_token().token, "SEQUENCE") {
             p.next_token();
             if !is_word(&p.peek_token().token, "NAME") {
                 return p.expected("NAME", p.peek_token());

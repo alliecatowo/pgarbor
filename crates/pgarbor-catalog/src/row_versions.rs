@@ -111,6 +111,8 @@ fn take_u32(rest: &mut &[u8]) -> Result<u32> {
 pub struct CatalogVersions {
     pub(crate) objects: BTreeMap<(Oid, ObjKind), ObjectVersions>,
     pub(crate) comments: BTreeMap<DescriptionKey, RowVersion>,
+    /// Versions of the security label rows (amendment pgarbor-catalog-seclabel).
+    pub(crate) seclabels: BTreeMap<SecLabelKey, RowVersion>,
 }
 
 /// The version of a row nothing is recorded for.
@@ -196,7 +198,9 @@ fn changed_parts(old: &CatalogObject, new: &CatalogObject, members: &mut Vec<Oid
             let before = crate::txn::parents(old);
             for p in crate::txn::parents(new) {
                 members.push(p);
-                note(p, !before.contains(&p));
+                // DETACH .. CONCURRENTLY marks the row of the partition edge.
+                let marked = old.detach_pending != new.detach_pending && new.partition_of.as_ref().is_some_and(|(q, _)| *q == p);
+                note(p, !before.contains(&p) || marked);
             }
             note(VIEW_RULE, old.view.as_ref().map(|v| &v.query) != new.view.as_ref().map(|v| &v.query));
             let foreign = |r: &Relation| r.foreign.as_ref().map(|f| (f.server, f.options.clone()));
@@ -370,7 +374,7 @@ impl<'a> RowVersions<'a> {
         for r in data.relations.values() {
             within.insert(r.rowtype, (r.oid, ROW_TYPE));
             within.insert(r.array_type, (r.oid, ROW_TYPE));
-            if let Some(toast) = r.toast {
+            if let Some(toast) = &r.toast {
                 within.insert(toast.table, (r.oid, TOAST_ROW));
                 within.insert(toast.index, (r.oid, TOAST_INDEX_ROW));
             }
@@ -411,6 +415,15 @@ impl<'a> RowVersions<'a> {
             let recorded = comments.get(&key).copied();
             Ok(recorded.unwrap_or(if self.snapshot.data().descriptions.contains_key(&key) { FROZEN } else { BOOTSTRAP }))
         };
+        let text = |i: usize| match row.get(i) {
+            Some(Datum::Text(t)) => Ok(t.clone()),
+            _ => Err(PgError::internal(format!("row of system catalog {} without text in column {}", self.relation, i + 1))),
+        };
+        let seclabel = |objsubid: i32, provider: String| -> Result<RowVersion> {
+            let key = SecLabelKey { target: DescriptionKey { objoid: oid(0)?, classoid: oid(1)?, objsubid }, provider };
+            let data = self.snapshot.data();
+            Ok(data.versions.seclabels.get(&key).copied().unwrap_or(if data.seclabels.contains_key(&key) { FROZEN } else { BOOTSTRAP }))
+        };
         let column = |i: usize| u32::try_from(number(i)).unwrap_or(MAIN);
         Ok(match self.relation {
             relid::PG_ATTRIBUTE => {
@@ -429,6 +442,8 @@ impl<'a> RowVersions<'a> {
             relid::PG_AMOP | relid::PG_AMPROC => self.object(oid(1)?, oid(0)?),
             relid::PG_REWRITE if !self.within.contains_key(&oid(0)?) => self.object(oid(2)?, VIEW_RULE),
             relid::PG_DESCRIPTION => comment(number(2))?,
+            relid::PG_SECLABEL => seclabel(number(2), text(3)?)?,
+            relid::PG_SHSECLABEL => seclabel(0, text(2)?)?,
             relid::PG_SHDESCRIPTION => comment(0)?,
             // A dependency is recorded with the object that depends.
             relid::PG_DEPEND => self.snapshot.data().versions.created(self.owner(oid(1)?)),
@@ -465,7 +480,7 @@ impl<'a> RowVersions<'a> {
 
 impl CatalogVersions {
     /// The version that created the object `oid`.
-    fn created(&self, oid: Oid) -> RowVersion {
+    pub(crate) fn created(&self, oid: Oid) -> RowVersion {
         let objects = self.objects.range((oid, ObjKind::Namespace)..=(oid, ObjKind::ParameterAcl));
         objects.map(|(_, versions)| versions.created).min().unwrap_or(unrecorded(oid))
     }

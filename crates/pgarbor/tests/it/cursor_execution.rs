@@ -255,6 +255,19 @@ fn a_cursor_on_a_view_reads_under_the_role_of_the_moment_and_a_revoke_comes_too_
 }
 
 #[test]
+fn a_cursor_parameter_that_needs_quoting_can_be_passed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        r#"CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+           DECLARE c CURSOR ("My Arg" int) FOR SELECT "My Arg"; x int;
+           BEGIN OPEN c(5); FETCH c INTO x; CLOSE c; RETURN x; END $$"#,
+    );
+    assert_eq!(seen(&mut s, "SELECT f()"), "5");
+}
+
+#[test]
 fn a_zero_fetch_from_a_refcursor_over_a_data_change_still_runs_it() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");

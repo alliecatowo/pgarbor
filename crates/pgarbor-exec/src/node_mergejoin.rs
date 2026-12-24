@@ -29,6 +29,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{JoinType, MergeJoinNode, MergeKey, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::compare;
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::Datum;
@@ -102,9 +103,13 @@ impl MergeJoinOp {
     /// Compare a left key vector with a right key vector (both non-NULL in every column) using the
     /// left keys' types and ordering flags (`compare::cmp_sort`, PG `ExecQual`-free merge comparison).
     fn cmp_keys(&self, ex: &Executor, a: &[Datum], b: &[Datum]) -> Result<Ordering> {
-        for (k, (x, y)) in self.left_keys.iter().zip(a.iter().zip(b.iter())) {
+        for (at, (k, (x, y))) in self.left_keys.iter().zip(a.iter().zip(b.iter())).enumerate() {
+            // Two types of one family are compared in the wider one.
+            let other = self.right_keys.get(at).map_or(k.expr.ty, |r| r.expr.ty);
+            let ty = join_key_type(k.expr.ty, other).ok_or_else(|| PgError::internal("merge join key types differ"))?;
+            let (x, y) = (widen_join_key(x.clone(), ty), widen_join_key(y.clone(), ty));
             let o = with_collation(&ex.se().env, k.expr.collation, |env| {
-                compare::cmp_sort(env, k.expr.ty, x, y, k.descending, k.nulls_first)
+                compare::cmp_sort(env, ty, &x, &y, k.descending, k.nulls_first)
             })?;
             if o != Ordering::Equal {
                 return Ok(o);
@@ -339,7 +344,7 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         return Err(PgError::internal("merge join key counts differ"));
     }
     for (l, r) in n.left_keys.iter().zip(n.right_keys.iter()) {
-        if l.expr.ty != r.expr.ty {
+        if join_key_type(l.expr.ty, r.expr.ty).is_none() {
             return Err(PgError::internal("merge join key types differ"));
         }
     }

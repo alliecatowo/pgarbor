@@ -89,6 +89,10 @@ pub trait RowSource {
     fn affected_rows(&self) -> Option<u64> {
         None
     }
+    /// Run a partial aggregation and hand on its states, one set per participant; `None` for other operators.
+    fn take_partial(&mut self, _ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        Ok(None)
+    }
     /// The other work of a scan so far (EXPLAIN ANALYZE).
     fn scan_counters(&self) -> ScanCounters {
         ScanCounters::default()
@@ -200,6 +204,8 @@ pub struct HashedRows {
     pub full: std::collections::HashSet<EncodedRow>,
     /// Rows holding a NULL: they can only make the test NULL.
     pub partial: std::collections::HashSet<EncodedRow>,
+    /// The epochs of the parameter frames that the rows were read with.
+    pub frames: Vec<u64>,
 }
 
 /// Runtime form of one `SubPlanDef`.
@@ -306,8 +312,12 @@ pub struct RecStream {
 /// Mutable per-execution state that is not part of any single operator.
 #[derive(Default)]
 pub struct Runtime {
+    /// Compression methods of values of the row being written.
+    pub(crate) carried: Vec<crate::carried::Carried>,
     /// Parameter frames for `OuterRef` (module docs), innermost last.
     pub outer: Vec<Rc<Vec<Datum>>>,
+    /// The epoch of each frame of `outer`.
+    pub(crate) outer_epochs: Vec<u64>,
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
     /// operators compare it to decide whether a cached input is still valid.
     pub epoch: u64,
@@ -315,6 +325,9 @@ pub struct Runtime {
     pub outside_epoch: u64,
     /// The last epoch given out.
     pub epochs: u64,
+    /// The rows that row sub-plans (by plan id) have returned for the input row being evaluated; `None`
+    /// outside such an evaluation, where every read runs its sub-plan ([`Executor::per_row`]).
+    pub(crate) row_reads: Option<Vec<(usize, Datum)>>,
     /// Resolved function handles (filled lazily by the evaluator), keyed by the role that passed the
     /// EXECUTE check, then the `pg_proc` OID.
     pub funcs: HashMap<(Oid, Oid), FuncHandle>,
@@ -324,6 +337,8 @@ pub struct Runtime {
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,
+    /// Where each sub-plan's nodes start in the actuals.
+    pub(crate) subplan_actuals: Vec<usize>,
     /// EXPLAIN ANALYZE actuals by pre-order node index (see [`Instrumented`]).
     pub stats: Option<Rc<RefCell<Vec<NodeActual>>>>,
     /// Stores whose space the nodes report, by node index. Several nodes can share one.
@@ -342,6 +357,8 @@ pub struct Runtime {
     pub(crate) checked_tables: Vec<(Oid, LockMode)>,
     /// The partitions the statement has routed rows to or through, which it has locked.
     pub(crate) routed: std::collections::HashSet<Oid>,
+    /// The leaf partitions an upsert has checked for their replica identity.
+    pub(crate) upsert_leaves: std::collections::HashSet<Oid>,
     /// Command id and row versions of the statement ([`crate::rowver`]).
     pub(crate) versions: crate::rowver::StatementVersions,
 }
@@ -356,6 +373,15 @@ pub struct Executor<'r, 'c, 'a> {
 impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
     pub fn new(rt: &'r mut Runtime, cx: &'c mut ExecContext<'a>) -> Executor<'r, 'c, 'a> {
         Executor { rt, cx }
+    }
+
+    /// Evaluate with `f` what reads fields of one row of a sub-select: each row sub-plan runs once, at its
+    /// first read (PG `ROWCOMPARE_SUBLINK` and `MULTIEXPR_SUBLINK`).
+    pub(crate) fn per_row<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = self.rt.row_reads.replace(Vec::new());
+        let result = f(self);
+        self.rt.row_reads = outer;
+        result
     }
 
     /// The lock the statement has, or wants, on `relation` because it is a target or below one.
@@ -396,12 +422,14 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
         self.rt.outer.push(params);
+        self.rt.outer_epochs.push(epoch);
         let outside = std::mem::replace(&mut self.rt.epoch, epoch);
         let further_out = std::mem::replace(&mut self.rt.outside_epoch, outside);
         let r = f(self);
         self.rt.epoch = outside;
         self.rt.outside_epoch = further_out;
         self.rt.outer.pop();
+        self.rt.outer_epochs.pop();
         r
     }
 
@@ -497,6 +525,26 @@ impl Instrumented {
 }
 
 impl RowSource for Instrumented {
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
+        let groups = self.inner.take_partial(ex)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if let Some(a) = self.stats.borrow_mut().get_mut(self.index) {
+            // The states of every participant, or of every partition below an Append.
+            if !std::mem::replace(&mut self.started, true) {
+                a.loops += 1;
+                a.startup_ms += ms;
+            }
+            a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
+            a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
+            a.scan = self.inner.scan_counters();
+            a.rows += groups.iter().flatten().map(crate::node_agg::PartialGroups::len).sum::<usize>() as f64;
+        }
+        Ok(groups)
+    }
     fn read_both_ways(&mut self) -> bool {
         self.inner.read_both_ways()
     }
@@ -509,7 +557,9 @@ impl RowSource for Instrumented {
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
         let r = self.inner.next(ex)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut s = self.stats.borrow_mut();
         if let Some(a) = s.get_mut(self.index) {
@@ -519,6 +569,7 @@ impl RowSource for Instrumented {
                 a.startup_ms += ms;
             }
             a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
             if r.is_some() {
                 a.rows += 1.0;
             }
@@ -557,6 +608,11 @@ pub struct PlanStream {
     pub(crate) rt: Runtime,
     /// Statement kind (command tag).
     pub kind: PlanKind,
+    /// The rows a fetch had produced when it failed.
+    partial: Vec<Row>,
+    /// Where the last fetch's notices were raised: `(n, r)` = the statement's first `n` queued
+    /// notices were there before its row `r`.
+    notice_marks: Vec<(usize, usize)>,
     /// Result columns (RowDescription); empty for DML without RETURNING.
     pub desc: Vec<ColumnDesc>,
     pub(crate) done: bool,
@@ -622,7 +678,13 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
     use pgarbor_plan::plan::NodeKind;
     let table = match &node.kind {
         NodeKind::SeqScan(n) => Some(&n.table),
+        NodeKind::IndexScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => {
+            return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
+        }
         NodeKind::IndexScan(n) => Some(&n.table),
+        NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => {
+            return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
+        }
         NodeKind::BitmapHeapScan(n) => Some(&n.table),
         NodeKind::VirtualScan(n) => return crate::node_scan::lock_virtual_relation(ex, n.table.oid),
         NodeKind::LockRows(n) => {
@@ -639,7 +701,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
 
 impl PlanStream {
     pub(crate) fn from_parts(root: Box<dyn RowSource>, rt: Runtime, kind: PlanKind, desc: Vec<ColumnDesc>) -> PlanStream {
-        PlanStream { root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
+        PlanStream { partial: Vec::new(), notice_marks: Vec::new(), root, rt, in_use: None, functions: Rc::default(), trigger_stats: None, kind, desc, done: false, returned: 0, affected: None, view: None, both_ways: false, hold_after: false, after_view: None, after: Vec::new(), changes: Vec::new(), writes: false, locks_rows: false, ran: false }
     }
 
     /// Fetch up to `max_rows` rows (`None` = all). Sets `is_done()` when the operator returned
@@ -649,6 +711,15 @@ impl PlanStream {
     /// Safe to call again after completion (returns nothing).
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Row>> {
         self.fetch_with(cx, max_rows, true)
+    }
+
+    /// What the failed [`Self::fetch`] had produced before its error.
+    pub(crate) fn take_partial(&mut self) -> Vec<Row> {
+        std::mem::take(&mut self.partial)
+    }
+
+    pub(crate) fn take_notice_marks(&mut self) -> Vec<(usize, usize)> {
+        std::mem::take(&mut self.notice_marks)
     }
 
     /// `fetch` for a caller that writes each row out before the statement's row events fire: PG streams
@@ -810,15 +881,30 @@ impl PlanStream {
         if std::mem::take(&mut self.writes) {
             self.run_to_completion(cx)?;
         }
-        let PlanStream { root, rt, .. } = self;
+        let PlanStream { root, rt, notice_marks, .. } = self;
         let mut ex = Executor::new(rt, cx);
+        notice_marks.clear();
+        let mut seen = ex.cx.se.notices.borrow().len();
         loop {
             if let Some(m) = max_rows {
                 if out.len() >= m {
                     break;
                 }
             }
-            match root.next(&mut ex)? {
+            let next = root.next(&mut ex);
+            let raised = ex.cx.se.notices.borrow().len();
+            if raised > seen {
+                notice_marks.push((raised, out.len()));
+                seen = raised;
+            }
+            let next = match next {
+                Ok(next) => next,
+                Err(error) => {
+                    self.partial = out;
+                    return Err(error);
+                }
+            };
+            match next {
                 Some(r) => out.push(r),
                 None => {
                     self.done = true;

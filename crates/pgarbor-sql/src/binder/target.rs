@@ -665,9 +665,10 @@ mod tests {
         scope_v.range_table.push(RangeEntry {
             kind: RangeKind::Subquery { query: Box::new(inner) },
             alias: "v".to_string(),
-            columns: vec![RangeColumn { name: "a".to_string(), ty: TypeId::INT4, dropped: false }],
+            columns: vec![RangeColumn { name: "a".to_string(), ty: TypeId::INT4, dropped: false, mark: Default::default() }],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         });
         b.scopes.push(scope_v);

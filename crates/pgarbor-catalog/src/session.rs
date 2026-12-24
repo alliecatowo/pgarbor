@@ -47,12 +47,36 @@ pub struct SettingRow {
 }
 
 /// One `pg_stat_activity` row.
+/// One COPY a backend is running (`pg_stat_progress_copy`). Only COPY FROM reports progress so far.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CopyProgressRow {
+    pub pid: i32,
+    pub datid: Oid,
+    pub datname: String,
+    /// The role that runs the COPY, by name (the view resolves its OID).
+    /// The role that logged in.
+    pub usesysid: Oid,
+    pub relid: Oid,
+    /// `COPY FROM` (true) or `COPY TO` (false).
+    pub from: bool,
+    /// `FILE` (true) or `PIPE`, the client's stream.
+    pub from_file: bool,
+    pub bytes_processed: u64,
+    pub bytes_total: u64,
+    pub tuples_processed: u64,
+    pub tuples_excluded: u64,
+    pub tuples_skipped: u64,
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct ActivityRow {
     pub datid: Oid,
     pub datname: String,
     pub pid: i32,
+    /// `ProcNumber` (`pg_stat_get_backend_idset`).
+    pub number: i32,
     pub leader_pid: Option<i32>,
     pub usesysid: Oid,
     pub usename: String,
@@ -103,6 +127,17 @@ pub struct LockRow {
 }
 
 /// One `pg_prepared_statements` row (this session's prepared statements, SQL-level and protocol-level).
+/// One row of `pg_prepared_xacts`.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct PreparedXactRow {
+    pub transaction: u64,
+    pub gid: String,
+    /// timestamptz: microseconds since 2000-01-01.
+    pub prepared: i64,
+    pub owner: Oid,
+    pub database: Oid,
+}
+
 // CONTRACT
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct PreparedStatementRow {
@@ -196,6 +231,14 @@ pub type BranchRows = Box<dyn Iterator<Item = Result<Datum>>>;
 /// Session/engine services for virtual relations and catalog functions.
 // CONTRACT
 pub trait SessionInfo {
+    /// The oldest transaction id of the database file (`Engine::oldest_xid`).
+    fn oldest_xid(&self) -> u64 {
+        pgarbor_common::xid_horizon::FIRST_NORMAL_XID
+    }
+    /// The cumulative statistics of the database, `None` without a transaction that keeps them.
+    fn statistics(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        None
+    }
     /// Sends a message to the client. Sessions without a client drop it.
     fn notice(&self, _notice: pgarbor_common::PgError) {}
     /// All GUCs as `pg_settings` rows, sorted by name (PG order is by name, case-insensitively).
@@ -216,6 +259,10 @@ pub trait SessionInfo {
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())
     }
+    /// `pg_stat_progress_copy` rows: the COPY commands running in this session's branch.
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
+        Ok(Vec::new())
+    }
     /// `pg_locks` rows.
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
@@ -230,6 +277,10 @@ pub trait SessionInfo {
     fn branch_admin(&self, op: BranchOp, role: &str) -> Result<()> {
         let _ = (op, role);
         Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "branches cannot be changed in this session"))
+    }
+    /// The prepared transactions of the branch (two-phase commit).
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        Ok(Vec::new())
     }
     /// This session's prepared statements.
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {

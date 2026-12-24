@@ -34,6 +34,7 @@
 
 mod open_collations;
 pub mod pending;
+pub mod temp_schema;
 pub mod acl;
 pub mod branch_read;
 pub mod builtin;
@@ -47,6 +48,7 @@ pub mod describe;
 pub mod diff;
 pub mod drop;
 pub mod env;
+mod frozen_xid;
 pub mod errors;
 pub mod ext;
 pub mod index_am;
@@ -59,8 +61,10 @@ pub mod partition;
 pub mod persist;
 pub mod printer;
 pub mod resolve;
+mod ri_rows;
 pub mod row_security;
 pub mod row_versions;
+pub mod seclabel;
 pub mod search_path;
 pub mod session;
 pub mod snapshot;
@@ -78,7 +82,7 @@ pub use data::CatalogData;
 pub use env::CatalogEnv;
 pub use model::{
     Column, Constraint, ConstraintKind, Database, DescriptionKey, DropBehavior, Function, Index, Namespace, ObjClass,
-    ObjectAddress, Relation, RelKind, Role, Sequence, RelShape, StoredCast, StoredExpr, TypeObj,
+    ObjectAddress, Relation, RelKind, Role, Sequence, StoredCast, StoredExpr, RelShape, TypeObj,
 };
 pub use persist::{CatalogStore, CatalogVersion, MemoryOids, OidSource, WithOids};
 pub use search_path::{ResolvedSearchPath, SearchPath};

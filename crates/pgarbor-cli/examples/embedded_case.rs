@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::cell::RefCell;
 use std::io::{self, Read};
 use std::rc::Rc;
-use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, Session, SessionOptions, StatementResult};
+use pgarbor::{CopyChannel, CopyDirection, Database, FormatCode, OpenOptions, Session, SessionOptions, StatementResult};
 use pgarbor_common::{PgError, Result, SqlState};
 use serde_json::{json, Value};
 
@@ -105,7 +105,9 @@ fn observation(client: &mut Client, index: usize, name: &str, kind: &str, sql: &
     Ok(json!({"index":index,"session":name,"kind":kind,"results":results,"notices":notices,"txn_status":(out.status.byte() as char).to_string(),"blocked_observed":null,"timed_out":false,"connection_lost":false,"harness_error":null,"elapsed_ms":start.elapsed().as_millis()}))
 }
 fn run(req: Value) -> Result<Value> {
-    let db=Database::in_memory()?;
+    // The recorded cases come from a PostgreSQL that runs with autovacuum off (the harness's server
+    // settings), where CREATE INDEX and the like leave the table's estimates alone.
+    let db=Database::create("memory.pga",OpenOptions{settings:vec![("autovacuum".into(),"off".into())],..OpenOptions::in_memory()})?;
     let mut options=SessionOptions::default();
     if let Some(gucs)=req["gucs"].as_object() {for (k,v) in gucs {if let Some(v)=v.as_str(){options.startup_gucs.push((k.clone(),v.into()));}}}
     let mut setup=Vec::new();
@@ -145,17 +147,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_zone_feature_keeps_typ25_in_transcript() {
+    fn unsupported_size_keeps_the_transcript_going() {
         let t = run(json!({"id":"t","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),
-            sql("a","SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ')"),
+            sql("a","SELECT pg_database_size('template1')"),
             sql("a","SET TIME ZONE 'UTC'"),
             sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS utc")]}))
-            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         let errs=errors(&t);
         assert_eq!(errs.len(),1,"{t}");
         assert_eq!(errs[0]["error"]["sqlstate"],"0A000","{t}");
-        assert_eq!(errs[0]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+        assert_eq!(errs[0]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
         assert_eq!(t["steps"][3]["results"][0]["rows"],json!([["2001-07-01 12:00:00+00"]]),"{t}");
     }
 
@@ -168,23 +170,23 @@ mod tests {
     #[test]
     fn unsupported_error_ends_simple_query_results() {
         let t=run(json!({"id":"t","steps":[sql("a",
-            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ'); SELECT 2 AS two")]}))
-            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT pg_database_size('template1'); SELECT 2 AS two")]}))
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         let results=t["steps"][0]["results"].as_array().cloned().unwrap_or_default();
         let kinds:Vec<_>=results.iter().map(|r|r["kind"].clone()).collect();
         assert_eq!(kinds,vec![json!("command"),json!("rows"),json!("error")],"{t}");
-        assert_eq!(results[2]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+        assert_eq!(results[2]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
     }
 
     #[test]
     fn unsupported_error_skips_following_statement_and_prevents_commit() {
         let t=run(json!({"id":"t","setup":"CREATE TABLE marker(id int)","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),sql("a","BEGIN"),
-            sql("a","SELECT to_timestamp('2001-07-01 12:00 MSK','YYYY-MM-DD HH24:MI TZ'); INSERT INTO marker VALUES (1)"),
+            sql("a","SELECT pg_database_size('template1'); INSERT INTO marker VALUES (1)"),
             sql("a","COMMIT"),sql("a","SELECT count(*) AS n FROM marker")]}))
-            .unwrap_or_else(|e| panic!("TYP-25 escaped as bridge_error: {e:?}"));
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         assert_eq!(t["steps"][2]["txn_status"],"E","{t}");
-        assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: TYP-25","{t}");
+        assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
         assert_eq!(t["steps"][3]["results"][0]["command_tag"],"ROLLBACK","{t}");
         assert_eq!(t["steps"][4]["results"][0]["rows"],json!([["0"]]),"{t}");
     }

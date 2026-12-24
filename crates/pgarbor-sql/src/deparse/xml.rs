@@ -138,17 +138,39 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             out.push_str(if *preserve_whitespace { " PRESERVE WHITESPACE" } else { " STRIP WHITESPACE" });
         }
         XmlOp::Serialize { document, indent } => {
+            // PostgreSQL serializes to text and then coerces to the target type; ruleutils shows
+            // that coercion as a cast around the call, and no cast when the target is text.
+            let cast = ty != TypeId::TEXT;
+            if cast {
+                out.push('(');
+            }
             out.push_str("XMLSERIALIZE(");
             out.push_str(mode(*document));
             list(ctx, &x.args, &[], out)?;
             out.push_str(" AS ");
             out.push_str(&super::expr::type_display_name(ctx, ty)?);
             out.push_str(if *indent { " INDENT" } else { " NO INDENT" });
+            if cast {
+                out.push_str("))::");
+                out.push_str(&super::expr::type_display_name(ctx, ty)?);
+                return Ok(());
+            }
         }
         XmlOp::IsDocument { negated } => {
-            out.push('(');
+            // PG has no XML expression for the negation, only a NOT around the test, and only
+            // `PRETTY_PAREN` puts its argument in parentheses.
+            let (pretty, negated) = (ctx.opts.pretty_paren, *negated);
+            if negated {
+                out.push_str(if pretty { "NOT " } else { "(NOT " });
+            }
+            out.push_str(if pretty { "(" } else { "" });
             list(ctx, &x.args, &[], out)?;
-            out.push_str(if *negated { " IS NOT DOCUMENT" } else { " IS DOCUMENT" });
+            out.push_str(if pretty { ")" } else { "" });
+            out.push_str(" IS DOCUMENT");
+            if negated && !pretty {
+                out.push(')');
+            }
+            return Ok(());
         }
         XmlOp::Table { namespaces, columns } => table(ctx, namespaces, columns, &x.args, out)?,
     }

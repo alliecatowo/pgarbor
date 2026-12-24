@@ -43,22 +43,29 @@ use pgarbor_common::{PgError, Result, SqlState};
 /// Maximum open containers (PG `check_stack_depth` analogue; see module docs).
 const MAX_DEPTH: usize = 128;
 
-/// Validate `json` input text (PG `json_in`), subject to the documented nesting limit.
+/// Validate `json` input text (PG `json_in`), subject to the documented nesting limit. The 54001 hint
+/// names the default `max_stack_depth`; a session passes its own to [`validate_json_in`].
 // CONTRACT
 pub fn validate_json(s: &str) -> Result<()> {
-    run::<ValidateBuilder>(UTF8, s)
+    validate_json_in(DEFAULT_STACK_DEPTH_KB, s)
+}
+
+/// [`validate_json`] under a session's `max_stack_depth` (kB), which its 54001 hint names.
+pub fn validate_json_in(stack_kb: u32, s: &str) -> Result<()> {
+    run::<ValidateBuilder>(UTF8, stack_kb, s)
 }
 
 /// Parse text into a normalized `Jsonb` (PG `jsonb_in`): duplicate keys → last wins, keys sorted,
 /// numbers parsed with `numeric::io::parse_numeric`, `\u0000` → 22P05 (see module docs).
 // CONTRACT
 pub fn parse_jsonb(s: &str) -> Result<Jsonb> {
-    parse_jsonb_in(UTF8, s)
+    parse_jsonb_in(UTF8, DEFAULT_STACK_DEPTH_KB, s)
 }
 
-/// [`parse_jsonb`] in a database with `encoding`, which may lack the character of a `\u` escape.
-pub fn parse_jsonb_in(encoding: i32, s: &str) -> Result<Jsonb> {
-    run::<JsonbBuilder>(encoding, s)
+/// [`parse_jsonb`] in a database with `encoding`, which may lack the character of a `\u` escape, under a
+/// session's `max_stack_depth` (kB).
+pub fn parse_jsonb_in(encoding: i32, stack_kb: u32, s: &str) -> Result<Jsonb> {
+    run::<JsonbBuilder>(encoding, stack_kb, s)
 }
 
 /// Parse `json` text into a NON-normalized tree for json functions (`json_each`, `->` on json):
@@ -78,12 +85,13 @@ pub enum JsonValue {
 /// Parse `json` text preserving order/duplicates/number spelling (see `JsonValue`).
 // CONTRACT
 pub fn parse_json_value(s: &str) -> Result<JsonValue> {
-    parse_json_value_in(UTF8, s)
+    parse_json_value_in(UTF8, DEFAULT_STACK_DEPTH_KB, s)
 }
 
-/// [`parse_json_value`] in a database with `encoding`, which may lack the character of a `\u` escape.
-pub fn parse_json_value_in(encoding: i32, s: &str) -> Result<JsonValue> {
-    run::<ValueBuilder>(encoding, s)
+/// [`parse_json_value`] in a database with `encoding`, which may lack the character of a `\u` escape,
+/// under a session's `max_stack_depth` (kB).
+pub fn parse_json_value_in(encoding: i32, stack_kb: u32, s: &str) -> Result<JsonValue> {
+    run::<ValueBuilder>(encoding, stack_kb, s)
 }
 
 /// Whether any object in the value repeats a key.
@@ -236,10 +244,13 @@ fn syntax_error(detail: String) -> PgError {
     PgError::new(SqlState::INVALID_TEXT_REPRESENTATION, "invalid input syntax for type json").with_detail(detail)
 }
 
-fn depth_error() -> PgError {
-    PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(
-        "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the platform's stack depth limit is adequate.",
-    )
+/// PG's default `max_stack_depth`, in kB, for entry points that have no session.
+pub(crate) const DEFAULT_STACK_DEPTH_KB: u32 = 2048;
+
+fn depth_error(stack_kb: u32) -> PgError {
+    PgError::new(SqlState::STATEMENT_TOO_COMPLEX, "stack depth limit exceeded").with_hint(format!(
+        "Increase the configuration parameter \"max_stack_depth\" (currently {stack_kb}kB), after ensuring the platform's stack depth limit is adequate."
+    ))
 }
 
 fn untranslatable_error() -> PgError {
@@ -659,7 +670,7 @@ enum Frame<V> {
     Object(Vec<(String, V)>, String),
 }
 
-fn run<B: Builder>(encoding: i32, src: &str) -> Result<B::Value> {
+fn run<B: Builder>(encoding: i32, stack_kb: u32, src: &str) -> Result<B::Value> {
     let mut sc = Scanner::new(encoding, src, B::DECODE)?;
     let mut stack: Vec<Frame<B::Value>> = Vec::new();
 
@@ -668,7 +679,7 @@ fn run<B: Builder>(encoding: i32, src: &str) -> Result<B::Value> {
         let mut done: B::Value = match sc.cur.kind {
             Kind::ObjStart => {
                 if stack.len() >= MAX_DEPTH {
-                    return Err(depth_error());
+                    return Err(depth_error(stack_kb));
                 }
                 sc.advance()?;
                 match sc.cur.kind {
@@ -686,7 +697,7 @@ fn run<B: Builder>(encoding: i32, src: &str) -> Result<B::Value> {
             }
             Kind::ArrStart => {
                 if stack.len() >= MAX_DEPTH {
-                    return Err(depth_error());
+                    return Err(depth_error(stack_kb));
                 }
                 sc.advance()?;
                 if sc.cur.kind == Kind::ArrEnd {

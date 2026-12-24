@@ -10,7 +10,8 @@
 //!   `Executor::with_outer` around the whole probe; then `op.rescan(ex, &args)` and `next()` calls.
 //! * Uncorrelated sub-plans (`SubPlanRt::is_initplan`): run once, store the result in
 //!   `SubPlanRt::cache` (`SubPlanCache`) and reuse it for later probes of the same execution.
-//!   Volatile uncorrelated sub-plans (`volatility == Volatile`) are re-run for every probe.
+//!   Volatile uncorrelated `ANY` and `ALL` sub-plans are re-run for every probe.
+//! * A `Row` sub-plan runs once for each row that reads its columns (`Executor::per_row`).
 //!
 //! ## Result per kind (PG semantics)
 //! * `Exists`: TRUE iff the sub-plan yields at least one row (stop after the first row); never NULL.
@@ -34,11 +35,11 @@
 use std::rc::Rc;
 
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{OpRef, SubLinkKind, SubPlanRef};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
+use pgarbor_types::keycodec::{common_hash_type, encode_key_vec, KeyColumn};
 use pgarbor_types::logic::{and3, or3};
-use pgarbor_types::{Array, Datum, TypeId};
+use pgarbor_types::{oids, Array, Datum, TypeId};
 
 use crate::error;
 use crate::eval;
@@ -52,18 +53,38 @@ use crate::runtime::{EncodedRow, Executor, HashedRows, Row, SubPlanCache};
 /// sub-plan inside one `OuterRef` frame.
 pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result<Datum> {
     let idx = sp.plan_id as usize;
+    // An InitPlan with parameters (the MIN/MAX lookup inside a correlated sub-query) runs on every evaluation.
     let (volatile, is_initplan) = match ex.rt.subplans.get(idx) {
-        Some(s) => (matches!(s.volatility, Volatility::Volatile), s.is_initplan),
+        Some(s) => (matches!(s.volatility, Volatility::Volatile), s.is_initplan && s.n_params == 0),
         None => return Err(PgError::internal(format!("sub-plan {} is not in the runtime", sp.plan_id))),
     };
-    // Uncorrelated, non-volatile sub-plans (PG InitPlan) are executed once per execution.
-    let cacheable = is_initplan && !volatile;
+    // Uncorrelated sub-plans (PG InitPlan) are executed once per execution. `ANY` and `ALL` are never
+    // InitPlans in PostgreSQL: what is volatile runs again for every test.
+    let quantified = matches!(sp.kind, SubLinkKind::Any | SubLinkKind::All);
+    let cacheable = is_initplan && !(quantified && volatile);
+
+    if sp.kind == SubLinkKind::Row {
+        if let Some(compared) = &sp.test {
+            return ex.per_row(|ex| eval::eval(ex, compared, row));
+        }
+        let read = ex.rt.row_reads.as_ref().and_then(|reads| reads.iter().find(|(id, _)| *id == idx));
+        if let Some((_, value)) = read {
+            return Ok(value.clone());
+        }
+    }
 
     let mut args: Vec<Datum> = Vec::with_capacity(sp.args.len());
     for a in &sp.args {
         args.push(eval::eval(ex, a, row)?);
     }
 
+    if sp.kind == SubLinkKind::Row {
+        let value = eval_row(ex, idx, args, cacheable)?;
+        if let Some(reads) = &mut ex.rt.row_reads {
+            reads.push((idx, value.clone()));
+        }
+        return Ok(value);
+    }
     match sp.kind {
         SubLinkKind::Exists => eval_exists(ex, idx, args, cacheable),
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
@@ -112,6 +133,8 @@ where
         None => return Err(PgError::internal("sub-plan operator is unavailable (re-entrant probe?)")),
     };
     let frame = Rc::new(args);
+    // The rows of the sub-plan are not the row around it: what was read for that one stays outside.
+    let reads = ex.rt.row_reads.take();
     let r = ex.with_outer(Rc::clone(&frame), |ex| {
         op.rescan(ex, frame.as_slice())?;
         while let Some(row) = op.next(ex)? {
@@ -121,6 +144,7 @@ where
         }
         Ok(())
     });
+    ex.rt.row_reads = reads;
     if let Some(slot) = ex.rt.subplans.get_mut(idx) {
         slot.op = Some(op);
     }
@@ -179,7 +203,7 @@ fn eval_row(ex: &mut Executor, idx: usize, args: Vec<Datum>, cacheable: bool) ->
         if value.is_some() {
             return Err(error::scalar_subquery_multiple_rows());
         }
-        value = Some(Datum::Record(r));
+        value = Some(Datum::record(r));
         Ok(true)
     })?;
     let v = value.unwrap_or(Datum::Null);
@@ -252,7 +276,7 @@ fn split_test(v: Datum, n: usize) -> Result<Vec<Datum>> {
         return Ok(vec![v]);
     }
     match v {
-        Datum::Record(vs) if vs.len() == n => Ok(vs),
+        Datum::Record(vs) if vs.len() == n => Ok(vs.into_fields()),
         Datum::Null => Ok(vec![Datum::Null; n]),
         other => Err(PgError::internal(format!(
             "ANY/ALL test of {n} columns evaluated to {}",
@@ -379,14 +403,32 @@ fn cached_rows(ex: &mut Executor, idx: usize, args: Vec<Datum>) -> Result<Rc<Vec
     Ok(rc)
 }
 
+/// The epochs of the parameter frames that `args` are read from.
+fn frames_read(ex: &Executor, args: &[BoundExpr]) -> Vec<u64> {
+    let mut frames = Vec::new();
+    for arg in args {
+        arg.any(&mut |e| {
+            if let ExprKind::OuterRef(o) = &e.kind {
+                let epochs = &ex.rt.outer_epochs;
+                frames.extend(epochs.len().checked_sub(o.levels_up as usize + 1).and_then(|i| epochs.get(i)));
+            }
+            false
+        });
+    }
+    frames
+}
+
 /// Hashed `x IN (subquery)` (module docs): the distinct encoded rows of the sub-plan, built once per
-/// execution.
-fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datum], cols: &[KeyColumn]) -> Result<Datum> {
+/// execution, and again whenever the query that owns it is rescanned with its parameters (PG `chgParam`), whether or
+/// not their values are others: -0 is equal to 0, and a volatile sub-select gives other rows anyway.
+fn eval_hashed_any(ex: &mut Executor, sp: &SubPlanRef, args: Vec<Datum>, test: &[Datum], cols: &[KeyColumn]) -> Result<Datum> {
+    let idx = sp.plan_id as usize;
     let n = test.len();
-    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(_))) {
-        let mut rows = HashedRows::default();
+    let frames = frames_read(ex, &sp.args);
+    if !matches!(get_cache(ex, idx), Some(SubPlanCache::Hashed(rows)) if rows.frames == frames) {
+        let mut rows = HashedRows { frames, ..HashedRows::default() };
         drive_subplan(ex, idx, args, |ex, r| {
-            let key = encode_row(ex, cols, r.get(..n).unwrap_or_default())?;
+            let key = encode_row(ex, cols, &widened(cols, r.get(..n).unwrap_or_default()))?;
             if key.iter().any(Option::is_none) {
                 rows.partial.insert(key);
             } else {
@@ -401,7 +443,7 @@ fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datu
         _ => return Err(PgError::internal("hashed ANY sub-plan cache missing")),
     };
 
-    let key = encode_row(ex, cols, test)?;
+    let key = encode_row(ex, cols, &widened(cols, test))?;
     let complete = key.iter().all(Option::is_some);
     if complete && rows.full.contains(&key) {
         return Ok(Datum::Bool(true));
@@ -413,11 +455,23 @@ fn eval_hashed_any(ex: &mut Executor, idx: usize, args: Vec<Datum>, test: &[Datu
     Ok(if unknown { Datum::Null } else { Datum::Bool(false) })
 }
 
+/// `vals` as the key columns take them, when the two sides of `=` have different types of one family.
+fn widened(cols: &[KeyColumn], vals: &[Datum]) -> Vec<Datum> {
+    let widen = |(col, v): (&KeyColumn, &Datum)| match v {
+        Datum::Int2(x) if col.ty == TypeId::INT8 => Datum::Int8(i64::from(*x)),
+        Datum::Int4(x) if col.ty == TypeId::INT8 => Datum::Int8(i64::from(*x)),
+        Datum::Float4(x) if col.ty.oid == oids::FLOAT8 => Datum::Float8(f64::from(*x)),
+        other => other.clone(),
+    };
+    cols.iter().zip(vals).map(widen).collect()
+}
+
 /// Encoded form of one row of a hashed ANY sub-plan (or of its test values).
 fn encode_row(ex: &Executor, cols: &[KeyColumn], vals: &[Datum]) -> Result<EncodedRow> {
     if cols.len() < vals.len() || vals.is_empty() {
         return Err(PgError::internal("hashed ANY sub-plan row width does not match its test"));
     }
+    pgarbor_types::keycodec::refuse_indeterminate_hash(cols, vals)?;
     let encode = |(col, v): (&KeyColumn, &Datum)| if v.is_null() { Ok(None) } else { encode_one(ex, col, v).map(Some) };
     cols.iter().zip(vals).map(encode).collect()
 }
@@ -451,22 +505,46 @@ fn eval_quantified(
     }
 
     // The hash table of an uncorrelated sub-plan is built once, volatile or not (`ExecHashSubPlan`).
-    if sp.use_hash && once && !is_all {
-        let cols: Vec<KeyColumn> =
-            tys.iter().zip(&sp.ops).map(|(ty, op)| KeyColumn::asc(*ty).collated(op.collation)).collect();
-        return eval_hashed_any(ex, idx, args, &test, &cols);
+    if sp.use_hash && !is_all && (once || !args.is_empty()) {
+        let tested: Vec<TypeId> = match &test_expr.kind {
+            ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+            _ if n > 1 => tys.clone(),
+            _ => vec![test_expr.ty],
+        };
+        let key_type = |(left, column): (&TypeId, &TypeId)| common_hash_type(*left, *column).filter(|_| left != column).unwrap_or(*column);
+        let cols: Vec<KeyColumn> = tested
+            .iter()
+            .zip(&tys)
+            .map(key_type)
+            .zip(&sp.ops)
+            .map(|(ty, op)| KeyColumn::asc(ty).collated(op.collation))
+            .collect();
+        return eval_hashed_any(ex, sp, args, &test, &cols);
     }
 
     // The operators of a comparison across types take the tested value's type on the left.
     let lefts: Vec<TypeId> = match &test_expr.kind {
-        pgarbor_sql::ir::ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
+        ExprKind::Row(row) if n > 1 => row.args.iter().map(|a| a.ty).collect(),
         // A row folded to one value: each column is compared as the type it is compared with.
         _ if n > 1 => tys.clone(),
         _ => vec![test_expr.ty],
     };
     let tys: Vec<(TypeId, TypeId)> = lefts.into_iter().zip(tys).collect();
     let mut st = QState::default();
-    if cacheable {
+    // PostgreSQL hashes a multi-column `IN` too, so the hashing is what misses a collation. Here the rows
+    // are compared one by one (their NULLs need three-valued logic), after the same refusal.
+    if n > 1 && cacheable && !is_all && sp.ops.iter().all(|op| op.name == "=") {
+        let cols: Vec<KeyColumn> =
+            out_types(ex, idx).iter().zip(&sp.ops).map(|(ty, op)| KeyColumn::asc(*ty).collated(op.collation)).collect();
+        drive_subplan(ex, idx, args.clone(), |_, r| {
+            pgarbor_types::keycodec::refuse_indeterminate_hash(&cols, r.get(..n).unwrap_or_default())?;
+            Ok(false)
+        })?;
+    }
+
+    // PG hashes an uncorrelated `IN` across types and over several columns too: such a sub-plan runs once.
+    let hashed_by_pg = once && !is_all && sp.ops.iter().all(|op| op.name == "=");
+    if cacheable || hashed_by_pg {
         let rows = cached_rows(ex, idx, args)?;
         for r in rows.iter() {
             if !quant_step(ex, sp, &tys, &test, r, is_all, &mut st)? {
@@ -486,7 +564,7 @@ mod tests {
 
     use pgarbor_common::SqlState;
     use pgarbor_plan::plan::OutCol;
-    use pgarbor_sql::ir::{BoundExpr, ExprKind};
+
     use pgarbor_types::context::IoConfig;
 
     use crate::context::{ExecContext, NoGuc, NoServices, SessionEnv};
@@ -643,7 +721,7 @@ mod tests {
     }
 
     #[test]
-    fn volatile_uncorrelated_subplan_reruns_per_probe() {
+    fn volatile_uncorrelated_initplan_runs_once() {
         let pulled = Rc::new(Cell::new(0));
         let rescans = Rc::new(Cell::new(0));
         let op = RowsOp::boxed(vec![vec![int(5)]], &pulled, &rescans);
@@ -654,7 +732,7 @@ mod tests {
                 let _ = eval_subplan(ex, &sp, &[]);
             }
         });
-        assert_eq!(rescans.get(), 3);
+        assert_eq!(rescans.get(), 1);
     }
 
     #[test]
@@ -707,7 +785,7 @@ mod tests {
             let b = eval_subplan(ex, &s2, &[]);
             (a, b)
         });
-        assert_eq!(a.ok(), Some(Datum::Record(vec![int(1), int(2)])));
+        assert_eq!(a.ok(), Some(Datum::record(vec![int(1), int(2)])));
         assert!(b.is_err());
     }
 

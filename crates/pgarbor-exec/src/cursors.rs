@@ -43,6 +43,8 @@ pub struct Portal {
     serial: u64,
     /// A running FOR loop reads it (PG `PinPortal`): it is held when a procedure ends the transaction in the loop.
     pub pinned: bool,
+    /// Its query is still being opened (PG `PORTAL_NEW`/`PORTAL_DEFINED`): it is listed, but cannot be closed.
+    pub setting_up: bool,
     /// How many savepoints and exception blocks were open when it was created: rolling one back closes it.
     level: usize,
     /// Source text (`pg_cursors.statement`).
@@ -138,15 +140,25 @@ impl Source {
         Source::Rows { rows, walk: Walk::default() }
     }
 
+    /// Run a query that changes data, all of it, and keep its rows with the walk at their start. Any other source
+    /// stays as it is.
+    fn start(&mut self, cx: Option<&mut ExecContext>) -> Result<()> {
+        if let Source::Unstarted { plan, params } = self {
+            let cx = cx.ok_or_else(|| PgError::internal("a cursor's query was read outside a statement"))?;
+            let rows = params.during(cx, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
+            *self = Source::rows(rows);
+        }
+        Ok(())
+    }
+
     /// The next `max_rows` rows in one direction (`None` = all). Fewer mean that there are no more.
     fn read(&mut self, cx: Option<&mut ExecContext>, forward: bool, max_rows: Option<u64>) -> Result<Vec<Row>> {
         let outside = || PgError::internal("a cursor's query was read outside a statement");
-        if let Source::Unstarted { plan, params } = self {
-            let rows = params.during(cx.ok_or_else(outside)?, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
-            *self = Source::rows(rows);
-            return self.read(None, forward, max_rows);
-        }
         match self {
+            Source::Unstarted { .. } => {
+                self.start(cx)?;
+                self.read(None, forward, max_rows)
+            }
             Source::Query(Query { stream, params }) => params.during(cx.ok_or_else(outside)?, |cx| match forward {
                 true => stream.fetch(cx, whole(max_rows)),
                 false => stream.fetch_back(cx, whole(max_rows)),
@@ -164,7 +176,7 @@ impl Source {
                 }
                 Ok(out)
             }
-            Source::Unstarted { .. } | Source::Running | Source::Failed => {
+            Source::Running | Source::Failed => {
                 Err(PgError::internal("a cursor was read that is not ready"))
             }
         }
@@ -188,6 +200,8 @@ impl Source {
     /// cursor that can go back runs its query again from the start.
     fn persist(self, cx: &mut ExecContext, scroll: bool, place: Place) -> Result<Source> {
         let mut source = self;
+        // A query that has not started yet has no place to keep: its whole result is the cursor's.
+        source.start(Some(&mut *cx))?;
         if let Source::Rows { .. } = source {
             return Ok(source);
         }
@@ -282,10 +296,7 @@ impl Motion<'_, '_> {
     fn run(&mut self, dir: Direction, count: i64, mut out: Option<&mut Vec<Row>>) -> Result<u64> {
         // A query that changes data runs all of its rows at its first motion, even one that fetches none (PG
         // `PORTAL_ONE_RETURNING` materializes before the fetch count is applied). The rows then start at the beginning.
-        if matches!(self.source, Source::Unstarted { .. }) {
-            let rows = self.source.read(self.cx.as_deref_mut(), true, None)?;
-            self.source = Source::rows(rows);
-        }
+        self.source.start(self.cx.as_deref_mut())?;
         let (mut forward, mut count) = match dir {
             Direction::Forward if count < 0 => (false, count.saturating_neg()),
             Direction::Forward => (true, count),
@@ -369,6 +380,7 @@ impl Portal {
             txn_id,
             serial: 0,
             pinned: false,
+            setting_up: false,
             level: 0,
             statement: String::new(),
             creation_ts: 0,
@@ -642,6 +654,31 @@ pub fn open(session: SessionKey, mut portal: Portal) -> Result<u64> {
     })
 }
 
+/// PG `PortalDefineQuery`: list cursor `name` while its query is opened, so that a command run by that query sees
+/// it and cannot close it yet. [`complete`] puts the opened cursor in its place; [`drop_portal`] removes it after an
+/// error. Returns the serial that identifies it.
+pub(crate) fn reserve(session: SessionKey, txn_id: u64, name: &str) -> Result<u64> {
+    let mut portal = Portal::new(name, Vec::new(), Source::rows(Vec::new()), false, txn_id);
+    portal.setting_up = true;
+    open(session, portal)
+}
+
+/// Replace the cursor that [`reserve`] made, keeping its serial and savepoint level.
+pub(crate) fn complete(session: SessionKey, name: &str, serial: u64, mut portal: Portal) -> Result<()> {
+    REGISTRY.with(|r| {
+        let mut registry = r.borrow_mut();
+        let key = (session, name.to_string());
+        let level = match registry.get(&key) {
+            Some(p) if p.serial == serial => p.level,
+            _ => return Err(missing(name)),
+        };
+        portal.serial = serial;
+        portal.level = level;
+        registry.insert(key, portal);
+        Ok(())
+    })
+}
+
 /// Give cursor `name`, opened without a query, what it reads.
 pub(crate) fn start(session: SessionKey, txn_id: u64, name: &str, columns: Vec<ColumnDesc>, source: Source) -> Result<()> {
     with_portal(session, txn_id, name, |p| {
@@ -671,6 +708,8 @@ pub fn with_portal<T>(session: SessionKey, txn_id: u64, name: &str, f: impl FnOn
 fn busy(portal: &Portal) -> Option<PgError> {
     let state = if portal.pinned {
         "pinned"
+    } else if portal.setting_up {
+        return Some(cursor_state(format!("cannot drop portal \"{}\" while it is being set up", portal.name)));
     } else if matches!(&*portal.source.borrow(), Source::Running) {
         "active"
     } else {

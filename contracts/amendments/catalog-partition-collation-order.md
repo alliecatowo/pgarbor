@@ -5,11 +5,11 @@ releases included, compared all text in byte order, so a table they partitioned 
 rows where the collation's order does not look.
 
 `PartitionKey` gains `placed_by_collation` (serde default false), set by every CREATE TABLE ... PARTITION BY.
-A key without it keeps byte order for each item whose collation is an ICU one: routing by INSERT, UPDATE and
+A range or list key without it keeps byte order for each item whose collation is an ICU one: routing by INSERT, UPDATE and
 COPY, the checks of new and attached bounds and of the default partition, the order of the partitions, and
 the partition constraint, which then says `COLLATE "C"`. No row moves. Keys in `C`, `POSIX` and other
-byte-ordered collations are the same either way. A planner must not prune such a table by comparisons of the
-collation, nor rely on the order of its partitions for sorted output or partitionwise plans.
+byte-ordered collations are the same either way. A hash key under a nondeterministic collation is likewise hashed by its bytes. The planner does not prune such a table by comparisons of the
+collation and does not join or aggregate it partition by partition.
 
 A composite key type whose attribute has an ICU collation of its own is not covered.
 

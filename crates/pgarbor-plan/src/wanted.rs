@@ -1,6 +1,5 @@
-//! What becomes of the rows of a table scan, and which way to read the table is the best one for it (PG `add_path`,
-//! `create_ordered_paths`, `create_grouping_paths`, `create_limit_path`, `get_cheapest_fractional_path`).
-use std::cmp::Ordering;
+//! How one table is read ([`Wanted`]), how many rows a `LIMIT` leaves ([`Share`]), and what is equal in the rows of a part
+//! of a query, which says when an order needs no sort ([`Equal`]).
 
 use pgarbor_common::{Oid, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -9,9 +8,10 @@ use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{oids, Datum};
 
 use crate::logical::{LogicalNode, LogicalPlan};
+use crate::paths::Goal;
 use crate::plan::{JoinType, SortKeySpec};
 use crate::relstats::clamp_rows;
-use crate::scan_cost::{Cost, SortSize, FUZZ};
+use crate::scan_cost::Cost;
 use crate::simplify::split_conjuncts;
 
 /// A number of rows in `LIMIT` or `OFFSET`.
@@ -50,19 +50,12 @@ impl RowCount {
 pub struct Share {
     pub limit: Option<RowCount>,
     pub offset: Option<RowCount>,
-    /// PostgreSQL's `tuple_fraction`: a share of what `LIMIT` leaves when below 1, a number of rows from 1 on, 0 for all.
-    pub fraction: f64,
 }
 
 impl Share {
-    pub fn of_limit(count: Option<&BoundExpr>, offset: Option<&BoundExpr>, params: Option<&[Datum]>, fraction: f64) -> Share {
+    pub fn of_limit(count: Option<&BoundExpr>, offset: Option<&BoundExpr>, params: Option<&[Datum]>) -> Share {
         let offset = RowCount::of(offset, params, 0.0).filter(|o| *o != RowCount::Known(0.0));
-        Share { limit: RowCount::of(count, params, 1.0), offset, fraction }
-    }
-
-    /// A way that is quick with the first rows may win.
-    pub fn wants_first_rows(&self) -> bool {
-        self.limit.is_some() || self.fraction > 0.0
+        Share { limit: RowCount::of(count, params, 1.0), offset }
     }
 
     /// Rows a sort below the limit has to keep.
@@ -92,77 +85,23 @@ impl Share {
     }
 }
 
-/// What the nodes above a scan want of its rows.
+/// How one table is read.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Wanted {
-    /// The order they are put in if the scan does not give it.
+    /// The order that an index may give.
     pub keys: Vec<SortKeySpec>,
-    pub then: Then,
     /// The scan is a look-up that is repeated so often, with the values of an outer row in its conditions.
     pub loops: Option<f64>,
+    /// Only the first row in the order `keys` is read, and nothing but an index can put it first.
+    pub first: bool,
     /// The way to read the table is chosen already.
     pub(crate) pick: Option<crate::index::Pick>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum Then {
-    /// They are read in the order of the keys.
-    Read(Share),
-    /// They are grouped on the keys, in any order of these.
-    Group(Grouping),
-    /// Only the first one is read, and nothing but an index can put it first.
-    First,
-}
-
-impl Default for Then {
-    fn default() -> Then {
-        Then::Read(Share::default())
-    }
-}
-
-/// Grouping, or removing duplicates, on the keys of a [`Wanted`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct Grouping {
-    /// Columns the keys are made of.
-    pub attnums: Vec<i16>,
-    /// Operators the aggregates evaluate per row.
-    pub transitions: f64,
-    /// There are aggregates. A mere list of the groups costs nothing more per group when sorted.
-    pub aggregates: bool,
-    /// Hashing is possible, and not switched off.
-    pub hashes: bool,
-    pub hash_disabled: bool,
-    /// The order the groups are put in, and how many are read.
-    pub order: Vec<SortKeySpec>,
-    pub share: Share,
-}
-
 impl Wanted {
-    /// Rows are wanted in no order, `share` of them.
-    pub fn some(share: Share) -> Wanted {
-        Wanted { keys: Vec::new(), then: Then::Read(share), loops: None, pick: None }
-    }
-
-    pub fn share(&self) -> Share {
-        match &self.then {
-            Then::Read(share) => *share,
-            Then::Group(g) => g.share,
-            Then::First => Share { limit: Some(RowCount::Known(1.0)), offset: None, fraction: 0.0 },
-        }
-    }
-
-    /// Whether rows in the order `have` need no sort.
+    /// Whether rows in the order `have` have the order that is wanted.
     pub fn given_by(&self, have: &[SortKeySpec]) -> bool {
-        if self.keys.is_empty() || have.len() < self.keys.len() {
-            return false;
-        }
-        match self.then {
-            Then::Group(_) => {
-                let first = &have[..self.keys.len()];
-                self.keys.iter().all(|w| first.iter().any(|h| gives(h, w)))
-            }
-            _ => self.keys.iter().zip(have).all(|(w, h)| gives(h, w)),
-        }
+        !self.keys.is_empty() && have.len() >= self.keys.len() && self.keys.iter().zip(have).all(|(w, h)| gives(h, w))
     }
 }
 
@@ -178,210 +117,14 @@ pub(crate) fn gives(have: &SortKeySpec, want: &SortKeySpec) -> bool {
         && have.using_op == want.using_op
 }
 
-/// One way to get rows.
-#[derive(Clone, Debug)]
-pub(crate) struct Way<W> {
-    /// Nodes in it that are switched off.
-    pub disabled: u32,
-    pub cost: Cost,
-    /// The order its rows have; empty when it is of no use.
-    pub order: Vec<SortKeySpec>,
-    pub way: W,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Verdict {
-    First,
-    Second,
-    Equal,
-    Different,
-}
-
-/// `compare_path_costs_fuzzily`.
-fn compare<A, B>(a: &Way<A>, b: &Way<B>, by: f64, first_rows: bool) -> Verdict {
-    match a.disabled.cmp(&b.disabled) {
-        Ordering::Less => return Verdict::First,
-        Ordering::Greater => return Verdict::Second,
-        Ordering::Equal => {}
-    }
-    let (a, b) = (a.cost, b.cost);
-    let clearly_more = |x: f64, y: f64| x > y * by;
-    if clearly_more(a.total, b.total) {
-        let sooner = first_rows && clearly_more(b.startup, a.startup);
-        return if sooner { Verdict::Different } else { Verdict::Second };
-    }
-    if clearly_more(b.total, a.total) {
-        let sooner = first_rows && clearly_more(a.startup, b.startup);
-        return if sooner { Verdict::Different } else { Verdict::First };
-    }
-    if clearly_more(a.startup, b.startup) {
-        return Verdict::Second;
-    }
-    if clearly_more(b.startup, a.startup) { Verdict::First } else { Verdict::Equal }
-}
-
-/// The ways worth keeping, the cheapest first (PG `pathlist`).
-#[derive(Debug)]
-pub(crate) struct Ways<W> {
-    list: Vec<Way<W>>,
-    /// A dearer way is kept if it is quicker with its first row.
-    first_rows: bool,
-}
-
-impl<W> Ways<W> {
-    pub fn new(first_rows: bool) -> Ways<W> {
-        Ways { list: Vec::new(), first_rows }
-    }
-
-    /// `add_path`.
-    pub fn add(&mut self, new: Way<W>) {
-        const EXACT: f64 = 1.000_000_000_1;
-        let (mut at, mut i) = (0, 0);
-        while let Some(old) = self.list.get(i) {
-            // Longer is better when one order starts with the other.
-            let shorter = new.order.len().min(old.order.len());
-            let comparable = new.order[..shorter] == old.order[..shorter];
-            let order = new.order.len().cmp(&old.order.len());
-            let (mut drop_old, mut drop_new) = (false, false);
-            if comparable {
-                match compare(&new, old, FUZZ, self.first_rows) {
-                    Verdict::Equal => match order {
-                        Ordering::Greater => drop_old = true,
-                        Ordering::Less => drop_new = true,
-                        Ordering::Equal => {
-                            drop_old = compare(&new, old, EXACT, self.first_rows) == Verdict::First;
-                            drop_new = !drop_old;
-                        }
-                    },
-                    Verdict::First => drop_old = order != Ordering::Less,
-                    Verdict::Second => drop_new = order != Ordering::Greater,
-                    Verdict::Different => {}
-                }
-            }
-            if drop_new {
-                return;
-            }
-            if drop_old {
-                self.list.remove(i);
-                continue;
-            }
-            if (new.disabled, new.cost.total) >= (old.disabled, old.cost.total) {
-                at = i + 1;
-            }
-            i += 1;
-        }
-        self.list.insert(at, new);
-    }
-
-    /// Position of the way with the least total cost (PG `cheapest_total_path`).
-    fn cheapest(&self) -> Option<usize> {
-        let key = |w: &Way<W>| (w.disabled, w.cost.total, w.cost.startup, w.order.len());
-        (0..self.list.len()).min_by(|&a, &b| {
-            let (a, b) = (key(&self.list[a]), key(&self.list[b]));
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.total_cmp(&b.2)).then(b.3.cmp(&a.3))
-        })
-    }
-
-    /// The best way to read the share `fraction` of `rows` rows (`get_cheapest_fractional_path`), of those that `usable`
-    /// allows.
-    fn cheapest_share(&self, fraction: f64, rows: f64, usable: impl Fn(&Way<W>) -> bool) -> Option<usize> {
-        let fraction = if fraction >= 1.0 && rows > 0.0 { fraction / rows } else { fraction };
-        let cost = |i: usize| {
-            let Way { disabled, cost, .. } = &self.list[i];
-            let part = if fraction <= 0.0 || fraction >= 1.0 { cost.total } else { cost.startup + fraction * (cost.total - cost.startup) };
-            (*disabled, part)
-        };
-        let mut best = self.cheapest().filter(|&i| usable(&self.list[i]));
-        for i in (0..self.list.len()).filter(|&i| usable(&self.list[i])) {
-            if best.is_none_or(|b| cost(i) < cost(b)) {
-                best = Some(i);
-            }
-        }
-        best
-    }
-
-    /// The best of the ways to read a table for what is `wanted` of the `size.rows` rows it gives, which form `groups`
-    /// groups on the keys. `sort_disabled` as `enable_sort` says.
-    pub fn best(mut self, wanted: &Wanted, size: SortSize, groups: f64, sort_disabled: bool) -> Option<W> {
-        let picked = match &wanted.then {
-            Then::First => self.cheapest_share(1.0, size.rows, |w| wanted.given_by(&w.order)),
-            Then::Read(share) => self.read(wanted, *share, size, sort_disabled),
-            Then::Group(g) => {
-                let grouped = self.grouped(wanted, g, size, groups, sort_disabled);
-                let above = Wanted { keys: g.order.clone(), then: Then::Read(g.share), loops: None, pick: None };
-                let of_groups = SortSize { rows: groups, ..size };
-                grouped.read(&above, g.share, of_groups, sort_disabled).and_then(|i| grouped.list.get(i)).map(|w| w.way)
-            }
-        };
-        picked.filter(|&i| i < self.list.len()).map(|i| self.list.swap_remove(i).way)
-    }
-
-    /// Position of the best way to read `share` of the rows in the wanted order.
-    fn read(&self, wanted: &Wanted, share: Share, size: SortSize, sort_disabled: bool) -> Option<usize> {
-        let sorted = self.sorted(wanted, size.keeping(share.kept()), sort_disabled);
-        let limited = sorted.limited(&share, size.rows);
-        let (_, left) = share.limited(Cost::default(), size.rows);
-        let best = limited.cheapest_share(share.fraction, left, |_| true)?;
-        Some(sorted.list.get(limited.list.get(best)?.way)?.way)
-    }
-
-    /// `create_ordered_paths`: the ways that have the wanted order, and the cheapest one with a sort. Each names its
-    /// position here.
-    fn sorted(&self, wanted: &Wanted, size: SortSize, sort_disabled: bool) -> Ways<usize> {
-        let mut out = Ways::new(self.first_rows);
-        let cheapest = self.cheapest();
-        for (i, w) in self.list.iter().enumerate() {
-            let have = Way { disabled: w.disabled, cost: w.cost, order: wanted.keys.clone(), way: i };
-            if wanted.keys.is_empty() || wanted.given_by(&w.order) {
-                out.add(have);
-            } else if Some(i) == cheapest {
-                out.add(Way { disabled: w.disabled + u32::from(sort_disabled), cost: w.cost.sorted(size), ..have });
-            }
-        }
-        out
-    }
-
-    /// `create_limit_path` on each.
-    fn limited(&self, share: &Share, rows: f64) -> Ways<usize> {
-        let mut out = Ways::new(self.first_rows);
-        for (i, w) in self.list.iter().enumerate() {
-            out.add(Way { disabled: w.disabled, cost: share.limited(w.cost, rows).0, order: w.order.clone(), way: i });
-        }
-        out
-    }
-
-    /// `add_paths_to_grouping_rel`: sorted groups from each way that has the order or from the cheapest one with a sort,
-    /// hashed groups from the cheapest.
-    fn grouped(&self, wanted: &Wanted, g: &Grouping, size: SortSize, groups: f64, sort_disabled: bool) -> Ways<usize> {
-        let mut out = Ways::new(self.first_rows);
-        let cheapest = self.cheapest();
-        for (i, w) in self.list.iter().enumerate() {
-            let has_order = wanted.given_by(&w.order);
-            if !has_order && Some(i) != cheapest {
-                continue;
-            }
-            let (input, off, order) = if has_order {
-                (w.cost, 0, w.order.clone())
-            } else {
-                (w.cost.sorted(size), u32::from(sort_disabled), wanted.keys.clone())
-            };
-            let cost = input.grouped(size.rows, groups, wanted.keys.len(), g.transitions, g.aggregates);
-            out.add(Way { disabled: w.disabled + off, cost, order, way: i });
-        }
-        if let Some(i) = cheapest.filter(|_| g.hashes) {
-            let w = &self.list[i];
-            let cost = w.cost.hashed(size.rows, groups, wanted.keys.len(), g.transitions);
-            out.add(Way { disabled: w.disabled + u32::from(g.hash_disabled), cost, order: Vec::new(), way: i });
-        }
-        out
-    }
-}
-
 /// Which expressions have the same value in every row of a plan, and which of them the same one in all rows (PG's
 /// equivalence classes).
 #[derive(Debug, Default)]
 pub(crate) struct Equal {
     classes: Vec<Class>,
+    /// An expression without columns has one value. In the rows of a set operation `1` stands for a column whose value is 1
+    /// only in the rows of its first input, and a grouping set leaves NULL in it.
+    constants: bool,
 }
 
 /// Values that are equal under one collation. Another collation may tell them apart.
@@ -394,10 +137,35 @@ struct Class {
     collation: Oid,
 }
 
+/// Whether an expression of the level of `plan` can have other values than it says.
+fn is_mixed(plan: &LogicalPlan) -> bool {
+    match &plan.node {
+        LogicalNode::SetOp(_) => true,
+        LogicalNode::Aggregate(a) => a.grouping_sets.is_some(),
+        LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_) => false,
+        LogicalNode::Window(w) => is_mixed(&w.input),
+        LogicalNode::Project(p) => is_mixed(&p.input),
+        LogicalNode::Sort(s) => is_mixed(&s.input),
+        LogicalNode::Limit(l) => is_mixed(&l.input),
+        LogicalNode::Distinct(d) => is_mixed(&d.input),
+        LogicalNode::LockRows(l) => is_mixed(&l.input),
+        LogicalNode::BindCtes(b) => is_mixed(&b.input),
+    }
+}
+
+/// No column of the rows is part of `e`.
+fn same_in_all_rows(e: &BoundExpr) -> bool {
+    !e.any(&mut |n| match &n.kind {
+        ExprKind::Column(c) => c.levels_up == 0,
+        ExprKind::SubLink(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::Grouping(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) => true,
+        _ => false,
+    })
+}
+
 impl Class {
     /// Whether `e` is a member, with the collation that the class compares by.
     fn holds(&self, e: &BoundExpr) -> bool {
-        e.collation == self.collation && self.members.contains(e)
+        e.collation == self.collation && self.members.contains(strip_relabel(e))
     }
 }
 
@@ -405,11 +173,12 @@ impl Equal {
     pub fn in_rows_of(plan: &LogicalPlan) -> Equal {
         let mut quals = Vec::new();
         conditions(plan, plan.level, &mut quals);
-        Equal::by(&quals)
+        Equal { constants: !is_mixed(plan), ..Equal::of(&quals) }
     }
 
-    pub fn by(quals: &[BoundExpr]) -> Equal {
-        let mut found = Equal::default();
+    /// What `quals` say of the rows of one table.
+    pub fn of(quals: &[BoundExpr]) -> Equal {
+        let mut found = Equal { constants: true, ..Equal::default() };
         for q in quals {
             found.add(q);
         }
@@ -422,14 +191,6 @@ impl Equal {
         if o.op.name != "=" || o.op.op >= FIRST_NORMAL_OID || q.volatility() == Volatility::Volatile {
             return;
         }
-        let same_in_all_rows = |e: &BoundExpr| {
-            !e.any(&mut |n| match &n.kind {
-                ExprKind::Column(c) => c.levels_up == 0,
-                ExprKind::Const(_) | ExprKind::Param(_) => false,
-                ExprKind::SubLink(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) => true,
-                _ => false,
-            })
-        };
         let mut class = Class { members: Vec::new(), constant: false, collation: o.op.collation };
         for e in [l, r] {
             if same_in_all_rows(e) {
@@ -438,6 +199,8 @@ impl Equal {
                 class.members.push(e.clone());
             }
         }
+        // A column is the same under a type that stores it the same way.
+        class.members.iter_mut().for_each(|e| *e = strip_relabel(e).clone());
         if class.members.is_empty() {
             return;
         }
@@ -460,8 +223,14 @@ impl Equal {
     /// Whether `e` says nothing about the order of rows that `before` already decide.
     fn adds_nothing<'e>(&self, e: &BoundExpr, before: impl IntoIterator<Item = &'e BoundExpr>) -> bool {
         let class = self.class_of(e);
-        class.is_some_and(|c| c.constant)
+        self.constants && same_in_all_rows(e) && e.volatility() != Volatility::Volatile && !e.contains_srf()
+            || class.is_some_and(|c| c.constant)
             || before.into_iter().any(|b| (b == e && b.collation == e.collation) || class.is_some_and(|c| c.holds(b)))
+    }
+
+    /// Whether rows sorted by `before` are sorted by `e` as well (PG `pathkey_is_redundant`).
+    pub fn redundant(&self, e: &BoundExpr, before: &[SortKeySpec]) -> bool {
+        self.adds_nothing(e, before.iter().filter(|k| k.using_op.is_none()).map(|k| &k.expr))
     }
 
     /// The sort keys that matter (PG `make_pathkeys_for_sortclauses`).
@@ -471,6 +240,81 @@ impl Equal {
             // Another order of operators may tell values apart that `=` does not.
             if k.using_op.is_some() || !self.adds_nothing(&k.expr, out.iter().filter(|o| o.using_op.is_none()).map(|o| &o.expr)) {
                 out.push(k.clone());
+            }
+        }
+        out
+    }
+
+    /// How many of `keys`, which are [`Equal::needed`], rows in the order `have` are sorted by.
+    pub fn presorted(&self, have: &[SortKeySpec], keys: &[SortKeySpec]) -> usize {
+        let mut found = 0;
+        for (i, h) in have.iter().enumerate() {
+            let Some(want) = keys.get(found) else { break };
+            if gives(h, want) || self.same_key(h, want) {
+                found += 1;
+            } else if h.using_op.is_some() || !self.adds_nothing(&h.expr, have[..i].iter().filter(|o| o.using_op.is_none()).map(|o| &o.expr)) {
+                break;
+            }
+        }
+        found
+    }
+
+    /// How many of `keys`, whatever they are, rows in the order `have` are sorted by. None if only because keys say nothing.
+    pub fn leading(&self, have: &[SortKeySpec], keys: &[SortKeySpec]) -> usize {
+        fn plain(keys: &[SortKeySpec]) -> impl Iterator<Item = &BoundExpr> {
+            keys.iter().filter(|k| k.using_op.is_none()).map(|k| &k.expr)
+        }
+        let (mut found, mut used, mut next) = (0, false, 0);
+        for (at, k) in keys.iter().enumerate() {
+            let mut given = k.using_op.is_none() && self.adds_nothing(&k.expr, plain(&keys[..at]));
+            while !given {
+                let Some(h) = have.get(next) else { return if used { found } else { 0 } };
+                next += 1;
+                given = gives(h, k) || self.same_key(h, k);
+                used |= given;
+                if !given && (h.using_op.is_some() || !self.adds_nothing(&h.expr, plain(&have[..next - 1]))) {
+                    return if used { found } else { 0 };
+                }
+            }
+            found += 1;
+        }
+        if used { found } else { 0 }
+    }
+
+    /// The positions of those of `keys` that rows in the order `have` are sorted by first, in their sequence.
+    pub fn leading_in_any_sequence(&self, have: &[SortKeySpec], keys: &[SortKeySpec]) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        for h in have {
+            match keys.iter().position(|k| gives(h, k) || self.same_key(h, k)) {
+                Some(i) if !out.contains(&i) => out.push(i),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Whether two sort keys order rows in the same way because their expressions are equal in all of them.
+    fn same_key(&self, a: &SortKeySpec, b: &SortKeySpec) -> bool {
+        let plain = a.using_op.is_none() && b.using_op.is_none();
+        plain
+            && (a.descending, a.nulls_first) == (b.descending, b.nulls_first)
+            && a.expr.collation == b.expr.collation
+            && self.class_of(&a.expr).is_some_and(|c| c.holds(&b.expr))
+    }
+
+    /// The part of the order `have` that the steps above can use, in terms of the keys they want (PG
+    /// `truncate_useless_pathkeys`).
+    pub fn useful(&self, have: &[SortKeySpec], goal: &Goal) -> Vec<SortKeySpec> {
+        let keys = self.needed(&goal.order);
+        let mut out = keys[..self.presorted(have, &keys)].to_vec();
+        if goal.any_sequence {
+            let given = crate::upper::resequenced(self, have, &keys).map(|(mut sequence, matched)| {
+                sequence.truncate(matched);
+                sequence
+            });
+            if let Some(given) = given.filter(|g| g.len() > out.len()) {
+                out = given;
             }
         }
         out

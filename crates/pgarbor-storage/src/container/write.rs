@@ -293,6 +293,17 @@ impl<'c> WriteTxn<'c> {
                 return Err(e);
             }
 
+        // The superblock is the commit record: the log of the file.
+        let synced = u64::from(self.inner.syncing());
+        let grown = u64::from(page_count.saturating_sub(self.base.page_count));
+        pgarbor_common::iocounts::note(|c| {
+            c.wal_records += 1;
+            c.wal_bytes += crate::format::consts::SUPERBLOCK_SLOT_SIZE as u64;
+            c.wal_syncs += synced;
+            c.extends += grown;
+            c.extend_bytes += grown * u64::from(ps);
+        });
+
         // Step 6: publish.
         self.inner.publish(crate::container::handle::ContainerState {
             pager: self.pager.clone(),

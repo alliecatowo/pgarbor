@@ -91,6 +91,9 @@ pub struct ConstraintAttrs {
 pub struct Clause {
     /// Position of its first keyword (`CONSTRAINT` when named), PG's `Constraint.location`.
     pub pos: u32,
+    /// Position of the constraint keyword after `CONSTRAINT name` (`PRIMARY`, `UNIQUE`, ...). Only table
+    /// constraints set it; PG reports some errors there, and not at `pos`.
+    pub body_pos: u32,
     /// `WITH (name = value, ...)` of a PRIMARY KEY or UNIQUE constraint, as `name=value`.
     pub index_options: Vec<String>,
     /// `USING INDEX TABLESPACE name` of a constraint with an index.
@@ -524,7 +527,7 @@ fn constraint_element(c: &mut Cur, start: usize, end: usize) -> Result<TableElem
         Some((from, kind)) => table_constraint_attrs(c, from, end, kind)?,
         None => ConstraintAttrs::default(),
     };
-    let clause = Clause { pos, index_options, index_tablespace: tablespace, attrs };
+    let clause = Clause { pos, body_pos: c.pos(body), index_options, index_tablespace: tablespace, attrs };
     Ok(TableElement { is_column: false, pos, clauses: vec![clause], ..TableElement::default() })
 }
 

@@ -139,6 +139,11 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 if let Some(op) = op {
                     return expr_func::bind_sql_value_function(b, op, None, p);
                 }
+                // gram.y makes `SYSTEM_USER` a call of `pg_catalog.system_user()`.
+                if id.value.eq_ignore_ascii_case("system_user") {
+                    let name = "system_user";
+                    return expr_func::resolve_and_build_call(b, None, name, Vec::new(), Vec::new(), false, p, ec);
+                }
             }
             if id.quote_style.is_none() && RESERVED_BARE_WORDS.contains(&id.value.to_ascii_lowercase().as_str()) {
                 // gram.y makes DEFAULT an `a_expr`; parse analysis rejects it outside VALUES/SET.
@@ -383,11 +388,19 @@ pub fn bind_column_ref(b: &mut Binder, parts: &[Ident], pos: Option<u32>, ec: Ex
             return expr_func::bind_sql_value_function(b, op, None, pos);
         }
     }
-    if !ec.columns_ok && ec.clause == ExprClause::ColumnDefault {
-        return Err(diag::with_position(
-            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use column reference in DEFAULT expression"),
-            pos,
-        ));
+    // PG parse_expr.c: the column-reference check of the expression kind, before any name is looked up.
+    if !ec.columns_ok {
+        let kind = match ec.clause {
+            ExprClause::ColumnDefault => Some("DEFAULT expression"),
+            ExprClause::Other("partition bound") => Some("partition bound expression"),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Err(diag::with_position(
+                PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot use column reference in {kind}")),
+                pos,
+            ));
+        }
     }
     let mut names: Vec<String> = Vec::with_capacity(parts.len());
     for part in parts {
@@ -547,15 +560,20 @@ pub fn bind_cast(
     // `ARRAY[..]::T[]` (PG transformTypeCast): each element is coerced to `T` on its own, with no common
     // type of the elements first; the cast to the named type (a domain, a typmod) follows. Not through
     // parentheses: stored text prints a cast of a whole array value as `(ARRAY[..])::T[]`, and reading
-    // it back must not move the cast into the elements.
+    // it back must not move the cast into the elements. Elements of a composite type are the exception:
+    // `record[]` has no cast to an array of them, so only the elements can be converted.
     let mut array_operand = None;
-    if let Expr::Array(arr) = operand {
+    if let Expr::Array(arr) = bare {
         if arr.named && !arr.elem.is_empty() {
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let (base, typmod) = pgarbor_types::registry::base_type_and_typmod(env, target.oid, target.typmod);
-            if let Some(element) = pgarbor_types::registry::element_type_of(env, base) {
+            let element = pgarbor_types::registry::element_type_of(env, base).filter(|element| {
+                let under = pgarbor_types::registry::base_type_and_typmod(env, *element, -1).0;
+                matches!(operand, Expr::Array(_)) || env.type_info(under).is_some_and(|t| t.typtype == b'c')
+            });
+            if let Some(element) = element {
                 let element = pgarbor_types::TypeId::new(element, typmod);
                 let base = pgarbor_types::TypeId::new(base, typmod);
                 array_operand = Some(expr_misc::bind_array_as(b, &arr.elem, base, element, arg_pos(b, operand), ec)?);
@@ -572,7 +590,7 @@ pub fn bind_cast(
         Some(fields) => {
             let target = types::resolve_data_type(b, data_type, type_pos_after(b.src, operand).or(pos))?.id;
             if pgarbor_types::TypeEnv::composite_fields(b.env, target.oid).is_some() {
-                expr_misc::bind_composite_row_literal(b, &fields, ec)?
+                expr_misc::bind_row_literal_as(b, &fields, target, ec)?
             } else {
                 bind_expr(b, operand, ec)?
             }
@@ -604,8 +622,9 @@ pub fn bind_cast(
         coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
     };
     // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
-    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`.
-    if resolved.id.typmod < 0 && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
+    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`. The typmod of a
+    // `record` names its column types, which a cast to `record` keeps.
+    if resolved.id.typmod < 0 && resolved.id.oid != pgarbor_types::oids::RECORD && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
         if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
             let env = b.env as &dyn pgarbor_types::TypeEnv;
             let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;
@@ -684,6 +703,10 @@ fn arg_pos(b: &Binder, e: &Expr) -> Option<u32> {
     let mut inner = e;
     while let Expr::Nested(x) = inner {
         inner = &**x;
+    }
+    // The span of `ARRAY[..]` begins after its keyword.
+    if matches!(inner, Expr::Array(array) if array.named) {
+        return operand_start(b.src, inner).map(|at| b.src.pos_of_byte(at));
     }
     b.pos(inner)
 }
@@ -871,6 +894,24 @@ fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
     let (inner, parens) = match operand {
         Expr::Nested(inner) => (inner, true),
         Expr::UnaryOp { op, expr } if !matches!(op, U::Not) => (expr, false),
+        // The span of `ARRAY[..]` may begin at the bracket or at an element.
+        Expr::Array(array) if array.named => {
+            let at = src.byte_offset(operand.span().start)?.min(bytes.len());
+            let mut before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            // Each array written as the first element has its own keyword, nearer than the outer one.
+            let mut first = array.elem.first();
+            while let Some(element) = first {
+                first = match element {
+                    Expr::Array(inner) if inner.named => {
+                        before = before.and_then(|near| bytes[..near].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array")));
+                        inner.elem.first()
+                    }
+                    Expr::Cast { expr, .. } => Some(expr),
+                    _ => None,
+                };
+            }
+            return Some(before.filter(|_| !bytes[at..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case(b"array"))).unwrap_or(at));
+        }
         _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),
     };
     let mut i = operand_start(src, inner)?;

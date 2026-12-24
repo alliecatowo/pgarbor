@@ -53,10 +53,10 @@ fn checks_in_name_order(td: &TableDesc) -> Vec<&CheckDesc> {
     v
 }
 
-/// NOT NULL enforcement for the NEW row (module docs). 23502 on the first NULL in a NOT NULL column.
-pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+/// The first NOT NULL column of the NEW row that is NULL, in attnum order. NOT NULL on a VIRTUAL
+/// generated column applies to its computed value, so that value is evaluated here.
+fn first_not_null_failure<'t>(ex: &mut Executor, td: &'t TableDesc, row: &[Datum]) -> Result<Option<&'t ColDesc>> {
     let mut col = first_null_violation(td, row);
-    // NOT NULL on a VIRTUAL generated column applies to its computed value; an earlier attnum wins.
     for (slot, expr) in &td.virtual_not_null {
         if col.map(|c| c.attnum as usize - 1 < *slot).unwrap_or(false) {
             break;
@@ -66,12 +66,25 @@ pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Resul
             break;
         }
     }
-    let col = match col {
-        Some(c) => c,
-        None => return Ok(()),
+    Ok(col)
+}
+
+/// NOT NULL enforcement for the NEW row (module docs). 23502 on the first NULL in a NOT NULL column.
+pub fn check_not_null(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+    let Some(col) = first_not_null_failure(ex, td, row)? else {
+        return Ok(());
     };
     let detail = visible::failing_row(ex, td, row)?;
     Err(visible::with_detail(not_null_violation(&td.schema, &td.name, &col.name, ""), detail))
+}
+
+/// NOT NULL check for a row that a table rewrite writes (PG `ATRewriteTable`): the same first
+/// column, reported as 23502 `column "c" of relation "t" contains null values` with no detail.
+pub fn check_not_null_on_rewrite(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<()> {
+    match first_not_null_failure(ex, td, row)? {
+        Some(col) => Err(crate::error::column_contains_nulls(&td.schema, &td.name, &col.name)),
+        None => Ok(()),
+    }
 }
 
 /// CHECK enforcement for the NEW row (module docs). A constraint whose expression is FALSE raises
@@ -165,6 +178,30 @@ pub fn check_stored_wco(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Da
     statement_wco(ex, td)?.check(ex, td, row, Some(rowid), kind)
 }
 
+/// PG returns a routed row from the slot the statement built, which has no system columns for a view's
+/// check option to read: an INSERT into a partition laid out as the target refuses it.
+pub(crate) fn check_routed_wco_system(ex: &Executor, td: &TableDesc) -> Result<()> {
+    let statement = statement_wco(ex, td)?;
+    let Some(target) = &statement.target else { return Ok(()) };
+    if !ex.cx.se.env.snapshot().is_partitioned(target.oid) {
+        return Ok(());
+    }
+    // The system columns but `tableoid`, the last, follow the row.
+    let first = target.ncols() as u32 + 1;
+    let system = first..first + WCO_SYSTEM_COLUMNS - 2;
+    let mut reads = false;
+    for w in statement.wco.iter().filter(|w| w.kind == WcoKind::ViewCheck) {
+        w.expr.walk(&mut |x| {
+            reads |= matches!(x.kind, pgarbor_sql::ir::ExprKind::InputRef(slot) if system.contains(&slot));
+            true
+        });
+    }
+    if reads {
+        crate::modify::check_routed_system(ex, target.oid, td.oid)?;
+    }
+    Ok(())
+}
+
 /// Evaluate the WITH CHECK OPTIONs of one kind.
 fn check_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], wco: &[pgarbor_sql::ir::TargetWco], kind: WcoKind) -> Result<()> {
     for w in wco.iter().filter(|w| w.kind == kind) {
@@ -220,6 +257,7 @@ mod tests {
             missing: None,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 
@@ -237,6 +275,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

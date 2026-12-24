@@ -17,11 +17,13 @@
 //!
 //! Rows an older PGArbor updated have a slot but no mark. They stay where their row id is until they are
 //! written again.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::{Bound, Range};
 
+use pgarbor_common::page::{block_of, offset_of, slot_at, CAPACITY, LINE_POINTER, ROWS_PER_BLOCK};
+use pgarbor_common::rowver::{encode_page_room, page_room_key, PageRoom};
 use pgarbor_common::rowver::{
-    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated,
+    decode_free_slots, encode_free_slots, position_key, position_value, positions_key, split_position, split_vacated, vacated_end,
     vacated_key,
 };
 use pgarbor_common::{Oid, Result, RowHeader};
@@ -90,7 +92,7 @@ pub(crate) struct MovedRows {
     /// The list of free slots, once read.
     free: Option<Vec<Range<u64>>>,
     /// Slots that were left, from `below` on.
-    vacated: VecDeque<u64>,
+    vacated: VecDeque<Range<u64>>,
     /// How many of them to read next: more while they follow one another, so that a long run takes few reads.
     reach: usize,
     /// Key of the last record read.
@@ -133,29 +135,32 @@ impl MovedRows {
                 self.below = run.end;
                 continue;
             }
-            while self.vacated.front().is_some_and(|slot| *slot < self.below) {
+            while self.vacated.front().is_some_and(|run| run.end <= self.below) {
                 self.vacated.pop_front();
             }
             if self.vacated.is_empty() {
                 ex.check_interrupts()?;
                 let (from, end) = (vacated_key(relid, self.below), vacated_key(relid, u64::MAX));
                 self.reach = (self.reach * 4).clamp(16, VACATED_BATCH);
-                for (key, _) in read_range(ex, query, Bound::Included(&from), Bound::Included(&end), self.reach)? {
-                    self.vacated.push_back(split_vacated(&key)?);
+                for (key, value) in read_range(ex, query, Bound::Included(&from), Bound::Included(&end), self.reach)? {
+                    let slot = split_vacated(&key)?;
+                    self.vacated.push_back(slot..vacated_end(slot, &value));
                 }
             }
-            if self.vacated.front() != Some(&self.below) {
-                self.reach = 0;
-                return Ok(false);
+            match self.vacated.front().filter(|run| run.contains(&self.below)) {
+                Some(run) => self.below = run.end,
+                None => {
+                    self.reach = 0;
+                    return Ok(false);
+                }
             }
-            self.below += 1;
         }
         Ok(true)
     }
 
     fn refill(&mut self, ex: &Executor, relid: Oid, query: bool) -> Result<()> {
         ex.check_interrupts()?;
-        let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+        let (start, end) = (position_key(relid, 0), position_key(relid, u64::MAX));
         // The key of the table alone holds its free slots.
         let lower = Bound::Excluded(self.last.as_deref().unwrap_or(&start));
         let batch = read_range(ex, query, lower, Bound::Included(&end), SCAN_BATCH)?;
@@ -196,13 +201,20 @@ impl MovedRows {
 
 /// How many of the first `(slot, row id)` pairs one range scan reads.
 fn run_length(places: &[(u64, u64)]) -> usize {
-    let near = |pair: &[(u64, u64)]| matches!(pair, [(_, a), (_, b)] if b.checked_sub(*a).is_some_and(|step| (1..=NEAR).contains(&step)));
+    let near = |pair: &[(u64, u64)]| matches!(pair, [(_, a), (_, b)] if ids_near(*a, *b));
     1 + places.windows(2).take_while(|pair| near(pair)).count()
+}
+
+/// Whether few rows lie between row ids `a` and `b`, which ascend. Row ids number heap pages of
+/// [`ROWS_PER_BLOCK`] each, of which a page fills only the first ones: the step to the start of the next page
+/// is long in numbers, and at most the rest of one page lies in it.
+fn ids_near(a: u64, b: u64) -> bool {
+    a < b && (b - a <= NEAR || (a > 0 && block_of(b) == block_of(a) + 1 && u64::from(offset_of(b)) <= NEAR))
 }
 
 /// Whether a row of the table is out of place for the running query.
 pub(crate) fn has_moved_rows(ex: &Executor, relid: Oid) -> Result<bool> {
-    let (start, end) = (positions_key(relid), position_key(relid, u64::MAX));
+    let (start, end) = (position_key(relid, 0), position_key(relid, u64::MAX));
     Ok(!read_range(ex, true, Bound::Excluded(&start), Bound::Included(&end), 1)?.is_empty())
 }
 
@@ -248,6 +260,8 @@ pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, uppe
 /// Finds the slots of a table that no row uses, for VACUUM: give it every row.
 #[derive(Debug)]
 pub(crate) struct UsedSlots {
+    /// Tuple bytes of the versions on each page.
+    bytes: BTreeMap<u64, u32>,
     /// The slots from here on are of versions written since VACUUM started.
     end: u64,
     runs: Vec<Range<u64>>,
@@ -265,7 +279,7 @@ impl UsedSlots {
         }
         let begun = (|| {
             let Some((end, free)) = cx.txn.begin_free_slots(relid)? else { return Ok(None) };
-            Ok(Some((UsedSlots { end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
+            Ok(Some((UsedSlots { bytes: BTreeMap::new(), end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
         })();
         cx.txn.unlock_relation(relid, LockMode::Share)?;
         begun
@@ -273,7 +287,9 @@ impl UsedSlots {
 
     /// A version occupies its own slot and, as the start of a chain of heap-only updates, that of its root
     /// (PG keeps a redirecting line pointer there).
-    pub(crate) fn add(&mut self, version: &RowHeader) {
+    pub(crate) fn add(&mut self, version: &RowHeader, size: usize) {
+        let bytes = self.bytes.entry(block_of(version.slot)).or_default();
+        *bytes = bytes.saturating_add(u32::try_from(size.next_multiple_of(8)).unwrap_or(CAPACITY));
         for slot in [version.root, version.slot] {
             match self.runs.last_mut() {
                 Some(run) if run.end == slot => run.end += 1,
@@ -285,12 +301,55 @@ impl UsedSlots {
 
     /// The other slots, ascending. `keep_dead`: VACUUM left the line pointers of dead rows because indexes
     /// still refer to them, so only slots that were free before are.
-    pub(crate) fn free(mut self, keep_dead: bool) -> Vec<Range<u64>> {
+    pub(crate) fn free(mut self, keep_dead: bool) -> Room {
         if keep_dead {
             self.runs.extend(gaps(self.free, self.end));
         }
-        gaps(self.runs, self.end)
+        let runs = gaps(self.runs, self.end);
+        let pages = page_room(&runs, self.end, &self.bytes);
+        Room { end: self.end, runs, pages }
     }
+}
+
+/// What VACUUM found: the empty slots, and the pages with room.
+pub(crate) struct Room {
+    /// The first slot no version had when VACUUM looked.
+    pub(crate) end: u64,
+    pub(crate) runs: Vec<Range<u64>>,
+    pub(crate) pages: Vec<PageRoom>,
+}
+
+/// The pages up to the one of slot `end - 1` that have room, given the empty slots and the bytes in use.
+fn page_room(runs: &[Range<u64>], end: u64, bytes: &BTreeMap<u64, u32>) -> Vec<PageRoom> {
+    let mut rooms = Vec::new();
+    if end <= 1 {
+        return rooms;
+    }
+    let mut at = 0;
+    for block in 0..=block_of(end - 1) {
+        let (first, limit) = (slot_at(block, 1), slot_at(block + 1, 1).min(end));
+        while runs.get(at).is_some_and(|run| run.end <= first) {
+            at += 1;
+        }
+        let mut holes = Vec::new();
+        let mut next = limit;
+        for run in runs.iter().skip(at).take_while(|run| run.start < limit) {
+            let (start, stop) = (run.start.max(first), run.end.min(limit));
+            if stop == limit {
+                next = start;
+            } else {
+                holes.push(offset_of(start)..offset_of(stop - 1) + 1);
+            }
+        }
+        // PG truncates the unused line pointers at the end of the array.
+        let next = u16::try_from(next - first + 1).unwrap_or(u16::MAX);
+        let taken = bytes.get(&block).copied().unwrap_or(0).saturating_add(u32::from(next - 1) * LINE_POINTER);
+        let free = CAPACITY.saturating_sub(taken);
+        if free >= 32 && u64::from(next) <= ROWS_PER_BLOCK + 1 {
+            rooms.push(PageRoom { block, free, next, holes });
+        }
+    }
+    rooms
 }
 
 /// The slots from 1 to `end` outside `runs`.
@@ -309,18 +368,25 @@ fn gaps(mut runs: Vec<Range<u64>>, end: u64) -> Vec<Range<u64>> {
 }
 
 /// VACUUM is done with `relid`: new versions fill these slots first.
-pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, free: &[Range<u64>]) -> Result<()> {
+pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, room: &Room) -> Result<()> {
+    let free = room.runs.as_slice();
     let key = positions_key(relid);
     if !free.is_empty() {
         cx.txn.put(&key, &encode_free_slots(free))?;
     } else if cx.txn.get(&key)?.is_some() {
         cx.txn.delete(&key)?;
     }
+    let pages = page_room_key(relid);
+    if !free.is_empty() || !room.pages.is_empty() {
+        cx.txn.put(&pages, &encode_page_room(room.end, &room.pages))?;
+    } else if cx.txn.get(&pages)?.is_some() {
+        cx.txn.delete(&pages)?;
+    }
     // The list now says what their records said.
     for run in free {
         delete_range(cx, Bound::Included(vacated_key(relid, run.start)), Bound::Excluded(vacated_key(relid, run.end)), true)?;
     }
-    cx.txn.free_slots(relid, free);
+    cx.txn.free_slots(relid, free, &room.pages);
     Ok(())
 }
 
@@ -361,16 +427,25 @@ mod tests {
     }
 
     #[test]
+    fn a_run_goes_on_at_the_start_of_the_next_page() {
+        let at = |ids: &[u64]| ids.iter().map(|id| (*id, *id)).collect::<Vec<_>>();
+        assert_eq!(run_length(&at(&[96, 97, slot_at(1, 1), slot_at(1, 2)])), 4);
+        assert_eq!(run_length(&at(&[97, slot_at(1, 40)])), 1);
+        assert_eq!(run_length(&at(&[97, slot_at(2, 1)])), 1);
+        assert_eq!(run_length(&at(&[slot_at(1, 1), 97])), 1);
+    }
+
+    #[test]
     fn a_redirected_slot_is_not_free() {
-        let mut used = UsedSlots { end: 14, runs: Vec::new(), free: vec![9..10, 12..13] };
+        let mut used = UsedSlots { bytes: BTreeMap::new(), end: 14, runs: Vec::new(), free: vec![9..10, 12..13] };
         let at = |slot, root| RowHeader { root, ..RowHeader::new(9, 0, slot) };
         // The rows of PostgreSQL 18's answer to the statements of `vacuumed_space_is_filled_first`.
         for version in [at(7, 1), at(10, 10), at(8, 3), at(4, 4), at(5, 5), at(6, 6)] {
-            used.add(&version);
+            used.add(&version, 32);
         }
         let runs = used.runs.clone();
-        assert_eq!(used.free(false), [2..3, 9..10, 11..14]);
-        assert_eq!(UsedSlots { end: 14, runs, free: vec![9..10, 12..13] }.free(true), [9..10, 12..13]);
+        assert_eq!(used.free(false).runs, [2..3, 9..10, 11..14]);
+        assert_eq!(UsedSlots { bytes: BTreeMap::new(), end: 14, runs, free: vec![9..10, 12..13] }.free(true).runs, [9..10, 12..13]);
         assert_eq!(gaps(Vec::new(), 1), []);
         // A version written since VACUUM started.
         assert_eq!(gaps(vec![5..6], 3), [1..3]);

@@ -55,13 +55,18 @@ use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr
 
 use crate::after::check_not_in_use;
 use crate::context::ExecContext;
-use crate::ddl_driver::run_ddl;
+use crate::ddl_driver::{lock_new_name, parallel_alter_table, parallel_create_table, run_ddl, with_parallel_ddl};
 use crate::ddl_followup::{run_followups, run_followups_by_table, ColumnRewrite};
 use crate::result::ExecResult;
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
 pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
+    let parallel = parallel_create_table(cx, spec);
+    with_parallel_ddl(cx, parallel, |cx| create_table(cx, spec))
+}
+
+fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResult> {
     crate::temp::check_temp_creation(cx, spec.persistence)?;
     // A table that names no access method takes `default_table_access_method`, unless it is a partition of a table
     // that has one.
@@ -78,8 +83,11 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
         }
     }
     crate::rel_locks::lock_create_table(cx, spec)?;
-    let (created, outcome) = run_ddl(cx, |ddl| ddl.create_table(spec)).map_err(|e| {
-        crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Type, spec.namespace, &spec.name, e)
+    let locked = lock_new_name(cx, spec.namespace, &spec.name);
+    let (created, outcome) = locked.and_then(|()| run_ddl(cx, |ddl| ddl.create_table(spec))).map_err(|e| {
+        let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Relation, spec.namespace, &spec.name, e);
+        let types: Vec<_> = spec.columns.iter().map(|c| crate::ddl_objects::Reference::Type(c.type_id.oid)).collect();
+        crate::ddl_objects::reference_lost_wait(cx, &types, e)
     })?;
     let mut follow_ups = outcome.follow_ups;
     if let Some(created) = &created {
@@ -107,7 +115,13 @@ pub fn exec_create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result
 
 /// ALTER TABLE (module docs): one catalog statement for all sub-commands, then the data follow-ups.
 pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
+    let parallel = parallel_alter_table(cx, alter.relation, &alter.commands)?;
+    with_parallel_ddl(cx, parallel, |cx| alter_table(cx, alter))
+}
+
+fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
+    crate::temp::check_not_other_temp(&cx.se.env, table, "alter")?;
     // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
     let mut tables = vec![table];
     if alter.keyword == AlterRelKeyword::Type {
@@ -122,6 +136,7 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
             _ => commands.extend(tables.iter().map(|&table| (table, cmd))),
         }
     }
+    crate::ddl_order::in_pass_order(&mut commands)?;
     for &table in &tables {
         crate::rel_locks::lock_alter_table(cx, table, &alter.commands, alter.only)?;
     }
@@ -211,6 +226,11 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
     }
     recollate_index_expressions(cx, &commands)?;
+    for (table, cmd) in &commands {
+        if matches!(cmd, AlterTableCmd::AddColumn { spec, .. } if !spec.fdw_options.is_empty()) {
+            crate::ddl_ext::validate_foreign_table(cx, *table)?;
+        }
+    }
     let retyped = commands.iter().any(|(_, cmd)| matches!(cmd, AlterTableCmd::AlterColumnType { .. }));
     let composite = |t: &Oid| {
         cx.se.env.snapshot().relation(*t).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::CompositeType)
@@ -287,7 +307,7 @@ fn recollate_index_expressions(cx: &mut ExecContext, commands: &[(Oid, &AlterTab
 }
 
 /// `stored`, an expression over `table`, bound to the table as it is now, and the collation it derives.
-fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
+pub(crate) fn bind_altered(cx: &ExecContext, table: Oid, stored: &StoredExpr) -> Result<(BoundExpr, Oid)> {
     let env = cx.se.stored_text_env();
     let bctx = BindContext {
         env: &env,
@@ -583,6 +603,7 @@ fn apply_command(
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
         AlterTableCmd::SetRuleEnabled { .. } => return Err(PgError::internal("rule command reached apply_command")),
         AlterTableCmd::AddColumn { spec, if_not_exists } => {
+            let before = ddl.env()?;
             for (relation, attnum) in ddl.alter_add_column(table, spec, *if_not_exists, only)? {
                 let snap = ddl.snapshot()?;
                 // PG `ATExecAddColumn`: a domain with constraints needs every row's value checked.
@@ -592,9 +613,12 @@ fn apply_command(
                     rewrites.push((relation, rw));
                 }
             }
+            ddl.reprint_queries_over(&before, table, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::DropColumn { name, cascade, missing_ok } => {
+            let before = ddl.env()?;
             ddl.alter_drop_column(table, name, behavior(*cascade), *missing_ok, only)?;
+            ddl.reprint_queries_over(&before, table, &pgarbor_sql::rewrite::SqlExprRewriter)?;
         }
         AlterTableCmd::RenameColumn { old, new } => {
             ddl.alter_rename_column(table, old, new, only, &pgarbor_sql::rewrite::SqlExprRewriter)?;

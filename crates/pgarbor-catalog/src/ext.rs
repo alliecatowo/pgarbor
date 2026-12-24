@@ -74,8 +74,8 @@ impl OperInfo {
             proc: o.proc,
             commutator: o.commutator,
             negator: o.negator,
-            restrict: 0,
-            join: 0,
+            restrict: catalog_data::estimators::operator_selectivity(o.oid).0,
+            join: catalog_data::estimators::operator_selectivity(o.oid).1,
             can_merge: o.can_merge,
             can_hash: o.can_hash,
             builtin: true,
@@ -176,21 +176,26 @@ pub fn builtin_opfamilies() -> Vec<OpFamilyInfo> {
 
 /// Builtin operator classes (`builtin::OPCLASSES`).
 pub fn builtin_opclasses() -> Vec<OpClassInfo> {
-    builtin::OPCLASSES
-        .rows
-        .iter()
-        .map(|r| OpClassInfo {
-            oid: cell_oid(r.first().copied().flatten()),
-            method: cell_oid(r.get(1).copied().flatten()),
-            name: cell_str(r.get(2).copied().flatten()),
-            namespace: cell_oid(r.get(3).copied().flatten()),
-            owner: cell_oid(r.get(4).copied().flatten()),
-            family: cell_oid(r.get(5).copied().flatten()),
-            input_type: cell_oid(r.get(6).copied().flatten()),
-            is_default: r.get(7).copied().flatten() == Some("t"),
-            key_type: cell_oid(r.get(8).copied().flatten()),
-        })
-        .collect()
+    builtin::OPCLASSES.rows.iter().map(|r| opclass_of_row(r)).collect()
+}
+
+/// The built-in operator class `oid`, without making the others: the planner asks for one class many times over.
+fn builtin_opclass(oid: Oid) -> Option<OpClassInfo> {
+    builtin::OPCLASSES.rows.iter().find(|r| cell_oid(r.first().copied().flatten()) == oid).map(|r| opclass_of_row(r))
+}
+
+fn opclass_of_row(r: &[Option<&str>]) -> OpClassInfo {
+    OpClassInfo {
+        oid: cell_oid(r.first().copied().flatten()),
+        method: cell_oid(r.get(1).copied().flatten()),
+        name: cell_str(r.get(2).copied().flatten()),
+        namespace: cell_oid(r.get(3).copied().flatten()),
+        owner: cell_oid(r.get(4).copied().flatten()),
+        family: cell_oid(r.get(5).copied().flatten()),
+        input_type: cell_oid(r.get(6).copied().flatten()),
+        is_default: r.get(7).copied().flatten() == Some("t"),
+        key_type: cell_oid(r.get(8).copied().flatten()),
+    }
 }
 
 fn coll_from_builtin(c: &builtin::BuiltinCollation) -> CollInfo {
@@ -1127,7 +1132,7 @@ impl CatalogEnv {
             });
         }
         if oid < pgarbor_common::FIRST_NORMAL_OID {
-            return builtin_opclasses().into_iter().find(|c| c.oid == oid).map(|c| self.current_opclass(c));
+            return builtin_opclass(oid).map(|c| self.current_opclass(c));
         }
         None
     }
@@ -1156,7 +1161,7 @@ impl CatalogEnv {
 
     /// All operator families (builtin then user).
     pub fn all_opfamilies(&self) -> Vec<OpFamilyInfo> {
-        let mut v: Vec<OpFamilyInfo> = builtin_opfamilies().into_iter().map(|f| self.current_opfamily(f)).collect();
+        let mut v: Vec<OpFamilyInfo> = builtin_opfamilies().into_iter().filter(|f| self.snapshot().user_opfamily(f.oid).is_none()).map(|f| self.current_opfamily(f)).collect();
         v.extend(self.snapshot().user_opfamilies().map(|f| OpFamilyInfo {
             oid: f.oid,
             method: f.method,
@@ -1220,7 +1225,7 @@ impl CatalogEnv {
     /// The families of access method `method` that have `operator` with this strategy number, oldest first.
     pub fn families_of(&self, operator: Oid, method: Oid, strategy: i16) -> Vec<Oid> {
         let search = |purpose: u8| purpose == b's';
-        let builtin = builtin::ext_rows::AMOPS.iter().filter(|r| r.6 == operator && r.7 == method && r.4 == strategy && search(r.5)).map(|r| r.1);
+        let builtin = builtin::ext_rows::AMOPS.iter().filter(|r| r.6 == operator && r.7 == method && r.4 == strategy && search(r.5) && self.snapshot().user_opfamily(r.1).is_none()).map(|r| r.1);
         let own = |f: &&OpFamily| f.method == method && f.operators.iter().any(|o| o.operator == operator && o.strategy == strategy && search(o.purpose));
         builtin.chain(self.snapshot().user_opfamilies().filter(own).map(|f| f.oid)).collect()
     }
@@ -1573,6 +1578,14 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
             Some(d) => Some(format!("text search dictionary {}", env.ts_display_name(d.namespace, &d.name, env.ts_dict_is_visible(oid)?)?)),
             None => None,
         },
+        ObjClass::TsParser => match env.ts_parser_by_oid(oid) {
+            Some(p) => Some(format!("text search parser {}", env.ts_display_name(p.namespace, &p.name, env.ts_parser_is_visible(oid)?)?)),
+            None => None,
+        },
+        ObjClass::TsTemplate => match env.ts_template_by_oid(oid) {
+            Some(t) => Some(format!("text search template {}", env.ts_display_name(t.namespace, &t.name, env.ts_template_is_visible(oid)?)?)),
+            None => None,
+        },
         ObjClass::Statistic => env.format_statistic(oid)?.map(|n| format!("statistics object {n}")),
         ObjClass::Language => env.snapshot().language(oid).map(|l| format!("language {}", l.name)),
         ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|w| format!("foreign-data wrapper {}", w.name)),
@@ -1612,12 +1625,20 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Publication => env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|_| "publication"),
         ObjClass::Subscription => env.snapshot().subscriptions().into_iter().find(|s| s.oid == oid).map(|_| "subscription"),
+        ObjClass::PublicationRel => {
+            env.snapshot().publication_rels().into_iter().find(|p| p.oid == oid).map(|_| "publication relation")
+        }
+        ObjClass::PublicationNamespace => {
+            env.snapshot().publication_schemas().into_iter().find(|p| p.oid == oid).map(|_| "publication namespace")
+        }
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
         ObjClass::TsConfig => env.ts_config_by_oid(oid).map(|_| "text search configuration"),
         ObjClass::Statistic => env.snapshot().statistic_ext(oid).map(|_| "statistics object"),
         ObjClass::TsDictionary => env.ts_dict_by_oid(oid).map(|_| "text search dictionary"),
+        ObjClass::TsParser => env.ts_parser_by_oid(oid).map(|_| "text search parser"),
+        ObjClass::TsTemplate => env.ts_template_by_oid(oid).map(|_| "text search template"),
         ObjClass::Language => env.snapshot().language(oid).map(|_| "language"),
         ObjClass::Transform => env.snapshot().transform(oid).map(|_| "transform"),
         ObjClass::ForeignDataWrapper => env.snapshot().foreign_wrapper(oid).map(|_| "foreign-data wrapper"),

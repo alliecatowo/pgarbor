@@ -7,6 +7,7 @@ use pgarbor_types::keycodec::keys_split_ties;
 use pgarbor_types::text::locale::Ctype;
 use pgarbor_types::TypeEnv;
 use super::common::StoredExpr;
+use crate::CatalogEnv;
 use super::relation::Persistence;
 use pgarbor_common::Oid;
 use pgarbor_types::TypeId;
@@ -89,6 +90,10 @@ pub struct IndexKey {
     pub expr_collation: Oid,
     /// `indclass` entry: operator class OID (default btree opclass of the type, e.g. int4_ops 1978).
     pub opclass: Oid,
+    /// Operator class options of the key (`indclass` options, as `pg_attribute.attoptions` of the index
+    /// column); empty for none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opclass_options: Vec<(String, String)>,
     /// DESC.
     #[serde(default)]
     pub descending: bool,
@@ -105,6 +110,11 @@ pub struct IndexKey {
 }
 
 impl IndexKey {
+    /// The operator class parameters as `name=value` texts.
+    pub fn option_texts(&self) -> Vec<String> {
+        self.opclass_options.iter().map(|(name, value)| format!("{name}={value}")).collect()
+    }
+
     /// `indoption` bits for this key: 1 = DESC, 2 = NULLS FIRST (PG `INDOPTION_*`).
     pub fn indoption(&self) -> i16 {
         (self.descending as i16) | ((self.nulls_first as i16) << 1)
@@ -172,10 +182,6 @@ pub struct Index {
     /// The index of the partitioned table this one is a partition of (`pg_inherits`); 0 none.
     #[serde(default)]
     pub parent: Oid,
-    /// The entries of citext keys are folded as the database's LC_CTYPE folds (amendment
-    /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
-    #[serde(default)]
-    pub citext_by_ctype: bool,
     /// `reltablespace`; 0 = the default tablespace of the database.
     #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
     pub tablespace: Oid,
@@ -183,6 +189,20 @@ pub struct Index {
     /// first one, which is the OID, remains.
     #[serde(default, skip_serializing_if = "crate::model::no_filenode")]
     pub filenode: Oid,
+    /// The entries of citext keys are folded as the database's LC_CTYPE folds (amendment
+    /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
+    #[serde(default)]
+    pub citext_by_ctype: bool,
+    /// For a copy made by REINDEX CONCURRENTLY, and for the index such a copy has replaced: the index
+    /// whose deferred constraint rechecks this one follows (amendment `catalog-index-checked-with`). 0 in
+    /// any other index, and in all indexes of older builds.
+    #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
+    pub checked_with: Oid,
+    /// Text keys are encoded as the operator class compares them: `bpchar_ops` ignores trailing spaces
+    /// also over a text column (amendment `catalog-opclass-key-encoding`). False in indexes of older
+    /// builds, which encoded by the type of the column.
+    #[serde(default)]
+    pub keys_by_opclass: bool,
 }
 
 /// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or
@@ -217,6 +237,24 @@ impl Index {
         !self.citext_by_ctype
             && env.database_text().ctype != Ctype::Unicode
             && self.key_columns().iter().any(|k| keys_split_ties(env, k.type_id.oid))
+    }
+
+    /// Whether the keys were written by an older PGArbor in an encoding this one does not search by. Such
+    /// an index is not read, and not written until it is rebuilt. Says what the stale keys are.
+    pub fn stale_keys(&self, env: &CatalogEnv) -> Option<&'static str> {
+        if self.stale_citext_fold(env) {
+            return Some("citext");
+        }
+        self.stale_opclass_keys(env).then_some("bpchar or text")
+    }
+
+    /// Whether a text column is keyed by the other comparison of `bpchar` and `text` than the one its
+    /// operator class asks for. An open for writing rebuilds such an index by itself.
+    pub fn stale_opclass_keys(&self, env: &CatalogEnv) -> bool {
+        !self.keys_by_opclass
+            // The index of a partitioned table has no entries of its own.
+            && env.snapshot().relation(self.table).is_none_or(|t| t.partition_key.is_none())
+            && self.key_columns().iter().any(|k| crate::index_am::key_encoding_type(env, k.type_id, k.opclass) != k.type_id)
     }
 
     /// `pg_class.relam`.

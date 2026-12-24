@@ -34,7 +34,7 @@ fn gather(item: &FromItem, group: usize, groups: &mut Vec<Group>) {
                     here.quals.extend(j.quals.clone().map(split_conjuncts).unwrap_or_default());
                     (Some(group), Some(group))
                 }
-                JoinKind::Left => (Some(group), None),
+                JoinKind::Left | JoinKind::Semi | JoinKind::Anti => (Some(group), None),
                 JoinKind::Right => (None, Some(group)),
                 // A condition has nowhere to go from below a FULL JOIN.
                 JoinKind::Full => return,
@@ -81,8 +81,17 @@ fn reduce(item: &mut FromItem, above: &[BoundExpr]) -> Result<()> {
     if j.kind == JoinKind::Full {
         return Ok(());
     }
-    reduce(&mut j.left, above)?;
-    reduce(&mut j.right, above)
+    // The condition of a join also rejects rows of a side that the join does not keep (PG `reduce_outer_joins_pass2`).
+    let own = j.quals.clone().map(split_conjuncts).unwrap_or_default();
+    let with_own: Vec<BoundExpr> = above.iter().chain(&own).cloned().collect();
+    let (left, right): (&[BoundExpr], &[BoundExpr]) = match j.kind {
+        JoinKind::Inner | JoinKind::Semi => (&with_own, &with_own),
+        JoinKind::Left | JoinKind::Anti => (above, &with_own),
+        JoinKind::Right => (&with_own, above),
+        JoinKind::Full => (above, above),
+    };
+    reduce(&mut j.left, left)?;
+    reduce(&mut j.right, right)
 }
 
 fn groups_of(sel: &BoundSelect) -> Vec<Group> {
@@ -308,6 +317,11 @@ fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a:
         Ok(false)
     };
     walk_select(sel, 0, &mut rename)?;
+    for entry in &mut sel.range_table {
+        if let RangeKind::Computed { members, .. } = &mut entry.kind {
+            members.iter_mut().filter(|m| **m == a).for_each(|m| *m = b);
+        }
+    }
     rename_pulled(pulled, &mut rename)?;
     // What the statement needs the right to read of `a`, it needs of the table still.
     let Some(removed) = sel.range_table.get(a as usize - 1).map(|e| e.access.clone()) else { return Ok(()) };
@@ -324,7 +338,25 @@ fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a:
     let mut seen = Vec::new();
     sel.where_ = tidy(st, conjunction(above), &mut seen);
     sel.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
+    leave_out(st, pulled, a);
     Ok(())
+}
+
+/// Take `a` out of the sub-selects that joined it, its conditions staying with them.
+fn leave_out(st: &PlannerState, pulled: &mut [PulledUp], a: u32) {
+    for p in pulled {
+        let mut ranges = Vec::new();
+        p.from.iter().for_each(|item| ranges_of(item, &mut ranges));
+        if ranges.contains(&a) {
+            let mut new = Some((Vec::new(), Vec::new()));
+            let mut above = std::mem::take(&mut p.quals);
+            p.from = std::mem::take(&mut p.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
+            let mut seen = Vec::new();
+            p.quals = tidy(st, conjunction(above), &mut seen).map(split_conjuncts).unwrap_or_default();
+            p.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
+        }
+        leave_out(st, &mut p.below, a);
+    }
 }
 
 fn rename_pulled(pulled: &mut [PulledUp], rename: &mut pgarbor_sql::binder::rule_walk::Visit<'_>) -> Result<()> {
@@ -362,14 +394,64 @@ fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<Pull
     Ok(false)
 }
 
-fn next_pair(st: &PlannerState, sel: &BoundSelect) -> Result<Option<(u32, u32)>> {
-    for group in groups_of(sel) {
+fn next_pair(st: &PlannerState, sel: &BoundSelect, pulled: &[PulledUp]) -> Result<Option<(u32, u32)>> {
+    if let Some(found) = pair_of(st, sel, &sel.from, groups_of(sel))? {
+        return Ok(Some(found));
+    }
+    let mut waiting: Vec<&PulledUp> = pulled.iter().collect();
+    while let Some(p) = waiting.pop() {
+        let mut groups = vec![Group { members: Vec::new(), quals: p.quals.clone() }];
+        p.from.iter().for_each(|item| gather(item, 0, &mut groups));
+        if let Some(found) = pair_of(st, sel, &p.from, groups)? {
+            return Ok(Some(found));
+        }
+        waiting.extend(&p.below);
+    }
+    Ok(None)
+}
+
+/// `quals` and the equalities of one column of two relations that follow from both being equal to the same column of a
+/// third one (PG's equivalence classes, from which `remove_self_joins_one_group` takes its join clauses).
+fn with_derived(quals: &[BoundExpr]) -> Vec<BoundExpr> {
+    let column = |e: &BoundExpr| match &e.kind {
+        ExprKind::Column(c) if c.levels_up == 0 => Some((c.rt_index, c.attnum)),
+        _ => None,
+    };
+    // Both ways round: `(third column, the other one, the condition)`.
+    let mut sides = Vec::new();
+    for q in quals {
+        let (Some((a, b)), ExprKind::Op(o)) = (equality(q), &q.kind) else { continue };
+        let (Some(x), Some(y)) = (column(a), column(b)) else { continue };
+        if x.0 != y.0 && a.ty == b.ty {
+            sides.push((x, y, b, q, (o.op.op, o.op.collation)));
+            sides.push((y, x, a, q, (o.op.op, o.op.collation)));
+        }
+    }
+    let mut all = quals.to_vec();
+    for (i, (third, x, a, like, op)) in sides.iter().enumerate() {
+        for (_, y, b, _, _) in sides.iter().skip(i + 1).filter(|s| s.0 == *third && s.4 == *op) {
+            if x.1 == y.1 && x.0 != y.0 {
+                let mut derived = (*like).clone();
+                if let ExprKind::Op(o) = &mut derived.kind {
+                    o.args = vec![(*a).clone(), (*b).clone()];
+                    all.push(derived);
+                }
+            }
+        }
+    }
+    all
+}
+
+/// A pair to make one among the groups of the joins `from`.
+fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<Group>) -> Result<Option<(u32, u32)>> {
+    for group in groups {
         let mut members = group.members;
         members.sort_unstable();
+        let quals = with_derived(&group.quals);
         for (i, a) in members.iter().enumerate() {
             for b in members.iter().skip(i + 1) {
                 pgarbor_common::stack::check()?;
-                if sel.from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &group.quals)? {
+                if from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals)? {
                     return Ok(Some((*a, *b)));
                 }
             }
@@ -393,7 +475,7 @@ pub(crate) fn remove_self_joins(st: &PlannerState, sel: &BoundSelect, pulled: &m
         if join_same_row(st, &mut out, pulled)? {
             changed = true;
         }
-        let Some((a, b)) = next_pair(st, &out)? else { break };
+        let Some((a, b)) = next_pair(st, &out, pulled)? else { break };
         replace(st, &mut out, pulled, a, b)?;
         changed = true;
     }

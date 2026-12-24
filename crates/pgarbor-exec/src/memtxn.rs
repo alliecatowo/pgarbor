@@ -33,6 +33,8 @@ pub struct MemTxn {
     /// Next slot of tables with updated rows; others number slots like row ids.
     next_slot: HashMap<RelId, u64>,
     next_oid: Option<Oid>,
+    attribute_version: u64,
+    pending_lists: HashMap<Oid, pgarbor_core::PendingList>,
     last_val: HashMap<RelId, i64>,
     last_seq: Option<RelId>,
     /// Advisory locks held, for `advisory_unlock` results: (key, shared) -> count.
@@ -125,10 +127,14 @@ impl ExecTxn for MemTxn {
         self.next_rowid.insert(relid, start + n);
         Ok(start..start + n)
     }
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
+        let n = sizes.len() as u64;
         let rowids = self.alloc_rowids(relid, n)?;
         let slots = if self.next_slot.contains_key(&relid) { self.alloc_slots(relid, n)? } else { rowids.clone() };
-        Ok(NewRows { rowids, reused: Vec::new(), slots })
+        Ok(NewRows { rows: rowids.zip(slots).map(|(rowid, slot)| (rowid, slot, false)).collect() })
+    }
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {
+        change(self.pending_lists.entry(index).or_default());
     }
     fn rows_moved(&self, relid: RelId) -> Result<bool> {
         Ok(self.next_slot.contains_key(&relid))
@@ -170,6 +176,10 @@ impl ExecTxn for MemTxn {
         Ok(true)
     }
     fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> { Ok(()) }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> {
+        Ok(true)
+    }
+
     fn lock_ddl(&mut self) -> Result<()> {
         Ok(())
     }
@@ -226,6 +236,13 @@ impl ExecTxn for MemTxn {
         };
         self.next_oid = Some(cur + 1);
         Ok(cur)
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        if above > i64::MAX as u64 {
+            return Err(PgError::internal("version of attribute is not increasing"));
+        }
+        self.attribute_version = self.attribute_version.max(above) + 1;
+        Ok(self.attribute_version)
     }
 
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {

@@ -68,6 +68,9 @@ pub struct SessionRequest {
     /// A session serving another session's statement, not a client connection: visible like any
     /// backend, but outside the role and database connection limits.
     pub internal: bool,
+    /// An autovacuum worker: it takes no session slot, gives way to whoever waits for its locks, and is
+    /// stopped by whatever needs its database or branch to itself.
+    pub autovacuum: bool,
 }
 
 impl SessionRequest {
@@ -86,6 +89,7 @@ impl SessionRequest {
             server_port: None,
             cancel_key_len: 4,
             internal: false,
+            autovacuum: false,
         }
     }
 }

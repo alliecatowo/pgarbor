@@ -302,13 +302,17 @@ class PgarborCommand:
 
     Defaults per contracts/crates/pgarbor-cli.md (accepted harness-02 amendment):
       create: ``{binary} create {file}``
-      serve:  ``{binary} serve {file} --host {host} --port {port} --branch {branch}``
+      serve:  ``{binary} serve {file} --host {host} --port {port} --branch {branch} -c autovacuum=off``
+
+    The recorded PostgreSQL runs with autovacuum off (``config.PG_SERVER_GUCS``), and CREATE INDEX
+    leaves a table's size estimates alone then, so PGArbor has to run with the same setting.
     """
 
     binary: str = "target/release/pgarbor"
     create: tuple[str, ...] = ("{binary}", "create", "{file}")
     serve: tuple[str, ...] = ("{binary}", "serve", "{file}", "--host", "{host}",
-                              "--port", "{port}", "--branch", "{branch}")
+                              "--port", "{port}", "--branch", "{branch}",
+                              "-c", f"autovacuum={config.PG_SERVER_GUCS['autovacuum']}")
     branch: str = "main"
     host: str = "127.0.0.1"
     dbname: str = "postgres"

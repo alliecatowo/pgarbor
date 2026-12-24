@@ -57,6 +57,8 @@ pub struct Session {
     pub(crate) txn: Option<Txn>,
     pub(crate) block: BlockState,
     pub(crate) guc: GucTable,
+    /// The server settings this session has applied.
+    pub(crate) server_settings: crate::server_config::Loaded,
     /// Naming context of the last statement start (snapshot + resolved search_path); reused for
     /// statements that need no catalog (transaction control in a failed block).
     pub(crate) env: Option<CatalogEnv>,
@@ -88,6 +90,10 @@ pub struct Session {
     /// COPY endpoint installed by the wire layer / embedder for `COPY ... STDIN/STDOUT` statements
     /// (see [`Session::set_copy_channel`]); `None` = `pgarbor_exec::execute::NoCopyChannel` (0A000 on use).
     pub(crate) copy_channel: Option<Box<dyn pgarbor_exec::copy::CopyChannel>>,
+    /// Takes the rows of a running query ([`Session::set_row_sink`]).
+    pub(crate) row_sink: Option<std::rc::Rc<std::cell::RefCell<dyn crate::row_stream::RowSink>>>,
+    /// The running statement has sent rows to the client, so it cannot be run again.
+    pub(crate) rows_left: bool,
     /// Sends notices while their statement is still running (see [`Session::set_notice_sink`]).
     pub(crate) notice_sink: Option<NoticeSink>,
     /// Constraint checks the current transaction postponed to its commit, and its `SET CONSTRAINTS`
@@ -104,7 +110,7 @@ pub struct Session {
 impl Session {
     /// The OID of this session's temporary namespace, whether or not it exists yet.
     pub(crate) fn temp_namespace_oid(&self) -> pgarbor_common::Oid {
-        pgarbor_catalog::search_path::temp_namespace_oid(self.pid())
+        pgarbor_catalog::search_path::temp_namespace_oid(self.handle.shared().number)
     }
 
     /// Backend process id (`pg_backend_pid()`, BackendKeyData).
@@ -194,7 +200,16 @@ impl Session {
     /// Drain notices that were raised outside statement output (rare; statement notices travel in
     /// `StatementOutput::notices`).
     pub fn take_notices(&mut self) -> Vec<PgError> {
-        std::mem::take(&mut self.pending_notices)
+        let mut notices = std::mem::take(&mut self.pending_notices);
+        notices.extend(self.record_shapes.take_warnings());
+        notices
+    }
+
+    /// The warnings that converting result rows for the client raised.
+    pub fn take_output_warnings(&self) -> Vec<PgError> {
+        let mut warnings = self.record_shapes.take_warnings();
+        self.filter_client_notices(&mut warnings);
+        warnings
     }
 
     /// [`Session::take_notices`] without those below `client_min_messages`. The wire layer sends them
@@ -246,6 +261,11 @@ impl Session {
         self.shutdown();
     }
 
+    /// Give up a session that has run nothing for a client, leaving the temporary objects it found.
+    pub(crate) fn abandon(&mut self) {
+        self.closed = true;
+    }
+
     pub(crate) fn shutdown(&mut self) {
         stack::deep(|| self.shutdown_deep())
     }
@@ -265,7 +285,7 @@ impl Session {
         self.handle.shared().interrupts.begin_exit();
         // Session end cannot report an error; what stays behind is removed by the next session
         // that gets this backend id.
-        let _ = self.remove_temp_objects();
+        let _ = self.remove_temp_objects(true);
         self.db.inner.notify.unregister(self.pid());
         // Plans are trees: drop them here, not with the fields on the caller's stack.
         self.prepared.clear();

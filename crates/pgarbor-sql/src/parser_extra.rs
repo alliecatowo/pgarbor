@@ -63,7 +63,9 @@ pub fn is_extra_statement(tokens: &[TokenWithSpan]) -> Result<bool> {
     if ext::is_ext_statement(tokens) || trigger::is_trigger_statement(tokens) {
         return Ok(true);
     }
-    Ok(route(&head_words(tokens)).is_some()
+    let head = head_words(tokens);
+    Ok(route(&head).is_some()
+        || starts_with(&head, &["ALTER", "SYSTEM"])
         || txn_deferrable_form(tokens).is_some()
         || route_alter_target(tokens).is_some()
         || role_grant_form(tokens).is_some()
@@ -142,6 +144,11 @@ pub fn parse_extra(tokens: Vec<TokenWithSpan>, src: &SourceMap) -> Result<ExtraS
         return parse_ctas_execute(tokens, at, src);
     }
     let head = head_words(&tokens);
+    if starts_with(&head, &["ALTER", "SYSTEM"]) {
+        let dialect = PostgreSqlDialect {};
+        let cx = Cx { p: nesting::parser(&dialect, tokens.clone())?, tokens, src };
+        return parse_alter_system(cx);
+    }
     let route = route(&head).or_else(|| route_alter_target(&tokens).map(Route::Known));
     let maintenance = maintenance_kind(&tokens);
     let dialect = PostgreSqlDialect {};
@@ -339,7 +346,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["CREATE", "CONVERSION"], "CREATE CONVERSION"),
     (&["CREATE", "DEFAULT", "CONVERSION"], "CREATE CONVERSION"),
     (&["ALTER", "TEXT", "SEARCH"], "ALTER TEXT SEARCH"),
-    (&["ALTER", "SYSTEM"], "ALTER SYSTEM"),
     (&["ALTER", "PUBLICATION"], "ALTER PUBLICATION"),
     (&["ALTER", "SUBSCRIPTION"], "ALTER SUBSCRIPTION"),
     (&["ALTER", "EXTENSION"], "ALTER EXTENSION"),
@@ -350,8 +356,6 @@ const UNSUPPORTED_HEADS: &[(&[&str], &str)] = &[
     (&["DROP", "SUBSCRIPTION"], "DROP SUBSCRIPTION"),
     (&["DROP", "CONVERSION"], "DROP CONVERSION"),
     (&["DROP", "AGGREGATE"], "DROP AGGREGATE"),
-    (&["IMPORT", "FOREIGN", "SCHEMA"], "IMPORT FOREIGN SCHEMA"),
-    (&["LOAD"], "LOAD"),
 ];
 
 /// Upper-cased unquoted words of the chunk's first significant tokens (`(` for itself, `""` for any other token),
@@ -554,6 +558,32 @@ fn route_alter_target(tokens: &[TokenWithSpan]) -> Option<Known> {
     }
 }
 
+
+/// gram.y `AlterSystemStmt`: `SET name {TO | =} values` or `RESET {name | ALL}`.
+fn parse_alter_system(mut cx: Cx<'_>) -> Result<ExtraStatement> {
+    cx.expect_word("ALTER")?;
+    cx.expect_word("SYSTEM")?;
+    if is_word(&cx.p.peek_token(), "SET") {
+        // Only the `name = values` form: no SESSION, LOCAL, TIME ZONE and the like.
+        let mut i = 2;
+        loop {
+            if !matches!(cx.p.peek_nth_token(1).token, Token::Word(_)) {
+                return Err(cx.fail_here());
+            }
+            match cx.p.peek_nth_token(i).token {
+                Token::Period => i += 2,
+                Token::Eq => break,
+                _ if is_word(&cx.p.peek_nth_token(i), "TO") => break,
+                _ => return Err(cx.fail_here()),
+            }
+        }
+    } else if !is_word(&cx.p.peek_token(), "RESET") {
+        return Err(cx.fail_here());
+    }
+    let statement = cx.p.parse_statement().map_err(|e| cx.parser_error(e))?;
+    cx.finish()?;
+    Ok(ExtraStatement::AlterSystem(Box::new(statement)))
+}
 
 fn unsupported(feature: &str) -> ExtraStatement {
     ExtraStatement::Unsupported { feature: feature.to_string() }
@@ -3222,6 +3252,25 @@ mod tests {
     }
 
     #[test]
+    fn import_foreign_schema_parses_its_filter_and_options() {
+        use crate::ext_stmt::{ExtStmt, ForeignStmt, ImportLimit};
+        let ExtraStatement::Ext(ExtStmt::Foreign(ForeignStmt::ImportSchema { limit, local_schema, options, .. })) =
+            ok("IMPORT FOREIGN SCHEMA s1 EXCEPT (t1, t2) FROM SERVER s9 INTO public OPTIONS (option1 'value1')")
+        else {
+            panic!("IMPORT FOREIGN SCHEMA is not parsed as a foreign statement");
+        };
+        assert_eq!(limit, ImportLimit::Except(vec![ident("t1"), ident("t2")]));
+        assert_eq!(local_schema, ident("public"));
+        assert_eq!(options.len(), 1);
+        let ExtraStatement::Ext(ExtStmt::Foreign(ForeignStmt::ImportSchema { limit, .. })) =
+            ok("IMPORT FOREIGN SCHEMA s1 FROM SERVER s9 INTO public")
+        else {
+            panic!("IMPORT FOREIGN SCHEMA is not parsed as a foreign statement");
+        };
+        assert_eq!(limit, ImportLimit::All);
+    }
+
+    #[test]
     fn alter_database_forms_parse_to_their_actions() {
         let db = |action| ExtraStatement::AlterDatabase { name: "d".into(), action };
         assert_eq!(
@@ -4122,7 +4171,7 @@ mod tests {
     #[test]
     fn security_label_grammar() {
         let provider = |sql: &str| match ok(sql) {
-            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider }) => provider.map(|p| p.value),
+            ExtraStatement::Ext(crate::ext_stmt::ExtStmt::SecurityLabel { provider, .. }) => provider.map(|p| p.value),
             other => panic!("{sql}: {other:?}"),
         };
         assert_eq!(provider("SECURITY LABEL ON TABLE t IS 'x'"), None);

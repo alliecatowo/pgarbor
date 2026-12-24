@@ -18,13 +18,13 @@ use super::rule_rewrite::{bind_levels, Levels};
 use super::rule_walk;
 use super::scope::{add_namespace_for_range, add_range_entry, QueryScope, ScopeKind};
 use super::select::bind_subselect;
-use crate::deparse::expr::deparse_expr;
-use crate::deparse::query::{deparse_rule_action, deparse_viewdef, query_dependencies};
+use crate::deparse::query::{deparse_expr_avoiding, deparse_rule_action, deparse_viewdef, query_dependencies};
 use crate::deparse::{DeparseCtx, DeparseOptions, RangeColumns};
 use crate::ir::{
     BoundExpr, BoundQuery, BoundSelect, BoundStatement, ExprKind, InsertSource, QueryBody, RangeEntry, RangeKind,
     RuleStmt, TargetEntry,
 };
+use crate::ir::CteBody;
 use crate::nesting;
 use crate::parser::{self, parse, parse_expr_text, Parsed};
 use crate::rule_syntax::{RuleEvent, RuleSyntax};
@@ -172,6 +172,22 @@ pub(super) fn bind_action(ctx: &BindContext, rel: &Relation, text: &str, storing
         | BoundStatement::Delete(_)
         | BoundStatement::Notify { .. } => {}
         _ => return Err(PgError::unimplemented("SQL-28", "this rule action")),
+    }
+    // PG transformSetOperationTree: a member of a set operation cannot refer to OLD or NEW, which
+    // belong to the action's own query level.
+    if matches!(&bound.stmt, BoundStatement::Query(q) if matches!(q.body, QueryBody::SetOp(_))) {
+        let mut probe = bound.stmt.clone();
+        let mut refers = false;
+        rule_walk::walk_stmt(&mut probe, 0, &mut |e, depth| {
+            refers |= matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth && (c.rt_index == OLD_RT || c.rt_index == NEW_RT));
+            Ok(refers)
+        })?;
+        if refers {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "UNION/INTERSECT/EXCEPT member statement cannot refer to other relations of same query level",
+            ));
+        }
     }
     Ok(BoundPart { bound, rows, notices: b.notices })
 }
@@ -341,13 +357,28 @@ fn dependencies(
     Ok(deps)
 }
 
-fn deparse_qual(env: &CatalogEnv, rows: &[String], qual: &BoundExpr, opts: DeparseOptions) -> Result<String> {
+fn deparse_qual(
+    env: &CatalogEnv,
+    rows: &[String],
+    actions: &[BoundStatement],
+    qual: &BoundExpr,
+    opts: DeparseOptions,
+) -> Result<String> {
+    // PG `make_ruledef` prints the condition in the scope of the first action, whose target relation
+    // therefore takes its name.
+    let target = match actions.first() {
+        Some(BoundStatement::Insert(i)) => Some(i.target.oid),
+        Some(BoundStatement::Update(u)) => Some(u.target.oid),
+        Some(BoundStatement::Delete(d)) => Some(d.target.oid),
+        _ => None,
+    };
+    let taken: Vec<String> = target.and_then(|oid| env.snapshot().relation(oid)).map(|r| r.name.clone()).into_iter().collect();
     let namer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rows.to_vec()), ("new".to_string(), rows.to_vec())]],
         qualify: true,
     };
     let ctx = DeparseCtx { env, catalog: env, namer: &namer, opts, io: &pgarbor_types::IoConfig::default() };
-    nesting::readable(deparse_expr(&ctx, qual)?, parse_expr_text)
+    nesting::readable(deparse_expr_avoiding(&ctx, qual, &taken, crate::deparse::query::PRETTYINDENT_STD)?, parse_expr_text)
 }
 
 /// The stored texts of `rule` on relation `table` after a rename: bound against `old`, where the old
@@ -373,19 +404,52 @@ pub(crate) fn reprint_rule(
         transform_null_equals: false,
     };
     let mut out = rule.clone();
-    if let Some(text) = &rule.exec_qual {
-        let part = bind_qual(&ctx, rel, None, text)?;
-        out.qual = Some(deparse_qual(new, &row_names, &part.bound, opts)?);
-        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &part.bound, DeparseOptions::default())?);
-    }
     out.actions.clear();
     out.exec_actions.clear();
+    let mut bound_actions = Vec::new();
     for text in &rule.exec_actions {
         let part = bind_action(&ctx, rel, text, true)?;
         out.actions.push(deparse_rule_action(new, &part.bound.stmt, &row_names, opts, &pgarbor_types::IoConfig::default())?);
         out.exec_actions.push(deparse_rule_action(&qualified, &part.bound.stmt, &row_names, DeparseOptions::default(), &pgarbor_types::IoConfig::default())?);
+        bound_actions.push(part.bound.stmt.clone());
+    }
+    if let Some(text) = &rule.exec_qual {
+        let part = bind_qual(&ctx, rel, None, text)?;
+        out.qual = Some(deparse_qual(new, &row_names, &bound_actions, &part.bound, opts)?);
+        out.exec_qual = Some(deparse_qual(&qualified, &row_names, &bound_actions, &part.bound, DeparseOptions::default())?);
     }
     Ok(out)
+}
+
+/// A WITH query of an action runs apart from the rows the rule is about, so it cannot read them (PG
+/// `transformRuleStmt`). Like its statement it is one level below OLD and NEW.
+fn check_with_queries(actions: &mut [BoundStatement]) -> Result<()> {
+    let mut use_of = RowUse::default();
+    for action in actions {
+        let ctes = match action {
+            BoundStatement::Query(q) => &mut q.ctes,
+            BoundStatement::Insert(i) => &mut i.ctes,
+            BoundStatement::Update(u) => &mut u.ctes,
+            BoundStatement::Delete(d) => &mut d.ctes,
+            _ => continue,
+        };
+        for cte in ctes {
+            let mut note = |e: &mut BoundExpr, depth| {
+                use_of.note(e, depth, 1);
+                Ok(false)
+            };
+            match &mut cte.body {
+                CteBody::Query(q) => rule_walk::walk_query(std::sync::Arc::make_mut(q), 0, &mut note)?,
+                CteBody::Modify(stmt) => rule_walk::walk_stmt(stmt, 0, &mut note)?,
+            }
+        }
+    }
+    for (used, row) in [(use_of.old, "OLD"), (use_of.new, "NEW")] {
+        if used {
+            return Err(unsupported_definition(&format!("cannot refer to {row} within WITH query")));
+        }
+    }
+    Ok(())
 }
 
 /// Bind one rule command.
@@ -484,6 +548,7 @@ fn bind_create(
         None => None,
     };
     use_of.check(event)?;
+    check_with_queries(&mut bound_actions)?;
     if bound_qual.is_some() && bound_actions.iter().any(|a| matches!(a, BoundStatement::Notify { .. })) {
         return Err(invalid_definition(
             "rules with WHERE conditions can only have SELECT, INSERT, UPDATE, or DELETE actions",
@@ -509,8 +574,8 @@ fn bind_create(
         depends_on: dependencies(b.env, &rows, bound_qual.as_ref(), &bound_actions)?,
     };
     if let Some(q) = &bound_qual {
-        stored.qual = Some(deparse_qual(b.env, &row_names, q, DeparseOptions::default())?);
-        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, q, DeparseOptions::default())?);
+        stored.qual = Some(deparse_qual(b.env, &row_names, &bound_actions, q, DeparseOptions::default())?);
+        stored.exec_qual = Some(deparse_qual(&qualified, &row_names, &bound_actions, q, DeparseOptions::default())?);
     }
     for action in &bound_actions {
         let io = pgarbor_types::IoConfig::default();

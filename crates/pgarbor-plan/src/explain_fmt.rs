@@ -63,6 +63,9 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
+use crate::explain::HASH_OUTPUT;
+use pgarbor_common::iocounts::IoCounts;
+use pgarbor_common::memcount::MemoryUse;
 use pgarbor_sql::ir::SubLinkKind;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize, ExprKind, FrameBound};
@@ -70,7 +73,7 @@ use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize
 use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
-    AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
+    AggSplit, AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
     Prop, PropValue, ScanDirection, SetOpCmd, ShownProject, TableRef, TidTest,
 };
 
@@ -95,7 +98,7 @@ fn first_nodes(plan: &Plan) -> Vec<usize> {
 pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
     pub triggers: TriggerReport,
-    pub planning_ms: f64,
+    /// The pages planning used.
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
     pub serialization: Option<Serialization>,
@@ -171,6 +174,8 @@ pub struct NodeActual {
     /// when the operator does not count them, so no line is shown.
     pub removed_by_filter: Option<f64>,
     pub scan: ScanCounters,
+    /// The pages the node and its children used, over all loops (`Buffers`).
+    pub buffers: IoCounts,
 }
 
 impl NodeActual {
@@ -191,6 +196,8 @@ pub struct ScanCounters {
     pub removed_by_recheck: Option<u64>,
     /// Pairs of rows the `Join Filter` of a join removed (`Rows Removed by Join Filter`).
     pub removed_by_join_filter: Option<u64>,
+    /// Workers a `Gather` started.
+    pub workers_launched: Option<u64>,
     /// Heap pages a bitmap scan visits (`Heap Blocks: exact`), by PostgreSQL's page layout.
     pub heap_blocks: Option<u64>,
     /// Row ids a bitmap producer found; its output rows are ranges of them.
@@ -203,6 +210,8 @@ pub struct ScanCounters {
     pub hash_kilobytes: Option<u64>,
     /// How a sort was done (`Sort Method`).
     pub sort: Option<SortReport>,
+    /// How the batches of an incremental sort were done.
+    pub incremental: Option<IncrementalReport>,
     /// The table of a hash join, which stands under its `Hash` node (`Buckets`).
     pub hash_table: Option<HashTableReport>,
     /// Rows a node keeps to return them again, or until they are needed (`Storage`).
@@ -281,6 +290,69 @@ pub struct SortReport {
     pub space: Space,
 }
 
+/// The batches of one kind in an incremental sort (PG `IncrementalSortGroupInfo`).
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GroupsReport {
+    pub groups: u64,
+    /// The methods used, in the order of [`GroupsReport::METHODS`].
+    methods: [bool; 5],
+    /// Kilobytes over all batches and of the largest one, in memory and on disk.
+    memory: (u64, u64),
+    disk: (u64, u64),
+}
+
+impl GroupsReport {
+    const METHODS: [SortMethod; 5] =
+        [SortMethod::InProgress, SortMethod::TopN, SortMethod::Quicksort, SortMethod::ExternalSort, SortMethod::ExternalMerge];
+
+    /// Count another batch. How it was sorted is not known where the size of a row is not.
+    pub fn note(&mut self, sort: Option<SortReport>) {
+        self.groups += 1;
+        let Some(SortReport { method, space }) = sort else { return };
+        for (used, known) in self.methods.iter_mut().zip(Self::METHODS) {
+            *used |= known == method;
+        }
+        let of = if space.disk { &mut self.disk } else { &mut self.memory };
+        *of = (of.0 + space.kilobytes, of.1.max(space.kilobytes));
+    }
+
+    /// PG `show_incremental_sort_group_info`.
+    fn prop(&self, label: &str, text: bool) -> Option<Prop> {
+        if self.groups == 0 {
+            return None;
+        }
+        let used = self.methods.iter().zip(Self::METHODS).filter(|(used, _)| **used);
+        let methods: Vec<String> = used.map(|(_, m)| m.name().to_string()).collect();
+        let spaces = [(false, self.memory), (true, self.disk)].into_iter().filter(|(_, space)| space.1 > 0);
+        let spaces = spaces.map(|(disk, (all, most))| (Space { disk, kilobytes: 0 }.name(), all / self.groups, most));
+        let value = if text {
+            let several = if methods.len() > 1 { "s" } else { "" };
+            let mut line = format!("{}  Sort Method{several}: {}", self.groups, methods.join(", "));
+            for (name, average, most) in spaces {
+                line.push_str(&format!("  Average {name}: {average}kB  Peak {name}: {most}kB"));
+            }
+            PropValue::Text(line)
+        } else {
+            let mut all = vec![int_prop("Group Count", self.groups), Prop { key: "Sort Methods Used".to_string(), value: PropValue::List(methods) }];
+            for (name, average, most) in spaces {
+                let sizes = vec![int_prop("Average Sort Space Used", average), int_prop("Peak Sort Space Used", most)];
+                all.push(Prop { key: format!("Sort Space {name}"), value: PropValue::Group(sizes) });
+            }
+            PropValue::Group(all)
+        };
+        Some(Prop { key: format!("{label} Groups"), value })
+    }
+}
+
+/// The batches of an incremental sort that were sorted by all keys, and those of rows equal on the presorted ones.
+// CONTRACT
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct IncrementalReport {
+    pub full: GroupsReport,
+    pub prefix: GroupsReport,
+}
+
 /// PG `HashInstrumentation`: the most of each over all builds. `first_*`: as planned.
 // CONTRACT
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -347,6 +419,10 @@ fn space_props(scan: &ScanCounters, text: bool) -> Vec<Prop> {
             props.push(text_prop("Sort Space Type", space.name().to_string()));
         }
     }
+    if let Some(IncrementalReport { full, prefix }) = scan.incremental {
+        props.extend(full.prop("Full-sort", text));
+        props.extend(prefix.prop("Pre-sorted", text));
+    }
     if let Some(CacheReport { hits, misses, evictions, overflows, kilobytes }) = scan.cache {
         if text {
             let rest = format!("Evictions: {evictions}  Overflows: {overflows}  Memory Usage: {kilobytes}kB");
@@ -379,6 +455,20 @@ pub struct ExplainSession {
     /// `EXPLAIN (SETTINGS)`: planner-relevant parameters that differ from their built-in defaults, with
     /// their `SHOW` values.
     pub settings: Vec<(String, String)>,
+    /// What planning took, for `BUFFERS` and `MEMORY`.
+    pub planning: PlanningUsage,
+    /// `track_io_timing`: show the time spent on the file.
+    pub io_timing: bool,
+}
+
+/// What planning a statement took.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PlanningUsage {
+    /// Shown with `SUMMARY`, with and without `ANALYZE`.
+    pub ms: f64,
+    pub buffers: IoCounts,
+    /// Set with `MEMORY`.
+    pub memory: Option<MemoryUse>,
 }
 
 /// Render the plan (module docs). Dispatches on `options.format`.
@@ -415,6 +505,8 @@ struct TNode {
     heading: Option<String>,
     cost: Option<Estimate>,
     actual: Option<NodeActual>,
+    /// The participants of a parallel plan share the work of the node.
+    aware: bool,
     /// The planner had to use a node of a kind that is switched off.
     disabled: bool,
     /// Tables that are changed instead of the one the statement names, which is the head of their tree.
@@ -463,8 +555,10 @@ fn build_and_emit(
         next_index: 0,
         first_nodes: actual.map(|_| first_nodes(plan)).unwrap_or_default(),
         hidden: None,
+        aware: Vec::new(),
         printed: vec![false; plan.subplans.len()],
         below_top: Default::default(),
+        inherited: Vec::new(),
     };
     let root = builder.build_root()?;
     match options.format {
@@ -475,10 +569,21 @@ fn build_and_emit(
                 let list: Vec<String> = session.settings.iter().map(|(name, value)| format!("{name} = '{value}'")).collect();
                 lines.push(format!("Settings: {}", list.join(", ")));
             }
+            let mut planning = Vec::new();
+            if options.buffers {
+                planning.extend(buffer_lines(session.planning.buffers, session.io_timing).map(|(k, v)| format!("{k}: {v}")));
+            }
+            if let Some(m) = session.planning.memory {
+                planning.push(format!("Memory: used={}kB  allocated={}kB", m.used.div_ceil(1024), m.allocated.div_ceil(1024)));
+            }
+            if !planning.is_empty() {
+                lines.push("Planning:".to_string());
+                lines.extend(planning.into_iter().map(|line| format!("  {line}")));
+            }
+            if options.summary {
+                lines.push(format!("Planning Time: {:.3} ms", session.planning.ms));
+            }
             if let Some(a) = actual {
-                if options.summary {
-                    lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
-                }
                 lines.extend(a.triggers.triggers.iter().map(|t| t.line(options, a.triggers.name_tables)));
                 if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
                     let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
@@ -533,10 +638,21 @@ fn top_entries(
         let entries = session.settings.iter().map(|(name, value)| (name.clone(), vstr(value))).collect();
         top.push(("Settings".to_string(), Val::Obj(entries)));
     }
+    let mut planning = Vec::new();
+    if options.buffers {
+        planning.extend(buffer_entries(session.planning.buffers, session.io_timing));
+    }
+    if let Some(m) = session.planning.memory {
+        planning.push(("Memory Used".to_string(), vnum(m.used.div_ceil(1024) as f64, 0)));
+        planning.push(("Memory Allocated".to_string(), vnum(m.allocated.div_ceil(1024) as f64, 0)));
+    }
+    if !planning.is_empty() {
+        top.push(("Planning".to_string(), Val::Obj(planning)));
+    }
+    if options.summary {
+        top.push(("Planning Time".to_string(), vnum(session.planning.ms, 3)));
+    }
     if let Some(a) = actual {
-        if options.summary {
-            top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
-        }
         let triggers: Vec<Val> = a.triggers.triggers.iter().map(|t| t.entries(options)).collect();
         top.push(("Triggers".to_string(), if triggers.is_empty() { Val::EmptyGroup } else { Val::Arr(triggers) }));
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
@@ -547,6 +663,10 @@ fn top_entries(
             // PG rounds the volume up to whole kilobytes.
             entries.push(("Output Volume".to_string(), vnum(s.bytes.div_ceil(1024) as f64, 0)));
             entries.push(("Format".to_string(), vstr(serialize_name(format))));
+            // Serializing reads no pages.
+            if options.buffers {
+                entries.extend(buffer_entries(IoCounts::default(), session.io_timing));
+            }
             top.push(("Serialization".to_string(), Val::Obj(entries)));
         }
         // PG: `Execution Time` is printed only with SUMMARY on (`es->summary && es->analyze`).
@@ -572,12 +692,12 @@ struct Hidden {
 impl Hidden {
     /// The actuals of the node below, which returns what the hidden nodes do.
     fn over(self, node: NodeActual) -> NodeActual {
-        let NodeActual { rows, loops, startup_ms, total_ms, .. } = self.result;
+        let NodeActual { rows, loops, startup_ms, total_ms, buffers, .. } = self.result;
         let removed_by_filter = match node.removed_by_filter {
             removed if self.filters => Some(removed.unwrap_or(0.0) + (node.rows - rows).max(0.0)),
             removed => removed,
         };
-        NodeActual { rows, loops, startup_ms, total_ms, removed_by_filter, scan: node.scan }
+        NodeActual { rows, loops, startup_ms, total_ms, removed_by_filter, scan: node.scan, buffers }
     }
 }
 
@@ -594,10 +714,14 @@ struct Builder<'a> {
     first_nodes: Vec<usize>,
     /// The nodes right above the next one that are not shown.
     hidden: Option<Hidden>,
+    /// The nodes the participants of a `Gather` shown above them share the work of.
+    aware: Vec<*const PlanNode>,
     /// Sub-plans already rendered (each is printed once, under the first node that owns it).
     printed: Vec<bool>,
     /// Nodes under the top node of their query level, which prints their init plans.
     below_top: std::collections::HashSet<*const PlanNode>,
+    /// Sub-plans that the new values of an UPDATE compute in its input: the input owns them, as PG's target list does.
+    inherited: Vec<u32>,
 }
 
 impl<'a> Builder<'a> {
@@ -636,8 +760,9 @@ impl<'a> Builder<'a> {
                         extra: Vec::new(),
                         rel: "InitPlan",
                         heading: Some(heading),
-                        cost: first.cost,
+                        cost: Some(crate::initplans::cte_estimate(&cte.body)).filter(|_| first.cost.is_some()),
                         actual: actual.map(NodeActual::per_loop),
+                        aware: false,
                         disabled: false,
                         members: Vec::new(),
                         props: actual.map(|a| space_props(&a.scan, text)).unwrap_or_default(),
@@ -701,11 +826,35 @@ impl<'a> Builder<'a> {
         self.actual.and_then(|stats| stats.nodes.get(self.next_index - 1).copied())
     }
 
+    /// Correlated sub-plans in the new values of an UPDATE, which PG evaluates in the input of the ModifyTable (its target
+    /// list); the input shows them. Init plans stay with the ModifyTable.
+    fn input_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::ModifyTable(m) = &node.kind else { return Vec::new() };
+        let Some(update) = &m.update else { return Vec::new() };
+        let mut ids = Vec::new();
+        for (_, e) in &update.assignments {
+            e.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::SubPlan(sp) = &x.kind {
+                    ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        ids.retain(|id| self.plan.subplans.get(*id as usize).is_some_and(|d| !d.is_initplan));
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
+        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`).
+        let moved = self.input_subplans(node);
+        ids.retain(|id| !moved.contains(id));
+        ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
             let under = |parent| PlanNode::children(parent).into_iter().map(move |child| (parent, child));
@@ -763,6 +912,23 @@ impl<'a> Builder<'a> {
             NodeKind::WorkTableScan(s) => self.cte_label("WorkTable Scan", s.cte_id, &s.alias)?,
             _ => node_label(node, self.opts.verbose)?,
         };
+        let aware = self.aware.contains(&std::ptr::from_ref(node));
+        let label = if aware && !label.is_empty() { format!("Parallel {label}") } else { label };
+        if let NodeKind::Gather(g) = &node.kind {
+            if !g.single_copy {
+                parallel_aware(&g.input, &mut self.aware);
+                if !g.append_aware {
+                    let mut appends = Vec::new();
+                    appends_below(&g.input, &mut appends);
+                    self.aware.retain(|found| !appends.contains(found));
+                }
+                let mut scans = Vec::new();
+                g.input.driving_scans(&mut scans);
+                for scan in g.serial.iter().filter_map(|&at| scans.get(at)) {
+                    self.aware.retain(|found| !std::ptr::eq(*found, *scan));
+                }
+            }
+        }
         let actual = match (own, above) {
             (Some(own), Some(hidden)) => Some(hidden.over(own)),
             (own, _) => own,
@@ -776,6 +942,9 @@ impl<'a> Builder<'a> {
         let is_subquery = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })));
         let mut children = init_blocks;
         for (i, kid) in node.children().into_iter().enumerate() {
+            if i == 0 {
+                self.inherited = self.input_subplans(node);
+            }
             if is_hash && i == 1 {
                 // PG shows the inner side of a hash join under a `Hash` node.
                 let inner = self.build_node(kid, "Outer", None)?;
@@ -802,10 +971,11 @@ impl<'a> Builder<'a> {
                     heading: None,
                     cost,
                     actual: filled,
+                    aware: false,
                     disabled: false,
                     members: Vec::new(),
-                    // It returns the rows of its input as they are.
-                    props: inner.props.iter().filter(|p| p.key == "Output").cloned().chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
+                    // It returns the rows of its input as they are, named as the values that this one computed.
+                    props: node.props.iter().filter(|p| p.key == HASH_OUTPUT).map(|p| Prop { key: "Output".into(), ..p.clone() }).chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
                     children: vec![inner],
                 });
             } else {
@@ -829,7 +999,11 @@ impl<'a> Builder<'a> {
         let mut members = Vec::new();
         if let NodeKind::ModifyTable(m) = &node.kind {
             let verb = label.split(' ').next().unwrap_or_default();
-            for table in m.target.members.iter().map(|m| &m.table) {
+            // PG leaves the result relations of subplans pruned when the plan starts out too.
+            let (mut scanned, mut removed) = (Vec::new(), false);
+            scans_below(node, &mut scanned, &mut removed);
+            let shown = m.target.members.iter().map(|m| &m.table).filter(|t| !removed || scanned.contains(&t.oid));
+            for table in shown {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
             }
         }
@@ -841,6 +1015,7 @@ impl<'a> Builder<'a> {
             heading,
             cost: Some(node.est),
             actual: actual.map(NodeActual::per_loop),
+            aware,
             disabled: is_disabled(&node.kind, &self.session.planner),
             members,
             props: self.runtime_props(node, actual),
@@ -852,10 +1027,15 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
+        props.retain(|p| p.key != HASH_OUTPUT);
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
                 props.push(int_prop("Subplans Removed", a.removed as u64));
             }
+        }
+        if let Some(launched) = actual.and_then(|a| a.scan.workers_launched) {
+            let at = props.iter().position(|p| p.key == "Workers Planned").map_or(props.len(), |i| i + 1);
+            props.insert(at, int_prop("Workers Launched", launched));
         }
         let shown = |p: &Prop| !text || (self.opts.verbose && matches!(p.value, PropValue::Bool(true)));
         props.retain(|p| p.key != crate::explain::INNER_UNIQUE || shown(p));
@@ -880,6 +1060,19 @@ impl<'a> Builder<'a> {
         let at = props.iter().position(|p| p.key == "Filter").map_or(props.len(), |i| i + 1);
         props.splice(at..at, hash);
         props.extend(actual.iter().flat_map(|a| space_props(&a.scan, text)));
+        // Without ANALYZE a node has used nothing: the text shows no line, the other formats zeros.
+        if self.opts.buffers {
+            let used = actual.map(|a| a.buffers).unwrap_or_default();
+            if !text {
+                props.extend(buffer_entries(used, self.session.io_timing).into_iter().map(|(key, value)| {
+                    let Val::Num(n) = value else { return Prop { key, value: PropValue::Text(String::new()) } };
+                    Prop { key, value: PropValue::Number(n) }
+                }));
+            } else {
+                let lines = buffer_lines(used, self.session.io_timing);
+                props.extend(lines.map(|(key, v)| Prop { key: key.to_string(), value: PropValue::Text(v) }));
+            }
+        }
         props
     }
 
@@ -906,6 +1099,7 @@ impl<'a> Builder<'a> {
     fn describe(&self, node: &PlanNode) -> Result<(String, Vec<(&'static str, Val)>)> {
         let verbose = self.opts.verbose;
         let (name, extra): (&str, Vec<(&'static str, Val)>) = match &node.kind {
+            NodeKind::Gather(g) => (if g.merge.is_empty() { "Gather" } else { "Gather Merge" }, Vec::new()),
             NodeKind::Result(_) => ("Result", Vec::new()),
             NodeKind::SeqScan(s) if s.sample.is_some() => {
                 if self.opts.format != ExplainFormat::Text {
@@ -928,17 +1122,21 @@ impl<'a> Builder<'a> {
             NodeKind::BitmapOr(_) => ("BitmapOr", Vec::new()),
             NodeKind::BitmapAnd(_) => ("BitmapAnd", Vec::new()),
             NodeKind::VirtualScan(s) => ("Seq Scan", table_extra(&s.table, verbose)),
-            NodeKind::ValuesScan(_) => ("Values Scan", vec![("Alias", vstr("*VALUES*"))]),
+            NodeKind::ValuesScan(v) => ("Values Scan", vec![("Alias", vstr(&v.alias))]),
             NodeKind::FunctionScan(s) => {
+                if let Some(name) = crate::explain::table_function_name(s) {
+                    ("Table Function Scan", vec![("Table Function Name", vstr(name)), ("Alias", vstr(&s.alias))])
+                } else {
                 let mut x = Vec::new();
                 if let Some(name) = s.function_name() {
                     x.push(("Function Name", vstr(name)));
                     if verbose {
-                        x.push(("Schema", vstr(&s.schema)));
+                        x.push(("Schema", vstr(crate::explain::schema_shown(&s.schema))));
                     }
                 }
                 x.push(("Alias", vstr(&s.alias)));
                 ("Function Scan", x)
+                }
             }
             NodeKind::CteScan(s) => ("CTE Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
             NodeKind::WorkTableScan(s) => ("WorkTable Scan", vec![("CTE Name", vstr(&self.cte_name(s.cte_id)?))]),
@@ -948,15 +1146,21 @@ impl<'a> Builder<'a> {
             NodeKind::HashJoin(n) => ("Hash Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::MergeJoin(n) => ("Merge Join", vec![("Join Type", vstr(join_name(n.join_type)))]),
             NodeKind::Aggregate(a) => {
+                let partial_mode = match a.split {
+                    AggSplit::Simple => "Simple",
+                    AggSplit::Partial => "Partial",
+                    AggSplit::Final => "Finalize",
+                };
                 let strategy = match &a.strategy {
                     AggStrategy::Plain => "Plain",
-                    AggStrategy::Hashed if a.grouping_sets.iter().flatten().any(Vec::is_empty) => "Mixed",
+                    AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "Mixed",
                     AggStrategy::Hashed => "Hashed",
                     AggStrategy::Sorted => "Sorted",
                 };
-                ("Aggregate", vec![("Strategy", vstr(strategy)), ("Partial Mode", vstr("Simple"))])
+                ("Aggregate", vec![("Strategy", vstr(strategy)), ("Partial Mode", vstr(partial_mode))])
             }
             NodeKind::WindowAgg(_) => ("WindowAgg", Vec::new()),
+            NodeKind::Sort(s) if s.presorted > 0 => ("Incremental Sort", Vec::new()),
             NodeKind::Sort(_) => ("Sort", Vec::new()),
             NodeKind::Limit(_) => ("Limit", Vec::new()),
             NodeKind::Distinct(d) => match &d.strategy {
@@ -972,8 +1176,9 @@ impl<'a> Builder<'a> {
                     SetOpCmd::Except => "Except",
                     SetOpCmd::ExceptAll => "Except All",
                 };
-                ("SetOp", vec![("Strategy", vstr("Hashed")), ("Command", vstr(command))])
+                ("SetOp", vec![("Strategy", vstr(if s.sorted { "Sorted" } else { "Hashed" })), ("Command", vstr(command))])
             }
+            NodeKind::Append(a) if !a.merge.is_empty() => ("Merge Append", Vec::new()),
             NodeKind::Append(_) => ("Append", Vec::new()),
             NodeKind::Materialize(_) => ("Materialize", Vec::new()),
             NodeKind::Memoize(_) => ("Memoize", Vec::new()),
@@ -994,6 +1199,7 @@ impl<'a> Builder<'a> {
                 Some(ShownProject::Result) => ("Result", Vec::new()),
                 None => return Err(hidden_node()),
             },
+            NodeKind::Filter(f) if f.gate => ("Result", Vec::new()),
             NodeKind::Filter(_) | NodeKind::BindCtes(_) => return Err(hidden_node()),
         };
         Ok((name.to_string(), extra))
@@ -1015,8 +1221,8 @@ pub(crate) fn is_disabled(kind: &NodeKind, on: &PlanOptions) -> bool {
         NodeKind::MergeJoin(_) => !on.enable_mergejoin,
         NodeKind::Aggregate(a) => matches!(a.strategy, AggStrategy::Hashed) && !on.enable_hashagg,
         NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed) && !on.enable_hashagg,
-        NodeKind::SetOp(_) => !on.enable_hashagg,
-        NodeKind::Sort(_) => !on.enable_sort,
+        NodeKind::SetOp(s) => !s.sorted && !on.enable_hashagg,
+        NodeKind::Sort(s) => s.presorted == 0 && !on.enable_sort,
         NodeKind::Materialize(_) => !on.enable_material,
         NodeKind::Memoize(_) => !on.enable_memoize,
         _ => false,
@@ -1037,10 +1243,32 @@ fn join_name(join: JoinType) -> &'static str {
 fn table_extra(table: &TableRef, verbose: bool) -> Vec<(&'static str, Val)> {
     let mut x = vec![("Relation Name", vstr(&table.name))];
     if verbose {
-        x.push(("Schema", vstr(&table.schema)));
+        x.push(("Schema", vstr(crate::explain::schema_shown(&table.schema))));
     }
     x.push(("Alias", vstr(&table.alias)));
     x
+}
+
+/// The scans and Appends that the participants above `node` share out.
+fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    match &node.kind {
+        NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(node),
+        NodeKind::Append(_) => {
+            found.push(node);
+            node.children().into_iter().for_each(|c| parallel_aware(c, found));
+        }
+        NodeKind::HashJoin(n) => parallel_aware(&n.outer, found),
+        NodeKind::NestedLoop(n) => parallel_aware(&n.outer, found),
+        NodeKind::MergeJoin(n) => parallel_aware(&n.left, found),
+        _ => node.children().into_iter().for_each(|c| parallel_aware(c, found)),
+    }
+}
+
+fn appends_below(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
+    if matches!(node.kind, NodeKind::Append(_)) {
+        found.push(node);
+    }
+    node.children().into_iter().for_each(|child| appends_below(child, found));
 }
 
 fn hidden_node() -> PgError {
@@ -1051,7 +1279,8 @@ fn hidden_node() -> PgError {
 fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
     match kind {
         NodeKind::Project(p) if p.shown.is_none() => Some(&p.input),
-        NodeKind::Filter(f) => Some(&f.input),
+        NodeKind::Filter(f) if !f.gate => Some(&f.input),
+        NodeKind::Gather(g) if g.hidden => Some(&g.input),
         NodeKind::BindCtes(b) => Some(&b.input),
         _ => None,
     }
@@ -1061,6 +1290,7 @@ fn hidden_input(kind: &NodeKind) -> Option<&PlanNode> {
 fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
     let mut v: Vec<&BoundExpr> = Vec::new();
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             v.extend(n.exprs.iter());
             v.extend(n.one_time_filter.iter());
@@ -1163,6 +1393,8 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
                 v.extend(f.args.iter());
                 v.extend(f.filter.iter());
             }
+            v.extend(n.run_condition.iter());
+            v.extend(n.filter.iter());
         }
         NodeKind::Sort(n) => {
             for s in &n.keys {
@@ -1195,9 +1427,9 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
         NodeKind::Memoize(n) => v.extend(n.keys.iter()),
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => v.extend(n.merge.iter().map(|k| &k.expr)),
     }
     v
 }
@@ -1205,7 +1437,10 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
 /// Whether `below` is planned as part of the query of `top`: at its level, or in a sub-select that PostgreSQL merges into it.
 fn same_query_level(parent: &PlanNode, below: &PlanNode) -> bool {
     let merged = |n: &PlanNode| matches!(&n.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| s.merged));
-    parent.level == below.level || merged(parent) || merged(below)
+    // The scan of a sub-query that was not merged ends its level: the init plans of the sub-query stay below it (PG
+    // attaches them to the top node of the sub-query's own plan).
+    let boundary = matches!(&parent.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| !s.merged));
+    (!boundary && parent.level == below.level) || merged(parent) || merged(below)
 }
 
 /// Sub-plan ids referenced by the node's own expressions (sorted, unique).
@@ -1283,6 +1518,57 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
     }
 }
 
+/// The buffer counts of a node under their names (PG `show_buffer_usage`). Pages are written when a
+/// transaction commits, never dirtied by a plan node, and nothing is spilled to temporary files. Local buffers are those of temporary tables.
+fn buffer_entries(use_: IoCounts, io_timing: bool) -> Vec<(String, Val)> {
+    let mut out: Vec<(String, Val)> = [
+        ("Shared Hit Blocks", use_.hits),
+        ("Shared Read Blocks", use_.reads),
+        ("Shared Dirtied Blocks", 0),
+        ("Shared Written Blocks", use_.writes),
+        ("Local Hit Blocks", use_.local_hits),
+        ("Local Read Blocks", use_.local_reads),
+        ("Local Dirtied Blocks", 0),
+        ("Local Written Blocks", 0),
+        ("Temp Read Blocks", 0),
+        ("Temp Written Blocks", 0),
+    ]
+    .into_iter()
+    .map(|(key, n)| (key.to_string(), vnum(n as f64, 0)))
+    .collect();
+    if io_timing {
+        for (of, read_ns, write_ns) in [("Shared", use_.read_ns, use_.write_ns), ("Local", 0, 0), ("Temp", 0, 0)] {
+            out.push((format!("{of} I/O Read Time"), vnum(read_ns as f64 / 1e6, 3)));
+            out.push((format!("{of} I/O Write Time"), vnum(write_ns as f64 / 1e6, 3)));
+        }
+    }
+    out
+}
+
+/// The `Buffers` and `I/O Timings` lines of the text format, each only with what is not zero.
+fn buffer_lines(use_: IoCounts, io_timing: bool) -> impl Iterator<Item = (&'static str, String)> {
+    let pools: [(&str, &[(&str, u64)]); 2] = [
+        ("shared", &[("hit", use_.hits), ("read", use_.reads), ("written", use_.writes)]),
+        ("local", &[("hit", use_.local_hits), ("read", use_.local_reads)]),
+    ];
+    let shown: Vec<String> = pools
+        .iter()
+        .filter_map(|(pool, counts)| {
+            let parts: Vec<String> =
+                counts.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name}={n}")).collect();
+            (!parts.is_empty()).then(|| format!("{pool} {}", parts.join(" ")))
+        })
+        .collect();
+    let buffers = (!shown.is_empty()).then(|| ("Buffers", shown.join(", ")));
+    let times: Vec<String> = [("read", use_.read_ns), ("write", use_.write_ns)]
+        .iter()
+        .filter(|(_, ns)| io_timing && *ns > 0)
+        .map(|(name, ns)| format!("{name}={:.3}", *ns as f64 / 1e6))
+        .collect();
+    let timings = (!times.is_empty()).then(|| ("I/O Timings", format!("shared {}", times.join(" "))));
+    buffers.into_iter().chain(timings)
+}
+
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
 /// no extra line, and the text format also omits it when no row was removed. The other counters of a
@@ -1345,7 +1631,9 @@ fn prop_text(v: &PropValue) -> String {
         PropValue::Text(s) => s.clone(),
         PropValue::List(items) => items.join(", "),
         PropValue::Int(i) => i.to_string(),
+        PropValue::Number(n) => n.clone(),
         PropValue::Bool(b) => b.to_string(),
+        PropValue::Group(props) => props.iter().map(|p| format!("{}: {}", p.key, prop_text(&p.value))).collect::<Vec<_>>().join("  "),
     }
 }
 
@@ -1354,7 +1642,9 @@ fn prop_val(v: &PropValue) -> Val {
         PropValue::Text(s) => Val::Str(s.clone()),
         PropValue::List(items) => Val::Arr(items.iter().map(|s| Val::Str(s.clone())).collect()),
         PropValue::Int(i) => Val::Num(i.to_string()),
+        PropValue::Number(n) => Val::Num(n.clone()),
         PropValue::Bool(b) => Val::Bool(*b),
+        PropValue::Group(props) => Val::Obj(props.iter().map(|p| (p.key.clone(), prop_val(&p.value))).collect()),
     }
 }
 
@@ -1373,9 +1663,13 @@ fn node_val(t: &TNode, opts: &ExplainOptions) -> Val {
     if let Some(h) = &t.heading {
         o.push(("Subplan Name".to_string(), vstr(h)));
     }
-    o.push(("Parallel Aware".to_string(), Val::Bool(false)));
+    // A ModifyTable's `Operation` is printed right after `Node Type`, ahead of the flags (PG explain.c).
+    for (k, v) in t.extra.iter().filter(|(k, _)| *k == "Operation") {
+        o.push(((*k).to_string(), v.clone()));
+    }
+    o.push(("Parallel Aware".to_string(), Val::Bool(t.aware)));
     o.push(("Async Capable".to_string(), Val::Bool(false)));
-    for (k, v) in &t.extra {
+    for (k, v) in t.extra.iter().filter(|(k, _)| *k != "Operation") {
         o.push(((*k).to_string(), v.clone()));
     }
     if opts.costs {
@@ -1583,6 +1877,15 @@ fn yaml_scalar(v: &Val) -> String {
 // Tests
 // ---------------------------------------------------------------------------------------------
 
+/// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
+fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
+    tables.extend(crate::explain_names::scanned_table(node).map(|(table, _)| table.oid));
+    *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
+    for child in node.children() {
+        scans_below(child, tables, removed);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1604,6 +1907,7 @@ mod tests {
             heading: None,
             cost: None,
             actual: None,
+            aware: false,
             disabled: false,
             members: Vec::new(),
             props: props
@@ -1665,7 +1969,6 @@ mod tests {
         let actual = ActualStats {
             nodes: Vec::new(),
             triggers: TriggerReport::default(),
-            planning_ms: 0.0,
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
         };
@@ -1773,10 +2076,10 @@ mod tests {
     #[test]
     fn text_analyze_never_executed_and_actual() {
         let mut root = tn("Seq Scan on t", &[], vec![]);
-        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default() });
+        root.actual = Some(NodeActual { rows: 5.0, loops: 1, startup_ms: 0.01, total_ms: 0.02, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() });
         let o = ExplainOptions { timing: true, ..opts(false) };
         assert_eq!(text_of(&root, &o), "Seq Scan on t (actual time=0.010..0.020 rows=5.00 loops=1)");
-        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() });
+        root.actual = Some(NodeActual { rows: 0.0, loops: 0, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() });
         assert_eq!(text_of(&root, &opts(false)), "Seq Scan on t (never executed)");
     }
 
@@ -1785,8 +2088,7 @@ mod tests {
         let actual = ActualStats {
             serialization: None,
             triggers: TriggerReport::default(),
-            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default() }],
-            planning_ms: 0.1,
+            nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() }],
             execution_ms: 0.2,
         };
         let off = ExplainOptions { analyze: true, summary: false, timing: false, ..opts(false) };
@@ -1856,7 +2158,7 @@ mod tests {
     #[test]
     fn removed_by_filter_follows_filter_per_loop() {
         let props = vec![Prop { key: "Filter".to_string(), value: PropValue::Text("(a > 1)".to_string()) }];
-        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default() };
+        let actual = NodeActual { rows: 2.0, loops: 2, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: Some(6.0), scan: ScanCounters::default(), buffers: Default::default() };
         let out = with_removed_by_filter(&props, Some(actual), true);
         assert_eq!(out.len(), 2);
         assert_eq!(out[1].key, "Rows Removed by Filter");

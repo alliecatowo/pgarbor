@@ -22,6 +22,14 @@ pub const META_ORIGIN: &str = "origin";
 /// The first transaction id no committed row version can carry (u64 LE). Written with every commit
 /// that writes rows, so ids stay unique across restarts.
 pub const META_NEXT_XID: &str = "next_xid";
+/// The oldest transaction id of the file (u64 LE), written when the file is created. Files without it
+/// are as old as `FirstNormalTransactionId`.
+pub const META_OLDEST_XID: &str = "oldest_xid";
+/// The highest attribute version given out (u64 LE), written by the commit after one was: versions grow
+/// for as long as the file lives (amendment `pgarbor-types-attribute-versions`).
+pub const META_ATTRIBUTE_VERSION: &str = "attribute_version";
+/// Settings written by `ALTER SYSTEM`, for the whole file (JSON array of `[name, value]`).
+pub const META_AUTO_CONF: &str = "auto_conf";
 
 pub fn encode_format(version: u32) -> Vec<u8> {
     version.to_le_bytes().to_vec()

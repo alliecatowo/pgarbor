@@ -386,10 +386,15 @@ fn a_read_only_transaction_is_refused_before_any_lock() {
         "CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10)",
         "CREATE TABLE typed (a d, b d2, c e, z int CHECK (f(z)))",
         "CREATE TABLE ser (n serial)",
+        "CREATE TYPE ct AS (a int)",
+        "CREATE TABLE of_ct OF ct",
+        "CREATE OPERATOR FAMILY fam USING btree",
+        "CREATE FOREIGN DATA WRAPPER w",
+        "CREATE SERVER srv FOREIGN DATA WRAPPER w",
     ]);
     let mut holder = session(&db, "main");
     execute(&mut holder, "BEGIN");
-    execute(&mut holder, "LOCK TABLE t, v, ref, fkt, pt1, typed, sc.u, ser IN ACCESS EXCLUSIVE MODE");
+    execute(&mut holder, "LOCK TABLE t, v, ref, fkt, pt1, typed, sc.u, ser, of_ct IN ACCESS EXCLUSIVE MODE");
     execute(&mut s, "SET lock_timeout = '200ms'");
 
     let mut wrong = Vec::new();
@@ -424,6 +429,17 @@ fn a_read_only_transaction_is_refused_before_any_lock() {
         ("DROP TABLE", "DROP TABLE t CASCADE"),
         ("ALTER TABLE", "ALTER TABLE fkt VALIDATE CONSTRAINT fk"),
         ("TRUNCATE TABLE", "TRUNCATE ser RESTART IDENTITY"),
+        ("ALTER TYPE", "ALTER TYPE ct ADD ATTRIBUTE b int CASCADE"),
+        ("ALTER TABLE", "ALTER TABLE pt DETACH PARTITION pt1"),
+        ("ALTER TABLE", "ALTER TABLE t SET TABLESPACE pg_default"),
+        ("CREATE OPERATOR FAMILY", "CREATE OPERATOR FAMILY fam2 USING btree"),
+        ("ALTER OPERATOR FAMILY", "ALTER OPERATOR FAMILY fam USING btree ADD OPERATOR 1 < (int4, int2)"),
+        ("IMPORT FOREIGN SCHEMA", "IMPORT FOREIGN SCHEMA x FROM SERVER srv INTO sc"),
+        // Commands that PostgreSQL does not run inside a transaction block say first that they write.
+        ("CREATE DATABASE", "CREATE DATABASE other"),
+        ("DROP DATABASE", "DROP DATABASE IF EXISTS other"),
+        ("CREATE TABLESPACE", "CREATE TABLESPACE ts LOCATION '/nonexistent'"),
+        ("DROP TABLESPACE", "DROP TABLESPACE IF EXISTS ts"),
     ] {
         execute(&mut s, "BEGIN READ ONLY");
         let expected = format!("25006 cannot execute {command} in a read-only transaction");

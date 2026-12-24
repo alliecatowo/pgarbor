@@ -1,7 +1,6 @@
 //! Text-search catalog projections of the statement snapshot and the pinned builtin metadata.
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{relid, PG_CATALOG_NAMESPACE};
-use crate::ddl::text_search::{DEFAULT_PARSER_ROW, TEMPLATES};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::Datum::{Int4, Null, Oid as OidDatum, Text};
 
@@ -46,12 +45,15 @@ impl VirtualRelation for TextSearch {
                 }
                 rows
             }
-            relid::PG_TS_PARSER => {
-                let (oid, name, functions) = DEFAULT_PARSER_ROW;
-                let mut row = vec![OidDatum(oid), Text(name.into()), OidDatum(PG_CATALOG_NAMESPACE)];
-                row.extend(functions.into_iter().map(OidDatum));
-                vec![row]
-            }
+            relid::PG_TS_PARSER => ctx
+                .env
+                .ts_parsers()
+                .map(|p| {
+                    let mut row = vec![OidDatum(p.oid), Text(p.name), OidDatum(p.namespace)];
+                    row.extend([p.start, p.token, p.end, p.headline, p.lextype].map(OidDatum));
+                    row
+                })
+                .collect(),
             relid::PG_TS_DICT => ctx
                 .env
                 .ts_dicts()
@@ -66,18 +68,13 @@ impl VirtualRelation for TextSearch {
                     ]
                 })
                 .collect(),
-            relid::PG_TS_TEMPLATE => TEMPLATES
-            .iter()
-            .map(|&(oid, name, _, init, lexize)| {
-                vec![
-                    OidDatum(oid),
-                    Text(name.into()),
-                    OidDatum(PG_CATALOG_NAMESPACE),
-                    OidDatum(init),
-                    OidDatum(lexize),
-                ]
-            })
-            .collect(),
+            relid::PG_TS_TEMPLATE => ctx
+                .env
+                .ts_templates()
+                .map(|t| {
+                    vec![OidDatum(t.oid), Text(t.name), OidDatum(t.namespace), OidDatum(t.init), OidDatum(t.lexize)]
+                })
+                .collect(),
             _ => return Err(PgError::internal("invalid text search virtual relation")),
         })
     }

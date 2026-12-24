@@ -180,27 +180,23 @@ fn path_item(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
 
 /// A `PASSING` value: a type that jsonpath has no item for is passed as its JSON (PG
 /// `transformJsonValueExpr` with `isarg`).
+/// A PASSING value binds as it is. PostgreSQL's `transformJsonValueExpr` leaves it unconverted for
+/// the executor (`eval_json::passing`), which makes the jsonpath item: text is a string, a native
+/// type its own item, and any other type its `to_jsonb` value.
 fn passing_value(b: &mut Binder, e: &sqlparser::ast::Expr, ec: ExprCtx) -> Result<BoundArg> {
-    let arg = bind_arg(b, e, ec)?;
-    let ty = arg.expr.ty;
-    let native = matches!(
-        ty.oid,
-        oids::BOOL | oids::NUMERIC | oids::INT2 | oids::INT4 | oids::INT8 | oids::FLOAT4 | oids::FLOAT8 | oids::TEXT | oids::VARCHAR
-            | oids::DATE | oids::TIME | oids::TIMETZ | oids::TIMESTAMP | oids::TIMESTAMPTZ | oids::JSON | oids::JSONB | oids::UNKNOWN
-    ) || pgarbor_types::registry::type_category(b.env, ty.oid) == b'S';
-    if native {
-        return Ok(arg);
-    }
-    let kind = JsonCtorKind::Format { explicit: false, encoding: false };
-    let ctor = JsonCtorExpr { kind, args: vec![arg.expr], absent_on_null: false, unique_keys: false };
-    Ok(BoundArg::new(BoundExpr::new(ExprKind::JsonCtor(Box::new(ctor)), TypeId::of(oids::JSON)), arg.pos))
+    bind_arg(b, e, ec)
 }
 
 fn passing(b: &mut Binder, call: &Call, spec: &Jsonb, ec: ExprCtx) -> Result<Vec<(String, BoundExpr)>> {
     let mut out = Vec::new();
     for p in list(spec, "passing") {
         let arg = passing_value(b, call.expr(number(p, "arg"))?, ec)?;
-        let value = coerce::resolve_unknown_output(b, &arg)?;
+        let mut value = coerce::resolve_unknown_output(b, &arg)?;
+        // PG casts a `json` value to `jsonb` here, without writing the cast back into stored text.
+        if value.ty.oid == oids::JSON {
+            let value_arg = BoundArg::new(value, arg.pos);
+            value = coerce::coerce_strict(b, &value_arg, TypeId::of(oids::JSONB), CastContext::Explicit, CoercionForm::Implicit)?;
+        }
         out.push((text(p, "name").ok_or_else(broken)?.to_string(), value));
     }
     Ok(out)
@@ -248,8 +244,14 @@ fn behavior(
         ("empty" | "empty_array", SqlJsonOp::Query) => Some(JsonBehavior::EmptyArray),
         ("empty_object", SqlJsonOp::Query) => Some(JsonBehavior::EmptyObject),
         ("default", SqlJsonOp::Value | SqlJsonOp::Query) => {
-            let arg = bind_arg(b, call.expr(number(item, "arg"))?, ec)?;
-            check_default_expr(&arg.expr, arg.pos)?;
+            let src = call.expr(number(item, "arg"))?;
+            let arg = bind_arg(b, src, ec)?;
+            // PG reports a sub-select DEFAULT at its opening parenthesis (the SubLink location).
+            let pos = match src {
+                Expr::Subquery(q) => super::expr_sublink::open_paren_pos(b, b.pos(&**q)),
+                _ => arg.pos,
+            };
+            check_default_expr(&arg.expr, pos)?;
             // PG `transformJsonBehavior`: a string or bit target takes an assignment cast, any other an explicit one.
             let env: &dyn TypeEnv = b.env;
             let base = base_type_and_typmod(env, returning.oid, -1).0;
@@ -258,7 +260,20 @@ fn behavior(
             } else {
                 CastContext::Explicit
             };
-            let value = match coerce::try_coerce(b, &arg, returning, context, CoercionForm::Implicit)? {
+            // PG 18.6 turns a boolean DEFAULT of a string result, whatever it says, into the jsonb `false`.
+            let arg = if arg.ty().oid == oids::BOOL && is_string(env, base) && !arg.expr.as_const().is_some_and(Datum::is_null) {
+                let jsonb = Datum::Jsonb(pgarbor_types::json::Jsonb::Bool(false));
+                BoundArg::new(BoundExpr::constant(jsonb, TypeId::of(oids::JSONB)), arg.pos)
+            } else {
+                arg
+            };
+            // The cast PG adds here is an explicit one, so the stored definition shows it. What it coerces at
+            // run time (a jsonb, a null, a boolean for other than integer) has none.
+            let at_run_time = arg.ty().oid == oids::JSONB
+                || arg.expr.as_const().is_some_and(Datum::is_null)
+                || (arg.ty().oid == oids::BOOL && base != oids::INT4);
+            let form = if at_run_time { CoercionForm::Implicit } else { CoercionForm::Explicit };
+            let value = match coerce::try_coerce(b, &arg, returning, context, form)? {
                 Some(v) => v,
                 // A jsonb value is coerced at run time (`json_populate_type`), so it is not refused here.
                 None if arg.ty().oid == oids::JSONB => {
@@ -271,7 +286,8 @@ fn behavior(
                     return Err(at(PgError::new(SqlState(*b"42846"), msg).with_hint(hint), arg.pos));
                 }
             };
-            check_default_collation(b, &value, returning, arg.pos)?;
+            // Of the expression as written: the coercion gives it the collation of the target.
+            check_default_collation(b, &arg.expr, returning, arg.pos)?;
             Some(JsonBehavior::Default(Box::new(value)))
         }
         _ => None,
@@ -474,7 +490,7 @@ fn level(
     let path = constant_path(spec)?;
     let path_name = match text(spec, "pathname") {
         Some(n) => {
-            claim(names, n, None)?;
+            claim(names, n, number(spec, "pathname_at"))?;
             n.to_string()
         }
         None => {
@@ -498,12 +514,12 @@ fn level(
         let name = text(column, "name").ok_or_else(broken)?.to_string();
         claim(names, &name, number(column, "at"))?;
         if kind == "ordinality" {
-            out.push(RangeColumn { name: name.clone(), ty: TypeId::of(oids::INT4), dropped: false });
+            out.push(RangeColumn { name: name.clone(), ty: TypeId::of(oids::INT4), dropped: false, mark: Default::default() });
             columns.push(JsonTableColumn::Ordinality { name });
             continue;
         }
         let ty = call.returning(b, number(column, "type"))?;
-        out.push(RangeColumn { name: name.clone(), ty, dropped: false });
+        out.push(RangeColumn { name: name.clone(), ty, dropped: false, mark: Default::default() });
         let format_json = matches!(column.get_key("format"), Some(Jsonb::Bool(true)));
         let env: &dyn TypeEnv = b.env;
         let base = base_type_and_typmod(env, ty.oid, -1).0;

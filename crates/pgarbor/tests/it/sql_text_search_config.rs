@@ -205,3 +205,39 @@ fn user_dictionaries_and_configurations_resolve_by_name() {
         Datum::Text("pg_catalog.english".to_string())
     );
 }
+
+#[test]
+fn user_text_search_parsers_and_templates_run_the_built_in_functions() {
+    let db = Database::in_memory().expect("database");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    for sql in [
+        "CREATE TEXT SEARCH PARSER p (start = prsd_start, gettoken = prsd_nexttoken, end = prsd_end, \
+         lextypes = prsd_lextype)",
+        "CREATE TEXT SEARCH TEMPLATE t (lexize = dsimple_lexize)",
+        "CREATE TEXT SEARCH DICTIONARY d (template = t)",
+        "CREATE TEXT SEARCH CONFIGURATION c (parser = p)",
+        "ALTER TEXT SEARCH CONFIGURATION c ADD MAPPING FOR asciiword WITH d",
+    ] {
+        s.simple_query(sql).expect(sql);
+    }
+    let words = "SELECT count(*) FROM unnest(to_tsvector('c', 'Two Words'))";
+    assert_eq!(count(&mut s, words), 2);
+    let address = "SELECT count(*) FROM pg_get_object_address('text search template', '{t}', '{}') a, \
+                   pg_identify_object(a.classid, a.objid, 0) i WHERE i.identity = 'public.t'";
+    assert_eq!(count(&mut s, address), 1);
+
+    for (sql, message) in [
+        // A template without an init method takes no options.
+        ("CREATE TEXT SEARCH DICTIONARY e (template = t, x = 1)", "text search template \"t\" does not accept options"),
+        // A parser without a headline method cannot make headlines.
+        ("SELECT ts_headline('c', 'a', 'a'::tsquery)", "text search parser does not support headline creation"),
+        ("CREATE TEXT SEARCH PARSER q (\"Start\" = prsd_start)", "text search parser parameter \"Start\" not recognized"),
+        ("SELECT pg_get_object_address('toast table', '{x}', '{}')", "unsupported object type \"toast table\""),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        assert_eq!(error.message, message, "{sql}");
+    }
+    let error = s.simple_query("DROP TEXT SEARCH TEMPLATE t").expect_err("dictionary depends on it");
+    assert_eq!(error.sqlstate.code(), "2BP01");
+    s.simple_query("DROP TEXT SEARCH TEMPLATE t CASCADE").expect("cascade");
+}

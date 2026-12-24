@@ -227,8 +227,9 @@ pub fn bind_minmax(b: &mut Binder, greatest: bool, args: &[&Expr], pos: Option<u
     }
     let bound = bind_args(b, args, ec)?;
     let context = if greatest { "GREATEST" } else { "LEAST" };
+    // PG transformMinMaxExpr does not look for the comparison: the executor does, when it starts the
+    // plan (a view over a type without one is created, and fails only when it runs).
     let (exprs, ty) = coerce::coerce_to_common(b, bound, context)?;
-    pgarbor_types::keycodec::require_comparison(b.env, ty.oid)?;
     Ok(BoundExpr::new(ExprKind::MinMax(Box::new(MinMaxExpr { greatest, args: exprs })), ty))
 }
 
@@ -311,24 +312,10 @@ pub fn bind_row(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr
     row_from_args(b, bound)
 }
 
-/// A `ROW` constructor whose unknown-typed fields stay unknown (row-wise comparisons resolve each
-/// field pair like any other operator call; callers that keep the row as a value must resolve it).
-pub fn bind_row_keep_unknown(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -> Result<BoundExpr> {
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
-    for e in elems {
-        args.push(bind_arg(b, e, ec)?.expr);
-    }
-    // An unresolved literal may still take another type, so such a row has no shape yet.
-    let ty = record_type(b.env, args.iter().map(|a| a.ty))?;
-    let mut row = row_keep_unknown(args);
-    row.ty = ty;
-    Ok(row)
-}
-
 /// A `ROW` constructor over bound fields, each kept as bound (no unknown-literal resolution).
 pub fn row_keep_unknown(args: Vec<BoundExpr>) -> BoundExpr {
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD))
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD))
 }
 
 /// The members of a written row, `(a, b)` or `ROW(a, b)`. `None` for anything else, including a
@@ -364,24 +351,48 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
         args.push(arg);
     }
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD)))
 }
 
-/// A `ROW` constructor over already bound arguments (unknown literals resolve to text).
-///
-/// The record shape comes from the types before that resolution: PG keeps such a field `unknown` and
-/// cannot compare it, so a row holding one has no shape.
+/// [`bind_composite_row_literal`] under a cast to the composite type `target`. An unknown literal is
+/// read as its field's type here, where its position is known, as that is where PostgreSQL reports it.
+/// A row that does not have the type's width, or stored text written for other attributes, is left to
+/// the coercion of the whole row.
+pub fn bind_row_literal_as(b: &mut Binder, elems: &[Expr], target: TypeId, ec: ExprCtx) -> Result<BoundExpr> {
+    let env: &dyn TypeEnv = b.env;
+    let composite = if coerce::is_domain(env, target.oid) { coerce::domain_base(env, target) } else { target };
+    let fields: Vec<TypeId> = env
+        .composite_fields(composite.oid)
+        .map(|fields| fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect())
+        .unwrap_or_default();
+    let stored = env.type_info(composite.oid).is_some_and(|t| b.env.stored_shape(t.relid).is_some());
+    if fields.len() != elems.len() || stored {
+        return bind_composite_row_literal(b, elems, ec);
+    }
+    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
+    for (e, field) in elems.iter().zip(fields) {
+        let arg = match row_literal_elems(e) {
+            Some(inner) => bind_row_literal_as(b, &inner, field, ec)?,
+            None => {
+                let arg = bind_arg(b, e, ec)?;
+                match arg.is_unknown() {
+                    true => coerce::coerce_strict(b, &arg, field, CastContext::Explicit, CoercionForm::Explicit)?,
+                    false => arg.expr,
+                }
+            }
+        };
+        args.push(arg);
+    }
+    Ok(row_keep_unknown(args))
+}
+
+/// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays
+/// unknown until something gives the row, or the field, a type.
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {
     let ty = record_type(b.env, bound.iter().map(BoundArg::ty))?;
-    let mut args: Vec<BoundExpr> = Vec::with_capacity(bound.len());
-    for a in bound {
-        // A parameter stays unknown, as in PostgreSQL: only a later coercion of the row can type it.
-        let literal = a.ty().oid == oids::UNKNOWN && !matches!(a.expr.kind, ExprKind::Param(_));
-        let expr = if literal { coerce::resolve_unknown_output(b, &a)? } else { a.expr };
-        args.push(expr);
-    }
-    let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty))
+    let mut row = row_keep_unknown(bound.into_iter().map(|a| a.expr).collect());
+    row.ty = ty;
+    Ok(row)
 }
 
 /// `Expr::CompoundFieldAccess` (subscripts and `.field` chains) and `Expr::Subscript`-like forms.
@@ -459,6 +470,10 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
 /// `(composite_expr).field`.
 pub fn select_field(b: &mut Binder, arg: BoundExpr, field: &Ident, pos: Option<u32>) -> Result<BoundExpr> {
     let name = b.ident(field);
+    if name == crate::parser::STAR_MARKER {
+        let error = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "row expansion via \"*\" is not supported here");
+        return Err(diag::with_position(error, pos));
+    }
     let attrs = composite_attrs(b, &arg, &name, pos)?;
     match attrs.iter().position(|a| !a.dropped && a.name == name) {
         Some(i) => {
@@ -572,7 +587,7 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         sql_at_local: false,
         identity_next: false,
         input_collation: 0,
-        packed_arg: false,
+        packed_arg: false, written_args: None,
     }
 }
 
@@ -583,15 +598,8 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
 /// column or an expression over one, the collation pass replaces the call this returns.
 pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
     let arg = bind_arg(b, e, ec)?;
+    // PG refuses a non-collatable operand when the call runs (`pg_collation_for`), not when it is bound.
     let arg_ty = arg.ty();
-    let collatable = arg_ty.oid == oids::UNKNOWN || {
-        let env: &dyn TypeEnv = b.env;
-        env.type_info(arg_ty.oid).map(|t| t.is_collatable()).unwrap_or(false)
-    };
-    if !collatable {
-        let msg = format!("collations are not supported by type {}", b.type_name(arg_ty));
-        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
-    }
     let collation = match &arg.expr.kind {
         ExprKind::Collate(c) => c.collation,
         // A subquery's output may have a collation of its own.
@@ -601,14 +609,10 @@ pub fn bind_collation_for(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Bound
         }
         _ => TypeEnv::type_info(b.env, arg_ty.oid).map_or(0, |ty| ty.collation),
     };
-    if collation == 0 {
-        return Ok(BoundExpr::null(TypeId::TEXT));
-    }
-    let name = b
-        .env
-        .format_collation(collation)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {collation}")))?;
-    Ok(BoundExpr::constant(Datum::Text(name), TypeId::TEXT))
+    // Kept as a call that reads its input collation at run time, as PG does (the deparser shows it).
+    let mut call = collation_for_call(arg.expr);
+    call.input_collation = collation;
+    Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::TEXT))
 }
 
 /// `Expr::Interval`.
@@ -800,20 +804,6 @@ struct CompositeAttr {
     dropped: bool,
 }
 
-/// The attributes of a `record` column of a sub-SELECT whose output expression is `ROW(..)`
-/// (PG `expandRecordVariable`).
-fn subquery_row_attrs(b: &Binder<'_>, arg: &BoundExpr) -> Option<Vec<CompositeAttr>> {
-    let ExprKind::Column(var) = &arg.kind else { return None };
-    let level = b.scopes.len().checked_sub(1 + var.levels_up as usize)?;
-    let entry = b.scopes.get(level)?.range_table.get((var.rt_index as usize).checked_sub(1)?)?;
-    let RangeKind::Subquery { query } = &entry.kind else { return None };
-    let QueryBody::Select(select) = &query.body else { return None };
-    let column = usize::try_from(var.attnum).ok()?.checked_sub(1)?;
-    let output = select.target_list.iter().filter(|t| !t.junk).nth(column)?;
-    let ExprKind::Row(row) = &output.expr.kind else { return None };
-    Some(row_attrs(row))
-}
-
 fn row_attrs(row: &RowExpr) -> Vec<CompositeAttr> {
     row.names
         .iter()
@@ -840,10 +830,34 @@ fn composite_attrs(b: &Binder<'_>, arg: &BoundExpr, what: &str, pos: Option<u32>
                     .collect());
             }
         }
-        if let Some(attrs) = subquery_row_attrs(b, arg) {
-            return Ok(attrs);
+        if let Some(fields) = super::record_fields::fields_of(b, arg) {
+            return Ok(fields.into_iter().map(|(name, ty)| CompositeAttr { name, ty, dropped: false }).collect());
         }
-        return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+        // PG follows a column down to what makes it, and fails there if that has no row type. Of
+        // any other expression it only asks for the row type.
+        let shape = super::record_shape::record_fields(b, arg);
+        let column = matches!(arg.kind, ExprKind::Column(_));
+        let error = match shape {
+            super::record_shape::Shape::Fields(fields) => {
+                return Ok(fields
+                    .into_iter()
+                    .map(|(name, ty)| CompositeAttr { name, ty, dropped: false })
+                    .collect());
+            }
+            super::record_shape::Shape::Unknown if column => {
+                return Err(diag::unsupported_construct("field selection from a record of unknown structure", pos));
+            }
+            _ if column || what == "*" => {
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, "record type has not been registered")
+            }
+            _ => PgError::new(
+                SqlState::UNDEFINED_COLUMN,
+                format!("could not identify column \"{what}\" in record data type"),
+            ),
+        };
+        // PG's "record type has not been registered" has no position.
+        let pos = if error.sqlstate == SqlState::UNDEFINED_COLUMN { pos } else { None };
+        return Err(diag::with_position(error, pos));
     }
     let is_composite = env.type_info(base).map(|t| t.is_composite()).unwrap_or(false);
     if !is_composite {
@@ -1160,9 +1174,15 @@ mod tests {
             unreachable!("expected a query");
         };
         let targets = &query.as_select().expect("expected SELECT").target_list;
-        assert_eq!(targets[0].expr.kind, ExprKind::Const(Datum::Text(r#""default""#.into())));
-        assert_eq!(targets[1].expr.kind, ExprKind::Const(Datum::Text(r#""C""#.into())));
-        assert_eq!(targets[2].expr.kind, ExprKind::Const(Datum::Null));
+        // The call reads its collation when it runs, so the binder records the input collation of each call:
+        // the default collation, "C", and none for an untyped literal (PostgreSQL 18.6 gives "default", "C", NULL).
+        let input = |i: usize| match &targets[i].expr.kind {
+            ExprKind::FuncCall(f) if f.func == PG_COLLATION_FOR => Some(f.input_collation),
+            _ => None,
+        };
+        assert_eq!(input(0), Some(oids::DEFAULT_COLLATION));
+        assert_eq!(input(1), Some(oids::C_COLLATION));
+        assert_eq!(input(2), Some(0));
         Ok(())
     }
 

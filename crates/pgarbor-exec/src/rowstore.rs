@@ -27,6 +27,7 @@ use std::collections::VecDeque;
 use std::ops::Bound;
 
 use crate::toast;
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_common::{LongValue, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -34,6 +35,7 @@ use pgarbor_types::tuple;
 use pgarbor_types::Datum;
 
 use crate::row_order::{self, MovedRows, StoredRow};
+use crate::row_size::tuple_len;
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
 use crate::txn::{kv_scan_vec, LatestRead};
@@ -79,6 +81,15 @@ pub fn encode_row(td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
     tuple::encode_row(row)
 }
 
+/// [`encode_row`] of a row that is written to the file.
+fn encode_for_storage(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<Vec<u8>> {
+    let tuple = encode_row(td, row)?;
+    if tuple::has_stamps(row, &tuple) {
+        ex.txn().note_composite_versions();
+    }
+    Ok(tuple)
+}
+
 /// Decode a stored row and complete it to `td.ncols()` values (module docs). `needed`: when
 /// `Some`, slots whose flag is false are left `Null` (may use `tuple::decode_columns`).
 ///
@@ -100,7 +111,9 @@ fn decode_tuple(td: &TableDesc, header: &RowHeader, bytes: &[u8], needed: Option
     Ok(row)
 }
 
-fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+/// The values as they are stored, which is what a row no snapshot shows yet was written with: the bytes after the
+/// version header, or what [`encode_row`] makes.
+pub(crate) fn stored_values(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let flags = match needed {
         None => {
             let stored = tuple::decode_row(bytes)?;
@@ -147,10 +160,12 @@ fn stored(header: &RowHeader, rowid: u64, values: &[LongValue], tuple: &[u8]) ->
 /// indexes, constraints or foreign keys (`dml_insert` orchestrates those).
 pub fn insert_heap(ex: &mut Executor, td: &TableDesc, row: &[Datum]) -> Result<u64> {
     // Encode first so that a malformed row burns no row id.
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     let cid = ex.output_command()?;
-    let (rowid, slot, moved) = ex.txn().alloc_rows(td.oid, 1)?.row(0);
+    let size = tuple_len(ex, td, row)?;
+    let new = ex.txn().alloc_rows(td.oid, &[size], td.fill_reserve)?;
+    let &(rowid, slot, moved) = new.rows.first().ok_or_else(|| PgError::internal("no row id was allocated"))?;
     let header = RowHeader { moved, ..RowHeader::new(ex.txn().write_xid(), cid, slot) };
     ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
     row_order::place(ex.cx, td.oid, rowid, &header)?;
@@ -166,19 +181,21 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
     // Encode everything first so that a malformed row burns no row ids.
     let mut values: Vec<Vec<u8>> = Vec::with_capacity(rows.len());
     for row in rows {
-        values.push(encode_row(td, row)?);
+        values.push(encode_for_storage(ex, td, row)?);
     }
-    let n = rows.len() as u64;
+    let mut sizes = Vec::with_capacity(rows.len());
+    for row in rows {
+        sizes.push(tuple_len(ex, td, row)?);
+    }
     let cid = ex.output_command()?;
-    let new = ex.txn().alloc_rows(td.oid, n)?;
-    let range = &new.rowids;
+    let new = ex.txn().alloc_rows(td.oid, &sizes, td.fill_reserve)?;
     let xmin = ex.txn().write_xid();
-    if range.end.checked_sub(range.start) != Some(n) {
+    if new.rows.len() != rows.len() {
         return Err(PgError::internal(format!(
             "row id allocation for table {} returned {} ids instead of {}",
             td.oid,
-            range.end.wrapping_sub(range.start),
-            n
+            new.rows.len(),
+            rows.len()
         )));
     }
     let mut ids: Vec<u64> = Vec::with_capacity(rows.len());
@@ -186,7 +203,7 @@ pub fn insert_heap_batch(ex: &mut Executor, td: &TableDesc, rows: &[Vec<Datum>])
         if i > 0 && i % 1024 == 0 {
             ex.check_interrupts()?;
         }
-        let (rowid, slot, moved) = new.row(i);
+        let (rowid, slot, moved) = new.rows[i];
         let header = RowHeader { moved, ..RowHeader::new(xmin, cid, slot) };
         let long = toast::long_values(ex, td, &rows[i], value.len(), None, &[])?;
         ex.txn().put_fresh(&row_key(td.oid, rowid), &stored(&header, rowid, &long, value))?;
@@ -262,25 +279,22 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    let anywhere = Placement { per_page: pgarbor_types::tid::OFFSETS_PER_BLOCK, heap_only: false };
+    let anywhere = Placement { heap_only: false };
     write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
 }
 
 /// Where an UPDATE may put the new version.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Placement {
-    /// Versions of its size that fit a page.
-    pub per_page: u64,
     /// No index needs an entry for it if it is on the page of the old one.
     pub heap_only: bool,
 }
 
 impl Placement {
     /// The slots on the page of `slot`.
-    fn page(&self, slot: u64) -> std::ops::Range<u64> {
-        let rows = self.per_page.max(1);
-        let start = slot.saturating_sub(1) / rows * rows + 1;
-        start..start.saturating_add(rows)
+    fn page(slot: u64) -> std::ops::Range<u64> {
+        let start = slot.saturating_sub(1) / ROWS_PER_BLOCK * ROWS_PER_BLOCK + 1;
+        start..start.saturating_add(ROWS_PER_BLOCK)
     }
 }
 
@@ -295,15 +309,16 @@ pub(crate) fn write_row_locked(
     placement: Placement,
     computed: &[i16],
 ) -> Result<()> {
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let old = current_version(ex, td.oid, rowid)?;
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
     let cid = ex.output_command()?;
-    let page = old.map(|old| placement.page(old.slot));
+    let page = old.map(|old| Placement::page(old.slot));
+    let size = tuple_len(ex, td, row)?;
     let slot = match page.clone() {
-        Some(page) => ex.txn().alloc_slot_near(td.oid, page)?,
-        None => ex.txn().alloc_slots(td.oid, 1)?.start,
+        Some(page) => ex.txn().alloc_slot_near(td.oid, page, size, td.fill_reserve)?,
+        None => placed_slot(ex, td, size)?,
     };
     let xmin = ex.txn().write_xid();
     // The row id does not tell where the row is now.
@@ -314,8 +329,17 @@ pub(crate) fn write_row_locked(
         ex.rt.versions.wrote(td.oid, rowid, header);
         return Ok(());
     };
-    if placement.heap_only && page.is_some_and(|page| page.contains(&slot)) {
+    let same_page = page.is_some_and(|page| page.contains(&slot));
+    if placement.heap_only && same_page {
         header.root = old.root;
+    }
+    if let Some(stats) = ex.txn().stats() {
+        let counter = stats.reads(td.oid);
+        if !same_page {
+            counter.newpage_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if placement.heap_only {
+            counter.hot_updated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
     let put = |ex: &mut Executor, value: &[u8]| match mode {
@@ -341,7 +365,7 @@ pub(crate) fn write_row_locked(
 pub fn rewrite_row(ex: &mut Executor, td: &TableDesc, rowid: u64, at: &RowHeader, row: &[Datum]) -> Result<()> {
     let (xmin, cid) = (ex.txn().write_xid(), ex.output_command()?);
     let header = RowHeader { xmin, cid, xmax: 0, ..*at };
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     // The new TOAST table gets the values anew.
     let values = toast::long_values(ex, td, row, tuple.len(), None, &[])?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(&header, rowid, &values, &tuple))?;
@@ -368,8 +392,9 @@ pub fn move_row(
     values: &[LongValue],
     row: &[Datum],
 ) -> Result<()> {
-    let slot = ex.txn().alloc_slots(td.oid, 1)?.start;
-    let tuple = encode_row(td, row)?;
+    let size = tuple_len(ex, td, row)?;
+    let slot = placed_slot(ex, td, size)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let version = RowHeader::new(version.xmin, version.cid, slot);
     let values = toast::moved_values(ex, td, row, tuple.len(), values.to_vec())?;
     ex.txn().put(&row_key(td.oid, rowid), &stored(&version, rowid, &values, &tuple))?;
@@ -381,7 +406,7 @@ pub fn move_row(
 /// as they are, without the marks of finished transactions, and get the slots from 1. Row ids do not
 /// change, so neither do the indexes, nor what a branch comparison sees. The caller holds ACCESS
 /// EXCLUSIVE and reads the latest commit.
-pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
+pub fn renumber_rows(ex: &mut Executor, relid: Oid, stored_as: Option<&TableDesc>) -> Result<()> {
     let (prefix, end) = (row_key(relid, 0), row_key(relid, u64::MAX));
     let mut order: Vec<(u64, u64)> = Vec::new();
     let mut last: Option<Vec<u8>> = None;
@@ -401,28 +426,29 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
     }
     order.sort_unstable();
     start_storage(ex, relid)?;
-    let slots = ex.txn().alloc_slots(relid, order.len() as u64)?;
-    // Read when the first row long enough to have values out of line comes.
-    let mut described = None;
+    // The rows decide where they go by their size; `stored_as` describes them while ALTER TABLE converts them.
+    let built = match stored_as {
+        None if !order.is_empty() => Some(crate::tabledesc::build_table_desc(ex.se(), relid)?),
+        _ => None,
+    };
+    let described = stored_as.or(built.as_ref());
     let in_place = row_order::in_place(order.iter().map(|(_, rowid)| *rowid));
-    for ((slot, (_, rowid)), in_place) in slots.zip(order).zip(in_place) {
-        if slot % 1024 == 0 {
+    for (i, ((_, rowid), in_place)) in order.into_iter().zip(in_place).enumerate() {
+        if i % 1024 == 0 {
             ex.check_interrupts()?;
         }
+        let Some(td) = described else { break };
         let key = row_key(relid, rowid);
         let Some(value) = ex.txn().get(&key)? else { continue };
         let (old, tuple) = RowHeader::split(rowid, &value)?;
+        let row = decode_tuple(td, &old, tuple, None)?;
+        let size = tuple_len(ex, td, &row)?;
+        let slot = placed_slot(ex, td, size)?;
         let new = RowHeader { moved: !in_place, ..RowHeader::new(old.xmin, old.cid, slot) };
         let values = if tuple.len() < toast::MAYBE_LONG {
             Vec::new()
         } else {
-            let td = match described.take() {
-                Some(td) => td,
-                None => crate::tabledesc::build_table_desc(ex.se(), relid)?,
-            };
-            let values = toast::moved_values(ex, &td, &decode_tuple(&td, &old, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?;
-            described = Some(td);
-            values
+            toast::moved_values(ex, td, &decode_tuple(td, &old, tuple, None)?, tuple.len(), RowHeader::long_values(&value)?)?
         };
         if new != old || !values.is_empty() {
             ex.txn().put(&key, &stored(&new, rowid, &values, tuple))?;
@@ -435,7 +461,7 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
 /// Store a row under a given version header: a change of how a value is stored that PG does not make
 /// (it keeps an enum label's OID in the row), so the version must not change, nor its place.
 pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &RowHeader, row: &[Datum]) -> Result<()> {
-    let tuple = encode_row(td, row)?;
+    let tuple = encode_for_storage(ex, td, row)?;
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), &[])?;
     ex.txn().put(&key, &stored(version, rowid, &values, &tuple))?;
@@ -443,10 +469,17 @@ pub fn store_version(ex: &mut Executor, td: &TableDesc, rowid: u64, version: &Ro
     Ok(())
 }
 
+/// The slot of one more version with a tuple of `size` bytes, after all others.
+fn placed_slot(ex: &mut Executor, td: &TableDesc, size: u32) -> Result<u64> {
+    let slots = ex.txn().alloc_placed_slots(td.oid, &[size], td.fill_reserve)?;
+    slots.first().copied().ok_or_else(|| PgError::internal("no slot was allocated"))
+}
+
 /// Delete a row's heap key. Returns whether it existed in the transaction view.
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
+    toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
@@ -712,6 +745,8 @@ pub struct HeapCursor {
     pub long_values: Vec<LongValue>,
     /// The rows that are not where their row id is, which `buf` then leaves out; `None` = order by row id.
     moved: Option<MovedRows>,
+    /// The rows come from a scan shared with other participants of a parallel plan.
+    share: Option<crate::node_gather::Share>,
 }
 
 impl HeapCursor {
@@ -725,6 +760,7 @@ impl HeapCursor {
             last_rowid: None,
             moved: Some(MovedRows::default()),
             long_values: Vec::new(),
+            share: None,
         }
     }
 
@@ -798,7 +834,31 @@ impl HeapCursor {
         Ok(Some((row.rowid, row.version, values)))
     }
 
+    /// Move the next `n` rows of this cursor, which other scans share, into the buffer of `to`. False at the end.
+    pub(crate) fn hand_over(&mut self, ex: &Executor, to: &mut HeapCursor, n: usize) -> Result<bool> {
+        for _ in 0..n {
+            match self.next_stored(ex)? {
+                Some(row) => to.buf.push_back(row),
+                None => break,
+            }
+        }
+        Ok(!to.buf.is_empty())
+    }
+
+    /// Read a part of a scan that several participants share.
+    pub(crate) fn share(&mut self, share: crate::node_gather::Share) {
+        self.share = Some(share);
+        self.moved = None;
+    }
+
     fn next_stored(&mut self, ex: &Executor) -> Result<Option<StoredRow>> {
+        if let Some(share) = &self.share {
+            if self.buf.is_empty() && !self.exhausted {
+                let share = share.clone();
+                self.exhausted = !share.take(ex, self)?;
+            }
+            return Ok(self.buf.pop_front());
+        }
         if self.moved.is_none() {
             while self.buf.is_empty() && !self.exhausted {
                 self.refill(ex)?;
@@ -885,6 +945,7 @@ mod tests {
             missing,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 
@@ -902,6 +963,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }
@@ -1031,7 +1093,7 @@ mod tests {
             let mut cur = HeapCursor::by_rowid(RELID);
             assert_eq!(cur.next(ex, &td, None).unwrap(), Some((2, row3(21))));
             // A new storage keeps the order, and rows written later still come last.
-            renumber_rows(ex, RELID).unwrap();
+            renumber_rows(ex, RELID, Some(&td)).unwrap();
             assert_eq!(scan(ex, &td), [3, 4, 5, 2]);
             assert_eq!(insert_heap(ex, &td, &row3(6)).unwrap(), 6);
             write_row(ex, &td, 4, &row3(40)).unwrap();

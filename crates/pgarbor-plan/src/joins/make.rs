@@ -1,4 +1,5 @@
 //! From the chosen path to plan nodes (PG `createplan.c`).
+use pgarbor_types::join_key::join_key_type;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 
@@ -7,7 +8,11 @@ use super::paths::{Joined, Key, Match, Path, Unique, What};
 use super::problem::{Clause, Problem, UniqueBy};
 use super::relids::Relids;
 use super::search::{join_type, Search};
+use pgarbor_catalog::index_am::default_opclass;
+use pgarbor_catalog::model::IndexMethod;
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::{has_equality_key, is_orderable};
+use pgarbor_types::TypeId;
 
 use crate::pushdown::is_volatile;
 use crate::context::PlannerState;
@@ -26,11 +31,11 @@ pub(crate) fn can_hash(st: &PlannerState, e: &BoundExpr) -> bool {
 }
 
 /// Whether the executor can hash or merge by this condition: it compares the keys of values of one type, so the operator
-/// has to be the usual one of the type.
+/// has to be the usual one of the type, or of two types one of which widens to the other.
 pub(crate) fn can_compare(st: &PlannerState, c: &Clause) -> bool {
     let ExprKind::Op(o) = &c.expr.kind else { return false };
     let Some((a, b)) = c.operands() else { return false };
-    let usual = o.op.name == "=" && a.ty == b.ty && a.ty.oid != pgarbor_types::oids::RECORD;
+    let usual = o.op.name == "=" && join_key_type(a.ty, b.ty).is_some() && a.ty.oid != pgarbor_types::oids::RECORD;
     usual && is_orderable(st.ctx.env, a.ty).unwrap_or(false) && can_hash(st, a)
 }
 
@@ -48,14 +53,15 @@ fn estimate(path: &Path) -> Estimate {
 
 impl Problem {
     /// The sort key for `key` over the rows of `relids`, by the first column named that has these values.
-    fn sort_key(&mut self, st: &PlannerState, key: &Key, relids: Relids) -> Result<SortKeySpec> {
+    pub fn sort_key(&mut self, st: &PlannerState, key: &Key, relids: Relids) -> Result<SortKeySpec> {
         let class = self.classes.get(key.class).clone();
         let named: Vec<(u32, i16)> = self.columns_of(relids).collect();
         let place = |e: &BoundExpr| match &pgarbor_sql::predicate::strip_relabel(e).kind {
             ExprKind::Column(c) => named.iter().position(|n| *n == (super::relids::NullSets::entry(c.rt_index), c.attnum)).unwrap_or(named.len()),
             _ => named.len(),
         };
-        let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.is_empty());
+        let gone = self.not_passed_on(relids);
+        let fitting = class.members.iter().filter(|m| m.relids.within(relids) && !m.relids.meets(gone) && !m.relids.is_empty());
         let member = fitting.min_by_key(|m| place(&m.expr)).ok_or_else(|| PgError::internal("could not find pathkey item to sort"))?;
         let expr = crate::join::sort_key(&self.plain(&member.expr)?, class.collation);
         self.spec(st, key, expr, member.ty, class.collation)
@@ -74,10 +80,15 @@ impl Problem {
     }
 }
 
-impl Search<'_> {
+impl Search {
     /// The plan for `path`.
     pub fn make(&mut self, st: &mut PlannerState, path: &Path) -> Result<PlanNode> {
         pgarbor_common::stack::check()?;
+        let node = self.make_node(st, path)?;
+        if matches!(path.what, What::Unique { .. }) { Ok(node) } else { self.with_computed(st, node, path.relids) }
+    }
+
+    fn make_node(&mut self, st: &mut PlannerState, path: &Path) -> Result<PlanNode> {
         match &path.what {
             What::Table(s) => {
                 let plan = match self.p.entry(s.entry) {
@@ -89,6 +100,7 @@ impl Search<'_> {
                 Ok(node)
             }
             What::Plan(node) => Ok(node.as_ref().clone()),
+            What::Upper(path) => path.build(st),
             What::Nothing => self.no_rows(st, path),
             What::Kept(input) => {
                 let input = self.make(st, input)?;
@@ -163,9 +175,11 @@ impl Search<'_> {
         let exprs = self.plain_all(&by.exprs)?;
         match how {
             Unique::Already => Ok(input),
-            Unique::Hashed => {
-                let mut group_keys = exprs;
-                for e in self.plain_all(&by.same)? {
+            // The columns a key only renames the type of are returned as they are (PG's plan does), as what is above
+            // can read them. Columns inside another expression are kept by the other way of doing this.
+            Unique::Hashed if exprs.iter().all(|e| matches!(renamed_column(st, e.clone()).kind, ExprKind::Column(_))) => {
+                let mut group_keys: Vec<BoundExpr> = Vec::new();
+                for e in exprs.into_iter().chain(self.plain_all(&by.same)?).map(|e| renamed_column(st, e)) {
                     if !group_keys.contains(&e) {
                         group_keys.push(e);
                     }
@@ -173,11 +187,15 @@ impl Search<'_> {
                 let out: Vec<OutCol> = group_keys.iter().map(|e| name_of(&input, e)).collect();
                 let vars = group_keys.clone();
                 let kind = AggregateNode {
+                    split: Default::default(),
                     strategy: AggStrategy::Hashed,
                     input,
                     group_keys,
                     aggs: Vec::new(),
                     grouping_sets: None,
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
                     expected_groups: vec![path.rows],
                     having: None,
                 };
@@ -185,7 +203,8 @@ impl Search<'_> {
                 (node.vars, node.est) = (vars, estimate(path));
                 Ok(node)
             }
-            Unique::Sorted => {
+            // The columns below an expression are those of some row with that value, as conditions above may read them.
+            Unique::Hashed | Unique::Sorted => {
                 let missing: Vec<BoundExpr> = exprs.iter().filter(|e| !input.vars.contains(e)).cloned().collect();
                 if !missing.is_empty() {
                     let (mut vars, mut out) = (input.vars.clone(), input.out.clone());
@@ -202,9 +221,11 @@ impl Search<'_> {
                 }
                 let spec = |e: &BoundExpr| SortKeySpec { expr: e.clone(), descending: false, nulls_first: false, collation: e.collation, using_op: None };
                 let collations = exprs.iter().map(|e| e.collation).collect();
-                let input = sort(st, input, exprs.iter().map(spec).collect());
+                let hashed = matches!(how, Unique::Hashed);
+                let input = if hashed { input } else { sort(st, input, exprs.iter().map(spec).collect()) };
+                let strategy = if hashed { DistinctStrategy::Hashed } else { DistinctStrategy::Sorted };
                 let (out, vars) = (input.out.clone(), input.vars.clone());
-                let mut node = st.new_node(NodeKind::Distinct(Box::new(DistinctNode { strategy: DistinctStrategy::Sorted, input, key_slots, collations })), out);
+                let mut node = st.new_node(NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots, collations })), out);
                 (node.vars, node.est) = (vars, estimate(path));
                 Ok(node)
             }
@@ -214,8 +235,10 @@ impl Search<'_> {
     /// The conditions that decide about partners, and those on the joined rows.
     fn split(&self, join: &Joined) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>)> {
         let (mut own, mut above) = (Vec::new(), Vec::new());
+        // One with only a part of its members here has the others as outer rows.
+        let there = |c: &super::computed::Computed| !c.at.meets(join.relids) || c.at.within(join.outer.relids) || c.at.within(join.inner.relids);
         for c in join.clauses.iter().map(|c| &self.p.clauses[*c]) {
-            let e = self.p.plain(&c.expr)?;
+            let e = self.p.spread(&c.expr, &there)?;
             if matches!(&e.kind, ExprKind::Const(pgarbor_types::Datum::Bool(true))) {
                 continue;
             }
@@ -248,7 +271,7 @@ impl Search<'_> {
         }
         let Some(predicate) = crate::qual_order::filter(st, above) else { return node };
         let of = (node.out.clone(), node.vars.clone(), node.est);
-        let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), of.0);
+        let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate, gate: false })), of.0);
         (node.vars, node.est) = (of.1, of.2);
         node
     }
@@ -257,12 +280,20 @@ impl Search<'_> {
         let outer = self.make(st, &join.outer)?;
         let mut inner = self.make(st, &join.inner)?;
         let (own, above) = self.split(join)?;
-        let mut params = Vec::new();
+        let (mut params, mut parts) = (Vec::new(), Vec::new());
         if join.inner.needs.meets(join.outer.relids) {
-            let rels: Vec<u32> = join.outer.relids.and(self.p.base).iter().collect();
+            let mut rels = self.p.rts_of(join.outer.relids);
+            // The rest of what a value is computed from can be the outer rows of a loop around this one.
+            parts = self.p.computed_between(join.outer.relids, path.needs);
+            rels.extend(parts.iter().map(|c| c.entry));
             crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
         }
-        let inner_params = params.into_iter().map(|(c, ty)| BoundExpr::new(ExprKind::Column(c), ty)).collect();
+        let there = |c: &super::computed::Computed| !parts.iter().any(|p| (p.entry, p.attnum) == (c.entry, c.attnum));
+        let value = |(c, ty): (pgarbor_sql::ir::ColumnRef, pgarbor_types::TypeId)| match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
+            Some(p) => self.p.spread(&p.expr, &there),
+            None => Ok(BoundExpr::new(ExprKind::Column(c), ty)),
+        };
+        let inner_params = params.into_iter().map(value).collect::<Result<_>>()?;
         let how = join_type(join.how);
         let layout = crate::join::join_layout(&outer, &inner, crate::join::is_semi(how));
         let qual = crate::qual_order::filter(st, own);
@@ -340,12 +371,22 @@ impl Search<'_> {
     }
 }
 
+/// The column that `e` only gives another type, where rows are grouped alike by either: `regclass` as `oid`.
+fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
+    let column = strip_relabel(&e);
+    let class = |ty: TypeId| default_opclass(st.ctx.env, ty.oid, IndexMethod::Hash);
+    if matches!(column.kind, ExprKind::Column(_)) && column.ty != e.ty && class(column.ty).is_some() && class(column.ty) == class(e.ty) {
+        return column.clone();
+    }
+    e
+}
+
 /// `input` with a sort on top.
 fn sort(st: &PlannerState, input: PlanNode, keys: Vec<SortKeySpec>) -> PlanNode {
     let cost = crate::join_cost::Input::of(&input).sorted(st.ctx.options.work_mem).cost;
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..input.est };
     let (out, vars) = (input.out.clone(), input.vars.clone());
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None })), out);
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input, keys: keys.clone(), limit: None, presorted: 0 })), out);
     (node.vars, node.ordering, node.est) = (vars, keys, est);
     node
 }

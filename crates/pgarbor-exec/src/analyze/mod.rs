@@ -2,7 +2,10 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+mod freeze;
+mod heap_count;
 pub(crate) mod sizes;
+pub(crate) mod store;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -52,6 +55,7 @@ pub(crate) fn exec_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<ExecR
     for work in vacuum_work_list(cx, v)? {
         vacuum_relation(cx, v, &work)?;
     }
+    freeze::finish(cx, v)?;
     Ok(ExecResult::command(tag))
 }
 
@@ -68,6 +72,11 @@ fn vacuum_toast(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork, toast:
         warning(cx, SqlState::WARNING, message);
     }
     Ok(())
+}
+
+/// What VACUUM records once all its relations are done.
+pub fn finish_vacuum(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
+    freeze::finish(cx, v)
 }
 
 fn info(cx: &mut ExecContext, message: String) {
@@ -268,9 +277,9 @@ fn read_rows(
 ) -> Result<HeapSpace> {
     sampler.tables += 1;
     let removable_before = heap_space::removable_before(ex.cx, td.oid);
-    heap_space::survey(ex, td, removable_before, |version, row| {
+    heap_space::survey(ex, td, removable_before, |version, row, size| {
         if let Some(used) = &mut used {
-            used.add(version);
+            used.add(version, size);
         }
         sampler.push(version.slot, row, map);
     })
@@ -691,7 +700,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     // The holder it waited for may have changed or dropped the relation: look again.
-    if cx.txn.catalog_moved_on()? {
+    if cx.txn.catalog_moved_on()? || store::moved_on(cx, oid)? {
         return Err(error::catalog_retry());
     }
     let Some((_, name, kind)) = snap.class_identity(shown) else {
@@ -753,20 +762,37 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     })?;
     let Collected { stats, toast, dead_rows, space } = stats;
     let (rows, pages) = (stats.tuples.max(0.0), stats.pages);
+    // VACUUM FULL froze the table when it rewrote it.
+    let frozen = if v.vacuum && !v.full && v.process_main && !partitioned {
+        let td = tabledesc::build_table_desc(&cx.se, oid)?;
+        Some(freeze::table(cx, v, &td)?)
+    } else {
+        None
+    };
     if v.analyze || v.process_main {
-        crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(oid, |s| *s = stats)?;
-            d.clear_sticky_flags(oid)
+        store::store(cx, oid, |s| {
+            let kept = (s.frozen_xid, s.freeze_limit);
+            *s = stats;
+            (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
         })?;
     }
     if let Some(toast) = toast {
-        crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
+        store::store(cx, toast.relation, |s| {
+            *s = toast;
+            if let Some(f) = frozen {
+                (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
+            }
+        })?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {
         crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
-    // After the catalog: taking its lock may restart the statement, which must not have written yet.
+    // VACUUM FULL with PROCESS_MAIN FALSE rewrites only the TOAST table: it gets new file nodes.
+    if rel.toast.is_some() && v.vacuum && v.full && v.process_toast && !v.process_main && !partitioned {
+        crate::utility::rewritten_toast(cx, oid)?;
+    }
+    // After the catalog: the rebuild of VACUUM FULL takes its lock, which may restart the statement.
     match space {
         SpaceChange::None => {}
         SpaceChange::Vacuumed(outcome, indexes, free) => {
@@ -787,6 +813,27 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             analyze_report(cx, database, schema, &rel.name, f64::from(rows), dead_rows, pages, started);
         }
     }
+    if let Some(stats) = cx.txn.stats() {
+        let elapsed = i64::try_from(started.elapsed().as_micros()).unwrap_or(i64::MAX);
+        let (live, dead) = (rows.round() as i64, i64::try_from(dead_rows).unwrap_or(i64::MAX));
+        if v.vacuum && v.process_main && !partitioned {
+            stats.vacuumed(oid, live, dead, elapsed);
+        }
+        if let Some(toast) = rel.toast.as_ref().filter(|_| v.vacuum && v.process_toast && !v.full) {
+            stats.vacuum_counted(toast.table, elapsed);
+        }
+        if v.analyze {
+            stats.analyzed(oid, live, dead, elapsed);
+        }
+    }
+    // Last, so that the lock of the schema is held only until the commit. PostgreSQL never waits here; when
+    // the lock is taken, the flags stay for the next run.
+    if (v.analyze || v.process_main)
+        && cx.se.env.snapshot().has_stale_class_flags(oid)
+        && cx.txn.try_lock_ddl(false)?
+    {
+        crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
+    }
     Ok(())
 }
 
@@ -795,7 +842,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
 fn rewrite(cx: &mut ExecContext, oid: Oid) -> Result<()> {
     let prior = cx.txn.begin_latest_read()?;
     let mut rt = Runtime::default();
-    let done = crate::rowstore::renumber_rows(&mut Executor::new(&mut rt, cx), oid);
+    let done = crate::rowstore::renumber_rows(&mut Executor::new(&mut rt, cx), oid, None);
     if let Some(prior) = prior {
         cx.txn.end_latest_read(prior);
     }
@@ -841,7 +888,7 @@ fn analyze_report(
 enum SpaceChange {
     None,
     /// With the slots new rows can fill, if VACUUM could tell.
-    Vacuumed(Vacuumed, Vec<IndexSize>, Option<Vec<Range<u64>>>),
+    Vacuumed(Vacuumed, Vec<IndexSize>, Option<row_order::Room>),
     /// New storage for the table and these indexes.
     Rewritten(Vec<Oid>),
 }
@@ -883,7 +930,7 @@ fn cleanup(cx: &ExecContext, v: &BoundVacuum, table: Oid) -> Cleanup {
 /// What VACUUM records for the TOAST table of `owner`: `pages` of it and of its index, for `chunks` rows.
 /// The index is counted only when entries of `dead` chunks were removed from it.
 fn toast_stats(snap: &CatalogSnapshot, owner: Oid, pages: (u32, u32), chunks: u64, dead: bool) -> Option<RelationStats> {
-    let toast = snap.relation(owner)?.toast?;
+    let toast = snap.relation(owner)?.toast.clone()?;
     let count = |n: u32| i32::try_from(n).unwrap_or(i32::MAX);
     let mut stats = snap.relation_stats(toast.table).map_or_else(|| RelationStats::new(toast.table), |s| (**s).clone());
     stats.pages = count(pages.0);
@@ -972,7 +1019,7 @@ fn collect(
         if let Some(space) = own.space.take().filter(|_| v.vacuum) {
             if v.full && v.process_main {
                 // The new TOAST table has not been counted.
-                toast = snap.relation(oid).and_then(|r| r.toast).map(|t| RelationStats::new(t.table));
+                toast = snap.relation(oid).and_then(|r| r.toast.as_ref()).map(|t| RelationStats::new(t.table));
                 own.pages = space.compact_pages;
                 dead_rows = 0;
                 // The new heap has no visibility map yet.

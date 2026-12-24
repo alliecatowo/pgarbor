@@ -594,22 +594,6 @@ fn backslash_quote_off_refuses_an_escaped_quote() {
 }
 
 #[test]
-fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "CREATE SCHEMA s");
-    execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
-    execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
-    for sql in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
-        let e = s.simple_query(sql).unwrap_err();
-        assert_eq!(
-            (e.sqlstate.code(), e.message.as_str()),
-            ("2BP01", "cannot drop operator class s.int4_ops for access method btree because it is required by the database system")
-        );
-    }
-}
-
-#[test]
 fn a_schema_qualified_call_in_from_is_not_the_special_form() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
@@ -627,6 +611,32 @@ fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
     execute(&mut s, "ROLLBACK");
 }
 
+/// Results from PostgreSQL 18.6.
+#[test]
+fn backslash_quote_off_covers_every_continuation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
+    assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
+}
+
+#[test]
+fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
+    for sql in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
+        let e = s.simple_query(sql).unwrap_err();
+        assert_eq!(
+            (e.sqlstate.code(), e.message.as_str()),
+            ("2BP01", "cannot drop operator class s.int4_ops for access method btree because it is required by the database system")
+        );
+    }
+}
+
 #[test]
 fn a_wildcard_self_reference_uses_its_column_aliases() {
     let db = Database::in_memory().unwrap();
@@ -638,22 +648,43 @@ fn a_wildcard_self_reference_uses_its_column_aliases() {
 
 /// Results from PostgreSQL 18.6.
 #[test]
-fn backslash_quote_off_covers_every_continuation() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    execute(&mut s, "SET backslash_quote = off");
-    let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
-    assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
-}
-
-/// Results from PostgreSQL 18.6.
-#[test]
 fn continued_escape_strings_are_decoded_as_one() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
     let text = Datum::Text("é".into());
     assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
+    let e = s.simple_query("SELECT E'\\xC3'\n'x'").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.position), ("22021", None));
     // Text after the literal is not part of it.
     let a = Datum::Text("aA".into());
     assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
+}
+
+/// PostgreSQL 18.6: a view reads the columns of a sequence, so the sequence is not dropped under it.
+#[test]
+fn a_sequence_read_by_a_view_is_dropped_only_with_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SEQUENCE seq");
+    execute(&mut s, "CREATE VIEW v1 AS SELECT * FROM seq");
+    execute(&mut s, "CREATE VIEW v2 AS SELECT last_value FROM seq");
+    let e = s.simple_query("DROP SEQUENCE seq").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("2BP01", "cannot drop sequence seq because other objects depend on it"));
+    assert_eq!(e.detail.as_deref(), Some("view v1 depends on sequence seq\nview v2 depends on sequence seq"));
+    execute(&mut s, "DROP SEQUENCE seq CASCADE");
+    assert_eq!(rows(&mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('v1', 'v2')"), [[Datum::Int8(0)]]);
+}
+
+/// What a materialized view's query reads belongs to its rule, its access method to the view itself.
+#[test]
+fn a_materialized_view_depends_on_its_access_method_itself() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler");
+    execute(&mut s, "CREATE TABLE base (a int)");
+    execute(&mut s, "CREATE MATERIALIZED VIEW mv USING heap2 AS SELECT a FROM base");
+    let dependents = "SELECT string_agg(pg_describe_object(classid, objid, objsubid), ', ') FROM pg_depend WHERE deptype = 'n' AND ";
+    let mut of = |on: &str| support::seen(&mut s, &format!("{dependents}{on}"));
+    assert_eq!(of("refclassid = 'pg_am'::regclass"), "materialized view mv");
+    assert_eq!(of("refobjid = 'base'::regclass"), "rule _RETURN on materialized view mv");
 }

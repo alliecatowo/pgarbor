@@ -206,12 +206,12 @@ pub(crate) fn call_checked_function(
         // The engine follows the language's handler (a CREATE LANGUAGE one may run PL/pgSQL).
         let engine = cx.se.env.snapshot().language(f.language).map(|l| l.engine());
         let out = match engine {
-            Some(LanguageEngine::Sql) => {
-                // Arguments that conflict give the body no collation.
-                let collation = if collation == pgarbor_types::oids::INDETERMINATE_COLLATION { 0 } else { collation };
-                call_sql_function(cx, &f, &args, &arg_types, result_type, collation, want_set, const_args)
-            }
-            Some(LanguageEngine::PlPgSql) => crate::plpgsql::call_function(cx, &f, args, arg_types, result_type),
+            Some(LanguageEngine::Sql) => crate::stat_counts::call(cx, f.oid, false, |cx| {
+                call_sql_function(cx, &f, &args, &arg_types, result_type, body_collation(collation), want_set, const_args)
+            }),
+            Some(LanguageEngine::PlPgSql) => crate::stat_counts::call(cx, f.oid, true, |cx| {
+                crate::plpgsql::call_function(cx, &f, args, arg_types, result_type, body_collation(collation))
+            }),
             Some(LanguageEngine::Internal) => {
                 crate::internal_fn::call(cx, &f, &args, &arg_types, result_type, want_set, collation)
             }
@@ -225,6 +225,14 @@ pub(crate) fn call_checked_function(
     });
     cx.txn.set_temp_writes(temp_writes);
     result
+}
+
+/// The collation a function body is bound with: arguments that conflict give it none.
+fn body_collation(call: Oid) -> Oid {
+    match call {
+        pgarbor_types::oids::INDETERMINATE_COLLATION => 0,
+        c => c,
+    }
 }
 
 /// Run `body` as routine `f` asks: a `SECURITY DEFINER` routine acts as its owner, and the
@@ -548,6 +556,8 @@ pub fn call_sql_function(
     let folded = const_args && f.volatility == FuncVolatility::Immutable;
     let early_analysis = !folded && f.kind != FuncKind::Procedure && analyzed_by_inlining(f, &stmts);
     let names: Vec<String> = in_params(f).iter().map(|a| a.name.clone()).collect();
+    // A SQL-standard body was analyzed when the function was created, so the caller's collation is not its own.
+    let collation = if f.sql_body.is_some() { 0 } else { collation };
     let hook: Rc<dyn PlVarHook> = Rc::new(SqlFnHook { fname: f.name.clone(), names, types: arg_types.to_vec(), collation });
     let n = stmts.len();
     let mut inline = false;
@@ -562,6 +572,11 @@ pub fn call_sql_function(
             if early_analysis && e.sqlstate != SqlState::INSUFFICIENT_PRIVILEGE { body_error(e, f, Purpose::Inline) } else { in_statement(e) }
         };
         let mut run = |cx: &mut ExecContext| -> Result<spi::SpiResult> {
+            // DECLARE, FETCH, MOVE and CLOSE are cursor commands of the session, run as PL/pgSQL EXECUTE runs them.
+            if let Some(command) = crate::cursor_commands::parse(cx, &raw.text).map_err(&in_statement)? {
+                let using: Vec<(Datum, TypeId)> = args.iter().cloned().zip(arg_types.iter().copied()).collect();
+                return crate::cursor_commands::run(cx, &command, &raw.text, Rc::clone(&hook), &using).map_err(&in_statement);
+            }
             let bound = {
                 // A SQL-standard body was analyzed when the function was created: it keeps the objects it
                 // named then, whatever the caller's search_path.
@@ -628,7 +643,16 @@ pub fn call_sql_function(
     let take = if f.retset || want_set { last.rows.len() } else { last.rows.len().min(1) };
     for row in last.rows.into_iter().take(take) {
         let shaped = shape_result_row(cx, f, row, &col_types, result_type, fields.as_deref(), inline);
-        out.push(shaped?);
+        out.push(shaped.map_err(|e| {
+            // A shape mismatch is found where PG checks the body: while inlining it, else in the statement.
+            if e.sqlstate.code() != "42P13" || e.context.is_some() {
+                e
+            } else if inline {
+                body_error(e, f, Purpose::Inline)
+            } else {
+                sql_fn_context(e, f, n, None)
+            }
+        })?);
     }
     if f.retset || want_set {
         Ok(CallOutput::Set(out))
@@ -698,7 +722,7 @@ fn shape_result_row(
         None => {
             let (v, t) = match (row.len(), col_types.first()) {
                 (1, Some(t)) => (row.pop().unwrap_or(Datum::Null), *t),
-                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::Record(row)),
+                (_, Some(_)) if result_type.oid == oids::RECORD => return Ok(Datum::record(row)),
                 (_, Some(t)) => return Err(mismatch(cx, *t)),
                 (_, None) => return Ok(Datum::Null),
             };
@@ -706,7 +730,7 @@ fn shape_result_row(
                 return Ok(match v {
                     v @ (Datum::Record(_) | Datum::Null) => v,
                     v if t.oid == oids::RECORD => v,
-                    v => Datum::Record(vec![v]),
+                    v => Datum::record(vec![v]),
                 });
             }
             if t.oid == result_type.oid {
@@ -740,7 +764,7 @@ fn shape_result_row(
                         for ((v, src_t), (_, ft)) in inner.clone().into_iter().zip(src.iter()).zip(fields.iter()) {
                             vals.push(coerce_value(cx, v, *src_t, *ft)?);
                         }
-                        return Ok(Datum::Record(vals));
+                        return Ok(crate::record_check::new_row(cx, result_type.oid, vals));
                     }
                 }
             }
@@ -767,15 +791,7 @@ fn shape_result_row(
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
             }
-            // A value of a named row type has a place for each attribute, the dropped ones too.
-            if let Some(desc) = cx.se.env.composite_fields(result_type.oid) {
-                let mut live = vals.into_iter();
-                vals = desc
-                    .iter()
-                    .map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) })
-                    .collect();
-            }
-            Ok(Datum::Record(vals))
+            Ok(crate::record_check::new_row(cx, result_type.oid, vals))
         }
     }
 }

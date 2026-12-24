@@ -10,6 +10,11 @@ use std::time::{Duration, Instant};
 /// Run `statement` in `a` while another session has run `change` and not committed: `a` waits for its lock
 /// wherever it first needs it, and finds the catalog changed. Returns the statement's notices.
 fn run_across_a_change(db: &Database, a: &mut Session, change: &str, statement: &str) -> Vec<String> {
+    across_a_change(db, a, change, statement).expect(statement)
+}
+
+/// [`run_across_a_change`] for a statement that may fail: its notices, or the error's message.
+fn across_a_change(db: &Database, a: &mut Session, change: &str, statement: &str) -> Result<Vec<String>, String> {
     let (locked, ready) = std::sync::mpsc::channel();
     let done = AtomicBool::new(false);
     std::thread::scope(|scope| {
@@ -34,7 +39,8 @@ fn run_across_a_change(db: &Database, a: &mut Session, change: &str, statement: 
         ready.recv().expect("lock");
         let outputs = a.simple_query(statement);
         done.store(true, Ordering::Relaxed);
-        outputs.expect(statement).into_iter().flat_map(|o| o.notices).map(|n| n.message).collect()
+        let outputs = outputs.map_err(|e: PgError| e.message)?;
+        Ok(outputs.into_iter().flat_map(|o| o.notices).map(|n| n.message).collect())
     })
 }
 
@@ -94,6 +100,18 @@ fn a_statement_run_again_after_writing_writes_once() {
         assert_eq!(seen(&mut a, "SELECT pg_advisory_unlock(7)"), "t");
         assert_eq!(seen(&mut a, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'"), "0");
     }
+}
+
+#[test]
+fn a_statement_run_again_counts_its_rows_once() {
+    let db = Database::in_memory().expect("create");
+    let mut a = writes_before_a_lock(&db);
+    execute(&mut a, "BEGIN");
+    run_across_a_change(&db, &mut a, CHANGE_S, WRITE_THEN_LOCK);
+    let counted = "SELECT string_agg(relname || ' ' || n_tup_ins, ', ' ORDER BY relname) FROM pg_stat_xact_user_tables
+                   WHERE n_tup_ins > 0";
+    assert_eq!(seen(&mut a, counted), "log 1, out 1");
+    execute(&mut a, "COMMIT");
 }
 
 /// An exception block does not catch the server's own signal to run the statement again.
@@ -476,6 +494,61 @@ fn a_lock_released_only_by_the_abandoned_attempt_is_taken_back() {
         execute(&mut a, "SELECT 1");
         assert_eq!(held(&mut a, "pg_advisory_unlock(8)"), 1, "{gives_up}");
     }
+}
+
+/// What a statement itself has done to the catalog does not keep it from being run again: a later part of it
+/// that waited writes with the definition the other session committed (PostgreSQL 18.7's results).
+#[test]
+fn a_statement_that_has_written_the_catalog_is_run_again() {
+    const DO: &str = "DO $$BEGIN CREATE TEMP TABLE tt (z int); INSERT INTO x (a) VALUES (1); END$$";
+    const FUNCTION: &str = "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS
+        $$BEGIN INSERT INTO x (a) VALUES (1); RETURN 1; END$$";
+    const INDEXED: &str = "SELECT a FROM x WHERE a = 1";
+    for statement in [DO, "CREATE TABLE c AS SELECT f()", "SELECT f() INTO c", "SELECT g()", "CALL p()"] {
+        for (rows, change, check, expected) in [
+            (0, "CREATE INDEX xi ON x (a)", INDEXED, Ok("1")),
+            (0, "ALTER TABLE x ADD CONSTRAINT ck CHECK (a > 100)", "SELECT count(*) FROM x",
+             Err("new row for relation \"x\" violates check constraint \"ck\"")),
+            (1, "CREATE UNIQUE INDEX xu ON x (a)", "SELECT count(*) FROM x",
+             Err("duplicate key value violates unique constraint \"xu\"")),
+        ] {
+            let db = Database::in_memory().expect("create");
+            let mut a = session(&db, "main");
+            for sql in [
+                "CREATE TABLE x (a int)",
+                FUNCTION,
+                "CREATE FUNCTION g() RETURNS void LANGUAGE plpgsql AS
+                   $$BEGIN CREATE TABLE made (z int); INSERT INTO x (a) VALUES (1); END$$",
+                "CREATE PROCEDURE p() LANGUAGE plpgsql AS
+                   $$BEGIN CREATE TEMP TABLE tt (z int); INSERT INTO x (a) VALUES (1); END$$",
+            ] {
+                execute(&mut a, sql);
+            }
+            for _ in 0..rows {
+                execute(&mut a, "INSERT INTO x VALUES (1)");
+            }
+            let outcome = across_a_change(&db, &mut a, change, statement);
+            assert_eq!(outcome.map(|_| ()), expected.map(|_| ()).map_err(str::to_string), "{statement} {change}");
+            execute(&mut a, "SET enable_seqscan = off");
+            match expected {
+                Ok(found) => assert_eq!(seen(&mut a, check), found, "{statement} {change}"),
+                Err(_) => assert_eq!(seen(&mut a, check), rows.to_string(), "{statement} {change}"),
+            }
+        }
+    }
+}
+
+/// The same for a later part that reads a table truncated meanwhile: it sees it empty.
+#[test]
+fn a_statement_that_has_written_the_catalog_sees_a_truncation() {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in ["CREATE TABLE x (a int)", "INSERT INTO x VALUES (1), (2)", "CREATE TABLE o (a int)"] {
+        execute(&mut a, sql);
+    }
+    let statement = "DO $$BEGIN CREATE TEMP TABLE tt (z int); INSERT INTO o SELECT a FROM x; END$$";
+    run_across_a_change(&db, &mut a, "TRUNCATE x", statement);
+    assert_eq!(seen(&mut a, "SELECT count(*) FROM o"), "0");
 }
 
 /// An attempt given up inside a statement forgets only what it did itself. The restart the statement made

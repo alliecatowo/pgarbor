@@ -9,7 +9,8 @@
 use std::sync::Arc;
 
 use pgarbor_catalog::builtin::LANG_C;
-use pgarbor_catalog::model::Relation;
+use pgarbor_catalog::ext::LanguageEngine;
+use pgarbor_catalog::model::{FuncKind, Relation};
 use pgarbor_common::ids::FIRST_NORMAL_OID;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::AggKind;
@@ -229,8 +230,9 @@ impl Assign<'_, '_> {
         exprs.into_iter().try_for_each(|e| self.expr(e).map(drop))
     }
 
-    /// The strings a user-defined routine compares follow the collation of its call. An extension's (C)
-    /// function learns it; a body does not know it here.
+    /// The strings a user-defined routine compares follow the collation of its call. SQL and PL/pgSQL
+    /// bodies are bound with it and an extension's (C) function learns it; the other ways to run a
+    /// routine do not pass it on yet.
     fn check_routine(&self, routine: Oid, inputs: State) -> Result<()> {
         let snapshot = self.b.env.snapshot();
         let in_c = |f: Oid| f < FIRST_NORMAL_OID || snapshot.function(f).is_some_and(|f| f.language == LANG_C);
@@ -239,12 +241,19 @@ impl Assign<'_, '_> {
             Some(a) => [a.transfn, a.finalfn, a.mtransfn, a.minvtransfn, a.mfinalfn].into_iter().all(in_c),
             None => in_c(routine),
         };
-        // A body takes its arguments to have the default collation, whatever that is.
+        // With no collation or the default one, every routine compares alike.
         let known = matches!(self.stored(inputs), 0 | oids::DEFAULT_COLLATION | oids::INDETERMINATE_COLLATION);
-        if known || learns() {
+        if known || learns() || self.learns_collation(routine) {
             return Ok(());
         }
         Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"))
+    }
+
+    fn learns_collation(&self, routine: Oid) -> bool {
+        let catalog = self.b.env.snapshot();
+        let Some(f) = catalog.function(routine).filter(|f| f.kind == FuncKind::Function) else { return false };
+        let engine = catalog.language(f.language).map(|l| l.engine());
+        matches!(engine, Some(LanguageEngine::Sql | LanguageEngine::PlPgSql))
     }
 
     fn operator(&self, op: &mut OpRef, inputs: State) -> Result<()> {
@@ -258,6 +267,10 @@ impl Assign<'_, '_> {
     /// differently than the default one (`C` against `C.UTF-8`).
     fn input_collation(&self, routine: Oid, inputs: State) -> Oid {
         match (self.stored(inputs), inputs.collation()) {
+            // A body merges the collation of its call with those it declares, so it has to know of any but
+            // the default one.
+            (0, c) if c != 0 && c != oids::DEFAULT_COLLATION && routine >= FIRST_NORMAL_OID
+                && self.learns_collation(routine) => c,
             (0, c) if c != 0 && c != oids::DEFAULT_COLLATION && uses_ctype(routine) => {
                 let ctype = match locale::builtin_ctype(c) {
                     Some(ctype) => ctype,
@@ -275,23 +288,25 @@ impl Assign<'_, '_> {
         let own = self.type_collation(e.ty.oid);
         if let ExprKind::FuncCall(f) = &mut e.kind {
             if f.func == super::expr_misc::PG_COLLATION_FOR {
+                // PG keeps `pg_collation_for` as a call: its collation is the input collation of the call,
+                // which the function reads at run time (0 and indeterminate give NULL).
                 let inputs = self.all(&mut f.args)?;
-                *e = match inputs.collation() {
-                    0 | oids::INDETERMINATE_COLLATION => BoundExpr::null(e.ty),
-                    c => {
-                        let name = self.b.env.format_collation(c);
-                        let name = name.ok_or_else(|| PgError::internal(format!("cache lookup failed for collation {c}")))?;
-                        BoundExpr::constant(Datum::Text(name), e.ty)
-                    }
+                f.input_collation = match inputs.collation() {
+                    oids::INDETERMINATE_COLLATION => 0,
+                    c => c,
                 };
                 return Ok(inputs.result(own));
             }
         }
         let state = match &mut e.kind {
-            ExprKind::Param(_) if own != 0 => State::implicit(match super::plhook::call_collation(self.b.src) {
-                0 => own,
-                call => call,
-            }),
+            ExprKind::Param(number) if own != 0 => State::implicit(
+                super::plhook::param_collation(self.b.src, *number, self.b.env).unwrap_or_else(|| {
+                    match super::plhook::call_collation(self.b.src) {
+                        0 => own,
+                        call => call,
+                    }
+                }),
+            ),
             ExprKind::Const(_)
             | ExprKind::Param(_)
             | ExprKind::SqlValue(_)
@@ -534,6 +549,7 @@ impl Assign<'_, '_> {
                     self.relation_columns(*oid)
                 }
                 RangeKind::Transition { table, .. } => self.relation_columns(table.relation),
+                RangeKind::Computed { exprs, .. } => exprs.iter().map(|(_, e)| e.collation).collect(),
                 RangeKind::Subquery { query } => self.query(query)?.into_iter().map(State::collation).collect(),
                 RangeKind::Values { values } => self.values(&mut values.rows)?,
                 RangeKind::Cte { cte_index, levels_up, collations, .. } => {

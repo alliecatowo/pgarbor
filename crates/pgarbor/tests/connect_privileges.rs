@@ -25,7 +25,7 @@ fn connect_needs_connect_privilege_and_an_open_database() {
     execute(&mut main, "REVOKE CONNECT ON DATABASE d1 FROM PUBLIC");
     let denied = Some((
         "42501".to_string(),
-        "permission denied for database d1".to_string(),
+        "permission denied for database \"d1\"".to_string(),
         Some("User does not have CONNECT privilege.".to_string()),
     ));
     assert_eq!(refusal(&db, "r1", "d1"), denied);

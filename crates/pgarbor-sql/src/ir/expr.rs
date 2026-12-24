@@ -172,8 +172,8 @@ pub struct FuncCallExpr {
     /// PG `COERCE_SQL_SYNTAX` `EXTRACT(field FROM src)` (`date_part`/`extract` with a text field
     /// constant as first arg): deparsed as `EXTRACT(field FROM src)`, not as a function call.
     pub sql_extract: bool,
-    /// PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)` (the grammar's `unicode_normal_form` call, bound
-    /// as `normalize(src, 'NFC'::text)`): deparsed as `NORMALIZE(src, NFC)`, not as a function call.
+    /// The call was written in SQL syntax other than the flags around this one (`NORMALIZE`, `TRIM`,
+    /// `OVERLAY`, ...; `deparse::sql_syntax`), and prints that way again.
     pub sql_normalize: bool,
     /// PG `COERCE_SQL_SYNTAX` `timezone` written as `ts AT TIME ZONE zone` (args: zone, ts): deparsed in that form.
     pub sql_at_time_zone: bool,
@@ -188,6 +188,9 @@ pub struct FuncCallExpr {
     /// The `nextval` of an identity column's default (PG `NextValueExpr`): the right to insert
     /// covers it, so the sequence's own privileges are not asked for.
     pub identity_next: bool,
+    /// The call as written with `name => value`: how many arguments came by position, then the declared parameter and
+    /// name of each named one, in written order. A stored definition prints it that way again.
+    pub written_args: Option<Box<(usize, Vec<(usize, String)>)>>,
 }
 
 /// Operator application (unary: 1 arg; binary: 2). PG `OpExpr`.
@@ -530,6 +533,11 @@ pub struct RowExpr {
     /// The row was written with an explicit cast to the named composite type, which deparses as
     /// `ROW(...)::type` (PG `RowExpr.row_format` = `COERCE_EXPLICIT_CAST`).
     pub explicit_cast: bool,
+    /// The row is the whole row of the aliased join of this name, which deparses as `alias.*`.
+    pub join_alias: Option<String>,
+    /// The version the named composite type had when the row was coerced to it, which the row it makes gets
+    /// even if the type is altered before it is evaluated. `None`: that at evaluation.
+    pub version: Option<u64>,
 }
 
 /// `(composite).field` (PG `FieldSelect`). `ty` is the field type.

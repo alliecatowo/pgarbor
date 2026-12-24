@@ -84,3 +84,22 @@ fn notifications_of_a_failed_plpgsql_block_are_dropped() {
     );
     assert_eq!(payloads(&mut s), ["1", "3", "4"]);
 }
+
+#[test]
+fn read_only_refusal_names_the_whole_statement() {
+    // PG names the top-level command (`CreateCommandName` of the planned statement): a data-modifying CTE
+    // under a SELECT is refused as SELECT, and SELECT INTO has its own name.
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    for (sql, want) in [
+        ("WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x", "SELECT"),
+        ("WITH x AS (INSERT INTO t VALUES (1) RETURNING *) SELECT * FROM x", "SELECT"),
+        ("SELECT * INTO z FROM t", "SELECT INTO"),
+        ("WITH x AS (DELETE FROM t RETURNING *) DELETE FROM t", "DELETE"),
+    ] {
+        execute(&mut s, "BEGIN READ ONLY");
+        assert_eq!(seen(&mut s, sql), format!("25006 cannot execute {want} in a read-only transaction"), "{sql}");
+        execute(&mut s, "ROLLBACK");
+    }
+}

@@ -244,6 +244,20 @@ fn check_target(rel: &Relation, t: &CreateTrigger) -> Result<()> {
             wrong("view", "Views cannot have TRUNCATE triggers.")
         }
         RelKind::View => Ok(()),
+        // PG `CreateTrigger`: row and statement BEFORE/AFTER triggers only, no constraint triggers,
+        // and no transition tables.
+        RelKind::ForeignTable => {
+            if t.timing == TriggerTiming::InsteadOf {
+                return wrong("foreign table", "Foreign tables cannot have INSTEAD OF triggers.");
+            }
+            if t.constraint.is_some() {
+                return wrong("foreign table", "Foreign tables cannot have constraint triggers.");
+            }
+            if !t.transitions.is_empty() {
+                return wrong("foreign table", "Triggers on foreign tables cannot have transition tables.");
+            }
+            Ok(())
+        }
         ref other => Err(cannot_have_triggers(&rel.name, other)),
     }
 }
@@ -507,7 +521,7 @@ pub fn bind_trigger_condition(b: &mut Binder, stored: &StoredExpr, rel_oid: Oid)
         match c.attnum {
             0 => {
                 let args = (0..width).map(|i| read(c.rt_index, i)).collect::<Result<Vec<_>>>()?;
-                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false })), e.ty))
+                Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names: column_names(rel), explicit_cast: false, join_alias: None, version: None })), e.ty))
             }
             n if n > 0 => read(c.rt_index, n as usize - 1),
             _ => Ok(BoundExpr::constant(Datum::Oid(rel_oid), e.ty)),

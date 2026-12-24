@@ -1109,8 +1109,11 @@ fn schema_target(b: &mut Binder, env: &CatalogEnv, name: &ObjectName) -> Result<
     Ok((schema, oid))
 }
 
-/// Column attnums for `GRANT priv (cols) ON obj` (PG `expand_col_privileges`). Sequences have no
-/// columns, so their column lists fail with 42703 like PG.
+/// A sequence's columns, attnum 1 to 3 (PG `pg_attribute` rows of a sequence).
+const SEQUENCE_COLUMNS: [&str; 3] = ["last_value", "log_cnt", "is_called"];
+
+/// Column attnums for `GRANT priv (cols) ON obj` (PG `expand_col_privileges`). A sequence is a relation
+/// with the three columns above, so its column lists resolve against them.
 fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<Vec<i16>> {
     if matches!(obj.target, GrantTarget::AllTablesInSchema(_)) {
         return Err(PgError::new(
@@ -1124,7 +1127,11 @@ fn column_attnums(env: &CatalogEnv, obj: &Resolved, names: &[String]) -> Result<
     };
     let mut out: Vec<i16> = Vec::with_capacity(names.len());
     for name in names {
-        let attnum = rel.and_then(|r| r.column_by_name(name).map(|c| c.attnum).or_else(|| r.system_column(name)));
+        let attnum = if obj.is_sequence {
+            SEQUENCE_COLUMNS.iter().position(|c| *c == name).map(|i| (i + 1) as i16)
+        } else {
+            rel.and_then(|r| r.column_by_name(name).map(|c| c.attnum).or_else(|| r.system_column(name)))
+        };
         match attnum {
             Some(attnum) => out.push(attnum),
             None => return Err(cat_errors::column_of_relation_does_not_exist(name, &obj.name)),

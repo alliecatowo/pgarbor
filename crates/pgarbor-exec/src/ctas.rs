@@ -25,11 +25,11 @@
 //! index, so rows committed while a refresh waited for its lock go too), the plan's rows are
 //! inserted (`dml_insert::insert_row`), and the catalog `populated` flag is already set by
 //! `refresh_matview`. Unique index violations surface as 23505.
-use pgarbor_catalog::model::IndexMethod;
+use pgarbor_catalog::model::{FuncVolatility, IndexMethod};
 use std::collections::HashSet;
 use std::io::{BufReader, Read, Seek, Write};
 
-use pgarbor_catalog::snapshot::ClassRef;
+use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_catalog::RelKind;
@@ -44,6 +44,7 @@ use pgarbor_sql::{BindContext, BindSession};
 use pgarbor_types::{tuple, Datum, TypeId};
 use tempfile::SpooledTempFile;
 
+use crate::carried;
 use crate::build::open_plan;
 use crate::analyze::sizes::BuiltIndex;
 use crate::context::ExecContext;
@@ -91,10 +92,13 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     if !existed {
         cx.se.env.check_schema_create(spec.namespace)?;
     }
-    // The query runs before the table exists, so it cannot see the table it creates (PG runs the query on the
-    // snapshot taken before the command's own catalog changes). Its rows are spooled and inserted afterwards.
+    // The query cannot see the table it creates (PG runs it on the snapshot taken before the command's own
+    // catalog changes), so its rows are spooled first. Commands run by a volatile function do see the table and
+    // the rows inserted so far; a query that calls one runs beside the inserts (`insert_beside_nested`).
+    let before = cx.se.env.snapshot().clone();
+    let beside = plan.is_some_and(|p| calls_volatile_function(cx, p));
     let spooled = match plan {
-        Some(p) if bound.with_data && !existed => Some(spool_query_rows(&mut *cx, p)?),
+        Some(p) if bound.with_data && !existed && !beside => Some(spool_query_rows(&mut *cx, p)?),
         _ => None,
     };
     // Creates the table, or (IF NOT EXISTS and already present) skips it and queues the NOTICE. Any
@@ -118,8 +122,8 @@ pub fn exec_create_table_as(cx: &mut ExecContext, bound: &BoundCreateTableAs, pl
     };
     let td = tabledesc::table_desc(&*cx, oid)?;
     let n = match spooled {
-        Some(mut spool) => insert_batches(&mut *cx, &td, None, |_| spool.next_batch(FETCH_BATCH))?,
-        None => insert_query_rows(&mut *cx, plan, &td, None)?.0,
+        Some(mut spool) => insert_batches(&mut *cx, &td, None, &carried::slots(&plan.root.out), |_| spool.next_batch(FETCH_BATCH))?,
+        None => insert_beside_nested(&mut *cx, plan, &td, &before)?.0,
     };
     Ok(ExecResult::command(format!("SELECT {n}")))
 }
@@ -165,7 +169,8 @@ fn create_table_as_execute(cx: &mut ExecContext, bound: &BoundCreateTableAs) -> 
     let pgarbor_sql::ir::BoundStatement::Query(query) = inner else {
         return Err(not_select());
     };
-    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns(&query, &aliases)?;
+    let bctx = crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx));
+    ctas.table.columns = pgarbor_sql::binder::ddl_table::ctas_columns_in(&bctx, &query, &aliases)?;
     ctas.query = query;
     ctas.from_execute = true;
     let statement = pgarbor_sql::ir::BoundStatement::CreateTableAs(Box::new(ctas));
@@ -196,6 +201,7 @@ pub fn analyze_create_table_as(
     }
     let spec = &bound.table;
     let existed = cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some();
+    let before = cx.se.env.snapshot().clone();
     ddl_table::exec_create_table(&mut *cx, spec)?;
     if existed {
         return Ok(None);
@@ -206,7 +212,7 @@ pub fn analyze_create_table_as(
     };
     let actuals = if bound.with_data {
         let td = tabledesc::table_desc(&*cx, oid)?;
-        insert_query_rows(&mut *cx, plan, &td, None)?.1
+        insert_beside_nested(&mut *cx, plan, &td, &before)?.1
     } else {
         open_plan(plan, cx)?.actuals()
     };
@@ -219,6 +225,7 @@ pub fn analyze_create_table_as(
 /// or only start that plan `WITH NO DATA`. The caller has set `collect_stats` and found the name free.
 pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &Plan) -> Result<Vec<NodeActual>> {
     let spec = &v.spec;
+    let before = cx.se.env.snapshot().clone();
     let (_, outcome) = crate::ddl_driver::run_ddl(cx, |ddl| ddl.create_view(spec))?;
     let mut relation = None;
     for follow_up in &outcome.follow_ups {
@@ -230,7 +237,7 @@ pub fn analyze_create_matview(cx: &mut ExecContext, v: &BoundCreateView, plan: &
     let actuals = match relation {
         Some(oid) => {
             let td = tabledesc::table_desc(&*cx, oid)?;
-            insert_query_rows(&mut *cx, plan, &td, None)?.1
+            insert_beside_nested(&mut *cx, plan, &td, &before)?.1
         }
         None => open_plan(plan, cx)?.actuals(),
     };
@@ -287,6 +294,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
     let owner_env = CatalogEnv::with_resolved(cx.se.env.snapshot().clone(), cx.se.env.path().clone(), owner)
         .with_committed(cx.se.env.committed().cloned())
         .with_row_security(cx.se.env.row_security())
+        .with_replica_role(cx.se.env.replica_role())
         .with_io_config(cx.se.env.io_config().clone())
         .for_stored_text(&query.sql, &query.depends_on);
     let raw = pgarbor_sql::parse_one(&query.sql)?;
@@ -316,7 +324,18 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
                 notices: Default::default(),
                 functions: FunctionInlining::new(|| Ok(crate::spi::bind_context(cx, &cx.se.env, &[], false).into())),
             };
-            let plan = pgarbor_plan::plan(&bound.statement, &pctx)?;
+            // A plain REFRESH keeps the methods of the values the view's query passes through.
+            let carried = match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::Query(q) if !concurrently => {
+                    let declared = cx.se.env.snapshot().relation(relation).map(|r| r.columns.clone()).unwrap_or_default();
+                    let targets: Vec<(i16, Option<u8>)> =
+                        (1..).zip(&declared).map(|(attnum, c)| (attnum, c.compression)).collect();
+                    pgarbor_plan::carried_query(&cx.se.env, q, &targets)?
+                        .map(|q| pgarbor_sql::ir::BoundStatement::Query(Box::new(q)))
+                }
+                _ => None,
+            };
+            let plan = pgarbor_plan::plan(carried.as_ref().unwrap_or(&bound.statement), &pctx)?;
             pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
             plan
         };
@@ -324,10 +343,13 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
         // The query reads the pinned snapshot (see `exec_refresh_matview`); the old contents are
         // removed and the new rows written against the current one.
         // They are spooled, to disk past `SPOOL_MEMORY`, so that the refresh runs in bounded memory.
+        // A user's function reads the old contents while the query runs, so then the rows are spooled too.
         let pinned_rows = if cx.txn.exchange_pinned_snapshot() {
             let rows = spool_query_rows(cx, &plan);
             cx.txn.exchange_pinned_snapshot();
             Some(rows?)
+        } else if plan.deps.functions.iter().any(|f| cx.se.env.snapshot().function(*f).is_some()) {
+            Some(spool_query_rows(cx, &plan)?)
         } else {
             None
         };
@@ -363,6 +385,12 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             }
         }
 
+        // The rows that were there are gone, as with a new heap (PG `pgstat_count_truncate`).
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.truncated(subxact, relation);
+        }
+
         let distinct = concurrently.then(HashSet::new);
         // A plain REFRESH builds the indexes after the rows are in, as PG's rebuild of the new heap
         // does, so duplicates are reported by the index build. CONCURRENTLY keeps them as it goes.
@@ -371,7 +399,7 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             load.indexes.clear();
         }
         let (n, _) = match pinned_rows {
-            Some(mut rows) => insert_batches(cx, &load, distinct, |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
+            Some(mut rows) => insert_batches(cx, &load, distinct, &carried::slots(&plan.root.out), |_| rows.next_batch(FETCH_BATCH)).map(|n| (n, None))?,
             None => insert_query_rows(cx, &plan, &load, distinct)?,
         };
         // BRIN summarizes ranges of finished rows even when the others were kept row by row.
@@ -416,6 +444,7 @@ pub(crate) fn with_restricted_search_path<T>(
     let restricted = restricted
         .with_session(caller.session_user(), caller.database())
         .with_row_security(caller.row_security())
+        .with_replica_role(caller.replica_role())
         .with_io_config(caller.io_config().clone())
         .with_check_function_bodies(caller.check_function_bodies())
         .with_icu_validation_level(caller.icu_validation_level())
@@ -469,8 +498,45 @@ fn insert_query_rows(
     distinct: Option<HashSet<Vec<u8>>>,
 ) -> Result<(u64, Option<Vec<NodeActual>>)> {
     let mut stream = open_plan(plan, &mut *cx)?;
-    let inserted = insert_batches(cx, td, distinct, |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
+    let inserted = insert_batches(cx, td, distinct, &carried::slots(&plan.root.out), |cx| stream.fetch(cx, Some(FETCH_BATCH)))?;
     Ok((inserted, stream.actuals()))
+}
+
+fn calls_volatile_function(cx: &ExecContext, plan: &Plan) -> bool {
+    let snapshot = cx.se.env.snapshot();
+    plan.deps.functions.iter().any(|f| snapshot.function(*f).is_some_and(|f| f.volatility == FuncVolatility::Volatile))
+}
+
+/// [`insert_query_rows`] into a relation this command has just made. The query keeps reading the catalog
+/// `before` it. A command run by one of its volatile functions sees the relation and the rows so far, so then
+/// each row is inserted before the next one is computed (PG: the `DestIntoRel` receiver).
+fn insert_beside_nested(
+    cx: &mut ExecContext,
+    plan: &Plan,
+    td: &TableDesc,
+    before: &CatalogSnapshot,
+) -> Result<(u64, Option<Vec<NodeActual>>)> {
+    let after = cx.se.env.snapshot().clone();
+    let behind = cx.stmt.catalog_behind;
+    let beside = calls_volatile_function(cx, plan).then(|| {
+        cx.stmt.catalog_behind = true;
+        cx.stmt.followed_catalog = Some(after.clone());
+        crate::in_use::InUse::new(cx.se.services.session_key(), vec![td.oid])
+    });
+    let batch = if beside.is_some() { 1 } else { FETCH_BATCH };
+    cx.se.env = cx.se.env.with_snapshot(before.clone());
+    let result = open_plan(plan, &mut *cx).and_then(|mut stream| {
+        let inserted = insert_batches(cx, td, None, &carried::slots(&plan.root.out), |cx| {
+            cx.se.env = cx.se.env.with_snapshot(before.clone());
+            let rows = stream.fetch(cx, Some(batch));
+            cx.se.env = cx.se.env.with_snapshot(after.clone());
+            rows
+        })?;
+        Ok((inserted, stream.actuals()))
+    });
+    cx.se.env = cx.se.env.with_snapshot(after);
+    cx.stmt.catalog_behind = behind;
+    result
 }
 
 /// Every output row of `plan`, spooled.
@@ -492,17 +558,17 @@ fn spool_query_rows(cx: &mut ExecContext, plan: &Plan) -> Result<RowSpool> {
 
 /// Rows written once and then read back in order, in memory up to a limit and in an unnamed temporary
 /// file past it. A record is a `u32` length and the row's storage encoding.
-struct RowSpool {
+pub(crate) struct RowSpool {
     file: BufReader<SpooledTempFile>,
     unread: u64,
 }
 
 impl RowSpool {
-    fn new(memory: usize) -> Self {
+    pub(crate) fn new(memory: usize) -> Self {
         RowSpool { file: BufReader::new(SpooledTempFile::new(memory)), unread: 0 }
     }
 
-    fn push(&mut self, row: &[Datum]) -> Result<()> {
+    pub(crate) fn push(&mut self, row: &[Datum]) -> Result<()> {
         let bytes = tuple::encode_row(row)?;
         let len = u32::try_from(bytes.len()).map_err(|_| PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "row is too big"))?;
         let file = self.file.get_mut();
@@ -512,12 +578,12 @@ impl RowSpool {
     }
 
     /// End writing: reading starts at the first row.
-    fn rewind(&mut self) -> Result<()> {
+    pub(crate) fn rewind(&mut self) -> Result<()> {
         self.file.rewind().map_err(spool_error)
     }
 
     /// The next `max` rows at most; empty after the last one.
-    fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
+    pub(crate) fn next_batch(&mut self, max: usize) -> Result<Vec<Vec<Datum>>> {
         let mut rows = Vec::new();
         let mut bytes = Vec::new();
         while self.unread > 0 && rows.len() < max {
@@ -541,6 +607,7 @@ fn insert_batches(
     cx: &mut ExecContext,
     td: &TableDesc,
     mut distinct: Option<HashSet<Vec<u8>>>,
+    carried: &[(usize, i16)],
     mut fetch: impl FnMut(&mut ExecContext) -> Result<Vec<Vec<Datum>>>,
 ) -> Result<u64> {
     let dropped = live_mask(td);
@@ -571,12 +638,12 @@ fn insert_batches(
                 staged.push(row);
                 continue;
             }
-            insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+            insert_output_row(cx, &mut rt, td, &dropped, carried, inserted, row)?;
             inserted += 1;
         }
     }
     for row in staged {
-        insert_output_row(cx, &mut rt, td, &dropped, inserted, row)?;
+        insert_output_row(cx, &mut rt, td, &dropped, carried, inserted, row)?;
         inserted += 1;
     }
     Ok(inserted)
@@ -587,11 +654,23 @@ fn insert_output_row(
     rt: &mut Runtime,
     td: &TableDesc,
     dropped: &[bool],
+    carried: &[(usize, i16)],
     inserted: u64,
-    row: Vec<Datum>,
+    mut row: Vec<Datum>,
 ) -> Result<()> {
     if inserted % INTERRUPT_EVERY == 0 {
         cx.check_interrupts()?;
+    }
+    // The columns that tell a method follow those of the table.
+    rt.carried.clear();
+    for &(slot, attnum) in carried {
+        let value = usize::try_from(attnum).ok().and_then(|a| a.checked_sub(1)).and_then(|i| row.get(i));
+        if let Some(method) = row.get(slot) {
+            crate::carried::note(&mut rt.carried, td, attnum, value, method);
+        }
+    }
+    if let Some(&(first, _)) = carried.first() {
+        row.truncate(first);
     }
     let full = expand_row(dropped, &td.name, row)?;
     let mut ex = Executor::new(rt, cx);

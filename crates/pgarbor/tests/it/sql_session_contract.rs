@@ -391,8 +391,8 @@ fn whole_row_materializes_virtual_columns_and_preserves_nulls() {
                 assert_ne!(columns[0].table_oid, 0);
                 assert_eq!(columns[0].column_attnum, 0);
                 assert_eq!(rows, &vec![
-                    vec![Datum::Record(vec![Datum::Int4(expected), Datum::Int4(expected * 2)])],
-                    vec![Datum::Record(vec![Datum::Null, Datum::Null])],
+                    vec![Datum::record(vec![Datum::Int4(expected), Datum::Int4(expected * 2)])],
+                    vec![Datum::record(vec![Datum::Null, Datum::Null])],
                 ]);
             }
             other => panic!("expected rows: {other:?}"),
@@ -500,27 +500,6 @@ fn explain_verbose_names_the_window_of_each_window_call() {
 }
 
 #[test]
-fn a_cursor_over_a_sample_scan_is_scrollable_only_with_scroll() {
-    let db = Database::in_memory().expect("create");
-    let mut s = db.session("main", SessionOptions::default()).expect("session");
-    s.simple_query("CREATE TABLE sampled(a int); INSERT INTO sampled VALUES (1),(2),(3)").expect("setup");
-    let sampled = "SELECT a FROM sampled TABLESAMPLE SYSTEM (100)";
-    for query in [sampled.to_string(), format!("{sampled} WHERE a > 0"), format!("{sampled} UNION ALL SELECT a FROM sampled")] {
-        s.simple_query(&format!("BEGIN; DECLARE c CURSOR FOR {query}; FETCH 2 FROM c")).expect("forward");
-        let err = s.simple_query("FETCH BACKWARD 1 FROM c").unwrap_err();
-        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("55000", "cursor can only scan forward"), "{query}");
-        s.simple_query("ROLLBACK").expect("rollback");
-    }
-    // A sort over the sample keeps its rows, and SCROLL asks for them to be kept.
-    for declare in [format!("c CURSOR FOR {sampled} ORDER BY a"), format!("c SCROLL CURSOR FOR {sampled}")] {
-        s.simple_query(&format!("BEGIN; DECLARE {declare}; FETCH 2 FROM c")).expect("forward");
-        let out = s.simple_query("FETCH BACKWARD 1 FROM c").expect("backward");
-        assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Int4(1)]]), "{declare}: {:?}", out[0].result);
-        s.simple_query("ROLLBACK").expect("rollback");
-    }
-}
-
-#[test]
 fn simple_query_destroys_the_unnamed_prepared_statement() {
     let db = Database::in_memory().expect("create");
     let mut s = db.session("main", SessionOptions::default()).expect("session");
@@ -546,4 +525,25 @@ fn sql_fetch_reads_a_protocol_portal() {
     }
     let error = s.simple_query("fetch backward 1 from p").expect_err("forward only");
     assert_eq!(error.message, "cursor can only scan forward");
+}
+
+#[test]
+fn a_cursor_over_a_sample_scan_is_scrollable_only_with_scroll() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query("CREATE TABLE sampled(a int); INSERT INTO sampled VALUES (1),(2),(3)").expect("setup");
+    let sampled = "SELECT a FROM sampled TABLESAMPLE SYSTEM (100)";
+    for query in [sampled.to_string(), format!("{sampled} WHERE a > 0"), format!("{sampled} UNION ALL SELECT a FROM sampled")] {
+        s.simple_query(&format!("BEGIN; DECLARE c CURSOR FOR {query}; FETCH 2 FROM c")).expect("forward");
+        let err = s.simple_query("FETCH BACKWARD 1 FROM c").unwrap_err();
+        assert_eq!((err.sqlstate.code(), err.message.as_str()), ("55000", "cursor can only scan forward"), "{query}");
+        s.simple_query("ROLLBACK").expect("rollback");
+    }
+    // A sort over the sample keeps its rows, and SCROLL asks for them to be kept.
+    for declare in [format!("c CURSOR FOR {sampled} ORDER BY a"), format!("c SCROLL CURSOR FOR {sampled}")] {
+        s.simple_query(&format!("BEGIN; DECLARE {declare}; FETCH 2 FROM c")).expect("forward");
+        let out = s.simple_query("FETCH BACKWARD 1 FROM c").expect("backward");
+        assert!(matches!(&out[0].result, StatementResult::Rows { rows, .. } if rows == &vec![vec![Datum::Int4(1)]]), "{declare}: {:?}", out[0].result);
+        s.simple_query("ROLLBACK").expect("rollback");
+    }
 }

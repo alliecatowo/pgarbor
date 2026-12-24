@@ -100,6 +100,7 @@ pub fn bind_statement_keeping(stmt: &RawStatement, ctx: &BindContext, lost: &mut
     b.identity_groups = stmt.identity_groups.iter().cloned().collect();
     b.fk_set_groups = stmt.fk_set_groups.clone();
     b.view_trailer = stmt.view_trailer.clone();
+    b.index_opclass_opts = stmt.index_opclass_opts.clone();
     b.overriding = stmt.overriding;
     b.cte_overriding = stmt.cte_overriding.clone();
     b.table_layout = stmt.table_layout.clone();
@@ -217,6 +218,7 @@ pub fn bind_inner_statement(b: &mut Binder, stmt: &Statement, top_level: bool) -
         Statement::Set(_) | Statement::Reset(_) => utility_session::bind_set(b, stmt),
         Statement::ShowVariable { .. } => utility_session::bind_show(b, stmt),
         Statement::Discard { .. } => utility_session::bind_discard(b, stmt),
+        Statement::Load { extension_name } => utility_session::bind_load(extension_name),
 
         // --- prepared statements, EXPLAIN, LISTEN/NOTIFY, LOCK, maintenance, EXECUTE ---
         Statement::Prepare { .. } => {
@@ -378,6 +380,7 @@ pub fn bind_extra_statement(b: &mut Binder, stmt: &ExtraStatement) -> Result<Bou
             ddl_drop::bind_comment_constraint(b, name, table, *domain, comment.as_deref())
         }
         ExtraStatement::LargeObject { oid, action } => ddl_alter_other::bind_large_object(b, oid, action),
+        ExtraStatement::AlterSystem(statement) => utility_session::bind_alter_system(b, statement),
         ExtraStatement::Unsupported { feature } => Err(diag::unsupported_construct(feature, None)),
     }
 }
@@ -451,6 +454,7 @@ mod tests {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
             table_layout: None,

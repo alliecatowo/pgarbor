@@ -71,6 +71,11 @@ impl Txn {
 
     /// Roll back after a failed commit attempt: release everything, clear activity.
     fn abandon_commit(&mut self) {
+        // A prepared transaction stays prepared, with its locks, until a `COMMIT PREPARED` succeeds.
+        if self.prepared_gid.is_some() {
+            self.finished = true;
+            return;
+        }
         crate::ssi::finish_txn(&*self, false);
         let _ = self.release_all();
         self.clear_activity();
@@ -95,6 +100,7 @@ impl Txn {
         //    transaction can still be the first committer that dooms a pivot.
         let engine = Arc::clone(&self.engine);
         if engine.ssi().is_active()
+            && self.prepared_gid.is_none()
             && let Err(e) = engine.ssi().pre_commit(&self) {
                 self.abandon_commit();
                 return Err(e);
@@ -124,8 +130,9 @@ impl Txn {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
         // 3. Nothing to write: no storage access at all. A queued database operation is a write.
-        if self.overlay.is_empty() && self.database_ops.is_empty() && self.guarded.is_empty() {
+        if self.prepared_gid.is_none() && self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty() {
             crate::ssi::finish_txn(&self, true);
+            self.stats.finish(true);
             let r = self.release_all();
             self.clear_activity();
             r?;
@@ -189,6 +196,7 @@ impl Txn {
             engine.branch_head(&self.branch, self.database).ok().map(|head| (head.tree, head.shared))
         });
         // The commit is durable; a lock-release failure cannot undo it.
+        self.stats.finish(true);
         let _ = self.release_all();
         // 6. Session activity.
         self.clear_activity();
@@ -232,13 +240,18 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
         // As for the other writes: each key is read and written in the tree that has it.
         let in_shared = |key: &[u8]| db != SHARED_DATABASE_OID && is_shared_key(key);
         let mut holds = true;
-        if let Some(snapshot) = txn.snapshot.as_ref() {
-            for key in &write.unchanged {
-                let root = if in_shared(key) { root_of(SHARED_DATABASE_OID)? } else { old_root };
-                holds = holds && w.tree(root).get(key)? == snapshot.base_get(key)?;
-            }
-        } else {
-            holds = false;
+        for (i, key) in write.unchanged.iter().enumerate() {
+            // A prepared transaction has kept what its snapshot showed; it has no snapshot any more.
+            let before = match (&write.base, &txn.snapshot) {
+                (Some(base), _) => base.get(i).cloned().flatten(),
+                (None, Some(snapshot)) => snapshot.base_get(key)?,
+                (None, None) => {
+                    holds = false;
+                    break;
+                }
+            };
+            let root = if in_shared(key) { root_of(SHARED_DATABASE_OID)? } else { old_root };
+            holds = holds && w.tree(root).get(key)? == before;
         }
         if holds {
             let tree = if in_shared(&write.key) { &mut shared } else { &mut local };
@@ -246,6 +259,12 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
         }
     }
     let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+    // Readers find changed statistics by their stamp; the commit number is one no other writer has.
+    local.remove(&pgarbor_common::stats_keys::own_stats_stamp_key());
+    if local.keys().any(|key| pgarbor_common::stats_keys::is_stats_row_key(key)) {
+        let stamp = w.commit_seq().0.to_be_bytes().to_vec();
+        local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+    }
     let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
     let new_root = w.apply(old_root, &local)?;
@@ -287,6 +306,11 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
             ops::remove_database(&mut t, &branch, oid)?;
         }
         directory::store_next_xid(&mut t, txn.engine.peek_next_txn_id())?;
+        txn.engine.store_attribute_version(&mut t)?;
+        // In the same storage transaction as its writes: they are applied exactly once.
+        if let Some(gid) = &txn.prepared_gid {
+            directory::remove_prepared(&mut t, gid)?;
+        }
         t.root()
     };
     w.set_directory_root(new_dir);

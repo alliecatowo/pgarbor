@@ -34,7 +34,7 @@
 use pgarbor_common::{stack, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
 use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
-use pgarbor_types::{oids, Datum};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::txn_block::BlockState;
 use crate::run_stmt::ParamValues;
@@ -202,7 +202,7 @@ impl Session {
                     earlier: Vec::new(),
                     result: StatementResult::Empty,
                     notices: self.take_notices(),
-                    param_status: self.guc.take_reported_changes(),
+                    param_status: self.take_reported_changes(),
                     result_formats: Vec::new(),
                 };
                 if let Err(error) = check_output(self, &output) {
@@ -274,7 +274,14 @@ impl Session {
         let result = match raw {
             SimpleStatement::Ordinary(stmt) => {
                 self.rule_results = Some(Vec::new());
-                let result = self.run_statement_started(stmt, &ParamValues::default(), started);
+                // A Query message has no parameters: a `$n` in an analyzed statement is 42P02 at once.
+                let result = if pgarbor_sql::binder::plhook::is_analyzed(&stmt.parsed) {
+                    pgarbor_sql::binder::plhook::no_parameters(&stmt.source, || {
+                        self.run_statement_started(stmt, &ParamValues::default(), started)
+                    })
+                } else {
+                    self.run_statement_started(stmt, &ParamValues::default(), started)
+                };
                 let added = self.rule_results.take().unwrap_or_default();
                 result.map(|output| with_rule_results(output, added))
             }
@@ -301,7 +308,7 @@ impl Session {
         if committed.is_ok() {
             output.notices.extend(self.take_client_notices());
         }
-        output.param_status.extend(self.guc.take_reported_changes());
+        output.param_status.extend(self.take_reported_changes());
         if let Err(error) = committed {
             let notices = std::mem::take(&mut output.notices);
             return Err(StepFailure { error, notices });
@@ -316,7 +323,7 @@ impl Session {
         self.abort_for_error(&error);
         notices.extend(self.take_notices());
         self.filter_client_notices(&mut notices);
-        out.error_param_status = self.guc.take_reported_changes();
+        out.error_param_status = self.take_reported_changes();
         out.error_notices = notices;
         out.error = Some(error);
     }
@@ -339,6 +346,16 @@ impl Session {
     }
 
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
+    /// The changed settings to report to the client. `pg_stat_activity` shows `application_name`
+    /// to other sessions from here on.
+    pub(crate) fn take_reported_changes(&self) -> Vec<(String, String)> {
+        let changes = self.guc.take_reported_changes();
+        if let Some((_, name)) = changes.iter().find(|(setting, _)| setting == "application_name") {
+            *self.handle.shared().application_name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
+        }
+        changes
+    }
+
     fn set_activity(&self, state: BackendState, query: Option<&str>) -> u64 {
         let now = now_unix_us();
         self.handle.shared().update_activity(|a| {
@@ -370,11 +387,9 @@ impl Session {
             param_oids.push(param_type_oid(value)?);
         }
         // An autocommit statement runs in a `Started` transaction, committed below (or rolled back on error).
+        // Parse, bind, plan and run are one statement in that one transaction, as in `run_statement`.
         self.ensure_txn()?;
-        let result = match self.prepare("", sql, &param_oids) {
-            Ok(_) => self.execute_prepared("", params),
-            Err(err) => Err(err),
-        };
+        let result = self.query_in_txn(sql, params, &param_oids);
         match result {
             Ok(result) => {
                 self.finish_command()?;
@@ -385,6 +400,21 @@ impl Session {
                 Err(err)
             }
         }
+    }
+
+    /// The body of [`Self::query`] inside its implicit transaction. Preparing takes the statement's
+    /// snapshot (before the catalog is read); the execution plans and runs under that same snapshot.
+    fn query_in_txn(&mut self, sql: &str, params: &[Datum], param_oids: &[Oid]) -> Result<StatementResult> {
+        if self.block == BlockState::Failed {
+            return Err(pgarbor_core::error::in_failed_transaction());
+        }
+        let declared: Vec<TypeId> = param_oids.iter().map(|oid| TypeId::of(*oid)).collect();
+        self.prepare_in_txn("", sql, &declared)?;
+        // A statement that takes no snapshot while it binds (utility statements) still needs one to run.
+        if !self.live_txn()?.has_snapshot() {
+            self.live_txn()?.begin_statement()?;
+        }
+        self.execute_in_txn("", params)
     }
 }
 
@@ -565,7 +595,7 @@ mod tests {
 
     #[test]
     fn composite_params_are_rejected_0a000() {
-        let err = param_type_oid(&Datum::Record(Vec::new())).unwrap_err();
+        let err = param_type_oid(&Datum::record(Vec::new())).unwrap_err();
         assert_eq!(err.sqlstate.code(), "0A000");
         assert!(err.hint.is_some());
     }

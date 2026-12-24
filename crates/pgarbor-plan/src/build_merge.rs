@@ -125,10 +125,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     if !m.target_quals.is_empty() {
         scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
+    // The rows of a system catalog have no rowid either: the executor finds them by OID.
+    let catalog = matches!(scan.source, crate::logical::ScanSource::Table { is_virtual: true, .. });
+    scan.with_rowid &= !catalog;
     let mut target_lp = build::scan_to_plan(st, &m.range_table, scan)?;
     build::add_table_identity(&mut target_lp, &extras.identity, by_target);
-    // The rows of a view have no rowid: a marker of their own tells whether a target row joined.
-    let target_marker = is_triggered_view(&m.range_table, m.target_rt).then(|| BoundExpr::bool_const(false));
+    // The rows of a view or a catalog have no rowid: a marker of their own tells whether a target row joined.
+    let target_marker = (catalog || is_triggered_view(&m.range_table, m.target_rt)).then(|| BoundExpr::bool_const(false));
     if let Some(marker) = &target_marker {
         target_lp = with_marker(st, target_lp, marker.clone(), "?merge_target?");
     }
@@ -154,7 +157,7 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     rels.sort_unstable();
     rels.dedup();
     let joined = LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false, above: None })),
+        node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false, above: None, from_list: None })),
         vars,
         out,
         rels,
@@ -243,14 +246,14 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                     }
                     number += 1;
                     let whole = if reads_last_row(a, last, &row, number)? { &row } else { own.as_ref().unwrap_or(&row) };
-                    pairs.extend(assign_fields(a, whole));
+                    pairs.extend(assign_fields(st, target, a, whole)?);
                 }
                 let mut mapped = Vec::with_capacity(pairs.len());
                 for (attnum, e) in pairs {
                     mapped.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
                 }
                 let generated = generated_exprs(st, target)?;
-                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated })
+                MergePlanActionKind::Update(UpdateSpec { assignments: mapped, generated, carried: Vec::new() })
             }
             MergeActionKind::Insert { columns, values, overriding } => {
                 let mut kept_cols: Vec<i16> = Vec::with_capacity(columns.len());
@@ -331,6 +334,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         }
     };
     let (returning, out) = lower_returning(st, &m.returning, &rows, &ret_map)?;
+    let level = st.current_level();
+    st.dml_rows.entry(level).or_default().merge_returning(
+        &ModifyTarget { table: table_ref(target, &target.name), rt: target_rt, members: Vec::new(), meta: target.clone(), checks: Vec::new(), wco: Vec::new() },
+        [target_rt, old_rt, new_rt, action_rt],
+        &in_vars,
+        &system,
+    );
 
     let table = table_ref(target, &target_alias(&m.range_table, m.target_rt, &target.name));
     let mut members = Vec::new();
@@ -347,6 +357,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         target_system: crate::build_dml::target_system(&in_vars, 0, m.target_rt),
         returning_system: system,
         returning_versions: false,
+        returning_routed_system: crate::build_dml::reads_routed_system(st, m.target.oid, &m.returning, &[target_rt, new_rt])?,
+        returning_routed_old_system: crate::build_dml::reads_routed_system(st, m.target.oid, &m.returning, &[old_rt])?,
         merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, on_condition, actions }),
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))

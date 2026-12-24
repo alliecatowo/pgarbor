@@ -20,6 +20,7 @@ pub(crate) mod compared;
 pub mod entries;
 pub mod functions;
 mod jsonpath;
+mod tsquery;
 pub(crate) mod serializable;
 
 use std::ops::Bound;
@@ -142,6 +143,10 @@ pub(crate) fn row_entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, old
     if idx.method == IndexMethod::Brin {
         return Ok(brin::row_entry_key(ex, idx, rowid)?.into_iter().collect());
     }
+    // A compared entry is keyed by its row ID alone: its size is checked by the write that makes it.
+    if idx.is_compared() {
+        return compared::entry_keys(ex, idx, rowid, old_row);
+    }
     Ok(row_entries(ex, idx, rowid, old_row)?.into_iter().map(|(key, _)| key).collect())
 }
 
@@ -170,6 +175,16 @@ pub fn everything(ex: &mut Executor, idx: &IndexDesc) -> Result<Bitmap> {
     let with = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(false), op: None }])?;
     let without = search(ex, idx, &[Search { column: 0, test: SearchTest::Null(true), op: None }])?;
     Ok(with.union(&without))
+}
+
+/// An index-only scan of `idx` begins. Returns whether it reads every entry whatever it looks for: its
+/// conditions are then what a SERIALIZABLE transaction has read, and the scan of the entries counts for nothing.
+pub(crate) fn note_entry_scan(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Result<bool> {
+    let every = serializable::reads_every_entry(idx);
+    if every {
+        serializable::note_search(ex, idx, conds)?;
+    }
+    Ok(every)
 }
 
 /// Rows that pass every condition. Without conditions the search is a planner error.

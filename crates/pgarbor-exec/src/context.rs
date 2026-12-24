@@ -26,11 +26,12 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, SettingRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
+use pgarbor_types::context::TypeEnv as _;
 use pgarbor_types::context::{IoConfig, IoCtx};
 use pgarbor_types::{Datum, TypeId};
 
@@ -116,6 +117,11 @@ pub trait GucAccess {
     /// kept. Non-placeholder names are ignored.
     fn define_placeholder(&self, _name: &str) -> Result<()> {
         Ok(())
+    }
+    /// A library that owns the settings `prefix.*` was loaded (guc.c `MarkGUCPrefixReserved`): custom
+    /// parameters under it are removed and no more can be made. Returns a warning for each removed one.
+    fn reserve_prefix(&self, _prefix: &str) -> Vec<PgError> {
+        Vec::new()
     }
     /// `SET name = values` in a routine's attribute list: validate it and return the `name=value` entry
     /// PG stores in `proconfig` (canonical name, list values flattened).
@@ -242,6 +248,8 @@ pub struct SessionPrepared {
     /// The statement's parse tree; `None` for an empty query.
     pub statement: Option<pgarbor_sql::RawStatement>,
     pub param_types: Vec<pgarbor_types::TypeId>,
+    /// The types of the columns it returned when prepared, which an `EXECUTE` must still return.
+    pub columns: Option<Vec<pgarbor_types::TypeId>>,
 }
 
 /// [`EngineServices::session_key`].
@@ -252,6 +260,8 @@ pub type SessionKey = usize;
 /// there" so tests only override what they exercise.
 // CONTRACT
 pub trait EngineServices {
+    /// Publish the progress of the COPY this session runs (`pg_stat_progress_copy`); `None` clears it.
+    fn publish_copy_progress(&self, _progress: Option<pgarbor_core::session::CopyProgress>) {}
     /// A transaction ended mid-statement: apply or discard what the session held for it
     /// (notifications, large object descriptors).
     fn transaction_ended(&self, _committed: bool) {}
@@ -301,10 +311,17 @@ pub trait EngineServices {
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         Ok(Vec::new())
     }
+    /// `pg_stat_progress_copy` rows: the COPY commands running in this branch.
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
+        Ok(Vec::new())
+    }
     fn locks(&self) -> Result<Vec<LockRow>> {
         Ok(Vec::new())
     }
     /// This session's prepared statements (`pg_prepared_statements`).
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        Ok(Vec::new())
+    }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         Ok(Vec::new())
     }
@@ -352,7 +369,7 @@ pub trait EngineServices {
         None
     }
     /// The name of the role that the backend `pid` logged in as; `None` when this session sees no such backend.
-    fn backend_role(&self, _pid: i32) -> Option<String> {
+    fn backend_role(&self, _pid: i32) -> Option<Oid> {
         None
     }
     /// `pg_cancel_backend(pid)` (`terminate = false`) / `pg_terminate_backend(pid)` (`true`).
@@ -490,11 +507,18 @@ impl<'a> SessionEnv<'a> {
 
     /// Queue a NOTICE/WARNING for the client.
     pub fn notice(&self, n: PgError) {
+        self.collect_type_warnings();
         self.notices.borrow_mut().push(n);
+    }
+
+    /// Warnings of type input and output come before what is raised after them.
+    fn collect_type_warnings(&self) {
+        self.notices.borrow_mut().extend(self.env.record_shapes().take_warnings());
     }
 
     /// Drain queued notices.
     pub fn take_notices(&self) -> Vec<PgError> {
+        self.collect_type_warnings();
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 
@@ -527,7 +551,7 @@ pub struct StmtState {
     pub record_desc: Option<Vec<(String, pgarbor_types::TypeId)>>,
     /// AFTER STATEMENT calls queued since the last event fired, by table and event: they replace the
     /// ones still waiting (PG `cancel_prior_stmt_triggers`). Each query level has its own.
-    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent)>,
+    pub(crate) requeued_after: Vec<(Oid, pgarbor_catalog::model::TriggerEvent, usize)>,
     /// `TableDesc` cache for this statement (see `tabledesc::table_desc`). Invalidated when the
     /// catalog snapshot is replaced (DDL clears it).
     pub tables: RefCell<HashMap<Oid, Rc<TableDesc>>>,
@@ -538,6 +562,8 @@ pub struct StmtState {
     /// `cursor_source`.
     pub for_cursor: bool,
     pub cursor_source: Option<crate::cursors::Source>,
+    /// Takes the rows of the client's query while it runs ([`crate::outlet`]).
+    pub outlet: Option<crate::outlet::SharedOutlet>,
     /// Whether the plan of the PL/pgSQL cursor being opened can be read backwards.
     pub cursor_backward: bool,
     /// `EXPLAIN EXECUTE` shows the generic plan: plan without the parameter values, which ANALYZE
@@ -590,6 +616,9 @@ pub struct StmtState {
     pub sent_ahead: Rc<crate::restart::SentAhead>,
     /// The catalog last read because other sessions had changed it (`spi::follow_catalog`).
     pub followed_catalog: Option<pgarbor_catalog::CatalogSnapshot>,
+    /// The running query reads a catalog older than the transaction's (`CREATE TABLE AS` hides its destination
+    /// from its own query), so a command run from inside it takes the transaction's one first.
+    pub catalog_behind: bool,
     /// Procedural code started a new transaction and has run no query in it, so `SET TRANSACTION`
     /// may still change its characteristics.
     pub snapshot_unused: bool,

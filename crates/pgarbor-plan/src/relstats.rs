@@ -5,15 +5,15 @@
 //! rows on each page as were counted. A table nobody has counted yet has at least ten pages filled with rows of
 //! its typical width. Where a column has no statistics the defaults of [`crate::cost`] hold.
 use std::cmp::Ordering;
-use std::collections::HashMap;
 
+use pgarbor_common::page::ROWS_PER_BLOCK;
 use pgarbor_catalog::model::stats::{
     ColumnStats, RelationStats, index_pages, RowsWritten, KIND_CORRELATION, KIND_HISTOGRAM, KIND_MCELEM, KIND_MCV,
 };
 use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
 use pgarbor_types::physical::{rows_of_width, rows_per_page, typical_width};
 use pgarbor_types::{tid, Datum};
 
@@ -23,18 +23,27 @@ use crate::planner::CTID_ATTNUM;
 use crate::scan_cost::SMALL_INDEX_PAGES;
 use pgarbor_sql::predicate::strip_relabel;
 
+mod access;
+mod extended;
+
+pub use access::StatReader;
+
 /// Pages assumed for a table without statistics.
 const DEFAULT_PAGES: f64 = 10.0;
 /// `DEFAULT_NUM_DISTINCT`.
 const DEFAULT_DISTINCT: f64 = 200.0;
 const DEFAULT_INEQ_SEL: f64 = 1.0 / 3.0;
 pub(crate) const DEFAULT_RANGE_INEQ_SEL: f64 = 0.005;
+const DEFAULT_CONTAIN_SEL: f64 = 0.005;
+const DEFAULT_EQ_SEL: f64 = 0.005;
 
 pub(crate) struct RelEstimate<'a> {
     /// How often the scan is repeated, each time for other values of an outer row.
     pub loops: f64,
     env: &'a CatalogEnv,
     params: Option<&'a [Datum]>,
+    /// The statistics are those over a whole tree of partitions.
+    inherited: bool,
     table: Oid,
     pub pages: f64,
     pub tuples: f64,
@@ -43,70 +52,118 @@ pub(crate) struct RelEstimate<'a> {
     /// Rows a full index has entries of, if that is known better than from its last count.
     entries: Option<f64>,
     stats: Option<&'a RelationStats>,
+    extended: extended::Extended<'a>,
+    /// The scans of the plan's tables, for who may see their statistics.
+    readers: Vec<StatReader>,
 }
 
 /// `column OP value`, or the same condition written the other way round.
 struct ColumnTest<'e> {
+    /// The operator orders as the histogram of the column does.
+    sorted: bool,
     attnum: i16,
+    /// The function of the operator.
+    proc: Oid,
     op: &'e str,
     value: &'e BoundExpr,
 }
 
-/// Pages and rows of `rel`, last counted as `stats` say, now that `now` has been written, and the rows its
-/// indexes have entries of if there are more. Rows are never taken off: deleted ones leave their pages.
-fn grown(env: &CatalogEnv, rel: &Relation, stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
+/// Pages and rows of a relation, last counted as `stats` say, now that `now` has been written, and the rows
+/// its indexes have entries of if there are more. PostgreSQL takes its current number of pages and the
+/// density it had when counted.
+fn grown(stats: &RelationStats, now: RowsWritten, per_page: f64) -> (f64, f64, Option<f64>) {
     let (pages, tuples) = (f64::from(stats.pages.max(0)), f64::from(stats.tuples));
     let Some(then) = stats.counted_at else { return (pages, tuples, None) };
-    let inserted = now.rows.saturating_sub(then.rows) as f64;
-    let versions = match now.versions.checked_sub(then.versions) {
-        Some(n) => n as f64,
-        // The table was rewritten: only its rows were left.
-        None => now.versions as f64 - tuples,
+    let now_pages = match now.versions.checked_sub(then.versions) {
+        Some(_) => pages + pages_of(now.versions).saturating_sub(pages_of(then.versions)) as f64,
+        // The table was rewritten.
+        None => pages_of(now.versions) as f64,
     };
-    // An update puts a second version next to the row. Later ones find that space free again.
-    let added = versions.min(tuples + 2.0 * inserted);
-    if added <= 0.0 {
-        return (pages, tuples, None);
+    let inserted = now.rows.saturating_sub(then.rows);
+    let entries = (inserted > 0).then(|| tuples + rows_of(inserted, per_page));
+    if now_pages == pages {
+        return (pages, tuples, entries);
     }
-    let width: usize = rel
-        .columns
-        .iter()
-        .filter(|c| c.is_visible())
-        .map(|c| match stats.column(c.attnum, false).map(|s| usize::try_from(s.width)) {
-            Some(Ok(known)) if known > 0 => known,
-            _ => typical_width(env, c.type_id),
-        })
-        .sum();
-    // The last page may have room.
-    let filled = (pages - 1.0).max(0.0) + added / f64::from(rows_of_width(width));
-    let now_pages = filled.ceil().max(pages);
     let density = if pages > 0.0 { tuples / pages } else { per_page };
-    (now_pages, (density * now_pages).round_ties_even(), Some(tuples + inserted))
+    (now_pages, (density * now_pages).round_ties_even(), entries)
+}
+
+/// Pages up to slot `slot`, which the counters of rows and versions give.
+fn pages_of(slot: u64) -> u64 {
+    slot.div_ceil(ROWS_PER_BLOCK)
+}
+
+/// The counters number slots, of which a page fills only the first ones.
+fn rows_of(slots: u64, per_page: f64) -> f64 {
+    (slots as f64 * (per_page / ROWS_PER_BLOCK as f64).min(1.0)).round_ties_even()
 }
 
 impl<'a> RelEstimate<'a> {
     /// `None` for a relation without stored rows (or, in tests, without a catalog entry).
     pub fn of(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
         let env = st.ctx.env;
+        if let Some(catalog) = crate::system_index::estimate(st, table) {
+            return Ok(Some(catalog));
+        }
         let Some(rel) = env.snapshot().relation(table).filter(|r| r.kind.has_storage()) else { return Ok(None) };
         let stats = env.snapshot().relation_stats(table).map(|s| &**s);
         let written = st.ctx.rows_written.as_ref().map_or(Ok(None), |of| of(table))?;
         let per_page = f64::from(rows_per_page(env, rel.columns.iter().filter(|c| c.is_visible()).map(|c| c.type_id)));
         let counted = stats.filter(|s| s.tuples >= 0.0);
         let (pages, tuples, entries) = match (counted, written) {
-            (Some(s), Some(now)) => grown(env, rel, s, now, per_page),
+            (Some(s), Some(now)) => grown(s, now, per_page),
             (Some(s), None) => (f64::from(s.pages.max(0)), f64::from(s.tuples), None),
             (None, Some(now)) => {
-                // Pages of old row versions are used again.
-                let versions = now.versions.min(now.rows.saturating_mul(2)) as f64;
-                let pages = (versions / per_page).ceil().max(DEFAULT_PAGES);
-                (pages, pages * per_page, Some(now.rows.min(now.versions) as f64))
+                let pages = (pages_of(now.versions) as f64).max(DEFAULT_PAGES);
+                (pages, pages * per_page, Some(rows_of(now.rows.min(now.versions), per_page)))
             }
             (None, None) => (DEFAULT_PAGES, DEFAULT_PAGES * per_page, None),
         };
         let visible = stats.map_or(0.0, |s| f64::from(s.all_visible.max(0)));
         let visible = if pages > 0.0 { (visible / pages).min(1.0) } else { 0.0 };
-        Ok(Some(RelEstimate { loops: 1.0, env, params: st.ctx.param_values.as_deref(), table, pages, tuples, visible, entries, stats }))
+        let extended = extended::Extended::load(st.ctx, table, stats, false);
+        Ok(Some(RelEstimate { extended, inherited: false, loops: 1.0, env, params: st.ctx.param_values.as_deref(), readers: st.stat_readers.clone(), table, pages, tuples, visible, entries, stats }))
+    }
+
+    /// A system catalog, as large as `stats` says and grown by `added` rows since.
+    pub(crate) fn of_catalog(st: &PlannerState<'a>, table: Oid, stats: &'a pgarbor_catalog::model::stats::RelationStats, added: f64) -> RelEstimate<'a> {
+        let env = st.ctx.env;
+        let (counted_pages, counted) = (f64::from(stats.pages.max(1)), f64::from(stats.tuples.max(1.0)));
+        let tuples = counted + added;
+        let pages = (counted_pages * tuples / counted).ceil();
+        let visible = (f64::from(stats.all_visible.max(0)) / pages).min(1.0);
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), false);
+        RelEstimate { extended, inherited: false, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
+    }
+
+    /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
+    /// over all of them.
+    pub fn of_partitioned(st: &PlannerState<'a>, table: Oid, tuples: f64) -> Option<RelEstimate<'a>> {
+        let env = st.ctx.env;
+        if !env.snapshot().is_partitioned(table) {
+            return None;
+        }
+        let stats = env.snapshot().relation_stats(table).map(|s| &**s)?;
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
+        Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) })
+    }
+
+    /// The parent of a scan of an inheritance or partition tree, with the statistics taken over the whole
+    /// tree (`examine_variable` reads `stainherit` for an appendrel parent). `None` if none were collected.
+    pub fn of_tree(st: &PlannerState<'a>, table: Oid) -> Result<Option<RelEstimate<'a>>> {
+        let env = st.ctx.env;
+        let snap = env.snapshot();
+        let analyzed = |s: &&RelationStats| s.columns.iter().any(|c| c.inherited) || s.extended.iter().any(|e| e.inherited);
+        let Some(stats) = snap.relation_stats(table).map(|s| &**s).filter(analyzed) else { return Ok(None) };
+        let mut tuples = 0.0;
+        for member in env.without_other_temp(snap.inheritance_tree(table)) {
+            tuples += RelEstimate::of(st, member)?.map_or(0.0, |r| r.tuples);
+        }
+        let params = st.ctx.param_values.as_deref();
+        let extended = extended::Extended::load(st.ctx, table, Some(stats), true);
+        Ok(Some(RelEstimate { extended, inherited: true, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages: 0.0, tuples, visible: 0.0, entries: None, stats: Some(stats) }))
     }
 
     /// Pages and entries of a btree index whose predicate selects the share `selected` of the rows.
@@ -140,9 +197,10 @@ impl<'a> RelEstimate<'a> {
     /// Groups that `rows` of the table's rows form on the columns `attnums` (`estimate_num_groups`).
     pub fn groups(&self, attnums: &[i16], rows: f64) -> f64 {
         let tuples = self.tuples.max(1.0);
-        let mut distinct: f64 = attnums.iter().map(|a| self.distinct(*a)).product();
-        if attnums.len() > 1 {
-            let largest = attnums.iter().map(|a| self.distinct(*a)).fold(1.0, f64::max);
+        let factors = self.distinct_factors(attnums);
+        let mut distinct: f64 = factors.iter().product();
+        if factors.len() > 1 {
+            let largest = factors.iter().copied().fold(1.0, f64::max);
             distinct = distinct.min((tuples * 0.1).max(largest));
         }
         let distinct = distinct.min(tuples).max(1.0);
@@ -174,16 +232,31 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn column(&self, attnum: i16) -> Option<&'a ColumnStats> {
-        self.stats?.column(attnum, false)
+        match self.extended.expression_stats(attnum) {
+            Some(stats) => stats,
+            None => self.stats?.column(attnum, self.inherited),
+        }
     }
 
     /// `clauselist_selectivity`: functional dependencies first, then the two ends of a range together, then
     /// every other condition as if independent.
     pub fn conjunction(&self, quals: &[BoundExpr]) -> f64 {
+        let rewritten: Vec<BoundExpr> = quals.iter().map(|q| self.with_expressions(q)).collect();
         let mut flat = Vec::new();
-        flatten(quals, &mut flat);
+        flatten(&rewritten, &mut flat);
         let mut used = vec![false; flat.len()];
-        let mut sel = self.dependencies(&flat, &mut used);
+        let mut sel = 1.0;
+        // A single condition is estimated alone (`clauselist_selectivity`).
+        if flat.len() > 1 && self.uses_objects() {
+            sel *= self.mcv_and(&flat, &mut used);
+            sel *= self.dependencies(&flat, &mut used);
+        }
+        (sel * self.independent(&flat, &mut used)).clamp(0.0, 1.0)
+    }
+
+    /// The conditions not `used` yet, without extended statistics over them together.
+    fn independent(&self, flat: &[&BoundExpr], used: &mut [bool]) -> f64 {
+        let mut sel = 1.0;
         let ends: Vec<Option<(i16, bool, f64, bool)>> = flat.iter().map(|q| self.range_end(q)).collect();
         for i in 0..flat.len() {
             let Some((attnum, ..)) = ends[i].filter(|_| !used[i]) else { continue };
@@ -212,7 +285,7 @@ impl<'a> RelEstimate<'a> {
                 [None, None] => 1.0,
             };
         }
-        for (q, used) in flat.iter().zip(&used) {
+        for (q, used) in flat.iter().zip(used.iter()) {
             if !used {
                 sel *= self.clause(q);
             }
@@ -224,10 +297,7 @@ impl<'a> RelEstimate<'a> {
         let sel = match &e.kind {
             ExprKind::Bool(b) => match (b.op, b.args.as_slice()) {
                 (BoolOp::And, args) => self.conjunction(args),
-                (BoolOp::Or, args) => args.iter().fold(0.0, |s, a| {
-                    let one = self.clause(a);
-                    s + one - s * one
-                }),
+                (BoolOp::Or, args) => self.disjunction(args),
                 (BoolOp::Not, [a]) => 1.0 - self.clause(a),
                 (BoolOp::Not, _) => cost::sel_of(e),
             },
@@ -239,15 +309,18 @@ impl<'a> RelEstimate<'a> {
                 },
                 _ => cost::sel_of(e),
             },
-            ExprKind::ScalarArrayOp(s) if s.use_or && s.op.name == "=" => match &strip_relabel(&s.left).kind {
-                ExprKind::Column(c) => match &s.right.kind {
-                    ExprKind::Array(a) => a.elements.iter().map(|v| self.equal(c.attnum, self.value(v))).sum(),
-                    _ => match self.value(&s.right) {
-                        Some(Datum::Array(a)) => a.items.iter().map(|v| self.equal(c.attnum, Some(v))).sum(),
-                        _ => self.equal(c.attnum, None) * UNKNOWN_ARRAY_LENGTH,
-                    },
+            ExprKind::ScalarArrayOp(s) => self.element_of_column(s).or_else(|| self.array_selectivity(s)).unwrap_or_else(|| cost::sel_of(e)),
+            // `V` is `V = true` (`boolvarsel`).
+            ExprKind::Column(c) => match self.column(c.attnum) {
+                Some(_) => self.equal(c.attnum, Some(&Datum::Bool(true))),
+                None => cost::sel_of(e),
+            },
+            ExprKind::BooleanTest(t) => match &strip_relabel(&t.arg).kind {
+                ExprKind::Column(c) => match self.column(c.attnum) {
+                    Some(s) => self.boolean_test(t.test, s),
+                    None => cost::sel_of(e),
                 },
-                _ => cost::sel_of(e),
+                _ => cost::boolean_test(t.test, self.clause(&t.arg)),
             },
             // By the first column alone (`rowcomparesel`).
             ExprKind::RowCompare(r) => match (r.ops.first(), r.left.first(), r.right.first()) {
@@ -265,9 +338,103 @@ impl<'a> RelEstimate<'a> {
         sel.clamp(0.0, 1.0)
     }
 
+    /// `scalararraysel` of a column compared with the elements of an array.
+    fn array_selectivity(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let column = match &strip_relabel(&s.left).kind {
+            ExprKind::Column(c) => Some(c.attnum),
+            _ => None,
+        };
+        let (op, fixed) = match access::estimator(self.env, &s.op) {
+            access::Estimator::Comparison(name) => (comparison_name(name), None),
+            access::Estimator::Fixed(share) => ("", Some(share)),
+        };
+        if fixed.is_none() && !matches!(op, "=" | "<>" | "<" | "<=" | ">" | ">=") {
+            return None;
+        }
+        let sorted = access::follows_histogram(self.env, s.op.op);
+        let elements: Vec<Option<&Datum>> = match &s.right.kind {
+            ExprKind::Array(a) => a.elements.iter().map(|v| self.value(v)).collect(),
+            _ => match self.value(&s.right) {
+                Some(Datum::Array(a)) => a.items.iter().map(Some).collect(),
+                _ => Vec::new(),
+            },
+        };
+        let each = |value: Option<&Datum>| {
+            // The operators are strict: no row passes a comparison with a null element.
+            if value.is_some_and(Datum::is_null) {
+                return 0.0;
+            }
+            if let Some(share) = fixed {
+                return share;
+            }
+            let Some(attnum) = column else {
+                return match op {
+                    "=" => DEFAULT_EQ_SEL,
+                    "<>" => 1.0 - DEFAULT_EQ_SEL,
+                    _ => DEFAULT_INEQ_SEL,
+                };
+            };
+            let open = self.may_call(attnum, s.op.proc);
+            let equal = || if open { self.equal(attnum, value) } else { 1.0 / self.distinct(attnum) };
+            match op {
+                "=" => equal(),
+                "<>" => 1.0 - equal() - self.column(attnum).map_or(0.0, |x| f64::from(x.null_frac)),
+                _ => match value {
+                    Some(v) if v.is_null() => 0.0,
+                    Some(v) => {
+                        let v = BoundExpr::constant(v.clone(), pgarbor_types::TypeId::UNKNOWN);
+                        let test = ColumnTest { sorted, attnum, proc: s.op.proc, op, value: &v };
+                        self.ordered(&test).unwrap_or(DEFAULT_INEQ_SEL)
+                    }
+                    None => DEFAULT_INEQ_SEL,
+                },
+            }
+        };
+        let shares: Vec<f64> = if elements.is_empty() {
+            if matches!(self.value(&s.right), Some(Datum::Array(_) | Datum::Null)) {
+                Vec::new()
+            } else {
+                vec![each(None); UNKNOWN_ARRAY_LENGTH as usize]
+            }
+        } else {
+            elements.into_iter().map(each).collect()
+        };
+        let (mut sel, mut disjoint) = if s.use_or { (0.0, 0.0) } else { (1.0, 1.0) };
+        for share in shares {
+            if s.use_or {
+                sel = sel + share - sel * share;
+                disjoint += share;
+            } else {
+                sel *= share;
+                disjoint += share - 1.0;
+            }
+        }
+        // Equalities with distinct constants cannot both hold, so their shares add up.
+        let exclusive = if s.use_or { op == "=" } else { op == "<>" };
+        Some(if exclusive && (0.0..=1.0).contains(&disjoint) { disjoint } else { sel })
+    }
+
+    /// Selectivity of a test of a boolean column (`booltestsel`).
+    fn boolean_test(&self, test: BoolTestKind, stats: &ColumnStats) -> f64 {
+        let unknown = f64::from(stats.null_frac);
+        let most = stats.slot(KIND_MCV).and_then(|s| s.values.first().zip(s.numbers.first()));
+        let is_true = match most {
+            Some((Datum::Bool(true), share)) => f64::from(*share),
+            Some((_, share)) => 1.0 - f64::from(*share) - unknown,
+            None => (1.0 - unknown) / 2.0,
+        };
+        match test {
+            BoolTestKind::IsUnknown => unknown,
+            BoolTestKind::IsNotUnknown => 1.0 - unknown,
+            BoolTestKind::IsTrue => is_true,
+            BoolTestKind::IsNotTrue => 1.0 - is_true,
+            BoolTestKind::IsFalse => 1.0 - is_true - unknown,
+            BoolTestKind::IsNotFalse => is_true + unknown,
+        }
+    }
+
     /// Selectivity of `column @> array` and `column && array` by the frequency of the elements (`arraycontsel`).
     fn contained(&self, e: &BoundExpr) -> Option<f64> {
-        const DEFAULT_CONTAIN_SEL: f64 = 0.005;
         let ExprKind::Op(o) = &e.kind else { return None };
         let [l, r] = o.args.as_slice() else { return None };
         let (l, r) = (strip_relabel(l), strip_relabel(r));
@@ -287,13 +454,7 @@ impl<'a> RelEstimate<'a> {
             return Some(0.0);
         }
         let stats = self.column(column.attnum);
-        let known = stats.and_then(|s| s.slot(KIND_MCELEM));
-        // The list of frequencies ends with the least and the greatest of them.
-        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
-        let frequency = |v: &Datum| {
-            let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
-            at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
-        };
+        let frequency = |v: &Datum| self.element_frequency(column.attnum, v);
         let mut distinct: Vec<&Datum> = Vec::new();
         for v in elements.into_iter().filter(|v| !v.is_null()) {
             if !distinct.contains(&v) {
@@ -308,16 +469,63 @@ impl<'a> RelEstimate<'a> {
         Some(sel * (1.0 - stats.map_or(0.0, |s| f64::from(s.null_frac))))
     }
 
-    fn comparison(&self, e: &BoundExpr) -> f64 {
-        match column_test(e) {
-            Some(t) if t.op == "=" => self.equal(t.attnum, self.value(t.value)),
-            Some(t) if t.op == "<>" => {
-                let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
-                1.0 - self.equal(t.attnum, self.value(t.value)) - nulls
-            }
-            Some(t) => self.inequality(&t).unwrap_or(DEFAULT_INEQ_SEL),
-            None => cost::sel_of(e),
+    /// The share of the arrays of a column that hold `v`, by the frequencies of their elements.
+    fn element_frequency(&self, attnum: i16, v: &Datum) -> f64 {
+        let known = self.column(attnum).and_then(|s| s.slot(KIND_MCELEM));
+        // The list of frequencies ends with the least and the greatest of them.
+        let least = known.and_then(|s| s.numbers.get(s.values.len())).map(|f| f64::from(*f));
+        let at = known.and_then(|s| s.values.iter().position(|k| order(k, v) == Some(Ordering::Equal)).and_then(|i| s.numbers.get(i)));
+        at.map_or(least.map_or(DEFAULT_CONTAIN_SEL, |f| (f / 2.0).min(DEFAULT_CONTAIN_SEL)), |f| f64::from(*f))
+    }
+
+    /// `scalararraysel_containment`: `value = ANY (column)` passes the arrays that hold the value, and
+    /// `value <> ALL (column)` the others.
+    fn element_of_column(&self, s: &ScalarArrayOp) -> Option<f64> {
+        let ExprKind::Column(c) = &strip_relabel(&s.right).kind else { return None };
+        let value = self.value(&s.left)?;
+        if !matches!((s.use_or, s.op.name.as_str()), (true, "=") | (false, "<>")) {
+            return None;
         }
+        if value.is_null() {
+            return Some(0.0);
+        }
+        let not_null = 1.0 - self.column(c.attnum).map_or(0.0, |x| f64::from(x.null_frac));
+        let held = self.element_frequency(c.attnum, value) * not_null;
+        Some(if s.use_or { held } else { 1.0 - held })
+    }
+
+    fn comparison(&self, e: &BoundExpr) -> f64 {
+        let Some(t) = column_test(self.env, e) else {
+            // Not a column against a value: a user's estimator then has its default to give.
+            return match &e.kind {
+                ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 => {
+                    match access::estimator(self.env, &o.op) {
+                        access::Estimator::Fixed(share) => share,
+                        access::Estimator::Comparison("=") => DEFAULT_EQ_SEL,
+                        access::Estimator::Comparison("<>") => 1.0 - DEFAULT_EQ_SEL,
+                        access::Estimator::Comparison("<" | "<=" | ">" | ">=") => DEFAULT_INEQ_SEL,
+                        access::Estimator::Comparison(_) => cost::sel_of(e),
+                    }
+                }
+                _ => cost::sel_of(e),
+            };
+        };
+        let open = self.may_call(t.attnum, t.proc);
+        match t.op {
+            "=" if open => self.equal(t.attnum, self.value(t.value)),
+            "=" => 1.0 / self.distinct(t.attnum),
+            "<>" => {
+                let nulls = self.column(t.attnum).map_or(0.0, |c| f64::from(c.null_frac));
+                let equal = if open { self.equal(t.attnum, self.value(t.value)) } else { 1.0 / self.distinct(t.attnum) };
+                1.0 - equal - nulls
+            }
+            _ => self.ordered(&t).unwrap_or(DEFAULT_INEQ_SEL),
+        }
+    }
+
+    /// Whether `proc` may be shown values from the statistics of `attnum`.
+    fn may_call(&self, attnum: i16, proc: Oid) -> bool {
+        crate::qual_order::function_leakproof(self.env, proc) || access::readable(self.env, &self.readers, self.table, attnum)
     }
 
     /// The value of a constant or of a parameter known at planning time.
@@ -338,8 +546,14 @@ impl<'a> RelEstimate<'a> {
         match self.column(attnum).map(|c| f64::from(c.distinct)) {
             Some(n) if n > 0.0 => n.min(whole),
             Some(n) if n < 0.0 => (-n * whole).round().max(1.0),
+            _ if self.is_bool(attnum) => whole.min(2.0),
             _ => whole.min(DEFAULT_DISTINCT),
         }
+    }
+
+    fn is_bool(&self, attnum: i16) -> bool {
+        let rel = self.env.snapshot().relation(self.table);
+        rel.is_some_and(|r| r.columns.iter().any(|c| c.attnum == attnum && c.type_id == pgarbor_types::TypeId::BOOL))
     }
 
     /// Number of distinct values, unless it would only be the default for a column nobody counted.
@@ -349,7 +563,7 @@ impl<'a> RelEstimate<'a> {
     }
 
     pub(crate) fn is_unique(&self, attnum: i16) -> bool {
-        attnum == CTID_ATTNUM || self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        attnum == CTID_ATTNUM || crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             i.unique && i.predicate.is_none() && matches!(i.key_columns(), [k] if k.column == Some(attnum))
         })
     }
@@ -363,7 +577,7 @@ impl<'a> RelEstimate<'a> {
     /// Whether a unique index leaves at most one row for given values of `columns`
     /// (`relation_has_unique_index_for`).
     pub fn allows_one_row(&self, columns: &[i16]) -> bool {
-        self.env.snapshot().indexes_of(self.table).iter().any(|i| {
+        crate::system_index::indexes_of(self.env, self.table).iter().any(|i| {
             let covered = |k: &pgarbor_catalog::model::IndexKey| k.column.is_some_and(|c| columns.contains(&c));
             i.unique && i.valid && i.immediate && i.predicate.is_none() && i.key_columns().iter().all(covered)
         })
@@ -450,7 +664,16 @@ impl<'a> RelEstimate<'a> {
 
     /// Share of the rows whose column compares as `op` (`<`, `<=`, `>`, `>=`) with the constant `value`.
     pub fn compared(&self, attnum: i16, op: &str, value: &BoundExpr) -> Option<f64> {
-        self.inequality(&ColumnTest { attnum, op, value })
+        self.inequality(&ColumnTest { sorted: true, attnum, proc: 0, op, value })
+    }
+
+    /// `scalarineqsel` as the reader of the table sees it: an operator that may not be shown the values takes
+    /// half of the rows that are not NULL, if the column has statistics at all.
+    fn ordered(&self, t: &ColumnTest) -> Option<f64> {
+        if self.may_call(t.attnum, t.proc) {
+            return self.inequality(t);
+        }
+        self.column(t.attnum).map(|c| (1.0 - f64::from(c.null_frac)) * 0.5)
     }
 
     /// Selectivity of `column < value` and the like (`scalarineqsel`); `None` without usable statistics.
@@ -482,6 +705,15 @@ impl<'a> RelEstimate<'a> {
         let known = stats.slot(KIND_MCV).map_or(0, |m| m.values.len()) as f64;
         let one = 1.0 / (self.distinct(t.attnum) - known).max(1.0);
         let share = match stats.slot(KIND_HISTOGRAM) {
+            // In another order than the operator's, the values of the histogram that pass are counted.
+            Some(h) if h.values.len() > 1 && !t.sorted => {
+                let mut passing = 0;
+                for v in &h.values {
+                    passing += usize::from(passes(order(v, value)?));
+                }
+                let cutoff = 0.01 / (h.values.len() - 1) as f64;
+                (passing as f64 / h.values.len() as f64).clamp(cutoff, 1.0 - cutoff)
+            }
             Some(h) if h.values.len() > 1 => {
                 let below = share_up_to(&h.values, value, one)?;
                 // `below` counts the rows equal to the value, which `<` and `>=` treat the other way.
@@ -514,53 +746,9 @@ impl<'a> RelEstimate<'a> {
 
     /// One end of a range on a column: `(column, is lower end, selectivity, from statistics)`.
     fn range_end(&self, e: &BoundExpr) -> Option<(i16, bool, f64, bool)> {
-        let t = column_test(e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
-        let sel = self.inequality(&t);
+        let t = column_test(self.env, e).filter(|t| matches!(t.op, "<" | "<=" | ">" | ">="))?;
+        let sel = self.ordered(&t);
         Some((t.attnum, t.op.starts_with('>'), sel.unwrap_or(DEFAULT_INEQ_SEL), sel.is_some()))
-    }
-
-    /// `dependencies_clauselist_selectivity`: the selectivity of the equality conditions on columns that a
-    /// statistics object of kind `dependencies` relates, marking them used.
-    fn dependencies(&self, quals: &[&BoundExpr], used: &mut [bool]) -> f64 {
-        let Some(stats) = self.stats.filter(|s| s.extended.iter().any(|e| e.dependencies.is_some())) else { return 1.0 };
-        let mut columns: HashMap<i16, f64> = HashMap::new();
-        for q in quals {
-            if let Some(t) = column_test(q).filter(|t| t.op == "=" && self.value(t.value).is_some()) {
-                *columns.entry(t.attnum).or_insert(1.0) *= self.clause(q);
-            }
-        }
-        // Widest first, then strongest; a column already implied is not explained again.
-        let mut left: Vec<i16> = columns.keys().copied().collect();
-        let mut chosen: Vec<(&[i16], i16, f64)> = Vec::new();
-        while left.len() > 1 {
-            let best = stats
-                .extended
-                .iter()
-                .filter(|e| !e.inherited)
-                .flat_map(|e| e.dependencies.iter().flatten())
-                .filter(|d| d.attrs.len() > 1 && d.attrs.iter().all(|a| left.contains(a)))
-                .max_by(|a, b| a.attrs.len().cmp(&b.attrs.len()).then(a.degree.total_cmp(&b.degree)));
-            let Some((implied, from)) = best.and_then(|d| d.attrs.split_last()) else { break };
-            chosen.push((from, *implied, best.map_or(0.0, |d| d.degree)));
-            left.retain(|a| a != implied);
-        }
-        if chosen.is_empty() {
-            return 1.0;
-        }
-        let mut related: Vec<i16> = chosen.iter().flat_map(|(from, to, _)| from.iter().copied().chain([*to])).collect();
-        related.sort_unstable();
-        related.dedup();
-        for (from, implied, degree) in chosen.iter().rev() {
-            let s1: f64 = from.iter().filter_map(|a| columns.get(a)).product();
-            let s2 = columns.get(implied).copied().unwrap_or(1.0);
-            let s2 = if s1 <= s2 { degree + (1.0 - degree) * s2 } else { degree * s2 / s1 + (1.0 - degree) * s2 };
-            columns.insert(*implied, s2);
-        }
-        for (q, used) in quals.iter().zip(used) {
-            *used |= column_test(q)
-                .is_some_and(|t| t.op == "=" && self.value(t.value).is_some() && related.contains(&t.attnum));
-        }
-        related.iter().filter_map(|a| columns.get(a)).product::<f64>().clamp(0.0, 1.0)
     }
 }
 
@@ -581,10 +769,13 @@ fn flatten<'e>(quals: &'e [BoundExpr], out: &mut Vec<&'e BoundExpr>) {
     }
 }
 
-fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
+fn column_test<'e>(env: &CatalogEnv, e: &'e BoundExpr) -> Option<ColumnTest<'e>> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let op = o.op.name.as_str();
+    let access::Estimator::Comparison(name) = access::estimator(env, &o.op) else { return None };
+    let op = comparison_name(name);
+    let sorted = access::follows_histogram(env, o.op.op);
+    let proc = o.op.proc;
     let flipped = match op {
         "=" | "<>" => op,
         "<" => ">",
@@ -598,9 +789,21 @@ fn column_test(e: &BoundExpr) -> Option<ColumnTest<'_>> {
         _ => None,
     };
     match (column(l), column(r)) {
-        (Some(attnum), None) => Some(ColumnTest { attnum, op, value: r }),
-        (None, Some(attnum)) => Some(ColumnTest { attnum, op: flipped, value: l }),
+        (Some(attnum), None) => Some(ColumnTest { sorted, attnum, proc, op, value: r }),
+        (None, Some(attnum)) => Some(ColumnTest { sorted, attnum, proc, op: flipped, value: l }),
         _ => None,
+    }
+}
+
+/// The comparison an operator estimates as. The pattern operators (`text_pattern_ops`, `bpchar_pattern_ops`) compare
+/// byte by byte and have the estimators of `<` and the like.
+pub(crate) fn comparison_name(op: &str) -> &str {
+    match op {
+        "~<~" => "<",
+        "~<=~" => "<=",
+        "~>~" => ">",
+        "~>=~" => ">=",
+        other => other,
     }
 }
 
@@ -614,6 +817,7 @@ fn scalar(d: &Datum) -> Option<f64> {
         Datum::Oid(v) => f64::from(*v),
         Datum::Float4(v) => f64::from(*v),
         Datum::Float8(v) => *v,
+        Datum::Numeric(v) => pgarbor_types::numeric::funcs::to_f64(v).ok()?,
         Datum::Date(v) => f64::from(*v),
         Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as f64,
         _ => return None,

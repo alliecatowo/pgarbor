@@ -35,12 +35,15 @@ use std::cell::{Cell, RefCell};
 
 use pgarbor_branches::{BranchRef, POSTGRES_DATABASE_OID};
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::search_path::temp_namespace_oid;
 use pgarbor_catalog::{persist, CatalogSnapshot};
 use pgarbor_catalog::{Database as CatDatabase, Role as CatRole};
 use pgarbor_common::{BranchId, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::session::random_bytes;
 use pgarbor_core::{SessionHandle, SessionRequest, TxnKind, TxnOptions};
+use pgarbor_core::txn::DatabaseSource;
 use pgarbor_exec::context::{GucAccess, ParameterRights};
+use pgarbor_exec::ddl_objects::{pristine_database, TEMPLATE1_DATABASE};
 use pgarbor_types::text::encoding::name_of;
 
 use crate::database::Database;
@@ -65,9 +68,24 @@ pub(crate) fn bootstrap_branch(db: &Database, branch: &BranchRef) -> Result<bool
     Ok(created)
 }
 
+/// Give `branch` an empty `template1`, which another connection may be doing at the same time.
+fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
+    let engine = &db.inner.engine;
+    let handle = engine.attach_session(&SessionRequest { branch: branch.clone(), ..SessionRequest::embedded("") })?;
+    let mut txn = engine.begin(&handle, &TxnOptions { kind: TxnKind::Explicit, ..TxnOptions::default() })?;
+    txn.begin_statement()?;
+    let source = DatabaseSource::Fresh(pristine_database(TEMPLATE1_DATABASE)?);
+    let made = txn.create_database(TEMPLATE1_DATABASE, source).and_then(|()| txn.commit().map(|_| ()));
+    match made {
+        Err(e) if engine.branch_head(&engine.branches().get(branch)?.id, TEMPLATE1_DATABASE).is_err() => Err(e),
+        _ => Ok(()),
+    }
+}
+
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
     let mut session = attach(db, branch, opts, Login::Client)?;
+    crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
     session.run_login_triggers().map_err(fatal)?;
     Ok(session)
 }
@@ -84,6 +102,11 @@ pub(crate) fn connect_internal_as(db: &Database, branch: &BranchRef, opts: Sessi
     attach(db, branch, opts, Login::Oid(role))
 }
 
+/// The session of an autovacuum worker on a database of a branch.
+pub(crate) fn connect_autovacuum(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
+    attach(db, branch, opts, Login::Autovacuum)
+}
+
 /// Who [`attach`] connects as.
 enum Login {
     /// A client logging in as `opts.user`.
@@ -92,6 +115,8 @@ enum Login {
     Named(Oid),
     /// An internal session as the role with this OID.
     Oid(Oid),
+    /// An autovacuum worker, which runs as the bootstrap superuser.
+    Autovacuum,
 }
 
 fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Login) -> Result<Session> {
@@ -105,7 +130,12 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
     let (branch_id, snapshot) = read_catalog_of(db, branch, POSTGRES_DATABASE_OID)?;
 
     // 3: role.
-    if let Login::Oid(oid) = login {
+    let fixed = match login {
+        Login::Oid(oid) => Some(oid),
+        Login::Autovacuum => Some(pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER),
+        _ => None,
+    };
+    if let Some(oid) = fixed {
         let role = snapshot.role(oid);
         opts.user = role.ok_or_else(|| PgError::internal(format!("role {oid} is missing on branch \"{branch}\"")))?.name.clone();
     }
@@ -142,8 +172,14 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
             ))
         }
     };
-    // The compiled-in templates have no tree to connect to.
-    if database.oid != POSTGRES_DATABASE_OID && database.oid < pgarbor_common::FIRST_NORMAL_OID {
+    // Of the compiled-in templates only template1 takes connections: its tree is made by the first.
+    if database.oid == TEMPLATE1_DATABASE && !engine.is_read_only() && engine.branch_head(&branch_id, database.oid).is_err() {
+        create_template1(db, &BranchRef::id(branch_id)).map_err(fatal)?;
+    }
+    if database.oid != POSTGRES_DATABASE_OID
+        && database.oid < pgarbor_common::FIRST_NORMAL_OID
+        && engine.branch_head(&branch_id, database.oid).is_err()
+    {
         return Err(fatal_err(
             SqlState::FEATURE_NOT_SUPPORTED,
             format!("database \"{}\" is not supported: connecting to a built-in template database", database.name),
@@ -200,17 +236,42 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         server_port: opts.server_port,
         cancel_key_len: opts.cancel_key_len,
         internal,
+        autovacuum: matches!(login, Login::Autovacuum),
     };
-    let handle = engine.attach_session(&request).map_err(fatal)?;
+    // Numbers whose temporary objects a dead process left, when they cannot be dropped at once.
+    let mut avoid = Vec::new();
+    loop {
+        let handle = engine.attach_session_avoiding(&request, &avoid).map_err(fatal)?;
 
-    // 6: notification mailbox; undone if the rest of the connection setup fails.
-    let pid = handle.id().0;
-    db.inner.notify.register(pid, (branch_id, database.oid), None);
-    match build_session(db, handle, opts, &snapshot, &role, &database) {
-        Ok(session) => Ok(session),
-        Err(e) => {
-            db.inner.notify.unregister(pid);
-            Err(e)
+        if let (false, Some(autovacuum)) = (internal, &db.autovacuum) {
+            autovacuum.start(db);
+        }
+
+        // 6: notification mailbox; undone if the rest of the connection setup fails.
+        let pid = handle.id().0;
+        db.inner.notify.register(pid, (branch_id, database.oid), None);
+        let number = handle.shared().number;
+        let built = build_session(db, handle, opts.clone(), &snapshot, &role, &database).and_then(|mut session| {
+            // PG leaves them for the first temporary object; here the session would see them. It
+            // waits for a schema change only when no other number is free.
+            let removed = session.remove_temp_objects(avoid.contains(&number))?;
+            Ok((session, removed))
+        });
+        match built {
+            Ok((session, true)) => return Ok(session),
+            Ok((mut session, false)) => {
+                let catalog = session.committed_catalog().map_err(fatal)?;
+                let limit = i32::try_from(engine.options().max_sessions).unwrap_or(i32::MAX);
+                let left = |n: &i32| catalog.namespace(temp_namespace_oid(*n)).is_some();
+                avoid = (0..limit).filter(left).chain([number]).collect();
+                // Closing must not wait for the lock either: the objects are not this session's.
+                session.abandon();
+                db.inner.notify.unregister(pid);
+            }
+            Err(e) => {
+                db.inner.notify.unregister(pid);
+                return Err(e);
+            }
         }
     }
 }
@@ -225,8 +286,17 @@ fn build_session(
     database: &CatDatabase,
 ) -> Result<Session> {
     let guc = GucTable::new(role.superuser);
+    let prepared = db.inner.opts.max_prepared_transactions;
+    if prepared != 0 {
+        guc.set_connection_value("max_prepared_transactions", &prepared.to_string(), GucSource::ConfigurationFile).map_err(fatal)?;
+    }
     guc.set_parameter_rights(ParameterRights::of_role(snapshot, database.oid, role.oid).map_err(fatal)?);
     let collation = database.collation_version_warning().map_err(fatal)?;
+    let server_settings = db.inner.server.current();
+    guc.reload_file_settings(&[], &server_settings.entries).map_err(fatal)?;
+    for (name, value) in &db.inner.opts.settings {
+        guc.apply_command_line(name, value).map_err(fatal)?;
+    }
     let mut notices = apply_startup_gucs(&guc, &opts, snapshot, role, database).map_err(fatal)?;
     notices.splice(0..0, collation);
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
@@ -241,6 +311,7 @@ fn build_session(
         txn: None,
         block: BlockState::Idle,
         guc,
+        server_settings,
         env: None,
         record_shapes: Default::default(),
         reads_role_oids: false,
@@ -256,14 +327,14 @@ fn build_session(
         pipelining: false,
         closed: false,
         copy_channel: None,
+        row_sink: None,
+        rows_left: false,
         notice_sink: None,
         deferred: Default::default(),
         mid_statement_commit: false,
         notices_sent: 0,
         copied: false,
     };
-    // Temporary objects a dead process left under this backend id.
-    session.remove_temp_objects()?;
     Ok(session)
 }
 
@@ -316,6 +387,11 @@ fn apply_startup_gucs(
     guc.set_connection_value("server_encoding", encoding, GucSource::Override)?;
     if opts.converts_text {
         guc.set_connection_value("client_encoding", encoding, GucSource::Default)?;
+    }
+    // Server-start settings are the weakest of these (PG `PGC_S_ARGV`): what ALTER ROLE and ALTER
+    // DATABASE store overrides them, and RESET returns to whichever is left on top.
+    for (name, value) in &opts.command_line_gucs {
+        guc.apply_command_line(name, value)?;
     }
     let mut warnings = Vec::new();
     for (source, entries) in levels {

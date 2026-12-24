@@ -3,6 +3,7 @@
 //! The tree of joins as it was written becomes three lists: the range entries, the outer joins and semijoins with the
 //! members each needs on its sides, and the conditions with the members each needs to be evaluated. Any order of joins
 //! that respects these gives the same rows.
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -12,8 +13,10 @@ use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
 use super::classes::{Classes, Operators};
+use super::computed::Computed;
 use super::relids::{NullSets, Relids, ABOVE};
 use crate::context::PlannerState;
+use crate::join::sort_key;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::plan::JoinType;
 use crate::pushdown::{is_strict_for_rels, is_volatile};
@@ -40,8 +43,19 @@ impl Kind {
 pub(crate) enum Tree {
     Entry(u32),
     /// `id` is the member number of an outer join, 0 for one that makes no column NULL.
-    Join { kind: Kind, left: Box<Tree>, right: Box<Tree>, quals: Vec<BoundExpr>, id: u32 },
+    Join { kind: Kind, left: Box<Tree>, right: Box<Tree>, quals: Vec<BoundExpr>, id: u32, list: Option<(u32, usize)> },
     Where { input: Box<Tree>, quals: Vec<BoundExpr> },
+}
+
+impl Tree {
+    /// The FROM list whose comma is the join at the top.
+    fn from_list(&self) -> Option<u32> {
+        match self {
+            Tree::Entry(_) => None,
+            Tree::Where { input, .. } => input.from_list(),
+            Tree::Join { list, .. } => list.map(|(of, _)| of),
+        }
+    }
 }
 
 /// A range entry of the FROM clause.
@@ -63,6 +77,8 @@ pub(crate) struct Entry {
     pub rows: f64,
     /// Its plan, if it is not a table with a choice of ways to read it.
     pub node: Option<crate::plan::PlanNode>,
+    /// The other ways to read it, each in an order that this plan does not have.
+    pub others: Vec<std::rc::Rc<crate::paths::Path>>,
 }
 
 impl Entry {
@@ -82,6 +98,8 @@ pub(crate) struct Special {
     pub id: u32,
     /// What has to be joined on either side before.
     pub min_left: Relids,
+    /// The entries of the left side that the condition reads. `min_left` is the whole side where it reads none.
+    pub read_left: Relids,
     pub min_right: Relids,
     /// What the statement has on either side.
     pub left: Relids,
@@ -162,6 +180,15 @@ impl Clause {
         }
     }
 
+    /// `operand` under the collation that the condition compares it by, which an explicit `COLLATE` on the other side
+    /// may make another than its own.
+    pub fn compared(&self, operand: &BoundExpr) -> BoundExpr {
+        match &self.expr.kind {
+            ExprKind::Op(o) => sort_key(operand, o.op.collation),
+            _ => operand.clone(),
+        }
+    }
+
     pub fn is_or(&self) -> bool {
         matches!(&self.expr.kind, ExprKind::Bool(b) if b.op == BoolOp::Or)
     }
@@ -177,21 +204,6 @@ impl Clause {
             None
         }
     }
-}
-
-/// An expression of a sub-query that became part of this FROM clause, computed before an outer join can make it NULL
-/// (PG `PlaceHolderInfo`). It goes by the column of the range entry the sub-query had.
-#[derive(Clone, Debug)]
-pub(crate) struct Computed {
-    pub entry: u32,
-    pub attnum: i16,
-    pub expr: BoundExpr,
-    /// Members of the sub-query.
-    pub within: Relids,
-    /// Where it is computed.
-    pub at: Relids,
-    pub needed: Relids,
-    pub reads: Relids,
 }
 
 /// A node of the join tree with the members below it (PG `JoinTreeItem`).
@@ -241,12 +253,19 @@ pub(crate) struct Problem {
     pub base: Relids,
     pub outer: Relids,
     pub specials: Vec<Special>,
+    /// Outer joins below a condition that reads what they make NULL: no join that has them on its right side goes below
+    /// such a condition, which would then take rows that the join has to keep.
+    pub fixed: Relids,
     pub clauses: Vec<Clause>,
     /// Parts of the FROM clause whose rows are not made NULL by a join within: where a constant is the same for all.
     pub domains: Vec<Relids>,
     pub classes: Classes,
     pub ops: Operators,
     pub computed: Vec<Computed>,
+    /// The entries below each outer join, with its member number.
+    pub join_scopes: Vec<(Relids, u32)>,
+    /// How each entry reads at the last place looked at that can name it.
+    pub seen: Visible,
     /// Where each column is read.
     pub needed: HashMap<(u32, i16), Relids>,
     /// These columns, the first one named first.
@@ -258,7 +277,13 @@ pub(crate) struct Problem {
     /// right, and those of full joins.
     pub waiting: [Vec<(usize, Special)>; 3],
     pub limits: (usize, usize),
+    /// The share of each join condition once the entries have their rows, so that the search estimates it once (PG
+    /// `RestrictInfo.norm_selec` and `outer_selec`). `None` before that.
+    pub shares: Option<RefCell<HashMap<ShareKey, f64>>>,
 }
+
+/// A condition, and for a semijoin or antijoin the relations on its right and their rows.
+pub(crate) type ShareKey = (usize, Option<(Relids, u64)>);
 
 /// Columns of each entry as they are at some place: made NULL by which joins.
 pub(crate) type Visible = HashMap<u32, Relids>;
@@ -270,6 +295,11 @@ impl Problem {
 
     pub fn entry_mut(&mut self, id: u32) -> Option<&mut Entry> {
         self.entries.get_mut(id as usize).and_then(Option::as_mut)
+    }
+
+    /// Whether clause `id` holds a sub-select.
+    pub fn has_plan(&self, id: usize) -> bool {
+        self.clauses[id].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)))
     }
 
     pub fn computed(&self, entry: u32, attnum: i16) -> Option<&Computed> {
@@ -335,10 +365,27 @@ impl Problem {
         for q in quals {
             let mut columns = Vec::new();
             q.collect_columns(0, &mut columns);
+            let mut inside = false;
             for c in columns {
                 let entry = NullSets::entry(c.rt_index);
-                if self.computed(entry, c.attnum).is_none() && !out.has(entry) && is_strict_for_rels(q, &[c.rt_index])? {
-                    out = out.with(entry);
+                let computed = self.computed(entry, c.attnum);
+                inside |= computed.is_some();
+                // A value of a sub-query over one entry is NULL when the columns of that are.
+                let of = computed.map_or(Some(entry), |c| c.within.single());
+                if let Some(of) = of.filter(|of| !out.has(*of)) {
+                    if is_strict_for_rels(q, &[c.rt_index])? {
+                        out = out.with(of);
+                    }
+                }
+            }
+            if inside {
+                let q = self.spread(q, &|_| false)?;
+                let mut columns = Vec::new();
+                q.collect_columns(0, &mut columns);
+                for c in columns {
+                    if !out.has(c.rt_index) && is_strict_for_rels(&q, &[c.rt_index])? {
+                        out = out.with(c.rt_index);
+                    }
                 }
             }
         }
@@ -415,7 +462,7 @@ impl Problem {
                 items.push(Item { scope, inner, quals, ..blank });
                 Ok(groups)
             }
-            Tree::Join { kind, left, right, quals, id } => {
+            Tree::Join { kind, left, right, quals, id, list } => {
                 let new_domain = |p: &mut Problem| {
                     p.domains.push(Relids::EMPTY);
                     p.domains.len() - 1
@@ -425,6 +472,7 @@ impl Problem {
                     Kind::Full => new_domain(self),
                     _ => domain,
                 };
+                let extends_list = list.is_some_and(|(of, _)| left.from_list() == Some(of));
                 let mut groups = self.collect(*left, left_domain, items)?;
                 let l = items.len() - 1;
                 let right_domain = match kind {
@@ -467,6 +515,25 @@ impl Problem {
                 if kind == Kind::Full {
                     return Ok(vec![Group::Of(vec![Group::Of(groups), Group::Of(right_groups)])]);
                 }
+                if let Some((_, after)) = list {
+                    // PG `deconstruct_recurse` for a `FromExpr`: a part with several members is merged while the
+                    // list, with the items still to come, stays within `from_collapse_limit`.
+                    let mut all = Vec::new();
+                    let add = |all: &mut Vec<Group>, mut part: Vec<Group>, left_over: usize| {
+                        if part.len() <= 1 || all.len() + part.len() + left_over <= self.limits.0 {
+                            all.append(&mut part);
+                        } else {
+                            all.push(Group::Of(part));
+                        }
+                    };
+                    if extends_list {
+                        all = groups;
+                    } else {
+                        add(&mut all, groups, after + 1);
+                    }
+                    add(&mut all, right_groups, after);
+                    return Ok(all);
+                }
                 if groups.len() + right_groups.len() <= most {
                     groups.extend(right_groups);
                     return Ok(groups);
@@ -496,6 +563,12 @@ impl Problem {
                 join = join.map(|j| j.or(found.below_left).or(found.below_right));
             }
             special = Some(found);
+        }
+        if items[i].kind.is_none() {
+            let named = quals.iter().fold(Relids::EMPTY, |all, q| all.or(self.relids(q)));
+            for below in self.specials.iter().filter(|s| s.id != 0 && scope.has(s.id) && named.meets(s.right)) {
+                self.fixed = self.fixed.with(below.id);
+            }
         }
         for q in quals {
             let place = Place {
@@ -602,6 +675,7 @@ impl Problem {
             kind,
             id,
             min_left: left,
+            read_left: Relids::EMPTY,
             min_right: right,
             left,
             right,
@@ -622,6 +696,7 @@ impl Problem {
         let strict = self.not_all_null(quals)?;
         out.strict = strict.meets(left);
         let mut min_left = named.and(left);
+        out.read_left = min_left;
         let mut min_right = named.or(inner).and(right);
         let (mut below_left, mut below_right) = (Relids::EMPTY, Relids::EMPTY);
         let half = matches!(kind, Kind::Semi | Kind::Anti);
@@ -649,6 +724,7 @@ impl Problem {
             }
             if right.meets(other.right) {
                 let other_half = matches!(other.kind, Kind::Semi | Kind::Anti);
+                let stuck = stuck || self.fixed.has(other.id);
                 if named.meets(other.right) || !named.meets(other.min_left) || stuck || half || other_half || !other.strict {
                     min_right = min_right.or(whole);
                 } else if kind == Kind::Left && other.kind == Kind::Left {
@@ -718,7 +794,11 @@ impl Problem {
                 return Ok(None);
             }
             out.ops.push(op);
-            out.exprs.push(e.clone());
+            // Rows are made unique as the condition tells them apart.
+            // A comparison without a collation, or with conflicting ones, is left to fail where it runs.
+            let collated = st.ctx.env.collation_info(o.op.collation).is_some();
+            let agree = !collated || crate::join::collations_agree(st, e.collation, o.op.collation);
+            out.exprs.push(if agree { e.clone() } else { sort_key(e, o.op.collation) });
         }
         Ok((!out.exprs.is_empty()).then_some(out))
     }
@@ -758,7 +838,8 @@ impl Problem {
             clause.joins = !left.is_empty() && !right.is_empty() && !left.meets(right);
             (clause.left, clause.right) = (left, right);
             if let ExprKind::Op(o) = &clause.expr.kind {
-                let volatile = is_volatile(&clause.expr);
+                // PG `check_hashjoinable`: what a sub-plan runs is not looked into.
+                let volatile = clause.expr.is_volatile_around_sublinks();
                 if let Some(facts) = self.ops.facts(st, o.op.op).filter(|_| !volatile) {
                     clause.families = facts.families.clone();
                     clause.hashes = facts.hashes && clause.joins;
@@ -1009,10 +1090,12 @@ pub(crate) fn is_known(lp: &LogicalPlan, level: u32, seen: &mut Vec<u32>) -> boo
             // The right rows of a semijoin are gone above it.
             lp.level == level && is_known(&j.left, level, seen) && is_known(&j.right, level, seen)
         }
-        LogicalNode::Filter(f) => lp.level == level && is_known(&f.input, level, seen),
+        // A gate stays above the joins: the search plans what is below it.
+        LogicalNode::Filter(f) => lp.level == level && !f.quals.iter().all(crate::gating::is_gate) && is_known(&f.input, level, seen),
+        LogicalNode::Project(p) => crate::build::marked_scan(lp).is_some() && is_known(&p.input, level, seen),
         LogicalNode::Scan(scan) => {
             let rt = scan.rt_index;
-            let known = rt != 0 && !seen.contains(&rt) && !matches!(scan.source, ScanSource::OneRow);
+            let known = rt != 0 && !seen.contains(&rt);
             seen.push(rt);
             known && lp.level == level
         }

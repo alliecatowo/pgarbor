@@ -633,3 +633,123 @@ fn on_conflict_reads_the_ctid_of_the_conflicting_row() {
         ],
     );
 }
+
+/// Release note item 37 (the padding and quoting functions): the worst-case result of
+/// `lpad`/`repeat`/`translate` plus its header must be a valid allocation, `4 * len + 4` for a
+/// UTF-8 target. The 18.7 server says `54000 requested length too large` for each of these.
+#[test]
+fn padding_and_repeat_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(
+        &mut s,
+        &[
+            ("SELECT length(lpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(rpad('x', 268435455, 'yz'))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870912))", "54000 requested length too large"),
+            ("SELECT length(repeat('ab', 536870910))", "54000 requested length too large"),
+            ("SELECT length(translate(repeat('x', 268435455), 'x', 'y'))", "54000 requested length too large"),
+        ],
+    );
+}
+
+/// An argument default written as an uncast `ROW(...)` has a field for each attribute its type has now.
+#[test]
+fn a_row_argument_default_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE t AS (a int, b int); CREATE TYPE u AS (a int, b int); CREATE DOMAIN du AS u");
+    execute(&mut s, "CREATE FUNCTION f(x t DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE FUNCTION g(x du DEFAULT row(4,5)) RETURNS text LANGUAGE sql AS 'select x::text'");
+    execute(&mut s, "CREATE TABLE tu(k int, x u DEFAULT row(4,5))");
+    execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int; ALTER TYPE u DROP ATTRIBUTE a, ADD ATTRIBUTE c text");
+    check(
+        &mut s,
+        &[
+            ("SELECT f()", "(4,5,)"),
+            ("SELECT g()", "(5,)"),
+            ("SELECT pg_get_function_arguments('f'::regproc)", "x t DEFAULT ROW(4, 5, NULL)"),
+            ("SELECT pg_get_function_arguments('g'::regproc)", "x du DEFAULT ROW(5, NULL)"),
+            ("SELECT proargdefaults FROM pg_proc WHERE proname = 'f'", "ROW(4, 5, NULL)"),
+            ("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'tu'::regclass", "ROW(5, NULL)"),
+        ],
+    );
+}
+
+/// A range or shell type may be the first temporary object of a session, and the range type is refused to a
+/// security-restricted operation like any other temporary type.
+#[test]
+fn a_range_or_shell_type_creates_the_temporary_schema() {
+    let db = Database::in_memory().expect("create");
+    for create in [
+        "CREATE TYPE pg_temp.r AS RANGE (subtype = int4)",
+        "CREATE TYPE pg_temp.sh",
+        "CREATE TYPE public.r2 AS RANGE (subtype = int4, multirange_type_name = pg_temp.m2)",
+    ] {
+        check(&mut session(&db, "main"), &[(create, "")]);
+    }
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE FUNCTION mk() RETURNS int LANGUAGE plpgsql AS 'begin execute ''CREATE TYPE pg_temp.r5 AS RANGE (subtype = int4)''; return 1; end'");
+    execute(&mut s, "ALTER FUNCTION mk() OWNER TO u");
+    check(
+        &mut s,
+        &[("CREATE MATERIALIZED VIEW mv AS SELECT mk()", "42501 cannot create a type in a temporary schema within security-restricted operation")],
+    );
+}
+
+/// DROP OWNED revokes what the current user can revoke (PG runs REVOKE ALL for the role): a role does not
+/// take away what others granted to it.
+#[test]
+fn drop_owned_revokes_as_the_current_user() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE ROLE v; CREATE TABLE p(k int); CREATE SCHEMA sc");
+    execute(&mut s, "GRANT SELECT ON p TO u WITH GRANT OPTION; GRANT USAGE ON SCHEMA sc TO u");
+    execute(&mut s, "SET ROLE u; GRANT SELECT ON p TO v; DROP OWNED BY u; RESET ROLE");
+    let held = "SELECT has_table_privilege('u', 'p', 'select'), has_table_privilege('v', 'p', 'select'), has_schema_privilege('u', 'sc', 'usage')";
+    check(&mut s, &[(held, "t|t|t")]);
+    // The superuser acts as the owner, and what rested on the grant option goes too.
+    execute(&mut s, "DROP OWNED BY u");
+    check(&mut s, &[(held, "f|f|f")]);
+}
+
+/// The byte counts in the DETAIL are PostgreSQL's: a delimiter and its value are asked for in one piece
+/// with a terminator, and `string_agg` counts the delimiter of its first row.
+#[test]
+fn joined_strings_report_the_sizes_postgresql_reports() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for (sql, len, more) in [
+        ("SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))", 1073710738, 100002),
+        ("SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))", 1073710738, 100002),
+        ("SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)", 1073710737, 100000),
+    ] {
+        let error = s.simple_query(sql).expect_err(sql);
+        let detail = format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.");
+        assert_eq!(error.detail.as_deref(), Some(detail.as_str()), "{sql}");
+    }
+}
+
+/// `record[]` does not become an array of a composite type: only an `ARRAY[..]` cast to one is taken apart.
+#[test]
+fn anonymous_record_arrays_are_not_converted_to_composite_arrays() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE n AS (p int, q int); CREATE TABLE t(x n[])");
+    check(
+        &mut s,
+        &[
+            (
+                "CREATE FUNCTION a(x n[] DEFAULT array[row(1,2)]) RETURNS text LANGUAGE sql AS 'select 1'",
+                "42804 argument of DEFAULT must be type n[], not type record[]",
+            ),
+            (
+                "CREATE TABLE d(x n[] DEFAULT array[row(1,2)])",
+                "42804 column \"x\" is of type n[] but default expression is of type record[]",
+            ),
+            ("INSERT INTO t VALUES (array[row(1,2)])", "42804 column \"x\" is of type n[] but expression is of type record[]"),
+            ("SELECT ('{}'::record[])::n[]", "42846 cannot cast type record[] to n[]"),
+            ("SELECT ((array[row(1,2)])::n[])::text", "{\"(1,2)\"}"),
+        ],
+    );
+}

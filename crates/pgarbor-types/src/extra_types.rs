@@ -37,6 +37,9 @@ use crate::registry::{self, TypeInfo};
 use crate::tsearch::{TsQuery, TsVector};
 use pgarbor_common::{PgError, Result, SqlState};
 
+/// PG `MAXSTRPOS` (ts_type.h): the largest lexeme count a tsvector can hold.
+const MAX_STRPOS: i32 = (1 << 20) - 1;
+
 /// Lease ID used in every `unimplemented` error of this module.
 const LEASE: &str = "TYP-42";
 
@@ -195,7 +198,11 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "insufficient data left in message"))
         }
         "tsvectorrecv" => {
-            pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))?;
+            // PG tsvector_recv: the lexeme count must fit a WordEntry position (MAXSTRPOS); an elog, so XX000.
+            let count = i32::from_be_bytes(pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))?);
+            if !(0..=MAX_STRPOS).contains(&count) {
+                return Err(PgError::internal("invalid size of tsvector"));
+            }
             let vector = TsVector::recv(buf).ok_or_else(|| pg_io::invalid_binary(""))?;
             // No text form has one, so the value could not be read back.
             if vector.lexemes().iter().any(|l| l.word.is_empty()) {
@@ -203,13 +210,7 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
             }
             Ok(Datum::TsVector(Box::new(vector)))
         }
-        "tsqueryrecv" => {
-            // No nodes at all has no root operand, which PostgreSQL's operand search refuses.
-            if pg_io::fixed::<4>(buf.get(..4).unwrap_or(buf))? == [0; 4] {
-                return Err(PgError::internal("malformed tsquery: operand not found"));
-            }
-            TsQuery::recv(buf).map(|q| Datum::TsQuery(Box::new(q))).ok_or_else(|| pg_io::invalid_binary(""))
-        }
+        "tsqueryrecv" => TsQuery::recv(buf).map(|q| Datum::TsQuery(Box::new(q))),
         "point_recv" | "line_recv" | "lseg_recv" | "box_recv" | "path_recv" | "poly_recv" | "circle_recv" => {
             geometry::recv(ty, buf)
         }
@@ -595,6 +596,13 @@ fn bit_to_int(value: &Datum, width: u32, name: &str) -> Result<u64> {
 
 /// 0A000 for unsupported procs.
 pub(crate) fn unsupported(proc: &BuiltinProc) -> PgError {
+    // What pg_upgrade alone may call: a server is never in that mode (PG `CHECK_IS_BINARY_UPGRADE`).
+    if proc.name.starts_with("binary_upgrade_") {
+        return PgError::new(
+            SqlState::CANT_CHANGE_RUNTIME_PARAM,
+            "function can only be called when server is in binary upgrade mode",
+        );
+    }
     PgError::unimplemented(LEASE, format!("function {}", proc.name))
 }
 
@@ -1071,6 +1079,15 @@ mod tests {
         f(&ctx)
     }
 
+    #[test]
+    fn tsvector_recv_refuses_a_negative_lexeme_count_as_an_internal_error() {
+        // PG tsvector_recv: `invalid size of tsvector` is an elog, so SQLSTATE XX000.
+        let neg = (-1i32).to_be_bytes();
+        let e = with_ctx(|ctx| err_of(recv(ctx, TypeId::of(3614), &neg)));
+        assert_eq!(e.sqlstate.code(), "XX000");
+        assert_eq!(e.message, "invalid size of tsvector");
+    }
+
     fn err_of<T: std::fmt::Debug>(r: Result<T>) -> PgError {
         match r {
             Ok(v) => panic!("expected an error, got {v:?}"),
@@ -1093,7 +1110,7 @@ mod tests {
                     assert_eq!(pg_io::send(ctx, ty, &datum).unwrap(), packed);
                     assert_eq!(pg_io::recv(ctx, ty, &packed).unwrap(), datum);
 
-                    let row = vec![Datum::Null, Datum::Record(vec![datum])];
+                    let row = vec![Datum::Null, Datum::record(vec![datum])];
                     let tuple = crate::tuple::encode_row(&row).unwrap();
                     assert_eq!(tuple[0], 2);
                     assert_eq!(crate::tuple::decode_row(&tuple).unwrap(), row);

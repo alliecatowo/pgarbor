@@ -105,6 +105,22 @@ impl BranchManager {
         }
     }
 
+    /// The `ALTER SYSTEM` settings of the file.
+    pub fn auto_conf(&self) -> Result<Vec<(String, String)>> {
+        let snap = self.snapshot();
+        directory::auto_conf(&snap.directory())
+    }
+
+    /// Change the `ALTER SYSTEM` settings in one commit.
+    pub fn alter_auto_conf(&self, change: impl FnOnce(&mut Vec<(String, String)>)) -> Result<()> {
+        self.write(|dir, _| {
+            let mut settings = directory::auto_conf(dir)?;
+            change(&mut settings);
+            directory::store_auto_conf(dir, &settings)
+        })
+        .map(|_| ())
+    }
+
     pub fn create(&self, name: &str, source: &CreateSource, opts: &CreateOptions) -> Result<BranchRecord> {
         self.write(|dir, ctx| ops::create(dir, ctx, name, source, opts)).map(|(r, _)| r)
     }

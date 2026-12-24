@@ -22,19 +22,24 @@
 //! ```
 
 mod announce;
+mod speculative;
 pub mod alloc;
 pub mod commit;
 pub mod diag;
 pub mod engine;
 pub mod error;
 pub mod later;
+mod page_space;
 pub mod locks;
 pub mod options;
 pub mod overlay;
+pub mod pending_list;
+pub mod twophase;
 pub mod rowmarks;
 pub mod savepoint;
 pub mod sequence;
 pub mod session;
+mod session_numbers;
 pub mod shared_keys;
 pub mod ssi;
 pub mod txn;
@@ -42,17 +47,18 @@ pub mod txn_kv;
 pub mod types;
 pub mod versions;
 mod aborted;
+mod autovacuum;
 pub mod attempt;
 mod exported;
-mod free_slots;
 
 pub use alloc::IdAllocator;
-pub use pgarbor_storage::FEATURE_LONG_VALUES;
+pub use pgarbor_storage::{FEATURE_BUILTIN_FAMILY_MEMBERS, FEATURE_COMPOSITE_VERSIONS, FEATURE_LONG_VALUES, FEATURE_PAGE_ROOM};
 pub use diag::{ActivityRow, LockRow};
 pub use engine::{BranchAdminOptions, BranchHead, Engine};
 pub use locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockManager, LockMode, LockTag, UnlockResult};
 pub use options::{EngineOptions, SessionRequest};
 pub use overlay::Overlay;
+pub use pending_list::PendingList;
 pub use rowmarks::{Replaced, RowMark, RowMarks, StorageKey};
 pub use savepoint::Savepoint;
 pub use sequence::{SequenceParams, SequenceState, SequenceStore};

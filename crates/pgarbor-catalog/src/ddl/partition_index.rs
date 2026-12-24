@@ -115,12 +115,18 @@ impl<'a> CatalogTxn<'a> {
     /// After `index` was created on a table: if that table is partitioned, validate the index and
     /// create its counterpart on every existing partition.
     pub(crate) fn propagate_index(&mut self, index: Oid) -> Result<()> {
-        self.propagate_index_to_partitions(index, true)
+        self.propagate_index_to_partitions(index, true, false)
+    }
+
+    /// `propagate_index` for CREATE INDEX: PG `DefineIndex` names the table it was run on when a foreign
+    /// partition is below it, not the table that holds the foreign partition.
+    pub(crate) fn propagate_created_index(&mut self, index: Oid) -> Result<()> {
+        self.propagate_index_to_partitions(index, true, true)
     }
 
     /// `check_rights`: a partition that gets a new index needs CREATE on its schema (PG `DefineIndex`
     /// recursion). ATTACH and CREATE TABLE .. PARTITION OF skip that check (PG `AttachPartitionEnsureIndexes`).
-    fn propagate_index_to_partitions(&mut self, index: Oid, check_rights: bool) -> Result<()> {
+    fn propagate_index_to_partitions(&mut self, index: Oid, check_rights: bool, name_top: bool) -> Result<()> {
         let snap = self.snapshot()?;
         let Some(idx) = snap.index(index) else { return Err(errors::cache_lookup_failed("index", index)) };
         let table = idx.table;
@@ -129,6 +135,27 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         self.check_partitioned_unique(rel, idx)?;
+        // PG `DefineIndex`: a foreign table gets no index, so a unique or primary key index cannot
+        // be made on a tree that holds one (any level below the table).
+        if idx.unique || idx.primary {
+            // PG reports the table that directly holds the foreign partition (recursion names it).
+            let holder = if name_top {
+                has_foreign_partition(&snap, table)?.then_some(table)
+            } else {
+                partition::all_partitions_of(&snap, table)?.iter().find_map(|(c, _)| {
+                    let r = snap.relation(*c).filter(|r| r.kind == RelKind::ForeignTable)?;
+                    r.partition_of.as_ref().map(|(p, _)| *p).or(Some(table))
+                })
+            };
+            if let Some(holder) = holder {
+                let name = snap.relation(holder).map_or_else(|| rel.name.clone(), |h| h.name.clone());
+                return Err(PgError::new(
+                    SqlState::WRONG_OBJECT_TYPE,
+                    format!("cannot create unique index on partitioned table \"{name}\""),
+                )
+                .with_detail(format!("Table \"{name}\" contains partitions that are foreign tables.")));
+            }
+        }
         let mut valid = true;
         for (child, _) in partition::partitions_of(&snap, table)? {
             let attached = snap.indexes_of(child).iter().find(|i| i.parent == index).map(|i| i.valid);
@@ -191,6 +218,11 @@ impl<'a> CatalogTxn<'a> {
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        // PG `DefineIndex` and `AttachPartitionEnsureIndexes` pass over a foreign partition: it gets no index.
+        // A tree with a unique index refuses one before this.
+        if crel.kind == RelKind::ForeignTable {
+            return Ok(true);
+        }
         let pcon = pidx.constraint.and_then(|c| self.data().constraints.get(&c).cloned());
 
         let attnum_of = |attnum: i16| attnum_by_name(prel, &crel, attnum);
@@ -289,7 +321,7 @@ impl<'a> CatalogTxn<'a> {
             self.record_created(ObjectAddress::constraint(oid));
         }
         if crel.kind == RelKind::PartitionedTable {
-            self.propagate_index_to_partitions(index, check_rights)?;
+            self.propagate_index_to_partitions(index, check_rights, false)?;
             return Ok(self.data().indexes.get(&index).is_some_and(|i| i.valid));
         }
         if !new_table {
@@ -439,4 +471,14 @@ fn index_on_partition(pidx: &Index, prel: &Relation, crel: &Relation) -> Result<
         *p = remap(p);
     }
     Ok(wanted)
+}
+
+/// Whether a foreign table is a partition of `table` or of a partition below it, at any depth.
+fn has_foreign_partition(snap: &crate::snapshot::CatalogSnapshot, table: Oid) -> Result<bool> {
+    for (child, _) in partition::all_partitions_of(snap, table)? {
+        if snap.relation(child).is_some_and(|r| r.kind == RelKind::ForeignTable) || has_foreign_partition(snap, child)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }

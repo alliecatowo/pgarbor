@@ -95,8 +95,10 @@ pub fn bind_insert(b: &mut Binder, ins: &Insert) -> Result<BoundStatement> {
         } else if b.plain_view != Some(bound.target.oid)
             && bound.on_conflict.as_ref().is_some_and(|c| matches!(c.arbiter.spec, ArbiterSpec::Inferred { .. }))
         {
-            // The view stays the target, and a view has no index to arbitrate with.
-            return Err(on_conflict::no_arbiter_error());
+            // The view stays the target, and a view has no index to arbitrate with. PG's rewriter refuses
+            // ON CONFLICT under the view's own rules before the planner looks for an arbiter.
+            let refused = env.snapshot().relation(bound.target.oid).is_some_and(|r| super::rule_rewrite::rules_refuse_on_conflict(r, env.replica_role()));
+            return Err(if refused { super::rule_rewrite::on_conflict_over_rules() } else { on_conflict::no_arbiter_error() });
         }
     }
     target_table::require_reads(&mut bound.target, bound.range_table.first());
@@ -523,7 +525,7 @@ fn evaluate_then_fold(
 
 /// One source cell of an entry. A whole column takes the usual identity and generated rules; a part
 /// of a column cannot be DEFAULT (PG `transformAssignedExpr`).
-fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, overriding: Option<Overriding>) -> Result<BoundExpr> {
+pub(super) fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, overriding: Option<Overriding>) -> Result<BoundExpr> {
     if entry.path.is_empty() {
         return bind_value_cell(target, entry.attnum, cell, overriding);
     }
@@ -539,7 +541,7 @@ fn bind_entry_cell(target: &TargetTable, entry: &InsertCol, cell: BoundExpr, ove
 
 /// The cells of one row, one per distinct target column: the indirected entries of a column fold into
 /// one value; a whole column keeps its cell.
-fn fold_cells(
+pub(super) fn fold_cells(
     b: &mut Binder,
     target: &TargetTable,
     used: &[InsertCol],
@@ -653,7 +655,7 @@ fn coercing_projection(
 ) -> Result<BoundQuery> {
     let mut range_columns: Vec<RangeColumn> = Vec::with_capacity(inner.output.len());
     for o in &inner.output {
-        range_columns.push(RangeColumn { name: o.name.clone(), ty: o.ty, dropped: false });
+        range_columns.push(RangeColumn { name: o.name.clone(), ty: o.ty, dropped: false, mark: Default::default() });
     }
     let mut target_list: Vec<TargetEntry> = Vec::with_capacity(attnums.len());
     let mut output: Vec<OutputColumn> = Vec::with_capacity(attnums.len());
@@ -689,6 +691,7 @@ fn coercing_projection(
         columns: range_columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     let sel = BoundSelect {

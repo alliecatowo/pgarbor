@@ -27,6 +27,8 @@ use super::entries::{bounded, json_key, json_path_item, json_scalar};
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Need {
     Item(Vec<u8>),
+    /// An item that starts with these bytes (a `tsquery` prefix operand).
+    Prefix(Vec<u8>),
     All(Vec<Need>),
     Any(Vec<Need>),
 }

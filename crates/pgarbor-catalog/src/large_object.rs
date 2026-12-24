@@ -18,6 +18,7 @@ use std::ops::Bound;
 use pgarbor_common::{KvRead, KvWrite, Oid, PgError, Result, SpaceId, SqlState};
 
 use crate::ddl::schema::check_can_set_role;
+use crate::ddl::spec::GrantTarget;
 use crate::acl::RoleGraph;
 use crate::model::common::DescriptionKey;
 use crate::txn::CatalogTxn;
@@ -222,34 +223,14 @@ impl CatalogTxn<'_> {
     /// `DROP OWNED BY`: the grants to `roles` on other roles' large objects go away, and with them
     /// the grants made through a grant option they held (PG `RemoveRoleFromObjectACL` cascades).
     pub(crate) fn revoke_large_object_grants(&mut self, roles: &[Oid]) -> Result<()> {
-        for oid in self.large_objects_granting(roles)? {
-            let owner = self.require_large_object(oid)?.owner;
-            let name = format!("large object {oid}");
-            let snapshot = self.snapshot()?;
-            let mut acl = get_acl(&*self.store, oid)?;
-            let items: Vec<AclItem> = acl.iter().flatten().filter(|i| roles.contains(&i.grantee)).copied().collect();
-            for item in items {
-                // The cascade from an earlier entry may have taken this one (two dropped roles).
-                if !acl.iter().flatten().any(|a| a.grantee == item.grantee && a.grantor == item.grantor) {
-                    continue;
+        for &role in roles {
+            for oid in self.large_objects_granting(&[role])? {
+                let acl = get_acl(&*self.store, oid)?;
+                // As for other objects, only what is granted to the role is revoked.
+                if acl.iter().flatten().any(|i| i.grantee == role) {
+                    self.revoke_all(GrantTarget::LargeObject(oid), role)?;
                 }
-                acl = acl::revoke_privileges(&acl::AclRequest {
-                    snapshot: &snapshot,
-                    kind: AclObject::LargeObject,
-                    object_name: &name,
-                    owner,
-                    current: acl.as_ref(),
-                    caller: item.grantor,
-                    grantor: item.grantor,
-                    privileges: item.privileges,
-                    all: true,
-                    grantees: std::slice::from_ref(&item.grantee),
-                    grant_option: false,
-                    cascade: true,
-                })?
-                .acl;
             }
-            put_acl(&mut *self.store, oid, acl.as_ref())?;
         }
         Ok(())
     }

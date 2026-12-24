@@ -216,3 +216,19 @@ fn a_caught_error_keeps_the_calling_statements_foreign_key_checks() {
     assert_eq!(code(&mut s, "UPDATE c SET pid = CASE id WHEN 1 THEN 99 ELSE 1 END").0, "23503");
     assert_eq!(count(&mut s, "SELECT count(*) FROM c WHERE pid = 1"), 2);
 }
+
+#[test]
+fn a_key_that_only_compares_equal_still_cascades() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE pk(k numeric primary key); CREATE TABLE f(k numeric REFERENCES pk ON UPDATE CASCADE);
+         CREATE TABLE ip(k interval primary key); CREATE TABLE i(k interval REFERENCES ip ON UPDATE CASCADE);
+         INSERT INTO pk VALUES (1.0); INSERT INTO f VALUES (1.0);
+         INSERT INTO ip VALUES ('1 day'); INSERT INTO i VALUES ('1 day');
+         UPDATE pk SET k = 1.00; UPDATE ip SET k = '24 hours'",
+    )
+    .expect("setup");
+    let seen = format!("{:?}", s.simple_query("SELECT (SELECT k::text FROM f), (SELECT k::text FROM i)").expect("read"));
+    assert!(seen.contains("\"1.00\"") && seen.contains("\"24:00:00\""), "{seen}");
+}

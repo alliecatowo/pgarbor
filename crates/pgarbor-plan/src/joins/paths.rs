@@ -77,6 +77,8 @@ pub(crate) struct Joined {
 pub(crate) enum What {
     Table(Scanned),
     Plan(Box<PlanNode>),
+    /// A sub-select or a tree of tables, read in another way than the cheapest one.
+    Upper(Rc<crate::paths::Path>),
     /// There are no rows.
     Nothing,
     Kept(Rc<Path>),
@@ -139,6 +141,8 @@ pub(crate) struct Rel {
     pub class_joins: bool,
     pub reads: Relids,
     pub reads_directly: Relids,
+    /// What it costs to compute for one row what the rows of the inputs do not have.
+    pub computes: f64,
     /// A way that is quicker with its first row is kept; and also if it depends on outer rows.
     pub first_rows: bool,
     pub first_rows_by_needs: bool,
@@ -195,6 +199,7 @@ impl Rel {
             class_joins: false,
             reads: Relids::EMPTY,
             reads_directly: Relids::EMPTY,
+            computes: 0.0,
             first_rows: false,
             first_rows_by_needs: false,
         }
@@ -225,7 +230,9 @@ impl Rel {
     }
 
     /// Keep `new` if no way is better in every respect, and drop those it beats (PG `add_path`).
-    pub fn add(&mut self, new: Path) {
+    pub fn add(&mut self, mut new: Path) {
+        new.cost.total += self.computes * new.rows;
+        new.again.total += self.computes * new.rows;
         let keys = |p: &Path| if p.needs.is_empty() { p.keys.clone() } else { Vec::new() };
         let new_keys = keys(&new);
         let (mut at, mut i) = (0, 0);
@@ -359,9 +366,11 @@ impl Problem {
         if families.is_empty() {
             return Ok(None);
         }
-        let class = match self.find_class(&spec.expr, ty, &families, spec.collation) {
+        // The expression says what the executor sorts by.
+        let collation = super::make::collation_of(&spec.expr);
+        let class = match self.find_class(&spec.expr, ty, &families, collation) {
             Some(class) => class,
-            None if create => self.class_of(&spec.expr, ty, &families, spec.collation),
+            None if create => self.class_of(&spec.expr, ty, &families, collation),
             None => return Ok(None),
         };
         Ok(Some(Key { class, family, descending: spec.descending, nulls_first: spec.nulls_first }))

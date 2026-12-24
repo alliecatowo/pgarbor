@@ -224,19 +224,21 @@ EXTERNAL = [
     r'^pg_sleep$', r'^pg_notify$', r'^pg_advisory', r'^pg_try_advisory', r'^pg_cancel_backend$',
     r'^pg_terminate_backend$', r'^pg_is_in_recovery$', r'^pg_trigger_depth$', r'^pg_listening_channels$', r'^pg_notification_queue_usage$',
     r'^pg_sequence_last_value$', r'^pg_sequence_parameters$', r'^pg_cursor$', r'^pg_prepared_statement$',
-    r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$', r'^pg_relation_filepath$',
+    r'^pg_stat_get_(xact_)?blocks_(fetched|hit)$', r'^pg_lock_status$', r'^pg_stat_get_activity$', r'^pg_tablespace_location$', r'^pg_relation_filenode$', r'^pg_relation_filepath$',
     r'^pg_relation_is_updatable$', r'^pg_relation_is_publishable$', r'^pg_column_is_updatable$',r'^pg_partition_', r'^pg_describe_object$',
     r'^pg_identify_object', r'^pg_collation_actual_version$', r'^pg_database_collation_actual_version$', r'^pg_index_column_has_property$',
-    r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_get_keywords$', r'^pg_timezone_',
+    r'^pg_index_has_property$', r'^pg_indexam_has_property$', r'^pg_indexam_progress_phasename$', r'^pg_get_keywords$', r'^pg_timezone_',
     r'^pg_available_extension', r'^pg_options_to_table$', r'^pg_get_expr', r'^to_reg(class|proc|procedure|oper|operator|namespace|role|collation)$',
     r'^text_regclass$', r'^pg_jit_available$', r'^pg_export_snapshot$', r'^txid_', r'^pg_last_committed_xact$',
     r'^pg_blocking_pids$', r'^pg_safe_snapshot_blocking_pids$', r'^pg_isolation_test_session_is_blocked$', r'^pg_input_is_valid$', r'^pg_input_error_info$',
-    r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$', r'^pg_numa_available$',
+    r'^pg_stat_(get_numscans|get_lastscan|get_tuples_returned|get_tuples_fetched|get_tuples_inserted|get_tuples_updated|get_tuples_deleted|get_tuples_hot_updated|get_tuples_newpage_updated|get_live_tuples|get_dead_tuples|get_mod_since_analyze|get_ins_since_vacuum|get_last_vacuum_time|get_last_autovacuum_time|get_last_analyze_time|get_last_autoanalyze_time|get_vacuum_count|get_autovacuum_count|get_analyze_count|get_autoanalyze_count|get_total_vacuum_time|get_total_autovacuum_time|get_total_analyze_time|get_total_autoanalyze_time|get_xact_numscans|get_xact_tuples_returned|get_xact_tuples_fetched|get_xact_tuples_inserted|get_xact_tuples_updated|get_xact_tuples_deleted|get_xact_tuples_hot_updated|get_xact_tuples_newpage_updated|get_function_calls|get_function_total_time|get_function_self_time|get_xact_function_calls|get_xact_function_total_time|get_xact_function_self_time|get_backend_pid|get_backend_idset|force_next_flush|clear_snapshot|get_snapshot_timestamp|have_stats|reset|reset_single_table_counters|reset_single_function_counters|reset_shared|reset_slru|reset_backend_stats|get_io|get_backend_io|get_wal|get_backend_wal|get_slru|get_archiver|get_checkpointer_num_timed|get_checkpointer_num_requested|get_checkpointer_num_performed|get_checkpointer_restartpoints_timed|get_checkpointer_restartpoints_requested|get_checkpointer_restartpoints_performed|get_checkpointer_buffers_written|get_checkpointer_slru_written|get_checkpointer_write_time|get_checkpointer_sync_time|get_checkpointer_stat_reset_time|get_bgwriter_buf_written_clean|get_bgwriter_maxwritten_clean|get_bgwriter_stat_reset_time|get_buf_alloc|get_db_xact_commit|get_db_xact_rollback|get_db_blocks_fetched|get_db_blocks_hit|get_db_tuples_returned|get_db_tuples_fetched|get_db_tuples_inserted|get_db_tuples_updated|get_db_tuples_deleted|get_db_conflict_tablespace|get_db_conflict_lock|get_db_conflict_snapshot|get_db_conflict_bufferpin|get_db_conflict_startup_deadlock|get_db_conflict_logicalslot|get_db_conflict_all|get_db_deadlocks|get_db_temp_files|get_db_temp_bytes|get_db_checksum_failures|get_db_checksum_last_failure|get_db_blk_read_time|get_db_blk_write_time|get_db_session_time|get_db_active_time|get_db_idle_in_transaction_time|get_db_sessions|get_db_sessions_abandoned|get_db_sessions_fatal|get_db_sessions_killed|get_db_parallel_workers_to_launch|get_db_parallel_workers_launched|get_db_stat_reset_time)$',
+    r'^currtid2$', r'^pg_stat_reset_subscription_stats$', r'^pg_reload_conf$', r'^pg_filenode_relation$', r'^amvalidate$', r'^pg_numa_available$',
 ]
 # External functions whose argument or result types (aclitem, txid_snapshot, pg_snapshot) `GEO` leaves to
 # crate::extra_types: the catalog resolves the roles, the executor knows the running transactions.
 EXTERNAL_NAMES = {'aclexplode', 'makeaclitem', 'acldefault', 'aclcontains', 'aclitemeq', 'hash_aclitem', 'aclinsert',
-                  'aclremove', 'hash_aclitem_extended', 'txid_current_snapshot', 'pg_current_snapshot'}
+                  'aclremove', 'hash_aclitem_extended', 'txid_current_snapshot', 'pg_current_snapshot',
+                  'currtid2'}
 # Catalog-backed text-search functions (their regconfig/regdictionary arguments are lookups).
 TEXT_SEARCH_NAMES = {'ts_lexize', 'ts_parse', 'ts_token_type', 'ts_debug', 'get_current_ts_config'}
 
@@ -443,6 +445,29 @@ for a in sorted(aggs, key=lambda r: int(r['aggfnoid'])):
                  rs_str(a['aggtransfn']), rs_str(a['aggfinalfn']), a['aggtranstype'], init, agg_module[a['aggfnoid']]))
 L.append("];\n")
 with open(os.path.join(OUT, 'catalog_data', 'aggregates.rs'), 'w') as f:
+    f.write('\n'.join(L))
+
+# ---------------------------------------------------------------------------------------------
+# estimators.rs
+# ---------------------------------------------------------------------------------------------
+sel = rd(os.path.join(CRATE, 'gen', 'pg_operator_selectivity.csv'))
+sorts = rd(os.path.join(CRATE, 'gen', 'pg_aggregate_sortop.csv'))
+L = [HEADER, "//! `pg_operator.oprrest` / `oprjoin` and `pg_aggregate.aggsortop` of the built-in rows that have one.",
+     "", "use pgarbor_common::Oid;", "", "/// `(oid, oprrest, oprjoin)`, sorted by OID.",
+     "static SELECTIVITY: &[(Oid, Oid, Oid)] = &["]
+L += ["    (%s, %s, %s)," % (r['oid'], r['rest'], r['join']) for r in sel]
+L += ["];", "", "/// `(aggfnoid, aggsortop)`, sorted by aggfnoid.", "static SORT_OPERATORS: &[(Oid, Oid)] = &["]
+L += ["    (%s, %s)," % (r['aggfnoid'], r['aggsortop']) for r in sorts]
+L += ["];", "",
+      "/// The restriction and join estimators of a built-in operator, 0 for none.",
+      "pub fn operator_selectivity(oid: Oid) -> (Oid, Oid) {",
+      "    SELECTIVITY.binary_search_by_key(&oid, |r| r.0).map_or((0, 0), |i| (SELECTIVITY[i].1, SELECTIVITY[i].2))",
+      "}", "",
+      "/// The sort operator of a built-in `min`-like aggregate, 0 for the others.",
+      "pub fn aggregate_sort_operator(oid: Oid) -> Oid {",
+      "    SORT_OPERATORS.binary_search_by_key(&oid, |r| r.0).map_or(0, |i| SORT_OPERATORS[i].1)",
+      "}", ""]
+with open(os.path.join(OUT, 'catalog_data', 'estimators.rs'), 'w') as f:
     f.write('\n'.join(L))
 
 if '-v' in sys.argv:

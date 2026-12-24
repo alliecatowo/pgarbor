@@ -57,8 +57,8 @@ use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use crate::tablesample::Sampler;
-use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{BitmapIndexScan, IndexBounds, IndexScan, KeyEq, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TidSearch, TidTest, TransitionScan, ValuesScan, VirtualScan};
+use pgarbor_plan::explain_fmt::{NodeActual, ScanCounters};
+use pgarbor_plan::plan::{BitmapIndexScan, IndexBounds, IndexScan, KeyEq, NodeKind, PlanNode, RangeEnd, ResultNode, ScanDirection, SeqScan, TableRef, TidSearch, TidTest, TransitionScan, ValuesScan, VirtualScan};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::CastContext;
 use pgarbor_types::compare::cmp_datums;
@@ -110,6 +110,10 @@ pub(crate) fn needed_mask(needed: &[bool]) -> Option<Vec<bool>> {
 /// Take the scan lock on the table (module docs), waiting for DDL only: `AccessShare`, or the lock the statement
 /// already has on it as a target. PG's planner opens every index of the table in the same mode.
 pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str) -> Result<()> {
+    // PG refuses when the rows are read, which a plain EXPLAIN never does.
+    if !ex.cx.se.options.explain_only {
+        crate::temp::check_not_other_temp(&ex.cx.se.env, relid, "access")?;
+    }
     let mut stale = false;
     let mode = match ex.target_lock(relid) {
         Some(mode) => {
@@ -125,7 +129,7 @@ pub(crate) fn lock_scan_relation(ex: &mut Executor, relid: Oid, table_name: &str
         stale |= ex.txn().lock_more(index.oid, mode)?;
     }
     // Read again what the holder committed.
-    if stale { Err(error::catalog_retry()) } else { Ok(()) }
+    if stale && !ex.txn().output_left() { Err(error::catalog_retry()) } else { Ok(()) }
 }
 
 /// The lock of a scan of a catalog or a sequence.
@@ -342,6 +346,8 @@ struct SeqScanSource {
     counter: u32,
     /// Rows rejected by `filter` (EXPLAIN ANALYZE `Rows Removed by Filter`).
     removed: u64,
+    /// Where the rows read are counted for the cumulative statistics.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// The row ids read so far, when the scan also goes backwards.
     trail: Option<Trail<u64>>,
 }
@@ -409,6 +415,8 @@ impl RowSource for SeqScanSource {
         if !self.locked {
             lock_scan_relation(ex, self.relid, &self.table_name)?;
             self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
+            crate::stat_counts::add(&self.reads, |c| &c.scans);
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
@@ -434,6 +442,7 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
+            let pages = crate::stat_counts::mark_pages();
             let item = match &mut self.found {
                 Some(found) => match found.pop_front() {
                     Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
@@ -444,6 +453,7 @@ impl RowSource for SeqScanSource {
                 },
                 None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
             };
+            pages.count(&self.reads, Some(&self.td));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
@@ -453,10 +463,11 @@ impl RowSource for SeqScanSource {
                 }
             };
             if let Some(sample) = &mut self.sample {
-                if !sample.keep(&row)? {
+                if !sample.keep(version.slot)? {
                     continue;
                 }
             }
+            crate::stat_counts::add(&self.reads, |c| &c.returned);
             if let Some(trail) = &mut self.trail {
                 trail.add(rowid);
             }
@@ -515,7 +526,7 @@ fn ctid_range(ex: &mut Executor, search: &TidSearch) -> Result<Option<(u64, u64)
 }
 
 /// Row ids of the rows with a ctid that `wanted` accepts, in the order of their ctids. Reads the whole table.
-fn rows_by_slot(ex: &mut Executor, td: &TableDesc, wanted: &dyn Fn(u64) -> bool) -> Result<BTreeMap<u64, u64>> {
+pub(crate) fn rows_by_slot(ex: &mut Executor, td: &TableDesc, wanted: &dyn Fn(u64) -> bool) -> Result<BTreeMap<u64, u64>> {
     let mut at = BTreeMap::new();
     let mut cursor = HeapCursor::for_query(td.oid);
     let none = vec![false; td.ncols()];
@@ -563,20 +574,15 @@ fn rows_with_ctid(ex: &mut Executor, td: &TableDesc, search: &TidSearch) -> Resu
     Ok(rowids)
 }
 
-pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let sample = match &n.sample {
-        Some(spec) => {
-            let env = &b.cx.se.env;
-            let options = env.snapshot().relation(n.table.oid).map(|r| r.options.clone()).unwrap_or_default();
-            Some(Sampler::new(spec, &td, env, &options)?)
-        }
+        Some(spec) => Some(Sampler::new(spec)),
         None => None,
     };
-    // Tuple sizes need every column.
-    let needed = if sample.is_some() { None } else { needed_mask(&n.needed) };
+    let needed = needed_mask(&n.needed);
     Ok(Box::new(SeqScanSource {
         relid: n.table.oid,
         table_name: n.table.name.clone(),
@@ -590,11 +596,18 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         system: n.system.clone(),
         needed,
         sample,
-        cursor: HeapCursor::for_query(n.table.oid),
+        cursor: {
+            let mut cursor = HeapCursor::for_query(n.table.oid);
+            if let Some(share) = b.participant.as_ref().and_then(|p| p.share(node)) {
+                cursor.share(share);
+            }
+            cursor
+        },
         locked: false,
         done: false,
         counter: 0,
         removed: 0,
+        reads: None,
         trail: None,
     }))
 }
@@ -604,6 +617,10 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
 // ---------------------------------------------------------------------------------------------
 
 struct IndexScanSource {
+    /// Where the index entries read and the rows fetched through them are counted.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
+    /// Where the pages of the table are counted, apart from those of the index.
+    table_reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// The entries read so far, when the scan also goes backwards.
     trail: Option<Trail<Entry>>,
     /// Row id of the row returned last.
@@ -648,6 +665,8 @@ struct IndexScanSource {
     removed: u64,
     /// Key intervals searched, over all passes (EXPLAIN ANALYZE `Index Searches`).
     searches: u64,
+    /// In a participant of a parallel plan: which entries are its own.
+    claim: Option<crate::node_gather::Claim>,
     /// Rows rejected by the recheck.
     rechecked: u64,
     /// Equality value combinations in visit order (reversed for `Backward`).
@@ -670,6 +689,9 @@ struct IndexScanSource {
 impl IndexScanSource {
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
+        self.reads = crate::stat_counts::reads(ex, self.index_oid);
+        self.table_reads = crate::stat_counts::reads(ex, self.td.oid);
+        crate::stat_counts::add(&self.reads, |c| &c.scans);
         self.buf.clear();
         let td = Rc::clone(&self.td);
         let compared = td.index(self.index_oid).filter(|i| i.is_compared());
@@ -765,6 +787,7 @@ impl IndexScanSource {
         loop {
             let popped = if self.backward { self.buf.pop_back() } else { self.buf.pop_front() };
             if popped.is_some() {
+                crate::stat_counts::add(&self.reads, |c| &c.returned);
                 return Ok(popped);
             }
             if self.cur.is_some() && self.cur_done {
@@ -786,7 +809,9 @@ impl IndexScanSource {
             if self.backward {
                 // Collect the whole interval (entries only), then consume it from the end.
                 loop {
+                    let pages = crate::stat_counts::mark_pages();
                     let batch = self.fetch_batch(ex)?;
+                    pages.count(&self.reads, Some(&self.td));
                     let short = batch.len() < SCAN_BATCH;
                     if let Some(last) = batch.last() {
                         self.after = Some(last.0.clone());
@@ -799,7 +824,9 @@ impl IndexScanSource {
                 self.cur_done = true;
                 ascending_postings(self.buf.make_contiguous());
             } else {
-                let batch = self.fetch_batch(ex)?;
+                let pages = crate::stat_counts::mark_pages();
+                    let batch = self.fetch_batch(ex)?;
+                    pages.count(&self.reads, Some(&self.td));
                 self.cur_done = batch.len() < SCAN_BATCH;
                 if let Some(last) = batch.last() {
                     self.after = Some(last.0.clone());
@@ -857,15 +884,25 @@ impl IndexScanSource {
         }
         let made = self.row_of_entry(ex, key, value)?;
         let unread = made.is_some();
+        let pages = crate::stat_counts::mark_pages();
+        let found = match made {
+            Some(_) => None,
+            None => {
+                let found = rowstore::get_row_for_query(ex, &self.td, rowid)?;
+                pages.count(&self.table_reads, Some(&self.td));
+                found
+            }
+        };
         let row = match made {
             Some(row) => row,
-            None => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+            None => match found {
                 Some((version, mut row)) => {
                     if self.with_rowid {
                         row.push(tid::from_rowid(rowid)?);
                     }
                     ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
                     crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
+                    crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     row
                 }
                 None => return Ok(None), // stale index entry
@@ -970,6 +1007,9 @@ impl RowSource for IndexScanSource {
                     return Ok(None);
                 }
             };
+            if self.claim.as_mut().is_some_and(|claim| !claim.mine()) {
+                continue;
+            }
             if let Some(trail) = &mut self.trail {
                 trail.add(entry.clone());
             }
@@ -1081,13 +1121,18 @@ impl RowidSource {
     }
 }
 
-pub fn build_index_scan(_node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) {
+        return build_catalog_index_scan(node, n, b);
+    }
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     if let Some(search) = &n.method {
         return crate::node_method_scan::build(n, search, b);
     }
-    Ok(Box::new(index_scan_source(n, b)?))
+    let mut source = index_scan_source(n, b)?;
+    source.claim = b.participant.as_ref().and_then(|p| p.share(node)).map(crate::node_gather::Claim::new);
+    Ok(Box::new(source))
 }
 
 fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource> {
@@ -1127,6 +1172,8 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         .map(|k| KeyColumn { ty: k.ty, desc: k.descending, nulls_first: k.nulls_first, collation: k.collation })
         .collect();
     Ok(IndexScanSource {
+        reads: None,
+        table_reads: None,
         trail: None,
         last: None,
         relid: n.table.oid,
@@ -1157,6 +1204,7 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         counter: 0,
         removed: 0,
         searches: 0,
+        claim: None,
         rechecked: 0,
         order: Vec::new(),
         range_lo: None,
@@ -1177,8 +1225,12 @@ struct VirtualScanSource {
     oid: Oid,
     /// Relation columns, checked against every produced row.
     width: usize,
+    /// The index whose conditions and order the rows are to follow.
+    index: Option<crate::catalog_index::CatalogIndex>,
     /// System columns after them.
     system: Vec<i16>,
+    /// What `EXPLAIN ANALYZE` measures of the nodes below a bitmap scan of a catalog.
+    bitmap: Option<BitmapCounts>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
     locked: bool,
@@ -1198,7 +1250,9 @@ impl VirtualScanSource {
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
         // The position of a row is its place among all rows.
         let numbered = self.system.contains(&CTID);
-        for (attnum, expr) in self.eq_filters.iter().filter(|_| !numbered) {
+        // Every row of the catalog is looked at to count what each index of a bitmap finds.
+        let all_rows = numbered || self.bitmap.is_some();
+        for (attnum, expr) in self.eq_filters.iter().filter(|_| !all_rows) {
             let value = eval(ex, expr, &[])?;
             // A NULL hint can never match; the complete `filter` is re-applied anyway, so skip it.
             if matches!(value, Datum::Null) {
@@ -1212,6 +1266,7 @@ impl VirtualScanSource {
         let is_sequence = ex.cx.se.env.snapshot().sequence(self.oid).is_some();
         let mut rows = if is_sequence {
             // `SELECT * FROM seq`: the one-row sequence state (last_value, log_cnt, is_called).
+            crate::temp::check_not_other_temp(&ex.cx.se.env, self.oid, "access")?;
             let st = ex.cx.txn.seq_state(self.oid)?;
             vec![vec![Datum::Int8(st.last_value), Datum::Int8(st.log_cnt), Datum::Bool(st.is_called)]]
         } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), self.oid)? {
@@ -1224,6 +1279,12 @@ impl VirtualScanSource {
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
+        }
+        if let Some(bitmap) = &self.bitmap {
+            bitmap.add(ex, &rows)?;
+        }
+        if let Some(index) = &self.index {
+            index.apply(ex, &mut rows)?;
         }
         self.buf = rows.into();
         Ok(())
@@ -1320,6 +1381,93 @@ impl RowSource for VirtualScanSource {
     }
 }
 
+/// The nodes below a bitmap scan of a catalog, which answers from the catalog's rows and not from them:
+/// the number of each, and the conditions of those that search an index.
+struct BitmapCounts {
+    stats: Rc<std::cell::RefCell<Vec<NodeActual>>>,
+    nodes: Vec<(usize, Option<Vec<BoundExpr>>)>,
+}
+
+impl BitmapCounts {
+    /// Numbers the nodes under `source` in plan order, and keeps them where statistics are collected.
+    fn of(b: &mut BuildCtx, source: &PlanNode) -> Option<BitmapCounts> {
+        fn number(b: &mut BuildCtx, node: &PlanNode, out: &mut Vec<(usize, Option<Vec<BoundExpr>>)>) {
+            let at = b.number();
+            let conditions = match &node.kind {
+                NodeKind::BitmapIndexScan(n) => {
+                    b.relations.push(n.index.oid);
+                    Some(n.index_cond.clone())
+                }
+                _ => None,
+            };
+            out.push((at, conditions));
+            node.children().into_iter().for_each(|child| number(b, child, out));
+        }
+        let mut nodes = Vec::new();
+        number(b, source, &mut nodes);
+        b.stats.clone().map(|stats| BitmapCounts { stats, nodes })
+    }
+
+    /// One search of each, for the catalog's `rows`. As in PostgreSQL, a `BitmapAnd` or `BitmapOr` counts none.
+    fn add(&self, ex: &mut Executor, rows: &[Row]) -> Result<()> {
+        for (at, conditions) in &self.nodes {
+            let mut found = 0u32;
+            if let Some(conditions) = conditions {
+                for row in rows {
+                    ex.check_interrupts()?;
+                    found += u32::from(passes(ex, conditions, row)?);
+                }
+            }
+            if let Some(node) = self.stats.borrow_mut().get_mut(*at) {
+                node.loops += 1;
+                node.rows += f64::from(found);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The rows of a system catalog that a bitmap of its indexes finds, in the order of a sequential scan.
+pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan::BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    require_virtual_select(b, &n.table)?;
+    // The conditions to recheck say what the bitmap finds.
+    let conditions: Vec<BoundExpr> = n.recheck.iter().chain(&n.filter).cloned().collect();
+    Ok(Box::new(VirtualScanSource {
+        oid: n.table.oid,
+        index: None,
+        width: node.width(),
+        system: Vec::new(),
+        bitmap: BitmapCounts::of(b, &n.source),
+        eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
+        filter: pgarbor_plan::system_index::all_of(conditions),
+        locked: false,
+        loaded: false,
+        trail: None,
+        buf: VecDeque::new(),
+        counter: 0,
+    }))
+}
+
+/// The rows of a system catalog through one of its indexes.
+fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    require_virtual_select(b, &n.table)?;
+    let conditions: Vec<BoundExpr> = n.index_cond.iter().chain(&n.filter).cloned().collect();
+    Ok(Box::new(VirtualScanSource {
+        oid: n.table.oid,
+        index: Some(crate::catalog_index::CatalogIndex::new(n)),
+        width: node.width(),
+        system: Vec::new(),
+        bitmap: None,
+        eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
+        filter: n.filter.clone(),
+        locked: false,
+        loaded: false,
+        trail: None,
+        buf: VecDeque::new(),
+        counter: 0,
+    }))
+}
+
 fn require_virtual_select(b: &BuildCtx, table: &TableRef) -> Result<()> {
     // `SELECT ... FROM seq` needs SELECT on the sequence (USAGE alone is not enough).
     if b.cx.se.env.snapshot().sequence(table.oid).is_some() {
@@ -1335,8 +1483,10 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     require_virtual_select(b, &n.table)?;
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
+        index: None,
         width: node.width().saturating_sub(n.system.len()),
         system: n.system.clone(),
+        bitmap: None,
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
         locked: false,

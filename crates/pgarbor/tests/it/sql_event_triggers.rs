@@ -151,3 +151,34 @@ fn dropped_parts_of_a_temporary_table_are_listed_in_pg_temp() {
         assert_eq!(notices, [listed], "{sql}");
     }
 }
+
+#[test]
+fn ddl_command_start_fires_before_reindex_checks_its_tablespace() {
+    // PG runs the ddl_command_start triggers in ProcessUtility, before ExecReindex looks up the tablespace:
+    // a trigger that raises wins over the 42704 of a missing tablespace.
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "CREATE FUNCTION boom() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$");
+    execute(&mut s, "CREATE EVENT TRIGGER boom_start ON ddl_command_start EXECUTE FUNCTION boom()");
+    fails(&mut s, "REINDEX (TABLESPACE nope) TABLE t", "boom");
+    execute(&mut s, "DROP EVENT TRIGGER boom_start");
+    fails(&mut s, "REINDEX (TABLESPACE nope) TABLE t", "tablespace \"nope\" does not exist");
+}
+
+#[test]
+fn a_table_rewrite_for_two_reasons_fires_once_with_both() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler;
+         CREATE TABLE log(reason int);
+         CREATE FUNCTION rw() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES (pg_event_trigger_table_rewrite_reason()); END $$;
+         CREATE EVENT TRIGGER t ON table_rewrite EXECUTE FUNCTION rw();
+         CREATE TABLE r(a int);
+         ALTER TABLE r SET ACCESS METHOD heap2, ALTER COLUMN a TYPE bigint;",
+    )
+    .expect("setup");
+    let seen = format!("{:?}", s.simple_query("SELECT string_agg(reason::text, ',') FROM log").expect("log"));
+    assert!(seen.contains("\"12\""), "{seen}");
+}

@@ -9,6 +9,7 @@
 use crate::engine::Engine;
 use crate::error;
 use crate::sequence::SessionSequences;
+use crate::session_numbers::SessionNumbers;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::hash_map::RandomState;
@@ -153,6 +154,8 @@ pub struct Activity {
     pub query: String,
     /// Unix microseconds: `statement_timestamp()` and `now()` are read back from these.
     pub query_start_us: Option<u64>,
+    /// The identifier of the current or last statement, while identifiers are computed.
+    pub query_id: Option<i64>,
     pub xact_start_us: Option<u64>,
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
@@ -162,6 +165,27 @@ pub struct Activity {
     /// Current transaction (for virtualtransaction / pg_locks), if any.
     pub txn: Option<TxnId>,
     pub wait: Option<WaitEvent>,
+    /// The COPY this backend is running, for `pg_stat_progress_copy`; `None` outside a COPY.
+    pub copy: Option<CopyProgress>,
+}
+
+/// Progress of a running COPY (`pg_stat_progress_copy`). The executor updates it as rows go in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CopyProgress {
+    /// The table the command copies into or out of.
+    pub relid: pgarbor_common::Oid,
+    /// `COPY FROM` (true) or `COPY TO` (false).
+    pub from: bool,
+    /// The input is a file (`FILE`) rather than the client's stream (`PIPE`).
+    pub from_file: bool,
+    /// Bytes read from the input so far, and the size of a file input (0 for a stream).
+    pub bytes_processed: u64,
+    pub bytes_total: u64,
+    pub tuples_processed: u64,
+    /// Rows left out by a `WHERE` clause.
+    pub tuples_excluded: u64,
+    /// Rows skipped by `ON_ERROR ignore`.
+    pub tuples_skipped: u64,
 }
 
 // CONTRACT
@@ -169,6 +193,8 @@ pub struct Activity {
 #[derive(Debug)]
 pub struct SessionShared {
     pub id: SessionId,
+    /// PostgreSQL's `ProcNumber` (see `session_numbers`); -1 for a prepared transaction's stand-in.
+    pub number: i32,
     pub branch: BranchId,
     /// Branch name at attach time (refreshed by `Engine::rename_branch`; display only).
     pub branch_name: Mutex<String>,
@@ -179,6 +205,10 @@ pub struct SessionShared {
     pub authenticated_role: Oid,
     /// `SessionRequest::internal`.
     pub internal: bool,
+    /// `SessionRequest::autovacuum`.
+    pub autovacuum: bool,
+    /// What an autovacuum worker is doing, which `pg_stat_activity` shows as its query.
+    pub autovacuum_task: Mutex<String>,
     pub application_name: Mutex<String>,
     pub client_addr: Option<String>,
     pub client_port: Option<i32>,
@@ -194,6 +224,8 @@ pub struct SessionShared {
     pub sequences: Mutex<SessionSequences>,
     /// What other sessions can wait for (`Txn::wait_for_lockers`, `Txn::wait_for_older_snapshots`).
     pub running: Mutex<Option<Running>>,
+    /// File work of this session that no statistics have taken over yet.
+    pub io: Mutex<pgarbor_common::iocounts::IoCounts>,
 }
 
 /// The transaction a session is in.
@@ -233,6 +265,48 @@ impl Drop for CursorMark {
 }
 
 impl SessionShared {
+    /// The stand-in for the session of a prepared transaction, which holds its locks and shows it as
+    /// running. It is not registered: no client, no activity row, no signals. Its id is negative.
+    pub(crate) fn detached(id: SessionId, branch: BranchId, branch_name: &str, database_oid: Oid) -> Arc<SessionShared> {
+        Arc::new(SessionShared {
+            id,
+            number: -1,
+            branch,
+            branch_name: Mutex::new(branch_name.to_string()),
+            database_oid,
+            database_name: String::new(),
+            user: String::new(),
+            authenticated_role: 0,
+            internal: true,
+            autovacuum: false,
+            autovacuum_task: Mutex::default(),
+            application_name: Mutex::new(String::new()),
+            client_addr: None,
+            client_port: None,
+            server_addr: None,
+            server_port: None,
+            backend_start_ms: 0,
+            cancel_key: Vec::new(),
+            interrupts: Interrupts::new(),
+            activity: Mutex::new(Activity {
+                state: BackendState::Idle,
+                query: String::new(),
+                query_start_us: None,
+                query_id: None,
+                xact_start_us: None,
+                state_change_ms: 0,
+                backend_xid: None,
+                xid_commit_seq: None,
+                txn: None,
+                wait: None,
+                copy: None,
+            }),
+            sequences: Mutex::new(SessionSequences::default()),
+            running: Mutex::new(None),
+            io: Mutex::default(),
+        })
+    }
+
     pub fn activity(&self) -> Activity {
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
@@ -240,7 +314,24 @@ impl SessionShared {
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
         let active = {
             let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, since) = (activity.state, activity.state_change_ms);
             f(&mut activity);
+            // What `pg_stat_database` sums: the time in the state the session leaves.
+            if before != activity.state {
+                let us = activity.state_change_ms.saturating_sub(since).saturating_mul(1000);
+                pgarbor_common::iocounts::note(|c| match before {
+                    BackendState::Active => c.active_us += us,
+                    BackendState::IdleInTransaction | BackendState::IdleInTransactionAborted => c.idle_in_xact_us += us,
+                    BackendState::Idle => {}
+                });
+                // Sessions may share a thread: what this one did stays with it until it runs again.
+                let mut kept = self.io.lock().unwrap_or_else(|e| e.into_inner());
+                if before == BackendState::Active {
+                    *kept = kept.plus(pgarbor_common::iocounts::take());
+                } else if activity.state == BackendState::Active {
+                    pgarbor_common::iocounts::give_back(std::mem::take(&mut *kept));
+                }
+            }
             activity.state == BackendState::Active
         };
         // A statement's snapshot ends with the statement, unless a cursor still reads under it.
@@ -293,6 +384,8 @@ pub struct SessionRegistry {
     pub(crate) sessions: RwLock<HashMap<SessionId, Arc<SessionShared>>>,
     /// Next pid candidate.
     pub(crate) next_pid: Mutex<i32>,
+    /// Session numbers. Locked after `sessions`.
+    numbers: Mutex<SessionNumbers>,
     /// Databases being dropped or copied from, which admit no session until that transaction ends
     /// (PG's lock on the database object). Locked before `sessions`.
     closed: Mutex<Vec<(TxnId, BranchId, Oid)>>,
@@ -304,6 +397,7 @@ impl SessionRegistry {
         SessionRegistry {
             sessions: RwLock::new(HashMap::new()),
             next_pid: Mutex::new(FIRST_PID),
+            numbers: Mutex::default(),
             closed: Mutex::new(Vec::new()),
             reopened: Condvar::new(),
         }
@@ -323,6 +417,7 @@ impl SessionRegistry {
         branch_name: &str,
         req: &crate::options::SessionRequest,
         max_sessions: usize,
+        avoid_numbers: &[i32],
         now_ms: u64,
     ) -> Result<Arc<SessionShared>> {
         let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
@@ -331,7 +426,7 @@ impl SessionRegistry {
         }
         // `closed` stays locked until the session is listed, so a drop or copy either sees it or blocks it.
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        if sessions.len() >= max_sessions {
+        if !req.autovacuum && sessions.values().filter(|s| !s.autovacuum).count() >= max_sessions {
             return Err(PgError::new(SqlState::TOO_MANY_CONNECTIONS, "sorry, too many clients already")
                 .with_severity(Severity::Fatal));
         }
@@ -357,8 +452,13 @@ impl SessionRegistry {
             found
         };
         let cancel_key = random_bytes(req.cancel_key_len.clamp(4, 256))?;
+        // Fewer than `max_sessions` sessions are live, so one of as many numbers is free.
+        let limit = i32::try_from(max_sessions).unwrap_or(i32::MAX);
+        let number = self.numbers.lock().unwrap_or_else(|e| e.into_inner()).take(limit, avoid_numbers)
+            .ok_or_else(|| PgError::internal("no free session number"))?;
         let shared = Arc::new(SessionShared {
             id,
+            number,
             branch,
             branch_name: Mutex::new(branch_name.to_string()),
             database_oid: req.database_oid,
@@ -366,6 +466,8 @@ impl SessionRegistry {
             user: req.user.clone(),
             authenticated_role: req.authenticated_role,
             internal: req.internal,
+            autovacuum: req.autovacuum,
+            autovacuum_task: Mutex::default(),
             application_name: Mutex::new(req.application_name.clone()),
             client_addr: req.client_addr.clone(),
             client_port: req.client_port,
@@ -378,26 +480,29 @@ impl SessionRegistry {
                 state: BackendState::Idle,
                 query: String::new(),
                 query_start_us: None,
+                query_id: None,
                 xact_start_us: None,
                 state_change_ms: now_ms,
                 backend_xid: None,
                 xid_commit_seq: None,
                 txn: None,
                 wait: None,
+                copy: None,
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            io: Mutex::default(),
         });
         sessions.insert(id, Arc::clone(&shared));
         Ok(shared)
     }
 
-    /// Remove a session; returns whether it was registered.
     /// Admit no new session to `database` of `branch` until `reopen(owner)`, and return the
     /// sessions connected to it other than `except`.
     pub(crate) fn close_database(&self, owner: TxnId, branch: BranchId, database: Oid, except: SessionId) -> Vec<Arc<SessionShared>> {
-        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
-        closed.push((owner, branch, database));
+        self.closed.lock().unwrap_or_else(|e| e.into_inner()).push((owner, branch, database));
+        // After the gate, so that no worker connects behind the ones that are stopped.
+        self.stop_autovacuum(&branch, Some(database));
         let mut others = self.on_branch(&branch, Some(except));
         others.retain(|s| s.database_oid == database);
         others
@@ -422,9 +527,19 @@ impl SessionRegistry {
         }
     }
 
+    /// Remove a session; returns whether it was registered.
     pub fn unregister(&self, id: SessionId) -> Result<bool> {
         let mut sessions = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-        Ok(sessions.remove(&id).is_some())
+        let removed = sessions.remove(&id);
+        if let Some(session) = &removed {
+            self.numbers.lock().unwrap_or_else(|e| e.into_inner()).give_back(session.number);
+        }
+        Ok(removed.is_some())
+    }
+
+    /// The live session with PostgreSQL's `ProcNumber` `number`.
+    pub fn by_number(&self, number: i32) -> Option<Arc<SessionShared>> {
+        self.sessions.read().unwrap_or_else(|e| e.into_inner()).values().find(|s| s.number == number).cloned()
     }
 
     pub fn get(&self, id: SessionId) -> Option<Arc<SessionShared>> {
@@ -510,20 +625,20 @@ mod tests {
     #[test]
     fn pids_unique_start_at_1000_and_wrap() {
         let reg = SessionRegistry::new();
-        let a = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let b = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let c = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let a = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let c = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(a.id, SessionId(FIRST_PID));
         assert_eq!(b.id, SessionId(FIRST_PID + 1));
         assert_eq!(c.id, SessionId(FIRST_PID + 2));
         // A freed pid is not reused immediately: allocation continues from next_pid.
         assert!(reg.unregister(a.id).unwrap());
-        let d = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let d = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(d.id, SessionId(FIRST_PID + 3));
         // Wrap: i32::MAX is handed out, then the next allocation returns to FIRST_PID.
         *reg.next_pid.lock().unwrap() = i32::MAX;
-        let e = reg.register(branch(), "main", &req(), 100, 1).unwrap();
-        let f = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let e = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
+        let f = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(e.id, SessionId(i32::MAX));
         assert_eq!(f.id, SessionId(FIRST_PID));
         // Live ids are never duplicated.
@@ -537,18 +652,18 @@ mod tests {
     #[test]
     fn pid_skips_in_use() {
         let reg = SessionRegistry::new();
-        let _a = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let _a = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         *reg.next_pid.lock().unwrap() = FIRST_PID;
-        let b = reg.register(branch(), "main", &req(), 100, 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 100, &[], 1).unwrap();
         assert_eq!(b.id, SessionId(FIRST_PID + 1));
     }
 
     #[test]
     fn max_sessions_enforced_fatal_53300() {
         let reg = SessionRegistry::new();
-        let _a = reg.register(branch(), "main", &req(), 2, 1).unwrap();
-        let _b = reg.register(branch(), "main", &req(), 2, 1).unwrap();
-        match reg.register(branch(), "main", &req(), 2, 1) {
+        let _a = reg.register(branch(), "main", &req(), 2, &[], 1).unwrap();
+        let _b = reg.register(branch(), "main", &req(), 2, &[], 1).unwrap();
+        match reg.register(branch(), "main", &req(), 2, &[], 1) {
             Ok(_) => panic!("third session must be refused"),
             Err(e) => {
                 assert!(e.sqlstate == SqlState::TOO_MANY_CONNECTIONS);
@@ -562,8 +677,8 @@ mod tests {
     #[test]
     fn interrupt_parent_cycles_check_each_session_once() {
         let reg = SessionRegistry::new();
-        let a = reg.register(branch(), "main", &req(), 10, 1).unwrap();
-        let b = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let a = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
+        let b = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
         a.interrupts.set_parent(&a);
         assert!(a.interrupts.check().is_ok());
         a.interrupts.set_parent(&b);
@@ -576,7 +691,7 @@ mod tests {
     #[test]
     fn activity_initialized_idle() {
         let reg = SessionRegistry::new();
-        let s = reg.register(branch(), "main", &req(), 10, 42).unwrap();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 42).unwrap();
         let act = s.activity();
         assert_eq!(act.state, BackendState::Idle);
         assert!(act.query.is_empty());
@@ -588,7 +703,7 @@ mod tests {
     #[test]
     fn cancel_requires_exact_key() {
         let reg = SessionRegistry::new();
-        let s = reg.register(branch(), "main", &req(), 10, 1).unwrap();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 1).unwrap();
         let pid = s.id.0;
         let key = s.cancel_key.clone();
         let mut wrong = key.clone();
@@ -659,5 +774,6 @@ impl Drop for SessionHandle {
     fn drop(&mut self) {
         let _ = self.engine.locks().release_session(self.shared.id);
         let _ = self.engine.sessions().unregister(self.shared.id);
+        self.engine.stats.server().session_ended(self.shared.id.0);
     }
 }

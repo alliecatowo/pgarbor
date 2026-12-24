@@ -41,7 +41,7 @@
 //!    `parser::parse_expr_text` + `bind_expr` in an empty scope; user functions: from the catalog
 //!    `Function` defaults), collect the last `nvariadic` args into ONE `ArrayExpr` argument unless
 //!    VARIADIC "any", set `FuncCallExpr { func, name, args, variadic, retset, volatility, strict,
-//!    is_cast_call }`. Result `ty` = `ResolvedFunc::ret`.
+//!    is_cast_call, written_args: None, }`. Result `ty` = `ResolvedFunc::ret`.
 //! 7. **Set-returning functions**: if `retset`: allowed in FROM (handled by `from`) and in the
 //!    SELECT list when `ec.srf_ok` (sets `scope.has_target_srfs`); elsewhere 0A000 `set-returning
 //!    functions are not allowed in WHERE` (`diag::srf_not_allowed`, clause from `ec.clause`); nested
@@ -258,6 +258,17 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
     let schema: Option<&str> = qn.schema.as_deref();
     let qdisp: String = qn.display();
 
+    // `NORMALIZE(s)` with the keyword written bare leaves the form out.
+    let bare = matches!(f.name.0.as_slice(), [sqlparser::ast::ObjectNamePart::Identifier(id)] if id.quote_style.is_none());
+    if name == "normalize" && bare {
+        if let FunctionArguments::List(list) = &f.args {
+            if list.args.len() == 1 {
+                let mut args = vec![bind_arg(b, &plain_exprs(f, pos)?[0], ec)?];
+                args.push(BoundArg::new(BoundExpr::constant(Datum::text("NFC".to_string()), TypeId::of(oids::UNKNOWN)), pos));
+                return pg_call(b, "normalize", args, pos, ec).map(mark_sql_normalize).map(mark_sql_extract);
+            }
+        }
+    }
     // `normalize(s, NFC)`: the grammar's unicode_normal_form keyword becomes a text constant.
     if name == "normalize" && (qn.schema.is_none() || qn.schema.as_deref() == Some(PG_CATALOG)) {
         if let FunctionArguments::List(list) = &f.args {
@@ -299,6 +310,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
 
     // Step 3: bind the arguments. Only grouped aggregates enter the aggregate context.
     // An OVER call can take a grouped aggregate result as its input.
+    let cte_mark = b.cte_uses.len();
     let (args, names): (Vec<BoundArg>, Vec<Option<String>>) = if star {
         (Vec::new(), Vec::new())
     } else {
@@ -335,6 +347,7 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
         }
         Err(e) => return Err(misplaced_order_by(variadic_array_error(b, e, f), f)),
     };
+    reject_internal_signature(b, &resolved, pos)?;
 
     // PG `assign_collations_walker`: the arguments of one call merge their collations, and two
     // different explicit collations conflict (42P21). Ordered-set aggregates (WITHIN GROUP) merge
@@ -380,7 +393,18 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             }
             reject_nested_from_srf(b, &args, ec)?;
             check_srf_placement(b, resolved.retset, ec, pos)?;
-            build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)
+            let written = names.iter().position(Option::is_some).map(|positional| {
+                let named = names.iter().enumerate().skip(positional).filter_map(|(at, name)| {
+                    let parameter = resolved.arg_order.iter().position(|from| *from == at)?;
+                    Some((parameter, name.clone()?))
+                });
+                Box::new((positional, named.collect::<Vec<_>>()))
+            });
+            let mut call = build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)?;
+            if let ExprKind::FuncCall(f) = &mut call.kind {
+                f.written_args = written;
+            }
+            Ok(call)
         }
         ProcKind::Aggregate => {
             if args.is_empty() && !is_star_call(f) && f.within_group.is_empty() {
@@ -393,7 +417,10 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
                     }
                     expr_agg::bind_window_call(b, f, &resolved, args, over, ec)
                 }
-                None => expr_agg::bind_aggregate(b, f, &resolved, args, ec),
+                None => {
+                    b.agg_cte_mark = cte_mark;
+                    expr_agg::bind_aggregate(b, f, &resolved, args, ec)
+                }
             }
         }
         ProcKind::Window => {
@@ -410,6 +437,27 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             expr_agg::bind_window_call(b, f, &resolved, args, over, ec)
         }
     }
+}
+
+/// PG `ParseFuncOrColumn`: a function that takes or returns type `internal` cannot be called from
+/// SQL. Checked on the resolved signature, after the polymorphic types are known.
+fn reject_internal_signature(b: &Binder, resolved: &ResolvedFunc, pos: Option<u32>) -> Result<()> {
+    let refuse = |what: &str| {
+        Err(diag::with_position(
+            PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("functions {what} type \"internal\" cannot be called explicitly"),
+            ),
+            pos,
+        ))
+    };
+    if declared_arg_types(b, resolved.oid)?.contains(&oids::INTERNAL) {
+        return refuse("accepting");
+    }
+    if resolved.ret.oid == oids::INTERNAL {
+        return refuse("returning");
+    }
+    Ok(())
 }
 
 /// Resolve and build a plain (non-aggregate) call from already bound arguments:
@@ -433,6 +481,7 @@ pub fn resolve_and_build_call(
     // PG names a function it cannot resolve the way the call did, schema included.
     let shown = schema.map_or_else(|| name.to_string(), |s| format!("{s}.{name}"));
     let resolved = resolve_with(b, &cands, &shown, arg_oids.clone(), arg_names, variadic_kw, pos)?;
+    reject_internal_signature(b, &resolved, pos)?;
     match resolved.kind {
         ProcKind::Function => {}
         ProcKind::Aggregate => return Err(diag::agg_not_allowed(ec.clause, pos)),
@@ -523,7 +572,7 @@ pub fn build_call(
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             resolved.ret,
         ));
@@ -591,7 +640,12 @@ pub fn build_call(
         if p < first_default {
             return Err(PgError::internal(format!("binder: no value for argument {} of {name}", p + 1)));
         }
-        let bound = bind_default(b, &info.arg_defaults[p - first_default])?;
+        let stored = &info.arg_defaults[p - first_default];
+        // What the text was written with applies to its conversion too: the fields of a `ROW(...)` go by
+        // the attributes the type had then.
+        let env = b.env;
+        let _casts = env.enter_stored_casts(stored);
+        let bound = bind_default(b, stored)?;
         // A polymorphic parameter keeps its default as it is, but an untyped one gets the type the
         // call resolved for the parameter, and so does one of the `anycompatible` family, whose
         // arguments are all converted to the common type.
@@ -631,7 +685,8 @@ pub fn build_call(
         use pgarbor_catalog::model::{GeneratedKind, RelKind};
         match out.first().map(|arg| super::target::origin_of(b, arg)).transpose()?.flatten() {
             Some(origin) => b.env.snapshot().relation(origin.table).is_some_and(|rel| {
-                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable)
+                // A view passes the stored value on; the planner sees what its column is.
+                matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable | RelKind::View)
                     && rel.column(origin.attnum).is_some_and(|c| c.generated != Some(GeneratedKind::Virtual))
             }),
             None => false,
@@ -642,7 +697,7 @@ pub fn build_call(
     } else {
         resolved.ret
     };
-    Ok(BoundExpr::new(
+    let mut call = BoundExpr::new(
         ExprKind::FuncCall(Box::new(FuncCallExpr {
             func: resolved.oid,
             name: name.to_string(),
@@ -658,10 +713,20 @@ pub fn build_call(
             sql_at_local: false,
             identity_next: false,
             input_collation,
-            packed_arg,
+            packed_arg, written_args: None,
         })),
         ret,
-    ))
+    );
+    // A record of declared OUT columns names them and their types (PG `get_expr_result_type`), which
+    // comparing two such values needs.
+    if call.ty.oid == oids::RECORD {
+        let columns = super::from::function_out_columns(b, Some(resolved.oid), &call);
+        if columns.len() > 1 {
+            let columns = columns.into_iter().map(|(name, ty)| (name, pgarbor_types::TypeId::of(ty)));
+            call.ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+        }
+    }
+    Ok(call)
 }
 
 /// The call of a polymorphic function that leaves parameters to their defaults: the resolved call
@@ -823,13 +888,14 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             // Only the FROM/FOR syntax names `pg_catalog.substring`.
             let schema = (!plain).then_some(PG_CATALOG);
             let n = args.len();
-            resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)
+            let call = resolve_and_build_call(b, schema, name, args, vec![None; n], false, call_pos, ec)?;
+            Ok(if plain { call } else { mark_sql_normalize(call) })
         }
         Expr::Position { expr, r#in } => {
             // PG: POSITION(needle IN haystack) -> position(haystack, needle).
             let haystack = bind_arg(b, r#in, ec)?;
             let needle = bind_arg(b, expr, ec)?;
-            pg_call(b, "position", vec![haystack, needle], pos, ec)
+            pg_call(b, "position", vec![haystack, needle], pos, ec).map(mark_sql_normalize)
         }
         Expr::Overlay { expr, overlay_what, overlay_from, overlay_for } => {
             let mut args = vec![
@@ -840,7 +906,7 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
             if let Some(for_expr) = overlay_for {
                 args.push(bind_arg(b, for_expr, ec)?);
             }
-            pg_call(b, "overlay", args, pos, ec)
+            pg_call(b, "overlay", args, pos, ec).map(mark_sql_normalize)
         }
         Expr::Trim { trim_where, trim_what, expr, trim_characters } => {
             let name = match trim_where {
@@ -858,15 +924,19 @@ pub fn bind_special_syntax(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<Boun
                     _ => return Err(diag::syntax("syntax error", pos)),
                 }
             }
-            pg_call(b, name, args, pos, ec)
+            pg_call(b, name, args, pos, ec).map(mark_sql_normalize)
         }
         Expr::IsNormalized { expr, form, negated } => {
+            let omitted = form.is_none();
             let form = form.as_ref().map_or_else(|| "NFC".to_string(), |f| f.to_string());
             let args = vec![
                 bind_arg(b, expr, ec)?,
                 BoundArg::new(BoundExpr::constant(Datum::text(form), TypeId::of(oids::UNKNOWN)), pos),
             ];
-            let call = pg_call(b, "is_normalized", args, pos, ec)?;
+            let mut call = mark_sql_normalize(pg_call(b, "is_normalized", args, pos, ec)?);
+            if omitted {
+                call = mark_sql_extract(call);
+            }
             if !*negated {
                 return Ok(call);
             }
@@ -1543,7 +1613,8 @@ fn check_srf_placement(b: &mut Binder, retset: bool, ec: ExprCtx, pos: Option<u3
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "aggregate function calls cannot contain set-returning function calls",
-            ),
+            )
+            .with_hint("You might be able to move the set-returning function into a LATERAL FROM item."),
             pos,
         ));
     }

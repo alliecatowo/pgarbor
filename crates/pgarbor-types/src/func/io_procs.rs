@@ -54,17 +54,21 @@ pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = if proc.nargs == 1 && proc.ret == BYTEA
         // The array, range and record routines serve a pseudo-type argument.
         && TYPES.iter().any(|t| {
-            t.send == proc.prosrc
+            routine_is(t.send, proc)
                 || t.oid == first && ["array_send", "range_send", "multirange_send"].contains(&proc.prosrc)
         })
     {
         send
-    } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| t.output == proc.prosrc) {
+    } else if proc.nargs == 1 && proc.ret == CSTRING && TYPES.iter().any(|t| routine_is(t.output, proc)) {
         output
+    } else if proc.prosrc == "array_in" && proc.nargs == 3 && first == CSTRING {
+        array_input
+    } else if proc.prosrc == "domain_in" && proc.nargs == 3 {
+        domain_input
     } else if first == CSTRING
         && matches!(proc.nargs, 1 | 3)
         // A routine shared by many types (`array_in`, `enum_in`, ...) does not name its result type.
-        && TYPES.iter().any(|t| t.oid == proc.ret && t.input == proc.prosrc)
+        && TYPES.iter().any(|t| t.oid == proc.ret && routine_is(t.input, proc))
     {
         input
     } else {
@@ -78,6 +82,13 @@ fn argument<'a>(args: &'a [Datum], ctx: &FuncCtx) -> Result<(&'a Datum, TypeId)>
         (Some(d), Some(ty)) => Ok((d, *ty)),
         _ => Err(PgError::internal("type I/O function called without a resolved argument")),
     }
+}
+
+/// Whether `routine`, the I/O routine a type names in pg_type, is `proc`. The name is the SQL name
+/// of the routine (`txid_snapshot_in`) and the C symbol is `prosrc` (`pg_snapshot_in`): PG aliases
+/// share one symbol, so either can be the one the type records.
+fn routine_is(routine: &str, proc: &BuiltinProc) -> bool {
+    routine == proc.name || routine == proc.prosrc
 }
 
 fn send(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -108,7 +119,62 @@ fn input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
         Some(Datum::Null) => return Ok(Datum::Null),
         _ => -1,
     };
+    if ctx.result_type.oid == oids::RECORD {
+        // `record_in(cstring, typioparam, typmod)` names the row type in its second argument.
+        let Some(Datum::Oid(row)) = args.get(1) else { return Ok(Datum::Null) };
+        // PG `lookup_rowtype_tupdesc`; `record` itself is left to the record input.
+        if named_type(ctx, *row)?.typtype != b'c' && *row != oids::RECORD {
+            let shown = crate::names::format_type(ctx.io_ctx().env, *row, -1)?;
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("type {shown} is not composite")));
+        }
+        return io::input(&ctx.io_ctx(), TypeId { oid: *row, typmod }, text);
+    }
     io::input(&ctx.io_ctx(), TypeId { oid: ctx.result_type.oid, typmod }, text)
+}
+
+/// `array_in(cstring, elemtype oid, typmod int4) returns anyarray` (PG `array_in`): the text is an
+/// array of the element type named by the second argument, and the result is that element's array type.
+fn array_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let text = match args.first() {
+        Some(Datum::Text(text)) => text,
+        Some(Datum::Null) => return Ok(Datum::Null),
+        _ => return Err(PgError::internal("array_in expected a cstring argument")),
+    };
+    let Some(Datum::Oid(elem)) = args.get(1) else { return Ok(Datum::Null) };
+    let typmod = match args.get(2) {
+        Some(Datum::Int4(typmod)) => *typmod,
+        _ => -1,
+    };
+    let env = ctx.io_ctx().env;
+    // PG reads the element type's catalog row first (get_type_io_data): a missing one is an internal error.
+    if env.type_info(*elem).is_none() {
+        return Err(PgError::internal(format!("cache lookup failed for type {elem}")));
+    }
+    let array = crate::registry::array_type_of(env, *elem).ok_or_else(|| {
+        let shown = crate::names::format_type(env, *elem, -1).unwrap_or_default();
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("could not find array type for data type {shown}"))
+    })?;
+    io::input(&ctx.io_ctx(), TypeId { oid: array, typmod }, text)
+}
+
+/// The catalog entry of a type named by an OID argument (PG `lookup_type_cache`: 42704 for an OID
+/// that names no type, which includes 0).
+fn named_type(ctx: &FuncCtx, oid: Oid) -> Result<crate::registry::TypeInfo> {
+    ctx.io_ctx().env.type_info(oid).ok_or_else(|| {
+        PgError::new(SqlState::UNDEFINED_OBJECT, format!("type with OID {oid} does not exist"))
+    })
+}
+
+/// `domain_in(cstring, domainType oid, typmod int4)`. The argument checks follow PG's `domain_in`;
+/// the input of a real domain (base type input plus its constraints) is not implemented yet.
+fn domain_input(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
+    let Some(Datum::Oid(domain)) = args.get(1) else { return Ok(Datum::Null) };
+    let info = named_type(ctx, *domain)?;
+    if info.typtype != b'd' {
+        let shown = crate::names::format_type(ctx.io_ctx().env, *domain, -1)?;
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, format!("type {shown} is not a domain")));
+    }
+    Err(PgError::unimplemented("TYP-42", format!("domain_in for domain {}", info.name)))
 }
 
 fn typmod_input<const OID: Oid>(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -156,9 +222,9 @@ mod tests {
         for src in ["float8send", "float8out", "int4in", "varcharin", "textout", "record_out", "numerictypmodin"] {
             assert!(found(src), "{src}");
         }
-        // Receive routines take `internal`; `array_in` cannot name its result type.
-        for src in ["float8recv", "array_in"] {
-            assert!(!found(src), "{src}");
-        }
+        // Receive routines take `internal`, so they have no input routine here.
+        assert!(!found("float8recv"));
+        // `array_in` names its result type from its element-type argument (`array_input`), so it resolves.
+        assert!(found("array_in"));
     }
 }

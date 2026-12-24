@@ -4,8 +4,12 @@ use pgarbor_catalog::model::{Relation, Rule, TypeDef};
 use pgarbor_catalog::printer::{DefinitionPrinter, PrintStyle, TextOwner};
 use pgarbor_catalog::{CatalogEnv, SearchPath, StoredExpr};
 use pgarbor_common::{Oid, PgError, Result};
+use pgarbor_types::{oids, TypeEnv, TypeId};
+use pgarbor_types::catalog_data::CastContext;
 
-use crate::binder::context::{Binder, ExprCtx};
+use crate::binder::coerce::coerce_strict;
+use crate::binder::context::{Binder, BoundArg, ExprCtx};
+use crate::ir::{BoundExpr, CoercionForm, ExprKind};
 use crate::binder::ddl_policy::policy_ctx;
 use crate::binder::ddl_trigger::reprint_condition;
 use crate::binder::expr::bind_expr;
@@ -41,12 +45,49 @@ impl DefinitionPrinter for SqlPrinter {
         print_as(&env.with_full_privileges(), env, owner, &stored, style).map_err(unplaced)
     }
 
+    fn check_relations(&self, text: &str) -> Result<()> {
+        if reads_new_row(text)? {
+            return Err(PgError::new(
+                pgarbor_common::SqlState::INVALID_PARAMETER_VALUE,
+                "expression contains variables of more than one relation",
+            ));
+        }
+        Ok(())
+    }
+
     fn print_rule(&self, env: &CatalogEnv, table: Oid, rule: &Rule, style: PrintStyle) -> Result<Rule> {
         // The executable texts are written for an empty search_path.
         let reader = env.with_full_privileges();
         let reader = reader.with_current_user(reader.current_user(), &SearchPath { items: Vec::new() })?;
         reprint_rule(&reader, env, table, rule, options(style)).map_err(unplaced)
     }
+}
+
+/// A `ROW(...)` is written for the attributes its composite type had. Converting it to `ty` again puts
+/// them where the type has them now.
+fn placed_row(b: &mut Binder, bound: BoundExpr, ty: Oid) -> Result<BoundExpr> {
+    let composite = b.env.type_info(ty).is_some_and(|t| matches!(t.typtype, b'c' | b'd'));
+    if !(composite && bound.ty.oid == oids::RECORD && matches!(bound.kind, ExprKind::Row(_))) {
+        return Ok(bound);
+    }
+    let arg = BoundArg::new(bound, None);
+    coerce_strict(b, &arg, TypeId::of(ty), CastContext::Assignment, CoercionForm::Implicit)
+}
+
+/// Whether `text` reads a column of the `new` row of a trigger condition. PG gives that row its own range
+/// table entry (varno 2), so `pg_get_expr` over a relation cannot show it. Only an unquoted `new` followed by
+/// a dot names the row; a quoted or bare `new` is a column of the relation.
+fn reads_new_row(text: &str) -> Result<bool> {
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::tokenizer::{Token, Tokenizer};
+    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text)
+        .tokenize()
+        .map_err(|e| PgError::internal(format!("stored expression does not tokenize: {e}")))?;
+    let significant: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
+    Ok(significant.windows(2).any(|w| {
+        matches!(w[0], Token::Word(word) if word.quote_style.is_none() && word.value.eq_ignore_ascii_case("new"))
+            && matches!(w[1], Token::Period)
+    }))
 }
 
 /// A position in stored text says nothing about the statement that asked.
@@ -85,8 +126,13 @@ fn print_as(
         b.storing_definition = true;
         match owner {
             TextOwner::Relation(oid) => {
-                let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                let mut bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
                 let rel = relation(env, oid)?;
+                // A column default that is a `ROW(...)` is printed for the column's type as it is now.
+                let column = rel.columns.iter().find(|c| c.default.as_ref().is_some_and(|d| d.expr == *stored));
+                if let Some(column) = column {
+                    bound = placed_row(b, bound, column.type_id.oid)?;
+                }
                 // `pg_get_expr` gets the text alone: a default is one that a column lists this way.
                 let converted = opts.pretty_paren
                     && rel.columns.iter().any(|c| {
@@ -100,6 +146,11 @@ fn print_as(
             }
             TextOwner::Constant => {
                 let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                print_relation_expr(env, &bound, None, opts)
+            }
+            TextOwner::Argument(ty) => {
+                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let bound = placed_row(b, bound, ty)?;
                 print_relation_expr(env, &bound, None, opts)
             }
             TextOwner::Domain(oid) => {

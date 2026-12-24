@@ -50,6 +50,9 @@ pub(crate) fn run(
     let txn = cx.txn.txn_id();
     // PG counts the rows of a FETCH here, but not those a MOVE passed.
     let done = |tag: String| SpiResult { tag, ..SpiResult::default() };
+    if let SimpleStatement::Close(_) = command {
+        crate::spi::restricted_operation(cx, "CLOSE")?;
+    }
     match command {
         SimpleStatement::Ordinary(_) => Err(PgError::internal("expected cursor command")),
         SimpleStatement::Declare { name, query, hold, scroll, binary } => {

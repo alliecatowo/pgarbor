@@ -144,14 +144,17 @@ impl DepGraph {
     }
 
     /// Edges referencing the WHOLE object `addr.whole()` or any column of it (what dropping the
-    /// object must consider): for a relation also `col(R,n)` references.
+    /// object must consider): for a relation or a sequence also `col(R,n)` references.
     pub fn dependents_of_object_and_columns(&self, snapshot: &CatalogSnapshot, addr: &ObjectAddress) -> Vec<&DepEntry> {
         let mut out = self.dependents_of(&addr.whole());
         if addr.class == ObjClass::Relation && addr.sub_id == 0 {
-            if let Some(r) = snapshot.relation(addr.oid) {
-                for c in &r.columns {
-                    out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, c.attnum)));
-                }
+            let columns: Vec<i16> = match snapshot.relation(addr.oid) {
+                Some(r) => r.columns.iter().map(|c| c.attnum).collect(),
+                None if snapshot.sequence(addr.oid).is_some() => (1..).take(crate::ddl::seclabel::SEQUENCE_COLUMNS.len()).collect(),
+                None => Vec::new(),
+            };
+            for attnum in columns {
+                out.extend(self.dependents_of(&ObjectAddress::column(addr.oid, attnum)));
             }
         }
         out
@@ -245,6 +248,7 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
             ExtObject::Statistic(s) => (ObjClass::Statistic, s.oid, s.owner, None),
             ExtObject::TsDict(d) => (ObjClass::TsDictionary, d.oid, d.owner, None),
             ExtObject::Language(l) => (ObjClass::Language, l.oid, l.owner, l.acl.as_ref()),
+            ExtObject::TsParser(_) | ExtObject::TsTemplate(_) => continue,
             ExtObject::BuiltinRoutineAcl(a) => {
                 note(ObjectAddress::proc(a.oid), None, a.acl.as_ref());
                 continue;
@@ -317,7 +321,8 @@ pub fn role_dependencies(snapshot: &CatalogSnapshot, role: Oid) -> Result<Vec<Sh
 /// Record `dependent -> referenced (deptype)` unless the referenced object is pinned or the edge is
 /// a self-reference.
 fn push(out: &mut Vec<DepEntry>, dependent: ObjectAddress, referenced: ObjectAddress, deptype: DepType) {
-    if referenced.is_pinned() || dependent == referenced {
+    let text_only = referenced == ObjectAddress::type_in_text(referenced.oid);
+    if referenced.is_pinned() || dependent == referenced || text_only {
         return;
     }
     out.push(DepEntry { dependent, referenced, deptype });
@@ -378,7 +383,14 @@ fn derive_relation(snapshot: &CatalogSnapshot, r: &Relation, out: &mut Vec<DepEn
                 column.is_some_and(|c| c.type_id.oid == ty)
             })
         };
-        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid))) {
+        // PG `eliminate_duplicate_dependencies`: a whole-table reference gives way to the column references of
+        // the same table (a view over `select *` depends on each column, not on the table).
+        let whole_covered = |d: &crate::model::ObjectAddress| {
+            d.class == ObjClass::Relation
+                && d.sub_id == 0
+                && v.query.depends_on.iter().any(|x| x.class == ObjClass::Relation && x.oid == d.oid && x.sub_id != 0)
+        };
+        for d in v.query.depends_on.iter().filter(|d| !(d.class == ObjClass::Type && through_column(d.oid)) && !whole_covered(d)) {
             push(out, me, *d, DepType::Normal);
         }
     }
@@ -472,14 +484,12 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
     if let Some(c) = i.constraint {
         push(out, me, ObjectAddress::constraint(c), DepType::Internal);
     }
-    // The constraint holds the columns of its index (PG `index_create`).
-    let mut has_column_ref = i.constraint.is_some();
+    // The constraint holds the columns of its index (PG `index_create`). `has_simple_col`: a plain key
+    // column, not a column that only an expression mentions (PG `have_simple_col`).
+    let mut has_simple_col = i.constraint.is_some();
     // Expression dependency: anything on the index's own table is Auto, the rest Normal.
-    let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress, has: &mut bool| {
+    let expr_dep = |out: &mut Vec<DepEntry>, d: &ObjectAddress| {
         if d.class == ObjClass::Relation && d.oid == i.table {
-            if d.sub_id != 0 {
-                *has = true;
-            }
             push(out, me, *d, DepType::Auto);
         } else {
             push(out, me, *d, DepType::Normal);
@@ -495,18 +505,18 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
             push(out, me, ObjectAddress::new(ObjClass::OpClass, k.opclass), DepType::Normal);
         }
         if let Some(att) = k.column.filter(|_| i.constraint.is_none()) {
-            has_column_ref = true;
+            has_simple_col = true;
             push(out, me, ObjectAddress::column(i.table, att), DepType::Auto);
         }
         if let Some(e) = &k.expr {
             for d in &e.depends_on {
-                expr_dep(out, d, &mut has_column_ref);
+                expr_dep(out, d);
             }
         }
     }
     if let Some(p) = &i.predicate {
         for d in &p.depends_on {
-            expr_dep(out, d, &mut has_column_ref);
+            expr_dep(out, d);
         }
     }
     // A constraint's `conkey` lists only key columns, but its INCLUDE columns take it along too
@@ -516,7 +526,9 @@ fn derive_index(i: &Index, out: &mut Vec<DepEntry>) {
             push(out, ObjectAddress::constraint(c), ObjectAddress::column(i.table, att), DepType::Auto);
         }
     }
-    if !has_column_ref {
+    // An index with no plain key column depends on its whole table too, even when its expressions
+    // name columns of it (PG `index_create`: `if (!have_simple_col)`).
+    if !has_simple_col {
         push(out, me, ObjectAddress::relation(i.table), DepType::Auto);
     }
 }
@@ -550,6 +562,17 @@ fn derive_constraint(c: &Constraint, out: &mut Vec<DepEntry>) {
     if c.parent != 0 && !c.is_domain_constraint() && c.index != 0 && c.fk.is_none() {
         push(out, me, ObjectAddress::constraint(c.parent), DepType::PartitionPri);
         push(out, me, ObjectAddress::relation(c.table), DepType::PartitionSec);
+    }
+    // A row for a partition of the referenced table is part of the row above it (PG `addFkConstraint`).
+    if c.referenced_side {
+        push(out, me, ObjectAddress::constraint(c.parent), DepType::Internal);
+        if let Some(fk) = c.fk.as_ref() {
+            for k in &fk.ref_columns {
+                push(out, me, ObjectAddress::column(fk.ref_table, *k), DepType::Normal);
+            }
+            push(out, me, ObjectAddress::relation(fk.ref_index), DepType::Normal);
+        }
+        return;
     }
     // A derived foreign key lives and dies with the one it comes from.
     let derived_fk = c.parent != 0 && c.fk.is_some();
@@ -895,10 +918,24 @@ fn derive_ext(snapshot: &CatalogSnapshot, e: &ExtObject, out: &mut Vec<DepEntry>
             for dictionary in dictionaries {
                 push(out, me, ObjectAddress::new(ObjClass::TsDictionary, dictionary), DepType::Normal);
             }
+            if c.parser >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsParser, c.parser), DepType::Normal);
+            }
         }
         ExtObject::TsDict(d) => {
             let me = ObjectAddress::new(ObjClass::TsDictionary, d.oid);
             push(out, me, ObjectAddress::namespace(d.namespace), DepType::Normal);
+            if d.template >= pgarbor_common::FIRST_NORMAL_OID {
+                push(out, me, ObjectAddress::new(ObjClass::TsTemplate, d.template), DepType::Normal);
+            }
+        }
+        ExtObject::TsParser(p) => {
+            let me = ObjectAddress::new(ObjClass::TsParser, p.oid);
+            push(out, me, ObjectAddress::namespace(p.namespace), DepType::Normal);
+        }
+        ExtObject::TsTemplate(t) => {
+            let me = ObjectAddress::new(ObjClass::TsTemplate, t.oid);
+            push(out, me, ObjectAddress::namespace(t.namespace), DepType::Normal);
         }
         ExtObject::Statistic(s) => {
             let me = ObjectAddress::new(ObjClass::Statistic, s.oid);
@@ -1050,6 +1087,7 @@ mod derive_tests {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -1107,7 +1145,7 @@ mod derive_tests {
         data.constraints.insert(CHK, chk);
         data.indexes.insert(
             IDX,
-            Index { filenode: 0,
+            Index { checked_with: 0, filenode: 0,
                 tablespace: 0,
                 oid: IDX,
                 name: "t_pkey".into(),
@@ -1127,6 +1165,7 @@ mod derive_tests {
                     descending: false,
                     nulls_first: false,
                     stat_target: None,
+                    opclass_options: Vec::new(),
                     entry_collation: 0,
                 }],
                 n_key_columns: 1,
@@ -1145,6 +1184,7 @@ mod derive_tests {
                 persistence: Persistence::Permanent,
                 parent: 0,
                 citext_by_ctype: true,
+                keys_by_opclass: true,
             },
         );
         data
@@ -1172,6 +1212,35 @@ mod derive_tests {
         assert!(has(&g, ObjectAddress::constraint(CHK), e, DepType::Normal));
     }
 
+    /// PG `index_create`: an index with no plain key column (an expression over a column) depends on its
+    /// whole table as well as on the column the expression names (`CREATE UNIQUE INDEX ON t(abs(id))`).
+    #[test]
+    fn expression_only_index_depends_on_table_and_column() {
+        let mut data = serial_table();
+        data.constraints.remove(&CON);
+        if let Some(ix) = data.indexes.get_mut(&IDX) {
+            ix.constraint = None;
+            ix.primary = false;
+            ix.keys = vec![IndexKey {
+                column: None,
+                expr: Some(StoredExpr::new("abs(id)").with_deps(vec![ObjectAddress::column(T, 1)])),
+                name: "abs".into(),
+                type_id: TypeId::INT4,
+                collation: 0,
+                expr_collation: 0,
+                opclass: 1978,
+                opclass_options: Vec::new(),
+                descending: false,
+                nulls_first: false,
+                stat_target: None,
+                entry_collation: 0,
+            }];
+        }
+        let g = DepGraph::build(&snapshot_of(data)).expect("graph");
+        assert!(has(&g, ObjectAddress::relation(IDX), ObjectAddress::relation(T), DepType::Auto));
+        assert!(has(&g, ObjectAddress::relation(IDX), ObjectAddress::column(T, 1), DepType::Auto));
+    }
+
     #[test]
     fn identity_sequence_is_internal() {
         let mut data = serial_table();
@@ -1194,10 +1263,21 @@ mod derive_tests {
             populated: true,
         });
         data.relations.insert(16410, v);
+        // A view that reads no column (`SELECT 1 FROM t`) keeps the whole-table reference.
+        let mut w = rel(16411, "w", vec![Column::new(1, "one", TypeId::INT4, 0)]);
+        w.kind = RelKind::View;
+        w.view = Some(ViewDef {
+            query: StoredExpr::new(" SELECT 1 AS one\n   FROM t;").with_deps(vec![ObjectAddress::relation(T)]),
+            check_option: None,
+            populated: true,
+        });
+        data.relations.insert(16411, w);
         let g = DepGraph::build(&snapshot_of(data)).expect("graph");
         let va = ObjectAddress::relation(16410);
         assert!(has(&g, va, ObjectAddress::column(T, 2), DepType::Normal));
-        assert!(has(&g, va, ObjectAddress::relation(T), DepType::Normal));
+        // PostgreSQL's pg_depend lists only the column for a view that reads one.
+        assert!(!has(&g, va, ObjectAddress::relation(T), DepType::Normal));
+        assert!(has(&g, ObjectAddress::relation(16411), ObjectAddress::relation(T), DepType::Normal));
     }
 
     #[test]

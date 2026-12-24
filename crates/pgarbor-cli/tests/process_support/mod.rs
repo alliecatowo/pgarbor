@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+pub mod pty;
 use std::{io::Write, path::{Path, PathBuf}, process::{Command, Output, Stdio}};
 use serde_json::Value;
 

@@ -144,7 +144,11 @@ pub fn open_target_table(
             // Auto-updatable views (amendment pgarbor-sql-rewrite-rls-merge): the statement binds against the base
             // table; `view_dml::rewrite_*` finishes the rewrite after the statement is bound.
             if !super::rule_rewrite::takes_view_as_written(b, rel, kind) {
-                if super::rule_rewrite::has_conditional_instead_rule(rel, kind) {
+                // PG refuses a MERGE into a relation with rules before any view-updatability check.
+                if b.merge_kinds.is_some() {
+                    super::rule_rewrite::reject_merge(b, rel.oid)?;
+                }
+                if super::rule_rewrite::has_conditional_instead_rule(rel, kind, b.env.replica_role()) {
                     return Err(super::view_dml::conditional_rule_error(kind, &rel.name));
                 }
                 return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
@@ -393,7 +397,7 @@ fn nextval_call(seq: Oid) -> Result<BoundExpr> {
         sql_at_local: false,
         identity_next: false,
         input_collation: 0,
-        packed_arg: false,
+        packed_arg: false, written_args: None,
     };
     Ok(BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(proc.ret)))
 }

@@ -13,6 +13,7 @@ use crate::errors;
 use crate::model::stats::{STATS_EXT_DEPENDENCIES, STATS_EXT_EXPRESSIONS, STATS_EXT_MCV, STATS_EXT_NDISTINCT};
 use crate::model::*;
 use crate::naming;
+use crate::persist::{self, stats::index_size_rows, stats::stats_key};
 use crate::ownership::Written;
 use crate::snapshot::CatalogSnapshot;
 use crate::txn::CatalogTxn;
@@ -418,18 +419,31 @@ impl CatalogTxn<'_> {
 
     /// Change the stored statistics of `relation`, creating the row when there is none.
     pub fn update_stats(&mut self, relation: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-        let old = self.data().stats.get(&relation).cloned();
+        // The row as it is now: ANALYZE writes it without the lock that keeps the schema still.
+        let old = self.latest_stats(relation)?;
         let mut new = old.as_deref().cloned().unwrap_or_else(|| RelationStats::new(relation));
         f(&mut new);
         if old.as_deref() == Some(&new) {
             return Ok(());
         }
+        for (index, row) in index_size_rows(old.as_deref(), &new, |i| self.data.indexes.contains_key(&i)) {
+            match row {
+                Some(row) => persist::put_object_version(&mut *self.store, &CatalogObject::Stats(Arc::new(row)), None)?,
+                None => {
+                    self.store.delete(&stats_key(index))?;
+                }
+            }
+        }
         self.put(CatalogObject::Stats(Arc::new(new)))
+    }
+
+    fn latest_stats(&self, relation: Oid) -> Result<Option<Arc<RelationStats>>> {
+        self.stored_stats(relation)
     }
 
     /// Like [`Self::update_stats`], but does nothing for a relation without statistics.
     fn edit_stats(&mut self, relation: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-        if self.data().stats.contains_key(&relation) {
+        if self.latest_stats(relation)?.is_some() {
             self.update_stats(relation, f)?;
         }
         Ok(())
@@ -437,7 +451,7 @@ impl CatalogTxn<'_> {
 
     /// The relation is gone.
     pub(crate) fn forget_relation_stats(&mut self, relation: Oid) -> Result<()> {
-        if self.data().stats.contains_key(&relation) {
+        if self.latest_stats(relation)?.is_some() {
             self.remove(ObjKind::Stats, relation)?;
         }
         Ok(())
@@ -445,6 +459,9 @@ impl CatalogTxn<'_> {
 
     /// The index `index` of `table` is gone.
     pub(crate) fn forget_index_stats(&mut self, table: Oid, index: Oid) -> Result<()> {
+        if self.stored_stats(index)?.is_some() {
+            self.remove(ObjKind::Stats, index)?;
+        }
         self.edit_stats(table, |s| s.indexes.retain(|i| i.index != index))
     }
 

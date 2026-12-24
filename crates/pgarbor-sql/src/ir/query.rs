@@ -91,6 +91,19 @@ pub struct AccessNeeded {
     pub lock: bool,
 }
 
+/// What a range column is to the query text that was bound.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColumnMark {
+    #[default]
+    Plain,
+    /// Named by a column alias list, so the name does not follow the relation's.
+    Aliased,
+    /// Added after the stored text being bound was written: that text cannot name it.
+    Newer,
+    /// Dropped after the stored text was written: it still takes its place in a column alias list.
+    DroppedSince,
+}
+
 /// A column visible through a range entry (after any column-alias list).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -99,6 +112,7 @@ pub struct RangeColumn {
     pub ty: TypeId,
     /// Dropped table columns keep their slot (attnum stability) and are never matched by name.
     pub dropped: bool,
+    pub mark: ColumnMark,
 }
 
 /// One function in a FROM-clause function scan (`ROWS FROM(f(), g())` has several).
@@ -148,10 +162,22 @@ pub enum RangeKind {
         recursive_self: bool,
         /// Collation of each column (0: none known).
         collations: Vec<pgarbor_common::Oid>,
+        /// Index of the owning WITH frame in the binder's frame stack, as bound (amendment
+        /// p22-cte-frame-index); meaningful only while the statement is being bound.
+        frame: usize,
     },
     /// A transition table of the trigger function that runs the statement, by its REFERENCING name
     /// (amendment pgarbor-sql-transition-tables). PG `RTE_NAMEDTUPLESTORE`.
     Transition { name: String, table: TransitionTable },
+    /// What is left of a sub-query that the planner merged into the query around it, for the columns whose values must be
+    /// those the sub-query gave them: `Column { rt_index, attnum }` of this entry stands for the expression (PG
+    /// `PlaceHolderVar`), which reads the same query level. The entry is in no `FROM` clause, and the binder never makes
+    /// one (amendment pgarbor-sql-computed-range).
+    Computed {
+        exprs: Vec<(i16, BoundExpr)>,
+        /// The range entries that took the place of the sub-query (PG `phrels`).
+        members: Vec<u32>,
+    },
 }
 
 /// The rows a statement changed, as an AFTER trigger function reads them (`REFERENCING OLD TABLE` /
@@ -185,6 +211,9 @@ pub struct RangeEntry {
     /// The name used to qualify its columns (`t`, or the alias). Anonymous VALUES / subqueries
     /// without alias use PG's generated names (`*VALUES*`, `unnamed_subquery`).
     pub alias: String,
+    /// The statement wrote that name (PG `rte->alias != NULL`). Kept for table functions written as
+    /// syntax (`JSON_TABLE`, `XMLTABLE`), whose definition prints it even when it is the default one.
+    pub written_alias: bool,
     /// Visible columns in order. For `Relation`: one per attnum slot including dropped ones
     /// (`RangeColumn::dropped`). Column `i` has attnum `i + 1`.
     pub columns: Vec<RangeColumn>,
@@ -275,6 +304,10 @@ pub enum JoinKind {
     Left,
     Right,
     Full,
+    /// The rows of the left side that have a partner, once each. Only the planner makes these two.
+    Semi,
+    /// The rows of the left side that have none.
+    Anti,
 }
 
 /// An explicit JOIN in the FROM tree. `CROSS JOIN` = `Inner` with `quals: None`. `USING`/`NATURAL`
@@ -291,6 +324,17 @@ pub struct JoinItem {
     pub using: Vec<(String, BoundExpr)>,
     /// `USING (...) AS alias`.
     pub using_alias: Option<String>,
+    /// `(...) AS alias`. References are bound to the input columns; only the deparser needs this.
+    pub alias: Option<JoinAlias>,
+}
+
+/// The alias of a parenthesized join.
+// CONTRACT
+#[derive(Clone, Debug, PartialEq)]
+pub struct JoinAlias {
+    pub name: String,
+    /// The column alias list, each name with the `(rt_index, attnum)` its column reads.
+    pub columns: Vec<((u32, u32), String)>,
 }
 
 /// FROM-clause tree. PG `FromExpr`/`JoinExpr`/`RangeTblRef`.
@@ -550,6 +594,8 @@ pub struct BoundCte {
     pub search_cycle: Option<Box<SearchCycle>>,
     /// How many of `columns` were named by a column-alias list, which a stored definition prints back.
     pub aliases: usize,
+    /// What the statement as written needs on its target when a rule put another in its place as the body.
+    pub requires: Vec<super::RulePrivilege>,
 }
 
 /// The `SEARCH` / `CYCLE` clauses of a recursive WITH item. PG `CTESearchClause` / `CTECycleClause`.

@@ -50,7 +50,7 @@ pub(crate) fn make(agg: &BuiltinAggregate, spec: &AggSpec, ctx: &FuncCtx) -> Res
     let arg1 = spec.arg_types.get(1).copied().unwrap_or(TypeId::UNKNOWN);
     let state: Box<dyn AggState> = match agg.oid {
         // string_agg(text, text) / string_agg(bytea, bytea)
-        3538 => Box::new(StringAgg { buf: None }),
+        3538 => Box::new(StringAgg { buf: None, skipped: 0 }),
         3545 => Box::new(ByteaAgg { buf: None }),
         // array_agg(anynonarray) / array_agg(anyarray)
         2335 => Box::new(ArrayAgg { nested: false, elem: arg0.oid, count: 0, inner_dims: Vec::new(), items: Vec::new() }),
@@ -192,6 +192,8 @@ fn key_text(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<String> {
 
 struct StringAgg {
     buf: Option<String>,
+    /// Length of the first row's delimiter, which is not part of the result.
+    skipped: usize,
 }
 
 impl AggState for StringAgg {
@@ -208,11 +210,18 @@ impl AggState for StringAgg {
         };
         let next = match self.buf.take() {
             Some(mut buf) => {
-                crate::text::format::push_checked(&mut buf, delim)?;
-                crate::text::format::push_checked(&mut buf, value)?;
+                // PG `string_agg_transfn` keeps the first row's delimiter in its buffer, and counts it.
+                crate::text::format::check_room(self.skipped + buf.len(), delim.len())?;
+                buf.push_str(delim);
+                crate::text::format::check_room(self.skipped + buf.len(), value.len())?;
+                buf.push_str(value);
                 buf
             }
-            None => value.clone(),
+            None => {
+                self.skipped = delim.len();
+                crate::text::format::check_room(self.skipped, value.len())?;
+                value.clone()
+            }
         };
         self.buf = Some(next);
         Ok(())

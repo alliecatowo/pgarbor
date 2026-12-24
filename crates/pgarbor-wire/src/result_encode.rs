@@ -71,14 +71,18 @@ pub fn send_statement_output(
     send_prepared_result(io, reporter, out, encoded_rows)
 }
 
-/// The rows of each result set of a statement (`StatementOutput::earlier`, then `result`).
-pub type EncodedRows = Vec<Vec<Vec<Option<Vec<u8>>>>>;
+/// The rows of each result set of a statement (`StatementOutput::earlier`, then `result`), and the
+/// warnings their conversion raised.
+pub struct EncodedRows {
+    sets: Vec<Vec<Vec<Option<Vec<u8>>>>>,
+    warnings: Vec<PgError>,
+}
 
 /// Convert the rows of a result before the statement commits. No protocol messages are sent at this point:
 /// a failed conversion leaves no RowDescription or partial set of DataRows on the wire (printtup.c sends
 /// each tuple only after its output functions have completed).
 pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarbor::Result<EncodedRows> {
-    out.earlier
+    let sets: pgarbor::Result<_> = out.earlier
         .iter()
         .chain([&out.result])
         .map(|result| match result {
@@ -87,7 +91,8 @@ pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarb
             }
             _ => Ok(Vec::new()),
         })
-        .collect()
+        .collect();
+    Ok(EncodedRows { sets: sets?, warnings: session.take_output_warnings() })
 }
 
 /// Publish a result checked earlier, after the statement has committed.
@@ -96,8 +101,19 @@ pub fn send_prepared_statement_output(io: &mut ConnIo, reporter: &mut ParamRepor
     send_prepared_result(io, reporter, out, encoded_rows)
 }
 
+/// The end of a result whose rows were sent while the statement ran ([`crate::row_sink`]).
+pub fn send_streamed_end(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput) -> WireResult<()> {
+    send_notices(io, &out.notices)?;
+    if let StatementResult::Rows { tag, .. } = &out.result {
+        io.send(&Backend::CommandComplete { tag: tag.clone() })?;
+    }
+    reporter.note_all(&out.param_status);
+    Ok(())
+}
+
 fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
-    for (result, rows) in out.earlier.iter().chain([&out.result]).zip(encoded_rows) {
+    send_notices(io, &encoded_rows.warnings)?;
+    for (result, rows) in out.earlier.iter().chain([&out.result]).zip(encoded_rows.sets) {
         if let StatementResult::Rows { columns, .. } = result {
             io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
         }
@@ -155,6 +171,7 @@ mod tests {
     #[test]
     fn row_fields_preserve_metadata_and_use_text_for_simple_query() {
         let columns = vec![ColumnInfo {
+            record_shape: -1,
             name: "answer".to_string(),
             type_oid: 23,
             type_mod: -1,

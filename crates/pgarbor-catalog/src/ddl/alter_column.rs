@@ -108,6 +108,7 @@ use super::ext_am::HEAP_OF_PARTITIONED;
 use super::spec::*;
 use crate::acl;
 use crate::errors;
+use crate::model::relation::ATTRIBUTE_VERSION_OPTION;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
@@ -517,6 +518,19 @@ impl<'a> CatalogTxn<'a> {
             self.put(o)?;
         }
         Ok(())
+    }
+
+    /// After `table` or its children gained or lost a column: print the queries over them again, so that
+    /// a column alias list in their text covers the columns there are now (PG prints it on every read).
+    pub fn reprint_queries_over(
+        &mut self,
+        old: &crate::env::CatalogEnv,
+        table: Oid,
+        rewriter: &dyn ExprRewriter,
+    ) -> Result<()> {
+        let tables = self.snapshot()?.inheritance_tree(table);
+        let over = |_, on: &[ObjectAddress]| on.iter().any(|d| d.class == ObjClass::Relation && tables.contains(&d.oid));
+        self.rewrite_dependent_queries(old, &over, rewriter)
     }
 
     /// Re-deparse every stored expression that depends on one of `targets` (any sub-id) through
@@ -1111,7 +1125,10 @@ impl<'a> CatalogTxn<'a> {
             }
             ColumnAttribute::Options(set) => {
                 let idx = find_column(&rel, column)?;
-                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, set, &[])?;
+                // The version is not the user's to set: PG drops it from the list and applies the others.
+                let reserved = |option: &&String| split_option(option).0 == ATTRIBUTE_VERSION_OPTION;
+                let set: Vec<String> = set.iter().filter(|option| !reserved(option)).cloned().collect();
+                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &set, &[])?;
                 self.update_relation(table, |r| {
                     r.columns[idx].options = merged;
                     Ok(())
@@ -1119,7 +1136,9 @@ impl<'a> CatalogTxn<'a> {
             }
             ColumnAttribute::ResetOptions(reset) => {
                 let idx = find_column(&rel, column)?;
-                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], reset)?;
+                let reserved = |option: &&String| split_option(option).0 == ATTRIBUTE_VERSION_OPTION;
+                let reset: Vec<String> = reset.iter().filter(|option| !reserved(option)).cloned().collect();
+                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], &reset)?;
                 self.update_relation(table, |r| {
                     r.columns[idx].options = merged;
                     Ok(())
@@ -1142,6 +1161,9 @@ impl<'a> CatalogTxn<'a> {
             return self.rename_index(rel, new_name);
         }
         self.require_owner(&ObjectAddress::relation(rel))?;
+        if kind == RelKind::Toast && self.system_table_mods {
+            return self.rename_toast(rel, new_name, false);
+        }
         if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&old_name));
         }
@@ -1714,6 +1736,8 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
         }
+        // PG rewrites the table (`AT_REWRITE_ALTER_PERSISTENCE`): its rows become new row versions.
+        self.follow_up(FollowUp::RewriteTable { table });
         Ok(())
     }
 
@@ -1729,13 +1753,22 @@ impl<'a> CatalogTxn<'a> {
             "SET ACCESS METHOD",
         )?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
+        let before = rel.access_method;
         rel.access_method = match (method, default) {
             (Some("heap"), _) if partitioned => HEAP_OF_PARTITIONED,
             (Some(name), _) => self.table_access_method(name)?,
             (None, Some(name)) if !partitioned => self.table_access_method(name)?,
             (None, _) => 0,
         };
-        self.put(CatalogObject::Relation(rel))
+        // PG `ATPrepSetAccessMethod`: a change to a relation with storage is an AT_REWRITE_ACCESS_METHOD rewrite.
+        // A partitioned table has no storage and only records the new method (`ATExecSetAccessMethodNoStorage`).
+        let changed = rel.access_method != before;
+        let storage = rel.kind != RelKind::PartitionedTable;
+        self.put(CatalogObject::Relation(rel))?;
+        if changed && storage {
+            self.follow_up(FollowUp::RewriteAccessMethod { table });
+        }
+        Ok(())
     }
 
     pub fn set_replica_identity(&mut self, table: Oid, setting: &ReplicaIdentitySetting) -> Result<()> {
@@ -1812,6 +1845,18 @@ impl<'a> CatalogTxn<'a> {
                                 index.name, col.name
                             ),
                         ));
+                    }
+                    // PG 18.7 (tablecmds.c, index_check_replica_identity): the NOT NULL must be validated too.
+                    if let Some(con) = snap.not_null_constraint(table, attnum).filter(|c| !c.validated) {
+                        return Err(PgError::new(
+                            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                            format!("cannot use index \"{}\" as replica identity", index.name),
+                        )
+                        .with_detail(format!(
+                            "The constraint \"{}\" on column \"{}\" is marked NOT VALID.",
+                            con.name, col.name
+                        ))
+                        .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
                     }
                 }
                 (ReplicaIdentity::Index, Some(*ioid))

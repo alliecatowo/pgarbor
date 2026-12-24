@@ -30,7 +30,13 @@ fn privileges_on_builtin_schemas_are_stored_and_enforced() {
     let e = s.simple_query("DROP ROLE a").unwrap_err();
     assert_eq!(e.sqlstate.code(), "2BP01");
     assert!(e.detail.unwrap_or_default().contains("privileges for schema pg_catalog"));
-    execute(&mut s, "DROP OWNED BY b; DROP ROLE b; REVOKE USAGE ON SCHEMA pg_catalog, information_schema FROM PUBLIC");
+    // DROP OWNED revokes as the current user, a superuser as the owner: what `a` granted stays, as in PostgreSQL.
+    execute(&mut s, "DROP OWNED BY b");
+    assert_eq!(acl(&mut s, "pg_catalog"), Datum::text("{postgres=UC/postgres,=U/postgres,a=C*/postgres,b=C/a}"));
+    let e = s.simple_query("DROP ROLE b").unwrap_err();
+    assert_eq!((e.sqlstate.code(), e.detail.as_deref()), ("2BP01", Some("privileges for schema pg_catalog")));
+    execute(&mut s, "SET ROLE a; REVOKE CREATE ON SCHEMA pg_catalog FROM b; RESET ROLE; DROP ROLE b");
+    execute(&mut s, "REVOKE USAGE ON SCHEMA pg_catalog, information_schema FROM PUBLIC");
     drop(s);
     db.close().unwrap();
     drop(db);

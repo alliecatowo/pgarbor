@@ -177,3 +177,20 @@ pub(crate) fn acl_vector(items: Vec<Datum>) -> Array {
     }
     array
 }
+
+#[cfg(test)]
+mod acl_tests {
+    use super::d;
+    use pgarbor_types::Datum;
+
+    #[test]
+    fn an_empty_acl_is_a_one_dimensional_array_of_length_zero() {
+        let array = match d::acl_array(Some(&Vec::new())) {
+            Datum::Array(a) => Some(a),
+            _ => None,
+        };
+        assert_eq!(array.as_ref().map(|a| a.dims.clone()), Some(vec![(0, 1)]));
+        assert!(array.is_some_and(|a| a.items.is_empty()));
+        assert!(matches!(d::acl_array(None), Datum::Null));
+    }
+}

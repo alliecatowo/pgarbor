@@ -21,6 +21,9 @@ pub enum LockTag {
     /// A running transaction (PG LOCKTAG_VIRTUALTRANSACTION), held Exclusive by itself. It gets an entry
     /// only once somebody waits for it (`LockManager::wait_for_transaction`).
     VirtualTransaction { branch: BranchId, database: Oid, session: SessionId, txn: TxnId },
+    /// An unconfirmed `INSERT ... ON CONFLICT` row (PG LOCKTAG_SPECULATIVE_TOKEN), held Exclusive by
+    /// the inserting transaction `xid` until it confirms or takes back the row.
+    SpeculativeToken { branch: BranchId, database: Oid, xid: u64, token: u32 },
 }
 
 impl LockTag {
@@ -30,7 +33,8 @@ impl LockTag {
             | LockTag::Key { branch, .. }
             | LockTag::Advisory { branch, .. }
             | LockTag::Object { branch, .. }
-            | LockTag::VirtualTransaction { branch, .. } => *branch,
+            | LockTag::VirtualTransaction { branch, .. }
+            | LockTag::SpeculativeToken { branch, .. } => *branch,
         }
     }
 
@@ -40,7 +44,8 @@ impl LockTag {
             | LockTag::Key { database, .. }
             | LockTag::Advisory { database, .. }
             | LockTag::Object { database, .. }
-            | LockTag::VirtualTransaction { database, .. } => *database,
+            | LockTag::VirtualTransaction { database, .. }
+            | LockTag::SpeculativeToken { database, .. } => *database,
         }
     }
 
@@ -66,6 +71,7 @@ impl LockTag {
             LockTag::Advisory { .. } => "advisory",
             LockTag::Object { .. } => "object",
             LockTag::VirtualTransaction { .. } => "virtualxid",
+            LockTag::SpeculativeToken { .. } => "spectoken",
         })
     }
 
@@ -94,6 +100,7 @@ impl LockTag {
                 format!("object {objid} of class {classid} of database {database}")
             }
             LockTag::VirtualTransaction { session, txn, .. } => format!("virtual transaction {}/{}", session.0, txn.0),
+            LockTag::SpeculativeToken { xid, token, .. } => format!("speculative token {token} of transaction {xid}"),
         })
     }
 
@@ -106,6 +113,7 @@ impl LockTag {
             LockTag::Advisory { .. } => "advisory",
             LockTag::Object { .. } => "object",
             LockTag::VirtualTransaction { .. } => "virtualxid",
+            LockTag::SpeculativeToken { .. } => "spectoken",
         })
     }
 }

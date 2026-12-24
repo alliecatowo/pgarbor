@@ -25,15 +25,16 @@
 //! `depend::role_dependencies` for every role with at least one dependency: `dbid` = the database
 //! OID (5), `classid` = class of the dependent object, `objid`, `objsubid` (column ACLs: attnum, else
 //! 0), `refclassid` 1260 (pg_authid), `refobjid` = role OID, `deptype` 'o' (owner) or 'a' (ACL).
-//! Owner rows for pinned/builtin roles of builtin objects are omitted. Ordered by
+//! Default ACLs (`pg_default_acl`) add 'o' and 'a' rows too. Owner rows for pinned/builtin roles of builtin objects are omitted. Ordered by
 //! (classid, objid, objsubid, refobjid). Partitioned tables and indexes with a tablespace of their own have a
 //! 't' row for it.
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
+use std::sync::OnceLock;
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
-use crate::model::{DepType, ObjectAddress};
-use crate::model::{class_oid, DescriptionKey};
+use crate::env::CatalogEnv;
+use crate::model::{class_oid, DescriptionKey, DepType, ObjClass, ObjectAddress, RelKind};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use std::collections::BTreeSet;
@@ -77,6 +78,48 @@ impl VirtualRelation for PgShdescription {
     }
 }
 
+/// Producer for `pg_seclabel`: the labels of objects other than shared ones (amendment
+/// pgarbor-catalog-seclabel).
+#[derive(Clone, Copy, Debug)]
+pub struct PgSeclabel;
+
+impl VirtualRelation for PgSeclabel {
+    fn oid(&self) -> Oid {
+        relid::PG_SECLABEL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabel_rows(ctx.env.snapshot(), req, self.schema()?, false)
+    }
+}
+
+/// Producer for `pg_shseclabel`: the labels of roles, databases and tablespaces.
+#[derive(Clone, Copy, Debug)]
+pub struct PgShseclabel;
+
+impl VirtualRelation for PgShseclabel {
+    fn oid(&self) -> Oid {
+        relid::PG_SHSECLABEL
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabel_rows(ctx.env.snapshot(), req, self.schema()?, true)
+    }
+}
+
+/// Producer for the view `pg_seclabels` (PG: the labels of `pg_seclabel` and `pg_shseclabel` with
+/// the object's kind, namespace and name). Covers tables, views, materialized views, sequences,
+/// foreign tables and schemas; the other kinds have no labels in PGArbor yet.
+#[derive(Clone, Copy, Debug)]
+pub struct PgSeclabels;
+
+impl VirtualRelation for PgSeclabels {
+    fn oid(&self) -> Oid {
+        relid::PG_SECLABELS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        seclabels_view_rows(&ctx.env, req, self.schema()?)
+    }
+}
+
 /// Producer for `pg_shdepend`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgShdepend;
@@ -102,19 +145,37 @@ fn is_shared_class(classoid: Oid) -> bool {
 }
 
 /// Persisted descriptions plus the builtin ones not overridden by a persisted key, sorted by
-/// (objoid, classoid, objsubid).
-fn merged_descriptions(snapshot: &CatalogSnapshot) -> Vec<(DescriptionKey, &str)> {
+/// (objoid, classoid, objsubid): all of them, or those of the object `object`, which are found without
+/// looking at the others.
+fn merged_descriptions(snapshot: &CatalogSnapshot, object: Option<Oid>) -> Vec<(DescriptionKey, &str)> {
     let persisted = &snapshot.data().descriptions;
-    let mut out: Vec<(DescriptionKey, &str)> = Vec::with_capacity(persisted.len() + builtin::BUILTIN_DESCRIPTIONS.len());
-    out.extend(persisted.iter().map(|(k, v)| (*k, v.as_str())));
-    for &(classoid, objoid, text) in builtin::BUILTIN_DESCRIPTIONS.iter().chain(builtin::OBJECT_DESCRIPTIONS) {
-        let key = DescriptionKey { objoid, classoid, objsubid: 0 };
-        if !persisted.contains_key(&key) {
-            out.push((key, text));
-        }
+    let first = DescriptionKey { objoid: object.unwrap_or(0), classoid: 0, objsubid: i32::MIN };
+    let asked = |objoid: Oid| object.map_or(true, |o| o == objoid);
+    let builtins = builtins_by_object();
+    let from = builtins.partition_point(|(k, _)| k.objoid < first.objoid);
+    let mut out: Vec<(DescriptionKey, &str)> =
+        persisted.range(first..).take_while(|(k, _)| asked(k.objoid)).map(|(k, v)| (*k, v.as_str())).collect();
+    let stored = out.len();
+    out.extend(builtins[from..].iter().take_while(|(k, _)| asked(k.objoid)).filter(|(k, _)| !persisted.contains_key(k)));
+    // Both halves are in order; only a mix of them is not.
+    if stored > 0 && stored < out.len() {
+        out.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
     }
-    out.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
     out
+}
+
+/// The descriptions of the builtin objects in the order of their keys.
+fn builtins_by_object() -> &'static [(DescriptionKey, &'static str)] {
+    static SORTED: OnceLock<Vec<(DescriptionKey, &'static str)>> = OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut all: Vec<_> = builtin::BUILTIN_DESCRIPTIONS
+            .iter()
+            .chain(builtin::OBJECT_DESCRIPTIONS)
+            .map(|&(classoid, objoid, text)| (DescriptionKey { objoid, classoid, objsubid: 0 }, text))
+            .collect();
+        all.sort_by_key(|(k, _)| (k.objoid, k.classoid, k.objsubid));
+        all
+    })
 }
 
 fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
@@ -122,7 +183,7 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
     // A TOAST table goes with its relation, and its index with the columns it is on.
     let mut toast = Vec::new();
     for owner in snapshot.user_relations() {
-        let Some(t) = owner.toast else { continue };
+        let Some(t) = &owner.toast else { continue };
         let mut edge = |dependent, referenced, deptype| toast.push(DepEntry { dependent, referenced, deptype });
         edge(ObjectAddress::relation(t.table), ObjectAddress::relation(owner.oid), DepType::Internal);
         for attnum in [1, 2] {
@@ -136,27 +197,39 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
         .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();
-    edges.sort_by_key(|e| {
-        (
-            e.dependent.class.classid(),
-            e.dependent.oid,
-            e.dependent.sub_id,
-            e.referenced.class.classid(),
-            e.referenced.oid,
-            e.referenced.sub_id,
-            e.deptype.as_char(),
-        )
-    });
-    let mut rows = Vec::with_capacity(edges.len());
+    // PG records a view's query dependencies on its `_RETURN` rule (pg_rewrite, whose OID is the view's
+    // OID), and the rule depends on the view itself (internal). Relation-level edges of a view are the former.
+    let mut found = Vec::with_capacity(edges.len());
     for e in edges {
+        // The relation's own namespace and access method stay on the relation.
+        // A column's edge to its type stays on the column.
+        let rule_of_view = e.dependent.class == ObjClass::Relation
+            && e.dependent.sub_id == 0
+            && e.deptype == DepType::Normal
+            && !matches!(e.referenced.class, ObjClass::Namespace | ObjClass::AccessMethod)
+            && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
+        let (classid, sub_id) = match rule_of_view {
+            true => (class_oid::PG_REWRITE, 0),
+            false => (e.dependent.class.classid(), e.dependent.sub_id),
+        };
+        found.push((classid, e.dependent.oid, sub_id, e.referenced.class.classid(), e.referenced.oid, e.referenced.sub_id, e.deptype.as_char()));
+    }
+    for view in snapshot.user_relations().into_iter().filter(|r| r.view.is_some()) {
+        if keep(req, 1, view.oid) && keep(req, 4, view.oid) {
+            found.push((class_oid::PG_REWRITE, view.oid, 0, class_oid::PG_CLASS, view.oid, 0, DepType::Internal.as_char()));
+        }
+    }
+    found.sort_by_key(|f| (f.0, f.1, f.2, f.3, f.4, f.5, f.6));
+    let mut rows = Vec::with_capacity(found.len());
+    for (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) in found {
         let mut b = RowBuilder::new(schema);
-        b.set("classid", d::oid(e.dependent.class.classid()))
-            .set("objid", d::oid(e.dependent.oid))
-            .set("objsubid", d::int4(e.dependent.sub_id))
-            .set("refclassid", d::oid(e.referenced.class.classid()))
-            .set("refobjid", d::oid(e.referenced.oid))
-            .set("refobjsubid", d::int4(e.referenced.sub_id))
-            .set("deptype", d::char_(e.deptype.as_char()));
+        b.set("classid", d::oid(classid))
+            .set("objid", d::oid(objid))
+            .set("objsubid", d::int4(objsubid))
+            .set("refclassid", d::oid(refclassid))
+            .set("refobjid", d::oid(refobjid))
+            .set("refobjsubid", d::int4(refobjsubid))
+            .set("deptype", d::char_(deptype));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -164,7 +237,7 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
 
 fn description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for (key, text) in merged_descriptions(snapshot) {
+    for (key, text) in merged_descriptions(snapshot, req.oid_eq_on(0)) {
         if is_shared_class(key.classoid) || !keep(req, 0, key.objoid) {
             continue;
         }
@@ -180,7 +253,7 @@ fn description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'sta
 
 fn shared_description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
-    for (key, text) in merged_descriptions(snapshot) {
+    for (key, text) in merged_descriptions(snapshot, req.oid_eq_on(0)) {
         if !is_shared_class(key.classoid) || !keep(req, 0, key.objoid) {
             continue;
         }
@@ -188,6 +261,99 @@ fn shared_description_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema
         b.set("objoid", d::oid(key.objoid))
             .set("classoid", d::oid(key.classoid))
             .set("description", d::text(text));
+        rows.push(b.finish()?);
+    }
+    Ok(rows)
+}
+
+/// The security label rows of the shared (`shared` true, pg_shseclabel) or the other catalog. Columns
+/// are `objoid, classoid, objsubid, provider, label`; pg_shseclabel has no `objsubid`.
+fn seclabel_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel, shared: bool) -> Result<Vec<Row>> {
+    let mut rows = Vec::new();
+    for (key, label) in &snapshot.data().seclabels {
+        if is_shared_class(key.target.classoid) != shared || !keep(req, 0, key.target.objoid) {
+            continue;
+        }
+        let mut b = RowBuilder::new(schema);
+        b.set("objoid", d::oid(key.target.objoid)).set("classoid", d::oid(key.target.classoid));
+        if !shared {
+            b.set("objsubid", d::int4(key.target.objsubid));
+        }
+        b.set("provider", d::text(&key.provider)).set("label", d::text(label));
+        rows.push(b.finish()?);
+    }
+    Ok(rows)
+}
+
+/// The rows of the `pg_seclabels` view (objoid, classoid, objsubid, objtype, objnamespace, objname,
+/// provider, label). The name is qualified unless the object is visible (PG `pg_table_is_visible`).
+fn seclabels_view_rows(env: &CatalogEnv, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
+    let snapshot = env.snapshot();
+    let mut rows = Vec::new();
+    for (key, label) in &snapshot.data().seclabels {
+        let t = &key.target;
+        if !keep(req, 0, t.objoid) {
+            continue;
+        }
+        let (objtype, objnamespace, objname): (&str, Option<Oid>, String) = if t.classoid == class_oid::PG_CLASS
+            && t.objsubid != 0
+        {
+            let Some((ns, _, _)) = snapshot.class_identity(t.objoid) else { continue };
+            let attnum = t.objsubid as i16;
+            let column = match snapshot.relation(t.objoid) {
+                Some(r) => r.column(attnum).map(|c| c.name.clone()),
+                None => crate::ddl::seclabel::SEQUENCE_COLUMNS.get(usize::try_from(attnum - 1).unwrap_or(usize::MAX)).map(|c| c.to_string()),
+            };
+            let Some(column) = column else { continue };
+            let qualified = env.qualified_class_name(t.objoid)?;
+            ("column", Some(ns), format!("{qualified}.{}", pgarbor_types::text::format::quote_identifier(&column)?))
+        } else if t.classoid == class_oid::PG_CLASS {
+            let Some((ns, _, kind)) = snapshot.class_identity(t.objoid) else { continue };
+            let objtype = match kind {
+                RelKind::Table | RelKind::PartitionedTable => "table",
+                RelKind::View => "view",
+                RelKind::MatView => "materialized view",
+                RelKind::Sequence => "sequence",
+                RelKind::ForeignTable => "foreign table",
+                _ => continue,
+            };
+            (objtype, Some(ns), env.qualified_class_name(t.objoid)?)
+        } else if t.classoid == class_oid::PG_NAMESPACE {
+            let Some(namespace) = snapshot.namespace(t.objoid) else { continue };
+            ("schema", Some(t.objoid), pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+        } else if t.classoid == class_oid::PG_AUTHID {
+            let Some(role) = snapshot.data().roles.get(&t.objoid) else { continue };
+            ("role", None, pgarbor_types::text::format::quote_identifier(&role.name)?)
+        } else if t.classoid == class_oid::PG_DATABASE {
+            let Some(database) = snapshot.data().databases.get(&t.objoid) else { continue };
+            ("database", None, pgarbor_types::text::format::quote_identifier(&database.name)?)
+        } else if t.classoid == class_oid::PG_TABLESPACE {
+            let Some(space) = snapshot.data().tablespaces.get(&t.objoid) else { continue };
+            ("tablespace", None, pgarbor_types::text::format::quote_identifier(&space.name)?)
+        } else if t.classoid == class_oid::PG_TYPE {
+            let Some(ty) = snapshot.type_obj(t.objoid) else { continue };
+            let name = pgarbor_types::text::format::quote_identifier(&ty.name)?;
+            let objname = if env.type_is_visible(t.objoid)? {
+                name
+            } else {
+                let Some(namespace) = snapshot.namespace(ty.namespace) else { continue };
+                format!("{}.{name}", pgarbor_types::text::format::quote_identifier(&namespace.name)?)
+            };
+            (if ty.is_domain() { "domain" } else { "type" }, Some(ty.namespace), objname)
+        } else {
+            continue;
+        };
+        let mut b = RowBuilder::new(schema);
+        b.set("objoid", d::oid(t.objoid))
+            .set("classoid", d::oid(t.classoid))
+            .set("objsubid", d::int4(t.objsubid))
+            .set("objtype", d::text(objtype));
+        if let Some(namespace) = objnamespace {
+            b.set("objnamespace", d::oid(namespace));
+        }
+        b.set("objname", d::text(&objname))
+            .set("provider", d::text(&key.provider))
+            .set("label", d::text(label));
         rows.push(b.finish()?);
     }
     Ok(rows)
@@ -225,6 +391,22 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
             found.push((class_oid::PG_POLICY, policy.oid, 0, class_oid::PG_AUTHID, *role, b'r'));
         }
     }
+    // PG `SetDefaultACL`: a default ACL depends on its owner ('o') and on each other role its ACL
+    // names ('a'), like any other object (`recordDependencyOnOwner`, `updateAclDependencies`).
+    for default in snapshot.default_acls() {
+        if default.role >= FIRST_NORMAL_OID {
+            found.push((relid::PG_DEFAULT_ACL, default.oid, 0, class_oid::PG_AUTHID, default.role, b'o'));
+        }
+        let grantees: BTreeSet<Oid> = default
+            .acl
+            .iter()
+            .flat_map(|a| [a.grantee, a.grantor])
+            .filter(|role| *role >= FIRST_NORMAL_OID && *role != default.role)
+            .collect();
+        for role in grantees {
+            found.push((relid::PG_DEFAULT_ACL, default.oid, 0, class_oid::PG_AUTHID, role, b'a'));
+        }
+    }
     found.sort();
     found.dedup();
 
@@ -246,7 +428,8 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
 }
 
 /// Registry slice.
-pub static RELATIONS: &[&dyn VirtualRelation] = &[&PgDepend, &PgDescription, &PgShdescription, &PgShdepend];
+pub static RELATIONS: &[&dyn VirtualRelation] =
+    &[&PgDepend, &PgDescription, &PgShdescription, &PgShdepend, &PgSeclabel, &PgShseclabel, &PgSeclabels];
 
 #[cfg(test)]
 mod tests {

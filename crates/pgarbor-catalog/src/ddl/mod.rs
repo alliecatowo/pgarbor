@@ -42,6 +42,7 @@ pub mod alter_column;
 pub mod alter_table;
 pub mod base_type;
 pub mod comment;
+pub mod seclabel;
 pub mod common;
 pub mod constraint;
 mod default_acl;

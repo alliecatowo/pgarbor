@@ -92,6 +92,20 @@ pub fn insert_or_resolve(
     };
     // The row must be valid even when it will not be stored (PG `ExecInsert`: `ExecConstraints` first).
     dml_insert::check_new_row(ex, td, &full_row, pgarbor_sql::ir::WcoKind::RlsInsert)?;
+    if index_maint::speculative_arbiters(td, arbiters) {
+        // PG `ExecInsert`: look, holding no key; insert speculatively; on a conflict look again.
+        let mut ticks = 0u32;
+        loop {
+            ex.tick(&mut ticks)?;
+            if let Some(found) = index_maint::find_conflict_holding(ex, td, &full_row, arbiters, lock, false)? {
+                return resolve_conflict(ex, td, root, conflict, &full_row, (found, lock.unwrap_or(LockMode::ForUpdate)), state);
+            }
+            if let Some(rowid) = dml_insert::store_speculative_row(ex, td, &full_row, arbiters)? {
+                state.touched.insert((td.oid, rowid));
+                return Ok(ConflictOutcome::Inserted { rowid, row: full_row });
+            }
+        }
+    }
     // PG computes the keys once to look and again to insert, holding no key while it computes. A
     // writer that took a key meanwhile sends it back to look.
     let computed: Vec<&IndexDesc> = td.indexes.iter().filter(|i| index_maint::computed_arbiter(i, arbiters)).collect();
@@ -183,11 +197,14 @@ fn resolve_conflict(
         }
     }
     let mut new_row = target;
-    for (attnum, expr) in assignments.iter() {
-        let value = eval::eval(ex, expr, &eval_row)?;
-        let slot = slot_index(root.ncols(), *attnum)?;
-        new_row[slot] = value;
-    }
+    ex.per_row(|ex| {
+        for (attnum, expr) in assignments.iter() {
+            let value = eval::eval(ex, expr, &eval_row)?;
+            let slot = slot_index(root.ncols(), *attnum)?;
+            new_row[slot] = value;
+        }
+        Ok(())
+    })?;
     // SET expressions use the target layout. `apply_update` computes the stored generated columns of the
     // leaf, once, after its BEFORE UPDATE triggers.
     let new_row = partition::convert_row(root, td, &new_row);

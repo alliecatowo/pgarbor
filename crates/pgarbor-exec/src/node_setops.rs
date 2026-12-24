@@ -10,28 +10,27 @@
 //! Output row = input row (junk columns are stripped by a `Project` above).
 //!
 //! ## SetOp (`SetOpNode{cmd, left, right}`; all slots compared, NULLs equal)
-//! Drain `right` into a multiset (`HashMap<key bytes, count>`), then stream `left`:
-//! * `Intersect`: emit a left row the first time its key is seen if the key is present in `right`
-//!   (distinct result); `IntersectAll`: each key is emitted `min(left_count, right_count)` times (emit
-//!   while the remaining right count is > 0, decrementing it);
-//! * `Except`: emit a left row the first time its key is seen if the key is ABSENT from `right`;
-//!   `ExceptAll`: each key `max(left_count - right_count, 0)` times (skip the first `right_count`
-//!   occurrences of the key, emit the rest, i.e. decrement a remaining-right counter per key).
-//! Output order follows the left input (first occurrence order). Output row = left row layout.
+//! Group `left` by key, keeping the first row of each and its count, then count the `right` rows of
+//! those keys. A group gives: `Intersect` one row if it is in `right`; `IntersectAll`
+//! `min(left, right)` rows; `Except` one row if it is not in `right`; `ExceptAll`
+//! `max(left - right, 0)` rows.
+//! Output order follows the left input (first occurrence order, copies of a group together). Output row = left row layout.
 //! `rescan(params)` restarts both children and clears state.
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{DistinctNode, DistinctStrategy, PlanNode, SetOpCmd, SetOpNode};
+use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::compare::cmp_sort;
 use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::hash_memory::HashMemory;
 use crate::runtime::{Executor, Row, RowSource};
-use crate::sortutil::row_key_bytes;
+use crate::sortutil::{compare_keys, row_key_bytes, SortKeyRt};
 use pgarbor_types::compare::{has_equality_key, not_distinct};
 use pgarbor_types::text::collate::with_collation;
 
@@ -77,8 +76,10 @@ struct DistinctOp {
     hashed: bool,
     input: Box<dyn RowSource>,
     key: KeySpec,
-    /// Hashed mode: keys already emitted.
+    /// Hashed mode: keys already met.
     seen: HashSet<Vec<u8>>,
+    /// Hashed mode: the first row of each group, once all the input has been read.
+    groups: Option<VecDeque<Row>>,
     /// Sorted mode: key of the previous input row.
     last: Option<Vec<u8>>,
     /// Sorted mode over a type whose keys do not tell which values are equal (cube) or anonymous
@@ -105,8 +106,9 @@ impl DistinctOp {
     }
 }
 
-impl RowSource for DistinctOp {
-    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+impl DistinctOp {
+    /// The next input row that starts a group.
+    fn fresh(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
             let row = match self.input.next(ex)? {
                 Some(r) => r,
@@ -144,9 +146,29 @@ impl RowSource for DistinctOp {
         }
     }
 
+}
+
+impl RowSource for DistinctOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        // A hash table is filled before the first group comes out, as PG's HashAggregate does, so that an error from
+        // a later row is raised under LIMIT too. Without keys there is one group, and PG stops at its first row.
+        if !self.hashed || self.key.slots.is_empty() {
+            return self.fresh(ex);
+        }
+        if self.groups.is_none() {
+            let mut groups = VecDeque::new();
+            while let Some(row) = self.fresh(ex)? {
+                groups.push_back(row);
+            }
+            self.groups = Some(groups);
+        }
+        Ok(self.groups.as_mut().and_then(VecDeque::pop_front))
+    }
+
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.input.rescan(ex, params)?;
         self.seen.clear();
+        self.groups = None;
         self.last = None;
         self.emitted = None;
         if let Some(memory) = &mut self.memory {
@@ -160,87 +182,189 @@ impl RowSource for DistinctOp {
     }
 }
 
-/// INTERSECT / EXCEPT [ALL] operator (module docs). `right_counts` is the multiset of the right input,
-/// consumed in place by the `*All` variants (the remaining count per key).
+/// INTERSECT / EXCEPT [ALL] operator (module docs). Only one row of each distinct left key is held,
+/// with the number of its occurrences on both sides (PG `nodeSetOp.c`, hashed).
 struct SetOpOp {
     cmd: SetOpCmd,
     left: Box<dyn RowSource>,
     right: Box<dyn RowSource>,
     key: KeySpec,
-    right_counts: HashMap<Vec<u8>, u64>,
-    right_drained: bool,
-    /// Distinct variants: keys already emitted from the left input.
-    seen: HashSet<Vec<u8>>,
+    /// Index into `groups` of every left key.
+    index: HashMap<Vec<u8>, usize>,
+    /// The groups in the order the left input first showed them; emitted ones are removed.
+    groups: VecDeque<SetOpGroup>,
+    filled: bool,
+    /// Copies of the front group's row still to be returned.
+    pending: u64,
     counter: u32,
 }
 
+struct SetOpGroup {
+    row: Row,
+    left: u64,
+    right: u64,
+}
+
 impl SetOpOp {
-    /// Drain the right input into `right_counts` (once per pass).
-    fn drain_right(&mut self, ex: &mut Executor) -> Result<()> {
-        while let Some(row) = self.right.next(ex)? {
+    /// Read both inputs: all of the left one, then the right one unless the left was empty
+    /// (PG `setop_fill_hash_table`).
+    fn fill(&mut self, ex: &mut Executor) -> Result<()> {
+        while let Some(row) = self.left.next(ex)? {
             ex.tick(&mut self.counter)?;
             let key = self.key.key(ex, &row)?;
-            *self.right_counts.entry(key).or_insert(0) += 1;
+            match self.index.entry(key) {
+                Entry::Occupied(e) => {
+                    if let Some(group) = self.groups.get_mut(*e.get()) {
+                        group.left += 1;
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(self.groups.len());
+                    self.groups.push_back(SetOpGroup { row, left: 1, right: 0 });
+                }
+            }
         }
-        self.right_drained = true;
+        if !self.groups.is_empty() {
+            while let Some(row) = self.right.next(ex)? {
+                ex.tick(&mut self.counter)?;
+                let key = self.key.key(ex, &row)?;
+                if let Some(group) = self.index.get(&key).and_then(|&i| self.groups.get_mut(i)) {
+                    group.right += 1;
+                }
+            }
+        }
+        self.index = HashMap::new();
+        self.filled = true;
         Ok(())
     }
 
-    /// Whether a left row with this key is emitted. Consumes one right occurrence for the `*All`
-    /// variants (PG: `nodeSetOp.c`, per-group counters `first_flag`/`numLeft`/`numRight`).
-    fn admit(&mut self, key: Vec<u8>) -> bool {
+    /// How many rows a group gives.
+    fn copies(&self, group: &SetOpGroup) -> u64 {
         match self.cmd {
-            SetOpCmd::Intersect => {
-                let in_right = self.right_counts.contains_key(&key);
-                in_right && self.seen.insert(key)
-            }
-            SetOpCmd::IntersectAll => match self.right_counts.get_mut(&key) {
-                Some(c) if *c > 0 => {
-                    *c -= 1;
-                    true
-                }
-                _ => false,
-            },
-            SetOpCmd::Except => {
-                let in_right = self.right_counts.contains_key(&key);
-                !in_right && self.seen.insert(key)
-            }
-            SetOpCmd::ExceptAll => match self.right_counts.get_mut(&key) {
-                // The first `right_count` occurrences cancel out against the right side.
-                Some(c) if *c > 0 => {
-                    *c -= 1;
-                    false
-                }
-                _ => true,
-            },
+            SetOpCmd::Intersect => u64::from(group.right > 0),
+            SetOpCmd::IntersectAll => group.left.min(group.right),
+            SetOpCmd::Except => u64::from(group.right == 0),
+            SetOpCmd::ExceptAll => group.left.saturating_sub(group.right),
         }
     }
 }
 
 impl RowSource for SetOpOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if !self.right_drained {
-            self.drain_right(ex)?;
+        // An error of a later row is raised even if a LIMIT above wants only the first.
+        if !self.filled {
+            self.fill(ex)?;
         }
-        loop {
-            let row = match self.left.next(ex)? {
-                Some(r) => r,
-                None => return Ok(None),
-            };
+        while let Some(group) = self.groups.front() {
             ex.tick(&mut self.counter)?;
-            let key = self.key.key(ex, &row)?;
-            if self.admit(key) {
-                return Ok(Some(row));
+            if self.pending == 0 {
+                self.pending = self.copies(group);
+                if self.pending == 0 {
+                    self.groups.pop_front();
+                    continue;
+                }
             }
+            self.pending -= 1;
+            return Ok(if self.pending == 0 {
+                self.groups.pop_front().map(|g| g.row)
+            } else {
+                Some(group.row.clone())
+            });
         }
+        Ok(None)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.left.rescan(ex, params)?;
         self.right.rescan(ex, params)?;
-        self.right_counts.clear();
-        self.right_drained = false;
-        self.seen.clear();
+        self.index.clear();
+        self.groups.clear();
+        self.filled = false;
+        self.pending = 0;
+        Ok(())
+    }
+}
+
+/// One sorted input of a [`MergedSetOp`].
+struct SortedSide {
+    input: Box<dyn RowSource>,
+    /// The row after those that were counted.
+    next: Option<Row>,
+    started: bool,
+}
+
+impl SortedSide {
+    fn new(input: Box<dyn RowSource>) -> SortedSide {
+        SortedSide { input, next: None, started: false }
+    }
+
+    fn peek(&mut self, ex: &mut Executor) -> Result<Option<&Row>> {
+        if !self.started {
+            self.started = true;
+            self.next = self.input.next(ex)?;
+        }
+        Ok(self.next.as_ref())
+    }
+
+    /// Go past the rows that are equal to `row`, and count them.
+    fn count(&mut self, ex: &mut Executor, keys: &[SortKeyRt], row: &Row, counter: &mut u32) -> Result<u64> {
+        let mut n = 0;
+        while let Some(next) = self.peek(ex)? {
+            if compare_keys(ex, keys, next, row)? != Ordering::Equal {
+                break;
+            }
+            ex.tick(counter)?;
+            n += 1;
+            self.next = self.input.next(ex)?;
+        }
+        Ok(n)
+    }
+}
+
+/// INTERSECT / EXCEPT [ALL] of inputs that are sorted on all columns (PG `setop_retrieve_sorted`).
+struct MergedSetOp {
+    cmd: SetOpCmd,
+    sides: [SortedSide; 2],
+    /// One for each column, so that a row is its own key.
+    keys: Vec<SortKeyRt>,
+    /// A row, and how often it is still to be returned.
+    row: Row,
+    copies: u64,
+    counter: u32,
+}
+
+impl RowSource for MergedSetOp {
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        while self.copies == 0 {
+            let [left, right] = &mut self.sides;
+            let Some(row) = left.peek(ex)?.cloned() else { return Ok(None) };
+            let of_left = left.count(ex, &self.keys, &row, &mut self.counter)?;
+            while let Some(other) = right.peek(ex)? {
+                if compare_keys(ex, &self.keys, other, &row)? != Ordering::Less {
+                    break;
+                }
+                ex.tick(&mut self.counter)?;
+                right.next = right.input.next(ex)?;
+            }
+            let of_right = right.count(ex, &self.keys, &row, &mut self.counter)?;
+            self.copies = match self.cmd {
+                SetOpCmd::Intersect => u64::from(of_right > 0),
+                SetOpCmd::IntersectAll => of_left.min(of_right),
+                SetOpCmd::Except => u64::from(of_right == 0),
+                SetOpCmd::ExceptAll => of_left.saturating_sub(of_right),
+            };
+            self.row = row;
+        }
+        self.copies -= 1;
+        Ok(Some(self.row.clone()))
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        for side in &mut self.sides {
+            side.input.rescan(ex, params)?;
+            (side.next, side.started) = (None, false);
+        }
+        self.copies = 0;
         Ok(())
     }
 }
@@ -261,8 +385,8 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         types.push(col.ty);
     }
     let hashed = matches!(n.strategy, DistinctStrategy::Hashed);
-    // The table is sized for the groups expected, not for the input rows the node shows.
-    let expected = pgarbor_plan::cost::estimate_distinct(node.est.rows, types.len())?;
+    // The table is sized for the groups expected, which are the rows the node shows.
+    let expected = node.est.rows;
     let memory = if hashed && b.stats.is_some() { HashMemory::new(b.cx, &[(types.len(), expected)], &[], &[]) } else { None };
     let input = b.child(&n.input)?;
     Ok(Box::new(DistinctOp {
@@ -270,6 +394,7 @@ pub fn build_distinct(node: &PlanNode, n: &DistinctNode, b: &mut BuildCtx) -> Re
         input,
         key: KeySpec { types, collations: n.collations.clone(), slots },
         seen: HashSet::new(),
+        groups: None,
         last: None,
         emitted: None,
         by_comparison: None,
@@ -290,14 +415,27 @@ pub fn build_setop(node: &PlanNode, n: &SetOpNode, b: &mut BuildCtx) -> Result<B
     let slots: Vec<usize> = (0..width).collect();
     let left = b.child(&n.left)?;
     let right = b.child(&n.right)?;
+    if n.sorted {
+        let key = |(i, ty): (usize, &TypeId)| SortKeyRt {
+            expr: BoundExpr::input_ref(i as u32, *ty),
+            ty: *ty,
+            collation: n.collations.get(i).copied().unwrap_or(0),
+            descending: false,
+            nulls_first: false,
+            using_op: None,
+        };
+        let keys = types.iter().enumerate().map(key).collect();
+        return Ok(Box::new(MergedSetOp { cmd: n.cmd, sides: [SortedSide::new(left), SortedSide::new(right)], keys, row: Vec::new(), copies: 0, counter: 0 }));
+    }
     Ok(Box::new(SetOpOp {
         cmd: n.cmd,
         left,
         right,
         key: KeySpec { types, collations: n.collations.clone(), slots },
-        right_counts: HashMap::new(),
-        right_drained: false,
-        seen: HashSet::new(),
+        index: HashMap::new(),
+        groups: VecDeque::new(),
+        filled: false,
+        pending: 0,
         counter: 0,
     }))
 }
@@ -355,9 +493,10 @@ mod tests {
             left: Box::new(VecSource { rows: left, pos: 0 }),
             right: Box::new(VecSource { rows: right, pos: 0 }),
             key: key1(),
-            right_counts: HashMap::new(),
-            right_drained: false,
-            seen: HashSet::new(),
+            index: HashMap::new(),
+            groups: VecDeque::new(),
+            filled: false,
+            pending: 0,
             counter: 0,
         }
     }
@@ -368,6 +507,7 @@ mod tests {
             input: Box::new(VecSource { rows: input, pos: 0 }),
             key: key1(),
             seen: HashSet::new(),
+            groups: None,
             last: None,
             emitted: None,
             by_comparison: None,

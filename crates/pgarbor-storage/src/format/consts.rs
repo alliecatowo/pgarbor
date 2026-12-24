@@ -48,7 +48,26 @@ pub const FEATURE_REQUIRED_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 pub const FEATURE_ROW_PLACEMENT: u64 = 1 << 32;
 // CONTRACT
 /// Feature bits this build understands.
-pub const KNOWN_FEATURES: u64 = FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS;
+pub const KNOWN_FEATURES: u64 =
+    FEATURE_ROW_PLACEMENT | FEATURE_LONG_VALUES | FEATURE_LONG_KEYS | FEATURE_PREPARED_XACTS | FEATURE_PAGE_ROOM | FEATURE_COMPOSITE_VERSIONS
+    | FEATURE_BUILTIN_FAMILY_MEMBERS;
+// CONTRACT
+/// Required: the catalog holds a stored copy of a built-in operator family (amendment
+/// `pgarbor-storage-builtin-families`), which a build that does not know it would list beside the compiled-in
+/// one. Set by the `ALTER OPERATOR FAMILY` that stores one; never cleared. Bit 37 is [`FEATURE_COMPOSITE_VERSIONS`].
+pub const FEATURE_BUILTIN_FAMILY_MEMBERS: u64 = 1 << 38;
+// CONTRACT
+/// Required: some stored composite value carries the version of its row type (amendment
+/// `pgarbor-types-attribute-versions`), which older builds cannot read. Set by the commit that writes the
+/// first one; never cleared.
+pub const FEATURE_COMPOSITE_VERSIONS: u64 = 1 << 37;
+// CONTRACT
+/// Required: some table records the room on its pages, which a build that does not know it would overfill
+/// (amendment `core-page-space`). Set by the VACUUM that first records some; never cleared.
+pub const FEATURE_PAGE_ROOM: u64 = 1 << 36;
+/// The directory may hold transactions of two-phase commit: a build that does not know them would let
+/// others write the rows they have locked. Set by the first `PREPARE TRANSACTION`.
+pub const FEATURE_PREPARED_XACTS: u64 = 1 << 35;
 // CONTRACT
 /// Required: some heap row has a header that lists its long values (amendment `exec-toast-values`). Set by
 /// the first commit after such a row was written; never cleared.

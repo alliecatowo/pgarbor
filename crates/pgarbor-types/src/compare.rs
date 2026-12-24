@@ -428,30 +428,8 @@ fn array_cmp(env: &dyn TypeEnv, elem: &Kind, x: &Array, y: &Array, eq: bool) -> 
 
 /// The type and declared collation of each live (non-dropped) field of composite `oid`, paired with the
 /// matching values.
-fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a [Datum]) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
-    let fields = env
-        .composite_fields(oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
-    let live = fields.iter().filter(|f| !f.dropped).count();
-    let mut out = Vec::with_capacity(live);
-    if vals.len() == fields.len() {
-        for (f, v) in fields.iter().zip(vals.iter()) {
-            if !f.dropped {
-                out.push(((f.type_id.oid, f.collation), v));
-            }
-        }
-    } else if vals.len() == live {
-        for (f, v) in fields.iter().filter(|f| !f.dropped).zip(vals.iter()) {
-            out.push(((f.type_id.oid, f.collation), v));
-        }
-    } else {
-        return Err(PgError::internal(format!(
-            "record value has {} fields but composite type {oid} has {} columns",
-            vals.len(),
-            live
-        )));
-    }
-    Ok(out)
+fn composite_pairs<'a>(env: &dyn TypeEnv, oid: Oid, vals: &'a crate::datum::Record) -> Result<Vec<((Oid, Oid), &'a Datum)>> {
+    crate::record_version::attributes_as(env, oid, vals, |f| (f.type_id.oid, f.collation))
 }
 
 /// The type name of a column of an anonymous record, which carries no descriptor: the usual type of the
@@ -509,29 +487,8 @@ fn check_similar_columns(a: &Datum, b: &Datum, column: usize) -> Result<()> {
     ))
 }
 
-fn column_count_error() -> PgError {
-    PgError::new(SqlState::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns")
-}
-
-fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
+fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &crate::datum::Record, y: &crate::datum::Record, eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
-        if x.len() != y.len() {
-            // PG `record_cmp` and `record_eq` compare the columns both sides have; only when all of them
-            // are equal does the count matter. The column types are those of the side that has the type.
-            let own = composite_pairs(env, *oid, x).or_else(|_| composite_pairs(env, *oid, y))?;
-            for (((toid, collation), _), (a, b)) in own.iter().zip(x.iter().zip(y)) {
-                require_comparable(env, *toid, eq)?;
-                if a.is_null() && b.is_null() {
-                    continue;
-                }
-                let k = classify(env, *toid)?;
-                let o = with_collation(env, *collation, |env| cmp_nullable(env, &k, a, b, eq))?;
-                if o != Ordering::Equal {
-                    return Ok(o);
-                }
-            }
-            return Err(column_count_error());
-        }
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
         for (column, (((toid, collation), a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
@@ -569,8 +526,12 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             return Ok(o);
         }
     }
+    // Only rows that agree on every column they share are told that their widths differ.
     if x.len() != y.len() {
-        return Err(column_count_error());
+        return Err(PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            "cannot compare record types with different numbers of columns",
+        ));
     }
     Ok(Ordering::Equal)
 }
@@ -1251,7 +1212,7 @@ mod tests {
     fn unknown_record_column_fails_only_when_reached() {
         // PG record_cmp: columns before the unknown one decide first; equal columns reach it and fail.
         let ty = crate::anon_record::record_type(env(), [TypeId::INT4, TypeId::of(oids::UNKNOWN)]).unwrap();
-        let row = |n: i32| Datum::Record(vec![Datum::Int4(n), Datum::text("a")]);
+        let row = |n: i32| Datum::record(vec![Datum::Int4(n), Datum::text("a")]);
         assert_eq!(cmp_datums(env(), ty, &row(1), &row(2)).unwrap(), Ordering::Less);
         let e = cmp_datums(env(), ty, &row(1), &row(1)).unwrap_err();
         assert_eq!(e.message, "could not identify a comparison function for type unknown");
@@ -1345,7 +1306,7 @@ mod tests {
     #[test]
     fn anonymous_records() {
         let t = TypeId::RECORD;
-        let r = |v: Vec<Datum>| Datum::Record(v);
+        let r = |v: Vec<Datum>| Datum::record(v);
         assert_eq!(
             cmp_datums(
                 env(),
@@ -1381,7 +1342,7 @@ mod tests {
     fn anonymous_records_compare_by_their_shape() {
         let env = crate::registry::builtin_env();
         let ty = anon_record::record_type(env, [TypeId::of(oids::BPCHAR)]).unwrap();
-        let row = |s: &str| Datum::Record(vec![Datum::Text(s.into())]);
+        let row = |s: &str| Datum::record(vec![Datum::Text(s.into())]);
         assert_eq!(cmp_datums(env, ty, &row("a "), &row("a")).unwrap(), Ordering::Equal);
     }
 

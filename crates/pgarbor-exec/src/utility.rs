@@ -25,6 +25,7 @@ use pgarbor_catalog::model::{acl_mode, IndexMethod, ObjClass, Persistence, RelKi
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::partition;
 use pgarbor_catalog::snapshot::{CatalogSnapshot, ClassRef};
+use pgarbor_catalog::CatalogVersion;
 use pgarbor_common::kv::{KvIter, KvRead};
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::physical::{stored_row, HeapLayout};
@@ -172,7 +173,14 @@ fn lock_descendants(cx: &mut ExecContext, root: Oid, mode: CoreLockMode, policy:
 
 /// The catalog as committed now, with the transaction's own changes.
 pub(crate) fn latest_catalog(cx: &ExecContext) -> Result<CatalogSnapshot> {
-    CatalogSnapshot::load(&LatestKv(&*cx.txn))
+    let latest = LatestKv(&*cx.txn);
+    // Every change of the catalog gives it a new version. Under the same one the statement's is the latest,
+    // unless it still reads a partition that is being detached.
+    let held = cx.se.env.snapshot();
+    if held.version() != CatalogVersion::ZERO && !held.reads_detaching() && pgarbor_catalog::persist::read_version(&latest)? == held.version() {
+        return Ok(held.clone());
+    }
+    CatalogSnapshot::load(&latest)
 }
 
 /// For a lock taken in the middle of a statement: from here on read definitions as committed now, as PG does
@@ -264,12 +272,12 @@ pub fn exec_call(cx: &mut ExecContext, c: &BoundCall) -> Result<ExecResult> {
                 Vec::new()
             } else if outs.len() == 1 {
                 match out {
-                    Datum::Record(mut v) if v.len() == 1 => vec![v.pop().unwrap_or(Datum::Null)],
+                    Datum::Record(v) if v.len() == 1 => v.into_fields(),
                     other => vec![other],
                 }
             } else {
                 match out {
-                    Datum::Record(v) => v,
+                    Datum::Record(v) => v.into_fields(),
                     _ => vec![Datum::Null; outs.len()],
                 }
             }
@@ -394,6 +402,10 @@ pub fn exec_maintenance(
         }
         MaintenanceKind::Checkpoint => {
             require_checkpoint_privilege(cx)?;
+            // Every commit is durable already: the checkpoint that was asked for is complete.
+            if let Some(stats) = cx.txn.stats() {
+                stats.server().checkpoint();
+            }
             Ok(ExecResult::command("CHECKPOINT"))
         }
         // Every relation such a command names is one of the system, and those stay where they are.
@@ -406,8 +418,12 @@ pub fn exec_maintenance(
         MaintenanceKind::Reindex => reindex(cx, targets, false, false, tablespace),
         MaintenanceKind::ReindexMultiple(_) => reindex(cx, targets, false, true, tablespace),
         MaintenanceKind::ReindexConcurrently { multiple } => reindex(cx, targets, true, multiple, tablespace),
-        MaintenanceKind::ReindexEmptySchema { .. } => {
+        MaintenanceKind::ReindexEmptySchema { concurrently, catalogs } => {
             reindex_tablespace(cx, tablespace)?;
+            if concurrently && catalogs {
+                let warning = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot reindex system catalogs concurrently, skipping all");
+                cx.notice(warning.with_severity(Severity::Warning));
+            }
             Ok(ExecResult::command("REINDEX"))
         }
         MaintenanceKind::ReindexNotOwner { schema, .. } => {
@@ -470,6 +486,7 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
+        crate::temp::check_not_other_temp(&cx.se.env, table, "cluster")?;
         crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     // The leaf partitions of a partitioned table that the role may MAINTAIN.
@@ -500,6 +517,8 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
             .flat_map(|&(table, index)| {
                 snap.indexes_of(table)
                     .into_iter()
+                    // A TOAST index is derived from its owner and stored nowhere, so its flag has no row to change.
+                    .filter(|i| !snap.toast_indexes().any(|t| t.oid == i.oid))
                     .filter(move |i| i.clustered != (i.oid == index))
                     .map(move |i| (i.oid, i.oid == index))
             })
@@ -524,6 +543,10 @@ fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecR
         (None, None) => clustered_tables(cx, &snap)?,
     };
     for table in tables {
+        // CLUSTER of every clustered table passes over those of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, table) {
+            continue;
+        }
         crate::rel_locks::lock_relation(cx, table, CoreLockMode::AccessExclusive)?;
         cx.txn.ensure_rewrite_snapshot(&[table])?;
         cluster_table(cx, table, verbose)?;
@@ -551,7 +574,8 @@ fn cluster_table(cx: &mut ExecContext, table: Oid, verbose: bool) -> Result<()> 
         // PG `plan_cluster_use_sort` compares costs. Approximated here: a btree is scanned while the
         // table has never been measured and sorted afterwards.
         let measured = snap.relation_stats(table).is_some_and(|s| s.tuples >= 0.0);
-        let how = if index.method == IndexMethod::Btree && measured {
+        let btree = index.method == IndexMethod::Btree;
+        let how = if cluster_sorts(&cx.se, btree) || (btree && measured) {
             "sequential scan and sort".to_string()
         } else {
             format!("index scan on \"{}\"", index.name)
@@ -601,16 +625,22 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
     }
     let found = (rows.len(), layout.pages());
     let slots: Vec<u64> = rows.keys().copied().collect();
+    let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
     let order = match point_gist_order(ex, td, index, &rows)? {
         Some(order) => order,
+        None if cluster_sorts(&ex.cx.se, btree.is_some()) => {
+            // PG `plan_cluster_use_sort`: with index scans disabled the sequential scan and sort wins, so
+            // the rows keep the order a sort of the heap order gives (ties included).
+            let idx = btree.ok_or_else(|| PgError::internal("CLUSTER sort without a btree index"))?;
+            sorted_order(ex, idx, &rows)?
+        }
         None => {
-            let btree = td.index(index).filter(|i| i.method == IndexMethod::Btree);
             let interval = match btree {
                 Some(idx) => index_key::interval_for_bounds(&ex.cx.se.env, idx.oid, &idx.key_cols, &[], None, None)?,
                 None => None,
             };
             let (Some(idx), Some(interval)) = (btree, interval) else {
-                rowstore::renumber_rows(ex, td.oid)?;
+                rowstore::renumber_rows(ex, td.oid, None)?;
                 return Ok(found);
             };
             btree_order(ex, idx, &interval)?
@@ -635,12 +665,37 @@ fn reorder_rows(ex: &mut Executor, td: &tabledesc::TableDesc, index: Oid) -> Res
         rowstore::move_row(ex, td, to, r.version, &r.values, &r.row)?;
     }
     if moved {
-        index_maint::rebuild_all(ex, td)?;
+        index_maint::rebuild_unchecked(ex, td)?;
     }
     Ok(found)
 }
 
 /// Row ids in the key order of the btree index `idx`.
+/// Whether CLUSTER sorts the heap instead of walking a btree index: the planner's choice when index scans
+/// are off (PG `plan_cluster_use_sort`: the index path then carries `disable_cost` and loses).
+fn cluster_sorts(se: &crate::context::SessionEnv<'_>, btree: bool) -> bool {
+    let index_scans = se.guc.get("enable_indexscan").map_or(true, |v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"));
+    btree && !index_scans
+}
+
+/// The rowids of a CLUSTER sort: the rows in heap order, sorted by their btree key (the key without the
+/// rowid suffix), with the quicksort of PG's tuplesort, so equal keys keep the order that sort leaves them in.
+fn sorted_order(ex: &mut Executor, idx: &tabledesc::IndexDesc, rows: &BTreeMap<u64, ClusteredRow>) -> Result<Vec<u64>> {
+    let mut keyed: Vec<(Vec<u8>, u64)> = Vec::with_capacity(rows.len());
+    let mut ticks = 0u32;
+    for (&rowid, r) in rows {
+        ex.tick(&mut ticks)?;
+        let key = match index_key::make_entry(ex, idx, rowid, &r.row)? {
+            Some(entry) if entry.probe.is_none() => entry.key[..entry.key.len().saturating_sub(8)].to_vec(),
+            Some(entry) => entry.key,
+            None => Vec::new(),
+        };
+        keyed.push((key, rowid));
+    }
+    crate::sortutil::tuple_sort(&mut keyed, &mut |a, b| Ok(a.0.cmp(&b.0)))?;
+    Ok(keyed.into_iter().map(|(_, rowid)| rowid).collect())
+}
+
 fn btree_order(ex: &mut Executor, idx: &tabledesc::IndexDesc, interval: &index_key::KeyInterval) -> Result<Vec<u64>> {
     let mut order = Vec::new();
     let mut after: Option<Vec<u8>> = None;
@@ -768,7 +823,7 @@ const INDEX_BATCH: usize = 1024;
 const PG_CHECKPOINT_ROLE: Oid = 4544;
 
 /// `pg_maintain` predefined role (builtin oid 6337).
-const PG_MAINTAIN_ROLE: Oid = 6337;
+pub(crate) const PG_MAINTAIN_ROLE: Oid = 6337;
 
 /// utility.c `CHECKPOINT`: only superusers and roles with the privileges of `pg_checkpoint` may run it.
 fn require_checkpoint_privilege(cx: &ExecContext) -> Result<()> {
@@ -1013,16 +1068,22 @@ fn reindex(
     multiple: bool,
     tablespace: Option<&str>,
 ) -> Result<ExecResult> {
+    // PG `ExecReindex` looks the tablespace up and checks its CREATE right before it looks at the targets.
+    let space = reindex_tablespace(cx, tablespace)?;
     if !multiple {
         check_system_targets(cx.se.env.snapshot(), targets, concurrently, tablespace.is_some())?;
     }
-    let space = reindex_tablespace(cx, tablespace)?;
     let items = reindex_plan(cx.se.env.snapshot(), targets)?;
     // An index the command names is rebuilt alone, without that of the TOAST table.
     let whole = targets.iter().all(|target| cx.se.env.snapshot().index(*target).is_none());
     // The one table REINDEX TABLE names; it says when there was nothing to do.
     let named_table = targets.first().copied().filter(|_| !multiple);
     let mut catalog_warned = false;
+    if concurrently {
+        for &target in targets {
+            reindex_toast(cx, target)?;
+        }
+    }
     for item in &items {
         cx.txn.check_interrupts()?;
         // A catalog table is skipped by a multi-table REINDEX CONCURRENTLY, with one warning (PG ReindexMultipleTables).
@@ -1033,6 +1094,13 @@ fn reindex(
                 catalog_warned = true;
             }
             continue;
+        }
+        // A multi-table REINDEX passes over the temporary tables of other sessions.
+        if crate::temp::is_other_temp(&cx.se.env, item.table) {
+            if multiple {
+                continue;
+            }
+            crate::temp::check_not_other_temp(&cx.se.env, item.table, "reindex")?;
         }
         let temporary =
             cx.se.env.snapshot().relation(item.table).is_some_and(|r| r.persistence == Persistence::Temp);
@@ -1050,7 +1118,7 @@ fn reindex(
         for index in item.indexes.iter().copied().filter(invalid).collect::<Vec<_>>() {
             crate::ddl_driver::run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
         }
-        let built = build_indexes(cx, item.table, &item.indexes)?;
+        let built = build_indexes(cx, item.table, &item.indexes, true)?;
         sizes::record_builds(cx, item.table, &built, Origin::Rebuilt)?;
         new_filenodes(cx, item.indexes.clone())?;
         if whole {
@@ -1103,18 +1171,61 @@ fn move_indexes(cx: &mut ExecContext, indexes: &[Oid], space: Option<Oid>) -> Re
 }
 
 /// Record that the storage of each of `objects` was replaced.
-fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
+pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
     if objects.is_empty() {
         return Ok(());
     }
-    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid))).map(|_| ())
+    let tables: Vec<Oid> = {
+        let snap = cx.se.env.snapshot();
+        objects.iter().copied().filter(|oid| snap.relation(*oid).is_some_and(|r| matches!(r.kind, RelKind::Table | RelKind::MatView))).collect()
+    };
+    run_ddl(cx, move |d| objects.iter().try_for_each(|&oid| d.new_filenode(oid)))?;
+    if tables.is_empty() {
+        return Ok(());
+    }
+    // A table in new storage holds nothing older than the oldest transaction still running, which may
+    // write to it (PG `heapam_relation_set_new_filelocator`).
+    let xid = cx.txn.recent_xmin();
+    run_ddl(cx, move |d| {
+        tables.iter().try_for_each(|&oid| d.update_stats(oid, |s| (s.frozen_xid, s.freeze_limit) = (xid, xid)))
+    })
+    .map(|_| ())
+}
+
+/// The new file nodes of the TOAST table of `table` and its index, after VACUUM FULL rewrote them.
+pub(crate) fn rewritten_toast(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    run_ddl(cx, move |d| d.rewritten_toast(table)).map(|_| ())
 }
 
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
-/// every index again from the rows, so index expressions run once per row.
+/// every live index again from the rows, so index expressions run once per row, and an invalid index
+/// becomes valid. An invalid unique or exclusion index is filled but stays invalid: the rewrite does not
+/// check its constraint.
 pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<()> {
-    let indexes: Vec<Oid> = cx.se.env.snapshot().indexes_of(table).iter().map(|i| i.oid).collect();
-    build_indexes(cx, table, &indexes).map(|_| ())
+    let snapshot = cx.se.env.snapshot().clone();
+    let (unchecked, built): (Vec<&pgarbor_catalog::model::Index>, Vec<_>) = snapshot
+        .indexes_of(table)
+        .iter()
+        .filter(|i| i.is_live())
+        .partition(|i| !i.valid && (i.unique || i.exclusion));
+    // Marked first, so that the build sees them; an error takes the marks back with it.
+    for oid in built.iter().filter(|i| !i.valid).map(|i| i.oid) {
+        run_ddl(cx, |ddl| ddl.set_index_valid(oid, true))?;
+    }
+    let oids: Vec<Oid> = built.iter().map(|i| i.oid).collect();
+    build_indexes(cx, table, &oids, false)?;
+    if unchecked.is_empty() {
+        return Ok(());
+    }
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    for index in unchecked {
+        let idx = tabledesc::any_index(ex.se(), index.oid)?;
+        rowstore::delete_relation_data(&mut ex, index.oid)?;
+        index_maint::refill_index(&mut ex, &td, &idx)?;
+    }
+    Ok(())
 }
 
 /// The new file nodes of a rewritten `table` and its indexes (CLUSTER, VACUUM FULL).
@@ -1133,6 +1244,22 @@ fn nothing_to_reindex(cx: &mut ExecContext, item: &ReindexItem, what: &str) -> R
     Ok(())
 }
 
+/// REINDEX CONCURRENTLY of a TOAST table or its index that is not of a system catalog; nothing for any
+/// other `target`.
+fn reindex_toast(cx: &mut ExecContext, target: Oid) -> Result<()> {
+    let snap = cx.se.env.snapshot().clone();
+    let toast = snap.toast_indexes().find(|i| i.oid == target).map_or(target, |i| i.table);
+    if !snap.relation(toast).is_some_and(|r| r.kind == RelKind::Toast) || toast < builtin::FIRST_UNPINNED_OID {
+        return Ok(());
+    }
+    concurrent_index::lock_table(cx, toast)?;
+    concurrent_index::refresh(cx)?;
+    let Some(owner) = cx.se.env.snapshot().toast_owner(toast).map(|r| r.oid) else {
+        return Err(error::relation_vanished(target));
+    };
+    concurrent_index::rebuild_toast(cx, owner, toast)
+}
+
 fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
     if !cx.txn.lock_relation(item.table, CoreLockMode::Share, WaitPolicy::Block)? {
         return Err(error::relation_lock_not_available(&item.name));
@@ -1145,13 +1272,14 @@ fn lock_for_reindex(cx: &mut ExecContext, item: &ReindexItem) -> Result<()> {
 }
 
 /// Fill `indexes` of `table` from its rows, in place of what they hold.
-fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Vec<sizes::BuiltIndex>> {
+/// `check`: whether the constraints of the indexes are checked, as for REINDEX.
+fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid], check: bool) -> Result<Vec<sizes::BuiltIndex>> {
     let mut rt = Runtime::default();
     let mut ex = Executor::new(&mut rt, cx);
     for &index in indexes {
         let env = &ex.cx.se.env;
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_citext_fold(env));
+        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_keys(env).is_some());
         if stale || keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }
@@ -1161,7 +1289,7 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let idx = td.index(index).ok_or_else(|| error::relation_vanished(index))?;
         rowstore::delete_relation_data(&mut ex, index)?;
-        built.push(index_maint::build_index(&mut ex, &td, idx)?);
+        built.push(index_maint::build_checking(&mut ex, &td, idx, check)?);
     }
     Ok(built)
 }

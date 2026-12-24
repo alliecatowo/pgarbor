@@ -10,12 +10,14 @@ use pgarbor_sql::plpgsql::{
     RaiseOption, RaiseWhat,
 };
 use pgarbor_sql::plpgsql::lex::tokenize;
+use pgarbor_types::datum::Record;
 use pgarbor_types::registry::base_type;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
 use crate::context::ExecContext;
+use crate::error::is_catalog_retry;
 use crate::plfunc::{self, CallOutput};
 use crate::spi::SpiResult;
 
@@ -128,6 +130,10 @@ impl Interp {
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
                 cx.stmt.deferred.rollback_level(level);
+                // Not an error of the block: the calling statement starts again with the catalog as it is now.
+                if is_catalog_retry(&err) && cx.txn.isolation().uses_statement_snapshot() && !cx.stmt.ended_transaction {
+                    return Err(err);
+                }
                 let Some(h) = handlers.iter().find(|h| h.conditions.iter().any(|c| condition_matches(c, &err))) else {
                     return Err(err);
                 };
@@ -161,7 +167,7 @@ impl Interp {
     /// One declaration (PG `exec_stmt_block` variable initialization).
     fn declare(&mut self, cx: &mut ExecContext, d: &PlDecl, block_line: u32) -> Result<()> {
         match d {
-            PlDecl::Var { name, constant, ty, not_null, default, .. } => {
+            PlDecl::Var { name, constant, ty, collate, not_null, default, .. } => {
                 let tid = self.resolve_type(cx, ty)?;
                 // PG evaluates the default before the variable's name is in scope, so `x int := x + 1`
                 // does not see the variable itself.
@@ -173,6 +179,9 @@ impl Interp {
                 {
                     let mut vars = self.vars.borrow_mut();
                     vars[idx].not_null = *not_null;
+                    if let Some((schema, collation)) = collate {
+                        vars[idx].collation = cx.se.env.collation_oid(schema.as_deref(), collation)?;
+                    }
                 }
                 if let Some((v, t)) = init {
                     // A NOT NULL default that evaluates to NULL.
@@ -292,8 +301,15 @@ impl Interp {
         match &s.kind {
             PlStmtKind::Block(b) => self.exec_block(cx, b),
             PlStmtKind::Assign { target, expr, full } => {
-                let (v, t) = self.eval_expr(cx, expr, Some(full))?;
                 self.check_constant(target)?;
+                if self.copy_row_variable(cx, target, &expr.text)? {
+                    return Ok(Flow::Normal);
+                }
+                let (v, mut t) = self.eval_expr(cx, expr, Some(full))?;
+                // A lone string literal has no type yet: it is read as the type of the target.
+                if t.oid == oids::TEXT && target.subscripts.is_empty() && is_string_literal(&expr.text) {
+                    t = TypeId::of(oids::UNKNOWN);
+                }
                 self.assign_target(cx, target, v, t).map_err(|e| {
                     // An unassigned record has no field to type the assignment by: PG fails while it
                     // prepares the assignment, under that statement's context.
@@ -368,7 +384,7 @@ impl Interp {
                 if !self.retset {
                     return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "cannot use RETURN QUERY in a non-SETOF function"));
                 }
-                let (rows, _) = self.open_query(cx, query)?;
+                let (rows, _) = self.open_query(cx, query, &|_| {})?;
                 self.append_query_rows(cx, rows)?;
                 Ok(Flow::Normal)
             }
@@ -666,7 +682,7 @@ impl Interp {
                     Datum::Record(vals) => {
                         let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
                         let names: Vec<String> = (0..vals.len()).map(|i| format!("f{}", i + 1)).collect();
-                        self.assign_row(cx, targets, vals, &types, &names)
+                        self.assign_row(cx, targets, vals.into_fields(), &types, &names)
                     }
                     other => self.assign_target(cx, &targets[0], other, vt),
                 }
@@ -696,12 +712,12 @@ impl Interp {
     }
 
     /// Run the query of FOR / RETURN QUERY / OPEN.
-    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(SpiResult, String)> {
+    pub fn open_query(&mut self, cx: &mut ExecContext, q: &PlQuery, observe: &dyn Fn(&BoundStatement)) -> Result<(SpiResult, String)> {
         // The query string and the arguments are not the cursor's query.
         let opening = std::mem::take(&mut self.opening_cursor);
         let (text, args) = self.query_text(cx, q)?;
         self.opening_cursor = opening;
-        Ok((self.run_query(cx, q, &text, &args, &|_| {}, opening)?, text))
+        Ok((self.run_query(cx, q, &text, &args, observe, opening)?, text))
     }
 
     /// The text of the query, and the arguments of EXECUTE.
@@ -725,12 +741,14 @@ impl Interp {
     ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
+                check_returns_tuples(stmt, cursor)?;
                 observe(stmt);
-                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{}\"", sql.text)))
+                Ok(())
             }),
             PlQuery::Execute { .. } => self.run_dynamic(cx, text, args, &|stmt| {
+                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))?;
                 observe(stmt);
-                check_returns_tuples(stmt, cursor).map_err(|e| e.with_context_line(format!("SQL statement \"{text}\"")))
+                Ok(())
             }),
         }
     }
@@ -758,8 +776,13 @@ impl Interp {
     /// Text output of a value.
     pub fn to_text(&self, cx: &ExecContext, v: &Datum, t: TypeId) -> Result<String> {
         let io = cx.se.io_ctx();
-        if let (Datum::Record(vals), true) = (v, t.oid == oids::RECORD) {
-            let types: Vec<TypeId> = vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect();
+        let anonymous = |vals: &Record| t.oid == oids::RECORD && vals.stamp().is_none();
+        if let Some(vals) = v.as_record().filter(|vals| anonymous(vals)) {
+            // A registered row type names the fields' types, nested composites included.
+            let types: Vec<TypeId> = match pgarbor_types::anon_record::field_types(&cx.se.env, t).map(|f| f.to_vec()) {
+                Some(shape) if shape.len() == vals.len() && shape.iter().all(|t| t.oid != oids::UNKNOWN) => shape,
+                _ => vals.iter().map(|d| TypeId::of(super::state::datum_type(d))).collect(),
+            };
             return pgarbor_types::record::output_record(&io, &types, vals);
         }
         pgarbor_types::io::output(&io, t, v)
@@ -776,23 +799,17 @@ impl Interp {
                     (vars[*i].is_record(), vars[*i].rec_fields.clone())
                 };
                 if is_rec || fields.is_some() {
-                    // Single composite column assigned to a row/record target: expand it.
-                    if row.len() == 1 && (types.first().map(|t| t.oid == oids::RECORD || plfunc::composite_fields(cx, t.oid).is_some()).unwrap_or(false)) {
-                        let mut row = row;
-                        let v = row.pop().unwrap_or(Datum::Null);
-                        let ty = types[0];
-                        return self.assign_var(cx, *i, v, ty);
-                    }
                     if is_rec {
                         let rec_fields: Vec<(String, TypeId)> = names.iter().cloned().zip(types.iter().copied()).collect();
                         let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                         let mut vars = self.vars.borrow_mut();
                         vars[*i].ty = ty;
-                        vars[*i].value = Datum::Record(row);
+                        vars[*i].value = Datum::record(row);
                         vars[*i].rec_fields = Some(rec_fields);
+                        vars[*i].layout = None;
                         return Ok(());
                     }
-                    let fields = fields.unwrap_or_default();
+                    let fields = self.current_fields(cx, *i);
                     // PG `exec_move_row_from_fields` under strict_multi_assignment: each field with no
                     // source value, and the source values past the last field, are reported.
                     if let Some(sev) = extra_check(cx, "strict_multi_assignment") {
@@ -810,7 +827,7 @@ impl Interp {
                         let st = types.get(k).copied().unwrap_or(*ft);
                         vals.push(plfunc::coerce_value(cx, v, st, *ft)?);
                     }
-                    self.vars.borrow_mut()[*i].value = Datum::Record(vals);
+                    self.vars.borrow_mut()[*i].value = Datum::record(vals);
                     return Ok(());
                 }
             }
@@ -859,14 +876,15 @@ impl Interp {
                     let ty = anon_record::record_type(&cx.se.env, types.iter().copied())?;
                     let mut vars = self.vars.borrow_mut();
                     vars[i].ty = ty;
-                    vars[i].value = Datum::Record(vec![Datum::Null; rec_fields.len()]);
+                    vars[i].value = Datum::record(vec![Datum::Null; rec_fields.len()]);
                     vars[i].rec_fields = Some(rec_fields);
+                    vars[i].layout = None;
                     return Ok(());
                 }
                 // A variable of a composite type becomes a row of NULLs as well.
-                let width = self.vars.borrow()[i].rec_fields.as_ref().map(Vec::len);
-                if let Some(width) = width {
-                    self.vars.borrow_mut()[i].value = Datum::Record(vec![Datum::Null; width]);
+                if self.vars.borrow()[i].rec_fields.is_some() {
+                    let width = self.current_fields(cx, i).len();
+                    self.vars.borrow_mut()[i].value = Datum::record(vec![Datum::Null; width]);
                     return Ok(());
                 }
             }
@@ -1083,6 +1101,7 @@ impl Interp {
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
     ) -> Result<Datum> {
+        let v = crate::record_check::readable(cx, t.oid, v)?;
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
@@ -1090,14 +1109,18 @@ impl Interp {
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
         if let Some(fields) = plfunc::composite_fields(cx, base) {
-            let row = match v {
+            let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) if (t.oid == rt.oid || t.oid == base) && vals.len() == fields.len() => Datum::Record(vals),
                 Datum::Record(vals) => {
                     let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
-                    Datum::Record(super::rowmatch::convert_by_position(cx, vals, &got, &fields, mismatch)?)
+                    Datum::record(super::rowmatch::convert_by_position(cx, vals.into_fields(), &got, &fields, mismatch)?)
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot return non-composite value from function returning composite type")),
+            };
+            let row = match row {
+                Datum::Record(fields) => crate::record_check::new_row(cx, base, fields.into_fields()),
+                other => other,
             };
             return plfunc::check_domain(cx, row, rt);
         }
@@ -1105,6 +1128,11 @@ impl Interp {
             if let (Some(desc), Datum::Record(vals)) = (&self.record_desc, &v) {
                 let got = super::rowmatch::RowColumns::of(cx, t, var_fields.as_deref());
                 check_record_value(cx, vals, &got, desc, mismatch)?;
+            }
+            // Without a column definition list nothing says what the fields are once the record
+            // has left the function, so composite values in it must not keep dropped attributes.
+            if self.record_desc.is_none() {
+                return Ok(crate::record_check::without_dropped(cx, t, v));
             }
             return Ok(v);
         }
@@ -1143,7 +1171,7 @@ impl Interp {
                             return Err(mismatch(column_mismatch(cx, *st, *ft, name, k + 1)?));
                         }
                     }
-                    let record = Datum::Record(row);
+                    let record = crate::record_check::new_row(cx, base, row);
                     let record = plfunc::check_domain(cx, record, rt)?;
                     self.ret_rows.push(record);
                 }
@@ -1427,7 +1455,7 @@ enum LoopCtl {
     Next,
 }
 
-fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
+pub(crate) fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
 }
 
@@ -1585,4 +1613,17 @@ fn raise_strict_multi(cx: &mut ExecContext, sev: Severity) -> Result<()> {
     }
     cx.notice(e.with_severity(Severity::Warning));
     Ok(())
+}
+
+/// Whether `expr` is nothing but a string literal.
+fn is_string_literal(expr: &str) -> bool {
+    use sqlparser::ast::{Expr, Value};
+    let start = expr.trim_start();
+    if !start.starts_with(['\'', 'E', 'e', '$']) {
+        return false;
+    }
+    let literal = |v: &Value| {
+        matches!(v, Value::SingleQuotedString(_) | Value::EscapedStringLiteral(_) | Value::DollarQuotedString(_))
+    };
+    matches!(pgarbor_sql::parse_expr_text(expr), Ok(Expr::Value(v)) if literal(&v.value))
 }

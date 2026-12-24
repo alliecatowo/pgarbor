@@ -62,8 +62,14 @@ pub fn lex_error(msg: &str, at: usize) -> PgError {
 /// Tokenize `src` (comments and whitespace dropped): the tokens before the first bad one, and the error of
 /// that one with its byte offset.
 pub fn tokenize(src: &str) -> (Vec<Tok>, Option<(PgError, usize)>) {
+    tokenize_with(src, true)
+}
+
+/// [`tokenize`] under `standard_conforming_strings` as given: when it is off, a plain `'...'` string
+/// decodes backslash escapes, as PG's lexer does for the body of a routine.
+pub fn tokenize_with(src: &str, standard_strings: bool) -> (Vec<Tok>, Option<(PgError, usize)>) {
     let mut out = Vec::new();
-    let error = scan(src, &mut out).err().map(|mut e| {
+    let error = scan(src, &mut out, standard_strings).err().map(|mut e| {
         let at = e.internal_position.take().map_or(0, |p| p as usize);
         e.message = format!("{} at or near \"{}\"", e.message, src.get(at..).unwrap_or(""));
         (e, at)
@@ -71,7 +77,7 @@ pub fn tokenize(src: &str) -> (Vec<Tok>, Option<(PgError, usize)>) {
     (out, error)
 }
 
-fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
+fn scan(src: &str, out: &mut Vec<Tok>, standard_strings: bool) -> Result<()> {
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line: u32 = 1;
@@ -127,8 +133,11 @@ fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
         // String prefixes: E'..', B'..', X'..', N'..', U&'..'
         let lower = c.to_ascii_lowercase();
         if (lower == b'e' || lower == b'b' || lower == b'x' || lower == b'n') && bytes.get(i + 1) == Some(&b'\'') {
-            let escapes = lower == b'e';
-            let (val, end) = read_quoted(src, i + 1, escapes).map_err(|e| lex_error(&e.message, start))?;
+            let (val, end) = if lower == b'e' {
+                read_escape_quoted(src, i + 1).map_err(|e| lex_error(&e.message, start))?
+            } else {
+                read_quoted(src, i + 1, false).map_err(|e| lex_error(&e.message, start))?
+            };
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
@@ -148,7 +157,8 @@ fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
             continue;
         }
         if c == b'\'' {
-            let (val, end) = read_quoted(src, i, false).map_err(|e| lex_error(&e.message, start))?;
+            let read = if standard_strings { read_quoted(src, i, false) } else { read_escape_quoted(src, i) };
+            let (val, end) = read.map_err(|e| lex_error(&e.message, start))?;
             line += count_lines(&src[i..end]);
             out.push(Tok { kind: TokKind::Str, text: val, start, end, line: start_line });
             i = end;
@@ -290,6 +300,25 @@ fn scan(src: &str, out: &mut Vec<Tok>) -> Result<()> {
 }
 
 /// Read a '...' string starting at the quote at `q`; returns (decoded value, end byte).
+/// An `E'...'` string: the body is decoded like the SQL lexer does (every escape form, PG `scan.l`).
+fn read_escape_quoted(src: &str, q: usize) -> Result<(String, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = q + 1;
+    loop {
+        match bytes.get(i) {
+            None => return Err(lex_error("unterminated quoted string", q)),
+            Some(b'\\') => i += 2,
+            Some(b'\'') if bytes.get(i + 1) == Some(&b'\'') => i += 2,
+            Some(b'\'') => break,
+            Some(_) => i += 1,
+        }
+    }
+    // The database encoding is UTF-8 (PG_UTF8).
+    const UTF8: i32 = 6;
+    let val = crate::binder::literal::decode_escape_string(&src[q + 1..i], UTF8, None).map_err(|e| lex_error(&e.message, q))?;
+    Ok((val, i + 1))
+}
+
 fn read_quoted(src: &str, q: usize, escapes: bool) -> Result<(String, usize)> {
     let bytes = src.as_bytes();
     let mut i = q + 1;
@@ -352,5 +381,19 @@ fn read_quoted_ident(src: &str, q: usize) -> Result<(String, usize)> {
         let ch = src[i..].chars().next().unwrap_or(' ');
         val.push(ch);
         i += ch.len_utf8();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_string_body_decodes_every_escape_form() {
+        // PG: E'foo\\bar\041baz' is foo\bar!baz, and E'it''s \x41\u00e9\'q' is it's Aé'q.
+        let (toks, lexical) = tokenize(r"E'foo\\bar\041baz' E'it''s \x41\u00e9\'q'");
+        assert!(lexical.is_none());
+        let strs: Vec<&str> = toks.iter().filter(|t| t.kind == TokKind::Str).map(|t| t.text.as_str()).collect();
+        assert_eq!(strs, vec!["foo\\bar!baz", "it's Aé'q"]);
     }
 }

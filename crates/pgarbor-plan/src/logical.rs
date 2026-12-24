@@ -154,6 +154,9 @@ pub struct LogicalJoin {
     pub lateral: bool,
     /// `(rt_index, attnum)` of the columns read above the join, if the query was searched for them.
     pub above: Option<Vec<(u32, i16)>>,
+    /// Set for the joins that stand for the commas of one FROM list: the list, and how many of its items come after
+    /// the right side (PG `FromExpr`; `from_collapse_limit` and not `join_collapse_limit` is for these).
+    pub from_list: Option<(u32, usize)>,
 }
 
 /// Residual filter.
@@ -195,6 +198,10 @@ pub struct LogicalWindow {
     pub between: bool,
     /// Distinct `WindowFunc` expressions using this window.
     pub funcs: Vec<BoundExpr>,
+    /// Conditions on those functions taken from the query around (`WindowAggNode::run_condition`).
+    pub run_condition: Vec<BoundExpr>,
+    /// Whether no other window reads this one.
+    pub top: bool,
 }
 
 /// Projection (target list evaluation). Output vars = `exprs`.

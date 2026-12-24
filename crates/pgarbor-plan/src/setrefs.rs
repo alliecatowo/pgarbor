@@ -56,7 +56,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::agg::grouping_mask;
 use crate::plan::{
-    AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
+    AggSplit, AggregateNode, AppendNode, ConflictPlanAction, CteBodyPlan, KeyEq, NodeKind, OutCol, Plan, PlanNode,
     ProjectNode, TableRef,
 };
 
@@ -149,7 +149,7 @@ impl ScanInfo {
             args.push(BoundExpr::input_ref(i as u32, col.ty));
             names.push(col.name.clone());
         }
-        BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty)
+        BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty)
     }
 }
 
@@ -368,7 +368,7 @@ fn whole_row_from_sides(c: ColumnRef, ty: TypeId, ctx: &Ctx<'_>) -> Option<Bound
         if cty.oid == 0 { BoundExpr::null(TypeId::TEXT) } else { BoundExpr::input_ref(*slot, *cty) }
     }).collect();
     let names: Vec<String> = (1..=args.len()).map(|i| format!("f{i}")).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty);
     Some(match identity {
         Some(arg) => BoundExpr::new(ExprKind::Case(Box::new(CaseExpr {
             arg: None,
@@ -438,6 +438,7 @@ fn frame_bound_mut(b: &mut FrameBound, f: &mut ExprFn<'_>) -> Result<()> {
 /// evaluated over. Children nodes are not entered.
 pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             each_vec(&mut n.exprs, Scope::NoRow, f)?;
             each_opt(&mut n.one_time_filter, Scope::NoRow, f)?;
@@ -555,6 +556,8 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
                 each_vec(&mut w.args, Scope::Input, f)?;
                 each_opt(&mut w.filter, Scope::Input, f)?;
             }
+            each_opt(&mut n.run_condition, Scope::Own, f)?;
+            each_opt(&mut n.filter, Scope::Own, f)?;
         }
         NodeKind::Sort(n) => {
             for k in n.keys.iter_mut() {
@@ -574,6 +577,9 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
         NodeKind::Append(n) => {
+            for k in n.merge.iter_mut() {
+                f(&mut k.expr, Scope::Own)?;
+            }
             if let Some(prune) = &mut n.prune {
                 prune.each_expr_mut(&mut |e| f(e, Scope::NoRow))?;
             }
@@ -684,6 +690,7 @@ pub(crate) fn note_function_deps(plan: &mut Plan) {
 /// Read-only mirror of [`for_each_expr_mut`] used by `verify_executable`.
 pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>) {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             out.extend(n.exprs.iter());
             out.extend(n.one_time_filter.iter());
@@ -786,6 +793,8 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
                 out.extend(w.args.iter());
                 out.extend(w.filter.iter());
             }
+            out.extend(n.run_condition.iter());
+            out.extend(n.filter.iter());
         }
         NodeKind::Sort(n) => {
             for k in &n.keys {
@@ -805,6 +814,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
         NodeKind::Append(n) => {
+            out.extend(n.merge.iter().map(|k| &k.expr));
             if let Some(prune) = &n.prune {
                 prune.exprs(out);
             }
@@ -910,6 +920,10 @@ pub(crate) fn ensure_out(node: &mut PlanNode) -> Result<()> {
 
 /// Translate every expression of `node` (against its children's `vars`), then recurse into the
 /// children, drop identity projections among them and clear the planner scratch fields.
+fn combines_partitions(kind: &NodeKind) -> bool {
+    matches!(kind, NodeKind::Aggregate(n) if n.split == AggSplit::Final && matches!(n.input.kind, NodeKind::Append(_)))
+}
+
 fn fix_node(node: &mut PlanNode) -> Result<()> {
     pgarbor_common::stack::check()?;
     ensure_out(node)?;
@@ -976,7 +990,24 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
             *e = translate(taken, scopes.get(scope))?;
             Ok(())
         };
-        for_each_expr_mut(&mut node.kind, &mut visit)?;
+        // A final step over the partitions of a partitionwise aggregation computes nothing from their rows: its
+        // keys and calls are those of the parts, which are resolved below.
+        if combines_partitions(&node.kind) {
+            if let NodeKind::Aggregate(n) = &mut node.kind {
+                n.group_keys.clear();
+                n.aggs.clear();
+            }
+        }
+        match &mut node.kind {
+            // A projection that hands its input on column by column, as a sub-query scan does, reads them by
+            // position: two of them may be written the same way (`SELECT random() x, random() y`).
+            NodeKind::Project(n) if child_vars.first().is_some_and(|vars| *vars == n.exprs) => {
+                for (slot, e) in (0u32..).zip(n.exprs.iter_mut()) {
+                    *e = BoundExpr::input_ref(slot, e.ty);
+                }
+            }
+            kind => for_each_expr_mut(kind, &mut visit)?,
+        }
     }
 
     for (child, vars) in node.children_mut().into_iter().zip(child_vars.into_iter()) {
@@ -987,6 +1018,16 @@ fn fix_node(node: &mut PlanNode) -> Result<()> {
     }
     for child in node.children_mut() {
         elide_identity_project(child);
+    }
+    if combines_partitions(&node.kind) {
+        if let NodeKind::Aggregate(n) = &mut node.kind {
+            if let NodeKind::Append(append) = &n.input.kind {
+                if let Some(NodeKind::Aggregate(part)) = append.children.first().map(|c| &c.kind) {
+                    n.group_keys.clone_from(&part.group_keys);
+                    n.aggs.clone_from(&part.aggs);
+                }
+            }
+        }
     }
     node.vars.clear();
     node.ordering.clear();
@@ -1019,7 +1060,7 @@ fn elide_identity_project(node: &mut PlanNode) {
     if !is_identity_project(node) {
         return;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
     let old = std::mem::replace(node, placeholder);
     let PlanNode { kind, out, est, props, vars, ordering, level } = old;
     match kind {
@@ -1231,6 +1272,7 @@ mod tests {
         let agg_expr = count_expr(col(1, 2));
         let mut agg = PlanNode::new(
             NodeKind::Aggregate(Box::new(AggregateNode {
+                split: Default::default(),
                 strategy: AggStrategy::Hashed,
                 input: scan(1, 2),
                 group_keys: vec![col(1, 1)],
@@ -1247,6 +1289,9 @@ mod tests {
                     arg_types: vec![TypeId::INT4],
                 }],
                 grouping_sets: Some(vec![vec![0]]),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
                 expected_groups: vec![1.0],
                 having: Some(agg_expr.clone()),
             })),
@@ -1325,6 +1370,9 @@ mod tests {
                     between: false,
                 },
                 window_name: "w".to_string(),
+                run_condition: None,
+                filter: None,
+                top: true,
                 funcs: vec![WindowCall {
                     func: 3100,
                     name: "row_number".to_string(),
@@ -1371,7 +1419,7 @@ mod tests {
             TypeId::BOOL,
         );
         let filter = PlanNode::new(
-            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate })),
+            NodeKind::Filter(Box::new(FilterNode { input: scan(1, 2), predicate, gate: false })),
             outs(2),
         );
         let mut plan = plan_of(filter);

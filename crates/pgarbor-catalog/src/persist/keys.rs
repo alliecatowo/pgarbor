@@ -5,9 +5,10 @@
 //! ```text
 //! object:       [00 00 00 01] [kind u8] [oid u32 BE]                                  (9 bytes)
 //! description:  [00 00 00 01] [b'D']    [classoid u32 BE] [objoid u32 BE] [objsubid u32 BE ^ 0x8000_0000]  (17 bytes)
+//! seclabel:     [00 00 00 01] [b'L']    [classoid u32 BE] [objoid u32 BE] [objsubid u32 BE ^ 0x8000_0000] [provider utf8] (17+ bytes)
 //! ```
 //! Kind bytes: `n` namespace, `r` relation, `i` index, `S` sequence, `t` type, `c` constraint,
-//! `f` function, `a` role, `m` role membership, `d` database, `D` description
+//! `f` function, `a` role, `m` role membership, `d` database, `D` description, `L` security label
 //! (`model::ObjKind::byte`). `objsubid` is stored sign-flipped so keys sort numerically.
 //! Values: see `persist::codec` (`[0x01] + serde_json`).
 //!
@@ -22,7 +23,7 @@
 //! [00 00 00 03] b"cat:version"    → u64 BE counter ‖ u64 BE stamp  (16 bytes; absent = 0 ‖ 0)
 //! [00 00 00 03] b"cat:bootstrap"  → u32 BE catalog format version written by bootstrap (1)
 //! ```
-use crate::model::{DescriptionKey, ObjKind};
+use crate::model::{DescriptionKey, ObjKind, SecLabelKey};
 use pgarbor_common::{Oid, PgError, Result, SpaceId};
 
 /// Space-3 sub-prefix owned by the catalog.
@@ -56,11 +57,22 @@ pub fn description_key(d: &DescriptionKey) -> Vec<u8> {
     k
 }
 
+/// Key of a security label row (the provider name follows the fixed 13-byte target part).
+pub fn seclabel_key(l: &SecLabelKey) -> Vec<u8> {
+    let mut k = kind_prefix(ObjKind::SecLabel);
+    k.extend_from_slice(&l.target.classoid.to_be_bytes());
+    k.extend_from_slice(&l.target.objoid.to_be_bytes());
+    k.extend_from_slice(&((l.target.objsubid as u32) ^ 0x8000_0000).to_be_bytes());
+    k.extend_from_slice(l.provider.as_bytes());
+    k
+}
+
 /// A decoded space-1 key.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatalogKey {
     Object(ObjKind, Oid),
     Description(DescriptionKey),
+    SecLabel(SecLabelKey),
 }
 
 /// Decode a space-1 key. Malformed keys are corruption (XX001
@@ -72,7 +84,17 @@ pub fn decode_key(key: &[u8]) -> Result<CatalogKey> {
     }
     let kind = ObjKind::from_byte(key[4]).ok_or_else(bad)?;
     let rd = |i: usize| -> Option<u32> { key.get(i..i + 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]])) };
-    if kind == ObjKind::Description {
+    if kind == ObjKind::SecLabel {
+        if key.len() < 17 {
+            return Err(bad());
+        }
+        let classoid = rd(5).ok_or_else(bad)?;
+        let objoid = rd(9).ok_or_else(bad)?;
+        let sub = rd(13).ok_or_else(bad)? ^ 0x8000_0000;
+        let provider = std::str::from_utf8(&key[17..]).map_err(|_| bad())?.to_string();
+        let target = DescriptionKey { objoid, classoid, objsubid: sub as i32 };
+        Ok(CatalogKey::SecLabel(SecLabelKey { target, provider }))
+    } else if kind == ObjKind::Description {
         if key.len() != 17 {
             return Err(bad());
         }

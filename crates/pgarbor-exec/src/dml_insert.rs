@@ -25,7 +25,7 @@
 //! A plain failing row is an `Err` (the statement fails).
 use pgarbor_catalog::model::TriggerEvent;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_plan::plan::{ConflictSpec, InsertSpec};
+use pgarbor_plan::plan::{ConflictPlanAction, ConflictSpec, InsertSpec};
 use pgarbor_sql::ir::WcoKind;
 use pgarbor_types::Datum;
 
@@ -158,11 +158,52 @@ pub(crate) fn store_new_row_with(
     ready: &mut Vec<(Oid, index_key::EntryKey)>,
 ) -> Result<u64> {
     let rowid = rowstore::insert_heap(ex, td, row)?;
+    crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
     let rechecks = index_maint::insert_entries_with(ex, td, rowid, row, ready)?;
     after::queue_row_events(ex, td, rowid, None, Some(row), &rechecks, &[])?;
+    constraints::check_routed_wco_system(ex, td)?;
     constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
     ex.cx.stmt.rows_modified += 1;
     Ok(rowid)
+}
+
+/// [`store_new_row`] as PG's speculative insertion (`ExecInsert`): the row and its index entries are
+/// written under a token. `None`: another row turned out to have an arbiter's key, and nothing of
+/// this one is left.
+pub(crate) fn store_speculative_row(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+) -> Result<Option<u64>> {
+    ex.txn().speculative_begin()?;
+    let written = rowstore::insert_heap(ex, td, row).and_then(|rowid| {
+        Ok((rowid, index_maint::insert_speculative_entries(ex, td, rowid, row, arbiters)?))
+    });
+    let (rowid, entries) = match written {
+        Ok(written) => written,
+        Err(e) => {
+            ex.txn().speculative_end(false)?;
+            return Err(e);
+        }
+    };
+    // Shown under the transaction before the token goes, so that a waiter it wakes still finds the row.
+    if !entries.conflict && !entries.computed.is_empty() {
+        let bytes = rowstore::encode_row(td, row)?;
+        for key in &entries.computed {
+            ex.txn().announce(key, rowid, bytes.clone());
+        }
+    }
+    ex.txn().speculative_end(!entries.conflict)?;
+    if entries.conflict {
+        return Ok(None);
+    }
+    crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
+    after::queue_row_events(ex, td, rowid, None, Some(row), &entries.rechecks, &[])?;
+    constraints::check_routed_wco_system(ex, td)?;
+    constraints::check_stored_wco(ex, td, rowid, row, WcoKind::ViewCheck)?;
+    ex.cx.stmt.rows_modified += 1;
+    Ok(Some(rowid))
 }
 
 /// constraints -> heap -> index entries -> FK hooks; returns the new rowid.
@@ -192,6 +233,18 @@ fn leaf_conflict(ex: &Executor, leaf: &TableDesc, conflict: &ConflictSpec) -> Co
     leaf_plan
 }
 
+/// An upsert may update rows of the leaf a row is routed to, so that leaf must be able to replicate an update.
+/// PG `ExecInitPartitionInfo` checks a partition when the first row is routed to it, not before.
+fn check_upsert_leaf(ex: &mut Executor, leaf: Oid, spec: &InsertSpec) -> Result<()> {
+    use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
+    let updates = spec.on_conflict.as_ref().is_some_and(|c| matches!(c.action, ConflictPlanAction::DoUpdate { .. }));
+    if updates && !ex.rt.upsert_leaves.contains(&leaf) {
+        check_replica_identity(ex.cx.se.env.snapshot(), leaf, RowChange::Update)?;
+        ex.rt.upsert_leaves.insert(leaf);
+    }
+    Ok(())
+}
+
 /// INSERT driver for one input row (module docs, "insert_input_row").
 pub fn insert_input_row(
     ex: &mut Executor,
@@ -205,6 +258,7 @@ pub fn insert_input_row(
     if td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
         let rtd = crate::tabledesc::table_desc(&*ex.cx, td.oid)?;
         let (leaf, leaf_row) = crate::partition::route(ex, rtd, row)?;
+        check_upsert_leaf(ex, leaf.oid, spec)?;
         let Some(leaf_row) = before_routed_insert(ex, &leaf, leaf_row)? else { return Ok(None) };
         let back = |r: &[Datum]| crate::partition::convert_row(&leaf, td, r);
         return match &spec.on_conflict {
@@ -283,6 +337,7 @@ mod tests {
             missing: None,
             storage: None,
             compression: None,
+            collation: 0,
         }
     }
 
@@ -300,6 +355,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

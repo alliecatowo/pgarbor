@@ -119,6 +119,12 @@ pub struct Database {
     /// have none.
     #[serde(default)]
     pub coll_version: Option<String>,
+    /// `datfrozenxid` as VACUUM left it; 0 before one, which stands for the file's oldest id.
+    #[serde(default)]
+    pub frozen_xid: u64,
+    /// `relfrozenxid` of the database's system catalogs, likewise.
+    #[serde(default)]
+    pub catalog_frozen_xid: u64,
     /// `dattablespace`: where relations that name no tablespace are.
     #[serde(default = "default_tablespace")]
     pub tablespace: Oid,

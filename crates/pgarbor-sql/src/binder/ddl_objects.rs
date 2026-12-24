@@ -666,6 +666,7 @@ pub fn bind_sequence_options(b: &mut Binder, options: &[AstSequenceOption], data
         restart: None,
         cache: Some(cache_value),
         cycle: Some(cycle.unwrap_or(false)),
+        logged: None,
     })
 }
 

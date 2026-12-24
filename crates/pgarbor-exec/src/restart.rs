@@ -3,6 +3,8 @@
 
 use std::cell::{Cell, RefCell};
 
+use pgarbor_common::{PgError, Severity};
+
 use crate::context::{reaches_client, ExecContext};
 
 /// The notices of the running statement that the session sent ahead of its result, before a lock wait.
@@ -15,6 +17,22 @@ pub struct SentAhead {
     pub sent: Cell<usize>,
     /// How often the queue was emptied to send ahead.
     pub drains: Cell<usize>,
+}
+
+impl SentAhead {
+    /// Take out of `notices` those the client has from an attempt given up.
+    pub fn drop_sent(&self, notices: &mut Vec<PgError>) {
+        notices.retain(|n| !self.take_sent(n.severity));
+    }
+
+    /// Whether the client has the next notice, of `severity`. Asked for each notice once, in order.
+    pub fn take_sent(&self, severity: Severity) -> bool {
+        let sent = self.skip.get() > 0 && reaches_client(severity, &self.client_min.borrow());
+        if sent {
+            self.skip.set(self.skip.get() - 1);
+        }
+        sent
+    }
 }
 
 /// Where the notices stood when an attempt began.

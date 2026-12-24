@@ -178,6 +178,8 @@ pub enum ObjKind {
     Database,
     /// pg_description row (key is a `DescriptionKey`, not an OID).
     Description,
+    /// pg_seclabel / pg_shseclabel row (key is a `SecLabelKey`, not an OID; value is the label).
+    SecLabel,
     /// Extensibility objects (`ExtObject`, amendment pgarbor-catalog-09).
     Ext,
     Trigger,
@@ -206,6 +208,7 @@ impl ObjKind {
             ObjKind::RoleMembership => b'm',
             ObjKind::Database => b'd',
             ObjKind::Description => b'D',
+            ObjKind::SecLabel => b'L',
             ObjKind::Ext => b'x',
             ObjKind::Subscription => b'u',
             ObjKind::Trigger => b'g',
@@ -227,6 +230,7 @@ impl ObjKind {
             b'm' => ObjKind::RoleMembership,
             b'd' => ObjKind::Database,
             b'D' => ObjKind::Description,
+            b'L' => ObjKind::SecLabel,
             b'x' => ObjKind::Ext,
             b'u' => ObjKind::Subscription,
             b'g' => ObjKind::Trigger,
@@ -236,7 +240,7 @@ impl ObjKind {
             _ => return None,
         })
     }
-    /// All OID-keyed kinds (everything but Description).
+    /// All OID-keyed kinds (everything but Description and SecLabel).
     pub const OID_KINDS: [ObjKind; 16] = [
         ObjKind::Namespace,
         ObjKind::Relation,

@@ -93,6 +93,8 @@ use crate::ir::{
 /// WITHIN GROUP keys (one per `f.within_group` item); when the keys are absent they are bound here.
 /// `resolved.coerce_to` covers direct arguments then aggregated keys, in that order.
 pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, args: Vec<BoundArg>, ec: ExprCtx) -> Result<BoundExpr> {
+    // Before nested calls in FILTER or ORDER BY set their own.
+    let cte_mark = b.agg_cte_mark;
     let pos = b.pos(f);
     let call_name = qualified_name(&f.name);
     let snapshot = b.env.snapshot();
@@ -328,13 +330,23 @@ pub fn bind_aggregate(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, arg
         scan_expr(e, 0, &mut scan);
     }
     let level = scan.min_level.unwrap_or(0);
-    let owner = b
-        .scopes
-        .len()
-        .checked_sub(1 + level as usize)
-        .ok_or_else(|| PgError::internal("aggregate level exceeds the open query scopes"))?;
+    let owner = match b.scopes.len().checked_sub(1 + level as usize) {
+        Some(owner) => owner,
+        // No query level is open (a partition bound binds outside any FROM scope). Only a call that
+        // references no column can be here, and its own clause decides whether it is allowed.
+        None if level == 0 && !ec.aggs_ok => return Err(diag::agg_not_allowed(ec.clause, pos)),
+        None => return Err(PgError::internal("aggregate level exceeds the open query scopes")),
+    };
     if scan.agg_levels.contains(&level) {
         return Err(diag::nested_aggregate(nested_position(b, owner, pos)));
+    }
+    // An aggregate of an outer query is evaluated there, where a WITH item of a level between it and the call is not
+    // to be had.
+    let between = owner + 1..b.scopes.len();
+    if let Some((_, cte)) = b.cte_uses.get(cte_mark..).into_iter().flatten().find(|(scope, _)| between.contains(scope)) {
+        let e = PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "outer-level aggregate cannot use a nested CTE")
+            .with_detail(format!("CTE \"{cte}\" is below the aggregate's semantic level."));
+        return Err(at(e, pos));
     }
     let mut direct_scan = LevelScan::default();
     for e in &direct_out {
@@ -517,8 +529,9 @@ pub fn bind_window_call(b: &mut Binder, f: &Function, resolved: &ResolvedFunc, a
             PgError::new(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "window function calls cannot contain set-returning function calls",
-            ),
-            pos,
+            )
+            .with_hint("You might be able to move the set-returning function into a LATERAL FROM item."),
+            b.last_srf_pos,
         ));
     }
 
@@ -744,6 +757,11 @@ fn scan_select(s: &BoundSelect, depth: u32, sc: &mut LevelScan) {
             RangeKind::Values { values } => scan_values(values, depth, &mut *sc),
             RangeKind::Relation { sample, .. } => {
                 for e in sample.iter().flat_map(|s| s.exprs()) {
+                    scan_expr(e, depth, &mut *sc);
+                }
+            }
+            RangeKind::Computed { exprs, .. } => {
+                for (_, e) in exprs {
                     scan_expr(e, depth, &mut *sc);
                 }
             }

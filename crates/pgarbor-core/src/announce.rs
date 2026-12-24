@@ -39,6 +39,18 @@ impl Announcements {
     }
 
     /// The `(item, value)` pairs announced under `key` by transactions other than `txn`.
+    /// What `txn` announced, as `(key, subtransaction, item, value)`.
+    pub(crate) fn of(&self, txn: TxnId) -> Vec<(LockTag, SubXactId, u64, Vec<u8>)> {
+        let map = self.map();
+        let mut out = Vec::new();
+        for (tag, by_txn) in map.iter() {
+            for e in by_txn.get(&txn).into_iter().flatten() {
+                out.push((tag.clone(), e.subxact, e.item, e.value.to_vec()));
+            }
+        }
+        out
+    }
+
     pub(crate) fn others(&self, key: &LockTag, txn: TxnId) -> Vec<(u64, Arc<[u8]>)> {
         let map = self.map();
         let Some(by_txn) = map.get(key) else { return Vec::new() };

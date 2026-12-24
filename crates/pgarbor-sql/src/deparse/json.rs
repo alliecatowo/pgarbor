@@ -242,6 +242,14 @@ fn line(out: &mut String, level: Option<i32>, depth: i32) {
     }
 }
 
+/// The line break before a closing parenthesis. A single-line rendering writes it straight after the
+/// last token (PG `JSON_TABLE(... COLUMNS (v integer PATH '$'))`), unlike `line`, which keeps a space.
+fn close_paren(out: &mut String, level: Option<i32>, depth: i32) {
+    if level.is_some() {
+        line(out, level, depth);
+    }
+}
+
 fn columns(ctx: &DeparseCtx, t: &JsonTableLevel, level: Option<i32>, depth: i32, out: &mut String) -> Result<()> {
     line(out, level, depth);
     out.push_str("COLUMNS (");
@@ -275,7 +283,7 @@ fn columns(ctx: &DeparseCtx, t: &JsonTableLevel, level: Option<i32>, depth: i32,
             }
         }
     }
-    line(out, level, depth);
+    close_paren(out, level, depth);
     out.push(')');
     Ok(())
 }
@@ -303,7 +311,7 @@ pub(super) fn table(ctx: &DeparseCtx, t: &JsonTableExpr, level: Option<i32>, out
     if matches!(t.error_on_error, Some(JsonBehavior::Error)) {
         out.push_str(" ERROR ON ERROR");
     }
-    line(out, level, 0);
+    close_paren(out, level, 0);
     out.push(')');
     Ok(())
 }

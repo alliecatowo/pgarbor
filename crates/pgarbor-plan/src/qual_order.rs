@@ -22,7 +22,7 @@ fn function_cost(env: &CatalogEnv, proc: Oid) -> f64 {
     }
 }
 
-fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
+pub(crate) fn function_leakproof(env: &CatalogEnv, proc: Oid) -> bool {
     match env.snapshot().function(proc) {
         Some(f) if builtin_proc(proc).is_none() => f.leakproof,
         _ => builtin_leakproof(proc),
@@ -131,7 +131,8 @@ pub(crate) fn equalities_last(env: &CatalogEnv, secured: bool, quals: Vec<BoundE
             env.operator_info(o.op.op).is_some_and(|info| info.can_merge)
                 && pgarbor_catalog::index_am::btree_strategy(o.op.op).is_none_or(|strategy| strategy == 3)
                 && o.args[0] != o.args[1]
-                && !crate::pushdown::is_volatile(q)
+                // The value of a sub-query is a parameter to the clause.
+                && !q.is_volatile_around_sublinks()
                 && (!secured || leakproof(env, q))
         }
         _ => false,

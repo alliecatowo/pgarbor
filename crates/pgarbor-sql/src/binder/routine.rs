@@ -43,7 +43,7 @@ use super::ddl_function::{check_plpgsql_body, invalid_fn_def, with_empty_scope, 
 use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, is_analyzed, PlConflict, PlVarHook};
 use super::stored::store_expr;
-use super::types::{lookup_data_type, resolve_data_type};
+use super::types::{lookup_data_type, pct_type_parts, resolve_data_type};
 use crate::deparse::query::{deparse_routine_body, statement_references, xml_name_record};
 use crate::diag;
 use crate::extra_stmt::{
@@ -517,7 +517,12 @@ fn result_type(
             // PG `compute_return_type`.
             let ret = match lookup_data_type(b, data_type, None) {
                 Ok(r) => r.id.oid,
-                Err(e) if required.is_none() && matches!(lang, LANG_INTERNAL | LANG_C) && is_undefined_type(&e) => {
+                Err(e)
+                    if required.is_none()
+                        && matches!(lang, LANG_INTERNAL | LANG_C)
+                        && is_undefined_type(&e)
+                        && is_shell_candidate(data_type) =>
+                {
                     return shell_return_type(b, data_type, *setof);
                 }
                 Err(mut e) => {
@@ -547,19 +552,18 @@ fn is_undefined_type(e: &PgError) -> bool {
     e.sqlstate == SqlState::UNDEFINED_OBJECT && e.message.starts_with("type \"")
 }
 
-/// PG `compute_return_type` for an undefined name in a C or internal function: a NOTICE and a shell type
-/// to be created by the executor. A type modifier is refused, as PG does.
-fn shell_return_type(b: &mut Binder<'_>, dt: &DataType, setof: bool) -> Result<(Oid, bool, Option<QName>)> {
-    if let DataType::Custom(_, mods) = dt {
-        if !mods.is_empty() {
-            let mut e = PgError::new(
-                SqlState::SYNTAX_ERROR,
-                format!("type modifier cannot be specified for shell type \"{}\"", type_name_text(dt)),
-            );
-            e.position = None;
-            return Err(e);
-        }
+/// PG 18.7 `compute_return_type` makes a shell type only for a plain name: no `%TYPE`, no `[]`, no
+/// type modifier. Any other undefined name keeps its `type "..." does not exist` error.
+fn is_shell_candidate(dt: &DataType) -> bool {
+    match dt {
+        DataType::Custom(name, mods) => mods.is_empty() && pct_type_parts(name).is_none(),
+        _ => false,
     }
+}
+
+/// PG `compute_return_type` for an undefined name in a C or internal function: a NOTICE and a shell type
+/// to be created by the executor. Only a plain name gets here (see [`is_shell_candidate`]).
+fn shell_return_type(b: &mut Binder<'_>, dt: &DataType, setof: bool) -> Result<(Oid, bool, Option<QName>)> {
     let Some(qn) = type_as_qname(b, dt) else {
         return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("type \"{}\" does not exist", type_name_text(dt))));
     };
@@ -683,16 +687,21 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     if leakproof {
         require_leakproof_right(b)?;
     }
-    if let Some(dt) = attrs.transforms.and_then(|t| t.first()) {
-        // No transform can exist: CREATE TRANSFORM is not supported.
+    // PG records the transform of each listed type as a dependency; `protrftypes` is read from those.
+    let mut transforms = Vec::new();
+    for dt in attrs.transforms.unwrap_or_default() {
         let ty = resolve_data_type(b, dt, None).map_err(|mut e| {
             e.position = None;
             e
         })?;
-        return Err(PgError::new(
-            SqlState::UNDEFINED_OBJECT,
-            format!("transform for type {} language \"{lang_name}\" does not exist", b.type_name(ty.id)),
-        ));
+        let Some(transform) = env.snapshot().transform_for(ty.id.oid, lang.oid) else {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_OBJECT,
+                format!("transform for type {} language \"{lang_name}\" does not exist", b.type_name(ty.id)),
+            ));
+        };
+        use pgarbor_catalog::model::{ObjClass, ObjectAddress};
+        transforms.push(ObjectAddress::new(ObjClass::Transform, transform.oid));
     }
 
     let mut written: Vec<(&RoutineParam, ArgMode)> = cr.params.iter().map(|p| (p, mode_of(p.mode))).collect();
@@ -774,6 +783,7 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     if lang.oid == LANG_INTERNAL && function.body.is_empty() {
         function.body = function.name.clone();
     }
+    function.depends_on.extend(transforms);
     let existing = env
         .snapshot()
         .functions_in_namespace(namespace, &qn.name)
@@ -1209,6 +1219,7 @@ impl RoutineStmt {
             identity_groups: Vec::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
             explained_cursor: None,

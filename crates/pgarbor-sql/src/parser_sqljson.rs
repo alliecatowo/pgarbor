@@ -244,6 +244,25 @@ fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
 }
 
+/// Whether the `USING` at `at` introduces a table list: DELETE's `DELETE FROM t USING tables` or MERGE's
+/// `MERGE INTO t USING source`. Any other USING, such as `ALTER COLUMN c TYPE t USING expr`, takes an expression.
+fn using_starts_table_list(toks: &[TokenWithSpan], at: usize) -> bool {
+    let mut depth = 0usize;
+    for j in (0..at).rev() {
+        match toks[j].token {
+            Token::RParen => depth += 1,
+            Token::LParen => depth = depth.saturating_sub(1),
+            Token::SemiColon => return false,
+            _ if depth == 0 && matches!(word(&toks[j]).as_deref(), Some("DELETE" | "MERGE")) => {
+                // The verb starts its statement, or ends the WITH clause before it.
+                return j == 0 || matches!(toks[j - 1].token, Token::RParen);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Whether a table of FROM may begin at token `at`, also as the first one of a parenthesized join.
 fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
     let from_word = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("FROM" | "JOIN" | "LATERAL"));
@@ -251,9 +270,10 @@ fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
     while i > 0 && toks[i - 1].token == Token::LParen {
         i -= 1;
     }
-    let Some(before) = i.checked_sub(1).and_then(|j| toks.get(j)) else { return false };
+    let Some(before_at) = i.checked_sub(1) else { return false };
+    let Some(before) = toks.get(before_at) else { return false };
     if before.token != Token::Comma {
-        return from_word(before);
+        return from_word(before) || (word(before).as_deref() == Some("USING") && using_starts_table_list(toks, before_at));
     }
     if i == at {
         return true;
@@ -285,6 +305,11 @@ fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
 impl Rewriter<'_> {
     fn position(&self, t: &TokenWithSpan) -> u32 {
         self.src.char_pos(t.span.start).unwrap_or(0)
+    }
+
+    /// Position of the token the cursor is at: where a name that follows `AS` starts.
+    fn name_position(&self, c: &Cursor) -> u32 {
+        c.toks.get(c.at).map_or(0, |t| self.position(t))
     }
 
     fn error_at(&self, e: PgError, t: &TokenWithSpan) -> PgError {
@@ -503,7 +528,9 @@ impl Rewriter<'_> {
     }
 
     /// `[behavior ON EMPTY] [behavior ON ERROR]`, pushed as `empty` / `error`.
-    fn behaviors(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>) -> Result<()> {
+    /// An `EXISTS` column has only an `ON ERROR` clause (PG `json_exists_error_clause_opt`): any behavior
+    /// may be written there, and the binder refuses the ones that EXISTS columns do not allow.
+    fn behaviors(&self, c: &mut Cursor, args: &mut Args, name: &TokenWithSpan, pairs: &mut Vec<(&str, Jsonb)>, exists: bool) -> Result<()> {
         let mut seen: Option<&str> = None;
         while matches!(c.word(0).as_deref(), Some("ERROR" | "NULL" | "TRUE" | "FALSE" | "UNKNOWN" | "EMPTY" | "DEFAULT")) {
             let start = &c.toks[c.at];
@@ -528,7 +555,13 @@ impl Rewriter<'_> {
             if !c.eat("ON") {
                 return Err(self.near(c, name));
             }
-            let target = if seen.is_none() && c.eat("EMPTY") {
+            let target = if exists {
+                if c.eat("ERROR") {
+                    "error"
+                } else {
+                    return Err(self.near(c, name));
+                }
+            } else if seen.is_none() && c.eat("EMPTY") {
                 "empty"
             } else if seen != Some("error") && c.eat("ERROR") {
                 "error"
@@ -572,7 +605,7 @@ impl Rewriter<'_> {
             let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
             return Err(self.error_at(e, name));
         }
-        self.behaviors(&mut c, &mut args, name, &mut pairs)?;
+        self.behaviors(&mut c, &mut args, name, &mut pairs, false)?;
         if !c.done() {
             return Err(self.near(&c, name));
         }
@@ -594,6 +627,7 @@ impl Rewriter<'_> {
         pairs.push(("context", self.expr_arg(&mut args, context, name)?));
         pairs.push(("path", self.path_constant(path, name)?));
         if c.eat("AS") {
+            pairs.push(("pathname_at", num_value(u64::from(self.name_position(&c)))));
             pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
         }
         pairs.push(("passing", self.passing(&mut c, &mut args, name)?));
@@ -605,7 +639,7 @@ impl Rewriter<'_> {
         let error_at = c.at;
         let mut tail = Vec::new();
         if !c.done() {
-            self.behaviors(&mut c, &mut args, name, &mut tail).map_err(|e| self.top_level_error(e, inner, error_at))?;
+            self.behaviors(&mut c, &mut args, name, &mut tail, false).map_err(|e| self.top_level_error(e, inner, error_at))?;
         }
         if let Some((_, b)) = tail.iter().find(|(k, _)| *k == "error") {
             let ok = matches!(b.get_key("b"), Some(Jsonb::String(s)) if matches!(s.as_str(), "empty" | "empty_array" | "error"));
@@ -673,6 +707,7 @@ impl Rewriter<'_> {
                 let path = c.until(|c| matches!(c.word(0).as_deref(), Some("AS" | "COLUMNS")));
                 let mut pairs = vec![("k", str_value("nested")), ("path", self.path_constant(path, name)?)];
                 if c.eat("AS") {
+                    pairs.push(("pathname_at", num_value(u64::from(self.name_position(&c)))));
                     pairs.push(("pathname", str_value(&self.identifier(&mut c, name)?)));
                 }
                 if !c.eat("COLUMNS") {
@@ -704,7 +739,7 @@ impl Rewriter<'_> {
                         let e = PgError::syntax("SQL/JSON QUOTES behavior must not be specified when WITH WRAPPER is used", None);
                         return Err(self.error_at(e, first));
                     }
-                    self.behaviors(&mut c, args, name, &mut pairs)?;
+                    self.behaviors(&mut c, args, name, &mut pairs, exists)?;
                     pairs.push(("k", str_value(if exists { "exists" } else { "column" })));
                     pairs.push(("format", Jsonb::Bool(format)));
                 }
@@ -928,6 +963,17 @@ mod tests {
     }
 
     #[test]
+    fn exists_column_takes_no_on_empty_clause() {
+        // PG grammar: an EXISTS column's behavior is only `... ON ERROR`; the `empty` after `ON` is the error.
+        let query = "SELECT * FROM JSON_TABLE(jsonb '1', '$' COLUMNS (a int exists empty object on empty))";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"empty\"");
+        assert_eq!(err.position, Some(79));
+    }
+
+    #[test]
     fn json_table_outside_a_table_reference_stops_at_its_parenthesis() {
         // PG: `SELECT JSON_TABLE('[]', '$')` is a syntax error at the `(` that follows the name.
         let query = "SELECT JSON_TABLE('[]', '$')";
@@ -936,6 +982,25 @@ mod tests {
         let err = rewrite(&tokens, &src).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
         assert_eq!(err.position, Some(18));
+    }
+
+    #[test]
+    fn json_table_after_delete_using_or_merge_using_is_a_table_reference() {
+        // PG: the USING of DELETE and of MERGE takes table references; `ALTER COLUMN .. USING` takes an expression.
+        for query in [
+            "DELETE FROM dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt WHERE dst.id = jt.n",
+            "MERGE INTO dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt ON dst.n = jt.n WHEN MATCHED THEN DELETE",
+        ] {
+            let src = SourceMap::new(query);
+            let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+            assert!(rewrite(&tokens, &src).is_ok(), "{query}");
+        }
+        let query = "ALTER TABLE dst ALTER COLUMN n TYPE int USING JSON_TABLE('[1]', '$')";
+        let src = SourceMap::new(query);
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
+        let err = rewrite(&tokens, &src).err().expect("syntax error");
+        assert_eq!(err.message, "syntax error at or near \"(\"");
+        assert_eq!(err.position, Some(57));
     }
 
     #[test]

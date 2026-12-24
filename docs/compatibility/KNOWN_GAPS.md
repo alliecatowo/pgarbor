@@ -22,8 +22,10 @@ Differences:
   so some transactions fail here that PostgreSQL would commit.
 - A READ ONLY transaction that is not DEFERRABLE stays tracked until it ends;
   PostgreSQL stops tracking it once its snapshot becomes safe.
-- `max_pred_locks_per_*` settings have no effect, predicate locks do not appear
-  in `pg_locks`, and two-phase commit is not covered.
+- `max_pred_locks_per_*` settings have no effect. `pg_locks` shows a SIReadLock
+  `tuple` row for a row read by key and a `relation` row for any other read;
+  PostgreSQL's `page` locks of index scans and its promotion of many locks are
+  not reproduced. Two-phase commit is not covered.
 
 ## Concurrent DDL
 

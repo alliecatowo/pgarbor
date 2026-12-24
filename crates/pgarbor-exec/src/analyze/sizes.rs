@@ -12,6 +12,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::physical::value_size;
 use pgarbor_types::Datum;
 
+use super::store::{change, latest};
 use super::{index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
 use crate::context::ExecContext;
 use crate::heap_space;
@@ -119,20 +120,14 @@ fn forget_table_size(stats: &mut RelationStats) {
     stats.counted_at = None;
 }
 
-/// Change the recorded sizes of `table`. The catalog is written only when they differ.
-fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) -> Result<()> {
-    let old = cx.se.env.snapshot().relation_stats(table).map_or_else(|| RelationStats::new(table), |s| (**s).clone());
-    let mut new = old.clone();
-    f(&mut new);
-    if new == old {
-        return Ok(());
-    }
-    crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(table, |s| *s = new)).map(|_| ())
-}
-
-/// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
+/// Indexes of `table` were built. The table's own estimates are written too, unless autovacuum leaves
+/// it alone ([`super::heap_count`]).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
-    change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
+    let heap = super::heap_count::count(cx, table)?;
+    change(cx, table, |s| {
+        built.iter().for_each(|b| put_built(s, b, origin));
+        super::heap_count::put(s, heap);
+    })?;
     let missing = heap_space::dead_entries(cx, table)?;
     built.iter().try_for_each(|b| {
         // A btree keeps the pages of its build until it is built again.
@@ -147,9 +142,12 @@ pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltInde
 
 /// ALTER TABLE gave `table` new storage, whose rows were not counted, and rebuilt its indexes.
 pub(crate) fn record_rewrite(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex]) -> Result<()> {
+    // Rebuilding the indexes counts the new storage again; without one, nothing does.
+    let heap = if built.is_empty() { None } else { super::heap_count::count(cx, table)? };
     change(cx, table, |s| {
         forget_table_size(s);
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
+        super::heap_count::put(s, heap);
     })?;
     heap_space::forget(cx, table, false)
 }
@@ -172,10 +170,13 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid, built: &[Built
         as_rebuilt(&td, own.pages, &mut indexes);
         Ok(indexes)
     })?;
+    let indexed = !indexes.is_empty() || !built.is_empty();
+    let heap = if indexed { super::heap_count::count(cx, relation)? } else { None };
     change(cx, relation, |s| {
         forget_table_size(s);
         indexes.iter().for_each(|i| put_index(s, i.index, i.pages, i.tuples));
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
+        super::heap_count::put(s, heap);
     })
 }
 
@@ -190,19 +191,38 @@ pub(super) fn as_rebuilt(td: &TableDesc, heap_pages: u32, indexes: &mut [IndexSt
     }
 }
 
+/// Whether [`before_truncate`] has anything to change for `tables`.
+pub(crate) fn kept_for_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<bool> {
+    let snap = cx.se.env.snapshot().clone();
+    for &table in tables {
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()) {
+            if latest(cx, toast.table)?.is_some() {
+                return Ok(true);
+            }
+        }
+        let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
+        if storage && (!snap.indexes_of(table).is_empty() || latest(cx, table)?.is_some()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// TRUNCATE is about to give `tables` and their indexes new storage. A table with neither recorded
-/// sizes nor indexes has nothing to forget, and does not take the catalog lock.
+/// sizes nor indexes has nothing to forget, and is left alone.
 pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()> {
     let snap = cx.se.env.snapshot().clone();
     for &table in tables {
-        if let Some(toast) = snap.relation(table).and_then(|r| r.toast).filter(|t| snap.relation_stats(t.table).is_some()) {
-            change(cx, toast.table, |s| {
-                forget_table_size(s);
-                put_index(s, toast.index, 0, -1.0);
-            })?;
+        if let Some(toast) = snap.relation(table).and_then(|r| r.toast.as_ref()) {
+            if latest(cx, toast.table)?.is_some() {
+                change(cx, toast.table, |s| {
+                    forget_table_size(s);
+                    put_index(s, toast.index, 0, -1.0);
+                })?;
+            }
         }
         let storage = snap.relation(table).is_some_and(|r| r.kind == RelKind::Table);
-        if !storage || (snap.relation_stats(table).is_none() && snap.indexes_of(table).is_empty()) {
+        if !storage || (snap.indexes_of(table).is_empty() && latest(cx, table)?.is_none()) {
             continue;
         }
         let empty: Vec<BuiltIndex> = snap
@@ -226,6 +246,8 @@ pub(crate) fn cluster(cx: &mut ExecContext, table: Oid) -> Result<()> {
         full: true,
         skip_locked: false,
         only_database_stats: false,
+        freeze: false,
+        skip_database_stats: true,
         process_main: true,
         process_toast: true,
         truncate: None,

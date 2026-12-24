@@ -30,13 +30,15 @@ use crate::anon_record;
 use crate::catalog_data::BuiltinProc;
 use crate::compare;
 use crate::context::{FuncCtx, IoCtx, TypeEnv};
-use crate::datum::{type_mismatch, Datum, TypeId};
+use crate::datum::{type_mismatch, Datum, Record, TypeId};
 use crate::func::{FuncImpl, ScalarFn};
 use crate::io;
 use crate::names;
 use crate::oids;
+use crate::record_version;
 use crate::tuple;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -144,16 +146,17 @@ pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     if at(p) != 0 {
         return Err(malformed(s, "Junk after right parenthesis."));
     }
-    Ok(Datum::Record(values))
+    Ok(Datum::Record(record_version::stamped(ctx.env, ty.oid, values)))
 }
 
 /// `record_out` for a named composite type (fields from `ctx.env`).
 #[allow(unused_variables)]
 pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
+    let vals = record_values(d)?;
+    let ty = own_type(ty, vals);
     if ty.oid == oids::RECORD {
         // Anonymous record (`ROW(1, 'x')`): each field prints as its type in the registered shape, else
         // as its datum's natural type; fields with neither stay unsupported.
-        let vals = record_values(d)?;
         let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
         let mut parts = Vec::with_capacity(vals.len());
         for (i, v) in vals.iter().enumerate() {
@@ -175,22 +178,11 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         }
         return Ok(format_record(&parts));
     }
-    let stored = record_values(d)?;
-    let mut expanded;
-    let fields = ctx.env.composite_fields(ty.oid);
-    // A metadata-only ADD ATTRIBUTE leaves older stored tuples physically shorter. PostgreSQL
-    // heap_getattr reads the missing trailing attributes as NULL; output follows the current type.
-    let vals = match fields {
-        Some(fields) if stored.len() < fields.iter().filter(|f| !f.dropped).count() => {
-            expanded = stored.to_vec();
-            expanded.resize(fields.len(), Datum::Null);
-            expanded.as_slice()
-        }
-        _ => stored,
-    };
+    // Attributes added since the value was made read as NULL.
+    let vals = record_version::readable(ctx.env, ctx.config.composite_mismatch, ty.oid, vals)?;
     let mut parts = Vec::with_capacity(vals.len());
-    for (idx, tid) in named_fields(ctx.env, ty.oid, vals.len())? {
-        parts.push(io::output_opt(ctx, tid, &vals[idx])?);
+    for (field, v) in record_version::attributes(ctx.env, ty.oid, &vals)? {
+        parts.push(io::output_opt(ctx, field.type_id, v)?);
     }
     Ok(format_record(&parts))
 }
@@ -294,25 +286,40 @@ pub fn recv(ctx: &IoCtx, ty: TypeId, buf: &[u8]) -> Result<Datum> {
     if r.remaining() > 0 {
         return Err(io::invalid_binary(""));
     }
-    Ok(Datum::Record(values))
+    Ok(Datum::Record(record_version::stamped(ctx.env, ty.oid, values)))
 }
 
 /// `record_send`.
 #[allow(unused_variables)]
 pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
-    if ty.oid == oids::RECORD {
-        return Err(PgError::new(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "output of anonymous composite types requires field types",
-        ));
-    }
     let vals = record_values(d)?;
-    let pairs = named_fields(ctx.env, ty.oid, vals.len())?;
+    let ty = own_type(ty, vals);
+    if ty.oid == oids::RECORD {
+        // An anonymous row carries its field types in its registered shape (`ROW(1, 'x')`), an unknown
+        // field included: PG sends it with unknown's own send routine.
+        let shape = crate::anon_record::field_types(ctx.env, ty).filter(|fields| fields.len() == vals.len());
+        let Some(fields) = shape else {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "output of anonymous composite types requires field types",
+            ));
+        };
+        let pairs: Vec<(TypeId, &Datum)> = fields.iter().copied().zip(vals).collect();
+        return send_fields(ctx, &pairs);
+    }
+    let vals = record_version::readable(ctx.env, ctx.config.composite_mismatch, ty.oid, vals)?;
+    let fields = record_version::attributes(ctx.env, ty.oid, &vals)?;
+    let pairs: Vec<(TypeId, &Datum)> = fields.iter().map(|(f, v)| (f.type_id, *v)).collect();
+    send_fields(ctx, &pairs)
+}
+
+/// The binary body of `record_send`: the field count, then per field its type OID and its bytes
+/// (length -1 for NULL).
+fn send_fields(ctx: &IoCtx, pairs: &[(TypeId, &Datum)]) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     out.extend_from_slice(&(pairs.len() as i32).to_be_bytes());
-    for (idx, tid) in pairs {
+    for &(tid, v) in pairs {
         out.extend_from_slice(&tid.oid.to_be_bytes());
-        let v = &vals[idx];
         if v.is_null() {
             out.extend_from_slice(&(-1i32).to_be_bytes());
             continue;
@@ -398,36 +405,42 @@ fn format_record(parts: &[Option<String>]) -> String {
     out
 }
 
-fn record_values(d: &Datum) -> Result<&[Datum]> {
+fn record_values(d: &Datum) -> Result<&Record> {
     match d {
-        Datum::Record(v) => Ok(v.as_slice()),
+        Datum::Record(v) => Ok(v),
         other => Err(type_mismatch("Record", other)),
     }
 }
 
-fn record_pair<'a>(a: &'a Datum, b: &'a Datum) -> Result<(&'a [Datum], &'a [Datum])> {
+fn record_pair<'a>(a: &'a Datum, b: &'a Datum) -> Result<(&'a Record, &'a Record)> {
     Ok((record_values(a)?, record_values(b)?))
 }
 
-/// Live (non-dropped) attributes of composite `oid` as `(index into the Datum::Record, type)`.
-/// A value vector may carry every attribute (dropped ones as NULL) or only the live ones.
-pub(crate) fn named_fields(env: &dyn TypeEnv, oid: Oid, nvals: usize) -> Result<Vec<(usize, TypeId)>> {
-    let fields = env
-        .composite_fields(oid)
-        .ok_or_else(|| PgError::internal(format!("cache lookup failed for composite type {oid}")))?;
-    if nvals == fields.len() {
-        Ok(fields.iter().enumerate().filter(|(_, f)| !f.dropped).map(|(i, f)| (i, f.type_id)).collect())
-    } else {
-        let live: Vec<TypeId> = fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect();
-        if nvals == live.len() {
-            Ok(live.into_iter().enumerate().collect())
-        } else {
-            Err(PgError::internal(format!(
-                "record value has {nvals} fields but composite type {oid} has {} columns",
-                live.len()
-            )))
-        }
+/// `ty` of a value, or the type it was made as where it is seen as `record`.
+fn own_type(ty: TypeId, value: &Record) -> TypeId {
+    match record_version::own_type(ty.oid, value) {
+        oid if oid == ty.oid => ty,
+        oid => TypeId::of(oid),
     }
+}
+
+/// Argument `i`, a record, as its type reads it now.
+fn readable<'a>(ctx: &FuncCtx, i: usize, d: &'a Datum) -> Result<Cow<'a, Datum>> {
+    let Datum::Record(value) = d else { return Ok(Cow::Borrowed(d)) };
+    Ok(match record_version::readable(ctx.env, ctx.io.composite_mismatch, ctx.arg_type(i).oid, value)? {
+        Cow::Borrowed(_) => Cow::Borrowed(d),
+        Cow::Owned(value) => Cow::Owned(Datum::Record(value)),
+    })
+}
+
+/// The live columns of argument `i` with their types, when it names them (an anonymous record that carries
+/// its types, or a composite's declared attributes). `None` otherwise.
+fn typed_columns<'a>(ctx: &FuncCtx, i: usize, value: &'a Record) -> Option<Vec<(TypeId, &'a Datum)>> {
+    let ty = own_type(ctx.arg_type(i), value);
+    if let Some(types) = anon_record::field_types(ctx.env, ty) {
+        return (types.len() == value.len()).then(|| types.iter().copied().zip(value).collect());
+    }
+    record_version::attributes_as(ctx.env, ty.oid, value, |f| f.type_id).ok()
 }
 
 /// Type used for comparisons: the binder's argument type, with `unknown` read as anonymous `record`.
@@ -438,6 +451,12 @@ fn rec_type(ctx: &FuncCtx) -> TypeId {
     } else {
         t
     }
+}
+
+/// A side holds a column of type unknown, which no other column type matches, so the columns are
+/// compared by their types even when the other side names a composite type.
+fn either_has_unknown(ctx: &FuncCtx) -> bool {
+    anon_record::has_unknown(ctx.env, ctx.arg_type(0)) || anon_record::has_unknown(ctx.env, ctx.arg_type(1))
 }
 
 fn column_count_error() -> PgError {
@@ -499,29 +518,27 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 /// Each column in turn must have the same type on both sides and a comparison for that type, NULL or
 /// not; the column counts are compared only once every shared column is equal. NULL sorts last.
 /// `None` when a side does not name its column types.
-fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result<Option<Ordering>> {
+/// PG's check that two matching columns have the same type before they are compared.
+fn check_column_types(env: &dyn TypeEnv, l: TypeId, r: TypeId, column: usize) -> Result<()> {
+    if l.oid == r.oid {
+        return Ok(());
+    }
+    Err(PgError::new(
+        SqlState::DATATYPE_MISMATCH,
+        format!(
+            "cannot compare dissimilar column types {} and {} at record column {}",
+            names::display_name(env, l.oid),
+            names::display_name(env, r.oid),
+            column + 1
+        ),
+    ))
+}
+
+fn typed_record_cmp(ctx: &FuncCtx, x: &Record, y: &Record, eq: bool) -> Result<Option<Ordering>> {
     let env = ctx.env;
-    let shape = |i: usize, n: usize| {
-        let ty = ctx.arg_type(i);
-        let declared = || {
-            let fields = env.composite_fields(ty.oid)?;
-            Some(fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect())
-        };
-        anon_record::field_types(env, ty).or_else(declared).filter(|t| t.len() == n)
-    };
-    let (Some(left), Some(right)) = (shape(0, x.len()), shape(1, y.len())) else { return Ok(None) };
-    for (column, ((l, r), (a, b))) in left.iter().zip(right.iter()).zip(x.iter().zip(y)).enumerate() {
-        if l.oid != r.oid {
-            return Err(PgError::new(
-                SqlState::DATATYPE_MISMATCH,
-                format!(
-                    "cannot compare dissimilar column types {} and {} at record column {}",
-                    names::display_name(env, l.oid),
-                    names::display_name(env, r.oid),
-                    column + 1
-                ),
-            ));
-        }
+    let (Some(x), Some(y)) = (typed_columns(ctx, 0, x), typed_columns(ctx, 1, y)) else { return Ok(None) };
+    for (column, ((l, a), (r, b))) in x.iter().zip(&y).enumerate() {
+        check_column_types(env, *l, *r, column)?;
         compare::require_comparable(env, l.oid, eq)?;
         let order = match (a.is_null(), b.is_null()) {
             (true, true) => Ordering::Equal,
@@ -547,14 +564,33 @@ fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result
 /// Anonymous records without declared column types: columns are compared in order up to the first NULL; a
 /// NULL column has no known type, so reaching one gives 42883 (PG's lookup of the unknown column's
 /// equality operator).
+/// Values of different widths. PG `record_cmp` and `record_eq` compare column by column and report the widths
+/// only when every shared column is equal. `None` when the widths agree.
+fn compare_uneven(ctx: &FuncCtx, a: &Datum, b: &Datum, eq: bool) -> Result<Option<Ordering>> {
+    match (a, b) {
+        (Datum::Record(x), Datum::Record(y)) if x.len() != y.len() => {
+            typed_record_cmp(ctx, x, y, eq)?.map(Some).ok_or_else(column_count_error)
+        }
+        _ => Ok(None),
+    }
+}
+
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
+    let (a, b) = (readable(ctx, 0, a)?, readable(ctx, 1, b)?);
+    let (a, b) = (&*a, &*b);
+    if let Some(order) = compare_uneven(ctx, a, b, true)? {
+        return Ok(order == Ordering::Equal);
+    }
     let ty = rec_type(ctx);
-    if ty.oid != oids::RECORD {
+    if ty.oid != oids::RECORD && !either_has_unknown(ctx) && !differing_types(ctx) {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
     if let Some(order) = typed_record_cmp(ctx, x, y, true)? {
         return Ok(order == Ordering::Equal);
+    }
+    if ty.oid != oids::RECORD {
+        return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     if x.len() != y.len() {
         return Err(column_count_error());
@@ -564,8 +600,8 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
         let eq = compare::sql_eq(
             ctx.env,
             ty,
-            &Datum::Record(x[..k].to_vec()),
-            &Datum::Record(y[..k].to_vec()),
+            &Datum::record(x[..k].to_vec()),
+            &Datum::record(y[..k].to_vec()),
         )?;
         if eq != Some(true) {
             return Ok(false);
@@ -578,9 +614,20 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
     }
 }
 
+/// The two arguments name different types. Each column is then checked against its own side's type, which
+/// PG does before it looks at NULLs, so the column types of both sides are used rather than the first's.
+fn differing_types(ctx: &FuncCtx) -> bool {
+    ctx.arg_type(0).oid != ctx.arg_type(1).oid
+}
+
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
-    if !a.is_null() && !b.is_null() && rec_type(ctx).oid == oids::RECORD {
+    let (a, b) = (readable(ctx, 0, a)?, readable(ctx, 1, b)?);
+    let (a, b) = (&*a, &*b);
+    if let Some(order) = compare_uneven(ctx, a, b, false)? {
+        return Ok(order);
+    }
+    if !a.is_null() && !b.is_null() && (rec_type(ctx).oid == oids::RECORD || either_has_unknown(ctx) || differing_types(ctx)) {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {
             return Ok(order);
@@ -629,22 +676,27 @@ fn btrecordcmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     Ok(Datum::Int4(v))
 }
 
+/// Argument `i` as the `record` result: it keeps the name of its type.
+fn given_back(ctx: &FuncCtx, i: usize, value: &Datum) -> Result<Datum> {
+    match value {
+        Datum::Record(record) if record.stamp().is_none() && ctx.arg_type(i).oid != crate::oids::RECORD => {
+            let type_oid = crate::registry::base_type(ctx.env, ctx.arg_type(i).oid);
+            record_version::named(ctx.env, ctx.io.composite_mismatch, type_oid, record.clone()).map(Datum::Record)
+        }
+        _ => Ok(value.clone()),
+    }
+}
+
 fn record_larger(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    if record_ord_value(ctx, a, b)? == Ordering::Greater {
-        Ok(a.clone())
-    } else {
-        Ok(b.clone())
-    }
+    let i = if record_ord_value(ctx, a, b)? == Ordering::Greater { 0 } else { 1 };
+    given_back(ctx, i, if i == 0 { a } else { b })
 }
 
 fn record_smaller(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    if record_ord_value(ctx, a, b)? == Ordering::Less {
-        Ok(a.clone())
-    } else {
-        Ok(b.clone())
-    }
+    let i = if record_ord_value(ctx, a, b)? == Ordering::Less { 0 } else { 1 };
+    given_back(ctx, i, if i == 0 { a } else { b })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -657,29 +709,115 @@ fn image_bytes(d: &Datum) -> Result<Vec<u8>> {
     Ok(v)
 }
 
-fn image_ord_value(a: &Datum, b: &Datum) -> Result<Ordering> {
-    let (x, y) = record_pair(a, b)?;
-    if x.len() != y.len() {
-        return Err(column_count_error());
-    }
-    for (p, q) in x.iter().zip(y.iter()) {
-        match (p.is_null(), q.is_null()) {
-            (true, true) => continue,
-            (true, false) => return Ok(Ordering::Greater),
-            (false, true) => return Ok(Ordering::Less),
-            (false, false) => {}
+/// The live columns of both sides, with their types when both name them (PG `record_image_cmp` and
+/// `record_image_eq` check these column by column before each comparison).
+type ImageColumns<'a> = Vec<(Option<TypeId>, &'a Datum)>;
+
+fn image_columns<'a>(ctx: &FuncCtx, x: &'a Record, y: &'a Record) -> (ImageColumns<'a>, ImageColumns<'a>) {
+    match (typed_columns(ctx, 0, x), typed_columns(ctx, 1, y)) {
+        (Some(x), Some(y)) => {
+            let known = |columns: Vec<(TypeId, &'a Datum)>| columns.into_iter().map(|(t, v)| (Some(t), v)).collect();
+            (known(x), known(y))
         }
-        let o = image_bytes(p)?.cmp(&image_bytes(q)?);
+        _ => (x.iter().map(|v| (None, v)).collect(), y.iter().map(|v| (None, v)).collect()),
+    }
+}
+
+fn check_image_column(ctx: &FuncCtx, l: Option<TypeId>, r: Option<TypeId>, column: usize) -> Result<()> {
+    match (l, r) {
+        (Some(l), Some(r)) => check_column_types(ctx.env, l, r, column),
+        _ => Ok(()),
+    }
+}
+
+/// Order two non-NULL column values the way PostgreSQL's `record_image_cmp` does. A pass-by-value
+/// type compares its Datum word as unsigned (so a negative int4 sorts above 1, and float bits sort
+/// by their pattern), and a fixed or variable length type compares its stored bytes with memcmp.
+/// The stored image of a numeric is its header and base-10000 digits (`Numeric::stored_payload`).
+/// Types without a stored image here keep the encoded-bytes order (open: see PARITY).
+fn image_order_value(p: &Datum, q: &Datum) -> Result<Ordering> {
+    fn word(d: &Datum) -> Option<u64> {
+        Some(match d {
+            Datum::Bool(v) => *v as u64,
+            Datum::Int2(v) => *v as i64 as u64,
+            Datum::Int4(v) | Datum::Date(v) => *v as i64 as u64,
+            Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as u64,
+            Datum::Float4(v) => v.to_bits() as u64,
+            Datum::Float8(v) => v.to_bits(),
+            Datum::Oid(v) => *v as u64,
+            _ => return None,
+        })
+    }
+    fn bytes(d: &Datum) -> Option<Vec<u8>> {
+        Some(match d {
+            Datum::Uuid(v) => v.to_vec(),
+            Datum::TimeTz(t, zone) => [t.to_le_bytes().as_slice(), zone.to_le_bytes().as_slice()].concat(),
+            Datum::Interval(i) => [
+                i.micros.to_le_bytes().as_slice(),
+                i.days.to_le_bytes().as_slice(),
+                i.months.to_le_bytes().as_slice(),
+            ]
+            .concat(),
+            Datum::Numeric(n) => n.stored_payload(),
+            Datum::Text(t) | Datum::Json(t) => t.as_bytes().to_vec(),
+            Datum::Bytea(v) => v.clone(),
+            _ => return None,
+        })
+    }
+    if let (Some(x), Some(y)) = (word(p), word(q)) {
+        return Ok(x.cmp(&y));
+    }
+    if let (Some(x), Some(y)) = (bytes(p), bytes(q)) {
+        return Ok(x.cmp(&y));
+    }
+    Ok(image_bytes(p)?.cmp(&image_bytes(q)?))
+}
+
+/// `record_image_cmp`: columns compare in order and stop at the first difference. A column-count
+/// mismatch is an error only when every shared column is equal.
+fn image_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
+    let (a, b) = (readable(ctx, 0, a)?, readable(ctx, 1, b)?);
+    let (x, y) = record_pair(&a, &b)?;
+    let (x, y) = image_columns(ctx, x, y);
+    for (column, (&(l, p), &(r, q))) in x.iter().zip(&y).enumerate() {
+        check_image_column(ctx, l, r, column)?;
+        let o = match (p.is_null(), q.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => image_order_value(p, q)?,
+        };
         if o != Ordering::Equal {
             return Ok(o);
         }
     }
+    if x.len() != y.len() {
+        return Err(column_count_error());
+    }
     Ok(Ordering::Equal)
 }
 
-fn image_eq_value(a: &Datum, b: &Datum) -> Result<bool> {
-    let (x, y) = record_pair(a, b)?;
-    values_image_eq(x, y)
+/// `record_image_eq`: as `record_image_cmp`, a column-count mismatch is an error only when the
+/// shared columns are all equal.
+fn image_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
+    let (a, b) = (readable(ctx, 0, a)?, readable(ctx, 1, b)?);
+    let (x, y) = record_pair(&a, &b)?;
+    let (x, y) = image_columns(ctx, x, y);
+    for (column, (&(l, p), &(r, q))) in x.iter().zip(&y).enumerate() {
+        check_image_column(ctx, l, r, column)?;
+        match (p.is_null(), q.is_null()) {
+            (true, true) => continue,
+            (true, false) | (false, true) => return Ok(false),
+            (false, false) => {}
+        }
+        if image_bytes(p)? != image_bytes(q)? {
+            return Ok(false);
+        }
+    }
+    if x.len() != y.len() {
+        return Err(column_count_error());
+    }
+    Ok(true)
 }
 
 /// Bitwise comparison of two lists of column values (`record_image_eq`): NULL matches only NULL,
@@ -702,39 +840,39 @@ pub fn values_image_eq(x: &[Datum], y: &[Datum]) -> Result<bool> {
     Ok(true)
 }
 
-fn record_image_eq(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_eq(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_eq_value(a, b)?))
+    Ok(Datum::Bool(image_eq_value(ctx, a, b)?))
 }
 
-fn record_image_ne(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_ne(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(!image_eq_value(a, b)?))
+    Ok(Datum::Bool(!image_eq_value(ctx, a, b)?))
 }
 
-fn record_image_lt(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_lt(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? == Ordering::Less))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? == Ordering::Less))
 }
 
-fn record_image_gt(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_gt(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? == Ordering::Greater))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? == Ordering::Greater))
 }
 
-fn record_image_le(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_le(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? != Ordering::Greater))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? != Ordering::Greater))
 }
 
-fn record_image_ge(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn record_image_ge(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    Ok(Datum::Bool(image_ord_value(a, b)? != Ordering::Less))
+    Ok(Datum::Bool(image_ord_value(ctx, a, b)? != Ordering::Less))
 }
 
-fn btrecordimagecmp(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
+fn btrecordimagecmp(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let (a, b) = two(args)?;
-    let v = match image_ord_value(a, b)? {
+    let v = match image_ord_value(ctx, a, b)? {
         Ordering::Less => -1,
         Ordering::Equal => 0,
         Ordering::Greater => 1,
@@ -860,7 +998,9 @@ fn hash_one(ctx: &FuncCtx, ty: TypeId, v: &Datum, seed: Option<u64>) -> Result<u
 
 /// `hash_record` body. `ty` is the composite type (or anonymous `record`). Without a seed the
 /// accumulation is uint32 and the result is returned zero-extended.
-fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &[Datum], seed: Option<u64>) -> Result<u64> {
+fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &Record, seed: Option<u64>) -> Result<u64> {
+    let ty = own_type(ty, vals);
+    let vals = &*record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, vals)?;
     let anonymous = ty.oid == oids::RECORD;
     let pairs: Vec<(TypeId, &Datum)> = if anonymous {
         let mut out = Vec::with_capacity(vals.len());
@@ -883,7 +1023,7 @@ fn hash_record_value(ctx: &FuncCtx, ty: TypeId, vals: &[Datum], seed: Option<u64
         }
         out
     } else {
-        named_fields(ctx.env, ty.oid, vals.len())?.into_iter().map(|(i, t)| (t, &vals[i])).collect()
+        record_version::attributes(ctx.env, ty.oid, vals)?.into_iter().map(|(f, v)| (f.type_id, v)).collect()
     };
     let mut r32: u32 = 0;
     let mut r64: u64 = 0;
@@ -991,7 +1131,7 @@ mod tests {
         let env = RowEnv(builtin_env());
         let cfg = IoConfig::default();
         let ctx = IoCtx::new(&env, &cfg);
-        let v = Datum::Record(vec![Datum::Int4(5), Datum::Null, Datum::Text(String::new())]);
+        let v = Datum::record(vec![Datum::Int4(5), Datum::Null, Datum::Text(String::new())]);
         assert_eq!(output(&ctx, row_type(), &v).unwrap(), "(5,\"\")");
     }
 
@@ -1008,10 +1148,75 @@ mod tests {
             result_type: TypeId::of(oids::BOOL),
             collation: 0,
         };
-        let a = Datum::Record(vec![Datum::Int4(1), Datum::Null]);
+        let a = Datum::record(vec![Datum::Int4(1), Datum::Null]);
         assert!(record_eq_value(&fctx, &a, &a).is_err());
-        let b = Datum::Record(vec![Datum::Int4(2), Datum::Null]);
+        let b = Datum::record(vec![Datum::Int4(2), Datum::Null]);
         assert_eq!(record_eq_value(&fctx, &a, &b).unwrap(), false);
+    }
+
+    #[test]
+    fn record_image_order_follows_postgres_datum_words_and_stored_bytes() {
+        // Oracle (PostgreSQL 18.6): btrecordimagecmp and record_image_lt on these rows.
+        let sess = TestSession::default();
+        let cfg = IoConfig::default();
+        let types = [TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)];
+        let fctx = FuncCtx {
+            env: builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &types,
+            result_type: TypeId::of(oids::INT4),
+            collation: 0,
+        };
+        let row = |v: Vec<Datum>| Datum::record(v);
+        let cmp = |a: Datum, b: Datum| image_ord_value(&fctx, &a, &b).unwrap();
+        assert_eq!(cmp(row(vec![Datum::Int4(256)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Int4(-1)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Int8(1)]), row(vec![Datum::Int8(256)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Int2(-1)]), row(vec![Datum::Int2(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Float8(1.5)]), row(vec![Datum::Float8(2.5)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Float8(-1.5)]), row(vec![Datum::Float8(1.5)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Float4(-1.0)]), row(vec![Datum::Float4(1.0)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Oid(1)]), row(vec![Datum::Oid(256)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Date(7305)]), row(vec![Datum::Date(-365)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Bool(false)]), row(vec![Datum::Bool(true)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Text("ab".into())]), row(vec![Datum::Text("a".into())])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Bytea(vec![1])]), row(vec![Datum::Bytea(vec![1, 0])])), Ordering::Less);
+        let num = |s: &str| {
+            let d: bigdecimal::BigDecimal = s.parse().unwrap();
+            Datum::Numeric(crate::numeric::Numeric::from_decimal(d))
+        };
+        assert_eq!(cmp(row(vec![num("1.0")]), row(vec![num("1.00")])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![num("12")]), row(vec![num("2")])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![num("1.5")]), row(vec![num("2.5")])), Ordering::Less);
+    }
+
+    #[test]
+    fn record_image_column_count_is_an_error_only_after_equal_columns() {
+        let sess = TestSession::default();
+        let cfg = IoConfig::default();
+        let types = [TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)];
+        let fctx = FuncCtx {
+            env: builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &types,
+            result_type: TypeId::of(oids::BOOL),
+            collation: 0,
+        };
+        let r = |v: Vec<Datum>| Datum::record(v);
+        // Oracle: record_image_eq(row(1,2),row(3)) is false, record_image_lt(row(1,2),row(3)) is true,
+        // record_image_gt(row(2),row(1,5)) is true, and record_image_eq(row(1),row(1,2)) is 42804.
+        assert!(!image_eq_value(&fctx, &r(vec![Datum::Int4(1), Datum::Int4(2)]), &r(vec![Datum::Int4(3)])).unwrap());
+        assert_eq!(
+            image_ord_value(&fctx, &r(vec![Datum::Int4(1), Datum::Int4(2)]), &r(vec![Datum::Int4(3)])).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            image_ord_value(&fctx, &r(vec![Datum::Int4(2)]), &r(vec![Datum::Int4(1), Datum::Int4(5)])).unwrap(),
+            Ordering::Greater
+        );
+        assert!(image_eq_value(&fctx, &r(vec![Datum::Int4(1)]), &r(vec![Datum::Int4(1), Datum::Int4(2)])).is_err());
     }
 
     #[test]

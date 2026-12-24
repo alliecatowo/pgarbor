@@ -81,6 +81,9 @@ use crate::ir::{DistinctSpec, QueryBody, RangeKind, WindowFunc,
 };
 use super::query::deparse_query_inline;
 
+/// `pg_collation_for(any)`, the call `COLLATION FOR (expr)` becomes (`binder::expr_misc::PG_COLLATION_FOR`).
+const PG_COLLATION_FOR: Oid = 3162;
+
 /// Deparse one expression (module docs).
 pub fn deparse_expr(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> {
     let mut out = String::new();
@@ -110,7 +113,7 @@ fn function_display_name(ctx: &DeparseCtx, func: Oid, name: &str, args: &[BoundE
         },
     };
     let ns_name = match ctx.catalog.snapshot().namespace(ns) {
-        Some(n) => n.name.clone(),
+        Some(n) => ctx.catalog.namespace_name_or_temp(ns, &n.name),
         None => return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", ns)),
     };
     Ok(format!("{}.{}", quote_identifier(&ns_name)?, quoted))
@@ -181,7 +184,7 @@ fn op_name(ctx: &DeparseCtx, op: &OpRef, left: Option<Oid>, right: Oid) -> Resul
     if !ctx.opts.qualify_non_visible || found.is_ok_and(|found| found.oid == op.op) {
         return Ok(info.name);
     }
-    let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| n.name.clone()) else {
+    let Some(ns) = ctx.catalog.snapshot().namespace(info.namespace).map(|n| ctx.catalog.namespace_name_or_temp(info.namespace, &n.name)) else {
         return Err(pgarbor_catalog::errors::cache_lookup_failed("namespace", info.namespace));
     };
     Ok(format!("OPERATOR({}.{})", quote_identifier(&ns)?, info.name))
@@ -217,6 +220,37 @@ fn push_args(ctx: &DeparseCtx, args: &[BoundExpr], variadic: bool, out: &mut Str
         argument(ctx, a, out)?;
     }
     Ok(())
+}
+
+/// The arguments of a call written with `name => value`; the defaults it left out stay out.
+fn named_args(ctx: &DeparseCtx, written: &(usize, Vec<(usize, String)>), args: &[BoundExpr], variadic: bool, out: &mut String) -> Result<()> {
+    let (positional, named) = written;
+    let order = (0..*positional).map(|at| (at, None)).chain(named.iter().map(|(at, name)| (*at, Some(name))));
+    for (i, (at, name)) in order.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        if variadic && at + 1 == args.len() {
+            out.push_str("VARIADIC ");
+        }
+        if let Some(name) = name {
+            out.push_str(&pgarbor_types::text::format::quote_identifier(name)?);
+            out.push_str(" => ");
+        }
+        let arg = args.get(at).ok_or_else(|| PgError::internal("named argument without a parameter"))?;
+        argument(ctx, arg, out)?;
+    }
+    Ok(())
+}
+
+/// The operand under the domain coercions that a domain-typed column needs to read as its base type.
+/// PG reads such a Var directly, so no coercion is written around it.
+fn implicit_coercion_operand(e: &BoundExpr) -> &BoundExpr {
+    match &e.kind {
+        ExprKind::CoerceToDomain(c) => implicit_coercion_operand(&c.arg),
+        ExprKind::Cast(c) if c.form == CoercionForm::Implicit => implicit_coercion_operand(&c.arg),
+        _ => e,
+    }
 }
 
 /// An operand of an operator or an argument of a function or list construct. PG deparses these with
@@ -292,6 +326,7 @@ fn is_simple(ctx: &DeparseCtx, e: &BoundExpr, parent: Parent) -> bool {
         },
         ExprKind::DistinctFrom(d) if d.negated => bool_is_simple(BoolOp::Not, parent),
         ExprKind::IsJson(j) if j.negated => bool_is_simple(BoolOp::Not, parent),
+        ExprKind::Xml(x) if matches!(x.op, crate::ir::XmlOp::IsDocument { negated: true }) => bool_is_simple(BoolOp::Not, parent),
         ExprKind::SubLink(_)
         | ExprKind::NullTest(_)
         | ExprKind::BooleanTest(_)
@@ -363,6 +398,28 @@ pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Res
 
 fn expr_list(ctx: &DeparseCtx, args: &[BoundExpr], out: &mut String) -> Result<()> {
     push_args(ctx, args, false, out)
+}
+
+/// The fields of a `ROW(..)`.
+/// The name to print for `e` when it is the whole row of an aliased join.
+fn join_row_name(ctx: &DeparseCtx, e: Option<&BoundExpr>) -> Option<String> {
+    let ExprKind::Row(row) = &e?.kind else { return None };
+    ctx.namer.join_refname(row.join_alias.as_deref()?)
+}
+
+fn row_fields(ctx: &DeparseCtx, fields: &[BoundExpr], out: &mut String) -> Result<()> {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        expr(ctx, field, out)?;
+        // PG `get_rule_expr_toplevel`: a bare `t.*` in a row would expand to the columns of `t`.
+        if matches!(&field.kind, ExprKind::Column(c) if c.attnum == 0) {
+            out.push_str("::");
+            out.push_str(&type_display_name(ctx, field.ty)?);
+        }
+    }
+    Ok(())
 }
 
 /// `ORDER BY` / `WITHIN GROUP` keys (PG `get_rule_orderby`): `DESC` and non-default NULLS placement.
@@ -494,9 +551,15 @@ fn const_expr(ctx: &DeparseCtx, d: &Datum, ty: TypeId, showtype: i32, out: &mut 
             out.push_str(if matches!(d, Datum::Bool(true)) { "true" } else { "false" });
             false
         }
+        // PG `get_const_expr`: an unknown-typed literal can be left unlabeled.
+        oids::UNKNOWN => {
+            simple_quote_literal(out, &text);
+            false
+        }
         _ => {
             simple_quote_literal(out, &text);
-            true
+            // A literal still of type unknown is written as it was.
+            ty.oid != oids::UNKNOWN
         }
     };
     if showtype < 0 {
@@ -621,7 +684,15 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             own_paren(ctx, ')', out);
             Ok(())
         }
-        ExprKind::Case(c) => case_expr(ctx, e, c, out),
+        ExprKind::Case(c) => match join_row_name(ctx, c.default.as_deref()) {
+            // The NULL test around the row of an outer join is what `alias.*` means.
+            Some(name) if c.arg.is_none() => {
+                out.push_str(&name);
+                out.push_str(".*");
+                Ok(())
+            }
+            _ => case_expr(ctx, e, c, out),
+        },
         ExprKind::CaseTestValue => Err(PgError::internal("CaseTestValue outside a simple CASE")),
         ExprKind::Coalesce(args) => {
             out.push_str("COALESCE(");
@@ -682,6 +753,11 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Row(r) => {
+            if let Some(name) = join_row_name(ctx, Some(e)) {
+                out.push_str(&name);
+                out.push_str(".*");
+                return Ok(());
+            }
             out.push_str("ROW(");
             // The fields of a row of a named type are those of its attributes: a dropped one is not
             // written, and one that the type gained since is a bare NULL (PG `get_rule_expr`).
@@ -710,6 +786,16 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::FieldSelect(f) => {
+            // A column of the row a sub-plan returns is named by its place there.
+            if let ExprKind::SubPlan(p) = &f.arg.kind {
+                if p.kind == SubLinkKind::Row {
+                    require_explain(ctx)?;
+                    ctx.namer.subplan(p.plan_id).ok_or_else(|| PgError::internal("could not deparse subplan"))?;
+                    let what = if p.args.is_empty() { "InitPlan" } else { "SubPlan" };
+                    out.push_str(&format!("({what} {}).col{}", p.plan_id + 1, f.field));
+                    return Ok(());
+                }
+            }
             let need_parens = !matches!(f.arg.kind, ExprKind::Subscript(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
@@ -728,12 +814,18 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         ExprKind::Subscript(s) => {
+            // An implicit domain coercion of the container is not written, so a domain-typed column
+            // subscripts without parentheses (PG prints the Var itself).
+            let array = implicit_coercion_operand(&s.array);
+            // A domain CHECK's `VALUE` is no column reference to PostgreSQL, so it takes parentheses (a
+            // column of that name prints quoted).
+            let domain_value = matches!(&array.kind, ExprKind::Column(c) if ctx.namer.column(c).as_deref() == Some("VALUE"));
             let need_parens =
-                !matches!(s.array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
+                domain_value || !matches!(array.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::FieldSelect(_));
             if need_parens {
                 out.push('(');
             }
-            expr(ctx, &s.array, out)?;
+            expr(ctx, array, out)?;
             if need_parens {
                 out.push(')');
             }
@@ -758,8 +850,8 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             Ok(())
         }
         // Only an UPDATE target list holds this, and it has no expression form.
-        ExprKind::SubscriptAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing element assignment")),
-        ExprKind::FieldAssign(_) => Err(PgError::unimplemented("SQL-28", "deparsing field assignment")),
+        ExprKind::SubscriptAssign(_) => super::assign::element_store(ctx, e, out),
+        ExprKind::FieldAssign(_) => super::assign::field_store(ctx, e, out),
         ExprKind::ScalarArrayOp(s) => {
             own_paren(ctx, '(', out);
             operand(ctx, &s.left, Parent::Other, true, out)?;
@@ -767,14 +859,20 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
             let element = ctx.env.type_info(s.right.ty.oid).map_or(0, |t| t.elem);
             out.push_str(&op_name(ctx, &s.op, Some(s.left.ty.oid), element)?);
             out.push_str(if s.use_or { " ANY (" } else { " ALL (" });
+            // PG: a bare sub-SELECT here would read back as `op ANY (SELECT ...)`.
+            let scalar = matches!(&s.right.kind, ExprKind::SubLink(link) if link.kind == SubLinkKind::Scalar);
             operand(ctx, &s.right, Parent::Other, true, out)?;
+            if scalar {
+                out.push_str("::");
+                out.push_str(&type_display_name(ctx, s.right.ty)?);
+            }
             out.push(')');
             own_paren(ctx, ')', out);
             Ok(())
         }
         ExprKind::RowCompare(r) => {
             out.push_str("(ROW(");
-            expr_list(ctx, &r.left, out)?;
+            row_fields(ctx, &r.left, out)?;
             out.push_str(") ");
             out.push_str(match r.kind {
                 RowCompareKind::Lt => "<",
@@ -783,7 +881,7 @@ pub(super) fn expr(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<
                 RowCompareKind::Ge => ">=",
             });
             out.push_str(" ROW(");
-            expr_list(ctx, &r.right, out)?;
+            row_fields(ctx, &r.right, out)?;
             out.push_str("))");
             Ok(())
         }
@@ -845,6 +943,20 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
     }
+    // PG `COERCE_SQL_SYNTAX` `COLLATION FOR (expr)`: the call `pg_collation_for(expr)` (oid 3162).
+    if f.func == PG_COLLATION_FOR && f.args.len() == 1 {
+        out.push_str("COLLATION FOR (");
+        expr(ctx, &f.args[0], out)?;
+        out.push(')');
+        return Ok(());
+    }
+    if f.func == 6311 && f.args.is_empty() {
+        out.push_str("SYSTEM_USER");
+        return Ok(());
+    }
+    if f.sql_normalize && super::sql_syntax::call(ctx, f, out)? {
+        return Ok(());
+    }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
     if f.sql_extract && f.args.len() == 2 {
         if let ExprKind::Const(field) = &f.args[0].kind {
@@ -853,19 +965,6 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
                 out.push_str(field);
                 out.push_str(" FROM ");
                 expr(ctx, &f.args[1], out)?;
-                out.push(')');
-                return Ok(());
-            }
-        }
-    }
-    // PG `COERCE_SQL_SYNTAX` `NORMALIZE(src, form)`: the form is the text constant the binder put second.
-    if f.sql_normalize && f.args.len() == 2 {
-        if let ExprKind::Const(form) = &f.args[1].kind {
-            if let Some(form) = form.as_str() {
-                out.push_str("NORMALIZE(");
-                expr(ctx, &f.args[0], out)?;
-                out.push_str(", ");
-                out.push_str(form);
                 out.push(')');
                 return Ok(());
             }
@@ -888,7 +987,10 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     }
     out.push_str(&function_display_name(ctx, f.func, &f.name, &f.args, f.variadic)?);
     out.push('(');
-    push_args(ctx, &f.args, f.variadic, out)?;
+    match f.written_args.as_deref().filter(|_| !ctx.opts.explain) {
+        Some(written) => named_args(ctx, written, &f.args, f.variadic, out)?,
+        None => push_args(ctx, &f.args, f.variadic, out)?,
+    }
     out.push(')');
     Ok(())
 }
@@ -1060,9 +1162,23 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             let test = s.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL sub-select without a test"))?;
             let op = s.ops.first().ok_or_else(|| PgError::internal("ANY/ALL sub-select without an operator"))?;
             out.push('(');
-            argument(ctx, test, out)?;
             let right = s.subquery.output.first().map_or(0, |c| c.ty.oid);
             let name = op_name(ctx, op, Some(tested_type(test)), right)?;
+            // PG `get_sublink_expr`: a row tested against several columns is a comparison per column,
+            // printed as the bare list `(a, c) IN (...)`, not as `ROW(a, c) IN (...)`.
+            match &test.kind {
+                ExprKind::Row(r) if s.subquery.output.len() > 1 => {
+                    out.push('(');
+                    for (i, field) in r.args.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        argument(ctx, field, out)?;
+                    }
+                    out.push(')');
+                }
+                _ => argument(ctx, test, out)?,
+            }
             match (s.kind == SubLinkKind::Any, &*name) {
                 (true, "=") => out.push_str(" IN ("),
                 (any, name) => {
@@ -1074,8 +1190,60 @@ fn sublink_expr(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
             push_query(ctx, &s.subquery, out)?;
             out.push_str("))");
         }
-        SubLinkKind::Row => return Err(PgError::unimplemented("SQL-43", "row sub-select deparse")),
+        // Without a comparison it is `(a, b) = (SELECT ..)` of an UPDATE.
+        SubLinkKind::Row if s.test.is_none() => {
+            out.push('(');
+            push_query(ctx, &s.subquery, out)?;
+            out.push(')');
+        }
+        SubLinkKind::Row => row_comparison_sublink(ctx, s, out)?,
     }
+    Ok(())
+}
+
+/// A row compared with a sub-select (PG `ROWCOMPARE_SUBLINK`): the binder's `test` is the comparison of each
+/// column with a field of the sub-select's row, and what is printed is the row, the operator and the sub-select.
+fn row_comparison_sublink(ctx: &DeparseCtx, s: &SubLink, out: &mut String) -> Result<()> {
+    let unsupported = || PgError::unimplemented("SQL-43", "row sub-select deparse");
+    let Some(test) = s.test.as_deref() else { return Err(unsupported()) };
+    let (left, name): (Vec<&BoundExpr>, String) = match &test.kind {
+        ExprKind::RowCompare(compare) => {
+            let name = match compare.kind {
+                RowCompareKind::Lt => "<",
+                RowCompareKind::Le => "<=",
+                RowCompareKind::Gt => ">",
+                RowCompareKind::Ge => ">=",
+            };
+            (compare.left.iter().collect(), name.to_string())
+        }
+        _ => {
+            let columns: Vec<&BoundExpr> = match &test.kind {
+                ExprKind::Bool(b) => b.args.iter().collect(),
+                _ => vec![test],
+            };
+            let mut left = Vec::with_capacity(columns.len());
+            let mut name = String::new();
+            for column in columns {
+                let ExprKind::Op(o) = &column.kind else { return Err(unsupported()) };
+                let [own, selected] = o.args.as_slice() else { return Err(unsupported()) };
+                left.push(own);
+                name = op_name(ctx, &o.op, Some(tested_type(own)), selected.ty.oid)?.to_string();
+            }
+            (left, name)
+        }
+    };
+    out.push_str(if left.len() > 1 { "((" } else { "(ROW(" });
+    for (i, column) in left.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        argument(ctx, column, out)?;
+    }
+    out.push_str(&format!(") {name} ( "));
+    let mut query = String::new();
+    push_query(ctx, &s.subquery, &mut query)?;
+    out.push_str(query.trim_start());
+    out.push_str("))");
     Ok(())
 }
 
@@ -1089,6 +1257,13 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
     // A sub-query with one result that reads nothing of the query around it runs once, as an init plan.
     let initplan = !tested && p.args.is_empty();
     let plan = format!("{}SubPlan {number}", if p.use_hash { "hashed " } else { "" });
+    // A row comparison shows what it compares (PG `ROWCOMPARE_SUBLINK`).
+    if let (SubLinkKind::Row, Some(compared)) = (p.kind, &p.test) {
+        out.push('(');
+        expr(ctx, compared, out)?;
+        out.push(')');
+        return Ok(());
+    }
     if tested {
         let test = p.test.as_deref().ok_or_else(|| PgError::internal("ANY/ALL subplan without a test"))?;
         let left: Vec<&BoundExpr> = match &test.kind {
@@ -1117,6 +1292,9 @@ fn subplan_expr(ctx: &DeparseCtx, p: &SubPlanRef, out: &mut String) -> Result<()
         out.push(')');
     } else if initplan {
         out.push_str(&format!("(InitPlan {number}).col1"));
+    } else if p.kind == SubLinkKind::Row {
+        // The hidden target list entry of `SET (a, b) = (SELECT ..)`; its columns are `FieldSelect`s.
+        out.push_str(&format!("(rescan {plan})"));
     } else {
         match p.kind {
             SubLinkKind::Exists => out.push_str(&format!("EXISTS({plan})")),
@@ -1423,7 +1601,7 @@ mod tests {
                         sql_at_local: false,
                         identity_next: false,
                         input_collation: 0,
-                        packed_arg: false,
+                        packed_arg: false, written_args: None,
                     })),
                     TypeId::FLOAT8,
                 )
@@ -1457,7 +1635,7 @@ mod tests {
                         sql_normalize,
                         sql_at_time_zone: false,
                         sql_at_local: false,
-                        input_collation: 0,
+                        input_collation: 0, written_args: None,
                     })),
                     TypeId::TEXT,
                 )
@@ -1490,7 +1668,7 @@ mod tests {
                         sql_at_time_zone,
                         sql_at_local,
                         identity_next: false,
-                        input_collation: 0,
+                        input_collation: 0, written_args: None,
                     })),
                     TypeId::TIMESTAMPTZ,
                 )
@@ -1526,7 +1704,7 @@ mod tests {
                     sql_at_local: false,
                     identity_next: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: false, written_args: None,
                 })),
                 TypeId::TEXT,
             );
@@ -1547,7 +1725,7 @@ mod tests {
                     sql_at_local: false,
                     identity_next: false,
                     input_collation: 0,
-                    packed_arg: false,
+                    packed_arg: false, written_args: None,
                 })),
                 TypeId::new(1184, -1),
             );

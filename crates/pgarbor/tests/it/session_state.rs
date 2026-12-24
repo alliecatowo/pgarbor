@@ -50,6 +50,12 @@ fn a_transaction_cannot_be_prepared() {
     for (sql, state, message) in [
         ("INSERT INTO d VALUES (1), (1)", "23505", "duplicate key value violates unique constraint \"d_pkey\""),
         ("CREATE TEMP TABLE t (a int)", "0A000", "cannot PREPARE a transaction that has operated on temporary objects"),
+        ("CREATE SEQUENCE pg_temp.twophase_seq", "0A000", "cannot PREPARE a transaction that has operated on temporary objects"),
+        (
+            "CREATE FUNCTION pg_temp.twophase_func() RETURNS void AS $$ SELECT '2pc_func'::text $$ LANGUAGE sql",
+            "0A000",
+            "cannot PREPARE a transaction that has operated on temporary objects",
+        ),
         (
             "DECLARE c CURSOR WITH HOLD FOR SELECT 1",
             "0A000",
@@ -138,4 +144,17 @@ fn explain_declare_shows_the_plan_of_the_query() {
     let declared = rows(&mut s, "EXPLAIN (COSTS OFF) DECLARE c NO SCROLL CURSOR FOR SELECT row_number() OVER () FROM t WHERE a > 0");
     assert_eq!(declared, query);
     is_error(&mut s, "FETCH FROM c", "34000", "cursor \"c\" does not exist");
+}
+
+#[test]
+fn lock_table_in_a_multi_statement_string_runs_in_the_implicit_block() {
+    // PG: a simple query with several statements is one implicit transaction block, so LOCK TABLE is
+    // allowed there and its relation check (42809, materialized views cannot be locked) comes first.
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(a int)");
+    execute(&mut s, "CREATE MATERIALIZED VIEW mv AS SELECT 1 AS x");
+    assert!(s.simple_query("LOCK TABLE t; SELECT 1").is_ok());
+    let e = s.simple_query("LOCK TABLE mv; BEGIN; VACUUM t").expect_err("materialized view");
+    assert_eq!((e.sqlstate.code(), e.message.as_str()), ("42809", "cannot lock relation \"mv\""));
 }

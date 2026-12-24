@@ -424,23 +424,49 @@ impl<'a> CatalogTxn<'a> {
         ))
     }
 
-    /// A composite type gained or lost an attribute: rewrite the values already stored.
+    /// A composite type, or a table's row type, gained or lost an attribute: rewrite the stored values that do not say with which
+    /// attributes they were made, and the index entries, whose keys have a part for each attribute.
     pub(crate) fn queue_composite_conform(&mut self, before: &Relation) -> Result<()> {
         let old_dropped = dropped_flags(before);
         let new_dropped = match self.snapshot()?.relation(before.oid) {
             Some(after) => dropped_flags(after),
             None => return Err(PgError::internal(format!("composite type relation {} vanished", before.oid))),
         };
-        // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
-        if !new_dropped.contains(&true) {
-            return Ok(());
+        let stored = self.columns_storing(before)?;
+        // PostgreSQL compares an index entry with the attributes it lacks as NULLs; the keys here have a
+        // part for each attribute, also those of values an expression made.
+        let containing = self.types_containing(before)?;
+        let made: BTreeSet<Oid> = self
+            .data()
+            .indexes
+            .values()
+            .filter(|i| i.keys.iter().any(|k| k.expr.is_some() && containing.contains(&k.type_id.oid)))
+            .map(|i| i.table)
+            .filter(|table| !stored.iter().any(|(t, _)| t == table))
+            .collect();
+        for table in made {
+            self.follow_up(FollowUp::RebuildIndexes { table });
         }
-        for (table, attnum) in self.columns_storing(before)? {
+        for (table, attnum) in stored {
+            // Without a dropped attribute a short value is unambiguous: it lacks trailing attributes.
+            if !new_dropped.contains(&true) && self.snapshot()?.indexes_of(table).is_empty() {
+                continue;
+            }
+            // One statement can change the attributes more than once, and the values are rewritten after the
+            // last change: from the layout they had before the first one.
+            let queued = self.outcome.follow_ups.iter().position(|f| {
+                matches!(f, FollowUp::ConformComposite { table: t, attnum: a, type_oid, .. }
+                    if (*t, *a, *type_oid) == (table, attnum, before.rowtype))
+            });
+            let old_dropped = match queued.map(|i| self.outcome.follow_ups.remove(i)) {
+                Some(FollowUp::ConformComposite { old_dropped: first, .. }) => first,
+                _ => old_dropped.clone(),
+            };
             self.follow_up(FollowUp::ConformComposite {
                 table,
                 attnum,
                 type_oid: before.rowtype,
-                old_dropped: old_dropped.clone(),
+                old_dropped,
                 new_dropped: new_dropped.clone(),
             });
         }
@@ -546,6 +572,9 @@ impl<'a> CatalogTxn<'a> {
             Ok(())
         })?;
         let idx = (attnum - 1) as usize;
+        if !column.fdw_options.is_empty() {
+            self.set_added_column_options(table, attnum, &column.fdw_options)?;
+        }
 
         if !composite {
             // serial: sequence + nextval default.
@@ -632,9 +661,7 @@ impl<'a> CatalogTxn<'a> {
         if !composite && (rewrite || column.fast_default.is_some() || column.generated.is_some() || plain_default) {
             self.refuse_row_type_use(&rel)?;
         }
-        if composite {
-            self.queue_composite_conform(&rel)?;
-        }
+        self.queue_composite_conform(&rel)?;
         Ok(Some(attnum))
     }
 
@@ -659,9 +686,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::column_in_partition_key("drop", column, &rel.name));
         }
         self.drop_objects(&[ObjectAddress::column(table, attnum)], behavior)?;
-        if rel.kind == RelKind::CompositeType {
-            self.queue_composite_conform(&rel)?;
-        }
+        self.queue_composite_conform(&rel)?;
         Ok(true)
     }
 
@@ -1164,6 +1189,13 @@ impl<'a> CatalogTxn<'a> {
             })?;
         }
         self.retype_exclusion_operators(table, attnum, new_type.oid)?;
+        // PG adds each CHECK constraint on the column again, down the inheritance tree: what a child declares
+        // itself and also inherits is merged into the parent's once more.
+        for c in snap.constraints_of(table) {
+            if c.kind == ConstraintKind::Check && c.columns.contains(&attnum) && c.is_local && c.inh_count > 0 {
+                self.notice(PgError::notice(format!("merging constraint \"{}\" with inherited definition", c.name)));
+            }
+        }
         for (coid, pf, pp, ff) in fk_updates {
             self.update_constraint(coid, move |c| {
                 if let Some(fk) = c.fk.as_mut() {
@@ -1197,11 +1229,19 @@ impl<'a> CatalogTxn<'a> {
             }
             Ok(())
         })?;
+        self.renew_attribute_versions(table, attnum)?;
         self.stats_after_type_change(table, attnum, needs_rewrite)?;
 
         // Even a change that keeps the stored bytes counts, as in PostgreSQL.
         self.refuse_row_type_use(&rel)?;
         if rel.kind != RelKind::CompositeType && needs_rewrite && rel.kind.has_storage() {
+            // The new TOAST relations take the names that follow the table's OID (PG `finish_heap_swap`).
+            self.update_relation(table, |r| {
+                if let Some(toast) = &mut r.toast {
+                    (toast.name, toast.index_name) = (None, None);
+                }
+                Ok(())
+            })?;
             self.follow_up(FollowUp::RewriteTable { table });
         }
         Ok(())

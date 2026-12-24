@@ -374,27 +374,23 @@ fn xsd_datetime(d: &Datum, ctx: &FuncCtx) -> Result<String> {
 // ---------------------------------------------------------------------------------------------
 
 /// Members of a record value as (field name, field type, value); dropped attributes are skipped.
-fn record_members<'d>(ctx: &FuncCtx, ty: TypeId, vals: &'d [Datum]) -> Result<Vec<(String, TypeId, &'d Datum)>> {
-    let fields = if ty.oid == oids::RECORD { None } else { ctx.env.composite_fields(ty.oid) };
-    if let Some(named) = ctx.env.record_shapes().named_fields(ty).filter(|named| named.len() == vals.len()) {
-        return Ok(named.into_iter().zip(vals).map(|((name, ty), v)| (name, ty, v)).collect());
+fn record_members<'d>(ctx: &FuncCtx, ty: TypeId, vals: &'d crate::datum::Record) -> Result<Vec<(String, TypeId, &'d Datum)>> {
+    // A domain over a composite type has the fields of that type.
+    let own = registry::base_type(ctx.env, crate::record_version::own_type(ty.oid, vals));
+    let fields = if own == oids::RECORD { None } else { ctx.env.composite_fields(own) };
+    if vals.stamp().is_none() {
+        if let Some(named) = ctx.env.record_shapes().named_fields(ty).filter(|named| named.len() == vals.len()) {
+            return Ok(named.into_iter().zip(vals).map(|((name, ty), v)| (name, ty, v)).collect());
+        }
+        if let Some(shape) = ctx.env.record_shapes().field_types(ty).filter(|shape| shape.len() == vals.len()) {
+            let fields = shape.iter().zip(vals).enumerate();
+            return Ok(fields.map(|(i, (ty, v))| (format!("f{}", i + 1), *ty, v)).collect());
+        }
     }
     match fields {
-        Some(fields) => {
-            if fields.len() != vals.len() {
-                return Err(PgError::internal(format!(
-                    "record of type {} has {} values for {} attributes",
-                    ty.oid,
-                    vals.len(),
-                    fields.len()
-                )));
-            }
-            Ok(fields
-                .iter()
-                .zip(vals.iter())
-                .filter(|(f, _)| !f.dropped)
-                .map(|(f, v)| (f.name.clone(), f.type_id, v))
-                .collect())
+        Some(_) => {
+            let attributes = crate::record_version::attributes(ctx.env, own, vals)?;
+            Ok(attributes.into_iter().map(|(f, v)| (f.name, f.type_id, v)).collect())
         }
         None => Ok(vals
             .iter()
@@ -411,6 +407,7 @@ fn write_json(out: &mut String, d: &Datum, ty: TypeId, ctx: &FuncCtx, pretty: bo
         Datum::Jsonb(j) => out.push_str(&jio::format_jsonb(j)?),
         Datum::Array(a) => write_array(out, a, ty, ctx, pretty)?,
         Datum::Record(vals) => {
+            let vals = &*crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, vals)?;
             let members = record_members(ctx, ty, vals)?;
             write_composite(out, &members, ctx, pretty)?;
         }
@@ -504,10 +501,11 @@ fn write_dim(out: &mut String, a: &Array, elem: TypeId, dim: usize, idx: &mut us
 fn to_jsonb_value(d: &Datum, ty: TypeId, ctx: &FuncCtx) -> Result<Jsonb> {
     Ok(match d {
         Datum::Null => Jsonb::Null,
-        Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, s)?,
+        Datum::Json(s) => parse::parse_jsonb_in(ctx.env.database_text().encoding, ctx.io.max_stack_depth_kb, s)?,
         Datum::Jsonb(j) => j.clone(),
         Datum::Array(a) => array_to_jsonb(a, ty, ctx)?,
         Datum::Record(vals) => {
+            let vals = &*crate::record_version::readable(ctx.env, ctx.io.composite_mismatch, ty.oid, vals)?;
             let members = record_members(ctx, ty, vals)?;
             let mut pairs = Vec::with_capacity(members.len());
             for (name, t, v) in members {
@@ -584,7 +582,8 @@ fn is_non_scalar_key_type(env: &dyn TypeEnv, ty: TypeId) -> bool {
     if registry::is_array_type(env, base) || env.type_info(base).is_some_and(|t| t.is_composite()) {
         return true;
     }
-    base >= pgarbor_common::ids::FIRST_NORMAL_OID && env.user_cast(base, oids::JSON).is_some()
+    base >= pgarbor_common::ids::FIRST_NORMAL_OID
+        && env.user_cast(base, oids::JSON).is_some_and(|c| c.method == crate::catalog_data::CastMethod::Function)
 }
 
 /// Object key text (PG key handling: scalars only; booleans and datetimes as plain text).
@@ -1537,7 +1536,7 @@ mod tests {
 
     #[test]
     fn to_json_anonymous_row_has_no_spaces() {
-        let row = Datum::Record(vec![Datum::Int4(1), text("a")]);
+        let row = Datum::record(vec![Datum::Int4(1), text("a")]);
         let got = with_ctx(&[TypeId::RECORD], |ctx| datum_to_json_text(&row, TypeId::RECORD, ctx)).expect("to_json");
         assert_eq!(got, "{\"f1\":1,\"f2\":\"a\"}");
     }

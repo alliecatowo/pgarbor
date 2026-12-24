@@ -8,10 +8,11 @@
 //! advisory locks are counted by the lock manager (`locks::balance`).
 
 use std::any::Any;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use pgarbor_common::{Oid, Result, TxnId};
+use pgarbor_common::relstats::ChangeMark;
+use pgarbor_common::{Oid, RelId, Result, TxnId};
 
 use crate::overlay::OverlayMark;
 use crate::savepoint::NewStorage;
@@ -44,6 +45,8 @@ pub(crate) struct Attempts {
     rewritten: HashSet<Oid>,
     /// The catalog the statement was bound against (opaque to core).
     basis: Option<Basis>,
+    /// See [`Txn::output_left`].
+    pub(crate) output_left: bool,
 }
 
 /// The catalog a statement was bound against, as the layer above knows it.
@@ -77,6 +80,11 @@ pub struct AttemptMark {
     /// The sequences the attempts around this one had written.
     rewritten: HashSet<Oid>,
     advisory: usize,
+    stats: ChangeMark,
+    catalog_written_in: Option<u64>,
+    indexed_later: BTreeSet<RelId>,
+    dropped_temp: bool,
+    temp_writes: bool,
 }
 
 impl Txn {
@@ -105,6 +113,11 @@ impl Txn {
             sequences: self.attempts.sequences.iter().map(|(relid, s)| (*relid, s.done)).collect(),
             rewritten: self.attempts.rewritten.clone(),
             advisory: self.engine.locks().advisory_mark(self.session.id),
+            stats: self.stats.mark_changes(),
+            catalog_written_in: self.catalog_written_in,
+            indexed_later: self.indexed_later.clone(),
+            dropped_temp: self.dropped_temp,
+            temp_writes: self.temp_writes,
         })
     }
 
@@ -151,6 +164,11 @@ impl Txn {
         self.features = mark.features;
         self.read_only = mark.read_only;
         self.wrote = mark.wrote;
+        self.stats.restore_changes(mark.stats);
+        self.catalog_written_in = mark.catalog_written_in;
+        self.indexed_later = mark.indexed_later;
+        self.dropped_temp = mark.dropped_temp;
+        self.temp_writes = mark.temp_writes;
         for (relid, sequence) in &mut self.attempts.sequences {
             sequence.done = mark.sequences.iter().find(|(of, _)| of == relid).map_or(0, |(_, done)| *done);
         }
@@ -204,6 +222,7 @@ impl Txn {
         self.attempts.sequences.clear();
         self.attempts.rewritten.clear();
         self.attempts.basis = None;
+        self.attempts.output_left = false;
     }
 
     pub fn set_statement_basis(&mut self, basis: Option<Basis>) {

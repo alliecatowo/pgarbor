@@ -294,7 +294,7 @@ fn fmt_g(v: f64) -> String {
 
 fn namespace_name(env: &CatalogEnv, oid: Oid) -> Result<String> {
     if let Some(n) = env.snapshot().namespace(oid) {
-        return Ok(n.name.clone());
+        return Ok(env.namespace_name_or_temp(oid, &n.name));
     }
     if let Some(n) = builtin::builtin_namespace(oid) {
         return Ok(n.name.to_string());
@@ -338,6 +338,26 @@ fn decompile_columns(env: &CatalogEnv, table: Oid, cols: &[i16], with_period: bo
             out.push_str(&name);
         }
     }
+    Ok(())
+}
+
+/// PG `get_reloptions` for an index key's operator class options: ` (name=value, ...)`. A value is left bare
+/// when it is a plain identifier, and quoted as a literal otherwise (`siglen='1'`).
+fn append_opclass_options(options: &[(String, String)], buf: &mut String) -> Result<()> {
+    buf.push_str(" (");
+    for (i, (name, value)) in options.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(&quote_identifier(name)?);
+        buf.push('=');
+        if quote_identifier(value)? == *value {
+            buf.push_str(value);
+        } else {
+            simple_quote_literal(buf, value);
+        }
+    }
+    buf.push(')');
     Ok(())
 }
 
@@ -535,7 +555,12 @@ fn build_indexdef(
                 buf.push_str(" COLLATE ");
                 buf.push_str(&collation_name(env, key.collation)?);
             }
-            append_opclass(env, key.opclass, keycoltype, idx.am_oid(), &mut buf)?;
+            // PG passes InvalidOid as the key type when the key has options, so the opclass is always named.
+            let has_options = !key.opclass_options.is_empty();
+            append_opclass(env, key.opclass, if has_options { 0 } else { keycoltype }, idx.am_oid(), &mut buf)?;
+            if has_options {
+                append_opclass_options(&key.opclass_options, &mut buf)?;
+            }
             if idx.method == IndexMethod::Btree {
                 if key.descending {
                     buf.push_str(" DESC");
@@ -730,7 +755,8 @@ fn function_name(env: &CatalogEnv, func: Oid) -> Result<String> {
 
 /// `pg_get_triggerdef(oid)`.
 pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option<String>> {
-    let Some(t) = env.snapshot().trigger(trigger) else { return Ok(None) };
+    let Some(t) = crate::ri_rows::any_trigger(env.snapshot(), trigger) else { return Ok(None) };
+    let t = &t;
     let constraint = t.constraint != 0;
     let mut buf = format!(
         "CREATE {}TRIGGER {} {}",
@@ -830,7 +856,7 @@ struct ProcView {
 fn proc_view(env: &CatalogEnv, func: Oid, defaults: bool) -> Result<Option<ProcView>> {
     if let Some(f) = env.snapshot().function(func) {
         let default = |a: &FuncArg| -> Result<Option<String>> {
-            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Argument(a.type_oid), d, PrintStyle::default()));
             Ok(shown.transpose()?.map(|text| text.into_owned()))
         };
         return Ok(Some(ProcView {
@@ -1175,6 +1201,18 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     buf.push_str(" LANGUAGE ");
     buf.push_str(&quote_identifier(&lang.name)?);
     buf.push('\n');
+
+    // `protrftypes` is what the function depends on the transforms of.
+    let transforms: Vec<String> = f
+        .depends_on
+        .iter()
+        .filter(|d| d.class == ObjClass::Transform)
+        .filter_map(|d| env.snapshot().transforms().find(|t| t.oid == d.oid))
+        .map(|t| format!("FOR TYPE {}", display_name(env, t.type_oid)))
+        .collect();
+    if !transforms.is_empty() {
+        buf.push_str(&format!(" TRANSFORM {}\n", transforms.join(", ")));
+    }
 
     let oldlen = buf.len();
     if f.kind == FuncKind::Window {

@@ -84,7 +84,7 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
         let (oid, type_mod) = base_type_and_typmod(env, c.type_id.oid, c.type_id.typmod);
         // The typmod of an anonymous record is internal (`anon_record`); PostgreSQL reports -1.
         let record = matches!(oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
-        let type_mod = if record { -1 } else { type_mod };
+        let (type_mod, record_shape) = if record { (-1, type_mod) } else { (type_mod, -1) };
         let info = env
             .type_info(oid)
             .ok_or_else(|| PgError::internal(format!("cache lookup failed for type {oid}")))?;
@@ -95,6 +95,7 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
             type_len: info.len,
             table_oid: c.table_oid,
             column_attnum: c.column_attnum,
+            record_shape,
         });
     }
     Ok(out)
@@ -105,31 +106,50 @@ fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsW
 }
 
 impl Session {
+    /// Keep `env` as the session env, with the settings that come from the GUCs applied: a reused env
+    /// may have been built before a SET of these, and the statement binds against `self.env`, so
+    /// the applied copy is stored there too.
+    fn reuse_env(&mut self, env: CatalogEnv) -> Result<CatalogEnv> {
+        let env = env
+            .with_row_security(guc_derive::row_security(&self.guc)?)
+            .with_replica_role(guc_derive::replica_role(&self.guc)?)
+            .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
+            .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
+            .with_io_config(guc_derive::io_config(&self.guc)?)
+            .with_plpgsql_extra_checks(
+                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
+                guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
+            );
+        self.env = Some(env.clone());
+        Ok(env)
+    }
+
     /// Statement-start catalog protocol (module docs). Returns a clone of the current env.
     pub(crate) fn refresh_env(&mut self) -> Result<CatalogEnv> {
         if self.txn.is_none() {
             // Step 1: no live transaction snapshot; reuse the last env.
-            return match &self.env {
-                Some(env) => Ok(env.clone()),
-                None => Err(PgError::internal("catalog environment requested without a transaction")),
+            let Some(env) = self.env.clone() else {
+                return Err(PgError::internal("catalog environment requested without a transaction"));
             };
+            return self.reuse_env(env);
         }
 
         // Utility / transaction-control statements take no snapshot (PG leaves FirstSnapshotSet
         // alone, so `SET TRANSACTION` stays legal). PostgreSQL still looks names, owners and
         // privileges up in the catalog as it is now, so an env is only reused while it is current.
         if self.txn.as_ref().is_some_and(|t| !t.has_snapshot()) {
-            if let Some(env) = &self.env {
+            if let Some(env) = self.env.clone() {
                 // A transaction that wrote reads its own catalog: keep what it built.
                 if self.txn.as_ref().is_some_and(|t| t.has_written()) {
-                    return Ok(env.clone());
+                    return self.reuse_env(env);
                 }
             }
             // A short read-only look at the branch head (no transaction snapshot is taken).
             let snap = self.committed_catalog()?;
-            if let Some(old) = &self.env {
+            if let Some(old) = self.env.clone() {
                 if old.snapshot().ptr_eq(&snap) {
-                    return Ok(old.clone());
+                    return self.reuse_env(old);
                 }
             }
             self.note_catalog_change(&snap);
@@ -138,7 +158,9 @@ impl Session {
                 .with_temp_namespace(self.temp_namespace_oid(), &sp)?
                 .with_session(self.session_user_oid, self.database_oid)
                 .with_row_security(guc_derive::row_security(&self.guc)?)
+            .with_replica_role(guc_derive::replica_role(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
+                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
                 .with_plpgsql_extra_checks(
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
@@ -166,6 +188,7 @@ impl Session {
         };
 
         // The catalog as of the transaction's snapshot, if another transaction changed it since.
+        let indexed_later: Vec<_> = self.txn.as_ref().map_or_else(Vec::new, |t| t.indexed_later().collect());
         let (then, changed) = match self.txn.as_ref().and_then(|t| t.snapshot_with_catalog()) {
             Some(view) => {
                 let own = |key: Vec<u8>| self.txn.as_ref().is_some_and(|t| t.has_written_key(&key));
@@ -173,6 +196,14 @@ impl Session {
                 (Some(self.db.inner.catalog_cache.snapshot(&view)?).filter(|then| !then.ptr_eq(&snap)), changed)
             }
             None => (None, false),
+        };
+        // Read as tables, a catalog this transaction changed shows its changes and no newer ones of others.
+        let shown = match self.txn.as_ref() {
+            Some(txn) if changed && then.is_some() => match txn.snapshot_with_catalog() {
+                Some(view) => Some(pgarbor_catalog::CatalogSnapshot::load(&txn.with_own_writes(&view))?),
+                None => None,
+            },
+            _ => None,
         };
         let snap = match &then {
             Some(then) => snap.as_read_from(then),
@@ -217,19 +248,22 @@ impl Session {
                 && old.icu_validation_level() == icu_validation
             {
                 let catalogs = crate::table_at::catalogs(&self.db, &sp, user, database);
-                return Ok(old
+                let env = old
                     .clone()
                     .with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings)
                     .with_committed(Some(committed))
                     .with_transaction_catalog(then, changed)
                     .with_snapshot_xids(snapshot_xids)
-                    .with_branch_catalogs(catalogs));
+                    .with_indexed_later(indexed_later)
+                    .with_shown_catalog(shown)
+                    .with_branch_catalogs(catalogs);
+                return self.reuse_env(env);
             }
         }
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_check_function_bodies(check_bodies).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -360,6 +394,7 @@ impl Session {
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
             let read_only = txn.is_read_only();
+            txn.stats().set_counting(guc.show("track_counts").map_or(true, |v| v != "off"));
             // A statement that waited may be run again: what it does from here on can be undone.
             txn.set_statement_basis(Some(Basis(Arc::new(env.snapshot().clone()))));
             let mark = txn.mark_attempt()?;
@@ -398,9 +433,7 @@ impl Session {
                 pgarbor_common::block_hook::install(std::rc::Rc::new(move || {
                     let mut notices = queued.try_borrow_mut().map(|mut n| std::mem::take(&mut *n)).unwrap_or_default();
                     notices.retain(|n| pgarbor_exec::context::reaches_client(n.severity, &client_min));
-                    let drop = ahead.skip.get().min(notices.len());
-                    ahead.skip.set(ahead.skip.get() - drop);
-                    notices.drain(..drop);
+                    ahead.drop_sent(&mut notices);
                     ahead.sent.set(ahead.sent.get() + notices.len());
                     ahead.drains.set(ahead.drains.get() + 1);
                     if !notices.is_empty() {
@@ -437,11 +470,12 @@ impl Session {
                 Ok(r) => r,
                 Err(e) => {
                     // Notices raised before the error (e.g. RAISE NOTICE in a function) are still sent.
-                    pending_notices.extend(notices.split_off(ahead.skip.get().min(notices.len())));
+                    ahead.drop_sent(&mut notices);
+                    pending_notices.extend(notices);
                     return Err(e);
                 }
             };
-            notices.drain(..ahead.skip.get().min(notices.len()));
+            ahead.drop_sent(&mut notices);
             (result, notices, catalog_changed, new_env)
         };
 

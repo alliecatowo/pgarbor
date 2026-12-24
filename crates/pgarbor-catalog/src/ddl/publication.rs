@@ -159,12 +159,6 @@ fn does_not_exist(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("publication \"{name}\" does not exist"))
 }
 
-fn not_superuser_owner(publication: &Publication) -> PgError {
-    let message = format!("permission denied to change owner of publication \"{}\"", publication.name);
-    PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message)
-        .with_hint("The owner of a FOR ALL TABLES publication must be a superuser.")
-}
-
 impl CatalogTxn<'_> {
     fn publication_by_name(&mut self, name: &str) -> Result<Option<Publication>> {
         Ok(self.snapshot()?.publications().into_iter().find(|p| p.name == name).cloned())

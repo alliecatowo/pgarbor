@@ -41,13 +41,13 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
     JsonCtorKind,
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
-    CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
+    CollateExpr, ExprKind, JsonBehavior, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
 use pgarbor_types::compare::cmp_datums;
-use pgarbor_types::context::{FuncCtx, IoConfig, TestSession};
+use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
@@ -171,6 +171,7 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
         }),
         ExprKind::Case(c) => simp_case(ctx, *c, ty, case_val),
         ExprKind::Coalesce(args) => simp_coalesce(ctx, args, ty, case_val),
+        kind @ ExprKind::SqlJson(_) => simp_json(ctx, BoundExpr { kind, ty, collation }, case_val),
         kind => {
             let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
             if let Some(d) = try_fold(ctx, &e)? {
@@ -195,6 +196,37 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             Ok(rewrite(e))
         }
     }
+}
+
+/// A SQL/JSON function. The coercion of a JSON `DEFAULT` to another type happens when the value is used, and
+/// fails only then (PG makes it a `JsonCoercion`, which is never folded): only what is coerced is simplified.
+fn simp_json(ctx: &PlanContext, mut e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    let is_json = |ty: pgarbor_types::TypeId| matches!(ty.oid, pgarbor_types::oids::JSON | pgarbor_types::oids::JSONB);
+    let mut kept = [None, None];
+    if let ExprKind::SqlJson(json) = &mut e.kind {
+        for (slot, behavior) in kept.iter_mut().zip([&mut json.on_empty, &mut json.on_error]) {
+            if let Some(JsonBehavior::Default(d)) = behavior {
+                if matches!(&d.kind, ExprKind::Cast(c) if is_json(c.arg.ty) && !is_json(d.ty)) {
+                    let ty = d.ty;
+                    *slot = Some(std::mem::replace(&mut **d, BoundExpr::constant(Datum::Null, ty)));
+                }
+            }
+        }
+    }
+    let mut e = e.map_children(&mut |c| simp(ctx, c, case_val))?;
+    if let ExprKind::SqlJson(json) = &mut e.kind {
+        for (slot, behavior) in kept.into_iter().zip([&mut json.on_empty, &mut json.on_error]) {
+            if let (Some(mut cast), Some(JsonBehavior::Default(d))) = (slot, behavior) {
+                if let ExprKind::Cast(c) = &mut cast.kind {
+                    let ty = c.arg.ty;
+                    let arg = std::mem::replace(&mut c.arg, BoundExpr::constant(Datum::Null, ty));
+                    c.arg = simp(ctx, arg, case_val)?;
+                }
+                **d = cast;
+            }
+        }
+    }
+    Ok(e)
 }
 
 /// A strict function or operator with a NULL argument gives NULL without being called, whatever the other arguments
@@ -276,7 +308,8 @@ fn simp_case(ctx: &PlanContext, c: CaseExpr, ty: TypeId, case_val: Option<&Datum
 }
 
 /// PG `eval_const_expressions` COALESCE handling: NULL constants are dropped, the first non-NULL
-/// constant ends the list (later arguments are not simplified at all).
+/// constant ends the list (later arguments are not simplified at all). A list with one argument left stays a
+/// COALESCE.
 fn simp_coalesce(ctx: &PlanContext, args: Vec<BoundExpr>, ty: TypeId, case_val: Option<&Datum>) -> Result<BoundExpr> {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for a in args {
@@ -301,9 +334,6 @@ fn simp_coalesce(ctx: &PlanContext, args: Vec<BoundExpr>, ty: TypeId, case_val: 
     }
     if out.is_empty() {
         return Ok(BoundExpr::null(ty));
-    }
-    if out.len() == 1 {
-        return Ok(out.remove(0));
     }
     Ok(BoundExpr { kind: ExprKind::Coalesce(out), ty, collation: 0 })
 }
@@ -395,7 +425,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if !cast_foldable(&c.plan) {
+            if !cast_foldable(&c.plan) || element_rights_withdrawn(ctx, &c.plan) {
                 return Ok(None);
             }
             with_ctx(ctx, &[c.arg.ty], e.ty, |fc| apply_cast(&c.plan, v.clone(), fc)).map(Some)
@@ -406,17 +436,16 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 None => return Ok(None),
             };
             // Without multidims, array-valued elements would need dimension merging: leave those alone.
-            if !a.multidims && items.iter().any(|d| matches!(d, Datum::Array(_))) {
+            // An `int2vector` (22) or `oidvector` (30) is one value, although it is stored as an array.
+            if !a.multidims && !matches!(a.elem_type, 22 | 30) && items.iter().any(|d| matches!(d, Datum::Array(_))) {
                 return Ok(None);
             }
             let arr = subscript::construct(a.elem_type, items, a.multidims)?;
             Ok(Some(Datum::Array(Box::new(arr))))
         }
         ExprKind::Row(r) => {
-            if e.ty.oid != TypeId::RECORD.oid {
-                return Ok(None);
-            }
-            Ok(const_values(&r.args).map(Datum::Record))
+            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty.oid, r.version, values));
+            Ok(const_values(&r.args).map(stamped))
         }
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
             None => Ok(None),
@@ -610,16 +639,17 @@ fn scalar_handle(ctx: &PlanContext, proc: Oid) -> Option<FuncHandle> {
 }
 
 /// Run `f` with a function context for constant evaluation: catalog types from the planner's
-/// environment, pinned I/O settings, and a deterministic session.
+/// environment, the session's I/O settings (PG folds with them too, e.g. `max_stack_depth` in a json
+/// cast), and a deterministic session.
 fn with_ctx<R>(
     ctx: &PlanContext,
     arg_types: &[TypeId],
     result_type: TypeId,
     f: impl FnOnce(&FuncCtx) -> Result<R>,
 ) -> Result<R> {
-    let io = IoConfig::default();
+    let io = &ctx.options.io_config;
     let session = TestSession::default();
-    let fctx = FuncCtx { env: ctx.env, io: &io, session: &session, arg_types, result_type, collation: 0 };
+    let fctx = FuncCtx { env: ctx.env, io, session: &session, arg_types, result_type, collation: 0 };
     let out = f(&fctx);
     ctx.notices.borrow_mut().append(&mut session.notices.borrow_mut());
     out
@@ -633,6 +663,21 @@ fn invoke(
     result_type: TypeId,
 ) -> Result<Datum> {
     with_ctx(ctx, arg_types, result_type, |fc| h.call(args, fc))
+}
+
+/// An array coercion over functions whose EXECUTE privilege somebody has changed is left to the executor,
+/// which checks it (`ExecInitFunc`).
+fn element_rights_withdrawn(ctx: &PlanContext, plan: &CastPlan) -> bool {
+    if !plan.steps.iter().any(|s| matches!(s, CastStep::ArrayCoerce { .. })) {
+        return false;
+    }
+    let mut withdrawn = false;
+    plan.for_each_step(&mut |_, step| {
+        if let CastStep::Func { proc, .. } = step {
+            withdrawn |= ctx.env.snapshot().builtin_routine_acl(*proc).is_some();
+        }
+    });
+    withdrawn
 }
 
 /// A cast can be folded when evaluating it at plan time cannot differ from run time: every
@@ -659,10 +704,14 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
+                // `record_out` is STABLE (as are the outputs of most other user-defined types):
+                // a composite constant is read with the definition its type has at run time.
+                && !((from.oid == TypeId::RECORD.oid || from.oid >= 10000) && is_text_like(to.oid))
+                // `array_in` and `array_out` are STABLE.
+                && !is_array(from.oid)
+                && !is_array(to.oid)
         }
-        // PG eval_const_expressions simplifies an ArrayCoerceExpr's arguments but never evaluates it, so the
-        // element function's EXECUTE check runs when the executor starts (see `require_element_functions`).
-        CastStep::ArrayCoerce { .. } => false,
+        CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
     }
 }
 
@@ -670,6 +719,10 @@ fn step_foldable(step: &CastStep) -> bool {
 /// either, and anonymous records, which may hold them.
 fn prints_floats(oid: Oid) -> bool {
     matches!(oid, 700 | 701 | 1021 | 1022 | 600..=604 | 628 | 718 | 629 | 719 | 1017..=1020 | 1027 | 2249)
+}
+
+fn is_array(oid: Oid) -> bool {
+    pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.input == "array_in")
 }
 
 fn is_text_like(oid: Oid) -> bool {
@@ -1087,7 +1140,7 @@ mod tests {
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             TypeId::of(1184),
         );
@@ -1160,7 +1213,7 @@ mod tests {
             ExprKind::Coalesce(vec![BoundExpr::null(TypeId::INT4), x.clone()]),
             TypeId::INT4,
         );
-        assert_eq!(simplify(c)?, x);
+        assert_eq!(simplify(c)?, BoundExpr::new(ExprKind::Coalesce(vec![x]), TypeId::INT4));
         Ok(())
     }
 

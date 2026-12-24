@@ -85,7 +85,7 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
         .reset_branch_with_recovery(&args.name, target, args.recovery_snapshot.as_deref(), args.force)
         .map_err(|error| {
             let mut cli = CliError::from(error);
-            if cli.sqlstate.as_deref() == Some("55006") {
+            if cli.sqlstate.as_deref() == Some("55006") && !cli.message.ends_with("prepared transactions") {
                 cli.hint = Some("pass --force to end those sessions or stop the server".to_string());
             }
             explain_branch_error(cli, &db, false)

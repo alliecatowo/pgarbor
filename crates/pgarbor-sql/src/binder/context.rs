@@ -124,9 +124,9 @@ impl ExprCtx {
     pub const fn having() -> ExprCtx {
         ExprCtx { aggs_ok: true, ..ExprCtx::base(ExprClause::Having) }
     }
-    /// `GROUP BY`.
+    /// `GROUP BY` (a set-returning grouping expression is expanded below the grouping).
     pub const fn group_by() -> ExprCtx {
-        ExprCtx::base(ExprClause::GroupBy)
+        ExprCtx { srf_ok: true, ..ExprCtx::base(ExprClause::GroupBy) }
     }
     /// `ORDER BY` / `DISTINCT ON` of a query (aggregates and windows allowed like the target list).
     pub const fn order_by() -> ExprCtx {
@@ -187,7 +187,9 @@ impl ExprCtx {
     }
     /// Window `PARTITION BY` / `ORDER BY` / frame offsets.
     pub const fn window_def(clause: ExprClause) -> ExprCtx {
-        ExprCtx { aggs_ok: true, ..ExprCtx::base(clause) }
+        // Keys of a window are target entries, so they may be sets; frame offsets may not.
+        let srf_ok = matches!(clause, ExprClause::PartitionBy | ExprClause::WindowOrderBy);
+        ExprCtx { aggs_ok: true, srf_ok, ..ExprCtx::base(clause) }
     }
     /// The context of an aggregate's argument: no nested aggregates. A window call still binds here,
     /// so that the aggregate can reject it with its own grouping error.
@@ -226,6 +228,10 @@ pub struct Binder<'a> {
     pub agg_depth: u32,
     /// Position of the last set-returning call bound so far (PG `p_last_srf`).
     pub last_srf_pos: Option<u32>,
+    /// `(CteFrame::scope, name)` of every WITH item referenced so far, in binding order.
+    pub cte_uses: Vec<(usize, String)>,
+    /// Length of `cte_uses` before the arguments of the aggregate call being bound.
+    pub agg_cte_mark: usize,
     /// `(owning scope index, position)` of every aggregate bound for an enclosing query level.
     pub outer_agg_pos: Vec<(usize, Option<u32>)>,
     /// Free-form per-statement cache: stored-expression rebinding results, view expansion guard
@@ -276,11 +282,18 @@ pub struct Binder<'a> {
     /// Trailing `WITH [NO] DATA` / `WITH [CASCADED|LOCAL] CHECK OPTION` of a CREATE [MATERIALIZED] VIEW
     /// (`view_trailer_opts`), read by `ddl_view::bind_create_view`.
     pub view_trailer: Option<crate::view_trailer_opts::ViewTrailer>,
+    /// Operator class options of the index keys of a CREATE INDEX (`parser::IndexOpclassOpts`), read by
+    /// `ddl_index` when it binds the keys.
+    pub index_opclass_opts: Vec<crate::parser::IndexOpclassOpts>,
     /// `OVERRIDING {SYSTEM|USER} VALUE` of the top-level INSERT (`parser::extract_insert_overriding`), taken by
     /// `insert::bind_insert_in_scope`.
     pub overriding: Option<crate::ir::stmt::Overriding>,
     /// The clause of the `INSERT`s that are CTE bodies (`parser::extract_cte_overriding`).
     pub cte_overriding: crate::parser::CteOverriding,
+    /// `OVERRIDING` of each MERGE `INSERT` action (`parser::RawStatement::merge_overriding`), and how many
+    /// of them the MERGE being bound has taken so far.
+    pub merge_overriding: Vec<Option<crate::ir::stmt::Overriding>>,
+    pub merge_insert_seq: usize,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry (`table_layout`).
     pub table_layout: Option<crate::table_layout::TableLayout>,
     /// Schema elements of a `CREATE SCHEMA` (`schema_elements`), taken by `ddl_objects::bind_create_schema`.
@@ -312,6 +325,8 @@ impl<'a> Binder<'a> {
             depth: 0,
             agg_depth: 0,
             last_srf_pos: None,
+            cte_uses: Vec::new(),
+            agg_cte_mark: 0,
             outer_agg_pos: Vec::new(),
             expanding_views: Vec::new(),
             expanding_policies: Vec::new(),
@@ -332,8 +347,11 @@ impl<'a> Binder<'a> {
             identity_groups: VecDeque::new(),
             fk_set_groups: Vec::new(),
             view_trailer: None,
+            index_opclass_opts: Vec::new(),
             overriding: None,
             cte_overriding: Vec::new(),
+            merge_overriding: Vec::new(),
+            merge_insert_seq: 0,
             table_layout: None,
             schema_elements: Vec::new(),
             explained_cursor: None,

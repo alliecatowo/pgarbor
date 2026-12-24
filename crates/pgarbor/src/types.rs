@@ -70,6 +70,17 @@ pub struct ColumnInfo {
     pub table_oid: Oid,
     /// Attribute number in `table_oid` or 0.
     pub column_attnum: i16,
+    /// The typmod naming the field types of an anonymous `record` (or `record[]`) column, else -1.
+    /// It is internal: RowDescription reports `type_mod`, values are printed with this.
+    pub record_shape: i32,
+}
+
+impl ColumnInfo {
+    /// The type to print and send the column's values as.
+    pub fn value_type(&self) -> pgarbor_types::TypeId {
+        let typmod = if self.record_shape >= 0 { self.record_shape } else { self.type_mod };
+        pgarbor_types::TypeId { oid: self.type_oid, typmod }
+    }
 }
 
 /// Result of one statement.
@@ -210,6 +221,12 @@ pub struct OpenOptions {
     pub initial_branch: String,
     /// `max_connections`.
     pub max_sessions: usize,
+    /// `max_prepared_transactions`; 0, PostgreSQL's default, disables `PREPARE TRANSACTION`. Those prepared
+    /// by an earlier run can be committed or rolled back whatever it is.
+    pub max_prepared_transactions: usize,
+    /// Server settings given at start, as PostgreSQL's `-c name=value`. They outrank what `ALTER SYSTEM`
+    /// stored.
+    pub settings: Vec<(String, String)>,
 }
 
 impl Default for OpenOptions {
@@ -223,6 +240,8 @@ impl Default for OpenOptions {
             page_size: 8192,
             initial_branch: "main".to_string(),
             max_sessions: 100,
+            max_prepared_transactions: 0,
+            settings: Vec::new(),
         }
     }
 }
@@ -268,6 +287,9 @@ pub struct SessionOptions {
     /// Startup GUCs from the `options` parameter (`-c name=value`) and unrecognized startup
     /// parameters that are valid GUC names, applied in order with session scope.
     pub startup_gucs: Vec<(String, String)>,
+    /// Server-start `-c name=value` settings (PG source `command line`), applied before
+    /// `startup_gucs` so that `RESET` returns to them.
+    pub command_line_gucs: Vec<(String, String)>,
     /// The caller converts what it gets from its client with [`crate::Session::text_codec`], and
     /// `client_encoding` starts as the database's encoding. Otherwise the session takes SQL text and names
     /// as Unicode.
@@ -286,6 +308,7 @@ impl Default for SessionOptions {
             server_port: None,
             cancel_key_len: 4,
             startup_gucs: Vec::new(),
+            command_line_gucs: Vec::new(),
             converts_text: false,
         }
     }

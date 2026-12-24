@@ -32,6 +32,7 @@
 //! * Duplicate index definitions are allowed (PG warns nothing).
 use pgarbor_catalog::builtin;
 use pgarbor_catalog::ddl::spec::{IndexKeySpec, IndexSpec};
+use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::errors as catalog_errors;
 use pgarbor_catalog::ext::opclass_does_not_exist;
 use pgarbor_catalog::index_am;
@@ -53,6 +54,12 @@ use super::stored;
 use crate::diag::{self, ExprClause};
 use crate::ir::{BoundExpr, BoundStatement, ExprKind};
 use crate::names::QualName;
+
+/// PG DefineIndex: a relation of a kind that takes no index is "cannot create index on relation".
+fn kind_error(name: &str, kind: RelKind) -> PgError {
+    PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("cannot create index on relation \"{name}\""))
+        .with_detail(super::merge::relkind_detail(kind))
+}
 
 /// First OID of user objects (PG `FirstNormalObjectId`); lower OIDs are builtin/system objects.
 const FIRST_NORMAL_OID: Oid = 16384;
@@ -115,11 +122,19 @@ fn bind_parts(b: &mut Binder, rel: &Relation, ci: &CreateIndex, name: Option<Str
             (n, c.type_id)
         })
         .collect();
-    stored::table_row_scope(b, &rel.name, &columns, Some(TypeId::of(rel.rowtype)))?;
+    let schema = b.env.snapshot().namespace(rel.namespace).map(|n| n.name.clone());
+    stored::table_row_scope_in(b, schema.as_deref(), &rel.name, &columns, Some(TypeId::of(rel.rowtype)))?;
 
     let mut keys = Vec::with_capacity(ci.columns.len());
     for ic in &ci.columns {
         keys.push(bind_key(b, rel, ic, am)?);
+    }
+    // The operator class options the parser took out of the key list (`parser::IndexOpclassOpts`).
+    for o in &b.index_opclass_opts {
+        let Some(key) = keys.get_mut(o.key) else {
+            return Err(PgError::internal("operator class options name a key that the index does not have"));
+        };
+        key.opclass_options = o.options.clone();
     }
     let include = bind_include(b, rel, &ci.include)?;
     let predicate = match &ci.predicate {
@@ -189,15 +204,25 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     }
     let env: &'a CatalogEnv = b.env;
     // DefineIndex looks the table up without a parse location: no POSITION field.
-    let rel = env.resolve_relation(qn.schema_str(), &qn.name)?;
-    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_CATALOG_NAMESPACE || rel.namespace == builtin::PG_TOAST_NAMESPACE {
+    // A sequence or an index is found by name but is not a Relation: DefineIndex refuses it by kind.
+    let rel = match env.resolve_class(qn.schema_str(), &qn.name)? {
+        ClassRef::Relation(oid) => {
+            env.snapshot().relation(oid).ok_or_else(|| catalog_errors::cache_lookup_failed("relation", oid))?
+        }
+        ClassRef::Sequence(_) => {
+            return Err(at(kind_error(&qn.name, RelKind::Sequence), qn.pos));
+        }
+        ClassRef::Index(_) => return Err(at(kind_error(&qn.name, RelKind::Index), qn.pos)),
+        _ => env.resolve_relation(qn.schema_str(), &qn.name)?,
+    };
+    // PG DefineIndex: `IsSystemRelation` is the catalog OID range or a TOAST relation. A user table moved into
+    // pg_catalog keeps its normal OID and stays indexable.
+    if rel.oid < FIRST_NORMAL_OID || rel.namespace == builtin::PG_TOAST_NAMESPACE {
         return Err(at(catalog_errors::system_catalog_permission(&rel.name), qn.pos));
     }
+    // PG DefineIndex: only these kinds take an index; any other kind is "cannot create index on relation".
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
-        return Err(at(
-            PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not a table or materialized view", rel.name)),
-            qn.pos,
-        ));
+        return Err(at(kind_error(&rel.name, rel.kind), qn.pos));
     }
     Ok(rel)
 }
@@ -315,6 +340,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
             expr_func_name: None,
             expr_type: None,
             opclass,
+            opclass_options: Vec::new(),
             collation: collation_oid,
             expr_collation: 0,
             descending,
@@ -378,6 +404,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
                 expr_func_name: None,
                 expr_type: None,
                 opclass,
+                opclass_options: Vec::new(),
                 // A column written as an expression follows the column, like any other column key.
                 collation: key_collation,
                 expr_collation: 0,
@@ -406,6 +433,7 @@ fn bind_key(b: &mut Binder, rel: &Relation, ic: &IndexColumn, am: IndexAm) -> Re
         expr_func_name: func_name,
         expr_type: Some(expr_type),
         opclass,
+        opclass_options: Vec::new(),
         collation: key_collation,
         expr_collation,
         descending,

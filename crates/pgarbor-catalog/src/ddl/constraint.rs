@@ -324,7 +324,10 @@ impl<'a> CatalogTxn<'a> {
     fn con_check_target(&mut self, table: Oid, action: &str) -> Result<Relation> {
         let rel = self.con_rel(table)?;
         self.require_owner(&ObjectAddress::relation(table))?;
-        if rel.kind != RelKind::Table && rel.kind != RelKind::PartitionedTable {
+        // PG allows dropping and renaming the (check, not-null) constraints of a foreign table; a key
+        // or an ADD is refused before this point.
+        let foreign_ok = rel.kind == RelKind::ForeignTable && matches!(action, "DROP CONSTRAINT" | "RENAME CONSTRAINT");
+        if rel.kind != RelKind::Table && rel.kind != RelKind::PartitionedTable && !foreign_ok {
             return Err(errors::alter_action_not_supported(action, &rel.name, kind_plural(rel.kind)));
         }
         if rel.is_virtual() {
@@ -501,12 +504,6 @@ impl<'a> CatalogTxn<'a> {
         creating: bool,
     ) -> Result<Vec<Oid>> {
         let rel = self.con_rel(table)?;
-        if rel.kind == RelKind::PartitionedTable {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
-            ));
-        }
         let snap = self.snapshot()?;
         let env = self.env()?;
         // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
@@ -570,6 +567,13 @@ impl<'a> CatalogTxn<'a> {
                 )));
             }
             columns.push(column.name.clone());
+        }
+        // PG checks the index in the parser (above) before ATExecAddIndexConstraint refuses partitioned tables.
+        if rel.kind == RelKind::PartitionedTable {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables",
+            ));
         }
         let (index, nulls_not_distinct) = (idx.oid, idx.nulls_not_distinct);
         self.con_add_index_constraint(table, spec, &columns, &include, primary, nulls_not_distinct, Some(index), creating)
@@ -674,6 +678,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_func_name: None,
                 expr_type: None,
                 opclass: None,
+                opclass_options: Vec::new(),
                 collation: None,
                 expr_collation: 0,
                 descending: false,
@@ -747,6 +752,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops,
             detached: false,
+            referenced_side: false,
             no_inherit: true,
             period: spec.period,
             fk: None,
@@ -858,6 +864,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: p.operators.to_vec(),
             detached: false,
+            referenced_side: false,
             no_inherit: true,
             period: false,
             fk: None,
@@ -962,6 +969,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit,
             period: false,
             fk: None,
@@ -1248,6 +1256,22 @@ impl<'a> CatalogTxn<'a> {
                 let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
                 Ok(errors::fk_cannot_be_implemented(&name, fk_name, pk_name, &fk_type, &pk_type))
             };
+            // PG `ATAddForeignKeyConstraint`: equality under a nondeterministic collation is that collation's own.
+            let merges = |c: Oid| env.collation_info(c).is_some_and(|i| !i.builtin && !i.deterministic);
+            if fkc.collation != pkc.collation && (merges(fkc.collation) || merges(pkc.collation)) {
+                let shown = |c: Oid| env.format_collation(c).unwrap_or_default();
+                let fk_name = p.columns.get(i).map(|s| s.as_str()).unwrap_or(fkc.name.as_str());
+                let pk_name = p.ref_columns.get(i).map(|s| s.as_str()).unwrap_or(pkc.name.as_str());
+                return Err(PgError::new(
+                    SqlState::COLLATION_MISMATCH,
+                    format!("foreign key constraint \"{name}\" cannot be implemented"),
+                )
+                .with_detail(format!(
+                    "Key columns \"{fk_name}\" of the referencing table and \"{pk_name}\" of the referenced table have incompatible collations: \"{}\" and \"{}\".  If either collation is nondeterministic, then both collations have to be the same.",
+                    shown(fkc.collation),
+                    shown(pkc.collation)
+                )));
+            }
             if spec.period && i + 1 == fk_attnums.len() {
                 let overlaps = period_operator(&env, ref_idx.as_ref(), *pa)?;
                 if fk_base != pk_base {
@@ -1314,6 +1338,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: spec.period,
             fk: Some(ForeignKey {
@@ -1336,12 +1361,20 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             triggers: Vec::new(),
         };
-        con.triggers = self.trigger_oids(&con)?;
-        self.put(CatalogObject::Constraint(con))?;
+        // PG makes the triggers on the referenced table, then the rows for its partitions, then the
+        // triggers on the referencing table.
+        let count = con.trigger_count();
+        con.triggers = (0..count / 2).map(|_| self.new_oid()).collect::<Result<_>>()?;
+        self.put(CatalogObject::Constraint(con.clone()))?;
         self.record_created(ObjectAddress::constraint(oid));
         if !creating && validated {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: oid });
         }
+        self.add_referenced_rows(oid, None)?;
+        for _ in con.triggers.len()..count {
+            con.triggers.push(self.new_oid()?);
+        }
+        self.put(CatalogObject::Constraint(con))?;
         if rel.kind == RelKind::PartitionedTable {
             self.clone_foreign_key_to_partitions(oid)?;
         }
@@ -1407,7 +1440,14 @@ impl<'a> CatalogTxn<'a> {
     /// (PK: the NOT NULL constraints it created, then the PK constraint).
     // CONTRACT
     pub fn add_constraint(&mut self, table: Oid, spec: &ConstraintSpec) -> Result<Vec<Oid>> {
-        self.con_check_target(table, "ADD CONSTRAINT")?;
+        // A foreign table takes CHECK and NOT NULL constraints (PG `ATPrepAddConstraint`); keys are refused.
+        let foreign_check = self.con_rel(table)?.kind == RelKind::ForeignTable
+            && matches!(spec.kind, ConstraintSpecKind::Check { .. } | ConstraintSpecKind::NotNull { .. });
+        if foreign_check {
+            self.require_owner(&ObjectAddress::relation(table))?;
+        } else {
+            self.con_check_target(table, "ADD CONSTRAINT")?;
+        }
         let created = self.con_add(table, spec, false)?;
         for index in self.con_backing_indexes(&created) {
             self.propagate_index(index)?;
@@ -1494,6 +1534,7 @@ impl<'a> CatalogTxn<'a> {
             inh_count: 0,
             exclusion_ops: Vec::new(),
             detached: false,
+            referenced_side: false,
             no_inherit: false,
             period: false,
             fk: None,
@@ -1626,6 +1667,13 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn validate_constraint(&mut self, table: Oid, name: &str) -> Result<()> {
         let rel = self.con_check_target(table, "VALIDATE CONSTRAINT")?;
+        self.validate_constraint_of(&rel, name)
+    }
+
+    /// [`Self::validate_constraint`] of a relation that may take the command: the command itself refuses a
+    /// foreign table, while its recursion from a parent reaches one.
+    pub(crate) fn validate_constraint_of(&mut self, rel: &Relation, name: &str) -> Result<()> {
+        let table = rel.oid;
         let Some(con) = self.con_find(table, name) else {
             return Err(errors::constraint_does_not_exist(name, &rel.name));
         };
@@ -1800,7 +1848,8 @@ impl<'a> CatalogTxn<'a> {
         let below = self.derived_foreign_keys(con.oid);
         for oid in std::iter::once(con.oid).chain(below) {
             // PG makes the triggers of a key that is enforced from now on, and drops those of one that no longer is.
-            let as_enforced = Constraint { enforced: new_enforced, ..con.clone() };
+            let row = self.data.constraints.get(&oid).cloned().unwrap_or_else(|| con.clone());
+            let as_enforced = Constraint { enforced: new_enforced, ..row };
             let triggers = if new_enforced == con.enforced { None } else { Some(self.trigger_oids(&as_enforced)?) };
             self.update_constraint(oid, |c| {
                 c.deferrable = new_deferrable;
@@ -2139,6 +2188,24 @@ mod tests {
     }
 
     #[test]
+    fn not_valid_not_null_is_not_a_fact_until_validated() -> Result<()> {
+        // PG 18.7: attnotnull is set by a NOT VALID NOT NULL, but only a validated constraint
+        // proves that no row holds NULL (the planner and replica identity ask not_null_proven).
+        let (mut kv, env) = setup()?;
+        let t = rel_oid(&env, "t");
+        let mut nn = ConstraintSpec::new(ConstraintSpecKind::NotNull { column: "a".to_string(), no_inherit: false });
+        nn.not_valid = true;
+        let (_, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(t, &nn).map(|_| ()))?;
+        let snap = env.snapshot();
+        assert_eq!(snap.relation(t).and_then(|r| r.column_by_name("a")).map(|c| c.not_null), Some(true));
+        assert!(snap.not_null_constraint(t, 2).is_some_and(|c| !c.validated));
+        assert!(!snap.not_null_proven(t, 2));
+        let (_, env) = testing::run(&mut kv, &env, |tx| tx.validate_constraint(t, "t_a_not_null"))?;
+        assert!(env.snapshot().not_null_proven(t, 2));
+        Ok(())
+    }
+
+    #[test]
     fn not_null_reuse_and_drop() -> Result<()> {
         let (mut kv, env) = setup()?;
         let t = rel_oid(&env, "t");
@@ -2185,9 +2252,10 @@ mod tests {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
             entry_collation: 0,
         };
-        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { filenode: 0,
+        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid,
             name: format!("i{oid}"),
@@ -2213,6 +2281,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));

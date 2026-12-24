@@ -91,12 +91,16 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             Ok(visible.map_or(Datum::Null, Datum::Bool))
         }
         "pg_conversion_is_visible" => Ok(Datum::Null),
-        // Parsers and templates cannot be created, so the built-in ones in `pg_catalog`, which every
-        // search path reaches first, are all there are.
-        "pg_ts_parser_is_visible" => Ok(oid_arg(args, 0)?.filter(|o| *o == 3722).map_or(Datum::Null, |_| Datum::Bool(true))),
-        "pg_ts_template_is_visible" => Ok(oid_arg(args, 0)?
-            .filter(|o| matches!(o, 3727 | 3730 | 3733 | 3742 | 13234))
-            .map_or(Datum::Null, |_| Datum::Bool(true))),
+        "pg_ts_parser_is_visible" => match oid_arg(args, 0)? {
+            Some(oid) if ctx.env.ts_parser_by_oid(oid).is_some() => Ok(Datum::Bool(ctx.env.ts_parser_is_visible(oid)?)),
+            _ => Ok(Datum::Null),
+        },
+        "pg_ts_template_is_visible" => match oid_arg(args, 0)? {
+            Some(oid) if ctx.env.ts_template_by_oid(oid).is_some() => {
+                Ok(Datum::Bool(ctx.env.ts_template_is_visible(oid)?))
+            }
+            _ => Ok(Datum::Null),
+        },
         "to_regclass" => soft_reg(ctx, RegKind::Class, args),
         "to_regproc" => soft_reg(ctx, RegKind::Proc, args),
         "to_regprocedure" => soft_reg(ctx, RegKind::Procedure, args),
@@ -329,7 +333,7 @@ fn current_schemas(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
         return Ok(Datum::Null);
     };
     let path = ctx.env.path();
-    let order = if include_implicit { &path.effective } else { &path.explicit };
+    let order = if include_implicit { &path.effective_for_relations } else { &path.explicit };
     let items: Vec<Datum> = order.iter().filter_map(|ns| namespace_name(ctx, *ns)).map(Datum::Text).collect();
     Ok(Datum::Array(Box::new(Array::from_vec(oids::NAME, items))))
 }

@@ -50,6 +50,10 @@ pub(super) fn parse(cx: &mut Cx<'_>) -> Result<TriggerStmt> {
 fn name_on_table(cx: &mut Cx<'_>) -> Result<(Ident, ObjectName)> {
     let name = cx.ident()?;
     cx.expect_word("ON")?;
+    // PG's grammar has no ONLY here: `ALTER TRIGGER ... ON ONLY t` is a syntax error at ONLY.
+    if is_word(&cx.peek(), "ONLY") {
+        return Err(cx.fail_here());
+    }
     Ok((name, cx.object_name()?))
 }
 

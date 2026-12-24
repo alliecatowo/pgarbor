@@ -25,7 +25,7 @@
 //! | reltablespace | that of the object; 1664 for the shared catalogs |
 //! | relpages / reltuples | tables, matviews: 0 / -1.0; indexes: 1 / 0.0 (partitioned: 0 / 0.0); sequences: 1 / 1.0; views, composite: 0 / -1.0 (`Float4`) |
 //! | relallvisible, relallfrozen | the stored statistics, else 0 |
-//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); 0 for temporary tables; a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
+//! | reltoastrelid | the catalog-only TOAST table (`Relation::toast`); a system catalog that PG gives a TOAST table reports it (`builtin::system_toasts`) |
 //! | relhasindex | `!snapshot.indexes_of(oid).is_empty()` for tables (partitioned too) and matviews; false otherwise. System catalogs: `system_objects::has_index` |
 //! | relisshared | true only for the shared catalogs `pg_authid, pg_auth_members, pg_database, pg_tablespace, pg_shdepend, pg_shdescription, pg_db_role_setting, pg_replication_origin, pg_subscription, pg_parameter_acl, pg_shseclabel` and their indexes |
 //! | relpersistence | `Persistence::as_char`; system 'p' |
@@ -39,7 +39,7 @@
 //! | relispopulated | `ViewDef::populated` for matviews, true otherwise |
 //! | relreplident | `ReplicaIdentity::as_char` for tables/matviews ('d' default); 'n' for views, indexes, sequences, composite types (oracle) |
 //! | relispartition / relrewrite | true for partitions (tables and indexes) / 0 |
-//! | relfrozenxid | `Oid(3)` for tables and matviews (FirstNormalTransactionId; PG shows the real xid), `Oid(0)` otherwise |
+//! | relfrozenxid | tables, matviews and TOAST tables: `crate::frozen_xid`; `Oid(0)` otherwise |
 //! | relminmxid | `Oid(1)` for tables and matviews, `Oid(0)` otherwise |
 //! | relacl | `d::acl_array(acl)` |
 //! | reloptions | `d::text_array` of `options`, NULL when empty |
@@ -71,7 +71,9 @@ use crate::model::sequence::Sequence;
 use crate::model::stats::index_pages;
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result};
+use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeEnv};
+use crate::env::CatalogEnv;
 
 /// Producer for `pg_namespace`.
 #[derive(Clone, Copy, Debug)]
@@ -97,7 +99,7 @@ impl VirtualRelation for PgClass {
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
-        class_entries(snap, req).iter().map(|e| class_row(snap, e, schema)).collect()
+        class_entries(snap, req).iter().map(|e| class_row(snap, ctx, e, schema)).collect()
     }
 }
 
@@ -185,7 +187,12 @@ impl VirtualRelation for PgRewrite {
 
 /// `pg_am` OID of the heap access method (tables and matviews).
 const HEAP_AM: Oid = 2;
-/// `FirstNormalTransactionId`: the constant `relfrozenxid` of tables and matviews.
+/// A transaction id as the 32-bit `xid` of a catalog column.
+fn oid_of(xid: u64) -> Oid {
+    xid as Oid
+}
+
+/// Marks the relations that have a `relfrozenxid`; [`class_row`] fills in the id.
 const FIRST_NORMAL_XID: Oid = 3;
 /// `FirstMultiXactId`: the constant `relminmxid` of tables and matviews.
 const FIRST_MULTIXACT_ID: Oid = 1;
@@ -444,6 +451,9 @@ fn system_class_cols(r: &SystemRel) -> ClassCols {
     // Only the information_schema tables have the default replica identity.
     c.relreplident = if r.kind == b'r' && r.namespace != 11 { b'd' } else { b'n' };
     c.relhasindex = crate::system_objects::has_index(r.oid);
+    if let Some((pages, tuples, visible)) = crate::builtin::system_statistics::system_size(r.oid) {
+        (c.relpages, c.reltuples, c.relallvisible) = (pages, tuples, visible);
+    }
     c.reltoastrelid = builtin::system_toasts::toast_of(r.oid).map_or(0, |t| t.table);
     // pg_stats, pg_stats_ext and pg_stats_ext_exprs.
     if matches!(r.oid, 12053 | 12058 | 12063) {
@@ -511,12 +521,8 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relacl = d::acl_array(rel.acl.as_ref());
     let own: Vec<String> = rel.options.iter().filter(|o| !o.starts_with(TOAST_OPTION)).cloned().collect();
     c.reloptions = text_or_null(&own);
-    c.reltoastrelid = rel.toast.map_or(0, |t| t.table);
+    c.reltoastrelid = rel.toast.as_ref().map_or(0, |t| t.table);
     c.reloftype = rel.of_type.unwrap_or(0);
-    c.relpartbound = match &rel.partition_of {
-        Some((_, bound)) => d::text(bound),
-        None => Datum::Null,
-    };
     c
 }
 
@@ -560,16 +566,45 @@ fn sequence_class_cols(seq: &Sequence) -> ClassCols {
 }
 
 /// One `pg_class` row for an entry.
-fn class_row(snap: &CatalogSnapshot, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {
+/// `relpartbound`: the bound as the session prints it, from the stored canonical text.
+/// The key types come from the parent: a partition has no key of its own.
+fn partition_bound_datum(snap: &CatalogSnapshot, env: &CatalogEnv, io: &IoConfig, rel: &Relation) -> Result<Datum> {
+    let Some((parent, text)) = &rel.partition_of else { return Ok(Datum::Null) };
+    let Some(parent) = snap.relation(*parent) else { return Ok(Datum::Null) };
+    let bound = crate::partition::PartitionBound::parse(text)?;
+    Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)))
+}
+
+fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {
     let cols = match *entry {
         ClassEntry::System(r) => {
             let mut c = system_class_cols(r);
+            if c.relfrozenxid != 0 {
+                c.relfrozenxid = oid_of(snap.catalog_relfrozenxid(ctx.env.database(), ctx.session.oldest_xid()));
+            }
             if let Some(rel) = snap.relation(r.oid) {
                 c.relacl = d::acl_array(rel.acl.as_ref());
+                // A built-in table that ALTER ... SET TABLESPACE moved (shared catalogs stay in pg_global).
+                if !c.relisshared {
+                    c.reltablespace = rel.tablespace;
+                }
             }
             c
         }
-        ClassEntry::Relation(rel) => relation_class_cols(snap, rel),
+        ClassEntry::Relation(rel) => {
+            let mut c = relation_class_cols(snap, rel);
+            if c.relfrozenxid != 0 {
+                let oldest = ctx.session.oldest_xid();
+                // The TOAST tables of the system catalogs are frozen with them.
+                c.relfrozenxid = oid_of(if rel.oid < pgarbor_common::FIRST_NORMAL_OID {
+                    snap.catalog_relfrozenxid(ctx.env.database(), oldest)
+                } else {
+                    snap.relfrozenxid(rel, oldest)
+                });
+            }
+            c.relpartbound = partition_bound_datum(snap, ctx.env, ctx.io_config, rel)?;
+            c
+        }
         ClassEntry::Index(idx) => index_class_cols(snap, idx),
         ClassEntry::Sequence(seq) => sequence_class_cols(seq),
     };
@@ -816,7 +851,7 @@ mod tests {
         });
         let mut unlogged = relation(16387, "u", RelKind::Table, 1);
         unlogged.persistence = Persistence::Unlogged;
-        let index = Index { filenode: 0,
+        let index = Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid: 16388,
             name: "t_c1_idx".to_string(),
@@ -836,6 +871,7 @@ mod tests {
                 descending: false,
                 nulls_first: false,
                 stat_target: None,
+                opclass_options: Vec::new(),
                 entry_collation: 0,
             }],
             n_key_columns: 1,
@@ -854,6 +890,7 @@ mod tests {
             persistence: Persistence::Permanent,
             parent: 0,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
         let seq = Sequence {
             oid: 16389,

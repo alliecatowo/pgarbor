@@ -414,6 +414,8 @@ struct Reader {
     client: bool,
     /// Lines read so far, the current record included.
     line: u64,
+    /// Bytes read from the input so far (`pg_stat_progress_copy.bytes_processed`).
+    bytes_read: u64,
     /// Text of the current record without its terminator (text and CSV; for error contexts).
     record: Option<String>,
 }
@@ -421,7 +423,7 @@ struct Reader {
 impl Reader {
     fn new(client: bool) -> Reader {
         Reader {
-            bad_field: None, buf: Vec::new(), pos: 0, eof: false, eol: None, client, line: 0, record: None }
+            bad_field: None, buf: Vec::new(), pos: 0, eof: false, eol: None, client, line: 0, bytes_read: 0, record: None }
     }
 
     fn fill(&mut self, chan: &mut dyn CopyChannel) -> Result<()> {
@@ -430,7 +432,10 @@ impl Reader {
             self.pos = 0;
         }
         match chan.read_chunk()? {
-            Some(data) => self.buf.extend_from_slice(&data),
+            Some(data) => {
+                self.bytes_read += data.len() as u64;
+                self.buf.extend_from_slice(&data);
+            }
             None => self.eof = true,
         }
         Ok(())
@@ -1043,6 +1048,7 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
                 col_of(&td, *a)?;
             }
             perm::require_relation_privilege(&cx.se, td.oid, acl_mode::SELECT, &attnums)?;
+            crate::temp::check_not_other_temp(&cx.se.env, td.oid, "access")?;
             Some((td, attnums))
         }
         CopyTarget::Query(_) => None,
@@ -1054,16 +1060,25 @@ fn exec_copy_to(cx: &mut ExecContext, c: &BoundCopy, plan: Option<&Plan>, chan: 
     let binary = fmt.format == CopyFormat::Binary;
     let count = match table_info {
         Some((td, attnums)) => {
+            leaves_for_client(cx, &file_out);
             let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, attnums.len())?;
             copy_to_table_rows(cx, &td, &attnums, &fmt, &mut sink)?
         }
         None => {
             let plan = plan.ok_or_else(|| PgError::internal("COPY (query) TO requires a planned query"))?;
+            leaves_for_client(cx, &file_out);
             let mut sink = open_sink(&cx.se, &mut file_out, chan, binary, plan.output.len())?;
             copy_to_query_rows(cx, plan, &fmt, &mut sink)?
         }
     };
     Ok(ExecResult::command(format!("COPY {count}")))
+}
+
+/// Unless it goes to a file, the data goes to the client: the statement cannot be run again.
+fn leaves_for_client(cx: &mut ExecContext, file: &Option<FileChannel>) {
+    if file.is_none() {
+        cx.txn.set_output_left(true);
+    }
 }
 
 fn open_sink<'a>(
@@ -1217,10 +1232,23 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         CopyEndpoint::File(p) => Some(FileChannel::open(p)?),
         _ => None,
     };
+    // What `pg_stat_progress_copy` shows for this COPY: a file's size is known, a stream's is not.
+    let progress = pgarbor_core::session::CopyProgress {
+        relid: td.oid,
+        from: true,
+        from_file: file_in.is_some(),
+        bytes_total: match &c.endpoint {
+            CopyEndpoint::File(p) => std::fs::metadata(p).map_or(0, |m| m.len()),
+            _ => 0,
+        },
+        ..Default::default()
+    };
     let input: &mut dyn CopyChannel = match file_in.as_mut() {
         Some(f) => f,
         None => {
             pass_notices(&cx.se, chan)?;
+            // Data goes to or comes from the client: the statement cannot be run again.
+            cx.txn.set_output_left(true);
             chan.start(CopyDirection::From, fmt.format == CopyFormat::Binary, attnums.len())?;
             &mut *chan
         }
@@ -1244,6 +1272,8 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
         where_expr: where_expr.as_ref(),
         fmt: &fmt,
         skipped: 0,
+        excluded: 0,
+        progress,
     };
     cx.stmt.written.push((td.oid, attnums.clone()));
     // A COPY run by a function is not part of the query that called it.
@@ -1251,6 +1281,7 @@ fn exec_copy_from(cx: &mut ExecContext, c: &BoundCopy, chan: &mut dyn CopyChanne
     let outer_requeued = std::mem::take(&mut cx.stmt.requeued_after);
     cx.stmt.written.push((td.oid, attnums.clone()));
     let copied = copy.run(cx, input, !matches!(c.endpoint, CopyEndpoint::File(_)));
+    cx.se.services.publish_copy_progress(None);
     cx.stmt.written.pop();
     cx.stmt.changes = outer_changes;
     cx.stmt.requeued_after = outer_requeued;
@@ -1338,9 +1369,10 @@ fn field_datum(ctx: &IoCtx<'_>, fmt: &Fmt, ty: TypeId, f: &RawField) -> Result<D
 }
 
 /// Would PostgreSQL's input function report this error softly, so that `ON_ERROR ignore` can skip the row?
-/// Those are errors about the value: data exceptions, domain constraints and unknown object names.
+/// Those are errors about the value: data exceptions, domain constraints, unknown object and schema
+/// names (3F000) and the size limits of a type (54000; the stack depth limit 54001 stays an error).
 fn is_soft_input_error(e: &PgError) -> bool {
-    matches!(e.sqlstate.class(), "22" | "23" | "42")
+    matches!(e.sqlstate.class(), "22" | "23" | "42") || matches!(&e.sqlstate.0, b"54000" | b"3F000")
 }
 
 /// Values in error contexts are cut like PG's `limit_printout_length`.
@@ -1430,6 +1462,10 @@ struct CopyFrom<'a> {
     fmt: &'a Fmt<'a>,
     /// Rows skipped by `ON_ERROR ignore`.
     skipped: u64,
+    /// Rows left out by the `WHERE` clause.
+    excluded: u64,
+    /// The progress entry this COPY publishes (`pg_stat_progress_copy`), without the counts.
+    progress: pgarbor_core::session::CopyProgress,
 }
 
 impl CopyFrom<'_> {
@@ -1445,6 +1481,12 @@ impl CopyFrom<'_> {
             let Some(f) = fields.get(i) else {
                 return Err(bad_format(format!("missing data for column \"{}\"", col.name)));
             };
+            if opts.convert_selectively.as_ref().is_some_and(|sel| !sel.contains(a)) {
+                // PG `NextCopyFrom`: the field of a column that convert_selectively leaves out is ignored
+                // and the column stays NULL, without a conversion.
+                values.push(Datum::Null);
+                continue;
+            }
             if f.default_marker {
                 let Some(default) = self.marker_defaults.get(i).and_then(Option::as_ref) else {
                     return Err(bad_format("unexpected default marker in COPY data")
@@ -1518,10 +1560,16 @@ impl CopyFrom<'_> {
         let row = dml_insert::assemble_row(ex, self.td, self.spec, &values)?;
         if let Some(w) = self.where_expr {
             if !eval::eval_qual(ex, w, &row)? {
+                self.excluded += 1;
                 return Ok(false);
             }
         }
         let event = pgarbor_catalog::model::object::TriggerEvent::Insert;
+        if self.td.kind == pgarbor_catalog::model::RelKind::View {
+            // PG `CopyFrom`: a view's row goes to its INSTEAD OF INSERT row triggers, which store it.
+            crate::triggers::instead_of_row(ex.cx, self.td, None, Some(row))?;
+            return Ok(true);
+        }
         if self.td.kind == pgarbor_catalog::model::RelKind::PartitionedTable {
             // Only the partition's triggers fire: the table's own were cloned to it.
             let root = crate::tabledesc::table_desc(&*ex.cx, self.td.oid)?;
@@ -1551,6 +1599,8 @@ impl CopyFrom<'_> {
         let mut count = 0u64;
         let mut ticks = 0u32;
         let mut header = self.fmt.opts.header && !binary;
+        let mut published = self.progress;
+        ex.cx.se.services.publish_copy_progress(Some(published));
         let single_insert = self.single_row_insert(ex.cx);
         loop {
             let next = reader.next_record(input, self.fmt, self.attnums.len());
@@ -1601,6 +1651,12 @@ impl CopyFrom<'_> {
                 }
                 e.with_context_line(place.describe(&self.td.name, binary))
             });
+            // Published before the statement triggers run, which read it (PG reports it the same way).
+            published.bytes_processed = reader.bytes_read;
+            published.tuples_processed = count;
+            published.tuples_excluded = self.excluded;
+            published.tuples_skipped = self.skipped;
+            ex.cx.se.services.publish_copy_progress(Some(published));
             if done? {
                 break;
             }
@@ -1667,6 +1723,7 @@ mod tests {
             quote,
             escape: quote,
             force_quote_all: false,
+            convert_selectively: None,
             force_quote: Vec::new(),
             force_not_null: Vec::new(),
             force_null: Vec::new(),

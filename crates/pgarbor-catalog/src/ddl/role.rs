@@ -237,6 +237,13 @@ pub(crate) fn is_admin_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool 
     roles_closure(&memberships(d), member, Recurse::Members, role).1 != 0
 }
 
+/// PG `has_admin_privs_of_role`: ADMIN OPTION on `role` reached through roles whose privileges `member`
+/// inherits. Unlike `is_admin_of_role`, this is the test that a grantor can be chosen for, so a role
+/// that passes it always has a grantor (see `select_best_admin`).
+pub(crate) fn has_admin_privs_of_role(d: &CatalogData, member: Oid, role: Oid) -> bool {
+    is_super(d, member) || select_best_admin(d, member, role) != 0
+}
+
 fn select_best_admin(d: &CatalogData, member: Oid, role: Oid) -> Oid {
     if member == role {
         return 0;
@@ -283,7 +290,7 @@ fn check_membership_authorization(d: &CatalogData, current: Oid, roleid: Oid, is
                 "Only roles with the SUPERUSER attribute may {verb} roles with the SUPERUSER attribute."
             )));
         }
-    } else if !is_admin_of_role(d, current, roleid) {
+    } else if !has_admin_privs_of_role(d, current, roleid) {
         return Err(errors::permission_denied_to(&format!("{verb} role \"{rn}\""))
             .with_detail(format!("Only roles with the ADMIN option on role \"{rn}\" may {verb} this role.")));
     }
@@ -718,7 +725,7 @@ impl<'a> CatalogTxn<'a> {
             }
         }
 
-        if changes.members.is_some() && !is_admin_of_role(&self.data, cur, role) {
+        if changes.members.is_some() && !has_admin_privs_of_role(&self.data, cur, role) {
             return Err(errors::permission_denied_to("alter role").with_detail(format!(
                 "Only roles with the ADMIN option on role \"{}\" may add or drop members.",
                 target.name

@@ -112,6 +112,8 @@ pub struct SnapshotInner {
     pub idx: SnapshotIndexes,
     /// Built on first use by [`CatalogSnapshot::type_order`].
     pub(crate) type_orders: std::sync::OnceLock<HashMap<Oid, pgarbor_types::contrib::Order>>,
+    /// [`CatalogSnapshot::user_columns`], counted at its first use.
+    user_columns: std::sync::OnceLock<usize>,
 }
 
 /// Immutable catalog snapshot. `Clone` is an `Arc` clone.
@@ -124,17 +126,33 @@ pub struct CatalogSnapshot {
     still_read: Option<Arc<BTreeSet<Oid>>>,
 }
 
+thread_local! {
+    static LOADS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl CatalogSnapshot {
+    /// How many catalogs this thread has read from storage, each at a cost that grows with the catalog.
+    /// Tests compare two readings to see that a statement builds no more than it needs.
+    pub fn loads_on_this_thread() -> u64 {
+        LOADS.with(std::cell::Cell::get)
+    }
+
+    /// The columns of all the relations, which the planner asks for at each scan of `pg_attribute`.
+    pub fn user_columns(&self) -> usize {
+        *self.inner.user_columns.get_or_init(|| self.data().relations.values().map(|r| r.columns.len()).sum())
+    }
+
     /// Load from storage: `read_version` + `load_data` + [`CatalogSnapshot::build`].
     pub fn load(kv: &dyn KvRead) -> Result<CatalogSnapshot> {
+        LOADS.with(|loads| loads.set(loads.get() + 1));
         let version = persist::read_version(kv)?;
         let data = persist::load_data(kv)?;
-        CatalogSnapshot::build(version, data)
+        crate::ri_rows::upgrade(version, CatalogSnapshot::build(version, data)?)
     }
 
     /// Wrap already-built parts (used by `build`).
     pub fn from_parts(version: CatalogVersion, data: CatalogData, idx: SnapshotIndexes) -> CatalogSnapshot {
-        let inner = Arc::new(SnapshotInner { version, data, idx, type_orders: Default::default() });
+        let inner = Arc::new(SnapshotInner { version, data, idx, type_orders: Default::default(), user_columns: Default::default() });
         CatalogSnapshot { inner, still_read: None }
     }
 
@@ -152,6 +170,20 @@ impl CatalogSnapshot {
     /// True when both handles share the same snapshot allocation.
     pub fn ptr_eq(&self, other: &CatalogSnapshot) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// This catalog with new statistics of one relation, written by the transaction that reads it under `stamp`.
+    pub fn with_statistics(&self, stats: RelationStats, stamp: u64) -> CatalogSnapshot {
+        let mut data = self.inner.data.clone();
+        data.stats.insert(stats.relation, Arc::new(stats));
+        data.stats_stamp.1 = stamp;
+        let inner = SnapshotInner { version: self.inner.version, data, idx: self.inner.idx.clone(), type_orders: Default::default(), user_columns: Default::default() };
+        CatalogSnapshot { inner: Arc::new(inner), still_read: self.still_read.clone() }
+    }
+
+    /// Whether [`Self::as_read_from`] left a partition in that the catalog has as being detached.
+    pub fn reads_detaching(&self) -> bool {
+        self.still_read.is_some()
     }
 
     /// This catalog for a transaction that reads its rows as of an older snapshot, when the catalog was
@@ -226,7 +258,7 @@ impl CatalogSnapshot {
     }
     /// The relation whose TOAST table is `toast`.
     pub fn toast_owner(&self, toast: Oid) -> Option<&Relation> {
-        let owned = |r: &&Relation| r.toast.is_some_and(|t| t.table == toast);
+        let owned = |r: &&Relation| r.toast.as_ref().is_some_and(|t| t.table == toast);
         let system = || system_toasts::toasted_catalog(toast).and_then(builtin::builtin_relation);
         self.inner.data.relations.values().find(owned).or_else(system)
     }
@@ -419,6 +451,20 @@ impl CatalogSnapshot {
             .map(|v| v.iter().filter_map(|o| self.constraint(*o)).collect())
             .unwrap_or_default()
     }
+    /// The row of foreign key `key` for partition `ref_table` of the table it references.
+    pub fn referenced_side_row(&self, key: Oid, ref_table: Oid) -> Option<&Constraint> {
+        self.foreign_keys_referencing(ref_table).into_iter().filter(|c| c.referenced_side).find(|row| {
+            let mut above = row.parent;
+            // The chain is at most as deep as the partition tree.
+            for _ in 0..=self.partition_ancestors(ref_table).len() {
+                if above == key {
+                    return true;
+                }
+                above = self.constraint(above).map_or(0, |c| c.parent);
+            }
+            false
+        })
+    }
     /// The table's primary key constraint.
     pub fn primary_key(&self, table: Oid) -> Option<&Constraint> {
         self.constraints_of(table).into_iter().find(|c| c.kind == ConstraintKind::PrimaryKey)
@@ -547,5 +593,18 @@ impl CatalogSnapshot {
             .get(key)
             .map(|s| s.as_str())
             .or_else(|| if key.objsubid == 0 { builtin::builtin_description(key.classoid, key.objoid) } else { None })
+    }
+
+    /// The object-level description of `objoid` in any catalog, as the one-argument `obj_description`
+    /// reads it (`select description from pg_description where objoid = $1 and objsubid = 0`).
+    /// Persisted rows come first; the builtin tables are the fallback.
+    pub fn description_of_object(&self, objoid: Oid) -> Option<&str> {
+        self.inner
+            .data
+            .descriptions
+            .iter()
+            .find(|(k, _)| k.objoid == objoid && k.objsubid == 0)
+            .map(|(_, s)| s.as_str())
+            .or_else(|| builtin::builtin_description_of_object(objoid))
     }
 }

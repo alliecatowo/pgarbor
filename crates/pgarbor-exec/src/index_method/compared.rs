@@ -66,6 +66,16 @@ fn entry_key(idx: &IndexDesc, rowid: u64) -> Vec<u8> {
     [&index_prefix(idx.oid)[..], &rowid.to_be_bytes()].concat()
 }
 
+/// The key of the entry of row `rowid`, as [`entry`] would make it, if the index holds one for `row`. Unlike
+/// [`entry`] this builds no value, so an oversized row, which no write stores, does not fail here.
+pub(super) fn entry_keys(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Vec<u8>>> {
+    if index_key::row_in_index(ex, idx, row)? {
+        Ok(vec![entry_key(idx, rowid)])
+    } else {
+        Ok(Vec::new())
+    }
+}
+
 pub(crate) fn decode(value: &[u8]) -> Result<Entry> {
     let (rowid, keys) = value
         .split_at_checked(8)
@@ -82,6 +92,9 @@ pub(super) fn entry(ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], k
 
 fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
     let (key, value) = entry(ex, idx, rowid, row, keys)?;
+    if value.get(8..).is_some_and(|encoded| tuple::has_stamps(keys, encoded)) {
+        ex.txn().note_composite_versions();
+    }
     if fresh {
         ex.txn().put_fresh(&key, &value)
     } else {

@@ -439,8 +439,13 @@ pub struct BoundCreateView {
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoundTruncate {
-    /// Resolved tables (permission/kind checked by the executor), in written order.
+    /// Resolved tables (kind checked by the executor), in written order: the named tables, each
+    /// followed by its inheritance and partition descendants.
     pub tables: Vec<Oid>,
+    /// The tables the statement names, in written order. Only these get the TRUNCATE privilege
+    /// check; descendants are not checked (PG `ExecuteTruncate`: "Inherited TRUNCATE commands
+    /// perform access permission checks on the parent table only").
+    pub named: Vec<Oid>,
     pub restart_identity: bool,
     pub cascade: bool,
 }
@@ -960,6 +965,9 @@ pub struct CopyOptions {
     pub force_quote: Vec<i16>,
     pub force_not_null: Vec<i16>,
     pub force_null: Vec<i16>,
+    /// `convert_selectively` (PG `copy.c`, undocumented): COPY FROM converts only these columns; the
+    /// fields of the others are ignored and the columns stay NULL. `None`: the option is absent.
+    pub convert_selectively: Option<Vec<i16>>,
     pub encoding: Option<String>,
     pub freeze: bool,
     pub default_string: Option<String>,
@@ -1037,6 +1045,8 @@ pub struct ExplainOptions {
     pub verbose: bool,
     pub costs: bool,
     pub buffers: bool,
+    /// What planning allocated.
+    pub memory: bool,
     pub timing: bool,
     pub summary: bool,
     pub settings: bool,
@@ -1060,6 +1070,7 @@ impl Default for ExplainOptions {
             verbose: false,
             costs: true,
             buffers: false,
+            memory: false,
             timing: false,
             summary: false,
             settings: false,
@@ -1076,6 +1087,9 @@ impl Default for ExplainOptions {
 pub struct BoundExplain {
     pub options: ExplainOptions,
     pub statement: Box<BoundStatement>,
+    /// The error of the option list (amendment sqltext-2-explain-option-errors). PG checks the options when
+    /// the statement runs (`ExplainQuery`), after the statement is analyzed, so it is raised by the executor.
+    pub option_error: Option<PgError>,
 }
 
 /// PREPARE name [(types)] AS statement.
@@ -1188,7 +1202,8 @@ pub enum MaintenanceKind {
     /// block under the given command name.
     ReindexMultiple(&'static str),
     /// `REINDEX SCHEMA` of a schema with nothing to rebuild: the same transaction-block rule, no work.
-    ReindexEmptySchema { concurrently: bool },
+    /// `catalogs`: the schema holds system tables, which a concurrent REINDEX skips with one warning.
+    ReindexEmptySchema { concurrently: bool, catalogs: bool },
     /// `REINDEX SCHEMA`, or `REINDEX DATABASE | SYSTEM` without `schema`, by a role that does not own it. The
     /// error is raised at execution, after the transaction-block check under the name `command`.
     ReindexNotOwner { schema: Option<Oid>, command: &'static str },
@@ -1216,6 +1231,10 @@ pub struct BoundVacuum {
     pub skip_locked: bool,
     /// `VACUUM (ONLY_DATABASE_STATS)`: no table is processed.
     pub only_database_stats: bool,
+    /// `VACUUM (FREEZE)`: freeze the rows of every finished transaction.
+    pub freeze: bool,
+    /// `VACUUM (SKIP_DATABASE_STATS)`: `datfrozenxid` stays as it is.
+    pub skip_database_stats: bool,
     /// `PROCESS_MAIN` and `PROCESS_TOAST`: clean the table itself, its TOAST table.
     pub process_main: bool,
     pub process_toast: bool,
@@ -1335,6 +1354,8 @@ pub enum BoundStatement {
     // --- session / transaction / utility ---
     Transaction(TransactionStmt),
     Set(SetStmt),
+    /// `ALTER SYSTEM SET name = values`; `values` None is `RESET name`, `name` None `RESET ALL`.
+    AlterSystem { name: Option<String>, values: Option<Vec<String>> },
     /// `SET [LOCAL] ROLE name` (`None` = `ROLE NONE` / RESET ROLE).
     SetRole { role: Option<String>, local: bool },
     /// `SET [LOCAL] SESSION AUTHORIZATION name` (`None` = DEFAULT).
@@ -1354,6 +1375,8 @@ pub enum BoundStatement {
     Unlisten(Option<String>),
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
+    /// `LOAD 'filename'`.
+    Load(String),
     Lock(BoundLock),
     SetConstraints(ConstraintsSet),
     Do(BoundDo),
@@ -1472,6 +1495,7 @@ impl BoundStatement {
             BoundStatement::Listen(_) => "LISTEN".into(),
             BoundStatement::Unlisten(_) => "UNLISTEN".into(),
             BoundStatement::Notify { .. } => "NOTIFY".into(),
+            BoundStatement::Load(_) => "LOAD".into(),
             BoundStatement::Discard(d) => match d {
                 DiscardKind::All => "DISCARD ALL".into(),
                 DiscardKind::Plans => "DISCARD PLANS".into(),
@@ -1480,6 +1504,7 @@ impl BoundStatement {
             },
             BoundStatement::Lock(_) => "LOCK TABLE".into(),
             BoundStatement::SetConstraints(_) => "SET CONSTRAINTS".into(),
+            BoundStatement::AlterSystem { .. } => "ALTER SYSTEM".into(),
             BoundStatement::Do(_) => "DO".into(),
             BoundStatement::Call(_) => "CALL".into(),
         }

@@ -123,7 +123,8 @@ pub fn try_coerce(
                             args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
                         }
                     }
-                    let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names, explicit_cast: form != CoercionForm::Implicit })), composite);
+                    let version = env.row_version(composite.oid, usize::MAX).map(|now| now.version);
+                    let record = BoundExpr::new(ExprKind::Row(Box::new(crate::ir::RowExpr { args, names, explicit_cast: form != CoercionForm::Implicit, join_alias: None, version })), composite);
                     return Ok(Some(if composite.oid != target.oid { wrap_domain(record, target, form) } else { record }));
                 }
             }
@@ -151,13 +152,22 @@ pub fn coerce_assignment(b: &mut Binder, arg: &BoundArg, col_name: &str, col_typ
     }
     match try_coerce(b, arg, col_type, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(e) => Ok(e),
-        None => Err(diag::assignment_type_mismatch(
-            col_name,
-            &b.type_name(col_type),
-            &b.type_name(arg.ty()),
-            arg.pos,
-        )),
+        None => Err(record_to_composite_error(b, arg, col_type).unwrap_or_else(|| {
+            diag::assignment_type_mismatch(col_name, &b.type_name(col_type), &b.type_name(arg.ty()), arg.pos)
+        })),
     }
+}
+
+/// PG takes a `record` to be coercible to any composite type and finds out while building the
+/// coercion that it can take apart only a written row: that failure is 42846, not a type mismatch.
+pub(super) fn record_to_composite_error(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<PgError> {
+    if arg.ty().oid != oids::RECORD {
+        return None;
+    }
+    let env: &dyn TypeEnv = b.env;
+    let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
+    env.type_info(composite.oid).filter(|t| t.typtype == b'c')?;
+    Some(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(target), arg.pos))
 }
 
 /// Assignment coercion of a column DEFAULT to the column type (PG `build_column_default`): as
@@ -301,13 +311,13 @@ pub fn make_cast_node(arg: BoundExpr, plan: pgarbor_types::cast::CastPlan, form:
 // ---------------------------------------------------------------------------------------------
 
 /// Is `oid` a domain type (`typtype = 'd'`)?
-fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
+pub(super) fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
     env.type_info(oid).map(|t| t.typtype == b'd').unwrap_or(false)
 }
 
 /// Base type of a domain target, carrying the domain's typmod unless the target supplies one
 /// (same rule as `io::domain_base` and `plan_cast`).
-fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
+pub(super) fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
     let (base, tm) = base_type_and_typmod(env, target.oid, -1);
     TypeId::new(base, if target.typmod >= 0 { target.typmod } else { tm })
 }
@@ -346,7 +356,11 @@ fn coerce_unknown(
         ExprKind::Const(Datum::Null) => BoundExpr::null(base),
         ExprKind::Const(Datum::Text(s)) => {
             let ctx = b.io_ctx();
-            let datum = io::input(&ctx, input_ty, s).map_err(|e| diag::with_position(e, arg.pos))?;
+            // PG `setup_parser_errposition_callback`: the literal's place replaces one inside its text.
+            let datum = io::input(&ctx, input_ty, s).map_err(|mut e| {
+                e.position = arg.pos.or(e.position);
+                e
+            })?;
             if let Datum::TsQuery(q) = &datum {
                 if let Some(n) = pgarbor_types::tsearch::input_notice(q, s) {
                     b.notice(n);
@@ -382,6 +396,15 @@ fn coerce_unknown(
             }
             let collate = CollateExpr { arg: coerced, collation: c.collation };
             return Ok(Some(BoundExpr::new(ExprKind::Collate(Box::new(collate)), target)));
+        }
+        // PG `coerce_type`: only a literal or a parameter of type unknown can be converted. A field
+        // read out of a `ROW(..)` that kept its literal unknown is neither.
+        _ if arg.expr.ty.oid == oids::UNKNOWN && target.oid != oids::UNKNOWN => {
+            let to = pgarbor_types::names::format_type(env, target.oid, -1)?;
+            return Err(PgError::new(
+                SqlState::INTERNAL_ERROR,
+                format!("failed to find conversion function from unknown to {to}"),
+            ));
         }
         _ => return coerce_expr_to(b, &arg.expr, target, cctx, form),
     };
@@ -425,6 +448,14 @@ fn coerce_plain(
     if from.oid == target.oid && (target.typmod < 0 || target.typmod == from.typmod) {
         return Ok(Some(expr.clone()));
     }
+    // PG `coerce_record_to_complex` takes apart a `ROW(..)` or a whole-row reference, not a column
+    // or a sub-select that happens to hold a record.
+    if from.oid == oids::RECORD
+        && (matches!(&expr.kind, ExprKind::Column(c) if c.attnum > 0) || matches!(expr.kind, ExprKind::SubLink(_)))
+        && env.type_info(target.oid).is_some_and(|t| t.typtype == b'c')
+    {
+        return Ok(None);
+    }
     if pgarbor_types::cast::find_cast(env, from.oid, target.oid, cctx)?.is_none() {
         return Ok(None);
     }
@@ -446,10 +477,19 @@ fn stored_row_fields(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<Vec<O
     let relid = env.type_info(composite.oid).filter(|t| t.typtype == b'c')?.relid;
     let shape = b.env.stored_shape(relid)?;
     let written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
+    let fields = env.composite_fields(composite.oid)?;
+    // A text printed again writes a field for each attribute there was then, although a composite type's
+    // recorded width stays: those past it are bare NULLs.
+    let extra = row.args.get(written.len()..)?;
+    let bare_null = |e: &BoundExpr| e.ty == TypeId::UNKNOWN && matches!(e.kind, ExprKind::Const(Datum::Null));
+    if !extra.iter().all(bare_null) {
+        return None;
+    }
+    let later = (1i16..).zip(fields.iter()).map(|(attnum, _)| attnum).filter(|a| *a > shape.natts && !shape.dropped.contains(a));
+    let written: Vec<i16> = written.into_iter().chain(later.take(extra.len())).collect();
     if written.len() != row.args.len() {
         return None;
     }
-    let fields = env.composite_fields(composite.oid)?;
     Some((1..=fields.len()).map(|attnum| written.iter().position(|a| usize::try_from(*a) == Ok(attnum))).collect())
 }
 

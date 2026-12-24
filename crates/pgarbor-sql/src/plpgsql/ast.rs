@@ -44,7 +44,8 @@ pub enum PlDecl {
         name: String,
         constant: bool,
         ty: PlType,
-        collate: Option<String>,
+        /// The declared `COLLATE`: schema and name.
+        collate: Option<(Option<String>, String)>,
         not_null: bool,
         default: Option<PlSql>,
         line: u32,

@@ -353,10 +353,6 @@ fn bind_key_collation(b: &mut Binder, name: &ObjectName, ty: Option<TypeId>) -> 
             ));
         }
     }
-    // Rows are hashed by their bytes, which keeps equal strings apart under these collations.
-    if b.env.collation_info(oid).is_some_and(|c| !c.builtin && !c.deterministic) {
-        return Err(PgError::unimplemented("SQL-14", "nondeterministic collations in partition keys"));
-    }
     Ok(oid)
 }
 
@@ -499,7 +495,12 @@ fn bound_value(b: &mut Binder, e: &Expr, col_name: &str, ty: TypeId) -> Result<O
             _ => break,
         }
     }
-    Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos))
+    // Built from constants and built-in functions (`2 + 1`, `current_timestamp`): PG evaluates it now.
+    match super::ddl_alter::fold_bound_value(b, &coerced)? {
+        Some(d) if d.is_null() => Ok(None),
+        Some(d) => Ok(Some(datum_text(env, ty, &d)?)),
+        None => Err(at(PgError::unimplemented("SQL-30", "non-constant partition bound expressions"), pos)),
+    }
 }
 
 /// `FOR VALUES ...` / `DEFAULT` against the parent's partition key (PG `transformPartitionBound`).

@@ -177,6 +177,22 @@ impl RowSource for AppendOp {
         Ok(None)
     }
 
+    /// The partitions of a partitionwise aggregation, each with its states.
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        if let (Some(tree), None) = (&self.prune, &self.live) {
+            self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
+        let mut parts = Vec::with_capacity(self.children.len());
+        for (i, child) in self.children.iter_mut().enumerate() {
+            if self.live.as_ref().is_some_and(|live| !live.contains(&i)) {
+                continue;
+            }
+            let Some(of_child) = child.take_partial(ex)? else { return Ok(None) };
+            parts.extend(of_child);
+        }
+        Ok(Some(parts))
+    }
+
     fn read_both_ways(&mut self) -> bool {
         self.children.iter_mut().all(|c| c.read_both_ways())
     }
@@ -303,6 +319,9 @@ impl RowSource for MaterializeOp {
 /// Builds a Filter operator (module docs).
 pub fn build_filter(_node: &PlanNode, n: &FilterNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let input = b.child(&n.input)?;
+    if n.gate {
+        return Ok(Box::new(crate::node_gate::GateOp::new(input, n.predicate.clone())));
+    }
     Ok(Box::new(FilterOp { input, predicate: n.predicate.clone(), ticks: 0 }))
 }
 
@@ -324,9 +343,10 @@ pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Resul
 
 /// Builds a Materialize operator (module docs).
 pub fn build_materialize(node: &PlanNode, n: &MaterializeNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+    let keeps_rows = std::mem::take(&mut b.keeps_rows);
     let store = b.store(node.out_types());
     let child = b.child(&n.input)?;
-    Ok(materialize(child, false, store))
+    Ok(materialize(child, keeps_rows, store))
 }
 
 #[cfg(test)]

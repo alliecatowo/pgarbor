@@ -20,7 +20,7 @@
 //! * The query's target list is evaluated above (`Project`), where `Aggref` nodes and group-expression
 //!   subtrees are matched to aggregate output slots by `setrefs`.
 //!
-//! ## Physical choice (`plan_aggregate`)
+//! ## Physical choice (`aggregate_paths`)
 //! * No `group_exprs` and no sets -> `AggStrategy::Plain`.
 //! * Over a scan of a stored table `Sorted` with a `Sort` when PG's costs favor it (`sorts_to_group`).
 //! * Otherwise `Hashed` if `enable_hashagg`, every group key type is hashable (`compare::hash_datum`
@@ -34,10 +34,17 @@
 //! * Output `out`: names `group key` / aggregate names; estimates: groups = min(input rows,
 //!   `cost::estimate_groups`).
 //! * `ordering`: `Sorted` -> the group keys; `Hashed` -> none.
+mod presorted;
+mod rollup;
+mod useless;
+
+use std::rc::Rc;
+
+use crate::paths::{Goal, Path, Rel};
 use crate::plan::AppendNode;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::binder::rule_walk::walk_expr;
-use pgarbor_sql::ir::{BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
+use pgarbor_sql::ir::{Aggref, BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
 
@@ -46,13 +53,11 @@ use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
 use crate::join_size;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
-use crate::plan::{AggCall, AggStrategy, AggregateNode, Estimate, NodeKind, OutCol, PlanNode, SortKeySpec, SortNode};
-use crate::planner::plan_logical;
+use crate::plan::{AggCall, AggStrategy, AggregateNode, Estimate, NodeKind, OutCol, PlanNode, Rollup, SortKeySpec};
 use crate::pushdown;
-use crate::relstats::{clamp_rows, RelEstimate};
-use crate::scan_cost::{self, Cost, SortSize};
-use crate::sort_limit::columns_of;
-use crate::wanted::{Equal, Grouping, Share, Then, Wanted};
+use crate::relstats::clamp_rows;
+use crate::scan_cost::Cost;
+use crate::wanted::Equal;
 use crate::simplify::{simplify_expr, split_conjuncts};
 use crate::subplan;
 
@@ -157,21 +162,30 @@ fn move_out(mut call: BoundExpr, by: u32, with_inside: bool) -> Result<BoundExpr
 /// the key, so a key without any, such as `now()` or `(SELECT 1)`, is NULL only where it is the grouping
 /// target itself; the same expression anywhere else keeps its value (but not a bare column of an
 /// enclosing query, nor a volatile or set-returning key). Such a target, and the window keys equal to
-/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]).
+/// it, become a reference to a column of the groups ([`FIXED_KEY_RT`]). Elsewhere it is read from a row of the group, so it
+/// is NULL in the one group that has none, that of the empty grouping set over no rows ([`read_fixed_keys`]).
 pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<()> {
     if sel.group_by.sets.is_none() {
         return Ok(());
     }
-    for &idx in &sel.group_by.exprs {
+    let mut keys: Vec<BoundExpr> = Vec::with_capacity(sel.group_by.exprs.len());
+    let mut by_target = sel.group_by.exprs.clone();
+    by_target.sort_unstable();
+    for idx in by_target {
         let Some(entry) = sel.target_list.get_mut(idx) else { continue };
         let e = &entry.expr;
-        if matches!(e.kind, ExprKind::Column(_)) || e.contains_srf() || calls_volatile(e) || reads_row(e)? {
+        // Two targets that are equal expressions are two keys (PG tells them apart by sort group reference), so
+        // each later one in the target list gets a name of its own. What reads the expression elsewhere takes the
+        // first.
+        let again = keys.contains(e);
+        keys.push(e.clone());
+        if e.contains_srf() || !again && (matches!(e.kind, ExprKind::Column(_)) || calls_volatile(e) || reads_row(e)?) {
             continue;
         }
         let index = u32::try_from(st.fixed_keys.len()).map_err(|_| PgError::internal("too many grouping keys"))?;
         let named = BoundExpr::column(0, FIXED_KEY_RT + index, 1, entry.expr.ty);
         let key = std::mem::replace(&mut entry.expr, named.clone());
-        for w in &mut sel.windows {
+        for w in sel.windows.iter_mut().filter(|_| !again) {
             for e in w.partition_by.iter_mut().chain(w.order_by.iter_mut().map(|k| &mut k.expr)) {
                 if *e == key {
                     *e = named.clone();
@@ -181,6 +195,61 @@ pub fn name_fixed_keys(st: &mut PlannerState, sel: &mut BoundSelect) -> Result<(
         st.fixed_keys.push(key);
     }
     Ok(())
+}
+
+/// `sel` with the grouping keys that read no row, where it uses them for something else than the key, as an aggregate that
+/// is NULL over no rows (PG `substitute_grouped_columns` makes them columns of the grouped rows). `None` if it has none.
+pub(crate) fn read_fixed_keys(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    if !sel.group_by.sets.as_ref().is_some_and(|sets| sets.iter().any(Vec::is_empty)) {
+        return Ok(None);
+    }
+    let mut keys: Vec<BoundExpr> = Vec::new();
+    for idx in &sel.group_by.exprs {
+        let Some(e) = sel.target_list.get(*idx).map(|t| &t.expr) else { continue };
+        if !keys.contains(e) && !matches!(e.kind, ExprKind::Column(_)) && !e.contains_srf() && !calls_volatile(e) && !reads_row(e)? {
+            keys.push(e.clone());
+        }
+    }
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    let mut out = sel.clone();
+    let mut found = false;
+    const ANY_VALUE: u32 = 6291;
+    let mut replace = |e: BoundExpr| match &e.kind {
+        ExprKind::Aggref(_) | ExprKind::Grouping(_) | ExprKind::SubLink(_) if !keys.contains(&e) => Ok((e, false)),
+        _ if keys.contains(&e) => {
+            let aggref = Aggref {
+                agg: ANY_VALUE,
+                name: "any_value".into(),
+                args: vec![e.clone()],
+                direct_args: Vec::new(),
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: false,
+                variadic: false,
+                levels_up: 0,
+                json: None,
+            };
+            let value = BoundExpr { kind: ExprKind::Aggref(Box::new(aggref)), ty: e.ty, collation: e.collation };
+            found = true;
+            if !st.fixed_values.iter().any(|(known, _)| *known == value) {
+                st.fixed_values.push((value.clone(), e));
+            }
+            Ok((value, false))
+        }
+        _ => Ok((e, true)),
+    };
+    let is_key = |i: usize| sel.group_by.exprs.contains(&i);
+    let targets = out.target_list.iter_mut().enumerate().filter(|(i, _)| !is_key(*i)).map(|(_, t)| &mut t.expr);
+    for e in targets.chain(&mut out.having) {
+        let own = std::mem::replace(e, BoundExpr::null(e.ty));
+        *e = own.transform_down(&mut replace)?;
+    }
+    out.has_aggs |= found;
+    Ok(found.then_some(out))
 }
 
 /// Whether `e` reads a column of its own query level, in a sub-select too.
@@ -309,10 +378,22 @@ pub fn build_aggregate(
         Some(h) => split_conjuncts(h.clone()),
         None => Vec::new(),
     };
+    // PG pushes a condition below when any of the keys it equals is in every set.
+    let compared: Vec<BoundExpr> = group_exprs
+        .iter()
+        .map(|g| Some(key_expr(st, g)).filter(|k| group_exprs.contains(k)).unwrap_or(g).clone())
+        .collect();
     let mut having: Vec<BoundExpr> = Vec::new();
     let mut below: Vec<BoundExpr> = Vec::new();
     for c in having_conjuncts {
-        if can_push_below(&c, &group_exprs, plain_group) {
+        let tells_apart = crate::same_value::tells_apart(st, &c, &|col| group_exprs.iter().any(|g| is_same_column(g, col)));
+        if tells_apart || !can_push_below(&c, &compared, grouping_sets.as_deref()) {
+            having.push(c);
+        } else if group_exprs.is_empty() || grouping_sets.iter().flatten().any(Vec::is_empty) {
+            // The group of all rows is there even without rows, so the condition is tested on the groups as well.
+            below.push(c.clone());
+            having.push(c);
+        } else if plain_group || !below.contains(&c) {
             below.push(c);
         } else {
             having.push(c);
@@ -373,237 +454,313 @@ pub fn build_aggregate(
     })
 }
 
-/// Physical plan of a `LogicalAggregate` (module docs "Physical choice").
-pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<PlanNode> {
-    let level = st.cur_level;
-    let n = a.group_exprs.len();
-    let wanted = st.wanted.take().unwrap_or_default();
-    let mut vars: Vec<BoundExpr> = a.group_exprs.clone();
-    vars.extend(a.aggrefs.iter().cloned());
+/// The paths of a `LogicalAggregate` (module docs "Physical choice", PG `add_paths_to_grouping_rel`).
+pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &LogicalAggregate, goal: Goal) -> Result<Rel> {
+    if a.group_exprs.is_empty() {
+        let node = plan_one_group(st, a, goal)?;
+        return Ok(Rel::of_node(st, node, Rc::default()));
+    }
+    let env: &dyn TypeEnv = st.ctx.env;
+    let mut hashable = true;
+    let mut hash_only = false;
+    for g in &a.group_exprs {
+        if compare::is_hash_only(env, g.ty)? {
+            hash_only = true;
+        } else if !compare::is_orderable(env, g.ty)? {
+            return Err(no_equality_error(env, g.ty));
+        }
+        hashable &= compare::is_hashable(env, g.ty)? && !matches!(g.ty.oid, oids::BIT | oids::VARBIT);
+    }
+    // Streaming grouping delimits groups with the comparison operators, which ignore a record's
+    // declared column types; hashing keys such a record by them.
+    let shaped_record = a.group_exprs.iter().any(|g| g.ty.oid == oids::RECORD && has_key_shape(env, g.ty));
+    let only_hashed = shaped_record || hash_only;
+    // PostgreSQL does not hash when an aggregate sorts its input or removes duplicates from it (`numOrderedAggs`).
+    let ordered_aggregates = a.aggrefs.iter().any(|e| match &e.kind {
+        ExprKind::Aggref(a) => a.distinct || !a.order_by.is_empty(),
+        _ => false,
+    });
     if a.grouping_sets.is_some() {
-        vars.push(grouping_mask());
+        // A set with a key that cannot be sorted needs a hash table (PG `consider_groupingsets_paths`).
+        if ordered_aggregates {
+            for set in a.grouping_sets.iter().flatten() {
+                if set.iter().filter_map(|&i| a.group_exprs.get(i)).any(|g| compare::is_hash_only(env, g.ty).unwrap_or(false)) {
+                    return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "could not implement GROUP BY")
+                        .with_detail("Some of the datatypes only support hashing, while others only support sorting."));
+                }
+            }
+        }
+        return grouping_set_paths(st, lp, a, goal, shaped_record, ordered_aggregates);
     }
-    let mut having = Vec::with_capacity(a.having.len());
-    for h in &a.having {
-        having.push(subplan::process_sublinks_over(st, &vars, h.clone())?);
-    }
-    let having = crate::qual_order::filter(st, having);
-    let equal = Equal::in_rows_of(&a.input);
+
     // One of several keys that are always equal tells the groups apart.
-    let keys = group_sort_keys(&equal.distinct(&a.group_exprs), &wanted.keys);
-    if n > 0 && a.grouping_sets.is_none() {
-        let grouping = Grouping {
-            attnums: columns_of(&a.group_exprs),
-            transitions: transitions(st, a),
-            aggregates: !a.aggrefs.is_empty(),
-            hashes: !a.group_exprs.iter().any(|g| matches!(g.ty.oid, oids::BIT | oids::VARBIT)),
-            hash_disabled: !st.ctx.options.enable_hashagg,
-            order: equal.needed(&wanted.keys),
-            // Conditions on the groups leave an unknown part of them.
-            share: if having.is_none() { wanted.share() } else { Share::default() },
-        };
-        st.wanted = Some(Wanted { keys: keys.clone(), then: Then::Group(grouping), loops: None, pick: None });
+    let equal = Equal::in_rows_of(&a.input);
+    let dependent = useless::dependent_keys(st, a);
+    let deciding: Vec<BoundExpr> =
+        a.group_exprs.iter().enumerate().filter(|(i, _)| !dependent.contains(i)).map(|(_, e)| e.clone()).collect();
+    let distinct = equal.distinct(&deciding);
+    let keys = group_sort_keys(&distinct, &goal.order_by);
+    // PostgreSQL drops the keys that are always equal to others from the grouping itself.
+    let dependent: Vec<usize> = if distinct.is_empty() {
+        dependent
+    } else {
+        (0..a.group_exprs.len())
+            .filter(|&i| !distinct.contains(&&a.group_exprs[i]) || a.group_exprs[..i].contains(&a.group_exprs[i]))
+            .collect()
+    };
+    let extra = presorted::extra_keys(st, a, &keys);
+    let wanted = if only_hashed { Vec::new() } else { keys.iter().chain(&extra).cloned().collect() };
+    let input = crate::upper::paths(st, &a.input, goal.ordered(wanted, true))?;
+    let input_rows = input.cheapest()?.rows.max(1.0);
+    let expected_groups = vec![join_size::groups(st, &a.input, &deciding, input_rows)?.0];
+    let groups = expected_groups.iter().sum::<f64>();
+    let mut rows = groups;
+    let mut test = 0.0;
+    for h in &a.having {
+        rows = clamp_rows(rows * cost::selectivity(h)?);
+        test += crate::qual_order::per_row(st.ctx.env, &st.subplans, h);
     }
-    let child = plan_logical(st, &a.input)?;
-    if let Some(node) = crate::minmax::by_index(st, a, &child, transitions(st, a), having.as_ref())? {
+    let work = transitions(st, a);
+    let width = f64::from(cost::output_width(&lp.out));
+    let parts = Rc::new(Parts {
+        level: a.input.level,
+        group_exprs: a.group_exprs.clone(),
+        grouping_sets: a.grouping_sets.clone(),
+        aggrefs: a.aggrefs.clone(),
+        having: a.having.clone(),
+        expected_groups,
+        rollups: Vec::new(),
+        dependent,
+        key_order: Vec::new(),
+    });
+    // The conditions on the groups are evaluated for each.
+    let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
+    let grouped = |st: &PlannerState, below: &Path, strategy: AggStrategy, cost: Cost, order: Vec<SortKeySpec>| {
+        // The keys in the sequence in which they are sorted by or, for a hash table, wanted.
+        let sequence = if order.is_empty() { &keys } else { &order };
+        let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
+        for key in sequence {
+            if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g)) {
+                if !key_order.contains(&i) {
+                    key_order.push(i);
+                }
+            }
+        }
+        let left: Vec<usize> = (0..parts.group_exprs.len()).filter(|i| !key_order.contains(i)).collect();
+        key_order.extend(left);
+        let parts = Rc::new(Parts { key_order, ..(*parts).clone() });
+        let input = below.clone();
+        let path = Path::new(st, tested(cost), rows, width, move |st| parts.node(st, strategy, |st| input.build(st)));
+        Path { order, disabled: below.disabled, ..path }
+    };
+    let mut out = input.next();
+    if !only_hashed {
+        for path in &input.paths {
+            for keys in sequences(st, &input.equal, path, &keys, &goal.order_by) {
+                let full: Vec<SortKeySpec> = keys.iter().chain(&extra).cloned().collect();
+                let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, &full, None)? else { continue };
+                let cost = sorted.cost.grouped(input_rows, groups, keys.len(), work, !a.aggrefs.is_empty());
+                out.add(grouped(st, &sorted, AggStrategy::Sorted, cost, full));
+            }
+        }
+    }
+    if hashable && !ordered_aggregates || only_hashed {
+        let path = input.cheapest()?;
+        let cost = path.cost.hashed(input_rows, groups, keys.len(), work).spilled(input_rows, path.width, groups, a.aggrefs.len(), st.ctx.options.hash_mem);
+        let mut hashed = grouped(st, path, AggStrategy::Hashed, cost, Vec::new());
+        hashed.disabled += u32::from(!st.ctx.options.enable_hashagg);
+        out.add(hashed);
+    }
+    Ok(out)
+}
+
+fn grouping_set_paths(
+    st: &mut PlannerState,
+    lp: &LogicalPlan,
+    a: &LogicalAggregate,
+    goal: Goal,
+    shaped_record: bool,
+    ordered_aggregates: bool,
+) -> Result<Rel> {
+    let env: &dyn TypeEnv = st.ctx.env;
+    let mut keys = rollup::Keys { hash_only: Vec::new(), hashable: Vec::new() };
+    for g in &a.group_exprs {
+        keys.hash_only.push(shaped_record || compare::is_hash_only(env, g.ty)?);
+        keys.hashable.push(compare::is_hashable(env, g.ty)? && !matches!(g.ty.oid, oids::BIT | oids::VARBIT));
+    }
+    let mut test = 0.0;
+    let mut kept = 1.0;
+    for h in &a.having {
+        kept *= cost::selectivity(h)?;
+        test += crate::qual_order::per_row(st.ctx.env, &st.subplans, h);
+    }
+    let parts = Parts {
+        level: a.input.level,
+        group_exprs: a.group_exprs.clone(),
+        grouping_sets: a.grouping_sets.clone(),
+        aggrefs: a.aggrefs.clone(),
+        having: a.having.clone(),
+        expected_groups: Vec::new(),
+        rollups: Vec::new(),
+        dependent: Vec::new(),
+        key_order: Vec::new(),
+    };
+    let work = transitions(st, a);
+    let width = f64::from(cost::output_width(&lp.out));
+    rollup::Planning { a, parts, keys, set_groups: Vec::new(), input_rows: 1.0, work, width, test, kept, ordered_aggregates }.paths(st, goal)
+}
+
+/// The sequences of the group keys worth a try over `path` (PG `get_useful_group_keys_orderings`): that of the query, the one
+/// in which the rows come, and the one in which the groups are wanted.
+fn sequences(st: &PlannerState, equal: &Equal, path: &Path, keys: &[SortKeySpec], order_by: &[SortKeySpec]) -> Vec<Vec<SortKeySpec>> {
+    let mut out = vec![keys.to_vec()];
+    if !st.ctx.options.enable_group_by_reordering {
+        return out;
+    }
+    let incremental = st.ctx.options.enable_incremental_sort;
+    for (have, all) in [(path.order.as_slice(), keys.len()), (order_by, order_by.len())] {
+        if let Some((other, matched)) = crate::upper::resequenced(equal, have, keys) {
+            if (incremental || matched == all) && !out.contains(&other) {
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// What an aggregation computes from its input.
+#[derive(Clone)]
+struct Parts {
+    /// Of the input.
+    level: u32,
+    group_exprs: Vec<BoundExpr>,
+    grouping_sets: Option<Vec<Vec<usize>>>,
+    aggrefs: Vec<BoundExpr>,
+    having: Vec<BoundExpr>,
+    expected_groups: Vec<f64>,
+    rollups: Vec<Rollup>,
+    dependent: Vec<usize>,
+    key_order: Vec<usize>,
+}
+
+impl Parts {
+    /// The columns of the result, before a mask of the grouping set.
+    fn vars(&self) -> Vec<BoundExpr> {
+        self.group_exprs.iter().chain(&self.aggrefs).cloned().collect()
+    }
+
+    fn having(&self, st: &mut PlannerState) -> Result<Option<BoundExpr>> {
+        let mut vars = self.vars();
+        if self.grouping_sets.is_some() {
+            vars.push(grouping_mask());
+        }
+        let mut having = Vec::with_capacity(self.having.len());
+        for h in &self.having {
+            having.push(subplan::process_sublinks_over(st, &vars, h.clone())?);
+        }
+        Ok(crate::qual_order::filter(st, having))
+    }
+
+    fn node(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
+        let having = self.having(st)?;
+        let child = input(st)?;
+        let node = self.over(st, strategy, child, having)?;
+        crate::partition_agg::by_partition(st, self.level, node)
+    }
+
+    fn over(&self, st: &mut PlannerState, strategy: AggStrategy, child: PlanNode, having: Option<BoundExpr>) -> Result<PlanNode> {
+        let input = subplan::compute_keys(st, child, self.group_exprs.iter())?;
+        let mut aggs: Vec<AggCall> = Vec::with_capacity(self.aggrefs.len());
+        for call in &self.aggrefs {
+            aggs.push(agg_call(&subplan::process_parts_over(st, &input.vars, call.clone())?)?);
+        }
+        let level = st.cur_level;
+        let out = output_cols(st, level, &self.group_exprs, &self.aggrefs, self.grouping_sets.is_some());
+        let mut vars = self.vars();
+        // The mask of the grouping set is found by its position. It needs a term all the same, or those of the nodes that
+        // add slots to these rows would name the wrong ones.
+        if let Some(mask) = out.get(vars.len()) {
+            vars.push(BoundExpr::column(0, 0, crate::index::unread_attnum(1), mask.ty));
+        }
+        let est = input.est;
+        let kind = NodeKind::Aggregate(Box::new(AggregateNode {
+            split: Default::default(),
+            strategy,
+            input,
+            group_keys: self.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
+            aggs,
+            grouping_sets: self.grouping_sets.clone(),
+            expected_groups: self.expected_groups.clone(),
+            rollups: {
+                let mut rollups = self.rollups.clone();
+                for key in rollups.iter_mut().flat_map(|r| &mut r.keys) {
+                    key.expr = key_expr(st, &key.expr).clone();
+                }
+                rollups
+            },
+            dependent: self.dependent.clone(),
+            key_order: self.key_order.clone(),
+            having,
+        }));
+        let mut node = st.new_node(kind, out);
+        node.vars = vars;
+        node.est = est;
+        Ok(node)
+    }
+}
+
+/// An aggregation without `GROUP BY`: one row, from all rows of the cheapest input or by one index search for each
+/// aggregate.
+fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Result<PlanNode> {
+    let parts = Parts {
+        level: a.input.level,
+        group_exprs: Vec::new(),
+        grouping_sets: a.grouping_sets.clone(),
+        aggrefs: a.aggrefs.clone(),
+        having: a.having.clone(),
+        expected_groups: vec![1.0; a.grouping_sets.as_ref().map_or(1, Vec::len)],
+        rollups: Vec::new(),
+        dependent: Vec::new(),
+        key_order: Vec::new(),
+    };
+    let having = parts.having(st)?;
+    let extra = presorted::extra_keys(st, a, &[]);
+    let child = if extra.is_empty() {
+        crate::planner::plan_goal(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?
+    } else {
+        sorted_input(st, a, Goal { fraction: 0.0, ..goal.ordered(extra.clone(), true) }, &extra)?
+    };
+    let work = transitions(st, a);
+    if let Some(node) = crate::minmax::by_index(st, a, &child, work, having.as_ref())? {
         return Ok(node);
     }
-    let child = subplan::compute_keys(st, child, a.group_exprs.iter())?;
-    let mut aggs: Vec<AggCall> = Vec::with_capacity(a.aggrefs.len());
-    for call in &a.aggrefs {
-        aggs.push(agg_call(&subplan::process_parts_over(st, &child.vars, call.clone())?)?);
-    }
-    let out = output_cols(st, level, &a.group_exprs, &a.aggrefs, a.grouping_sets.is_some());
-    // The mask of the grouping set is found by its position. It needs a term all the same, or those of the nodes that
-    // add slots to these rows would name the wrong ones.
-    if let Some(mask) = out.get(vars.len()) {
-        vars.push(BoundExpr::column(0, 0, crate::index::unread_attnum(1), mask.ty));
-    }
-
-    let (strategy, input, ordering): (AggStrategy, PlanNode, Vec<SortKeySpec>) = if n == 0 {
-        (AggStrategy::Plain, child, Vec::new())
-    } else {
-        let env: &dyn TypeEnv = st.ctx.env;
-        let mut hashable = true;
-        let mut hash_only = false;
-        for g in &a.group_exprs {
-            if compare::is_hash_only(env, g.ty)? {
-                hash_only = true;
-            } else if !compare::is_orderable(env, g.ty)? {
-                return Err(no_equality_error(env, g.ty));
-            }
-            hashable &= compare::is_hashable(env, g.ty)?;
-        }
-        // Streaming grouping delimits groups with the comparison operators, which ignore a record's
-        // declared column types; hashing keys such a record by them.
-        let shaped_record = a.group_exprs.iter().any(|g| g.ty.oid == oids::RECORD && has_key_shape(env, g.ty));
-        if a.grouping_sets.is_some() || shaped_record || hash_only {
-            // Grouping sets are always hashed (one pass per set over the hashed input).
-            (AggStrategy::Hashed, child, Vec::new())
-        } else if ordering_covers(&child.ordering, &keys) {
-            // Input already grouped: consecutive groups, no Sort node.
-            let ord: Vec<SortKeySpec> = child.ordering.iter().take(keys.len()).cloned().collect();
-            (AggStrategy::Sorted, child, ord)
-        } else if st.ctx.options.enable_hashagg && hashable && !sorts_to_group(st, &child, a)? {
-            (AggStrategy::Hashed, child, Vec::new())
-        } else {
-            let sorted = insert_sort(st, child, keys.clone())?;
-            (AggStrategy::Sorted, sorted, keys)
-        }
-    };
-
-    let input_rows = input.est.rows.max(1.0);
-    let expected_groups = match &a.grouping_sets {
-        None => vec![join_size::groups(st, &a.input, &a.group_exprs, input_rows)?.0],
-        Some(sets) => {
-            let mut groups = Vec::with_capacity(sets.len());
-            for set in sets {
-                let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| a.group_exprs.get(i).cloned()).collect();
-                groups.push(join_size::groups(st, &a.input, &exprs, input_rows)?.0);
-            }
-            groups
-        }
-    };
-    let mut rows = expected_groups.iter().sum::<f64>();
-    let below = Cost { startup: input.est.startup_cost, total: input.est.total_cost };
-    let work = transitions(st, a);
-    let cost = match strategy {
-        AggStrategy::Hashed => below.hashed(input_rows, rows, n, work),
-        AggStrategy::Sorted => below.grouped(input_rows, rows, n, work, !a.aggrefs.is_empty()),
-        // The one row comes after all input.
-        AggStrategy::Plain => below.hashed(input_rows, rows, 0, work),
-    };
+    let input = child.est;
+    // The one row comes after all input.
+    let cost = Cost { startup: input.startup_cost, total: input.total_cost }.hashed(input.rows.max(1.0), 1.0, 0, work);
+    let mut rows = parts.expected_groups.iter().sum::<f64>();
     if let Some(having) = &having {
         rows = clamp_rows(rows * cost::selectivity(having)?);
     }
-    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: input.est.width };
-
-    let kind = NodeKind::Aggregate(Box::new(AggregateNode {
-        strategy,
-        input,
-        group_keys: a.group_exprs.iter().map(|g| key_expr(st, g).clone()).collect(),
-        aggs,
-        grouping_sets: a.grouping_sets.clone(),
-        expected_groups,
-        having,
-    }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = ordering;
-    by_partition(st, a.input.level, node)
-}
-
-/// `enable_partitionwise_aggregate`: if every group has its rows in one partition, as the grouping keys include the
-/// partition key, each partition is aggregated by itself and the results are appended (PG
-/// `create_partitionwise_grouping_paths`, `PARTITIONWISE_AGGREGATE_FULL`).
-fn by_partition(st: &mut PlannerState, level: u32, mut node: PlanNode) -> Result<PlanNode> {
-    if !st.ctx.options.enable_partitionwise_aggregate || !splits(st, level, &node) {
-        return Ok(node);
-    }
-    let NodeKind::Aggregate(mut aggregate) = node.kind else { return Ok(node) };
-    let empty = || PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
-    let mut input = std::mem::replace(&mut aggregate.input, empty());
-    // A sort below the aggregate is done for each partition.
-    let sort = match input.kind {
-        NodeKind::Sort(mut s) => {
-            let below = std::mem::replace(&mut s.input, empty());
-            let shell = PlanNode { kind: NodeKind::Sort(s), ..input };
-            input = below;
-            Some(shell)
-        }
-        kind => {
-            input.kind = kind;
-            None
-        }
-    };
-    let NodeKind::Append(mut append) = input.kind else {
-        return Err(PgError::internal("a partitioned scan is not an Append"));
-    };
-    // This Append has the groups of the parts, not the rows of the table: the table itself takes no name in EXPLAIN.
-    append.rels.clear();
-    let share = 1.0 / append.children.len().max(1) as f64;
-    aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
-    let children = std::mem::take(&mut append.children);
-    let mut ests = Vec::with_capacity(children.len());
-    for child in children {
-        let mut one = aggregate.clone();
-        one.input = match &sort {
-            Some(shell) => {
-                let mut sorted = shell.clone();
-                sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
-                if let NodeKind::Sort(s) = &mut sorted.kind {
-                    s.input = child;
-                }
-                sorted
-            }
-            None => child,
-        };
-        let mut est = node.est;
-        est.rows = (est.rows * share).max(1.0);
-        est.startup_cost *= share;
-        est.total_cost *= share;
-        ests.push(est);
-        let mut part = st.new_node(NodeKind::Aggregate(one), node.out.clone());
-        part.vars = node.vars.clone();
-        part.ordering = node.ordering.clone();
-        part.est = est;
-        append.children.push(part);
-    }
-    let rows = ests.iter().map(|e| e.rows).sum();
-    node.est = cost::cost_node("append", rows, node.est.width, &ests)?;
-    node.kind = NodeKind::Append(append);
-    node.ordering = Vec::new();
+    let mut node = parts.over(st, AggStrategy::Plain, child, having)?;
+    node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: cost::output_width(&node.out) };
     Ok(node)
 }
 
-/// Whether the aggregate `node` reads a partitioned table, grouped by all of its partition key.
-fn splits(st: &PlannerState, level: u32, node: &PlanNode) -> bool {
-    let NodeKind::Aggregate(a) = &node.kind else { return false };
-    if a.grouping_sets.is_some() || a.group_keys.is_empty() {
-        return false;
+/// The cheapest way to the input of `a` in the order `keys`.
+fn sorted_input(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal, keys: &[SortKeySpec]) -> Result<PlanNode> {
+    let input = crate::upper::paths(st, &a.input, goal)?;
+    let mut out = input.next();
+    for path in &input.paths {
+        if let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, keys, None)? {
+            out.add(sorted);
+        }
     }
-    let input = match &a.input.kind {
-        NodeKind::Sort(s) => &s.input,
-        _ => &a.input,
-    };
-    let NodeKind::Append(append) = &input.kind else { return false };
-    // The tables of the scan, or of the join that is done partition by partition.
-    let by_key = |rt: &u32| {
-        let grouped = |attnum: &i16| {
-            a.group_keys
-                .iter()
-                .any(|g| matches!(&g.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == *rt && c.attnum == *attnum))
-        };
-        st.partitioned_scans.get(&(level, *rt)).is_some_and(|key| key.iter().all(grouped))
-    };
-    // A sub-query belongs to one node of the plan.
-    let sub_queries = a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(|e| {
-        e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)))
-    });
-    append.rels.iter().any(by_key) && !sub_queries
+    out.cheapest()?.build(st)
 }
 
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
-
-/// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
-/// have costs that follow PG's; any other input is hashed.
-fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> Result<bool> {
-    let table = match &child.kind {
-        NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
-        NodeKind::IndexScan(s) => s.table.oid,
-        NodeKind::BitmapHeapScan(s) => s.table.oid,
-        _ => return Ok(false),
-    };
-    let Some(rel) = RelEstimate::of(st, table)? else { return Ok(false) };
-    let input = Cost { startup: child.est.startup_cost, total: child.est.total_cost };
-    let rows = child.est.rows;
-    let groups = rel.groups(&columns_of(&a.group_exprs), rows);
-    let size = SortSize { rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
-    Ok(scan_cost::sorts_to_group(input, size, groups, a.group_exprs.len(), transitions(st, a)))
-}
 
 /// Operators the aggregates evaluate per row.
 fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
@@ -618,10 +775,7 @@ fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
 /// Can this HAVING conjunct be evaluated on the input rows? It must contain no aggregate of this
 /// level, no window function, grouping call, sub-link or volatile call, and every local column must be
 /// a plain grouping column. Only plain GROUP BY (no grouping sets, at least one key) qualifies.
-fn can_push_below(c: &BoundExpr, group_exprs: &[BoundExpr], plain_group: bool) -> bool {
-    if group_exprs.is_empty() || !plain_group {
-        return false;
-    }
+fn can_push_below(c: &BoundExpr, group_exprs: &[BoundExpr], sets: Option<&[Vec<usize>]>) -> bool {
     let barrier = c.any(&mut |e: &BoundExpr| match &e.kind {
         ExprKind::Aggref(a) => a.levels_up == 0,
         ExprKind::WindowFunc(_) | ExprKind::Grouping(_) | ExprKind::SubLink(_) | ExprKind::SubPlan(_) => true,
@@ -632,7 +786,10 @@ fn can_push_below(c: &BoundExpr, group_exprs: &[BoundExpr], plain_group: bool) -
     }
     let mut cols: Vec<ColumnRef> = Vec::new();
     c.collect_columns(0, &mut cols);
-    cols.iter().all(|col| group_exprs.iter().any(|g| is_same_column(g, col)))
+    // A column that a grouping set leaves out is NULL in its groups.
+    cols.iter().all(|col| {
+        group_exprs.iter().enumerate().any(|(i, g)| is_same_column(g, col) && sets.into_iter().flatten().all(|s| s.contains(&i)))
+    })
 }
 
 fn is_same_column(g: &BoundExpr, col: &ColumnRef) -> bool {
@@ -727,32 +884,14 @@ fn group_sort_keys(groups: &[&BoundExpr], order: &[SortKeySpec]) -> Vec<SortKeyS
         order.iter().take_while(|k| k.using_op.is_none() && groups.contains(&&k.expr)).cloned().collect();
     for &g in groups {
         if !keys.iter().any(|k| k.expr == *g) {
-            keys.push(SortKeySpec { expr: g.clone(), descending: false, nulls_first: false, collation: 0, using_op: None });
+            // A grouping expression that `ORDER BY` names anywhere takes its direction (PG `addTargetToGroupList`).
+            let asked = order.iter().find(|k| k.using_op.is_none() && k.expr == *g);
+            keys.push(asked.cloned().unwrap_or_else(|| {
+                SortKeySpec { expr: g.clone(), descending: false, nulls_first: false, collation: 0, using_op: None }
+            }));
         }
     }
     keys
-}
-
-/// True when the first `keys.len()` ordering keys are exactly the expressions of `keys` (in any
-/// order, each once): the input then delivers every group as one consecutive run.
-fn ordering_covers(ordering: &[SortKeySpec], keys: &[SortKeySpec]) -> bool {
-    let Some(first) = ordering.get(..keys.len()) else { return false };
-    keys.iter().all(|k| first.iter().any(|h| h.orders(&k.expr)))
-}
-
-/// Put a `Sort` node on top of `child` (its vars and output are unchanged).
-fn insert_sort(st: &PlannerState, child: PlanNode, keys: Vec<SortKeySpec>) -> Result<PlanNode> {
-    let out = child.out.clone();
-    let vars = child.vars.clone();
-    let size = SortSize { rows: child.est.rows, width: f64::from(child.est.width), kept: None, memory: st.ctx.options.work_mem };
-    let cost = Cost { startup: child.est.startup_cost, total: child.est.total_cost }.sorted(size);
-    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
-    let kind = NodeKind::Sort(Box::new(SortNode { input: child, keys: keys.clone(), limit: None }));
-    let mut node = st.new_node(kind, out);
-    node.vars = vars;
-    node.est = est;
-    node.ordering = keys;
-    Ok(node)
 }
 
 /// PG error for a grouping key whose type has no equality/ordering support.
@@ -787,7 +926,7 @@ mod tests {
                 name: name.to_string(),
                 args,
                 direct_args: Vec::new(),
-                kind: AggKind::Normal,
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
                 distinct: false,
                 filter: None,
                 order_by: Vec::new(),
@@ -1014,11 +1153,7 @@ mod tests {
         st.enter_level(names());
         let sel = select(vec![agg("count", Vec::new(), true)], Vec::new(), None);
         let logical = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
-        let agg_logical = match &logical.node {
-            LogicalNode::Aggregate(a) => a.as_ref().clone(),
-            other => panic!("expected aggregate node, got {other:?}"),
-        };
-        let node = plan_aggregate(&mut st, &agg_logical)?;
+        let node = crate::planner::plan_logical(&mut st, &logical)?;
         match &node.kind {
             NodeKind::Aggregate(a) => {
                 assert_eq!(a.strategy, AggStrategy::Plain);
@@ -1046,11 +1181,7 @@ mod tests {
         st.enter_level(names());
         let sel = select(vec![col(2), agg("sum", vec![col(3)], false)], vec![0], None);
         let logical = build_aggregate(&mut st, input_plan(), &sel, Vec::new())?;
-        let agg_logical = match &logical.node {
-            LogicalNode::Aggregate(a) => a.as_ref().clone(),
-            other => panic!("expected aggregate node, got {other:?}"),
-        };
-        let node = plan_aggregate(&mut st, &agg_logical)?;
+        let node = crate::planner::plan_logical(&mut st, &logical)?;
         match &node.kind {
             NodeKind::Aggregate(a) => assert_eq!(a.strategy, AggStrategy::Hashed),
             other => panic!("expected Aggregate node, got {other:?}"),

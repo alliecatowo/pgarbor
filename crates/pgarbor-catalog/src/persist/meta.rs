@@ -65,11 +65,16 @@ pub struct CatalogVersion {
     /// The same pair for the shared catalogs (`cat:shared_version`), which every database sees.
     pub shared_counter: u64,
     pub shared_stamp: u64,
+    /// With uncommitted catalog changes, the committed `stamp` they lie over, else 0. Two transactions'
+    /// changes and the two together are then never the same version, so a cache holds no mix.
+    pub over: u64,
+    /// The same for `shared_stamp`.
+    pub shared_over: u64,
 }
 
 impl CatalogVersion {
     pub const ZERO: CatalogVersion =
-        CatalogVersion { counter: 0, stamp: 0, shared_counter: 0, shared_stamp: 0 };
+        CatalogVersion { counter: 0, stamp: 0, shared_counter: 0, shared_stamp: 0, over: 0, shared_over: 0 };
 
     /// 16-byte stored form.
     pub fn encode(&self) -> [u8; 16] {
@@ -95,16 +100,18 @@ impl CatalogVersion {
 /// Read the catalog version (absent → `CatalogVersion::ZERO`). Cheap: one point read. The engine
 /// calls this at every statement start to decide whether its cached snapshot is stale.
 pub fn read_version(kv: &dyn KvRead) -> Result<CatalogVersion> {
-    let local = read_version_at(kv, &keys::version_key())?;
-    let shared = read_version_at(kv, &keys::shared_version_key())?;
-    Ok(CatalogVersion { shared_counter: shared.counter, shared_stamp: shared.stamp, ..local })
+    let (local, over) = read_version_at(kv, &keys::version_key())?;
+    let (shared, shared_over) = read_version_at(kv, &keys::shared_version_key())?;
+    Ok(CatalogVersion { shared_counter: shared.counter, shared_stamp: shared.stamp, over, shared_over, ..local })
 }
 
-fn read_version_at(kv: &dyn KvRead, key: &[u8]) -> Result<CatalogVersion> {
-    match kv.get(key)? {
-        Some(b) => CatalogVersion::decode(&b),
-        None => Ok(CatalogVersion::ZERO),
-    }
+/// The version under `key`, and the committed stamp below it if it is not committed itself.
+fn read_version_at(kv: &dyn KvRead, key: &[u8]) -> Result<(CatalogVersion, u64)> {
+    let decode = |b: Option<Vec<u8>>| b.map_or(Ok(CatalogVersion::ZERO), |b| CatalogVersion::decode(&b));
+    let seen = decode(kv.get(key)?)?;
+    // Every statement reads this: a second descent of the tree only where the two can differ.
+    let committed = if kv.has_uncommitted(key) { decode(kv.committed_get(key)?)? } else { seen };
+    Ok((seen, if committed == seen { 0 } else { committed.stamp }))
 }
 
 /// Write `counter + 1` with the given stamp and return the new version.
@@ -112,12 +119,12 @@ pub fn bump_version(kv: &mut dyn KvWrite, stamp: u64) -> Result<CatalogVersion> 
     let cur = read_version(kv)?;
     let next = CatalogVersion { counter: cur.counter.wrapping_add(1), stamp, ..cur };
     kv.put(&keys::version_key(), &next.encode())?;
-    Ok(next)
+    read_version(kv)
 }
 
 /// Record that a shared catalog row changed; sessions of every database reload.
 pub fn bump_shared_version(kv: &mut dyn KvWrite, stamp: u64) -> Result<()> {
-    let cur = read_version_at(kv, &keys::shared_version_key())?;
+    let (cur, _) = read_version_at(kv, &keys::shared_version_key())?;
     let next = CatalogVersion { counter: cur.counter.wrapping_add(1), stamp, ..CatalogVersion::ZERO };
     kv.put(&keys::shared_version_key(), &next.encode())?;
     Ok(())
@@ -138,6 +145,11 @@ pub trait OidSource {
         Ok(())
     }
     fn next_oid(&mut self) -> Result<Oid>;
+    /// A new attribute version above `above` (PG `GetNextAttributeVersion`). A store kept in memory has no
+    /// values from before.
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        Ok(above + 1)
+    }
 }
 
 /// What `CatalogTxn::begin` needs: catalog writes plus OID allocation in one object (module docs).
@@ -188,6 +200,9 @@ impl OidSource for WithOids<'_> {
     }
     fn next_oid(&mut self) -> Result<Oid> {
         self.oids.next_oid()
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.oids.next_attribute_version(above)
     }
 }
 
@@ -350,6 +365,8 @@ pub fn bootstrap(kv: &mut dyn KvWrite) -> Result<bool> {
             superuser_config: Vec::new(),
             icu_rules: db.icu_rules.map(str::to_string),
             coll_version: db.coll_version.map(str::to_string),
+            frozen_xid: 0,
+            catalog_frozen_xid: 0,
             tablespace: db.tablespace,
         }),
     )?;

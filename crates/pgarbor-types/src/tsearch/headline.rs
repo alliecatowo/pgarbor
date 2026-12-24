@@ -154,6 +154,10 @@ fn document<'a>(
     let mut out: Vec<Word> = Vec::new();
     let mut position = 0i32;
     let analyzer = analyzer(ctx, config)?;
+    if !config.headline {
+        let message = "text search parser does not support headline creation";
+        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).into());
+    }
     let (mut mapped, mut places) = (Vec::new(), Vec::new());
     for token in p::parse(text) {
         if oversized(ctx, token.text) {

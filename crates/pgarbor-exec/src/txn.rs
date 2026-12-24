@@ -17,14 +17,20 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_common::rowver::PageRoom;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
+use std::cell::Cell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pgarbor_catalog::model::stats::RowsWritten;
+use pgarbor_catalog::model::{CatalogObject, ObjKind};
+use pgarbor_catalog::persist::codec::decode_object;
+use pgarbor_catalog::persist::keys::CatalogKey;
 use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
 use pgarbor_core::txn::{OuterSnapshot, TxnSnapshot};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
@@ -55,6 +61,12 @@ pub enum LatestRead {
 /// `&mut dyn ExecTxn` can be passed wherever `&mut dyn KvWrite` is expected (catalog code).
 // CONTRACT
 pub trait ExecTxn: KvWrite {
+    /// The transaction, if other threads can read through it: what parallel workers need. `None` runs a parallel
+    /// plan in the leader alone.
+    fn parallel_reader(&self) -> Option<&pgarbor_core::txn::Txn> {
+        None
+    }
+
     // ---- identity / state --------------------------------------------------------------------
     /// In-process transaction id (diagnostics, `txid_current()`, catalog stamps).
     fn txn_id(&self) -> u64;
@@ -70,9 +82,21 @@ pub trait ExecTxn: KvWrite {
     fn was_rolled_back(&self, _id: u64) -> bool {
         false
     }
+    /// Whether another transaction, a prepared one too, is running under the id `id`.
+    fn is_running_xid(&self, _id: u64) -> bool {
+        false
+    }
     /// `(xmin, xmax, running ids)` of the current snapshot (`pg_current_snapshot`).
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         (self.txn_id(), self.txn_id(), Vec::new())
+    }
+    /// See `Txn::recent_xmin`.
+    fn recent_xmin(&self) -> u64 {
+        self.xid_snapshot().0
+    }
+    /// The oldest transaction id of the database file.
+    fn oldest_xid(&self) -> u64 {
+        pgarbor_common::xid_horizon::FIRST_NORMAL_XID
     }
     /// The next id the engine would allocate: every id below it is assigned to some transaction.
     fn next_txn_id(&self) -> u64 {
@@ -86,6 +110,10 @@ pub trait ExecTxn: KvWrite {
     /// Rows with long values were written: builds that do not know their header must refuse the file.
     /// Nothing to do for a view that is not backed by a database file.
     fn note_long_values(&mut self) {}
+    /// A built-in operator family got a stored copy: builds that do not know such copies must refuse the file.
+    fn note_builtin_family_members(&mut self) {}
+    /// Composite values with a version were written: builds that do not know them must refuse the file.
+    fn note_composite_versions(&mut self) {}
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -126,9 +154,14 @@ pub trait ExecTxn: KvWrite {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// Row ids and slots (`ctid`) of `n` new rows (amendment pgarbor-common-row-versions). The defaults
     /// of the version methods describe a view without other transactions.
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
-        let rowids = self.alloc_rowids(relid, n)?;
-        Ok(NewRows { slots: rowids.clone(), reused: Vec::new(), rowids })
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<NewRows> {
+        let rowids = self.alloc_rowids(relid, sizes.len() as u64)?;
+        Ok(NewRows { rows: rowids.map(|r| (r, r, false)).collect() })
+    }
+    /// Slots in the table's new storage for the versions of `sizes` bytes that are rewritten into it
+    /// (core `Txn::alloc_placed_slots`).
+    fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], _reserve: u32) -> Result<Vec<u64>> {
+        Ok(self.alloc_slots(relid, sizes.len() as u64)?.collect())
     }
     /// What was written to `relid` so far (core `Txn::rows_written`); `None` if nobody counts.
     fn rows_written(&self, _relid: RelId) -> Result<Option<RowsWritten>> {
@@ -142,15 +175,21 @@ pub trait ExecTxn: KvWrite {
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>>;
     /// The slot of the new version of one existing row, whose old version is on the page with the slots
     /// `page` (core `Txn::alloc_slot_near`).
-    fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>) -> Result<u64> {
+    fn alloc_slot_near(&mut self, relid: RelId, _page: Range<u64>, _size: u32, _reserve: u32) -> Result<u64> {
         Ok(self.alloc_slots(relid, 1)?.start)
     }
+    /// Keep the pages of these slots from being pruned until the mark returned here is given to
+    /// `unpin_pages` (core `Txn::pin_pages`).
+    fn pin_pages(&mut self, _relid: RelId, _slots: [Option<u64>; 2]) -> usize {
+        0
+    }
+    fn unpin_pages(&mut self, _mark: usize) {}
     /// VACUUM is going to look for slots without a version (core `Txn::begin_free_slots`).
     fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         Ok(None)
     }
     /// It found these, given as ranges (core `Txn::free_slots`).
-    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>]) {}
+    fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
     /// The table is about to be written again from empty: its slots start at 1.
     fn new_storage(&mut self, _relid: RelId) {}
     /// Id of the current (sub)transaction, which stamps the rows it writes.
@@ -327,6 +366,9 @@ pub trait ExecTxn: KvWrite {
     fn dead_entries_marked_before(&self, _index: Oid) -> u64 {
         0
     }
+    /// See `Txn::pending_list`.
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList));
+
     /// See `Txn::mark_dead_entries`.
     fn mark_dead_entries(&self, _index: Oid, _xid: u64) -> bool {
         false
@@ -395,6 +437,29 @@ pub trait ExecTxn: KvWrite {
     fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
         false
     }
+    /// Begin a speculative insertion: what is written until [`ExecTxn::speculative_end`] can be taken
+    /// back. A single-session implementation never has to.
+    fn speculative_begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Confirm the speculative insertion (`keep`), or take back its writes and key locks.
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        if keep {
+            Ok(())
+        } else {
+            Err(PgError::internal("this transaction cannot take back a speculative insertion"))
+        }
+    }
+    /// Show the encoded row behind the unique key `key` of the speculative insertion.
+    fn speculative_row(&mut self, _key: &[u8], _rowid: u64, _row: Vec<u8>) {}
+    /// Wait out another transaction's speculative insertion of `key`. False when there is none.
+    fn wait_for_speculative(&mut self, _key: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+    /// The rows other unfinished transactions have shown behind `key`, as `(rowid, encoded row)`.
+    fn rows_behind_key(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -425,6 +490,27 @@ pub trait ExecTxn: KvWrite {
     /// snapshot, fails with [`crate::error::catalog_retry`] (the session re-snapshots and re-binds
     /// under READ COMMITTED; under REPEATABLE READ / SERIALIZABLE that is the final 40001).
     fn lock_ddl(&mut self) -> Result<()>;
+    /// [`ExecTxn::lock_ddl`] for a change that can also be left to a later run: it neither waits nor asks
+    /// for a restart. False when another transaction holds the lock or has changed the catalog since the
+    /// statement's snapshot. `shared_catalogs` takes their lock as well.
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool>;
+    /// [`ExecTxn::lock_ddl`] for a change that is left out when another transaction holds the lock: false
+    /// then, without waiting. A catalog that has changed restarts the statement as `lock_ddl` does.
+    fn lock_ddl_if_free(&mut self) -> Result<bool> {
+        self.lock_ddl().map(|()| true)
+    }
+    /// Make the following [`ExecTxn::lock_ddl`] calls share the lock with other parallel DDL (or not).
+    /// Returns the previous setting.
+    fn set_parallel_ddl(&mut self, _on: bool) -> bool {
+        false
+    }
+    fn parallel_ddl(&self) -> bool {
+        false
+    }
+    /// Keep other transactions from creating a relation or type of this name until this one ends.
+    fn lock_object_name(&mut self, _namespace: Oid, _name: &str) -> Result<()> {
+        Ok(())
+    }
     /// Take the write lock of the shared catalogs (`pgarbor_catalog::shared_ddl_lock_key()`), which
     /// every database of the branch contends for. Same outcome as [`ExecTxn::lock_ddl`]. Taken after
     /// it, so the two locks are always acquired in one order.
@@ -438,6 +524,14 @@ pub trait ExecTxn: KvWrite {
     /// Check after locking the entire rewrite set and before any mutation: the snapshot has the latest
     /// rows of `tables`. A transaction snapshot that lacks some fails with 40001.
     fn ensure_rewrite_snapshot(&mut self, tables: &[RelId]) -> Result<()>;
+
+    /// Like [`ExecTxn::ensure_rewrite_snapshot`], for DDL that reads all rows of `tables`, which are
+    /// locked: PostgreSQL reads them with the latest snapshot whatever the transaction's is. When the
+    /// transaction snapshot has to stay and lacks some, the latest one takes its place until
+    /// [`ExecTxn::end_latest_read`] gets the returned one back.
+    fn begin_table_read(&mut self, _tables: &[RelId]) -> Result<Option<TxnSnapshot>> {
+        Ok(None)
+    }
 
     // Index builds beside writers (`concurrent_index`). The defaults are for adapters whose
     // transaction is the only one.
@@ -455,7 +549,21 @@ pub trait ExecTxn: KvWrite {
         Ok(None)
     }
     /// See `Txn::pop_statement_snapshot`.
-    fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) {}
+    fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) -> Result<()> {
+        Ok(())
+    }
+    /// See `Txn::output_left`.
+    fn output_left(&self) -> bool {
+        false
+    }
+    fn set_output_left(&mut self, _left: bool) -> bool {
+        false
+    }
+    /// See `Txn::set_named_before_restart`.
+    fn set_named_before_restart(&mut self, _named: Option<(String, u32)>) {}
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        None
+    }
     /// See `Txn::writes_so_far`.
     fn writes_so_far(&self) -> u64 {
         0
@@ -525,6 +633,8 @@ pub trait ExecTxn: KvWrite {
     /// Fresh OID for a catalog object (core `alloc::next_oid`, non-transactional). `seed` must be
     /// `pgarbor_catalog::persist::oid_seed`-like: smallest OID above every catalog OID.
     fn alloc_oid(&mut self, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid>;
+    /// A new attribute version above `above` (core `Engine::next_attribute_version`, non-transactional).
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64>;
     /// `nextval` (core `sequence::store::nextval`).
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64>;
     /// `setval(seq, value, is_called)`; returns `value`.
@@ -555,6 +665,11 @@ pub trait ExecTxn: KvWrite {
 
     // ---- internal subtransactions (amendment exec-10) ----------------------------------------
     /// Start an internal subtransaction (PL/pgSQL exception block); legal in implicit transactions.
+    /// The cumulative statistics, `None` for a view that keeps none.
+    fn stats(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        None
+    }
+
     /// Returns the token for [`ExecTxn::subxact_release`] / [`ExecTxn::subxact_rollback`].
     fn subxact_begin(&mut self) -> Result<usize> {
         Err(PgError::unimplemented("EXE-06", "subtransactions in this transaction view"))
@@ -598,7 +713,7 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Ok(());
     }
     kv.txn_mut().lock_relation(relid, mode, WaitPolicy::Block)?;
-    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().snapshot_matches_head(None)? {
+    if kv.txn().isolation().uses_statement_snapshot() && !kv.txn().output_left() && !kv.txn().snapshot_matches_head(None)? {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
@@ -634,23 +749,24 @@ fn renew_snapshot(kv: &mut TxnKv<'_>) -> Result<bool> {
     }
     // With the lock on this database's catalog the statement may have written rows, which a restart
     // would not undo. Only the shared catalogs can have changed then.
-    if kv.txn().holds_key(&local) { Ok(false) } else { Err(crate::error::catalog_retry()) }
+    if kv.txn().catalog_written_this_statement() || kv.txn().output_left() { Ok(false) } else { Err(crate::error::catalog_retry()) }
 }
 
 /// Lock a catalog version key for the rest of the transaction; a version committed after this
-/// statement's snapshot makes the statement start again.
-fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8]) -> Result<()> {
-    match kv.txn_mut().lock_key(key, LockMode::ForUpdate, WaitPolicy::Block)? {
+/// statement's snapshot makes the statement start again, unless it has already written catalog rows. Parallel DDL shares the lock, everything else takes it alone.
+fn lock_catalog_version(kv: &mut TxnKv<'_>, key: &[u8], mode: LockMode) -> Result<()> {
+    let written = kv.txn().catalog_written_this_statement();
+    match kv.txn_mut().lock_key(key, mode, WaitPolicy::Block)? {
         LockOutcome::Unchanged => Ok(()),
+        LockOutcome::Changed(_) if written => Ok(()),
         LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
         LockOutcome::NotAvailable => Err(PgError::internal("DDL lock reported NotAvailable under Block policy")),
     }
 }
 
-impl ExecTxn for TxnKv<'_> {
-    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
-        TxnKv::put_no_key_update(self, key, value)
-    }
+/// The methods that only read, shared by the transaction and by the readers of its parallel workers.
+macro_rules! read_methods {
+    () => {
 
     fn txn_id(&self) -> u64 {
         self.txn().id().0
@@ -661,21 +777,24 @@ impl ExecTxn for TxnKv<'_> {
     fn was_rolled_back(&self, id: u64) -> bool {
         self.txn().was_rolled_back(id)
     }
-    fn request_xid(&mut self) -> u64 {
-        self.txn_mut().request_xid().0
+    fn is_running_xid(&self, id: u64) -> bool {
+        self.txn().is_running_xid(id)
     }
     fn xid_snapshot(&self) -> (u64, u64, Vec<u64>) {
         let s = self.txn().xid_snapshot();
         (s.xmin, s.xmax, s.running)
+    }
+    fn recent_xmin(&self) -> u64 {
+        self.txn().recent_xmin()
+    }
+    fn oldest_xid(&self) -> u64 {
+        self.txn().engine().oldest_xid()
     }
     fn next_txn_id(&self) -> u64 {
         self.txn().engine().peek_next_txn_id()
     }
     fn commit_position(&self) -> Option<u64> {
         Some(self.txn().engine().container().commit_position())
-    }
-    fn note_long_values(&mut self) {
-        self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
     }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()
@@ -685,6 +804,223 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn transaction_deferrable(&self) -> Option<bool> {
         Some(self.txn().is_deferrable())
+    }
+    fn check_writable(&self, command: &str) -> Result<()> {
+        self.txn().check_not_failed()?;
+        self.txn().check_writable(command)
+    }
+    fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
+        self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
+    }
+    fn rows_moved(&self, relid: RelId) -> Result<bool> {
+        self.txn().rows_moved(relid)
+    }
+    fn is_own_xid(&self, xid: u64) -> bool {
+        self.txn().is_own_xid(xid)
+    }
+    fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
+        self.txn().version_replaced(relid, v)
+    }
+
+    fn rekeyed_since_snapshot(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().rekeyed_since_snapshot(relid, rowid)
+    }
+
+    fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
+        self.txn().version_state(relid, v)
+    }
+    fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
+        self.inner().pin_view(view)
+    }
+    fn note_read(&self, key: &[u8]) -> Result<()> {
+        self.inner().note_read(key)
+    }
+    fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner().get_in(view, key)
+    }
+    fn view_scan_vec(
+        &self,
+        view: &ReadView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner().scan_in(view, lower, upper, limit)
+    }
+    fn scan_frozen(
+        &self,
+        at: &FrozenView,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner().scan_frozen(at, lower, upper)
+    }
+
+    fn is_private(&self, key: &[u8]) -> bool {
+        self.txn().is_private(key)
+    }
+
+    fn latest_scan_vec(
+        &self,
+        lower: std::ops::Bound<&[u8]>,
+        upper: std::ops::Bound<&[u8]>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.txn().scan_latest(lower, upper, limit)
+    }
+
+    fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().announced_by_others(key)
+    }
+
+    fn stats(&self) -> Option<&pgarbor_common::relstats::TxnStats> {
+        Some(self.txn().stats())
+    }
+
+    fn writer_id(&self) -> (u64, u32) {
+        (self.txn().id().0, self.txn().current_subxact().0)
+    }
+
+    fn holds_key(&self, key: &[u8]) -> bool {
+        self.txn().holds_key(key)
+    }
+
+    fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
+        self.txn().row_moved_away(relid, rowid)
+    }
+
+    fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
+        self.txn().ended_by_other(relid, v)
+    }
+
+    fn note_write(&self, key: &[u8]) -> Result<()> {
+        self.inner().note_write_attempt(key)
+    }
+
+    fn removable_before(&self, temporary: bool) -> u64 {
+        self.txn().removable_before(temporary)
+    }
+
+    fn dead_entries_marked_before(&self, index: Oid) -> u64 {
+        self.txn().dead_entries_marked_before(index)
+    }
+
+    fn pending_list(&mut self, index: Oid, change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {
+        self.txn().pending_list(index, change);
+    }
+
+    fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
+        self.txn().mark_dead_entries(index, xid)
+    }
+
+    fn note_search(&self, index: Oid, search: IndexItem) -> Result<IndexItems> {
+        self.txn().engine().ssi().on_search(self.txn(), index, search)
+    }
+
+    fn note_index_key(&self, index: Oid, key: IndexItem) -> Result<IndexItems> {
+        self.txn().engine().ssi().on_index_key(self.txn(), index, key)
+    }
+
+    fn conflict_with_writer(&self, writer: TxnId) -> Result<()> {
+        self.txn().engine().ssi().conflict_with_writer(self.txn(), writer)
+    }
+
+    fn conflict_with_reader(&self, reader: TxnId) -> Result<()> {
+        self.txn().engine().ssi().conflict_with_reader(self.txn(), reader)
+    }
+
+    fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner().get_untracked(key)
+    }
+
+    fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.inner().snapshot_get(key)
+    }
+
+    fn data_snapshot(&self) -> Option<TxnSnapshot> {
+        self.txn().snapshot().cloned()
+    }
+
+    fn writes_so_far(&self) -> u64 {
+        self.txn().writes_so_far()
+    }
+
+    fn changed_keys(&self, since: &TxnSnapshot, lower: &[u8], upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+        self.txn().changed_keys(since, lower, upper)
+    }
+
+    fn catalog_moved_on(&self) -> Result<bool> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        Ok(!self.txn().catalog_matches_head(&keys)?)
+    }
+
+    fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
+        self.txn().other_database_session_roles(oid)
+    }
+
+    fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
+        self.txn().require_unused_database(oid, name)
+    }
+
+    fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>> {
+        Ok(self.txn().committed_database(oid)?.map(|tree| Box::new(tree) as Box<dyn KvRead>))
+    }
+    fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
+        seqstore::currval(self.txn(), relid, name)
+    }
+    fn seq_lastval(&self) -> Result<(RelId, i64)> {
+        seqstore::lastval(self.txn())
+    }
+    fn seq_state(&self, relid: RelId) -> Result<SequenceState> {
+        seqstore::read_state(self.txn(), relid)
+    }
+    fn has_new_storage(&self, table: RelId) -> bool {
+        self.txn().has_new_storage(table)
+    }
+    };
+}
+
+impl ExecTxn for TxnKv<'_> {
+    read_methods!();
+
+    fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.txn_mut().set_named_before_restart(named)
+    }
+
+    fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.txn_mut().take_named_before_restart()
+    }
+
+    fn output_left(&self) -> bool {
+        self.txn().output_left()
+    }
+
+    fn set_output_left(&mut self, left: bool) -> bool {
+        self.txn_mut().set_output_left(left)
+    }
+
+    fn check_interrupts(&self) -> Result<()> {
+        self.txn().check_interrupts()
+    }
+
+    fn parallel_reader(&self) -> Option<&pgarbor_core::txn::Txn> {
+        Some(self.txn())
+    }
+
+    fn put_no_key_update(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
+        TxnKv::put_no_key_update(self, key, value)
+    }
+    fn request_xid(&mut self) -> u64 {
+        self.txn_mut().request_xid().0
+    }
+    fn note_long_values(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+    }
+    fn note_builtin_family_members(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_BUILTIN_FAMILY_MEMBERS);
+    }
+    fn note_composite_versions(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_COMPOSITE_VERSIONS);
     }
     fn end_and_restart(
         &mut self,
@@ -716,13 +1052,6 @@ impl ExecTxn for TxnKv<'_> {
         txn.begin_statement()?;
         set
     }
-    fn check_interrupts(&self) -> Result<()> {
-        self.txn().check_interrupts()
-    }
-    fn check_writable(&self, command: &str) -> Result<()> {
-        self.txn().check_not_failed()?;
-        self.txn().check_writable(command)
-    }
     fn set_temp_writes(&mut self, on: bool) -> bool {
         self.txn_mut().set_temp_writes(on)
     }
@@ -730,23 +1059,26 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_rowids(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         pgarbor_core::alloc::next_rowids(self.txn(), relid, n)
     }
-    fn alloc_rows(&mut self, relid: RelId, n: u64) -> Result<NewRows> {
-        self.txn_mut().alloc_rows(relid, n)
+    fn alloc_rows(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<NewRows> {
+        self.txn_mut().alloc_rows(relid, sizes, reserve)
     }
-    fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>) -> Result<u64> {
-        self.txn_mut().alloc_slot_near(relid, page)
+    fn alloc_placed_slots(&mut self, relid: RelId, sizes: &[u32], reserve: u32) -> Result<Vec<u64>> {
+        self.txn_mut().alloc_placed_slots(relid, sizes, reserve)
+    }
+    fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
+        self.txn_mut().alloc_slot_near(relid, page, size, reserve)
+    }
+    fn pin_pages(&mut self, relid: RelId, slots: [Option<u64>; 2]) -> usize {
+        self.txn_mut().pin_pages(relid, slots)
+    }
+    fn unpin_pages(&mut self, mark: usize) {
+        self.txn_mut().unpin_pages(mark);
     }
     fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         self.txn_mut().begin_free_slots(relid)
     }
-    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>]) {
-        self.txn_mut().free_slots(relid, runs);
-    }
-    fn rows_written(&self, relid: RelId) -> Result<Option<RowsWritten>> {
-        self.txn().rows_written(relid).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
-    }
-    fn rows_moved(&self, relid: RelId) -> Result<bool> {
-        self.txn().rows_moved(relid)
+    fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
+        self.txn_mut().free_slots(relid, runs, rooms);
     }
     fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         self.txn_mut().alloc_slots(relid, n)
@@ -756,9 +1088,6 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn write_xid(&mut self) -> u64 {
         self.txn_mut().write_xid()
-    }
-    fn is_own_xid(&self, xid: u64) -> bool {
-        self.txn().is_own_xid(xid)
     }
     fn next_command(&mut self) -> Result<u32> {
         self.txn_mut().next_command()
@@ -772,20 +1101,9 @@ impl ExecTxn for TxnKv<'_> {
     fn export_snapshot(&mut self) -> Result<String> {
         self.txn_mut().export_snapshot()
     }
-    fn version_replaced(&self, relid: RelId, v: &RowHeader) -> Option<Replaced> {
-        self.txn().version_replaced(relid, v)
-    }
 
     fn note_replaced(&mut self, relid: RelId, rowid: u64, old: &RowHeader) {
         self.txn_mut().note_replaced(relid, rowid, old);
-    }
-
-    fn rekeyed_since_snapshot(&self, relid: RelId, rowid: u64) -> bool {
-        self.txn().rekeyed_since_snapshot(relid, rowid)
-    }
-
-    fn version_state(&self, relid: RelId, v: &RowHeader) -> (u64, u32) {
-        self.txn().version_state(relid, v)
     }
     fn delete_fresh(&mut self, key: &[u8]) -> Result<()> {
         TxnKv::delete_fresh(self, key)
@@ -803,49 +1121,8 @@ impl ExecTxn for TxnKv<'_> {
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         TxnKv::open_pinned_view(self).map(Some)
     }
-    fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
-        TxnKv::pin_view(self, view)
-    }
-    fn note_read(&self, key: &[u8]) -> Result<()> {
-        TxnKv::note_read(self, key)
-    }
-    fn view_get(&self, view: &ReadView, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        TxnKv::get_in(self, view, key)
-    }
-    fn view_scan_vec(
-        &self,
-        view: &ReadView,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        TxnKv::scan_in(self, view, lower, upper, limit)
-    }
     fn freeze(&mut self) -> Result<Option<FrozenView>> {
         TxnKv::freeze(self).map(Some)
-    }
-    fn scan_frozen(
-        &self,
-        at: &FrozenView,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        TxnKv::scan_frozen(self, at, lower, upper)
-    }
-
-    fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
-        self.txn_mut().keep_frozen_contents(relation)
-    }
-    fn is_private(&self, key: &[u8]) -> bool {
-        self.txn().is_private(key)
-    }
-    fn latest_scan_vec(
-        &self,
-        lower: std::ops::Bound<&[u8]>,
-        upper: std::ops::Bound<&[u8]>,
-        limit: usize,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        self.txn().scan_latest(lower, upper, limit)
     }
 
     fn begin_latest_read(&mut self) -> Result<Option<TxnSnapshot>> {
@@ -859,18 +1136,6 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().announce(key, item, value)
     }
 
-    fn announced_by_others(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
-        self.txn().announced_by_others(key)
-    }
-
-    fn writer_id(&self) -> (u64, u32) {
-        (self.txn().id().0, self.txn().current_subxact().0)
-    }
-
-    fn holds_key(&self, key: &[u8]) -> bool {
-        self.txn().holds_key(key)
-    }
-
     fn release_key(&mut self, key: &[u8]) -> Result<()> {
         self.txn_mut().release_key(key)
     }
@@ -879,12 +1144,28 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().move_row_away(relid, rowid)
     }
 
-    fn row_moved_away(&self, relid: RelId, rowid: u64) -> bool {
-        self.txn().row_moved_away(relid, rowid)
-    }
-
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
         self.txn_mut().wait_for_key(key, policy)
+    }
+
+    fn speculative_begin(&mut self) -> Result<()> {
+        self.txn_mut().speculative_begin()
+    }
+
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        self.txn_mut().speculative_end(keep)
+    }
+
+    fn speculative_row(&mut self, key: &[u8], rowid: u64, row: Vec<u8>) {
+        self.txn_mut().speculative_row(key, rowid, row)
+    }
+
+    fn wait_for_speculative(&mut self, key: &[u8]) -> Result<bool> {
+        self.txn_mut().wait_for_speculative(key)
+    }
+
+    fn rows_behind_key(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().rows_behind_key(key)
     }
 
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
@@ -904,52 +1185,8 @@ impl ExecTxn for TxnKv<'_> {
         })
     }
 
-    fn ended_by_other(&self, relid: RelId, v: &RowHeader) -> bool {
-        self.txn().ended_by_other(relid, v)
-    }
-
-    fn note_write(&self, key: &[u8]) -> Result<()> {
-        TxnKv::note_write_attempt(self, key)
-    }
-
-    fn removable_before(&self, temporary: bool) -> u64 {
-        self.txn().removable_before(temporary)
-    }
-
-    fn dead_entries_marked_before(&self, index: Oid) -> u64 {
-        self.txn().dead_entries_marked_before(index)
-    }
-
-    fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
-        self.txn().mark_dead_entries(index, xid)
-    }
-
     fn set_untracked_reads(&mut self, on: bool) -> bool {
         self.txn_mut().set_untracked_reads(on)
-    }
-
-    fn note_search(&self, index: Oid, search: IndexItem) -> Result<IndexItems> {
-        self.txn().engine().ssi().on_search(self.txn(), index, search)
-    }
-
-    fn note_index_key(&self, index: Oid, key: IndexItem) -> Result<IndexItems> {
-        self.txn().engine().ssi().on_index_key(self.txn(), index, key)
-    }
-
-    fn conflict_with_writer(&self, writer: TxnId) -> Result<()> {
-        self.txn().engine().ssi().conflict_with_writer(self.txn(), writer)
-    }
-
-    fn conflict_with_reader(&self, reader: TxnId) -> Result<()> {
-        self.txn().engine().ssi().conflict_with_reader(self.txn(), reader)
-    }
-
-    fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        TxnKv::get_untracked(self, key)
-    }
-
-    fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        TxnKv::snapshot_get(self, key)
     }
 
     fn put_private(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -1009,7 +1246,9 @@ impl ExecTxn for TxnKv<'_> {
         } else {
             mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
         };
-        if stale_reader || stale_writer {
+        // The attempt is undone, so what it wrote, the catalog too, does not keep it from being run again.
+        // Only output that has left does.
+        if (stale_reader || stale_writer) && !self.txn().output_left() {
             return Err(crate::error::catalog_retry());
         }
         let utility = matches!(
@@ -1060,14 +1299,28 @@ impl ExecTxn for TxnKv<'_> {
         }
         for table in tables {
             if !self.txn().relation_matches_head(*table)? {
-                return Err(crate::error::catalog_retry());
+                // A restart would not undo what the statement has written to the catalog.
+                return Err(match self.txn().catalog_written_this_statement() {
+                    true => PgError::new(pgarbor_common::SqlState::SERIALIZATION_FAILURE, "could not serialize access due to concurrent update"),
+                    false => crate::error::catalog_retry(),
+                });
             }
         }
         Ok(())
     }
 
-    fn data_snapshot(&self) -> Option<TxnSnapshot> {
-        self.txn().snapshot().cloned()
+    fn begin_table_read(&mut self, tables: &[RelId]) -> Result<Option<TxnSnapshot>> {
+        if self.txn().may_renew_snapshot() && renew_snapshot(self)? {
+            return Ok(None);
+        }
+        let mut stale = false;
+        for table in tables {
+            if !self.txn().relation_matches_head(*table)? {
+                self.txn_mut().note_indexed_later(*table);
+                stale = true;
+            }
+        }
+        if stale { self.txn_mut().begin_latest_read() } else { Ok(None) }
     }
 
     fn refresh_snapshot(&mut self) -> Result<()> {
@@ -1078,12 +1331,9 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().push_statement_snapshot()
     }
 
-    fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
-        self.txn_mut().pop_statement_snapshot(outer);
-    }
-
-    fn writes_so_far(&self) -> u64 {
-        self.txn().writes_so_far()
+    fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) -> Result<()> {
+        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
+        self.txn_mut().pop_statement_snapshot(outer, &keys)
     }
 
     fn hide_snapshot(&mut self) {
@@ -1102,22 +1352,61 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().wait_for_older_snapshots(limit.commit_seq)
     }
 
-    fn changed_keys(&self, since: &TxnSnapshot, lower: &[u8], upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
-        self.txn().changed_keys(since, lower, upper)
-    }
-
     fn write_if_unchanged(&mut self, key: &[u8], value: Option<&[u8]>, unchanged: &[&[u8]]) -> Result<()> {
         self.txn_mut().write_if_unchanged(key, value, unchanged)
     }
 
-    fn catalog_moved_on(&self) -> Result<bool> {
-        let keys = [&pgarbor_catalog::ddl_lock_key()[..], &pgarbor_catalog::shared_ddl_lock_key()[..]];
-        Ok(!self.txn().catalog_matches_head(&keys)?)
+    fn set_parallel_ddl(&mut self, on: bool) -> bool {
+        self.txn_mut().set_parallel_ddl(on)
+    }
+
+    fn parallel_ddl(&self) -> bool {
+        self.txn().parallel_ddl()
+    }
+
+    fn lock_object_name(&mut self, namespace: Oid, name: &str) -> Result<()> {
+        self.txn().check_not_failed()?;
+        let mut key = b"cat:name:".to_vec();
+        key.extend_from_slice(&namespace.to_be_bytes());
+        key.extend_from_slice(name.as_bytes());
+        self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::Block)?;
+        Ok(())
     }
 
     fn lock_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
-        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key())
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        lock_catalog_version(self, &pgarbor_catalog::ddl_lock_key(), mode)
+    }
+
+    fn lock_ddl_if_free(&mut self) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        let written = self.txn().catalog_written_this_statement();
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        match self.txn_mut().lock_key(&pgarbor_catalog::ddl_lock_key(), mode, WaitPolicy::SkipLocked)? {
+            LockOutcome::Unchanged => Ok(true),
+            LockOutcome::Changed(_) if written => Ok(true),
+            LockOutcome::Changed(_) => Err(crate::error::catalog_retry()),
+            LockOutcome::NotAvailable => Ok(false),
+        }
+    }
+
+    fn try_lock_ddl(&mut self, shared_catalogs: bool) -> Result<bool> {
+        self.txn().check_not_failed()?;
+        // A transaction that will not write keeps nobody's schema change waiting.
+        if self.catalog_moved_on()? {
+            return Ok(false);
+        }
+        let mode = if self.txn().parallel_ddl() { LockMode::ForShare } else { LockMode::ForUpdate };
+        let key = pgarbor_catalog::ddl_lock_key();
+        if self.txn_mut().lock_key(&key, mode, WaitPolicy::SkipLocked)? != LockOutcome::Unchanged {
+            return Ok(false);
+        }
+        if !shared_catalogs {
+            return Ok(true);
+        }
+        let key = pgarbor_catalog::shared_ddl_lock_key();
+        Ok(self.txn_mut().lock_key(&key, LockMode::ForUpdate, WaitPolicy::SkipLocked)? == LockOutcome::Unchanged)
     }
 
     fn create_database(&mut self, oid: Oid, source: DatabaseSource) -> Result<()> {
@@ -1128,21 +1417,9 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().drop_database(oid, name, force)
     }
 
-    fn other_database_session_roles(&self, oid: Oid) -> Vec<Oid> {
-        self.txn().other_database_session_roles(oid)
-    }
-
-    fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
-        self.txn().require_unused_database(oid, name)
-    }
-
-    fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>> {
-        Ok(self.txn().committed_database(oid)?.map(|tree| Box::new(tree) as Box<dyn KvRead>))
-    }
-
     fn lock_shared_ddl(&mut self) -> Result<()> {
         self.txn().check_not_failed()?;
-        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key())
+        lock_catalog_version(self, &pgarbor_catalog::shared_ddl_lock_key(), LockMode::ForUpdate)
     }
 
     fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
@@ -1158,6 +1435,9 @@ impl ExecTxn for TxnKv<'_> {
     fn alloc_oid(&mut self, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
         pgarbor_core::alloc::next_oid(self.txn(), seed)
     }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.txn().engine().next_attribute_version(above)
+    }
     fn seq_nextval(&mut self, relid: RelId, params: &SequenceParams) -> Result<i64> {
         lock_sequence(self, relid)?;
         seqstore::nextval(self.txn_mut(), relid, params)
@@ -1165,15 +1445,6 @@ impl ExecTxn for TxnKv<'_> {
     fn seq_setval(&mut self, relid: RelId, params: &SequenceParams, value: i64, is_called: bool) -> Result<i64> {
         lock_sequence(self, relid)?;
         seqstore::setval(self.txn_mut(), relid, params, value, is_called)
-    }
-    fn seq_currval(&self, relid: RelId, name: &str) -> Result<i64> {
-        seqstore::currval(self.txn(), relid, name)
-    }
-    fn seq_lastval(&self) -> Result<(RelId, i64)> {
-        seqstore::lastval(self.txn())
-    }
-    fn seq_state(&self, relid: RelId) -> Result<SequenceState> {
-        seqstore::read_state(self.txn(), relid)
     }
     fn seq_create(&mut self, relid: RelId, params: &SequenceParams) -> Result<()> {
         seqstore::create(self.txn_mut(), relid, params)
@@ -1187,14 +1458,14 @@ impl ExecTxn for TxnKv<'_> {
     fn note_temp_drop(&mut self) {
         self.txn_mut().note_temp_drop();
     }
+    fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        self.txn_mut().keep_frozen_contents(relation)
+    }
     fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.txn_mut().note_storage_change(relation, change);
     }
     fn note_new_storage(&mut self, table: RelId, created: bool) {
         self.txn_mut().note_new_storage(table, created);
-    }
-    fn has_new_storage(&self, table: RelId) -> bool {
-        self.txn().has_new_storage(table)
     }
     fn subxact_begin(&mut self) -> Result<usize> {
         self.txn_mut().begin_subxact()
@@ -1204,6 +1475,206 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn subxact_rollback(&mut self, token: usize) -> Result<()> {
         self.txn_mut().rollback_subxact(token)
+    }
+}
+
+/// The view behind an implementor of the read methods.
+trait Inner<'t> {
+    type Held: std::ops::Deref<Target = pgarbor_core::txn::Txn>;
+    fn inner(&self) -> &TxnKv<'t, Self::Held>;
+}
+
+impl<'t> Inner<'t> for TxnKv<'t> {
+    type Held = &'t mut pgarbor_core::txn::Txn;
+    fn inner(&self) -> &TxnKv<'t> {
+        self
+    }
+}
+
+impl<'t> Inner<'t> for Reader<'t> {
+    type Held = &'t pgarbor_core::txn::Txn;
+    fn inner(&self) -> &TxnKv<'t, Self::Held> {
+        &self.kv
+    }
+}
+
+fn read_only_worker() -> PgError {
+    PgError::new(pgarbor_common::SqlState(*b"25000"), "cannot write during a parallel operation")
+}
+
+/// A parallel worker's view of its leader's transaction.
+impl KvWrite for Reader<'_> {
+    fn put(&mut self, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn delete(&mut self, _key: &[u8]) -> Result<bool> {
+        Err(read_only_worker())
+    }
+}
+
+impl KvRead for Reader<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.kv.get(key)
+    }
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.kv.committed_get(key)
+    }
+    fn scan<'a>(&'a self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.kv.scan(lower, upper)
+    }
+}
+
+impl ExecTxn for Reader<'_> {
+    read_methods!();
+    fn check_interrupts(&self) -> Result<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            self.stopped.set(true);
+            return Err(pgarbor_core::error::query_canceled());
+        }
+        self.txn().check_interrupts().inspect_err(|_| self.stop.store(true, Ordering::Relaxed))
+    }
+    // A worker writes nothing, so a subtransaction of its own has nothing to keep or undo.
+    fn subxact_begin(&mut self) -> Result<usize> {
+        Ok(0)
+    }
+    fn subxact_release(&mut self, _token: usize) -> Result<()> {
+        Ok(())
+    }
+    fn subxact_rollback(&mut self, _token: usize) -> Result<()> {
+        Ok(())
+    }
+
+    fn alloc_rowids(&mut self, _relid: RelId, _n: u64) -> Result<Range<u64>> {
+        Err(read_only_worker())
+    }
+    fn alloc_slots(&mut self, _relid: RelId, _n: u64) -> Result<Range<u64>> {
+        Err(read_only_worker())
+    }
+    fn put_fresh(&mut self, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn lock_current(&mut self, _key: &[u8], _mode: LockMode, _policy: WaitPolicy) -> Result<LatestRead> {
+        Err(read_only_worker())
+    }
+    fn lock_relation(&mut self, _relid: RelId, _mode: LockMode, _policy: WaitPolicy) -> Result<bool> {
+        // The leader holds the lock, which its workers share (PG group locking).
+        Ok(true)
+    }
+    fn unlock_relation(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        // The leader holds the lock, which its workers share (PG group locking).
+        Ok(())
+    }
+    fn lock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn unlock_relation_session(&mut self, _relid: RelId, _mode: LockMode) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> {
+        Err(read_only_worker())
+    }
+    fn lock_ddl(&mut self) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn lock_shared_ddl(&mut self) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn create_database(&mut self, _oid: Oid, _source: DatabaseSource) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn drop_database(&mut self, _oid: Oid, _name: &str, _force: bool) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn ensure_rewrite_snapshot(&mut self, _tables: &[RelId]) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn advisory_lock(&mut self, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScope, wait: bool) -> Result<bool> {
+        let taken = pgarbor_core::locks::advisory::lock(self.txn(), key, mode, scope, wait)?;
+        if taken && self.worker {
+            self.held.push((key, mode, scope));
+        }
+        Ok(taken)
+    }
+    fn advisory_unlock(&mut self, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult> {
+        if !self.worker {
+            return pgarbor_core::locks::advisory::unlock(self.txn(), key, mode);
+        }
+        // A worker can give up only what it took itself.
+        let own = (key, mode, AdvisoryScope::Session);
+        let Some(found) = self.held.iter().rposition(|held| *held == own) else {
+            return Ok(pgarbor_core::locks::advisory::not_owned(mode));
+        };
+        self.held.remove(found);
+        pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)
+    }
+    fn advisory_unlock_all(&mut self) -> Result<()> {
+        if !self.worker {
+            return pgarbor_core::locks::advisory::unlock_all(self.txn());
+        }
+        let mut found = 0;
+        while found < self.held.len() {
+            match self.held[found] {
+                (key, mode, AdvisoryScope::Session) => {
+                    pgarbor_core::locks::advisory::unlock(self.txn(), key, mode)?;
+                    self.held.remove(found);
+                }
+                _ => found += 1,
+            }
+        }
+        Ok(())
+    }
+    fn alloc_oid(&mut self, _seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
+        Err(read_only_worker())
+    }
+    fn next_attribute_version(&mut self, _above: u64) -> Result<u64> {
+        Err(read_only_worker())
+    }
+    fn seq_nextval(&mut self, _relid: RelId, _params: &SequenceParams) -> Result<i64> {
+        Err(read_only_worker())
+    }
+    fn seq_setval(&mut self, _relid: RelId, _params: &SequenceParams, _value: i64, _is_called: bool) -> Result<i64> {
+        Err(read_only_worker())
+    }
+    fn seq_create(&mut self, _relid: RelId, _params: &SequenceParams) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn seq_restart(&mut self, _relid: RelId, _value: i64) -> Result<()> {
+        Err(read_only_worker())
+    }
+    fn seq_drop(&mut self, _relid: RelId) -> Result<()> {
+        Err(read_only_worker())
+    }
+}
+
+/// What a parallel worker reads its leader's transaction through.
+pub(crate) struct Reader<'t> {
+    kv: TxnKv<'t, &'t pgarbor_core::txn::Txn>,
+    /// Set for all participants when one of them fails or is interrupted.
+    stop: &'t AtomicBool,
+    /// This participant gave up because of `stop`: its error is not the statement's.
+    stopped: &'t Cell<bool>,
+    /// Whether this is a worker and not the leader's own share of the work.
+    worker: bool,
+    /// The advisory locks a worker has taken. It holds them in its leader's name, as PG's lock group does, and gives
+    /// them up when it ends.
+    held: Vec<(AdvisoryKey, AdvisoryMode, AdvisoryScope)>,
+}
+
+impl Drop for Reader<'_> {
+    fn drop(&mut self) {
+        for (key, mode, scope) in std::mem::take(&mut self.held) {
+            // Nothing is left to do for a lock that is gone already.
+            let _ = pgarbor_core::locks::advisory::release(self.kv.txn(), key, mode, scope);
+        }
+    }
+}
+
+impl<'t> Reader<'t> {
+    pub(crate) fn new(txn: &'t pgarbor_core::txn::Txn, stop: &'t AtomicBool, stopped: &'t Cell<bool>, worker: bool) -> Reader<'t> {
+        Reader { kv: txn.reader(), stop, stopped, worker, held: Vec::new() }
+    }
+    fn txn(&self) -> &pgarbor_core::txn::Txn {
+        self.kv.txn()
     }
 }
 
@@ -1253,20 +1724,62 @@ impl<'a> ExecCatalogStore<'a> {
 
 impl KvRead for ExecCatalogStore<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        // ANALYZE writes statistics without the lock of the schema: the row can be newer than the snapshot.
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let at = std::ops::Bound::Included(key);
+            return Ok(self.txn.latest_scan_vec(at, at, 1)?.pop().map(|(_, value)| value));
+        }
         self.txn.get(key)
+    }
+    fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.txn.committed_get(key)
     }
     fn scan<'b>(&'b self, lower: std::ops::Bound<&[u8]>, upper: std::ops::Bound<&[u8]>) -> Result<KvIter<'b>> {
         self.txn.scan(lower, upper)
     }
 }
 
+/// `relname` and `relnamespace` of the record of a relation.
+fn class_name(object: &CatalogObject) -> Option<(&str, Oid)> {
+    match object {
+        CatalogObject::Relation(r) => Some((&r.name, r.namespace)),
+        CatalogObject::Index(i) => Some((&i.name, i.namespace)),
+        CatalogObject::Sequence(s) => Some((&s.name, s.namespace)),
+        _ => None,
+    }
+}
+
 impl KvWrite for ExecCatalogStore<'_> {
     fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
         self.before_write(key)?;
-        self.txn.put(key, value)
+        // Whoever writes statistics holds the lock of the table; the row itself is not locked, so one that
+        // changed since the snapshot is no serialization failure.
+        if pgarbor_common::stats_keys::is_stats_key(key) {
+            return self.txn.put_fresh(key, value);
+        }
+        // The record of a relation is its `pg_class` row: a change that leaves its OID, name and schema,
+        // the columns of the unique indexes, does not wait for FOR KEY SHARE (PG `heap_update`).
+        match pgarbor_catalog::persist::keys::decode_key(key) {
+            Ok(CatalogKey::Object(kind @ (ObjKind::Relation | ObjKind::Index | ObjKind::Sequence), _)) => {
+                if let Some(old) = self.txn.get(key)? {
+                    let old = decode_object(kind, key, &old)?;
+                    let new = decode_object(kind, key, value)?;
+                    if class_name(&old) != class_name(&new) {
+                        return self.txn.put(key, value);
+                    }
+                }
+                self.txn.put_no_key_update(key, value)
+            }
+            _ => self.txn.put(key, value),
+        }
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
         self.before_write(key)?;
+        if pgarbor_common::stats_keys::is_stats_row_key(key) {
+            let existed = self.get(key)?.is_some();
+            self.txn.delete_fresh(key)?;
+            return Ok(existed);
+        }
         self.txn.delete(key)
     }
 }
@@ -1277,5 +1790,8 @@ impl pgarbor_catalog::OidSource for ExecCatalogStore<'_> {
     }
     fn next_oid(&mut self) -> Result<Oid> {
         self.txn.alloc_oid(&|kv| pgarbor_catalog::persist::oid_seed(kv))
+    }
+    fn next_attribute_version(&mut self, above: u64) -> Result<u64> {
+        self.txn.next_attribute_version(above)
     }
 }

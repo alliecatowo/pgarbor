@@ -14,6 +14,8 @@ use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, NodeKind, 
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::{registry, Datum, TypeId};
 
+use pgarbor_catalog::model::index::IndexMethod;
+use crate::index_method::brin;
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual, eval_qual};
 use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
@@ -88,6 +90,14 @@ pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) 
     if probes.is_empty() {
         return index_method::everything(ex, idx);
     }
+    match conditions(ex, idx, probes)? {
+        Some(conds) => index_method::search(ex, idx, &conds),
+        None => Ok(Bitmap::default()),
+    }
+}
+
+/// The conditions `probes` stand for; `None` when one of them has a NULL value and so nothing passes.
+pub(crate) fn conditions(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) -> Result<Option<Vec<Search>>> {
     let mut conds = Vec::with_capacity(probes.len());
     for p in probes {
         let column = usize::from(p.column);
@@ -95,13 +105,14 @@ pub(crate) fn probed(ex: &mut Executor, idx: &IndexDesc, probes: &[IndexProbe]) 
             PgError::internal(format!("index \"{}\" has no key column {column}", idx.name))
         })?;
         // These methods store the key itself (or its hash), so values are compared in its type.
-        let by_key = matches!(index_method::rule(idx, column)?, KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax);
+        let rule = index_method::rule(idx, column)?;
+        let by_key = matches!(rule, KeyRule::Hash | KeyRule::HashBy) || rule.summarizes_values();
         match search_test(ex, &p.test, by_key.then_some(ty))? {
             Some(test) => conds.push(Search { column, test, op: operator(ex, &p.test)? }),
-            None => return Ok(Bitmap::default()),
+            None => return Ok(None),
         }
     }
-    index_method::search(ex, idx, &conds)
+    Ok(Some(conds))
 }
 
 /// Everything a bitmap producer has.
@@ -156,14 +167,30 @@ impl RowSource for BitmapSource {
         let out = match &mut self.out {
             Some(out) => out,
             None => {
+                let index = match &self.kind {
+                    Producer::Index { td, index, .. } => crate::stat_counts::reads(ex, td.indexes[*index].oid),
+                    _ => None,
+                };
+                let pages = crate::stat_counts::mark_pages();
                 let spans = self.kind.compute(ex)?.spans().to_vec();
+                let td = match &self.kind {
+                    Producer::Index { td, .. } => Some(&**td),
+                    _ => None,
+                };
+                pages.count(&index, td);
                 match &self.kind {
                     Producer::Range(source) => self.searches = source.searches(),
                     Producer::Index { .. } => self.searches += 1,
                     Producer::And(_) | Producer::Or(_) => {}
                 }
                 // A span of a lossy index can be open-ended, so the count stops at the largest number.
-                self.found = spans.iter().fold(self.found, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1)));
+                let found = match &self.kind {
+                    Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
+                        brin::found_rows(ex, td, &td.indexes[*index], &spans)?
+                    }
+                    _ => spans.iter().fold(0u64, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1))),
+                };
+                self.found = self.found.saturating_add(found);
                 self.out.insert(spans.into_iter())
             }
         };
@@ -216,6 +243,8 @@ pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn 
 // ------------------------------------------------------------------------------------- heap side
 
 struct BitmapHeapSource {
+    /// Where the rows fetched are counted.
+    reads: Option<std::sync::Arc<pgarbor_common::relstats::ScanCounter>>,
     /// Row id of the row fetched last.
     last: Option<u64>,
     /// The search gives rows PostgreSQL's would not: a SERIALIZABLE transaction has read only those that pass
@@ -248,7 +277,6 @@ struct BitmapHeapSource {
     /// The last page counted in `blocks`.
     block: Option<u64>,
     /// Rows a page of the table holds in PostgreSQL's layout, by the typical width of its columns.
-    rows_per_page: u64,
     counter: u32,
 }
 
@@ -284,7 +312,11 @@ impl BitmapHeapSource {
             ex.tick(&mut self.counter)?;
             if let Some(placed) = &mut self.placed {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
-                let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                let pages = crate::stat_counts::mark_pages();
+                let found = get_row_for_query(ex, &self.td, rowid)?;
+                pages.count(&self.reads, Some(&self.td));
+                let Some((version, row)) = found else { continue };
+                crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
             }
             let recheck = match self.current {
@@ -294,8 +326,14 @@ impl BitmapHeapSource {
                     *self.current.insert(recheck)
                 }
             };
-            match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
-                Some((rowid, version, row)) => return Ok(Some((rowid, version, row, recheck))),
+            let pages = crate::stat_counts::mark_pages();
+            let next = self.cursor.next_version(ex, &self.td, self.needed.as_deref())?;
+            pages.count(&self.reads, Some(&self.td));
+            match next {
+                Some((rowid, version, row)) => {
+                    crate::stat_counts::add(&self.reads, |c| &c.fetched);
+                    return Ok(Some((rowid, version, row, recheck)));
+                }
                 None => self.current = None,
             }
         }
@@ -307,7 +345,7 @@ impl BitmapHeapSource {
             let next = if self.finds_extra { ex.untracked(|ex| self.next_row(ex))? } else { self.next_row(ex)? };
             let Some((rowid, version, mut row, recheck)) = next else { return Ok(None) };
             self.last = Some(rowid);
-            let block = Some(version.slot.saturating_sub(1) / self.rows_per_page);
+            let block = Some(version.slot.saturating_sub(1) / pgarbor_common::page::ROWS_PER_BLOCK);
             if block != self.block {
                 self.block = block;
                 self.blocks += 1;
@@ -349,6 +387,7 @@ impl RowSource for BitmapHeapSource {
         if !self.locked {
             lock_scan_relation(ex, self.td.oid, &self.td.name)?;
             self.locked = true;
+            self.reads = crate::stat_counts::reads(ex, self.td.oid);
         }
         while let Some(row) = self.next_match(ex)? {
             if eval_opt_qual(ex, &self.filter, &row)? {
@@ -399,8 +438,6 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
-    let types = td.cols.iter().filter(|c| !c.dropped).map(|c| c.ty);
-    let rows_per_page = u64::from(pgarbor_types::physical::rows_per_page(&b.cx.se.env, types)).max(1);
     Ok(Box::new(BitmapHeapSource {
         last: None,
         source,
@@ -419,9 +456,9 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         done: false,
         removed: 0,
         rechecked: 0,
+        reads: None,
         blocks: 0,
         block: None,
-        rows_per_page,
         counter: 0,
     }))
 }

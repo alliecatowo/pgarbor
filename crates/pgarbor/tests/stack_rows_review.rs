@@ -21,6 +21,9 @@ fn sort_keys_written_alike_keep_their_own_values() {
     let got = rows(&mut s, "SELECT k, l FROM (SELECT nextval('n') k, nextval('n') l, nextval('other') m FROM g ORDER BY 1, 2 OFFSET 0) q");
     assert_eq!(got, int8s(&[[1, 2], [3, 4]]));
     assert_eq!(rows(&mut s, "SELECT last_value, currval('n') FROM other"), int8s(&[[2, 4]]));
+    // A column computed after the sort, and keys named in the other order (PostgreSQL 18.6).
+    let got = rows(&mut s, "SELECT k, l FROM (SELECT nextval('n') k, nextval('n') l, nextval('other') m FROM g ORDER BY 2, 1 OFFSET 0) q");
+    assert_eq!(got, int8s(&[[5, 6], [7, 8]]));
 }
 
 #[test]

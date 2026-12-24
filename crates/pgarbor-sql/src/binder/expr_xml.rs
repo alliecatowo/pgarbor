@@ -57,10 +57,11 @@ fn typed(b: &mut Binder, e: &Expr, target: u32, what: &str, ec: ExprCtx) -> Resu
     coerce::coerce_to_specific(b, &arg, TypeId::of(target), what)
 }
 
-/// An argument of any type, with its cursor position.
-fn any(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
+/// A value XML is made of, with its cursor position. PostgreSQL coerces none of these, so an unknown
+/// literal stays unknown, which is why a stored view writes it without a type.
+fn content(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<(BoundExpr, Option<u32>)> {
     let arg = bind_arg(b, e, ec)?;
-    Ok((coerce::resolve_unknown_output(b, &arg)?, arg.pos))
+    Ok((arg.expr, arg.pos))
 }
 
 /// The XML name of a labelled value: the label, else the name of the column it references.
@@ -146,7 +147,7 @@ pub(super) fn bind_table(b: &mut Binder, f: &Function) -> Result<(BoundExpr, Vec
         let not_null = letters.contains('n');
         columns.push(XmlColumn { name: name.to_string(), ty, ordinality, not_null, has_path, has_default });
     }
-    let range = columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect();
+    let range = columns.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect();
     let node = XmlExpr { op: XmlOp::Table { namespaces, columns }, args: bound };
     Ok((BoundExpr::new(ExprKind::Xml(Box::new(node)), TypeId::RECORD), range))
 }
@@ -170,7 +171,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
             }
             let mut attributes: Vec<String> = Vec::with_capacity(count);
             for (i, a) in args.iter().enumerate() {
-                let (value, pos) = any(b, a, ec)?;
+                let (value, pos) = content(b, a, ec)?;
                 if i < count {
                     let name = value_name(field(3 + i)?, a, "attribute").map_err(|e| diag::with_position(e, pos))?;
                     if attributes.contains(&name) {
@@ -187,7 +188,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
         "xmlforest" => {
             let mut names = Vec::with_capacity(args.len());
             for (i, a) in args.iter().enumerate() {
-                let (value, pos) = any(b, a, ec)?;
+                let (value, pos) = content(b, a, ec)?;
                 names.push(value_name(field(1 + i)?, a, "element").map_err(|e| diag::with_position(e, pos))?);
                 bound.push(value);
             }

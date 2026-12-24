@@ -92,6 +92,7 @@ pub fn shared_ddl_lock_key() -> Vec<u8> {
 
 /// DDL writer for one statement (module docs).
 pub struct CatalogTxn<'a> {
+    pub(crate) system_table_mods: bool,
     pub(crate) store: &'a mut dyn CatalogStore,
     /// Session naming context (search_path, current user); its snapshot is refreshed lazily.
     pub(crate) env: CatalogEnv,
@@ -101,6 +102,8 @@ pub struct CatalogTxn<'a> {
     pub(crate) dirty: bool,
     pub(crate) base_version: CatalogVersion,
     pub(crate) changed: bool,
+    /// Statistics rows changed (`persist::stats`).
+    pub(crate) stats_changed: bool,
     /// A role, membership, database or one of their comments changed.
     pub(crate) changed_shared: bool,
     pub(crate) outcome: DdlOutcome,
@@ -110,6 +113,10 @@ pub struct CatalogTxn<'a> {
     pub(crate) removed: std::collections::BTreeSet<Oid>,
     /// Where relations go that name no tablespace.
     pub(crate) tablespaces: crate::ddl::tablespace::TablespaceSettings,
+    /// The oldest transaction in flight ([`CatalogTxn::with_recent_xmin`]).
+    pub(crate) recent_xmin: Option<u64>,
+    /// Tables and materialized views the statement gave their first storage.
+    pub(crate) new_storage: Vec<Oid>,
     /// Who writes the catalog rows ([`CatalogTxn::written_by`]).
     version: Option<RowVersion>,
 }
@@ -122,6 +129,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(crate::errors::concurrent_catalog_change());
         }
         Ok(CatalogTxn {
+            system_table_mods: false,
             created_for_acl: Vec::new(),
             removed: Default::default(),
             store,
@@ -130,10 +138,13 @@ impl<'a> CatalogTxn<'a> {
             dirty: false,
             base_version: cur,
             changed: false,
+            stats_changed: false,
             changed_shared: false,
             outcome: DdlOutcome::default(),
             tablespaces: Default::default(),
             version: None,
+            recent_xmin: None,
+            new_storage: Vec::new(),
         })
     }
 
@@ -191,8 +202,55 @@ impl<'a> CatalogTxn<'a> {
         Err(PgError::internal("OID source returned only in-use OIDs"))
     }
 
+    /// Versions for the attributes that `relation`, new or changed, has more than the stored one: a new
+    /// relation gets one for all its attributes, an added attribute one of its own (PG
+    /// `heap_create_with_catalog`, `ATExecAddColumn`).
+    fn give_attribute_versions(&mut self, relation: &mut Relation) -> Result<()> {
+        if !relation.kind.has_rowtype() {
+            return Ok(());
+        }
+        let Some(known) = self.data.relations.get(&relation.oid).map(|old| old.columns.len()) else {
+            if !relation.columns.is_empty() {
+                let version = self.store.next_attribute_version(0)?;
+                relation.columns.iter_mut().for_each(|c| c.version = version);
+            }
+            return Ok(());
+        };
+        for added in known..relation.columns.len() {
+            relation.columns[added].version = self.store.next_attribute_version(relation.last_version())?;
+        }
+        Ok(())
+    }
+
+    /// The type of attribute `attnum` of `relation` changed: it and every later one get a new version, as
+    /// values made before cannot be read past it (PG `ATExecAlterColumnType`).
+    pub(crate) fn renew_attribute_versions(&mut self, relation: Oid, attnum: i16) -> Result<()> {
+        let last = self.data.relations.get(&relation).map_or(0, Relation::last_version);
+        let version = self.store.next_attribute_version(last)?;
+        self.update_relation(relation, |r| {
+            r.columns.iter_mut().filter(|c| c.attnum >= attnum).for_each(|c| c.version = version);
+            Ok(())
+        })
+    }
+
     /// Insert or replace an object (write-through).
-    pub fn put(&mut self, obj: CatalogObject) -> Result<()> {
+    /// The statistics of `relation` as the store shows them, which can be newer than `data`.
+    pub(crate) fn stored_stats(&self, relation: Oid) -> Result<Option<std::sync::Arc<crate::model::RelationStats>>> {
+        let indexes = self.data.indexes.values().filter(|i| i.table == relation).map(|i| i.oid);
+        persist::stats::read_table_stats(&*self.store, relation, indexes)
+    }
+
+    pub fn put(&mut self, mut obj: CatalogObject) -> Result<()> {
+        if let CatalogObject::Relation(relation) = &mut obj {
+            self.give_attribute_versions(relation)?;
+        }
+        // Statistics are no part of the schema: no version of the catalog changes with them.
+        if matches!(obj, CatalogObject::Stats(_)) {
+            persist::put_object_version(&mut *self.store, &obj, None)?;
+            self.data.insert(obj);
+            self.stats_changed = true;
+            return Ok(());
+        }
         let lost = match &obj {
             CatalogObject::Relation(new) => self.data.relations.get(&new.oid).map(|old| {
                 let kept = parents(new);
@@ -200,6 +258,11 @@ impl<'a> CatalogTxn<'a> {
             }),
             _ => None,
         };
+        if let CatalogObject::Relation(new) = &obj {
+            if matches!(new.kind, RelKind::Table | RelKind::MatView) && !self.data.relations.contains_key(&new.oid) {
+                self.new_storage.push(new.oid);
+            }
+        }
         let versions = self.version.map(|by| {
             let old = self.data.get(obj.kind(), obj.oid());
             self.data.versions.after_change(old.as_ref(), &obj, by)
@@ -242,6 +305,12 @@ impl<'a> CatalogTxn<'a> {
 
     /// Delete an object (write-through); error `cache lookup failed` if it did not exist.
     pub fn remove(&mut self, kind: ObjKind, oid: Oid) -> Result<()> {
+        if kind == ObjKind::Stats {
+            persist::delete_object(&mut *self.store, kind, oid)?;
+            self.data.remove(kind, oid);
+            self.stats_changed = true;
+            return Ok(());
+        }
         // The ACL of a relation's row type goes with the relation.
         let rowtype = match kind {
             ObjKind::Relation => self.data.relations.get(&oid).map(|r| r.rowtype),
@@ -318,13 +387,49 @@ impl<'a> CatalogTxn<'a> {
         Ok(())
     }
 
-    /// Delete every description attached to `(classoid, objoid)` (all sub-ids).
+    /// Delete every description attached to `(classoid, objoid)` (all sub-ids), and every security
+    /// label of the object (PG deletes both with the object: `deleteSharedDependencyRecords` and
+    /// `DeleteSecurityLabel`).
     pub fn clear_descriptions(&mut self, classoid: Oid, objoid: Oid) -> Result<()> {
         let keys: Vec<DescriptionKey> =
             self.data.descriptions.keys().filter(|k| k.classoid == classoid && k.objoid == objoid).copied().collect();
         for k in keys {
             self.set_description(k, None)?;
         }
+        let labels: Vec<SecLabelKey> = self
+            .data
+            .seclabels
+            .keys()
+            .filter(|k| k.target.classoid == classoid && k.target.objoid == objoid)
+            .cloned()
+            .collect();
+        for k in labels {
+            self.set_seclabel(&k, None)?;
+        }
+        Ok(())
+    }
+
+    /// Set (or with `None` delete) the security label of one provider on one object
+    /// (PG `SetSecurityLabel`: an existing label of the same provider is replaced).
+    pub fn set_seclabel(&mut self, key: &SecLabelKey, label: Option<&str>) -> Result<()> {
+        match label {
+            Some(l) => {
+                persist::put_seclabel_version(&mut *self.store, key, l, self.version)?;
+                match self.version {
+                    Some(version) => self.data.versions.seclabels.insert(key.clone(), version),
+                    None => self.data.versions.seclabels.remove(key),
+                };
+                self.data.seclabels.insert(key.clone(), l.to_string());
+            }
+            None => {
+                persist::delete_seclabel(&mut *self.store, key)?;
+                self.data.seclabels.remove(key);
+                self.data.versions.seclabels.remove(key);
+            }
+        }
+        self.changed_shared |= pgarbor_common::shared_keys::is_shared_key(&persist::keys::seclabel_key(key));
+        self.dirty = true;
+        self.changed = true;
         Ok(())
     }
 
@@ -356,7 +461,8 @@ impl<'a> CatalogTxn<'a> {
         }
         apply(&mut r)?;
         let columns = r.column_acls().map(|(attnum, acl)| (attnum, acl.clone())).collect();
-        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns };
+        let tablespace = Some(r.tablespace).filter(|space| *space != builtin.tablespace);
+        let stored = crate::model::BuiltinRelationAcl { oid, acl: r.acl, columns, tablespace };
         self.put(CatalogObject::Ext(crate::model::ExtObject::BuiltinRelationAcl(stored)))
     }
 
@@ -390,6 +496,20 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })
         }
+    }
+
+    /// VACUUM FULL rewrote the TOAST table of `table` (and its index) into new files, the table itself is kept.
+    pub fn rewritten_toast(&mut self, table: Oid) -> Result<()> {
+        if !self.data.relations.get(&table).is_some_and(|r| r.toast.is_some()) {
+            return Ok(());
+        }
+        let (new_table, new_index) = (self.new_oid()?, self.new_oid()?);
+        self.update_relation(table, |r| {
+            if let Some(toast) = &mut r.toast {
+                (toast.table_filenode, toast.index_filenode) = (new_table, new_index);
+            }
+            Ok(())
+        })
     }
 
     /// REINDEX TABLE rebuilt the index of the TOAST table of `table`, if it has one: in a new file, or when
@@ -504,9 +624,21 @@ impl<'a> CatalogTxn<'a> {
     }
 
     /// Finish the statement (module docs, step 5).
+    /// The session has `allow_system_table_mods` on.
+    pub fn allowing_system_table_mods(mut self, allow: bool) -> Self {
+        self.system_table_mods = allow;
+        self
+    }
+
     pub fn finish_statement(mut self, stamp: u64) -> Result<DdlResult> {
         self.apply_default_acls()?;
-        let CatalogTxn { store, data, outcome, changed, changed_shared, base_version, .. } = self;
+        self.record_new_storage_horizon()?;
+        let CatalogTxn { store, mut data, outcome, changed, stats_changed, changed_shared, base_version, .. } = self;
+        if stats_changed {
+            // Random, so two writers never leave the same one; a commit stamps its number instead.
+            store.put(&persist::stats::own_stats_stamp_key(), &stamp.to_be_bytes())?;
+            data.stats_stamp.1 = stamp;
+        }
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;
         }
@@ -519,4 +651,19 @@ impl<'a> CatalogTxn<'a> {
 /// The inheritance and partition parents of a relation.
 pub(crate) fn parents(rel: &Relation) -> Vec<Oid> {
     rel.inherits.iter().copied().chain(rel.partition_of.as_ref().map(|(p, _)| *p)).collect()
+}
+
+
+impl CatalogSnapshot {
+    /// Whether [`CatalogTxn::clear_sticky_flags`] would change what `pg_class` shows for `relation`: a flag
+    /// is set and nothing is left that sets it.
+    pub fn has_stale_class_flags(&self, relation: Oid) -> bool {
+        let Some(rel) = self.relation(relation) else { return false };
+        rel.had_index && self.indexes_of(relation).is_empty()
+            || rel.had_trigger && !self.has_triggers(relation)
+            || rel.had_subclass
+                && !self.data().relations.values().any(|r| {
+                    r.inherits.contains(&relation) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == relation)
+                })
+    }
 }

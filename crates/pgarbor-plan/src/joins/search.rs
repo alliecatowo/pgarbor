@@ -12,6 +12,7 @@ use super::problem::{Group, Kind, Problem, Special};
 use super::relids::Relids;
 use super::sizes::Partners;
 use crate::context::PlannerState;
+use crate::join_cost::Span;
 use crate::join_cost::{hash_table, hashed, merged, nested, remembered, Input, InnerRows, Pairs};
 use crate::join_size;
 use crate::logical::LogicalPlan;
@@ -19,22 +20,24 @@ use crate::plan::JoinType;
 use crate::pushdown::is_volatile;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::{Cost, SortSize};
-
-/// From this many members on, not every order is looked at.
-const TOO_MANY: usize = 12;
-
-pub(crate) struct Search<'s> {
+pub(crate) struct Search {
     pub p: Problem,
-    pub from: &'s LogicalPlan,
+    pub from: Rc<LogicalPlan>,
     pub rels: Vec<Rel>,
     pub at: HashMap<Relids, usize>,
     /// The order the rows are wanted in, or grouped by, if `any_order`.
     pub keys: Vec<Key>,
     pub any_order: bool,
     pub first_rows: bool,
+    /// The relations that the search in progress combines (PG `initial_rels`).
+    initial: Vec<usize>,
     /// Rows of joined members for one set of outer rows.
     rows_by_needs: HashMap<(Relids, Relids), f64>,
     unique_by: HashMap<(Relids, Relids), bool>,
+    /// How far a merge join by a first key reads each input, and how full a hash bucket of a key gets: estimated once
+    /// for each condition, way round and size (PG keeps both in the `RestrictInfo`).
+    spans: HashMap<(usize, bool, u8), [Span; 2]>,
+    buckets: HashMap<(usize, bool, u64, u64), f64>,
 }
 
 /// What all ways to join two sets of members have in common (PG `JoinPathExtraData`).
@@ -51,8 +54,8 @@ fn is_false(e: &BoundExpr) -> bool {
     matches!(&e.kind, ExprKind::Const(v) if !matches!(v, Datum::Bool(true)))
 }
 
-impl<'s> Search<'s> {
-    pub fn new(p: Problem, from: &'s LogicalPlan, first_rows: bool) -> Search<'s> {
+impl Search {
+    pub fn new(p: Problem, from: Rc<LogicalPlan>, first_rows: bool) -> Search {
         Search {
             p,
             from,
@@ -61,8 +64,11 @@ impl<'s> Search<'s> {
             keys: Vec::new(),
             any_order: false,
             first_rows,
+            initial: Vec::new(),
             rows_by_needs: HashMap::new(),
             unique_by: HashMap::new(),
+            spans: HashMap::new(),
+            buckets: HashMap::new(),
         }
     }
 
@@ -76,10 +82,12 @@ impl<'s> Search<'s> {
                 Group::Of(inner) => self.join_all(st, inner)?,
             });
         }
+        self.initial.clone_from(&initial);
         match initial.as_slice() {
             [] => Err(PgError::internal("nothing to join")),
             [one] => Ok(*one),
-            _ if initial.len() >= TOO_MANY => self.join_greedily(st, initial),
+            // PostgreSQL's genetic search (`geqo`) picks an order by chance; here the cheapest next join is taken.
+            _ if initial.len() >= st.ctx.options.geqo_threshold.max(2) => self.join_greedily(st, initial),
             _ => self.join_levels(st, initial),
         }
     }
@@ -250,7 +258,7 @@ impl<'s> Search<'s> {
             if semi && ((s.right.within(x) && s.right != x) || (s.right.within(y) && s.right != y)) {
                 continue;
             }
-            let (s_kind, s_right) = (s.kind, s.right);
+            let (s_kind, s_right, read_left) = (s.kind, s.right, s.read_left);
             let matched = if left.within(x) && right.within(y) {
                 Some((i, false, false))
             } else if left.within(y) && right.within(x) {
@@ -262,7 +270,11 @@ impl<'s> Search<'s> {
             } else {
                 None
             };
-            if matched.is_some() {
+            if let Some((_, swapped, _)) = matched {
+                // The condition reads its left side, which may not have done a semijoin that leaves out what it reads.
+                if read_left.meets(self.p.not_passed_on(if swapped { y } else { x })) {
+                    return Ok(None);
+                }
                 if found.is_some() {
                     return Ok(None);
                 }
@@ -298,6 +310,8 @@ impl<'s> Search<'s> {
             let mut all = both;
             loop {
                 let more = self.p.specials.iter().filter(|s| s.kind != Kind::Full && s.min_left.meets(all)).fold(all, |all, s| all.or(s.min_right));
+                // What reads one of these from outside cannot give the join a value, and is joined as a whole.
+                let more = self.initial.iter().map(|r| &self.rels[*r]).filter(|r| r.reads.meets(more)).fold(more, |all, r| all.or(r.relids));
                 if more == all {
                     break;
                 }
@@ -351,6 +365,7 @@ impl<'s> Search<'s> {
                 kind: Kind::Inner,
                 id: 0,
                 min_left: left,
+                read_left: left,
                 min_right: right,
                 left,
                 right,
@@ -380,7 +395,8 @@ impl<'s> Search<'s> {
     fn build(&mut self, st: &PlannerState, relids: Relids, a: usize, b: usize, special: &Special, clauses: &[usize]) -> Result<usize> {
         let (x, y) = (&self.rels[a], &self.rels[b]);
         let rows = self.p.join_rows(st, special, relids, clauses, (x.rows, y.rows))?;
-        let mut rel = Rel::new(relids, rows, self.p.width(relids));
+        let mut rel = Rel::new(relids, rows, self.p.width(st, relids));
+        rel.computes = self.p.computed_cost(st, relids, &[self.rels[a].relids, self.rels[b].relids]);
         rel.first_rows = self.first_rows;
         rel.reads = x.reads.or(y.reads).minus(relids);
         rel.reads_directly = x.reads_directly.or(y.reads_directly).minus(relids);
@@ -388,6 +404,10 @@ impl<'s> Search<'s> {
             if !self.p.clauses[*c].required.within(relids) && !rel.joins.contains(c) {
                 rel.joins.push(*c);
             }
+        }
+        // Else no order would be found in which the rows that a value computed here reads come first.
+        for c in self.p.computed.iter().filter(|c| c.at.within(relids) && !c.at.within(self.rels[a].relids) && !c.at.within(self.rels[b].relids)) {
+            rel.reads_directly = rel.reads_directly.or(c.reads.minus(relids));
         }
         rel.class_joins = self.p.classes_leave(relids);
         self.rels.push(rel);
@@ -426,7 +446,7 @@ impl<'s> Search<'s> {
             disabled: 0,
             width: r.width,
             keys: Vec::new(),
-            needs: Relids::EMPTY,
+            needs: r.reads,
             checks: Vec::new(),
             searches: false,
             keeps_rows: true,
@@ -511,11 +531,49 @@ impl<'s> Search<'s> {
                 continue;
             }
             let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
-            keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
+            keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
         }
         let unique = !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys);
         self.unique_by.insert((y, x), unique);
         Ok(unique)
+    }
+
+    /// A semijoin whose right side is one relation with at most one row for each row of the left side is an inner
+    /// join (PG `reduce_unique_semijoins`).
+    pub fn reduce_unique_semijoins(&mut self, st: &PlannerState) -> Result<()> {
+        // The rows of an UPDATE, DELETE or a locking clause are read again when another transaction changed them, and
+        // that recheck only knows how to ask a semijoin for a partner.
+        if self.p.entries.iter().flatten().any(|e| e.scan().is_some_and(|s| s.with_rowid)) {
+            return Ok(());
+        }
+        let mut at = 0;
+        while let Some(special) = self.p.specials.get(at) {
+            let (kind, x, y) = (special.kind, special.min_left, special.min_right);
+            let entry = y.single().filter(|_| kind == Kind::Semi);
+            let Some((rel, id)) = entry.and_then(|id| Some((*self.at.get(&y)?, id))) else {
+                at += 1;
+                continue;
+            };
+            let both = x.or(y);
+            let mut clauses: Vec<usize> = self.rels[rel].joins.clone();
+            clauses.retain(|c| self.p.clauses[*c].required.within(both));
+            clauses.extend(self.p.join_equalities(st, both, x, y, false));
+            let mut keys = Vec::new();
+            for c in clauses.iter().map(|c| &self.p.clauses[*c]) {
+                if !c.joins || c.families.is_empty() {
+                    continue;
+                }
+                let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
+                keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
+            }
+            match self.p.entry(id) {
+                Some(entry) if !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys) => {
+                    self.p.specials.remove(at);
+                }
+                _ => at += 1,
+            }
+        }
+        Ok(())
     }
 
     fn add_paths(
@@ -975,12 +1033,17 @@ impl<'s> Search<'s> {
         if !needs.is_empty() && !needs.meets(extra.sources) && !star {
             return Ok(());
         }
+        // The outer rows have nothing of the right side of a semijoin done in them to look up by.
+        if i.needs.meets(self.p.not_passed_on(o.relids)) {
+            return Ok(());
+        }
         let mut clauses = extra.clauses.to_vec();
         if i.needs.meets(o.relids) {
             let known = i.relids.or(i.needs);
             let checked = |c: usize| {
                 let serial = self.p.clauses[c].serial;
-                self.movable_into(c, i.relids, known) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
+                // An input does not check a condition with a sub-select (`Search::checks`): it stays on the join.
+                (self.movable_into(c, i.relids, known) && !self.p.has_plan(c)) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
             };
             clauses.retain(|c| !checked(*c));
         }
@@ -1017,7 +1080,8 @@ impl<'s> Search<'s> {
 
     /// The pairs of rows that `keys` leave.
     fn pairs(&self, st: &PlannerState, keys: &[usize], rows: (f64, f64)) -> Result<f64> {
-        Ok(clamp_rows(rows.0 * rows.1 * self.p.share(st, keys, None)?))
+        // The share first, as PostgreSQL multiplies: it decides how a half is rounded.
+        Ok(clamp_rows(self.p.share(st, keys, None)? * rows.0 * rows.1))
     }
 
     fn try_merge(
@@ -1045,11 +1109,20 @@ impl<'s> Search<'s> {
             Some(first) => {
                 let c = &self.p.clauses[*first];
                 let Some((a, b)) = c.operands() else { return Ok(()) };
-                let (a, b) = if c.sides(o.relids, i.relids) == Some(false) { (b, a) } else { (a, b) };
-                let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
-                join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?
+                let reversed = c.sides(o.relids, i.relids) == Some(false);
+                let (a, b) = if reversed { (b, a) } else { (a, b) };
+                let key = (*first, reversed, join as u8);
+                match self.spans.get(&key) {
+                    Some(known) => *known,
+                    None => {
+                        let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
+                        let spans = join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?;
+                        self.spans.insert(key, spans);
+                        spans
+                    }
+                }
             }
-            None => [crate::join_cost::Span { start: 0.0, end: 1.0 }; 2],
+            None => [Span { start: 0.0, end: 1.0 }; 2],
         };
         let sorted = |p: &Path, sort: &Option<Vec<Key>>| if sort.is_some() { p.input().sorted(memory) } else { p.input() };
         let (left, right) = (sorted(o, &sort_outer), sorted(i, &sort_inner));
@@ -1072,15 +1145,29 @@ impl<'s> Search<'s> {
         let rest: Vec<usize> = clauses.iter().copied().filter(|c| !keys.contains(c)).collect();
         let (memory, off) = (st.ctx.options.hash_mem, u32::from(!st.ctx.options.enable_hashjoin));
         let (buckets, batches) = hash_table(i.rows, i.width, memory);
-        let mut bucket = 1.0f64;
-        for c in keys.iter().map(|c| &self.p.clauses[*c]) {
-            let Some((a, b)) = c.operands() else { continue };
-            let key = if c.sides(o.relids, i.relids) == Some(false) { a } else { b };
+        let hashed_keys: Vec<Option<&BoundExpr>> = keys
+            .iter()
+            .map(|c| &self.p.clauses[*c])
+            .map(|c| c.operands().map(|(a, b)| if c.sides(o.relids, i.relids) == Some(false) { a } else { b }))
+            .collect();
+        let of_entry = |rt| self.p.entry(crate::joins::relids::NullSets::entry(rt)).and_then(|e| e.scan());
+        let (mut bucket, joint) = join_size::joint_bucket(st, self.p.level, &hashed_keys, of_entry)?;
+        for ((key, _), clause) in hashed_keys.iter().zip(joint).zip(keys).filter(|((_, joint), _)| !joint) {
+            let Some(key) = *key else { continue };
             // Rows made unique come once each.
             let share = if matches!(i.what, What::Unique { .. }) {
                 1.0 / (buckets * batches)
             } else {
-                join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches)
+                let reversed = self.p.clauses[*clause].sides(o.relids, i.relids) == Some(false);
+                let of = (*clause, reversed, (buckets * batches).to_bits(), i.rows.to_bits());
+                match self.buckets.get(&of) {
+                    Some(known) => *known,
+                    None => {
+                        let found = join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches);
+                        self.buckets.insert(of, found);
+                        found
+                    }
+                }
             };
             bucket = bucket.min(share);
         }
@@ -1113,7 +1200,8 @@ impl<'s> Search<'s> {
             return Ok(None);
         }
         let y = self.rels[inner].relids;
-        let reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        let mut reads: Vec<BoundExpr> = y.single().and_then(|id| self.p.entry(id)).map(|e| e.reads.clone()).unwrap_or_default();
+        reads.extend(self.p.computed_reads(y));
         if (i.checks.is_empty() && reads.is_empty()) || (!extra.unique && matches!(how, Match::Semi | Match::Anti)) {
             return Ok(None);
         }
@@ -1152,7 +1240,7 @@ impl<'s> Search<'s> {
         for e in &by {
             plain.push(self.p.plain(e)?);
         }
-        let (distinct, guess) = join_size::groups(st, self.from, &plain, calls)?;
+        let (distinct, guess) = join_size::groups(st, &self.from, &plain, calls)?;
         let found = remembered(i.input(), calls, if guess { calls } else { distinct }, st.ctx.options.hash_mem);
         let Input { cost, again, .. } = found.input;
         Ok(Some(Path {
@@ -1207,6 +1295,17 @@ impl<'s> Search<'s> {
             return Ok(None);
         }
         (by.exprs, by.ops) = (exprs, ops);
+        // A condition above may have been made for any other member of a key's class. Those of this side are equal to
+        // the key in every row, so they stay in the output.
+        let side = self.rels[rel].relids;
+        let side = side.minus(self.p.not_passed_on(side));
+        for class in classes {
+            for m in &self.p.classes.get(class).members {
+                if !m.constant && !m.relids.is_empty() && m.relids.within(side) && !by.exprs.contains(&m.expr) && !by.same.contains(&m.expr) {
+                    by.same.push(m.expr.clone());
+                }
+            }
+        }
         let mut plain = Vec::with_capacity(by.exprs.len());
         for (e, op) in by.exprs.iter().zip(&by.ops) {
             plain.push((self.p.plain(e)?, crate::join::equality_families(st, *op)));
@@ -1232,7 +1331,7 @@ impl<'s> Search<'s> {
             return Ok(Some(with(by, Unique::Already, rel.rows, input.cost, input.keys.clone())));
         }
         let plain: Vec<BoundExpr> = plain.into_iter().map(|(e, _)| e).collect();
-        let (groups, _) = join_size::groups(st, self.from, &plain, rel.rows)?;
+        let (groups, _) = join_size::groups(st, &self.from, &plain, rel.rows)?;
         let count = by.exprs.len();
         let sorted = by.sorts.then(|| {
             let size = SortSize { rows: rel.rows, width: input.width, kept: None, memory: st.ctx.options.work_mem };

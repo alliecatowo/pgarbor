@@ -114,11 +114,13 @@ const DAYS_PER_MONTH: i128 = 30;
 /// True if `proc` is implemented here (exact name match against [`EXEC_OWNED`]).
 pub fn handles(proc: &BuiltinProc) -> bool {
     EXEC_OWNED.contains(&proc.name)
+        || pgarbor_types::func::VALIDATOR_PROCS.contains(&proc.prosrc)
         || pgarbor_types::func::TRIGGER_PROCS.contains(&proc.name)
         || crate::large_object::handles(proc.name)
         || crate::stats_import::NAMES.contains(&proc.name)
         || crate::xml_map::handles(proc.name)
         || crate::relsize::NAMES.contains(&proc.name)
+        || proc.name == crate::currtid::NAME
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
         || pgarbor_types::func::WAL_POSITION_PROCS.contains(&proc.name)
@@ -127,6 +129,9 @@ pub fn handles(proc: &BuiltinProc) -> bool {
 
 /// Evaluate an exec-owned scalar function (module docs).
 pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[TypeId]) -> Result<Datum> {
+    if pgarbor_types::func::VALIDATOR_PROCS.contains(&proc.prosrc) {
+        return validate_function_access(ex, proc, args);
+    }
     if crate::stats_import::NAMES.contains(&proc.name) {
         return crate::stats_import::call(ex, proc.name, args, arg_types);
     }
@@ -159,12 +164,53 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
     if crate::relsize::NAMES.contains(&proc.name) {
         return crate::relsize::call(ex, proc.name, args);
     }
+    if proc.name == crate::currtid::NAME {
+        return crate::currtid::call(ex, args);
+    }
     call_named(ex, proc.name, args)
 }
 
 /// Evaluate an exec-owned set-returning function (`pg_listening_channels`).
 pub fn call_set(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum]) -> Result<Vec<Datum>> {
     set_named(ex, proc.name, args)
+}
+
+/// The access part of a language validator (PG `CheckFunctionValidatorAccess`): the function must exist
+/// (42883), its language must name this validator (42501), and the caller needs EXECUTE on it. With
+/// `check_function_bodies` off the validator returns void after these checks. Checking a body is not
+/// implemented, so a call that would check one answers 0A000.
+fn validate_function_access(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
+    let Some(Datum::Oid(oid)) = args.first() else { return Err(bad_arg(0)) };
+    let snap = ex.cx.se.env.snapshot();
+    let user = snap.function(*oid).cloned();
+    let (language, name) = match &user {
+        Some(f) => (f.language, f.name.clone()),
+        None => match pgarbor_types::catalog_data::builtin_proc(*oid) {
+            Some(bp) => (bp.lang, bp.name.to_string()),
+            None => {
+                return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, format!("function with OID {oid} does not exist")))
+            }
+        },
+    };
+    let lang = snap
+        .language(language)
+        .ok_or_else(|| PgError::internal(format!("cache lookup failed for language {language}")))?;
+    if lang.validator != proc.oid {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("language validation function {} called for language {} instead of {}", proc.oid, language, lang.validator),
+        ));
+    }
+    // Builtin routines are executable by PUBLIC; a user routine needs EXECUTE on it.
+    if let Some(f) = &user {
+        crate::perm::require_call(&ex.cx, f)?;
+    }
+    // `check_function_bodies` is the session setting, read here as the GUC text.
+    let bodies_on = ex.cx.se.guc.get("check_function_bodies").is_none_or(|v| !matches!(v.as_str(), "off" | "false" | "0" | "no"));
+    if !bodies_on {
+        return Ok(Datum::Null);
+    }
+    Err(PgError::unimplemented("EXE-06", format!("body check of {} for function {name}", proc.name)))
 }
 
 /// Internal argument error for a value the evaluator should have coerced already (XX000).
@@ -291,6 +337,7 @@ fn seq_params_in(env: &CatalogEnv, relid: Oid) -> Result<SequenceParams> {
 
 /// [`seq_params_in`] over the executor's current catalog snapshot.
 fn sequence_params(ex: &Executor, relid: Oid) -> Result<SequenceParams> {
+    crate::temp::check_not_other_temp(&ex.se().env, relid, "access")?;
     seq_params_in(&ex.se().env, relid)
 }
 
@@ -500,8 +547,18 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
                     format!("transaction ID {id} is in the future"),
                 ));
             }
+            // Bootstrap and frozen ids are always committed; of the others below the oldest id
+            // the commit log says nothing (PG `TransactionIdInRecentPast`).
+            if id < FIRST_NORMAL_XID.into() {
+                return Ok(Datum::text("committed".to_string()));
+            }
+            if id < ex.txn().oldest_xid() {
+                return Ok(Datum::Null);
+            }
             let current = ex.txn().xid().unwrap_or_else(|| ex.txn().txn_id());
-            let status = if id < current {
+            let status = if id != current && ex.txn().is_running_xid(id) {
+                "in progress"
+            } else if id < current {
                 if ex.txn().was_rolled_back(id) {
                     "aborted"
                 } else {
@@ -608,7 +665,6 @@ fn signal_backend(ex: &Executor, pid: i32, terminate: bool) -> Result<bool> {
     let se = ex.se();
     let Some(target) = se.services.backend_role(pid) else { return Ok(false) };
     // A role dropped since its session logged in holds no privileges and is not a superuser.
-    let target = se.env.snapshot().role_by_name(&target).map_or(0, |r| r.oid);
     let graph = RoleGraph::build(se.env.snapshot(), se.env.database())?;
     check_may_signal(&graph, se.env.current_user(), &[target], terminate)?;
     let signalled = se.services.cancel_backend(pid, terminate)?;
@@ -711,6 +767,7 @@ mod tests {
             restart: None,
             cache: None,
             cycle: None,
+            logged: None,
         }
     }
 

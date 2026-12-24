@@ -70,6 +70,8 @@ pub struct SessionCtx<'a> {
     pub skipping_until_sync: bool,
     /// Handle to the COPY channel installed in the session (set at connection start; see `copy.rs`).
     pub copy: Option<crate::copy::CopyHandle>,
+    /// The row sink installed in the session (see `row_sink.rs`).
+    pub rows: Option<crate::row_sink::SharedRowSink>,
 }
 
 impl<'a> SessionCtx<'a> {
@@ -81,6 +83,7 @@ impl<'a> SessionCtx<'a> {
             portal_formats: HashMap::new(),
             skipping_until_sync: false,
             copy: None,
+            rows: None,
         }
     }
 }

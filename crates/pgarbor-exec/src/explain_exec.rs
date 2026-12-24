@@ -14,8 +14,8 @@
 //!    discarding result rows (DML inside EXPLAIN ANALYZE REALLY modifies data; the session wraps it in
 //!    the caller's transaction), take `PlanStream::actuals()` (pre-order per `build.rs` numbering: main
 //!    tree, then sub-plans in id order, then CTEs), measure `execution_ms` for the run and
-//!    `planning_ms` for step 2, and render with `explain_fmt::render_analyze(&plan, &opts,
-//!    &ActualStats{nodes, planning_ms, execution_ms})`. Restore `collect_stats = false` afterwards.
+//!    what planning took for step 2, and render with `explain_fmt::render_analyze(&plan, &opts,
+//!    &ActualStats{nodes, execution_ms})`. Restore `collect_stats = false` afterwards.
 //! 4. Result: `ExecResult::Rows` with column `QUERY PLAN` (`ColumnDesc` name `QUERY PLAN`, text, no
 //!    table); TEXT: one row per output line; YAML: ONE text row holding the whole document (lines joined
 //!    with `\n`, PG `do_text_output_oneline`); JSON: ONE row whose value is
@@ -24,7 +24,7 @@
 use pgarbor_common::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, Serialization, TriggerReport};
+use pgarbor_plan::explain_fmt::{render_analyze, ActualStats, ExplainSession, NodeActual, PlanningUsage, Serialization, TriggerReport};
 use pgarbor_plan::plan::{ColumnDesc, Plan};
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
@@ -50,6 +50,10 @@ const EXPLAIN_TAG: &str = "EXPLAIN";
 const CREATE_TABLE_AS_TAG: &str = "CREATE TABLE AS";
 
 pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<ExecResult> {
+    // PG `ExplainQuery`: the option list is checked before anything is planned or run.
+    if let Some(err) = &explain.option_error {
+        return Err(err.clone());
+    }
     let opts = &explain.options;
     let lines = match explain.statement.as_ref() {
         BoundStatement::Rewritten(rewritten) => {
@@ -114,7 +118,11 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     if let Some(cursor) = opts.cursor {
         planner.cursor_fraction = crate::spi::cursor_fraction(cx)?;
         planner.cursor_scroll = cursor.scroll;
+        // PG runs no cursor in parallel.
+        planner.parallel.workers_per_gather = 0;
     }
+    let before_plan = pgarbor_common::iocounts::current();
+    let mut memory = None;
     let t_plan = Instant::now();
     let plan = {
         // What the start of the plan leaves out is not shown, and takes no names.
@@ -133,11 +141,20 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
                 Ok(crate::spi::bind_context(cx, &cx.se.env, &[], crate::spi::transform_null_equals(cx)).into())
             }),
         };
-        let plan = pgarbor_plan::plan(stmt, &pctx)?;
+        let plan = if opts.memory {
+            let (plan, used) = pgarbor_common::memcount::measure(|| pgarbor_plan::plan(stmt, &pctx));
+            memory = Some(used.ok_or_else(|| {
+                PgError::unimplemented("SQL-14", "EXPLAIN option MEMORY in a program that does not count its allocations")
+            })?);
+            plan?
+        } else {
+            pgarbor_plan::plan(stmt, &pctx)?
+        };
         pctx.notices.take().into_iter().for_each(|n| cx.se.notice(n));
         plan
     };
     let planning_ms = elapsed_ms(t_plan);
+    let planning_buffers = pgarbor_common::iocounts::current().minus(before_plan);
     // What stable functions rule out when the plan starts is left out too, so that the plan shown is the one that
     // runs. A generic plan explained without values for its parameters keeps everything.
     let plan = match crate::part_prune::at_start(cx, &plan) {
@@ -151,15 +168,19 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
 
     // Step 3: render, running the plan first when ANALYZE was requested.
     let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
-    let session = ExplainSession { planner, settings };
+    let session = ExplainSession {
+        planner,
+        settings,
+        planning: PlanningUsage { ms: planning_ms, buffers: planning_buffers, memory },
+        io_timing: cx.se.guc.get_bool("track_io_timing"),
+    };
     if opts.analyze {
-        analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
+        analyze_lines(cx, stmt, &plan, opts, &session)
     } else {
         cx.se.options.explain_only = true;
-        let checked = check_privileges_only(cx, &plan);
+        let checked = check_privileges_only(cx, &plan).and_then(|()| crate::runtime::lock_plan_tables(cx, &plan));
         cx.se.options.explain_only = false;
         checked?;
-        crate::runtime::lock_plan_tables(cx, &plan)?;
         pgarbor_plan::explain_plan(&plan, opts, &session)
     }
 }
@@ -207,7 +228,6 @@ fn analyze_lines(
     plan: &Plan,
     opts: &ExplainOptions,
     session: &ExplainSession,
-    planning_ms: f64,
 ) -> Result<Vec<String>> {
     cx.se.options.collect_stats = true;
     let run = run_instrumented(cx, stmt, plan, opts.serialize);
@@ -216,7 +236,7 @@ fn analyze_lines(
         Some(done) => done,
         None => return Ok(Vec::new()),
     };
-    let actual = ActualStats { nodes, triggers, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
+    let actual = ActualStats { nodes, triggers, execution_ms, serialization: opts.serialize.map(|_| serialization) };
     render_analyze(plan, opts, session, &actual)
 }
 

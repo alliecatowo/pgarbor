@@ -176,8 +176,12 @@ fn find_cast_depth(env: &dyn TypeEnv, source: Oid, target: Oid, ctx: CastContext
     // Array pair: element-wise coercion (int2vector / oidvector targets excluded, as in PG).
     if depth < MAX_DEPTH && target != oids::OIDVECTOR && target != oids::INT2VECTOR {
         if let (Some(se), Some(te)) = (element_type_of(env, source), element_type_of(env, target)) {
-            if let Some(p) = find_cast_depth(env, se, te, ctx, depth + 1) {
-                return Some(CastPathway::ArrayCoerce(Box::new(p)));
+            // An anonymous record is taken apart only where it is written: PG `find_coercion_pathway`
+            // has no way from `record[]` to an array of a composite type.
+            match find_cast_depth(env, se, te, ctx, depth + 1) {
+                Some(CastPathway::RecordCoerce) if se == oids::RECORD => {}
+                Some(p) => return Some(CastPathway::ArrayCoerce(Box::new(p))),
+                None => {}
             }
         }
     }

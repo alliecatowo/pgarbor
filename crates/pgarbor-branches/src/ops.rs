@@ -196,6 +196,7 @@ pub fn delete(dir: &mut dyn KvWrite, ctx: &OpCtx, branch: &BranchRef, opts: &Del
         return Err(error::cannot_delete_default(&rec.name));
     }
     let name = rec.name.clone();
+    directory::require_no_prepared(&*dir, &rec.id, &name)?;
     rec.state = BranchState::Deleted;
     rec.deleted_at_seq = ctx.commit_seq;
     rec.deleted_unix_ms = ctx.now_unix_ms;

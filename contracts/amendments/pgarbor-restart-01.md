@@ -33,7 +33,7 @@ Around every execution: the mark, a settings level (left alone where the stateme
 large object descriptor and cursor levels, deferred trigger events. All are undone when the error is
 `catalog_retry`. Functions' queued PREPARE/DEALLOCATE are dropped. Notices already sent ahead of a lock wait
 are not sent again. PL/pgSQL handlers, `WHEN others` included, never catch `catalog_retry`.
-There are no per-table statistics counters to undo.
+
 
 ## Fewer restarts
 
@@ -47,7 +47,7 @@ There are no per-table statistics counters to undo.
 
 | Place | What happens |
 |---|---|
-| `run_stmt::run_attempts`, `portal::start_stream` | run again (100 attempts), undone by `with_exec`; not after COPY data or a procedure's commit |
+| `run_stmt::run_attempts`, `portal::start_stream` | run again (100 attempts), undone by `with_exec`; not after output has left or a procedure's commit |
 | `run_stmt::vacuum_in_own_transactions` | the relation's own transaction is rolled back and redone |
 | `txn_block` deferred events at COMMIT | run again, undone by `with_exec` |
 | `txn_block::remove_temp_objects` | whole transaction rolled back and redone |
@@ -60,8 +60,22 @@ There are no per-table statistics counters to undo.
 | `txn::ExecCatalogStore` | after a row was written: XX000 `tuple concurrently updated` |
 | raised by `txn.rs` locks, `node_scan`, `analyze`, `utility` LOCK TABLE, `partition` routing | handled by the loops above |
 
+## Catalog rows the statement has written
+
+A statement that waited for a table lock is run again also when it has written the catalog itself (CTAS,
+SELECT INTO, a DO block or function that creates a table): the attempt is undone, the catalog rows with it.
+
+## Output that has left
+
+Rows sent while the query runs, and COPY data, cannot be taken back. The first of either sets
+`Txn::output_left`. From then on the statement gets the locks it asks for and goes on with its snapshot and
+catalog, as PostgreSQL does. A statement of a function can still be run again by itself. Notices the client has
+from an abandoned attempt are not sent again, by the lock-wait sender or with the rows.
+
+Abandoning an attempt also restores what it counted for the table statistics.
+
 ## What remains different
 
 A restart still happens when a relation the statement uses was changed while it ran. Effects outside the
 database that a function had before that (a file written by `lo_export` or `COPY TO`) happen again, with the
-same content. After COPY data has gone to or from the client the statement fails with 40001 instead.
+same content.

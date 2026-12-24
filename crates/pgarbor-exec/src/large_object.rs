@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
-use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+use pgarbor_catalog::acl::{effective_acl, privilege_mask_of, AclObject, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::sysfuncs::privs;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
@@ -40,6 +40,8 @@ const NAMES: &[&str] = &[
     "lo_creat", "lo_create", "lo_open", "lo_close", "loread", "lowrite", "lo_lseek", "lo_lseek64",
     "lo_tell", "lo_tell64", "lo_truncate", "lo_truncate64", "lo_unlink", "lo_from_bytea", "lo_get",
     "lo_put", "has_largeobject_privilege", "lo_import", "lo_export",
+    // Only the executor can tell whether a large object exists.
+    "pg_get_object_address",
 ];
 
 pub(crate) fn handles(name: &str) -> bool {
@@ -273,7 +275,10 @@ fn require_access(ex: &mut Executor, oid: Oid, mode: u32) -> Result<Meta> {
     let env = &ex.cx.se.env;
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let user = env.current_user();
-    let held = |bit: u32| mode & bit == 0 || has_privilege(&graph, user, meta.owner, &acl, bit).unwrap_or(false);
+    // The predefined data roles hold nothing on a large object.
+    let held = |bit: u32| {
+        mode & bit == 0 || privilege_mask_of(AclObject::LargeObject, &graph, user, meta.owner, &acl, bit, false).is_ok_and(|mask| mask == bit)
+    };
     // PG inv_open: `lo_compat_privileges` skips the open-time SELECT and UPDATE checks.
     if graph.is_superuser(user) || ex.cx.se.guc.get_bool("lo_compat_privileges") || (held(acl_mode::SELECT) && held(acl_mode::UPDATE)) {
         return Ok(meta);
@@ -652,6 +657,12 @@ pub(crate) fn call(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datu
                 let kv = if as_of_statement { AsOfStatement::new(&*ex.cx) } else { AsOfStatement::latest(&*ex.cx.txn) };
                 let Some(meta) = lo::get(&kv, oid)? else { return Ok(None) };
                 Ok(Some((meta.owner, lo::get_acl(&kv, oid)?)))
+            })
+        }
+        "pg_get_object_address" => {
+            let cx = &*ex.cx;
+            pgarbor_catalog::sysfuncs::object_address::object_address(&cx.se.env, args, &|oid| {
+                Ok(lo::get(&AsOfStatement::latest(&*cx.txn), oid)?.is_some())
             })
         }
         "lo_import" => {

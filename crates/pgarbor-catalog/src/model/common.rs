@@ -94,6 +94,8 @@ pub enum ObjClass {
     /// pg_statistic_ext (amendment pgarbor-catalog-statistics).
     Statistic,
     TsDictionary,
+    TsParser,
+    TsTemplate,
     /// pg_transform (amendment pgarbor-catalog-languages).
     Transform,
     Policy,
@@ -151,6 +153,8 @@ impl ObjClass {
             ObjClass::Subscription => PG_SUBSCRIPTION,
             ObjClass::Statistic => PG_STATISTIC_EXT,
             ObjClass::TsDictionary => PG_TS_DICT,
+            ObjClass::TsParser => 3601,
+            ObjClass::TsTemplate => 3764,
             ObjClass::Transform => PG_TRANSFORM,
             ObjClass::ForeignDataWrapper => PG_FOREIGN_DATA_WRAPPER,
             ObjClass::ForeignServer => PG_FOREIGN_SERVER,
@@ -195,6 +199,8 @@ impl ObjClass {
             PG_TS_CONFIG => ObjClass::TsConfig,
             PG_STATISTIC_EXT => ObjClass::Statistic,
             PG_TS_DICT => ObjClass::TsDictionary,
+            3601 => ObjClass::TsParser,
+            3764 => ObjClass::TsTemplate,
             PG_TRANSFORM => ObjClass::Transform,
             PG_FOREIGN_DATA_WRAPPER => ObjClass::ForeignDataWrapper,
             PG_FOREIGN_SERVER => ObjClass::ForeignServer,
@@ -230,6 +236,11 @@ impl ObjectAddress {
     }
     pub const fn type_(oid: Oid) -> ObjectAddress {
         ObjectAddress::new(ObjClass::Type, oid)
+    }
+    /// A type that a stored text names although its object does not depend on it, as in `q.*::tt` over
+    /// a `FROM` function: renaming the type rewrites the text, and there is no `pg_depend` row.
+    pub const fn type_in_text(oid: Oid) -> ObjectAddress {
+        ObjectAddress { class: ObjClass::Type, oid, sub_id: -1 }
     }
     pub const fn namespace(oid: Oid) -> ObjectAddress {
         ObjectAddress::new(ObjClass::Namespace, oid)
@@ -338,15 +349,31 @@ pub struct StoredExpr {
     /// name written after `AS`, and the text writes `AS` for both, as PG prints them.
     #[serde(default)]
     pub xml_names: Vec<Vec<String>>,
-    /// The columns each composite type (and relation) had when the text was written. PG stores a row's
-    /// fields by column number, so one added or dropped later must not change what the text means.
-    /// Empty for text written before this was recorded (amendment pgarbor-catalog-stored-shapes).
+    /// The columns each relation or composite type had when the text was written. PG stores column
+    /// numbers, so one added or dropped later must not change what a name, a column alias list or a
+    /// `ROW(...)` in the text means. Empty for text written before this was recorded (amendment
+    /// pgarbor-catalog-stored-shapes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<RelShape>,
     /// DDL-time only: the bound expression is a bare NULL constant. PG makes no pg_attrdef row for
     /// such a column default (`AddRelationNewConstraints`).
     #[serde(skip)]
     pub null_const: bool,
+}
+
+/// The columns of one relation as a stored text saw them (see `StoredExpr::shapes`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelShape {
+    pub rel: Oid,
+    /// The highest column number then.
+    pub natts: i16,
+    /// The column numbers already dropped then.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped: Vec<i16>,
+    /// The highest column number a function returning this row type had then, when a reprint of the text
+    /// has since raised `natts`: the text's alias lists for functions stay as wide as they were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub function_natts: Option<i16>,
 }
 
 /// One conversion used by a stored expression (see `StoredExpr::casts`).
@@ -360,17 +387,6 @@ pub struct StoredCast {
     pub context: u8,
     /// b'f' function, b'b' binary-coercible, b'i' I/O conversion.
     pub method: u8,
-}
-
-/// The columns of one relation as a stored text saw them (see `StoredExpr::shapes`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RelShape {
-    pub rel: Oid,
-    /// The highest column number then.
-    pub natts: i16,
-    /// The column numbers already dropped then.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dropped: Vec<i16>,
 }
 
 impl StoredExpr {
@@ -473,6 +489,14 @@ pub struct DescriptionKey {
     pub objoid: Oid,
     pub classoid: Oid,
     pub objsubid: i32,
+}
+
+/// Key of a pg_seclabel / pg_shseclabel row: the labelled object and the label provider that owns
+/// the label (amendment pgarbor-catalog-seclabel). `provider` is the provider name, as registered.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecLabelKey {
+    pub target: DescriptionKey,
+    pub provider: String,
 }
 
 impl fmt::Display for ObjectAddress {

@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 // CONTRACT
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogData {
+    /// Another value after every change of `stats` (`persist::stats`); 0 before the first.
+    pub stats_stamp: (u64, u64),
     pub namespaces: BTreeMap<Oid, Namespace>,
     pub relations: BTreeMap<Oid, Relation>,
     pub indexes: BTreeMap<Oid, Index>,
@@ -23,6 +25,8 @@ pub struct CatalogData {
     pub memberships: BTreeMap<Oid, RoleMembership>,
     pub databases: BTreeMap<Oid, Database>,
     pub descriptions: BTreeMap<DescriptionKey, String>,
+    /// Security labels by object and provider (amendment pgarbor-catalog-seclabel).
+    pub seclabels: BTreeMap<SecLabelKey, String>,
     pub triggers: BTreeMap<Oid, crate::model::object::Trigger>,
     /// Extensibility objects (operators, aggregate definitions, operator families/classes, casts,
     /// conversions, collations, extensions), amendment pgarbor-catalog-09.
@@ -109,7 +113,7 @@ impl CatalogData {
             ObjKind::Stats => self.stats.remove(&oid).is_some(),
             ObjKind::Tablespace => self.tablespaces.remove(&oid).is_some(),
             ObjKind::ParameterAcl => self.parameter_acls.remove(&oid).is_some(),
-            ObjKind::Description => false,
+            ObjKind::Description | ObjKind::SecLabel => false,
         }
     }
 
@@ -131,7 +135,7 @@ impl CatalogData {
             ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
             ObjKind::Tablespace => CatalogObject::Tablespace(self.tablespaces.get(&oid)?.clone()),
             ObjKind::ParameterAcl => CatalogObject::ParameterAcl(self.parameter_acls.get(&oid)?.clone()),
-            ObjKind::Description => return None,
+            ObjKind::Description | ObjKind::SecLabel => return None,
         })
     }
 
@@ -178,7 +182,7 @@ impl CatalogData {
     pub fn max_oid(&self) -> Oid {
         let mut m: Oid = 0;
         let mut see = |o: Oid| {
-            if o > m {
+            if o > m && o < crate::ri_rows::UPGRADE_OIDS {
                 m = o;
             }
         };
@@ -198,7 +202,7 @@ impl CatalogData {
             see(r.oid);
             see(r.rowtype);
             see(r.array_type);
-            if let Some(t) = r.toast {
+            if let Some(t) = &r.toast {
                 see(t.table);
                 see(t.index);
             }
@@ -232,7 +236,7 @@ impl CatalogData {
         self.relations.values().any(|r| {
             r.rowtype == oid
                 || r.array_type == oid
-                || r.toast.is_some_and(|t| t.table == oid || t.index == oid)
+                || r.toast.as_ref().is_some_and(|t| t.table == oid || t.index == oid)
                 || r.columns.iter().any(|c| c.default.as_ref().is_some_and(|d| d.oid == oid))
                 || r.policies.iter().any(|p| p.oid == oid)
                 || r.rules.iter().any(|p| p.oid == oid)

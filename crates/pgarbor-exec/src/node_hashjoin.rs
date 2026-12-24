@@ -20,7 +20,7 @@
 //! * `Semi`: emit `o` at the first match.   * `Anti`: emit `o` if there was no match.
 //! * `Right`: matches as Inner; after the outer side is exhausted emit `NULLs ++ inner` for every inner
 //!   entry (including NULL-key rows) never matched.   * `Full`: Left behavior plus the Right tail.
-//! Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
+//! Candidates of a bucket are walked newest first (the order of PG's chains). Multiple matches produce multiple output rows; emit lazily (keep a pending-output queue so `next`
 //! returns one row per call). Output row = `outer ++ inner` (Semi/Anti: outer only).
 //! `rescan(params)`: rescan the outer child; the build side is reused when the epoch is unchanged,
 //! otherwise rebuilt after rescanning the inner child.
@@ -30,6 +30,7 @@ use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
 
@@ -126,10 +127,10 @@ impl HashJoinOp {
         }
         let mut key_cols = Vec::with_capacity(outer_keys.len());
         for (o, i) in outer_keys.iter().zip(inner_keys.iter()) {
-            if o.ty.oid != i.ty.oid {
+            let Some(ty) = join_key_type(o.ty, i.ty) else {
                 return Err(PgError::internal("hash join key types differ"));
-            }
-            key_cols.push(KeyColumn::asc(o.ty));
+            };
+            key_cols.push(KeyColumn::asc(ty));
         }
         Ok(HashJoinOp {
             join_type,
@@ -184,10 +185,11 @@ impl HashJoinOp {
             self.report = None;
             return Ok(());
         };
-        let key_types: Vec<TypeId> = self.inner_keys.iter().map(|k| k.ty).collect();
+        let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
         let built = hash_join_space::report(*size, &rows, || {
             let hash = |e: &InnerEntry| {
                 let keys = eval_exprs(ex, &self.inner_keys, &e.row)?;
+                let keys: Vec<Datum> = keys.into_iter().zip(&key_types).map(|(v, ty)| widen_join_key(v, *ty)).collect();
                 hash_join_space::hash_keys(ex, &key_types, &keys)
             };
             self.entries.iter().map(hash).collect()
@@ -266,12 +268,13 @@ impl RowSource for HashJoinOp {
             };
 
             // Examine the next candidate of this outer row's bucket (one per loop turn, so output
-            // stays lazy and interrupts are polled between candidates).
+            // stays lazy and interrupts are polled between candidates). PG's `nodeHash.c` adds each
+            // inner tuple at the head of its chain, so the newest inner row is the first candidate.
             let cand = probe
                 .key
                 .as_ref()
                 .and_then(|k| self.table.get(k))
-                .and_then(|bucket| bucket.get(probe.next_cand))
+                .and_then(|bucket| bucket.len().checked_sub(probe.next_cand + 1).and_then(|at| bucket.get(at)))
                 .copied();
             match cand {
                 Some(idx) => {
@@ -362,14 +365,15 @@ impl RowSource for HashJoinOp {
 fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[Datum]) -> Result<Option<Vec<u8>>> {
     let mut values: Vec<Datum> = Vec::with_capacity(exprs.len());
     let mut has_null = false;
-    for e in exprs {
-        let v = eval(ex, e, row)?;
+    for (e, col) in exprs.iter().zip(cols) {
+        let v = widen_join_key(eval(ex, e, row)?, col.ty);
         has_null |= v.is_null();
         values.push(v);
     }
     if has_null {
         return Ok(None);
     }
+    pgarbor_types::keycodec::refuse_indeterminate_hash(cols, &values)?;
     let bytes = encode_key_vec(&ex.se().env, cols, &values)?;
     Ok(Some(bytes))
 }
@@ -505,7 +509,7 @@ mod tests {
             src(Vec::new()),
             src(Vec::new()),
             vec![BoundExpr::input_ref(0, TypeId::INT4)],
-            vec![BoundExpr::input_ref(0, TypeId::INT8)],
+            vec![BoundExpr::input_ref(0, TypeId::TEXT)],
             None,
             2,
             2,
@@ -535,11 +539,12 @@ mod tests {
         let got = run(JoinType::Inner, outer, inner, None)?;
         assert_eq!(
             got,
+            // The newest inner row of a key comes first, as in PostgreSQL 18.6 (the chain head).
             vec![
-                cat(int_row(Some(1), 10), int_row(Some(1), 20)),
                 cat(int_row(Some(1), 10), int_row(Some(1), 21)),
-                cat(int_row(Some(1), 11), int_row(Some(1), 20)),
+                cat(int_row(Some(1), 10), int_row(Some(1), 20)),
                 cat(int_row(Some(1), 11), int_row(Some(1), 21)),
+                cat(int_row(Some(1), 11), int_row(Some(1), 20)),
             ]
         );
         Ok(())

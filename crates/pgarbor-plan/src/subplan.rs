@@ -41,8 +41,11 @@
 //!   reference to two levels out must become a parameter of the nested sub-plan (its `args`), which the
 //!   enclosing walk then resolves in turn.
 //! * `pull_up_sublinks` does not convert anything (the contract allows it); see the function docs.
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
+use crate::semijoin::keeps_a_row;
+use pgarbor_types::keycodec::common_hash_type;
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, DistinctSpec, QueryBody, ExprKind, FrameBound, OpRef, OuterRef, SubLink, SubLinkKind, SubPlanRef};
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::compare::{is_hashable, is_orderable};
 use pgarbor_types::{oids, TypeId};
@@ -63,12 +66,14 @@ pub fn process_sublinks(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr
     // Bottom-up: the `test` expression of a sub-link is already processed when the sub-link itself
     // is turned into a sub-plan (`map_children` visits `SubLink::test`).
     let collation = e.collation;
-    let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
-    let done = match kind {
-        ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
-        other => BoundExpr { kind: other, ty, collation: own },
-    };
-    Ok(done.keep_collation(collation))
+    sharing_row(st, row_comparison(&e), |st| {
+        let BoundExpr { kind, ty, collation: own } = e.map_children(&mut |c| process_sublinks(&mut *st, c))?;
+        let done = match kind {
+            ExprKind::SubLink(sl) => make_subplan(st, *sl, ty)?,
+            other => BoundExpr { kind: other, ty, collation: own },
+        };
+        Ok(done.keep_collation(collation))
+    })
 }
 
 /// Does `e` hold a sub-select that is not a sub-plan yet?
@@ -83,11 +88,13 @@ pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: Bound
     if !has_sublink(&e) || vars.contains(&e) {
         return Ok(e);
     }
-    let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
-    match kind {
-        ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
-        kind => Ok(BoundExpr { kind, ty, collation }),
-    }
+    sharing_row(st, row_comparison(&e), |st| {
+        let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
+        match kind {
+            ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
+            kind => Ok(BoundExpr { kind, ty, collation }),
+        }
+    })
 }
 
 /// [`process_sublinks_over`] for the operands of `e`, a call that is evaluated here whatever its input has.
@@ -100,7 +107,9 @@ pub fn process_parts_over(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExp
 pub fn compute_keys<'k>(st: &mut PlannerState, child: PlanNode, keys: impl Iterator<Item = &'k BoundExpr>) -> Result<PlanNode> {
     let mut vars = child.vars.clone();
     for key in keys {
-        if has_sublink(key) && !vars.contains(key) {
+        // A volatile key must be computed once per row: what sorts on it and what groups by it read the same value.
+        let once = has_sublink(key) || key.volatility() == Volatility::Volatile;
+        if once && !vars.contains(key) {
             vars.push(key.clone());
         }
     }
@@ -147,13 +156,36 @@ pub fn pull_up_sublinks(st: &mut PlannerState, plan: LogicalPlan, quals: Vec<Bou
 
 /// Plan one sub-link (`sl`, already processed for its `test`) into a `SubPlan` expression of type `ty`.
 fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
-    if !st.ctx.options.for_explain {
+    let ahead = std::mem::take(&mut st.planning_ahead);
+    if !ahead && st.preplanned.is_empty() && !st.ctx.options.for_explain {
         return plan_sublink(st, sl, ty);
     }
     let written = BoundExpr::new(ExprKind::SubLink(Box::new(sl.clone())), ty);
-    let planned = plan_sublink(st, sl, ty)?;
-    st.converted.push((st.cur_level, written, planned.clone()));
+    if !ahead {
+        let level = st.cur_level;
+        if let Some(found) = st.preplanned.iter().position(|(l, w, _)| *l == level && *w == written) {
+            return Ok(st.preplanned.remove(found).2);
+        }
+    }
+    let planned = plan_sublink(st, sl, ty);
+    st.planning_ahead = ahead;
+    let planned = planned?;
+    if st.ctx.options.for_explain {
+        st.converted.push((st.cur_level, written.clone(), planned.clone()));
+    }
+    if ahead {
+        st.preplanned.push((st.cur_level, written, planned.clone()));
+    }
     Ok(planned)
+}
+
+/// `e` with its sub-links planned now, as [`process_sublinks_over`] would when the node is made: the node gets these
+/// same sub-plans, and until then their costs are known.
+pub(crate) fn plan_ahead(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr) -> Result<BoundExpr> {
+    let saved = std::mem::replace(&mut st.planning_ahead, true);
+    let planned = process_sublinks_over(st, vars, e);
+    st.planning_ahead = saved;
+    planned
 }
 
 /// What the input of a node has computed keeps its sub-links as written, which is how it is found
@@ -176,7 +208,79 @@ pub(crate) fn name_subplans(converted: &[(u32, BoundExpr, BoundExpr)], node: &mu
     node.ordering.iter_mut().try_for_each(|k| own(&mut k.expr))
 }
 
-fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+/// Is `e` a row comparison with a sub-select, as the binder builds it?
+fn row_comparison(e: &BoundExpr) -> bool {
+    matches!(&e.kind, ExprKind::SubLink(sl) if sl.kind == SubLinkKind::Row && sl.test.is_some())
+}
+
+/// Run `plan` over an expression. When it is a row comparison with a sub-select, the fields it reads are planned as
+/// reads of one sub-plan.
+fn sharing_row<T>(st: &mut PlannerState, comparison: bool, plan: impl FnOnce(&mut PlannerState) -> Result<T>) -> Result<T> {
+    if !comparison {
+        return plan(st);
+    }
+    let outer = st.row_shared.replace(None);
+    let planned = plan(st);
+    st.row_shared = outer;
+    planned
+}
+
+/// Plan a sub-link. A `SubLink{Row}` with a `test` is a row comparison: the sub-plan runs there for each input
+/// row, and the fields in the test read its row.
+fn plan_sublink(st: &mut PlannerState, mut sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
+    if sl.kind != SubLinkKind::Row {
+        return plan_one_sublink(st, sl, ty);
+    }
+    let compared = sl.test.take();
+    let query = std::sync::Arc::clone(&sl.subquery);
+    let shared = st.row_shared.take();
+    let mut sub = match &shared {
+        Some(Some((planned, sub))) if *planned == query => sub.clone(),
+        _ => {
+            let BoundExpr { kind, .. } = plan_one_sublink(st, sl, TypeId::of(oids::RECORD))?;
+            let ExprKind::SubPlan(sub) = kind else {
+                return Err(PgError::internal("row sub-link without a sub-plan"));
+            };
+            *sub
+        }
+    };
+    let Some(compared) = compared else {
+        st.row_shared = shared.map(|_| Some((query, sub.clone())));
+        return Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty));
+    };
+    // An InitPlan runs once by itself: the comparison is an ordinary expression over its row.
+    if sub.args.is_empty() {
+        return Ok(*compared);
+    }
+    sub.test = Some(compared);
+    Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
+}
+
+/// The query of an `EXISTS` without what only says which rows it returns, when that does not change whether there
+/// is one (PG `simplify_EXISTS_query`): its target list is never computed, volatile functions in it included.
+fn without_output(query: &BoundQuery) -> Option<BoundQuery> {
+    let QueryBody::Select(select) = &query.body else { return None };
+    if select.has_aggs || select.has_windows || select.has_target_srfs || select.having.is_some() || select.group_by.sets.is_some() {
+        return None;
+    }
+    if query.offset.is_some() || !query.locking.is_empty() || query.limit.as_ref().is_some_and(|limit| !keeps_a_row(limit)) {
+        return None;
+    }
+    let mut query = query.clone();
+    query.output.clear();
+    query.order_by.clear();
+    query.limit = None;
+    query.limit_with_ties = false;
+    if let QueryBody::Select(select) = &mut query.body {
+        select.target_list.clear();
+        select.group_by.exprs.clear();
+        select.distinct = DistinctSpec::None;
+        select.windows.clear();
+    }
+    Some(query)
+}
+
+fn plan_one_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundExpr> {
     let SubLink { kind, test, ops, eq_ops, subquery } = sl;
     // Nested planning: registers the sub-query's own level and plans its body (no setrefs).
     // One row answers EXISTS; ANY and ALL are expected to read half of them.
@@ -185,7 +289,16 @@ fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
         SubLinkKind::Any | SubLinkKind::All => 0.5,
         _ => 0.0,
     };
-    let mut root = planner::plan_query_share(&mut *st, &subquery, fraction)?;
+    // The levels entered for the sub-query are below the one whose expression holds it: what tells how far out of
+    // a sub-plan a column is (`PlannerState::levels_out`).
+    let around = st.level_stack.clone();
+    if around.last() != Some(&st.cur_level) {
+        st.level_stack.push(st.cur_level);
+    }
+    let tested = (kind == SubLinkKind::Exists).then(|| without_output(&subquery)).flatten();
+    let planned = planner::plan_query_share(&mut *st, tested.as_ref().unwrap_or(&*subquery), fraction);
+    st.level_stack = around;
+    let mut root = planned?;
     let mut corr = Correlation::default();
     correlate_body(st, &mut root, &mut corr)?;
     // An aggregate this level evaluates for the sub-query is a result of its Aggregate node.
@@ -200,8 +313,35 @@ fn plan_sublink(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     }
     let n_params = corr.args.len() as u32;
     let is_initplan = n_params == 0;
-    let use_hash = kind == SubLinkKind::Any && is_initplan && hash_ok(st, test.as_deref(), &ops, &root)?;
+    // PG `build_subplan` hashes when no parameter comes from the level that owns the sub-plan; one from further out
+    // has the table built again when it changes.
+    let unrelated = corr.args.iter().all(|a| matches!(&a.kind, ExprKind::Column(c) if c.levels_up > 0));
+    let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
+    // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
+    // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
+    let top = match &root.kind {
+        NodeKind::Project(p) if matches!(p.input.kind, NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_)) => &p.input.kind,
+        kind => kind,
+    };
+    let kept = matches!(
+        top,
+        NodeKind::Materialize(_) | NodeKind::FunctionScan(_) | NodeKind::CteScan(_) | NodeKind::WorkTableScan(_) | NodeKind::Sort(_)
+    );
+    if is_initplan && !use_hash && !kept && matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
+        // EXPLAIN prints above a Result what it computes, not the sub-query as it was written.
+        let computed = match &root.kind {
+            NodeKind::Result(r) => Some(r.exprs.clone()),
+            _ => None,
+        };
+        root = crate::join::materialized(st, root)?;
+        if let Some(computed) = computed {
+            root.vars = computed;
+        }
+    }
     // Reserve the id after the body is planned: sub-plans created while planning the body come first.
+    if is_initplan {
+        crate::initplans::note_subplan(st, kind, use_hash, &root.est);
+    }
     let id = st.subplans.len() as u32;
     st.subplans.push(SubPlanDef {
         id,
@@ -222,20 +362,24 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         Some(t) => t,
         None => return Ok(false),
     };
-    if ops.is_empty() || ops.iter().any(|o| o.name != "=") {
+    // Equal keys answer for an operator only if it is the equality of an operator class: any other is called.
+    let equality = |o: &OpRef| {
+        let member = |method: IndexMethod, strategy| !st.ctx.env.families_of(o.op, method.am_oid(), strategy).is_empty();
+        o.name == "=" && (member(IndexMethod::Btree, 3) || member(IndexMethod::Hash, 1))
+    };
+    if ops.is_empty() || !ops.iter().all(equality) {
         return Ok(false);
     }
     let lefts: Vec<&BoundExpr> = match &test.kind {
         ExprKind::Row(r) => r.args.iter().collect(),
         _ => vec![test],
     };
-    // The hash table keys one column (`eval_hashed_any`): a multi-column test needs per-row
-    // three-valued row comparison, so it is never hashed.
-    if lefts.len() != 1 || lefts.len() != ops.len() || lefts.len() != root.out.len() {
+    if lefts.len() != ops.len() || lefts.len() != root.out.len() {
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        if !hashes(st.ctx.env, left.ty, col.ty)? {
+        let across = left.ty != col.ty && common_hash_type(left.ty, col.ty).is_some();
+        if !across && !hashes(st.ctx.env, left.ty, col.ty)? {
             return Ok(false);
         }
     }
@@ -259,7 +403,7 @@ pub(crate) struct Correlation {
     /// Parameter values, in the owning level's terms (`Column{levels_up: k - 1}` for `Column{levels_up: k}`).
     pub(crate) args: Vec<BoundExpr>,
     /// Worst volatility of the body's expressions.
-    volatility: Volatility,
+    pub(crate) volatility: Volatility,
 }
 
 impl Default for Correlation {
@@ -273,16 +417,15 @@ impl Default for Correlation {
 pub(crate) fn correlate_body(st: &PlannerState, root: &mut PlanNode, corr: &mut Correlation) -> Result<()> {
     let root_level = root.level;
     // Levels of derived tables and WITH queries inside the sub-query itself are not outer levels.
-    correlate_tree(root, &|level| st.levels_below(level, root_level), corr)
+    correlate_tree(root, &|level, levels_up| st.levels_out(level, root_level, levels_up), corr)
 }
 
-/// [`correlate_body`]; `below` tells how many query levels a node's level is under the root's.
-fn correlate_tree(root: &mut PlanNode, below: &dyn Fn(u32) -> u32, corr: &mut Correlation) -> Result<()> {
+/// [`correlate_body`]; `out` tells how many levels out of the root's a column of a node's level is (0: not outside).
+fn correlate_tree(root: &mut PlanNode, out: &dyn Fn(u32, u32) -> u32, corr: &mut Correlation) -> Result<()> {
     let Correlation { keys, args, volatility } = corr;
     visit_node_exprs_mut(root, 0, &mut |x: &mut BoundExpr, level: u32, loops: u32| -> Result<()> {
-        let below = below(level);
         let taken = std::mem::replace(x, BoundExpr::bool_const(false));
-        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, below, loops, keys, args) })?;
+        let rewritten = taken.transform(&mut |n: BoundExpr| -> Result<BoundExpr> { correlate_column(n, &|levels_up| out(level, levels_up), loops, keys, args) })?;
         let v = rewritten.volatility();
         if v > *volatility {
             *volatility = v;
@@ -293,24 +436,24 @@ fn correlate_tree(root: &mut PlanNode, below: &dyn Fn(u32) -> u32, corr: &mut Co
 }
 
 /// Replace one reference to a column outside the sub-query by a parameter reference (other expressions
-/// are returned as is). The expression sits `below` levels under the sub-query's own and on the inner
-/// side of `loops` nested loops, each of which puts its own parameters before the sub-plan's.
+/// are returned as is). `out` maps its `levels_up` to the levels out of the sub-query's own, and the expression sits
+/// on the inner side of `loops` nested loops, each of which puts its own parameters before the sub-plan's.
 fn correlate_column(
     n: BoundExpr,
-    below: u32,
+    out: &dyn Fn(u32) -> u32,
     loops: u32,
     keys: &mut Vec<(u32, u32, i16)>,
     args: &mut Vec<BoundExpr>,
 ) -> Result<BoundExpr> {
     let col = match &n.kind {
-        ExprKind::Column(c) if c.levels_up > below => Some(*c),
+        ExprKind::Column(c) => Some((*c, out(c.levels_up))),
         _ => None,
     };
-    let c = match col {
-        Some(c) => c,
-        None => return Ok(n),
+    let (c, levels) = match col {
+        Some((c, levels)) if levels > 0 => (c, levels),
+        _ => return Ok(n),
     };
-    let key = (c.levels_up - below, c.rt_index, c.attnum);
+    let key = (levels, c.rt_index, c.attnum);
     let index = match keys.iter().position(|k| *k == key) {
         Some(i) => i,
         None => {
@@ -380,6 +523,7 @@ fn visit_frame_bound(b: &mut FrameBound, f: &mut dyn FnMut(&mut BoundExpr) -> Re
 /// The expressions of one node kind (exhaustive over `NodeKind`; children are visited by the caller).
 fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -> Result<()>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             visit_vec(&mut n.exprs, f)?;
             visit_opt(&mut n.one_time_filter, f)?;
@@ -508,6 +652,8 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
                 visit_vec(&mut call.args, f)?;
                 visit_opt(&mut call.filter, f)?;
             }
+            visit_opt(&mut n.run_condition, f)?;
+            visit_opt(&mut n.filter, f)?;
         }
         NodeKind::Sort(n) => {
             visit_sort_keys(&mut n.keys, f)?;
@@ -572,6 +718,7 @@ fn visit_kind_exprs_mut(kind: &mut NodeKind, f: &mut dyn FnMut(&mut BoundExpr) -
         NodeKind::Memoize(n) => visit_vec(&mut n.keys, f)?,
         // Nodes whose only children are plan nodes (no expressions of their own).
         NodeKind::Append(n) => {
+            visit_sort_keys(&mut n.merge, f)?;
             if let Some(prune) = &mut n.prune {
                 prune.each_expr_mut(&mut |e| f(e))?;
             }
@@ -615,7 +762,7 @@ mod tests {
     fn outer_columns_become_parameters() -> PgResult<()> {
         let mut root = result_node(vec![col(1, 1, 2), col(2, 3, 1), col(1, 1, 2), col(0, 1, 1)]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 2), col(1, 3, 1)]);
         assert_eq!(corr.volatility, Volatility::Immutable);
         let exprs = result_exprs(&root);
@@ -642,7 +789,7 @@ mod tests {
         let scan = |attnum| result_node(vec![col(1, 1, attnum)]);
         let mut root = nested_loop(scan(1), nested_loop(scan(2), scan(1)));
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(0, 1, 1), col(0, 1, 2)]);
         let NodeKind::NestedLoop(top) = &root.kind else { return Err(PgError::internal("not a nested loop")) };
         let NodeKind::NestedLoop(low) = &top.inner.kind else { return Err(PgError::internal("not a nested loop")) };
@@ -670,7 +817,7 @@ mod tests {
         );
         let mut root = result_node(vec![nested]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert_eq!(corr.args, vec![col(1, 5, 3)]);
         let exprs = result_exprs(&root);
         match &exprs[0].kind {
@@ -686,7 +833,7 @@ mod tests {
     fn plain_expressions_are_untouched() -> PgResult<()> {
         let mut root = result_node(vec![BoundExpr::constant(pgarbor_types::Datum::Null, INT4)]);
         let mut corr = Correlation::default();
-        correlate_tree(&mut root, &|_| 0, &mut corr)?;
+        correlate_tree(&mut root, &|_, levels_up| levels_up, &mut corr)?;
         assert!(corr.args.is_empty());
         assert_eq!(result_exprs(&root)[0].kind, ExprKind::Const(pgarbor_types::Datum::Null));
         Ok(())

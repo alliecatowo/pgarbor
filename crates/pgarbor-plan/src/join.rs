@@ -54,7 +54,7 @@ use crate::join_cost::{hash_table, hashed, keeps_rows, merged, nested, remembere
 use crate::join_size;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
-use crate::wanted::{Share, Then, Wanted};
+use crate::wanted::Wanted;
 use crate::index;
 use crate::narrow;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, ScanSource};
@@ -85,6 +85,23 @@ const MAX_REORDER_ITEMS: usize = 8;
 /// far above any real query nesting depth so it never collides with a correlated reference.
 pub(crate) const MARK_LEVEL: u32 = 1 << 30;
 
+fn take_first(parts: &mut impl Iterator<Item = LogicalPlan>) -> Result<LogicalPlan> {
+    parts.next().ok_or_else(|| PgError::internal("join tree without FROM items"))
+}
+
+/// Note on the joins that combine the `n` items of a FROM list that they are its commas.
+fn mark_from_list(st: &mut PlannerState, plan: &mut LogicalPlan, n: usize) {
+    st.from_lists += 1;
+    let list = st.from_lists;
+    let mut at = plan;
+    // The joins form a left-deep chain: the one at the top has no item after its right side.
+    for after in 0..n.saturating_sub(1) {
+        let LogicalNode::Join(j) = &mut at.node else { break };
+        j.from_list = Some((list, after));
+        at = &mut j.left;
+    }
+}
+
 /// Combine independent FROM items and AND-ed quals into a join tree (module docs "Join ordering").
 /// Returns the plan and the quals that were not attached (the caller hands them to pushdown).
 pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Vec<BoundExpr>) -> Result<(LogicalPlan, Vec<BoundExpr>)> {
@@ -102,18 +119,29 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
     all.push(first);
     all.extend(rest);
 
-    // Dependent items (LATERAL, table functions, VALUES and derived tables may reference earlier FROM
-    // items) and large FROM lists keep the syntactic left-deep order.
-    if n > MAX_REORDER_ITEMS || all.iter().any(item_is_dependent) {
+    // The join search orders the items itself and, like PostgreSQL, takes them as written.
+    let mut seen = Vec::new();
+    if all.iter().all(|p| crate::joins::is_known(p, p.level, &mut seen)) {
         let mut parts = all.into_iter();
-        let mut cur = match parts.next() {
-            Some(p) => p,
-            None => return Err(PgError::internal("join tree without FROM items")),
-        };
+        let mut cur = take_first(&mut parts)?;
         for p in parts {
             let lateral = item_is_dependent(&p);
             cur = make_join(cur, p, Vec::new(), lateral);
         }
+        mark_from_list(st, &mut cur, n);
+        return Ok((cur, quals));
+    }
+
+    // Dependent items (LATERAL, table functions, VALUES and derived tables may reference earlier FROM
+    // items) and large FROM lists keep the syntactic left-deep order.
+    if n > MAX_REORDER_ITEMS || all.iter().any(item_is_dependent) {
+        let mut parts = all.into_iter();
+        let mut cur = take_first(&mut parts)?;
+        for p in parts {
+            let lateral = item_is_dependent(&p);
+            cur = make_join(cur, p, Vec::new(), lateral);
+        }
+        mark_from_list(st, &mut cur, n);
         return Ok((cur, quals));
     }
 
@@ -161,6 +189,7 @@ pub fn order_join_tree(st: &mut PlannerState, items: Vec<LogicalPlan>, quals: Ve
         let next = take_item(&mut slots, i)?;
         cur = make_join(cur, next, Vec::new(), false);
     }
+    mark_from_list(st, &mut cur, n);
     Ok((cur, quals))
 }
 
@@ -217,25 +246,19 @@ enum Method {
 }
 
 impl JoinWay {
-    /// Whether this way replaces `old`, which was found before (PG `add_path`, `set_cheapest`).
-    fn beats(&self, old: &JoinWay, rows: f64, share: Share) -> bool {
-        const FUZZ: f64 = 1.01;
-        if self.disabled != old.disabled {
-            return self.disabled < old.disabled;
+    /// Whether this way replaces `old`, which was found before, when `fraction` of the `rows` rows
+    /// is read (PG `add_path`, `get_cheapest_fractional_path`).
+    fn beats(&self, old: &JoinWay, rows: f64, fraction: f64) -> bool {
+        let part = if fraction >= 1.0 { fraction / rows.max(1.0) } else { fraction };
+        if part <= 0.0 || part >= 1.0 {
+            return crate::paths::replaces((self.disabled, self.cost), (old.disabled, old.cost));
         }
-        let (new, old) = (share.limited(self.cost, rows).0, share.limited(old.cost, rows).0);
-        if new.total > old.total * FUZZ || old.total > new.total * FUZZ {
-            return new.total < old.total;
-        }
-        if new.startup > old.startup * FUZZ || old.startup > new.startup * FUZZ {
-            return new.startup < old.startup;
-        }
-        new.total < old.total && old.total - new.total > old.total * 1e-10
+        self.disabled.cmp(&old.disabled).then(self.cost.part(part).total_cmp(&old.cost.part(part))).is_lt()
     }
 }
 
-/// Physical plan of a logical join (module docs step 1-5), of which `share` of the rows are read.
-pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result<PlanNode> {
+/// Physical plan of a logical join (module docs step 1-5), of which `fraction` is read (`Goal::fraction`).
+pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Result<PlanNode> {
     // Only the quals and the table scans are copied: `j` holds the whole join tree below, once per level.
     let quals = crate::subplan::process_sublinks_in(st, j.quals.clone())?;
     if j.lateral {
@@ -258,13 +281,13 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, share: Share) -> Result
     let join_type = if mirrored { JoinType::Left } else { j.join_type };
     let lkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.left, k.op.collation)).collect();
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.right, k.op.collation)).collect();
-    let ops: Vec<pgarbor_common::Oid> = keys.iter().map(|k| k.op.op).collect();
+    let ops: Vec<OpRef> = keys.iter().map(|k| k.op.clone()).collect();
     let (l, r) = (JoinSide { plan: &left_side, node: &left, keys: &lkeys, ops: &ops }, JoinSide { plan: &right_side, node: &right, keys: &rkeys, ops: &ops });
     let (a, b) = if mirrored { (r, l) } else { (l, r) };
     let rows = join_size::join_rows(st, join_type, &quals, (a.plan, b.plan), (Input::of(a.node).rows, Input::of(b.node).rows))?;
     let mut best: Option<JoinWay> = None;
     let mut offer = |way: JoinWay| {
-        if best.as_ref().is_none_or(|old| way.beats(old, rows, share)) {
+        if best.as_ref().is_none_or(|old| way.beats(old, rows, fraction)) {
             best = Some(way);
         }
     };
@@ -336,7 +359,7 @@ struct JoinSide<'a> {
     /// Its side of the equalities.
     keys: &'a [BoundExpr],
     /// The equality operator of each key.
-    ops: &'a [pgarbor_common::Oid],
+    ops: &'a [OpRef],
 }
 
 /// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
@@ -360,7 +383,7 @@ fn join_ways(
     let (o, i) = (Input::of(outer.node), Input::of(inner.node));
     let rows = (o.rows, i.rows);
     let equalities: Vec<BoundExpr> = quals.iter().filter(|q| !residual.contains(q)).cloned().collect();
-    let compared: Vec<_> = inner.keys.iter().zip(inner.ops).map(|(k, op)| (k.clone(), equality_families(st, *op))).collect();
+    let compared: Vec<_> = inner.keys.iter().zip(inner.ops).map(|(k, op)| (sort_key(k, op.collation), equality_families(st, op.op))).collect();
     let unique = !is_semi(join) && is_unique_by(st, inner.plan, &compared);
     let first_only = if unique || is_semi(join) {
         // PostgreSQL takes the share of all pairs for that of the outer rows when the inner rows are only unique
@@ -371,7 +394,7 @@ fn join_ways(
     } else {
         None
     };
-    let on_keys = clamp_rows(o.rows * i.rows * join_size::selectivity(st, &equalities, sides, rows, false)?);
+    let on_keys = clamp_rows(join_size::selectivity(st, &equalities, sides, rows, false)? * o.rows * i.rows);
     let pairs = Pairs { join, on_keys, first_only };
     let filter = operators(st, residual);
     let sides_off = disabled(st, outer.node) + disabled(st, inner.node);
@@ -445,8 +468,9 @@ fn join_ways(
     // Hash joins.
     if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full) {
         let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
-        let mut bucket = 1.0f64;
-        for key in inner.keys {
+        let keys: Vec<Option<&BoundExpr>> = inner.keys.iter().map(Some).collect();
+        let (mut bucket, joint) = join_size::joint_bucket(st, inner.plan.level, &keys, |rt| crate::narrow::scan_of(inner.plan, rt))?;
+        for (key, _) in inner.keys.iter().zip(joint).filter(|(_, joint)| !joint) {
             bucket = bucket.min(join_size::bucket_share(st, inner.plan, key, i.rows, buckets * batches)?);
         }
         let cost = hashed(o, i, pairs, nkeys, bucket, filter, hash_mem);
@@ -466,13 +490,12 @@ fn sorted_input(st: &mut PlannerState, side: &JoinSide<'_>) -> Result<Option<Pla
     if scan.with_rowid || st.ctx.env.snapshot().indexes_of(table.oid).is_empty() {
         return Ok(None);
     }
-    let saved = st.wanted.take();
     let keys: Vec<SortKeySpec> = side.keys.iter().map(|k| sort_spec(k.clone())).collect();
     // The first row comes soonest from an index in this order.
-    st.wanted = Some(Wanted { keys, then: Then::Read(Share { fraction: 1.0, ..Share::default() }), ..Wanted::default() });
-    let node = planner::plan_logical(st, side.plan);
-    st.wanted = saved;
-    Ok(Some(node?).filter(|n| ordering_matches(&n.ordering, side.keys)))
+    let goal = crate::paths::Goal { order: keys, ..crate::paths::Goal::part(1.0) };
+    let rel = crate::upper::paths(st, side.plan, goal.clone())?;
+    let Some(path) = rel.sorted(&rel.equal.needed(&goal.order), true).cloned() else { return Ok(None) };
+    Ok(Some(path.build(st)?).filter(|n| ordering_matches(&n.ordering, side.keys)))
 }
 
 /// Whether the node can go back to a row it returned before (`ExecSupportsMarkRestore`).
@@ -481,7 +504,9 @@ pub(crate) fn goes_back(node: &PlanNode) -> bool {
         NodeKind::Project(n) => goes_back(&n.input),
         // Of the index methods only btree can (`amcanmarkpos`).
         NodeKind::IndexScan(n) => n.method.is_none(),
-        NodeKind::Sort(_) | NodeKind::Materialize(_) => true,
+        // An incremental sort keeps only the rows of one group.
+        NodeKind::Sort(n) => n.presorted == 0,
+        NodeKind::Materialize(_) => true,
         _ => false,
     }
 }
@@ -499,12 +524,17 @@ pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid
     st.ctx.env.families_of(operator, IndexMethod::Btree.am_oid(), 3)
 }
 
-/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). Each key
-/// comes with the families of the operator that compares it: an index that tells values apart by another equality
+/// Whether a unique index, or how a sub-query is made, lets at most one row of `side` have given values of `keys`
+/// (`innerrel_is_unique`). Each key
+/// is under the collation of the comparison, whatever its own is (`sort_key`), and comes with the families of the operator that compares it: an index that tells values apart by another equality
 /// says nothing about this one (`relation_has_unique_index_for`).
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
-    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
+    let table = match &scan.source {
+        ScanSource::Table { table, is_virtual: false } => table,
+        ScanSource::Subquery(query) => return crate::join_removal::query_unique_by(st, query, scan.rt_index, keys),
+        _ => return false,
+    };
     // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
     let partitioned = || st.ctx.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
     if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {
@@ -635,7 +665,7 @@ fn make_join(left: LogicalPlan, right: LogicalPlan, quals: Vec<BoundExpr>, later
     rels.dedup();
     let level = left.level;
     LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral, above: None })),
+        node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left, right, quals, lateral, above: None, from_list: None })),
         vars,
         out,
         rels,
@@ -751,7 +781,7 @@ fn ensure_sorted(st: &PlannerState, child: PlanNode, keys: &[BoundExpr]) -> Resu
     let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..child.est };
     let out = child.out.clone();
     let vars = child.vars.clone();
-    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: specs.clone(), limit: None })), out);
+    let mut node = st.new_node(NodeKind::Sort(Box::new(SortNode { input: child, keys: specs.clone(), limit: None, presorted: 0 })), out);
     node.vars = vars;
     node.ordering = specs;
     node.est = est;
@@ -957,7 +987,7 @@ fn look_up(st: &mut PlannerState, inner: &LogicalPlan, plain: &PlanNode, quals: 
 }
 
 /// Whether the scan `node` finds its rows by a value of the outer row.
-fn searches_by_outer(node: &PlanNode) -> bool {
+pub(crate) fn searches_by_outer(node: &PlanNode) -> bool {
     let by_outer = |conds: &[BoundExpr]| {
         conds.iter().any(|q| q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up == MARK_LEVEL)))
     };
@@ -970,9 +1000,8 @@ fn searches_by_outer(node: &PlanNode) -> bool {
         }
         // The members of a tree, each under the projection that gives it the parent's columns.
         NodeKind::Append(n) => n.children.iter().any(searches_by_outer),
-        NodeKind::Project(n) if matches!(n.input.kind, NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) | NodeKind::Append(_)) => {
-            searches_by_outer(&n.input)
-        }
+        NodeKind::Project(n) => searches_by_outer(&n.input),
+        NodeKind::Filter(n) => searches_by_outer(&n.input),
         _ => false,
     }
 }
@@ -1162,6 +1191,7 @@ fn map_range(r: &mut Option<RangeEnd>, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
 
 fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<BoundExpr>) -> Result<()> {
     match kind {
+        NodeKind::Gather(_) => {}
         NodeKind::Result(n) => {
             map_list(&mut n.exprs, f)?;
             map_opt(&mut n.one_time_filter, f)?;
@@ -1272,6 +1302,8 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
                 map_list(&mut w.args, f)?;
                 map_opt(&mut w.filter, f)?;
             }
+            map_opt(&mut n.run_condition, f)?;
+            map_opt(&mut n.filter, f)?;
         }
         NodeKind::Sort(n) => map_sort_keys(&mut n.keys, f)?,
         NodeKind::Limit(n) => {
@@ -1286,6 +1318,7 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
         | NodeKind::LockRows(_)
         | NodeKind::ModifyTable(_) => {}
         NodeKind::Append(n) => {
+            map_sort_keys(&mut n.merge, f)?;
             if let Some(prune) = &mut n.prune {
                 prune.each_expr_mut(&mut |e| map_in_place(e, f))?;
             }
@@ -1430,8 +1463,9 @@ mod tests {
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 1))],
             lateral: false,
             above: None,
+            from_list: None,
         };
-        let err = match plan_join(&mut st, &j, Share::default()) {
+        let err = match plan_join(&mut st, &j, 0.0) {
             Ok(_) => return Err(PgError::internal("FULL JOIN without keys must fail")),
             Err(e) => e,
         };
@@ -1484,8 +1518,9 @@ mod tests {
             quals: vec![binop("=", INT4_EQ, col(1, 1), col(2, 1))],
             lateral: false,
             above: None,
+            from_list: None,
         };
-        let node = plan_join(&mut st, &j, Share::default())?;
+        let node = plan_join(&mut st, &j, 0.0)?;
         match &node.kind {
             NodeKind::HashJoin(h) => {
                 // The smaller input (u, 10 rows) is the build side and therefore the inner child.
@@ -1520,8 +1555,9 @@ mod tests {
             quals: vec![binop("<", INT4_LT, col(1, 1), col(2, 4))],
             lateral: false,
             above: None,
+            from_list: None,
         };
-        let node = plan_join(&mut st, &j, Share::default())?;
+        let node = plan_join(&mut st, &j, 0.0)?;
         match &node.kind {
             NodeKind::NestedLoop(n) => {
                 assert!(n.qual.is_some());

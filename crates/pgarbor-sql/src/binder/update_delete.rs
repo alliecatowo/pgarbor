@@ -54,11 +54,14 @@ use sqlparser::ast::{
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
 
-use super::coerce::coerce_assignment;
+use super::coerce::{coerce_assignment, record_to_composite_error};
+use super::insert_target;
+use super::values::Indirect;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::expr::{bind_arg, bind_boolean};
 use super::expr_sublink::bind_nested_query;
 use super::from::bind_from_clause;
+use super::virtual_wrap;
 use super::returning::{bind_returning, BoundReturning};
 use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
@@ -150,19 +153,34 @@ pub fn bind_assignments(b: &mut Binder, assignments: &[Assignment], target: &Tar
             }
             AssignmentTarget::ColumnName(name) => {
                 let col = resolve_set_column(b, target, target_rt, name)?;
-                claim(&mut seen, &col)?;
+                // A stored rule action keeps a repeated column: PG raises it when the action runs.
+                if !b.storing_definition {
+                    claim(&mut seen, &col)?;
+                }
                 let is_default = is_default_keyword(&a.value);
                 let value = bind_set_value(b, &a.value, &col)?;
                 check_default_only(&col, is_default)?;
                 mark_update(b, target_rt, col.attnum)?;
                 out.push(BoundAssignment { targets: vec![col.assign_target()], value });
             }
+            AssignmentTarget::Tuple(names)
+                if names.iter().any(|n| is_indirected_target(b, n, target) || matches!(super::insert_target::written_entry(n), Ok(Some(_)))) =>
+            {
+                let (before, at) = (out.len(), seen.len());
+                super::subscript_assign::bind_tuple(b, names, a, target, target_rt, &mut seen, &mut subscripted, &mut out)?;
+                let mut assigned: Vec<i16> = seen.get(at..).unwrap_or_default().to_vec();
+                assigned.extend(out.iter().skip(before).flat_map(|a| a.targets.iter().map(|t| t.attnum)));
+                for attnum in assigned {
+                    mark_update(b, target_rt, attnum)?;
+                }
+            }
             AssignmentTarget::Tuple(names) => {
                 let mut cols: Vec<SetCol> = Vec::with_capacity(names.len());
                 for n in names {
-                    reject_indirected_target(n)?;
                     let col = resolve_set_column(b, target, target_rt, n)?;
-                    claim(&mut seen, &col)?;
+                    if !b.storing_definition {
+                        claim(&mut seen, &col)?;
+                    }
                     cols.push(col);
                 }
                 let value = bind_multi_source(b, a, &cols)?;
@@ -229,7 +247,9 @@ fn bind_beside_target(b: &mut Binder, items: &[TableWithJoins]) -> Result<Vec<Fr
         Ok(())
     };
     hide(b, true)?;
+    virtual_wrap::allow_beside_target(b, true)?;
     let from = bind_from_clause(b, items)?;
+    virtual_wrap::allow_beside_target(b, false)?;
     hide(b, false)?;
     Ok(from)
 }
@@ -248,10 +268,12 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
         None => None,
     };
     let returning = bind_returning(b, u.returning.as_deref(), target_rt)?;
+    let expansions = virtual_wrap::wrap_marked(b)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut upd =
         BoundUpdate { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), from, assignments, where_, returning, old_rt, new_rt };
+    virtual_wrap::expand_update(&mut upd, &expansions)?;
     if b.storing_definition {
         return Ok(BoundStatement::Update(Box::new(upd)));
     }
@@ -278,9 +300,11 @@ fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Op
         None => None,
     };
     let returning = bind_returning(b, d.returning.as_deref(), target_rt)?;
+    let expansions = virtual_wrap::wrap_marked(b)?;
     let range_table = std::mem::take(&mut b.scope_mut()?.range_table);
     let BoundReturning { items: returning, old_rt, new_rt } = returning;
     let mut del = BoundDelete { target, target_rt, policies: Vec::new(), range_table, ctes: Vec::new(), using, where_, returning, old_rt, new_rt };
+    virtual_wrap::expand_delete(&mut del, &expansions)?;
     if b.storing_definition {
         return Ok(BoundStatement::Delete(Box::new(del)));
     }
@@ -374,23 +398,13 @@ pub(super) fn is_subscript_target(name: &ObjectName) -> bool {
 }
 
 /// A marked subscripted target, or `SET col.field = ..` on a column of the target.
-fn is_indirected_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> bool {
+pub(super) fn is_indirected_target(b: &mut Binder, name: &ObjectName, target: &TargetTable) -> bool {
     is_subscript_target(name)
         || (name.0.len() > 1
             && name.0.first().and_then(ObjectNamePart::as_ident).is_some_and(|first| {
                 let col = b.ident(first);
                 target.live_columns().any(|c| c.name == col)
             }))
-}
-
-/// `SET a[2] = ..` / `SET c.f = ..`: the parser rewrites the indirection of a SET target into a trailing
-/// [`crate::parser::SUBSCRIPT_TARGET_MARKER`] part. A multiple-column item cannot assign into one yet
-/// (amendment pgarbor-sql-01), so it fails here with 0A000 instead of resolving a qualified column name.
-fn reject_indirected_target(name: &ObjectName) -> Result<()> {
-    if is_subscript_target(name) {
-        return Err(PgError::unimplemented("SQL-28", "subscript or field assignment in UPDATE"));
-    }
-    Ok(())
 }
 
 /// Resolve one SET target name against the DML target (PG `transformUpdateTargetList`).
@@ -468,7 +482,7 @@ pub(super) fn check_default_only(col: &SetCol, is_default: bool) -> Result<()> {
 }
 
 /// Bind the value of a single-column assignment (`DEFAULT` or an assignment-coerced expression).
-fn bind_set_value(b: &mut Binder, value: &Expr, col: &SetCol) -> Result<BoundExpr> {
+pub(super) fn bind_set_value(b: &mut Binder, value: &Expr, col: &SetCol) -> Result<BoundExpr> {
     if is_default_keyword(value) {
         return Ok(BoundExpr::new(ExprKind::SetToDefault { attnum: col.attnum }, col.ty));
     }
@@ -480,27 +494,34 @@ fn bind_set_value(b: &mut Binder, value: &Expr, col: &SetCol) -> Result<BoundExp
 /// a sub-SELECT (PG `transformMultiAssignRef`).
 fn bind_multi_source(b: &mut Binder, a: &Assignment, cols: &[SetCol]) -> Result<BoundExpr> {
     let pos = b.pos(&a.value);
-    let items: Option<Vec<Expr>> = match &a.value {
-        Expr::Tuple(items) => Some(items.clone()),
-        Expr::Nested(e) if cols.len() == 1 => Some(vec![e.as_ref().clone()]),
-        Expr::Function(f) => row_function_args(f),
-        Expr::Subquery(q) => return bind_subquery_source(b, q, cols, pos),
-        _ => None,
-    };
-    match items {
+    if let Expr::Subquery(q) = &a.value {
+        return bind_subquery_source(b, q, cols, &[], pos);
+    }
+    match row_source_items(b, a, cols.len())? {
         Some(items) => {
-            let items = expand_row_stars(b, items)?;
             let refs: Vec<&Expr> = items.iter().collect();
             bind_row_items(b, &refs, cols, pos)
         }
-        None => Err(diag::with_position(
-            PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
-            ),
-            pos,
-        )),
+        None => Err(multi_source_error(pos)),
     }
+}
+
+/// The expressions of a row source, `t.*` items expanded; `None` for any other source.
+pub(super) fn row_source_items(b: &mut Binder, a: &Assignment, targets: usize) -> Result<Option<Vec<Expr>>> {
+    let items: Option<Vec<Expr>> = match &a.value {
+        Expr::Tuple(items) => Some(items.clone()),
+        Expr::Nested(e) if targets == 1 => Some(vec![e.as_ref().clone()]),
+        Expr::Function(f) => row_function_args(f),
+        _ => None,
+    };
+    items.map(|items| expand_row_stars(b, items)).transpose()
+}
+
+pub(super) fn multi_source_error(pos: Option<u32>) -> PgError {
+    diag::with_position(
+        PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression"),
+        pos,
+    )
 }
 
 /// Each `t.*` item of a row source becomes the columns of `t` (PG `transformExpressionList`). A name that is
@@ -573,13 +594,20 @@ fn bind_row_items(b: &mut Binder, items: &[&Expr], cols: &[SetCol], pos: Option<
         }
     }
     let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
-    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), TypeId::of(oids::RECORD)))
+    Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), TypeId::of(oids::RECORD)))
 }
 
 /// Sub-SELECT source: `SubLink{kind: Row}`. An output that is not of its column's type is
 /// assignment-coerced in the projection of a plain sub-SELECT. Under DISTINCT, ORDER BY or a set
 /// operation the coercion would change the rows chosen, which is 0A000.
-fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<u32>) -> Result<BoundExpr> {
+/// `parts` says, by output, which values go into a part of their column, for the wording of a mismatch.
+pub(super) fn bind_subquery_source(
+    b: &mut Binder,
+    q: &Query,
+    cols: &[SetCol],
+    parts: &[Option<&Indirect>],
+    pos: Option<u32>,
+) -> Result<BoundExpr> {
     let mut bq = bind_nested_query(b, q, ExprCtx::update_set())?;
     if bq.output.len() != cols.len() {
         return Err(diag::syntax("number of columns does not match number of values", pos));
@@ -590,6 +618,13 @@ fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<
         if ty.oid == col.ty.oid && (col.ty.typmod == -1 || ty.typmod == col.ty.typmod) {
             continue;
         }
+        // The sub-select's column is a record by the time it is assigned, however it is written.
+        if let Some(output) = bq.output.get(n) {
+            let value = BoundArg { expr: BoundExpr::null(output.ty), pos };
+            if let Some(error) = record_to_composite_error(b, &value, col.ty) {
+                return Err(error);
+            }
+        }
         let unsupported = || diag::unsupported_construct("type coercion of a multiple-column UPDATE sub-SELECT", pos);
         let plain = bq.order_by.is_empty();
         let QueryBody::Select(select) = &mut bq.body else { return Err(unsupported()) };
@@ -598,7 +633,10 @@ fn bind_subquery_source(b: &mut Binder, q: &Query, cols: &[SetCol], pos: Option<
         }
         let target = select.target_list.iter_mut().filter(|t| !t.junk).nth(n).ok_or_else(unsupported)?;
         let arg = BoundArg { expr: target.expr.clone(), pos };
-        let coerced = coerce_assignment(b, &arg, &col.name, col.ty)?;
+        let coerced = match parts.get(n).copied().flatten() {
+            Some(part) => insert_target::coerce_indirect(b, &arg, &col.name, col.ty, part)?,
+            None => coerce_assignment(b, &arg, &col.name, col.ty)?,
+        };
         target.expr = coerced;
         if let Some(out) = bq.output.get_mut(n) {
             out.ty = col.ty;

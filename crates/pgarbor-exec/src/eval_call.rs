@@ -57,6 +57,9 @@ use crate::exec_session::ExecSessionContext;
 use crate::runtime::Executor;
 use crate::session_fns;
 
+/// `array_to_string(anyarray, text)`.
+const ARRAY_TO_STRING: u32 = 395;
+
 /// Lease that owns this file (used for `unimplemented` / user-function errors).
 const LEASE: &str = "EXE-06";
 
@@ -186,6 +189,9 @@ fn invoke_collated(
         return rewrite.finish();
     }
     if let FuncImpl::External = handle.imp {
+        if matches!(proc.name, "current_schema" | "current_schemas") {
+            crate::temp::init_pending_namespace(ex.cx)?;
+        }
         if session_fns::handles(proc) {
             return session_fns::call(ex, proc, args, arg_types);
         }
@@ -196,6 +202,11 @@ fn invoke_collated(
             ));
         }
     }
+    let converted = match crate::json_casts::builder(proc.name) {
+        Some(layout) => crate::json_casts::convert_args(ex.cx, layout, args, arg_types)?,
+        None => std::borrow::Cow::Borrowed(args),
+    };
+    let args = &*converted;
     let out = with_collated_ctx(&*ex.cx, collation, arg_types, result_type, |ctx| handle.call(args, ctx))?;
     if is_populate_record(proc.name) {
         check_populated_record(ex, result_type, &out)?;
@@ -209,7 +220,7 @@ fn invoke_collated(
         }
         "pg_input_error_info" if matches!(&out, Datum::Record(f) if f.iter().all(Datum::is_null)) => {
             Ok(match input_constraint_error(ex, args)? {
-                Some(e) => Datum::Record(vec![
+                Some(e) => Datum::record(vec![
                     Datum::Text(e.message.clone()),
                     e.detail.clone().map_or(Datum::Null, Datum::Text),
                     e.hint.clone().map_or(Datum::Null, Datum::Text),
@@ -419,6 +430,17 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
                 if null_yields_null {
                     return Ok(Datum::Null);
                 }
+            }
+            Some((array @ Datum::Array(_), ty)) if matches!(handle.proc.name, "concat" | "concat_ws") => {
+                // PG `concat_internal`: the elements are joined as `array_to_string` joins them, which
+                // also shows in the message about a result that gets too long.
+                let separator = match handle.proc.name {
+                    "concat_ws" => args.pop().unwrap_or(Datum::Null),
+                    _ => Datum::Text(String::new()),
+                };
+                let join = resolve_handle(ex, ARRAY_TO_STRING, "array_to_string")?;
+                let types = [ty, TypeId::TEXT];
+                return invoke_collated(ex, &join, true, &[array, separator], &types, result_type, f.input_collation);
             }
             Some((Datum::Array(arr), _)) => {
                 let elem = TypeId::of(arr.elem);

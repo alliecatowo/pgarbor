@@ -87,6 +87,7 @@ fn text_column(name: &str) -> ColumnInfo {
         type_len: -1,
         table_oid: 0,
         column_attnum: 0,
+        record_shape: -1,
     }
 }
 
@@ -246,8 +247,10 @@ impl Session {
             .with_temp_namespace(self.temp_namespace_oid(), &path)?
             .with_session(session, self.database_oid)
             .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_replica_role(crate::guc_derive::replica_role(&self.guc)?)
             .with_io_config(crate::guc_derive::io_config(&self.guc)?)
             .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+            .with_plpgsql_extra_checks(crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"), crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"))
             .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
             .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current, self.database_oid))
@@ -326,8 +329,10 @@ impl Session {
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?
                 .with_session(session, self.database_oid)
                 .with_row_security(crate::guc_derive::row_security(&self.guc)?)
+            .with_replica_role(crate::guc_derive::replica_role(&self.guc)?)
                 .with_io_config(crate::guc_derive::io_config(&self.guc)?)
                 .with_check_function_bodies(crate::guc_derive::check_function_bodies(&self.guc)?)
+                .with_plpgsql_extra_checks(crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"), crate::guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"))
                 .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
                 .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
                 .with_record_shapes(self.record_shapes.clone())
@@ -541,7 +546,7 @@ impl Session {
             kv.advisory_unlock_all()?;
         }
         self.reset_sequence_state();
-        self.run_temp_action("DISCARD ALL", pgarbor_exec::temp::drop_temp_objects)?;
+        self.run_temp_action("DISCARD ALL", pgarbor_exec::temp::discard_temp_objects)?;
         self.set_session_auth_impl(None, GucScope::Session)
     }
 
@@ -645,7 +650,7 @@ impl Session {
             }
             DiscardKind::Temp => {
                 self.ensure_txn()?;
-                self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects)?;
+                self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::discard_temp_objects)?;
                 "DISCARD TEMP"
             }
         };
@@ -690,12 +695,17 @@ impl Session {
     ) -> Result<Option<StatementResult>> {
         use BoundStatement as S;
         let r = match stmt {
+            S::AlterSystem { name, values } => {
+                self.alter_system(name.as_deref(), values.as_deref())?;
+                StatementResult::Command { tag: "ALTER SYSTEM".to_string() }
+            }
             S::Set(s) => self.exec_set(s)?,
             S::Reset(n) => self.exec_reset(n.as_deref())?,
             S::Show(n) => self.exec_show(n.as_deref())?,
             S::SetRole { role, local } => self.exec_set_role(role.as_deref(), *local)?,
             S::SetSessionAuthorization { user, local } => self.exec_set_session_authorization(user.as_deref(), *local)?,
             S::Discard(k) => self.exec_discard(*k)?,
+            S::Load(file) => self.exec_load(file)?,
             S::Listen(c) => self.exec_listen(c)?,
             S::Unlisten(c) => self.exec_unlisten(c.as_deref())?,
             S::Notify { channel, payload } => self.exec_notify(channel, payload.as_deref())?,

@@ -43,10 +43,10 @@ pub struct Savepoint {
     pub subxact: SubXactId,
     /// Tables this transaction gave a new storage before the savepoint ([`crate::versions`]).
     pub(crate) storages: Storages,
-    /// [`Txn::require_feature`] bits at the savepoint.
-    pub(crate) features: u64,
     /// The enclosing level's read-only setting, which holds again once this one ends (PG `prevXactReadOnly`).
     pub(crate) read_only: bool,
+    /// [`Txn::require_feature`] bits at the savepoint.
+    pub(crate) features: u64,
 }
 
 /// Tables whose storage this transaction made, with the subtransaction that did (PG `rd_createSubid`
@@ -84,6 +84,16 @@ impl Txn {
         let subxact = self.current_subxact();
         let tables = if created { &mut self.new_storage.created } else { &mut self.new_storage.replaced };
         tables.insert(table, subxact);
+    }
+
+    /// An index of `table` is being built from newer rows than the transaction's snapshot shows, so it
+    /// may not lead to all of those (PG `indcheckxmin`).
+    pub fn note_indexed_later(&mut self, table: RelId) {
+        self.indexed_later.insert(table);
+    }
+
+    pub fn indexed_later(&self) -> impl Iterator<Item = RelId> + '_ {
+        self.indexed_later.iter().copied()
     }
 
     /// The transaction dropped a temporary relation: no catalog shows any more that it used one. A rollback
@@ -134,7 +144,7 @@ impl Txn {
         // Logging must be on before the mark is taken so the mark is meaningful.
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features, read_only: self.read_only };
+        let sp = Savepoint { name: name.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(())
     }
@@ -154,6 +164,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -188,6 +199,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         // Pop everything above the target; keep the target, re-armed with a fresh subxact id.
@@ -217,7 +229,7 @@ impl Txn {
         self.check_not_failed()?;
         self.overlay.set_logging(true)?;
         self.last_subxact += 1;
-        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), features: self.features, read_only: self.read_only };
+        let sp = Savepoint { name: INTERNAL_SUBXACT.to_string(), mark: self.overlay.mark(), subxact: SubXactId(self.last_subxact), storages: self.versions.storages(), read_only: self.read_only, features: self.features };
         self.savepoints.push(sp);
         Ok(self.savepoints.len())
     }
@@ -229,6 +241,7 @@ impl Txn {
         let parent = if idx > 0 { self.savepoints[idx - 1].subxact } else { SubXactId::TOP };
         self.engine.locks().reassign_subxacts(self.session.id, self.id, from, parent)?;
         self.new_storage.release(from, parent);
+        self.stats.release_subxacts(from.0, parent.0);
         self.storage_changes.iter_mut().filter(|c| c.0 >= from).for_each(|c| c.0 = parent);
         for h in self.held_keys.values_mut() {
             if h.subxact >= from {
@@ -257,6 +270,7 @@ impl Txn {
         self.held_keys.retain(|_, h| h.subxact < from);
         self.forget_announced(from);
         self.new_storage.rollback(from);
+        self.stats.rollback_subxacts(from.0);
         self.storage_changes.retain(|c| c.0 < from);
         self.read_only = self.savepoints[idx].read_only;
         self.savepoints.truncate(idx);

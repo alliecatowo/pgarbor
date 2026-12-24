@@ -389,6 +389,17 @@ fn bind_reset(b: &mut Binder, reset: &Reset, pos: Option<u32>) -> Result<BoundSt
     }
 }
 
+/// The `SET` / `RESET` of an `ALTER SYSTEM`; `DEFAULT` removes the entry as RESET does.
+pub fn bind_alter_system(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
+    let (name, values) = match bind_set(b, stmt)? {
+        BoundStatement::Set(SetStmt { name, value: SetValue::Values(v), .. }) => (Some(name), Some(v)),
+        BoundStatement::Set(SetStmt { name, value: SetValue::Default, .. }) => (Some(name), None),
+        BoundStatement::Reset(name) => (name, None),
+        _ => return Err(diag::unsupported_construct("this form of ALTER SYSTEM", None)),
+    };
+    Ok(BoundStatement::AlterSystem { name, values })
+}
+
 /// SHOW.
 pub fn bind_show(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     let Statement::ShowVariable { variable } = stmt else {
@@ -416,6 +427,14 @@ pub fn bind_show(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         parts.push(b.ident(id));
     }
     Ok(BoundStatement::Show(Some(parts.join("."))))
+}
+
+/// `LOAD 'filename'`: PostgreSQL's grammar takes a string literal only.
+pub fn bind_load(file: &Ident) -> Result<BoundStatement> {
+    if file.quote_style != Some('\'') {
+        return Err(PgError::new(pgarbor_common::SqlState::SYNTAX_ERROR, format!("syntax error at or near \"{file}\"")));
+    }
+    Ok(BoundStatement::Load(file.value.clone()))
 }
 
 /// DISCARD.

@@ -12,14 +12,18 @@
 //! `tableoid` becomes the member's OID, and the rowid slot (UPDATE/DELETE targets) carries
 //! `ROW(member oid, rowid)` for members other than the parent itself (`pgarbor_exec::dml_inherit`
 //! decodes it).
+use std::rc::Rc;
+
 use pgarbor_catalog::model::constraint::ConstraintKind;
 use pgarbor_catalog::model::Relation;
-use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
+use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ExprKind, RowExpr};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind, NullTest, RowExpr};
+use pgarbor_catalog::model::relation::GeneratedKind;
 use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::{Datum, TypeId};
 
+use crate::relstats::StatReader;
 use crate::bitmap::key_expr;
 use crate::context::{ConstraintExclusion, PlannerState};
 use crate::cost;
@@ -32,7 +36,11 @@ use crate::planner::rowid_slot;
 use crate::proof;
 use crate::prune;
 use crate::simplify::split_conjuncts;
-use crate::wanted::Wanted;
+use crate::append::{Input, Shape};
+use crate::ordered_append::{column_of, PartitionOrder};
+use crate::paths::{Goal, Path, Rel};
+use crate::plan::{ScanDirection, SortKeySpec};
+use crate::wanted::{Equal, Wanted};
 
 /// Parent attnum -> member attnum (by column name), `None` for dropped parent columns.
 pub fn attribute_map(parent: &Relation, member: &Relation) -> Vec<Option<i16>> {
@@ -81,6 +89,15 @@ pub(crate) struct Translation {
 }
 
 impl Translation {
+    /// The first `columns` columns of the entry `from` as those of the entry `to`.
+    pub(crate) fn renamed(from: u32, to: u32, columns: i16) -> Translation {
+        Translation { from, to, map: (1..=columns).map(Some).collect() }
+    }
+
+    pub(crate) fn entry(&self) -> u32 {
+        self.to
+    }
+
     pub(crate) fn apply(&self, e: BoundExpr) -> Result<BoundExpr> {
         e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
             let ExprKind::Column(c) = &x.kind else { return Ok(x) };
@@ -189,6 +206,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
     for (place, table) in tables {
         let Some(child) = snap.relation(table) else { continue };
         st.note_relation(table)?;
+        note_reader(st, rel.oid, table);
         let map = attribute_map(rel, child);
         let own = Translation { from: rt, to: member_entry(st, rt, child, &map), map };
         let mut member = Member {
@@ -237,7 +255,16 @@ fn note_tree(st: &mut PlannerState, snap: &CatalogSnapshot, table: Oid) -> Resul
 /// Whether the CHECK and NOT NULL constraints of a member say that it has no row for the query (PG
 /// `relation_excluded_by_constraints`).
 fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Member) -> Result<bool> {
-    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || member.quals.is_empty() {
+    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off {
+        return Ok(false);
+    }
+    excluded(st, rel, member.rt, &member.quals, false)
+}
+
+/// Whether `quals` on `rel` as range entry `rt` contradict each other or its constraints. With `bound`, the bound of a
+/// partition is one of them: PG looks at it for a partition the query names, not for one it reaches through its parent.
+pub(crate) fn excluded(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], bound: bool) -> Result<bool> {
+    if quals.is_empty() {
         return Ok(false);
     }
     // A condition that may have another result when it is evaluated proves nothing.
@@ -250,7 +277,7 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
             _ => false,
         })
     };
-    let asked: Vec<BoundExpr> = member.quals.iter().filter(fixed).cloned().collect();
+    let asked: Vec<BoundExpr> = quals.iter().filter(fixed).cloned().collect();
     let env = st.ctx.env;
     if proof::refuted(env, &asked, &asked, true) {
         return Ok(true);
@@ -259,10 +286,40 @@ fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Membe
     let checks = snap.constraints_of(rel.oid).into_iter().filter(|c| c.kind == ConstraintKind::Check && c.validated && c.enforced);
     let mut known = Vec::new();
     for check in checks.filter_map(|c| c.check.as_ref()) {
-        known.extend(key_expr(st, check, rel.oid, member.rt)?.map(split_conjuncts).unwrap_or_default());
+        known.extend(key_expr(st, check, rel.oid, rt)?.map(split_conjuncts).unwrap_or_default());
+    }
+    if bound && rel.partition_of.is_some() {
+        known.extend(prune::partition_qual(st, rel, rt)?);
+    }
+    // A constraint names a VIRTUAL column, where the conditions of the query have its expression.
+    let mut generated = Vec::new();
+    for column in rel.columns.iter().filter(|c| !c.dropped && c.generated == Some(GeneratedKind::Virtual)) {
+        let Some(generation) = &column.default else { continue };
+        let Some(expr) = key_expr(st, &generation.expr, rel.oid, rt)? else { continue };
+        generated.push((column.attnum, column.not_null, expr));
+    }
+    if !generated.is_empty() {
+        for check in &mut known {
+            let named = std::mem::replace(check, BoundExpr::bool_const(true));
+            *check = named.transform(&mut |e: BoundExpr| -> Result<BoundExpr> {
+                if let ExprKind::Column(c) = &e.kind {
+                    if c.levels_up == 0 && c.rt_index == rt {
+                        if let Some((.., expr)) = generated.iter().find(|(attnum, ..)| *attnum == c.attnum) {
+                            return Ok(expr.clone());
+                        }
+                    }
+                }
+                Ok(e)
+            })?;
+        }
+    }
+    // NOT NULL of a VIRTUAL column says so of its expression. Plain columns are decided by their null tests.
+    for (_, _, arg) in generated.into_iter().filter(|(_, not_null, _)| *not_null) {
+        let test = NullTest { arg, is_null: false, row_semantics: false };
+        known.push(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, &known, &member.quals, false))
+    Ok(proof::refuted(env, &known, quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
@@ -280,7 +337,7 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         ncols: rel.columns.len() as u32,
         col_types: rel.columns.iter().map(|c| if c.dropped { TypeId::of(0) } else { c.type_id }).collect(),
     };
-    Ok(LogicalScan {
+    let mut member_scan = LogicalScan {
         rt_index: member.rt,
         source: match &scan.source {
             ScanSource::Sample { sample, .. } => ScanSource::Sample { table, sample: sample.clone() },
@@ -291,10 +348,26 @@ pub(crate) fn member_scan(st: &PlannerState, scan: &LogicalScan, parent: &TableR
         system: scan.system.clone(),
         policies: member.policies.clone(),
         reads: scan.reads.as_ref().map(|reads| member_reads(reads, &member.columns)).transpose()?,
-    })
+    };
+    // A null test that the NOT NULL constraints of this member decide (PG `apply_child_basequals`).
+    let mut quals = std::mem::take(&mut member_scan.quals);
+    crate::planner::drop_null_tests(st, &member_scan, &mut quals);
+    member_scan.quals = quals;
+    Ok(member_scan)
 }
 
 /// The members that the scan `scan` of the tree of `parent` reads.
+/// The statistics of `child`, scanned as part of `parent`, are read with what may be read of the table the query names.
+fn note_reader(st: &mut PlannerState, parent: Oid, child: Oid) {
+    let of_parent: Vec<_> = st.stat_readers.iter().filter(|r| r.table == parent).copied().collect();
+    for reader in of_parent {
+        let reader = StatReader { table: child, root: reader.root.or(Some(parent)).filter(|root| *root != child), ..reader };
+        if !st.stat_readers.contains(&reader) {
+            st.stat_readers.push(reader);
+        }
+    }
+}
+
 pub(crate) fn members(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<Vec<Member>> {
     Ok(members_and_conditions(st, scan, parent)?.0)
 }
@@ -313,46 +386,203 @@ fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &Ta
     Ok((members, quals))
 }
 
-/// Plan the scan of an inheritance tree (module docs).
-/// `loops` is how often the scan is repeated as a look-up with the values of an outer row ([`Wanted::loops`]).
-pub fn plan_inherited_scan(
-    st: &mut PlannerState,
-    lp: &LogicalPlan,
-    scan: &LogicalScan,
-    parent: &TableRef,
-    loops: Option<f64>,
-) -> Result<PlanNode> {
+/// The ways to scan an inheritance tree (module docs).
+pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, parent: &TableRef, goal: &Goal, equal: Rc<Equal>) -> Result<Rel> {
     let snap = st.ctx.env.snapshot().clone();
     let (tree, quals) = members_and_conditions(st, scan, parent)?;
     let mut leaves = Vec::new();
     Member::leaves(&tree, &mut leaves, &snap);
-    let mut children: Vec<PlanNode> = Vec::with_capacity(leaves.len());
+    let whole = Rc::new((lp.clone(), scan.clone(), parent.clone()));
+    let mut inputs = Vec::with_capacity(leaves.len());
     for member in leaves {
-        children.push(plan_member(st, lp, scan, parent, member, loops)?);
+        inputs.push(member_paths(st, &whole, member, goal, &equal)?);
     }
     let (vars, out) = layout(lp, scan);
-    if children.is_empty() {
+    if inputs.is_empty() {
         crate::unscanned::require_scan(st, parent);
         let mut node = no_rows(st, vars, out);
         // A partitioned table without partitions has no scan, but is still read.
         if let NodeKind::Result(result) = &mut node.kind {
             result.unscanned = vec![UnscannedRelation { table: parent.clone(), is_virtual: false }];
         }
-        return Ok(node);
+        return Ok(Rel::of_node(st, node, equal));
     }
-    if let Some(rel) = snap.relation(parent.oid) {
-        if let Some(key) = rel.partition_key.as_ref().filter(|k| k.columns.iter().all(|a| *a > 0)) {
-            if groups_stay_together(st.ctx.env, rel) && tree.iter().all(|m| !snap.is_partitioned(m.table)) {
-                st.partitioned_scans.insert((lp.level, scan.rt_index), key.columns.clone());
+    if st.ctx.options.enable_partitionwise_aggregate && snap.is_partitioned(parent.oid) {
+        crate::partition_agg::note_scan(st, lp.level, scan.rt_index, parent.oid, &tree)?;
+    }
+    let mut prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
+    let partition_order = partition_order_of(st, scan.rt_index, parent, &tree, &vars, &quals, goal, &equal)?;
+    let (inputs, partition_order) = match partition_order {
+        Some(order) => {
+            let shape = Shape { vars: vars.clone(), out: out.clone(), rels: vec![scan.rt_index], ..Shape::default() };
+            match by_partition(st, &tree, inputs, goal, &equal, &shape, &mut prune)? {
+                Grouped::Yes(inputs) => (inputs, Some(order)),
+                Grouped::No(inputs) => (inputs, None),
             }
         }
+        None => (inputs, None),
+    };
+    let rel = crate::append::paths(st, &inputs, goal, Shape { vars, out, rels: vec![scan.rt_index], prune, partition_order })?;
+    Ok(rel.with_equal(equal))
+}
+
+/// The rows of the tree of `parent` from the first one in the order `key`, if its members have indexes for that (PG
+/// `build_minmax_path` over an append relation).
+pub(crate) fn first_in_order(
+    st: &mut PlannerState,
+    lp: &LogicalPlan,
+    scan: &LogicalScan,
+    parent: &TableRef,
+    key: SortKeySpec,
+) -> Result<Option<PlanNode>> {
+    let goal = Goal { order: vec![key.clone()], fraction: 1.0, ..Goal::default() };
+    let rel = scan_paths(st, lp, scan, parent, &goal, Rc::new(Equal::of(&scan.quals)))?;
+    let Some(path) = rel.sorted(std::slice::from_ref(&key), true).cloned() else { return Ok(None) };
+    Ok(Some(path.build(st)?))
+}
+
+/// The ways to scan one member that are of use for `goal`. The rows have the columns of the parent, and so their orders are
+/// in its terms.
+fn member_paths(
+    st: &mut PlannerState,
+    whole: &Rc<(LogicalPlan, LogicalScan, TableRef)>,
+    member: &Member,
+    goal: &Goal,
+    equal: &Rc<Equal>,
+) -> Result<Input> {
+    let scan = member_scan(st, &whole.1, &whole.2, member)?;
+    let key = |k: &SortKeySpec| member.columns.apply(k.expr.clone()).ok().map(|expr| SortKeySpec { expr, ..k.clone() });
+    let keys: Vec<SortKeySpec> = goal.order.iter().map_while(key).collect();
+    let in_member = Equal::of(&scan.quals);
+    let mut rel = Rel::new(goal.first_rows(), Rc::clone(equal));
+    let table = match &scan.source {
+        ScanSource::Table { table, .. } if !crate::planner::is_const_false(&scan.quals) => table.clone(),
+        _ => {
+            let node = plan_member(st, whole, member, Wanted { loops: goal.loops, ..Wanted::default() })?;
+            return Ok(Input { rel: Rel::of_node(st, node, Rc::clone(equal)), keys: Vec::new() });
+        }
+    };
+    let rows = cost::estimate_scan_rows(st, &scan)?;
+    let read = scan.reads.as_ref().map(|r| r.columns.as_slice());
+    let width = crate::relstats::RelEstimate::of(st, table.oid)?.map_or(0.0, |r| r.width(read));
+    for choice in index::choices(st, &scan, &table, &keys, goal.loops)? {
+        let order: Vec<SortKeySpec> = if goal.any_sequence {
+            in_member.leading_in_any_sequence(&choice.order, &keys).into_iter().map(|i| goal.order[i].clone()).collect()
+        } else {
+            goal.order[..in_member.leading(&choice.order, &keys)].to_vec()
+        };
+        if let index::Pick::Index(_, dir) = &choice.pick {
+            if order.is_empty() && (*dir == ScanDirection::Backward || !choice.narrows) {
+                continue;
+            }
+        }
+        let (whole, member) = (Rc::clone(whole), member.clone());
+        let wanted = Wanted { keys: keys.clone(), loops: goal.loops, pick: Some(choice.pick), ..Wanted::default() };
+        let path = Path::new(st, choice.cost, rows, width, move |st| plan_member(st, &whole, &member, wanted.clone()));
+        rel.add(Path { disabled: choice.disabled, order, ..path });
     }
-    let prune = prune_tree_of(st, scan.rt_index, parent, &quals, &tree)?;
-    let mut node = append(st, children, vec![scan.rt_index], vars, out)?;
-    if let NodeKind::Append(a) = &mut node.kind {
-        a.prune = prune;
+    Ok(Input { rel, keys: goal.order[..keys.len()].to_vec() })
+}
+
+enum Grouped {
+    /// One input for each partition of the table.
+    Yes(Vec<Input>),
+    No(Vec<Input>),
+}
+
+/// Make one input of the leaves of each partition that is partitioned itself, which the order of the table above does not
+/// reach into. The node of such a partition takes its levels of run-time pruning along.
+fn by_partition(
+    st: &mut PlannerState,
+    tree: &[Member],
+    inputs: Vec<Input>,
+    goal: &Goal,
+    equal: &Rc<Equal>,
+    shape: &Shape,
+    prune: &mut Option<Box<PruneTree>>,
+) -> Result<Grouped> {
+    let snap = st.ctx.env.snapshot().clone();
+    let counts: Vec<usize> = tree
+        .iter()
+        .map(|m| {
+            let mut leaves = Vec::new();
+            Member::leaves(std::slice::from_ref(m), &mut leaves, &snap);
+            leaves.len()
+        })
+        .collect();
+    if counts.iter().all(|c| *c <= 1) {
+        return Ok(Grouped::Yes(inputs));
     }
-    Ok(node)
+    if counts.iter().sum::<usize>() != inputs.len() {
+        return Ok(Grouped::No(inputs));
+    }
+    let mut rest = inputs.into_iter();
+    let mut own_prune = prune.as_mut().map(|p| p.group(&counts)).unwrap_or_default().into_iter();
+    let mut out = Vec::with_capacity(tree.len());
+    for (member, count) in tree.iter().zip(counts) {
+        let pruning = own_prune.next().flatten();
+        let mut own: Vec<Input> = rest.by_ref().take(count).collect();
+        if own.len() < 2 {
+            out.append(&mut own);
+            continue;
+        }
+        let keys = own.iter().map(|i| i.keys.len()).min().unwrap_or(0);
+        let keys = goal.order[..keys].to_vec();
+        let inner = Shape { vars: shape.vars.clone(), out: shape.out.clone(), rels: vec![member.rt], prune: pruning, ..Shape::default() };
+        let rel = crate::append::paths(st, &own, goal, inner)?.with_equal(Rc::clone(equal));
+        out.push(Input { rel, keys });
+    }
+    Ok(Grouped::Yes(out))
+}
+
+/// Whether the condition `q` leaves only one value of the boolean `key`.
+fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
+    let q = match &q.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::Not => b.args.first().unwrap_or(q),
+        _ => q,
+    };
+    key.ty == TypeId::BOOL && crate::partitionwise::same(q, key)
+}
+
+/// The order in which the partitions `tree` follow each other, if their bounds do not interleave.
+#[allow(clippy::too_many_arguments)]
+fn partition_order_of(
+    st: &mut PlannerState,
+    rt: u32,
+    parent: &TableRef,
+    tree: &[Member],
+    vars: &[BoundExpr],
+    quals: &[BoundExpr],
+    goal: &Goal,
+    equal: &Rc<Equal>,
+) -> Result<Option<PartitionOrder>> {
+    let snap = st.ctx.env.snapshot().clone();
+    if goal.order.is_empty() {
+        return Ok(None);
+    }
+    let Some(rel) = snap.relation(parent.oid) else { return Ok(None) };
+    let Some(key) = &rel.partition_key else { return Ok(None) };
+    let bounds = st.partition_bounds(rel)?;
+    if !bounds.by_type() || !bounds.in_order(&tree.iter().map(|m| m.place).collect::<Vec<_>>()) {
+        return Ok(None);
+    }
+    let mut exprs = key.exprs.iter();
+    let mut keys = Vec::with_capacity(key.columns.len());
+    for (attnum, collation) in key.columns.iter().zip(bounds.collations()) {
+        let expr = match *attnum {
+            0 => match exprs.next() {
+                Some(stored) => crate::bitmap::key_expr(st, stored, parent.oid, rt)?,
+                None => None,
+            },
+            attnum => column_of(vars.iter().chain(goal.order.iter().map(|k| &k.expr)).chain(quals), rt, attnum),
+        };
+        // A condition that is the key, or its negation, makes it a constant (PG `partkey_is_bool_constant_for_query`).
+        if expr.as_ref().is_some_and(|e| !goal.order.iter().any(|k| k.orders(e)) && quals.iter().any(|q| fixes_boolean(q, e))) {
+            continue;
+        }
+        keys.push((expr, collation));
+    }
+    Ok(Some(PartitionOrder { keys, equal: Rc::clone(equal) }))
 }
 
 /// The run-time pruning of the `Append` over the members `tree` of a partitioned table, if there is something to do.
@@ -402,21 +632,15 @@ fn layout(lp: &LogicalPlan, scan: &LogicalScan) -> (Vec<BoundExpr>, Vec<OutCol>)
 }
 
 /// The scan of one member, projected to the columns of the table the query names.
-fn plan_member(
-    st: &mut PlannerState,
-    lp: &LogicalPlan,
-    scan: &LogicalScan,
-    parent: &TableRef,
-    member: &Member,
-    loops: Option<f64>,
-) -> Result<PlanNode> {
+fn plan_member(st: &mut PlannerState, whole: &(LogicalPlan, LogicalScan, TableRef), member: &Member, wanted: Wanted) -> Result<PlanNode> {
+    let (lp, scan, parent) = whole;
     let snap = st.ctx.env.snapshot().clone();
     let mrel = snap.relation(member.table).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", member.table)))?;
     let mscan = member_scan(st, scan, parent, member)?;
     let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
     let shown = lp.vars.len() - usize::from(identity);
     let width = shown.saturating_sub(scan.system.len());
-    let mut node = index::choose_scan(st, &mscan, &Wanted { loops, ..Wanted::default() })?;
+    let mut node = index::choose_scan(st, &mscan, &wanted)?;
     narrow::set_scan_width(st, &mut node, member.table, &mscan)?;
     let ty = |c: &pgarbor_catalog::model::Column| if c.dropped { TypeId::of(0) } else { c.type_id };
     node.vars = mrel.columns.iter().map(|c| BoundExpr::column(0, member.rt, c.attnum, ty(c))).collect();
@@ -472,23 +696,10 @@ pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u
     let rows: f64 = ests.iter().map(|e| e.rows).sum();
     let width = ests.iter().map(|e| e.width).max().unwrap_or_default();
     let est = cost::cost_node("append", rows, width, &ests)?;
-    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels, prune: None, removed: 0 }), out);
+    let mut node = st.new_node(NodeKind::Append(AppendNode { children, rels, ..AppendNode::default() }), out);
     node.vars = vars;
     node.est = est;
     Ok(node)
-}
-
-/// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
-/// where the key partitions by another collation than a nondeterministic one of its column, which calls
-/// different strings equal. A table of an older build, placed in byte order under an ICU collation
-/// (`placed_by_collation`), is not planned partition by partition at all.
-fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
-    let merging = |collation| env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic);
-    let placed = pgarbor_catalog::partition::key_orders(env, rel);
-    pgarbor_catalog::partition::key_items(env, rel)
-        .iter()
-        .zip(placed)
-        .all(|(item, (_, placed))| item.collation == placed && (item.collation == item.type_collation || !merging(item.type_collation)))
 }
 
 /// The tables that a statement with the range entry `target` as its target changes, with their range entries, as `input`
@@ -542,6 +753,8 @@ pub fn member_rowid(member: Oid, rowid: BoundExpr) -> BoundExpr {
             args: vec![BoundExpr::constant(Datum::Oid(member), TypeId::OID), rowid],
             names: vec!["f1".to_string(), "f2".to_string()],
             explicit_cast: false,
+            join_alias: None,
+            version: None,
         })),
         TypeId::of(pgarbor_types::oids::RECORD),
     )

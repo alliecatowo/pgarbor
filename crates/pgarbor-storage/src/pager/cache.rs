@@ -140,6 +140,7 @@ impl PageCache {
             let page = slot.page.clone();
             drop(shard);
             self.hits.fetch_add(1, Ordering::Relaxed);
+            pgarbor_common::iocounts::note(|c| c.hits += 1);
             Ok(Some(page))
         } else {
             drop(shard);
@@ -162,6 +163,7 @@ impl PageCache {
         self.inserts.fetch_add(1, Ordering::Relaxed);
         if evicted {
             self.evictions.fetch_add(1, Ordering::Relaxed);
+            pgarbor_common::iocounts::note(|c| c.evictions += 1);
         }
         Ok(())
     }

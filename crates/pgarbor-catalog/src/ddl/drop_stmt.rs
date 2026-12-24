@@ -373,7 +373,7 @@ impl<'a> CatalogTxn<'a> {
         require_drop_relation(env, oid, &t.name)?;
         let (namespace, _, _) =
             snap.class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-        if namespace == crate::builtin::PG_TOAST_NAMESPACE {
+        if crate::temp_schema::is_toast_namespace(namespace) {
             return Err(errors::system_catalog_permission(&t.name));
         }
         Ok(Some(addr))

@@ -1,12 +1,12 @@
 //! Copy-on-write insert/replace with splits (STORE-07). Lease STO-08 (sonnet).
 use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    decode_node, max_inline_value, node_capacity, write_node, InternalEntry,
+    decode_node, leaf_splice, InternalView, LeafValueRef, LeafView, max_inline_value, node_capacity, write_node, InternalEntry,
     InternalNode, LeafEntry, LeafNode, LeafValue, Node, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN,
 };
 use crate::btree::overflow::{release_overflow, write_overflow};
 use crate::error;
-use crate::format::consts::MAX_VALUE_LEN;
+use crate::format::consts::{PageKind, MAX_VALUE_LEN};
 use crate::pager::PageSink;
 use pgarbor_common::{PageId, PgError, Result};
 
@@ -129,7 +129,70 @@ fn insert_rec(
     }
     let cap = node_capacity(sink.page_size());
     let page_ref = sink.read_page(page)?;
-    let node = decode_node(&page_ref)?;
+    // Most writes change one cell of one leaf and at most a child pointer above it: those are
+    // made on the page bytes. A split takes the owned node below.
+    let node = if page_ref.kind == PageKind::Leaf {
+        let view = LeafView::parse(page_ref.id, &page_ref.payload)?;
+        if expect_level.is_some_and(|l| l != 0) {
+            None
+        } else {
+            let (i, replaced) = match view.search(key) {
+                Ok(i) => (i, true),
+                Err(i) => (i, false),
+            };
+            let old = replaced.then(|| view.value(i));
+            if let (Some(LeafValueRef::Inline(a)), LeafValue::Inline(b)) = (old, value)
+                && a == b.as_slice()
+            {
+                return Ok(Rec { id: page, level: 0, split: None, replaced: true });
+            }
+            match leaf_splice(&page_ref.payload, view.spans(), i, replaced, Some((key, value)), cap) {
+                Some(payload) => {
+                    if let Some(LeafValueRef::Overflow { first, len }) = old {
+                        release_overflow(sink, first, len)?;
+                    }
+                    drop(page_ref);
+                    let id = sink.cow_write(page, PageKind::Leaf, payload)?;
+                    return Ok(Rec { id, level: 0, split: None, replaced });
+                }
+                None => Some(decode_node(&page_ref)?),
+            }
+        }
+    } else if page_ref.kind == PageKind::Internal {
+        let view = InternalView::parse(page_ref.id, &page_ref.payload)?;
+        let level = view.level();
+        if expect_level.is_some_and(|l| l != level) {
+            None
+        } else {
+            let i = view.child_index(key);
+            let child = view.child(i);
+            let rec = insert_rec(
+                sink,
+                child,
+                key,
+                value,
+                rightmost && i == view.len(),
+                depth + 1,
+                Some(level.saturating_sub(1)),
+            )?;
+            if rec.split.is_none() {
+                if rec.id == child {
+                    return Ok(Rec { id: page, level, split: None, replaced: rec.replaced });
+                }
+                let payload = view.with_child(i, rec.id);
+                let id = sink.cow_write(page, PageKind::Internal, payload)?;
+                return Ok(Rec { id, level, split: None, replaced: rec.replaced });
+            }
+            return insert_split(sink, page, view.to_owned_node(), i, rec);
+        }
+    } else {
+        None
+    };
+    // A page of another kind or level is reported by the checks below.
+    let node = match node {
+        Some(node) => node,
+        None => decode_node(&page_ref)?,
+    };
     drop(page_ref);
     match node {
         Node::Leaf(mut leaf) => {
@@ -176,51 +239,37 @@ fn insert_rec(
             let right_id = write_node(sink, PageId::NONE, &Node::Leaf(right))?;
             Ok(Rec { id: left_id, level: 0, split: Some((sep, right_id)), replaced })
         }
-        Node::Internal(mut node) => {
-            if let Some(l) = expect_level
-                && l != node.level {
-                    return Err(error::invalid_page(
-                        page,
-                        format!("child has level {} where level {l} expected", node.level),
-                    ));
-                }
-            let level = node.level;
-            let i = node.child_index(key);
-            let last = node.entries.len();
-            let child = node.child_at(i);
-            let rec = insert_rec(
-                sink,
-                child,
-                key,
-                value,
-                rightmost && i == last,
-                depth + 1,
-                Some(level.saturating_sub(1)),
-            )?;
-            if rec.id == child && rec.split.is_none() {
-                return Ok(Rec { id: page, level, split: None, replaced: rec.replaced });
-            }
-            let replaced = rec.replaced;
-            node.set_child(i, rec.id);
-            if let Some((sep, right)) = rec.split {
-                node.entries.insert(i, InternalEntry { key: sep, child: right });
-            }
-            if node.encoded_len() <= cap {
-                let id = write_node(sink, page, &Node::Internal(node))?;
-                return Ok(Rec { id, level, split: None, replaced });
-            }
-            let lens: Vec<usize> = node.entries.iter().map(InternalEntry::encoded_len).collect();
-            let m = choose_split(&lens, INTERNAL_HEADER_LEN, cap, true).ok_or_else(|| {
-                PgError::internal("b-tree internal split: no balanced split point fits capacity")
-            })?;
-            let mut right_entries = node.entries.split_off(m);
-            let mid = right_entries.remove(0);
-            let right = InternalNode { level, first_child: mid.child, entries: right_entries };
-            let left_id = write_node(sink, page, &Node::Internal(node))?;
-            let right_id = write_node(sink, PageId::NONE, &Node::Internal(right))?;
-            Ok(Rec { id: left_id, level, split: Some((mid.key, right_id)), replaced })
-        }
+        Node::Internal(node) => Err(error::invalid_page(
+            page,
+            format!("child has level {} where level {} expected", node.level, expect_level.unwrap_or(node.level)),
+        )),
     }
+}
+
+/// Put the two halves of a split child into its parent `node`, at child index `i`, splitting the
+/// parent too when it no longer fits.
+fn insert_split(sink: &mut dyn PageSink, page: PageId, mut node: InternalNode, i: usize, rec: Rec) -> Result<Rec> {
+    let cap = node_capacity(sink.page_size());
+    let level = node.level;
+    let replaced = rec.replaced;
+    node.set_child(i, rec.id);
+    if let Some((sep, right)) = rec.split {
+        node.entries.insert(i, InternalEntry { key: sep, child: right });
+    }
+    if node.encoded_len() <= cap {
+        let id = write_node(sink, page, &Node::Internal(node))?;
+        return Ok(Rec { id, level, split: None, replaced });
+    }
+    let lens: Vec<usize> = node.entries.iter().map(InternalEntry::encoded_len).collect();
+    let m = choose_split(&lens, INTERNAL_HEADER_LEN, cap, true).ok_or_else(|| {
+        PgError::internal("b-tree internal split: no balanced split point fits capacity")
+    })?;
+    let mut right_entries = node.entries.split_off(m);
+    let mid = right_entries.remove(0);
+    let right = InternalNode { level, first_child: mid.child, entries: right_entries };
+    let left_id = write_node(sink, page, &Node::Internal(node))?;
+    let right_id = write_node(sink, PageId::NONE, &Node::Internal(right))?;
+    Ok(Rec { id: left_id, level, split: Some((mid.key, right_id)), replaced })
 }
 
 /// Choose a split point over cells with encoded lengths `lens`.

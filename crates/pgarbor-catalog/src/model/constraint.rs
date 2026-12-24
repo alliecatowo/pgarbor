@@ -236,6 +236,10 @@ pub struct Constraint {
     /// before they had OIDs.
     #[serde(default)]
     pub triggers: Vec<Oid>,
+    /// A foreign key's row for one partition of the referenced table (`confrelid`): it has the same
+    /// referencing table as `parent` and only the triggers that act on that partition.
+    #[serde(default)]
+    pub referenced_side: bool,
 }
 
 fn default_true() -> bool {
@@ -252,16 +256,41 @@ impl Constraint {
         self.domain != 0
     }
 
+    /// Which triggers of a foreign key this row has, as positions among the four of an ordinary
+    /// one: 0 and 1 act on the referenced table, 2 and 3 check the referencing one.
+    pub fn ri_triggers(&self) -> std::ops::Range<usize> {
+        if self.kind != ConstraintKind::ForeignKey || !self.enforced {
+            0..0
+        } else if self.referenced_side {
+            0..2
+        } else if self.parent != 0 {
+            2..4
+        } else {
+            0..4
+        }
+    }
+
     /// How many triggers enforce it in PostgreSQL.
     pub fn trigger_count(&self) -> usize {
         match self.kind {
-            ConstraintKind::ForeignKey if self.enforced => 4,
+            ConstraintKind::ForeignKey => self.ri_triggers().len(),
             ConstraintKind::PrimaryKey | ConstraintKind::Unique | ConstraintKind::Exclusion if self.deferrable => 1,
             _ => 0,
         }
     }
 
-    /// The name of the `nth` of its [`Constraint::triggers`].
+    /// The OID of the `nth` trigger, counted as [`Constraint::ri_triggers`] does for a foreign key.
+    pub fn trigger_oid(&self, nth: usize) -> Oid {
+        // A row for a referencing partition lists only its two check triggers.
+        let skipped = if self.kind == ConstraintKind::ForeignKey && self.triggers.len() == 2 {
+            self.ri_triggers().start
+        } else {
+            0
+        };
+        nth.checked_sub(skipped).and_then(|at| self.triggers.get(at)).copied().unwrap_or(self.oid)
+    }
+
+    /// The name of the `nth` trigger.
     pub fn trigger_name(&self, nth: usize) -> String {
         let prefix = match self.kind {
             ConstraintKind::ForeignKey if nth < 2 => "RI_ConstraintTrigger_a",
@@ -269,6 +298,6 @@ impl Constraint {
             ConstraintKind::PrimaryKey => "PK_ConstraintTrigger",
             _ => "Unique_ConstraintTrigger",
         };
-        format!("{prefix}_{}", self.triggers.get(nth).unwrap_or(&self.oid))
+        format!("{prefix}_{}", self.trigger_oid(nth))
     }
 }

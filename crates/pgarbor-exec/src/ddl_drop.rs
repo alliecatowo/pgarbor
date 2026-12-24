@@ -36,7 +36,7 @@ use pgarbor_sql::ir::{BoundDrop, BoundTruncate};
 
 use crate::after::check_not_in_use;
 use crate::context::ExecContext;
-use crate::ddl_driver::{run_ddl, run_shared_ddl};
+use crate::ddl_driver::{run_ddl, run_shared_ddl, stands_alone, with_parallel_ddl};
 use crate::ddl_followup::run_followups;
 use crate::error::{relation_lock_not_available, relation_vanished};
 use crate::perm;
@@ -149,6 +149,30 @@ pub fn exec_drop(cx: &mut ExecContext, d: &BoundDrop) -> Result<ExecResult> {
             return Ok(ExecResult::command(tag));
         }
     }
+    let parallel = parallel_drop(cx, d)?;
+    with_parallel_ddl(cx, parallel, |cx| drop_relations(cx, d, behavior, tag))
+}
+
+/// `DROP TABLE` and `DROP INDEX` without `CASCADE` run as parallel DDL if every target's table stands
+/// alone: then the locks on the targets cover what the statement writes.
+fn parallel_drop(cx: &ExecContext, d: &BoundDrop) -> Result<bool> {
+    use pgarbor_catalog::ddl::drop_stmt::DropKind;
+    if d.cascade || !matches!(d.kind, DropKind::Table | DropKind::Index) {
+        return Ok(false);
+    }
+    for target in &d.targets {
+        let env = &cx.se.env;
+        let Some(class) = env.lookup_class(target.schema.as_deref(), &target.name)? else { continue };
+        let oid = pgarbor_catalog::ddl::drop_stmt::check_drop_relation_kind(env.snapshot(), d.kind, class, &target.name)?;
+        let table = env.snapshot().index(oid).map_or(oid, |i| i.table);
+        if !stands_alone(cx, table)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn drop_relations(cx: &mut ExecContext, d: &BoundDrop, behavior: DropBehavior, tag: String) -> Result<ExecResult> {
     crate::rel_locks::lock_drop_targets(cx, d.kind, &d.targets)?;
     let before = cx.se.env.clone();
     let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_by_names(d.kind, &d.targets, d.if_exists, behavior))?;
@@ -186,6 +210,7 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
             // The table's lock came first, so nothing can have changed below it.
             ex.txn().lock_more(idx.oid, LockMode::AccessExclusive)?;
             delete_relation_data(&mut ex, idx.oid)?;
+            ex.txn().pending_list(idx.oid, &mut |list| *list = Default::default());
             ex.txn().note_storage_change(idx.oid, StorageChange::Emptied);
             // An empty BRIN index still knows the size of its ranges.
             if idx.method == IndexMethod::Brin && idx.valid {
@@ -200,6 +225,14 @@ pub(crate) fn truncate_storage(cx: &mut ExecContext, snap: &CatalogSnapshot, rel
 }
 
 pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
+    let mut parallel = !t.cascade;
+    for &table in &t.tables {
+        parallel = parallel && stands_alone(cx, table)?;
+    }
+    with_parallel_ddl(cx, parallel, |cx| truncate(cx, t))
+}
+
+fn truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResult> {
     const TAG: &str = "TRUNCATE TABLE";
     cx.txn.check_writable(TAG)?;
     if t.tables.is_empty() {
@@ -215,8 +248,17 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
             continue;
         }
         let name = relation_name(snap, oid)?;
+        // PG `truncate_check_rel`: a foreign child or partition cannot be emptied without its wrapper, and the
+        // statement keeps every row.
+        if snap.relation(oid).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable) {
+            return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
+        }
         // PG `RangeVarCallbackForTruncate`: a role that may not truncate does not wait for the lock.
-        truncate_perm(cx, oid)?;
+        // Inheritance and partition descendants are not checked (PG `ExecuteTruncate`).
+        if t.named.contains(&oid) {
+            truncate_perm(cx, oid)?;
+        }
+        crate::temp::check_not_other_temp(&cx.se.env, oid, "truncate")?;
         lock_for_truncate(cx, &name, oid)?;
         check_not_in_use(cx, snap, oid, "TRUNCATE")?;
         rels.push(oid);
@@ -258,7 +300,16 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
         }
     }
 
-    // Before anything is written: this may take the catalog lock.
+    // The new files are recorded in the catalog. Its lock is taken before anything is written, so that a
+    // statement that finds the catalog changed can start again. Index entries and recorded sizes have to be
+    // forgotten there; a table with neither is emptied beside another transaction's schema change, as
+    // PostgreSQL does, and keeps its file node.
+    let record_files = if crate::analyze::sizes::kept_for_truncate(cx, &rels)? {
+        cx.txn.lock_ddl()?;
+        true
+    } else {
+        cx.txn.lock_ddl_if_free()?
+    };
     crate::analyze::sizes::before_truncate(cx, &rels)?;
     for &oid in &rels {
         crate::triggers::before_statement(cx, oid, TriggerEvent::Truncate, &[])?;
@@ -280,7 +331,26 @@ pub fn exec_truncate(cx: &mut ExecContext, t: &BoundTruncate) -> Result<ExecResu
 
     // 4. Delete every heap row and every index entry through the transaction view (ROLLBACK restores).
     truncate_storage(cx, snap, &rels)?;
+    // PG `reindex_relation`, which gives every truncated table with storage new indexes, takes SHARE on it.
     for &oid in &rels {
+        if snap.relation(oid).is_some_and(|r| matches!(r.kind, RelKind::Table)) {
+            crate::rel_locks::lock_relation(cx, oid, LockMode::Share)?;
+        }
+    }
+    // PG `ExecuteTruncateGuts` gives each truncated table and its indexes a new file (RelationSetNewRelfilenumber).
+    let mut files = Vec::new();
+    for &oid in &rels {
+        files.push(oid);
+        files.extend(snap.indexes_of(oid).iter().map(|i| i.oid));
+    }
+    if record_files {
+        crate::utility::new_filenodes(cx, files)?;
+    }
+    for &oid in &rels {
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.truncated(subxact, oid);
+        }
         crate::triggers::queue_after_statement(cx, oid, TriggerEvent::Truncate, &[])?;
     }
     crate::after::finish_query(cx)?;
@@ -385,7 +455,7 @@ mod tests {
         let se = SessionEnv::new(env, IoConfig::default(), &guc, &services, &rng, 0, 0);
         let mut txn = MemTxn::new();
         let mut cx = ExecContext::new(&mut txn, se);
-        let t = BoundTruncate { tables: vec![999_999_999], restart_identity: false, cascade: false };
+        let t = BoundTruncate { tables: vec![999_999_999], named: vec![999_999_999], restart_identity: false, cascade: false };
         assert!(exec_truncate(&mut cx, &t).is_err());
     }
 }

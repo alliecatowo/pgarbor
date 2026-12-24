@@ -27,7 +27,7 @@ pub mod stats;
 
 /// Running state of one aggregate over one group.
 // CONTRACT
-pub trait AggState {
+pub trait AggState: Send {
     /// Feed one input row. `args.len()` = number of aggregated arguments (0 for `count(*)`).
     /// For ordered-set aggregates, rows arrive already sorted by the WITHIN GROUP ordering.
     fn transition(&mut self, args: &[Datum], ctx: &FuncCtx) -> Result<()>;
@@ -38,6 +38,15 @@ pub trait AggState {
     }
     /// Produce the result. May be called more than once (window frames): must not consume state.
     fn finalize(&self, ctx: &FuncCtx) -> Result<Datum>;
+    /// The state as [`AggState::combine`] of another state of the same aggregate takes it in (PG `aggcombinefn`);
+    /// `None` when there is no combining.
+    fn partial(&self) -> Option<&dyn std::any::Any> {
+        None
+    }
+    /// Add the rows another participant of a parallel aggregation has seen.
+    fn combine(&mut self, _other: &dyn std::any::Any, _ctx: &FuncCtx) -> Result<()> {
+        Err(pgarbor_common::PgError::internal("this aggregate state cannot be combined"))
+    }
 }
 
 /// Everything needed to instantiate an aggregate.
@@ -94,4 +103,18 @@ pub fn aggregate_info(agg_oid: Oid) -> Option<&'static BuiltinAggregate> {
 /// Error for an aggregate proc invoked through the scalar function path (binder bug).
 pub(crate) fn unsupported_as_function(p: &BuiltinProc) -> PgError {
     PgError::internal(format!("aggregate function {} called as a plain function", p.name))
+}
+
+/// The other state of a combine step, which is of the same kind.
+fn same<T: 'static>(other: &dyn std::any::Any) -> Result<&T> {
+    other.downcast_ref().ok_or_else(|| pgarbor_common::PgError::internal("combining unlike aggregate states"))
+}
+
+/// Built-in aggregates whose states [`AggState::combine`] can put together, by name.
+pub fn combinable(name: &str) -> bool {
+    matches!(
+        name,
+        "count" | "sum" | "avg" | "min" | "max" | "bool_and" | "bool_or" | "every" | "bit_and" | "bit_or" | "bit_xor"
+            | "stddev" | "stddev_pop" | "stddev_samp" | "variance" | "var_pop" | "var_samp"
+    )
 }

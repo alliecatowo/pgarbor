@@ -38,7 +38,7 @@
 //! retries with a new snapshot if one of them committed with a conflict out to a transaction the
 //! snapshot sees (`GetSafeSnapshot`). The resulting safe snapshot is not tracked at all.
 use crate::txn::{Txn, TxnSnapshot};
-use crate::types::IsolationLevel;
+use crate::types::{IsolationLevel, SessionId};
 use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState, TxnId, FIRST_NORMAL_OID};
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
@@ -94,11 +94,32 @@ enum Status {
     Committed,
 }
 
+/// What a prepared serializable transaction has to keep over a restart (PG
+/// `TwoPhasePredicateLockRecord`).
+#[derive(Debug, Default)]
+pub(crate) struct PreparedReads {
+    pub(crate) reads: Vec<KeyRange>,
+    /// Keys written, which a later reader must not miss.
+    pub(crate) writes: BTreeSet<Vec<u8>>,
+    /// Indexes without an order that it searched, and those it stored keys in. The searches and keys
+    /// themselves cannot be stored, so after a restart any use of such an index conflicts.
+    pub(crate) searched: Vec<Oid>,
+    pub(crate) keyed: Vec<Oid>,
+}
+
+/// The SIREAD ranges one transaction holds, as `pg_locks` shows them (mode SIReadLock).
+pub(crate) struct SireadHolder {
+    pub(crate) scope: Scope,
+    pub(crate) session: SessionId,
+    pub(crate) txn: TxnId,
+    pub(crate) reads: Vec<KeyRange>,
+}
+
 /// An owned key range (SIREAD lock).
 #[derive(Clone, Debug)]
-struct KeyRange {
-    lo: Bound<Vec<u8>>,
-    hi: Bound<Vec<u8>>,
+pub(crate) struct KeyRange {
+    pub(crate) lo: Bound<Vec<u8>>,
+    pub(crate) hi: Bound<Vec<u8>>,
 }
 
 fn own(b: Bound<&[u8]>) -> Bound<Vec<u8>> {
@@ -132,6 +153,10 @@ impl KeyRange {
             Bound::Unbounded => Bound::Unbounded,
         };
         (lo, hi)
+    }
+
+    fn is_point(&self) -> bool {
+        matches!((&self.lo, &self.hi), (Bound::Included(a), Bound::Included(b)) if a == b)
     }
 
     fn contains(&self, key: &[u8]) -> bool {
@@ -206,6 +231,8 @@ impl KeyRange {
 #[derive(Debug)]
 struct Xact {
     scope: Scope,
+    /// Backend that runs it (pid of `pg_locks`); -1 for a prepared transaction.
+    session: SessionId,
     snap_seq: u64,
     read_only: bool,
     status: Status,
@@ -219,6 +246,9 @@ struct Xact {
     /// Writers W with `self -> W`.
     outs: HashSet<TxnId>,
     doomed: Option<String>,
+    /// Taken up again after a restart: the indexes it searched and stored keys in.
+    searched_before: Vec<Oid>,
+    keyed_before: Vec<Oid>,
     /// Internal commit order; `NEVER` until `pre_commit`.
     order: u64,
     commit_lo: u64,
@@ -282,9 +312,10 @@ struct Inner {
 }
 
 impl Inner {
-    fn register(&mut self, id: TxnId, scope: Scope, snap_seq: u64, read_only: bool) {
+    fn register(&mut self, id: TxnId, scope: Scope, snap_seq: u64, read_only: bool, session: SessionId) {
         self.xacts.entry(id).or_insert_with(|| Xact {
             scope,
+            session,
             snap_seq,
             read_only,
             status: Status::Active,
@@ -295,6 +326,8 @@ impl Inner {
             ins: HashSet::new(),
             outs: HashSet::new(),
             doomed: None,
+            searched_before: Vec::new(),
+            keyed_before: Vec::new(),
             order: NEVER,
             commit_lo: 0,
             commit_hi: NEVER,
@@ -422,6 +455,8 @@ impl Inner {
         if let Some(me) = self.xacts.get_mut(&id) {
             me.searches.entry(index).or_default().push(search);
         }
+        let restored = self.restored(id, scope, |x| x.keyed_before.contains(&index));
+        restored.into_iter().try_for_each(|w| self.add_edge(id, w, id, Phase::Read))?;
         Ok(self.items(id, |x| if x.scope == scope && x.concurrent_with(snap) { x.index_keys.get(&index) } else { None }))
     }
 
@@ -432,11 +467,38 @@ impl Inner {
         if let Some(me) = self.xacts.get_mut(&id) {
             me.index_keys.entry(index).or_default().push(key);
         }
+        let restored = self.restored(id, scope, |x| x.searched_before.contains(&index));
+        restored.into_iter().try_for_each(|r| self.add_edge(r, id, id, Phase::Write))?;
         Ok(self.items(id, |x| if x.scope == scope && x.read_concurrently_with(snap) { x.searches.get(&index) } else { None }))
+    }
+
+    /// The unfinished transactions of `scope` other than `id` that `of` picks.
+    fn restored(&self, id: TxnId, scope: Scope, of: impl Fn(&Xact) -> bool) -> Vec<TxnId> {
+        let others = self.xacts.iter().filter(|(other, x)| **other != id && x.scope == scope && x.status != Status::Committed);
+        others.filter(|(_, x)| of(x)).map(|(other, _)| *other).collect()
     }
 
     fn items<'a>(&'a self, id: TxnId, of: impl Fn(&'a Xact) -> Option<&'a Vec<IndexItem>>) -> IndexItems {
         self.xacts.iter().filter(|(other, _)| **other != id).filter_map(|(other, x)| Some((*other, of(x)?.clone()))).collect()
+    }
+
+    /// Whether a write of `key` by `writer` changes something `reader` read. A read of the one key saw
+    /// one version of the row: when another transaction has committed a newer one since the reader's
+    /// snapshot, the write replaces that one, which the reader never saw (PG locks the tuple version).
+    /// The conflict is then with the other transaction only. A range read stays a conflict, as PG
+    /// locks the pages or the relation for those.
+    fn read_replaced(&self, writer: TxnId, reader: &Xact, key: &[u8]) -> bool {
+        let mut holding = reader.reads.iter().filter(|r| r.contains(key)).peekable();
+        if holding.peek().is_none() {
+            return false;
+        }
+        holding.any(|r| !r.is_point())
+            || !self.xacts.iter().any(|(oid, x)| {
+                *oid != writer
+                    && x.status == Status::Committed
+                    && x.commit_lo >= reader.snap_seq
+                    && x.writes.contains(key)
+            })
     }
 
     fn write(&mut self, id: TxnId, key: &[u8]) -> Result<()> {
@@ -449,7 +511,7 @@ impl Inner {
             .xacts
             .iter()
             .filter(|(oid, x)| {
-                **oid != id && x.scope == scope && x.read_concurrently_with(snap) && x.reads.iter().any(|r| r.contains(key))
+                **oid != id && x.scope == scope && x.read_concurrently_with(snap) && self.read_replaced(id, x, key)
             })
             .map(|(oid, _)| *oid)
             .collect();
@@ -647,7 +709,7 @@ impl SsiTracker {
             let snapshot = take()?;
             let snap_seq = snapshot.commit_seq.0;
             if !(txn.is_read_only() && txn.is_deferrable()) {
-                g.register(id, scope, snap_seq, txn.is_read_only());
+                g.register(id, scope, snap_seq, txn.is_read_only(), txn.session.id);
                 return Ok(snapshot);
             }
             let pending: HashSet<TxnId> = g
@@ -689,6 +751,19 @@ impl SsiTracker {
     /// `GetSafeSnapshotBlockingPids`); empty when `waiter` does not wait.
     pub fn safe_snapshot_blockers(&self, waiter: TxnId) -> Vec<TxnId> {
         self.lock().waiters.get(&waiter).map_or_else(Vec::new, |w| w.pending.iter().copied().collect())
+    }
+
+    /// The SIREAD ranges of every transaction the tracker still retains, by transaction id.
+    pub(crate) fn siread_holders(&self) -> Vec<SireadHolder> {
+        let mut holders: Vec<SireadHolder> = self
+            .lock()
+            .xacts
+            .iter()
+            .filter(|(_, x)| !x.reads.is_empty())
+            .map(|(id, x)| SireadHolder { scope: x.scope, session: x.session, txn: *id, reads: x.reads.clone() })
+            .collect();
+        holders.sort_by_key(|h| h.txn);
+        holders
     }
 
     /// Record a SIREAD range for a SERIALIZABLE txn.
@@ -737,6 +812,33 @@ impl SsiTracker {
         self.lock().add_edge(reader, txn.id(), txn.id(), Phase::Write)
     }
 
+    /// What the record of a prepared transaction stores of its conflicts.
+    pub(crate) fn prepared_reads(&self, id: TxnId) -> PreparedReads {
+        let inner = self.lock();
+        let Some(x) = inner.xacts.get(&id) else { return PreparedReads::default() };
+        let mut searched: Vec<Oid> = x.searches.keys().copied().collect();
+        let mut keyed: Vec<Oid> = x.index_keys.keys().copied().collect();
+        searched.sort_unstable();
+        keyed.sort_unstable();
+        PreparedReads { reads: x.reads.clone(), writes: x.writes.clone(), searched, keyed }
+    }
+
+    /// Track a prepared transaction again after a restart. Who it had conflicts with is lost, so as in
+    /// PG `predicatelock_twophase_recover` it counts as having one out: whoever reads what it wrote fails.
+    pub(crate) fn restore(&self, id: TxnId, scope: Scope, snap_seq: u64, state: PreparedReads) {
+        let mut inner = self.lock();
+        inner.register(id, scope, snap_seq, false, SessionId(-1));
+        if let Some(x) = inner.xacts.get_mut(&id) {
+            x.status = Status::Committing;
+            x.reads = state.reads;
+            x.writes = state.writes;
+            x.searched_before = state.searched;
+            x.keyed_before = state.keyed;
+            // A transaction that committed before all others.
+            x.gone_out = Some((0, 0));
+        }
+    }
+
     /// Dangerous-structure check at commit.
     pub fn pre_commit(&self, txn: &Txn) -> Result<()> {
         if !Self::applies(txn) {
@@ -775,7 +877,7 @@ mod tests {
     }
 
     fn reg(i: &mut Inner, id: u64, snap: u64, ro: bool) {
-        i.register(t(id), SC, snap, ro);
+        i.register(t(id), SC, snap, ro, SessionId(1));
     }
 
     fn rd(i: &mut Inner, id: u64, lo: &[u8], hi: &[u8]) -> Result<()> {
@@ -1026,7 +1128,7 @@ mod tests {
         assert!(seen(i.index_key(t(2), 8, item(21)).unwrap()).is_empty());
         assert_eq!(seen(i.search(t(1), 7, item(11), 0).unwrap()), [(2, vec![20])]);
         // Another database's index with that OID.
-        i.register(t(3), (BranchId([1; 16]), 6), 5, false);
+        i.register(t(3), (BranchId([1; 16]), 6), 5, false, SessionId(1));
         assert!(seen(i.search(t(3), 7, item(12), 0).unwrap()).is_empty());
         // 1 -> 2 and 2 -> 1: whoever is second to commit fails. An edge to one that rolled back is none.
         i.add_edge(t(1), t(2), t(1), Phase::Read).unwrap();
@@ -1053,5 +1155,41 @@ mod tests {
         assert!(i.xacts[&t(1)].reads.len() < 5);
         assert!(hit(&i, key(20, 7)) && hit(&i, key(30, 1)) && hit(&i, key(30, 4)));
         assert!(!hit(&i, key(20, 8)) && !hit(&i, key(25, 0)));
+    }
+}
+
+#[cfg(test)]
+mod siread_holder_tests {
+    use super::*;
+
+    const SC: Scope = (BranchId([1; 16]), 5);
+
+    fn row_key(relid: u32, rowid: u64) -> Vec<u8> {
+        let mut key = relid.to_be_bytes().to_vec();
+        key.extend_from_slice(&rowid.to_be_bytes());
+        key
+    }
+
+    #[test]
+    fn holders_carry_the_backend_and_go_with_the_transaction() {
+        let t = SsiTracker::new();
+        let point = row_key(16384, 7);
+        {
+            let mut g = t.lock();
+            g.register(TxnId(1), SC, 0, false, SessionId(42));
+            g.register(TxnId(2), SC, 0, false, SessionId(43));
+            g.read(TxnId(1), KeyRange { lo: Bound::Included(point.clone()), hi: Bound::Included(point) }, 0).unwrap();
+            let scan = KeyRange { lo: Bound::Included(16384u32.to_be_bytes().to_vec()), hi: Bound::Excluded(16385u32.to_be_bytes().to_vec()) };
+            g.read(TxnId(2), scan, 0).unwrap();
+        }
+        let holders = t.siread_holders();
+        assert_eq!(holders.len(), 2);
+        assert_eq!((holders[0].txn, holders[0].session, holders[0].scope), (TxnId(1), SessionId(42), SC));
+        assert_eq!((holders[1].txn, holders[1].session), (TxnId(2), SessionId(43)));
+        assert_eq!(holders[1].reads.len(), 1);
+        // A rolled back transaction releases its SIREAD ranges at once.
+        t.lock().finish(TxnId(1), false, 0);
+        let left = t.siread_holders();
+        assert_eq!(left.iter().map(|h| h.txn).collect::<Vec<_>>(), vec![TxnId(2)]);
     }
 }

@@ -110,6 +110,24 @@ impl TxnSnapshot {
     }
 }
 
+/// See [`Txn::with_own_writes`].
+pub struct OwnView<'a> {
+    view: &'a TxnSnapshot,
+    overlay: &'a crate::overlay::Overlay,
+}
+
+impl KvRead for OwnView<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let at = Bound::Included(key);
+        Ok(self.scan(at, at)?.next().transpose()?.map(|(_, value)| value))
+    }
+
+    fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan(lower, upper)?;
+        Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
+    }
+}
+
 /// The committed rows as of the snapshot, the catalog's too.
 impl KvRead for TxnSnapshot {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -146,6 +164,8 @@ pub(crate) struct GuardedWrite {
     pub key: Vec<u8>,
     pub value: Option<Vec<u8>>,
     pub unchanged: Vec<Vec<u8>>,
+    /// What the keys of `unchanged` held, once a prepared transaction no longer has its snapshot.
+    pub base: Option<Vec<Option<Vec<u8>>>>,
 }
 
 /// The parts of PG's `pg_snapshot`: ids below `xmin` are finished, ids from `xmax` on are not yet
@@ -257,6 +277,12 @@ pub struct Txn {
     pub(crate) pinned_snapshot: Option<TxnSnapshot>,
     /// Statements that took a snapshot so far.
     pub(crate) statements: u64,
+    /// The statement (`statements`) that last wrote a catalog row.
+    pub(crate) catalog_written_in: Option<u64>,
+    /// An object a statement named before it had to start again: the name and what it was then.
+    named_before_restart: Option<(String, u32)>,
+    /// The running statement changes only objects that other catalog writers cannot touch.
+    parallel_ddl: bool,
     pub(crate) overlay: Overlay,
     pub(crate) attempts: crate::attempt::Attempts,
     /// Writes that depend on what is committed by then ([`Txn::write_if_unchanged`]).
@@ -271,6 +297,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// Tables this transaction indexed with rows its snapshot does not have ([`Txn::note_indexed_later`]).
+    pub(crate) indexed_later: std::collections::BTreeSet<RelId>,
     /// Format features of the data written ([`Txn::require_feature`]).
     pub(crate) features: u64,
     /// See [`Txn::note_temp_drop`].
@@ -282,6 +310,9 @@ pub struct Txn {
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
     /// Keys this transaction has [announced](Txn::announce) items under.
     pub(crate) announced_keys: std::collections::HashSet<LockTag>,
+    /// Unconfirmed insertions, innermost last ([`crate::speculative`]).
+    pub(crate) speculative: Vec<crate::speculative::Speculation>,
+    pub(crate) speculative_count: u32,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
@@ -295,8 +326,12 @@ pub struct Txn {
     pub(crate) started_unix_us: u64,
     /// Snapshots exported so far ([`Txn::export_snapshot`]).
     pub(crate) exported_snapshots: u32,
+    /// The identifier under which `PREPARE TRANSACTION` stored this one: `COMMIT PREPARED` is committing it.
+    pub(crate) prepared_gid: Option<String>,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
+    /// What the transaction counted for the cumulative statistics.
+    pub(crate) stats: pgarbor_common::relstats::TxnStats,
 }
 
 // CONTRACT: Txn moves between threads with its session (wire: thread per connection).
@@ -320,7 +355,7 @@ impl Txn {
     }
 
     /// Let other sessions see this transaction as the one its session is in.
-    fn start_running(&self) {
+    pub(crate) fn start_running(&self) {
         self.session.update_activity(|a| {
             a.xact_start_us = Some(self.started_unix_us);
             a.txn = Some(self.id);
@@ -334,7 +369,7 @@ impl Txn {
 
     /// The end of [`Txn::start_running`]. It comes before the locks go, so that whoever waits for this
     /// transaction either sees it over or is woken by the release of its locks.
-    fn stop_running(&self) {
+    pub(crate) fn stop_running(&self) {
         let mut running = self.session.running();
         if running.as_ref().is_some_and(|r| r.txn == self.id) {
             *running = None;
@@ -357,7 +392,7 @@ impl Txn {
         });
     }
 
-    fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
+    pub(crate) fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
         let head = engine.branch_head(&session.branch, session.database_oid)?;
         if !head.record.is_active() {
             return Err(pgarbor_branches::error::branch_deleted(&head.record.name, &head.record.id));
@@ -365,7 +400,12 @@ impl Txn {
         let id = engine.next_txn_id();
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
+        let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
+        if !session.internal || session.autovacuum {
+            stats.set_backend(session.id.0);
+        }
         Ok(Txn {
+            stats,
             engine,
             branch: session.branch,
             branch_name: head.record.name.clone(),
@@ -384,7 +424,11 @@ impl Txn {
             snapshot: None,
             passing: false,
             pinned_snapshot: None,
+            indexed_later: Default::default(),
             statements: 0,
+            named_before_restart: None,
+            catalog_written_in: None,
+            parallel_ddl: false,
             database_ops: Vec::new(),
             detached_sequences: None,
             overlay: Overlay::new(),
@@ -400,6 +444,8 @@ impl Txn {
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
+            speculative: Vec::new(),
+            speculative_count: 0,
             limits: WaitLimits::default(),
             wrote: false,
             xid: None,
@@ -407,6 +453,7 @@ impl Txn {
             versions: TxnVersions::default(),
             started_unix_us: now,
             exported_snapshots: 0,
+            prepared_gid: None,
             finished: false,
         })
     }
@@ -498,7 +545,8 @@ impl Txn {
     }
 
     fn wait_for_transaction(&mut self, session: SessionId, txn: TxnId) -> Result<()> {
-        let Some(holder) = self.engine.sessions().get(session) else { return Ok(()) };
+        let holder = self.engine.sessions().get(session).or_else(|| self.engine.prepared.session(session));
+        let Some(holder) = holder else { return Ok(()) };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
         self.engine.locks().wait_for_transaction(&self.session, scope, &holder, txn, &self.limits)
     }
@@ -515,8 +563,7 @@ impl Txn {
         self.guarded.push(GuardedWrite {
             key: key.to_vec(),
             value: value.map(<[u8]>::to_vec),
-            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(),
-        });
+            unchanged: unchanged.iter().map(|k| k.to_vec()).collect(), base: None });
         self.wrote = true;
         self.request_xid();
         Ok(())
@@ -559,6 +606,11 @@ impl Txn {
                     others.len(),
                 ));
             }
+            let message = "source database is being accessed by other users".to_string();
+            if let Err(e) = self.require_none_prepared(template, message) {
+                self.reopen_database(template);
+                return Err(e);
+            }
         }
         self.database_ops.push(DatabaseOp::Create { oid, source });
         Ok(())
@@ -578,16 +630,34 @@ impl Txn {
             }
             self.engine.terminate_sessions(&others);
         }
+        if let Err(e) = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")) {
+            self.reopen_database(oid);
+            return Err(e);
+        }
         self.database_ops.push(DatabaseOp::Drop { oid });
         Ok(())
     }
 
-    /// 55006 when another session is connected to database `oid`, called `name`. Closes the database to
-    /// new sessions until this transaction ends, so that none connects before the commit.
+    /// 55006 when prepared transactions have still to commit into database `oid`.
+    fn require_none_prepared(&self, oid: Oid, message: String) -> Result<()> {
+        let here = |p: &crate::twophase::PreparedInfo| p.branch == self.branch && p.database == oid;
+        let detail = match self.engine.prepared_transactions().iter().filter(|p| here(p)).count() {
+            0 => return Ok(()),
+            1 => "There is 1 prepared transaction using the database.".to_string(),
+            n => format!("There are {n} prepared transactions using the database."),
+        };
+        Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail))
+    }
+
+    /// 55006 when another session is connected to database `oid`, called `name`.
     pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
         let others = self.close_database(oid);
         if others.is_empty() {
-            return Ok(());
+            let prepared = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users"));
+            if prepared.is_err() {
+                self.reopen_database(oid);
+            }
+            return prepared;
         }
         self.reopen_database(oid);
         Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()))
@@ -626,6 +696,11 @@ impl Txn {
         self.engine.sessions().reopen_one(self.id, self.branch, oid);
     }
 
+    /// The cumulative statistics as this transaction counts and sees them.
+    pub fn stats(&self) -> &pgarbor_common::relstats::TxnStats {
+        &self.stats
+    }
+
     pub fn database(&self) -> Oid {
         self.database
     }
@@ -656,6 +731,11 @@ impl Txn {
         self.xid
     }
     /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
+    /// Whether a session or a prepared transaction is running under the id `id`.
+    pub fn is_running_xid(&self, id: u64) -> bool {
+        let sessions = self.engine.transaction_sessions();
+        sessions.iter().any(|s| s.activity().backend_xid.is_some_and(|x| x.0 == id))
+    }
     pub fn was_rolled_back(&self, id: u64) -> bool {
         self.engine.aborted.contains(id)
     }
@@ -767,6 +847,12 @@ impl Txn {
         }
     }
 
+    /// PG `RecentXmin`: the oldest transaction id in flight now, this one's included, or the next one to be
+    /// assigned. New storage holds no row of an older transaction.
+    pub fn recent_xmin(&self) -> u64 {
+        self.current_xids(self.engine.container().snapshot().commit_seq()).xmin
+    }
+
     /// Rows that transactions with a lower id deleted are gone for every session (PG
     /// `GetOldestNonRemovableTransactionId`). A temporary table has no other readers, and its rows are gone with
     /// the end of the transaction that deleted them.
@@ -775,8 +861,11 @@ impl Txn {
         if temporary {
             return own;
         }
-        let sessions = self.engine.sessions().all();
+        let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
+        // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
+        // table's lock keeps no dead rows of another.
+        let others = others.filter(|s| !s.autovacuum);
         others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
     }
 
@@ -802,13 +891,18 @@ impl Txn {
         later
     }
 
+    /// Read and change the pending list of GIN index `index`. It takes effect at once, for every session.
+    pub fn pending_list<R>(&self, index: Oid, change: impl FnOnce(&mut crate::PendingList) -> R) -> R {
+        let mut lists = self.engine.pending_lists.lock().unwrap_or_else(|e| e.into_inner());
+        change(lists.entry((self.branch, self.database, index)).or_default())
+    }
+
     /// The ids in flight for a reader of the data as of `seen`.
     fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
         let others = self
             .engine
-            .sessions()
-            .all()
+            .transaction_sessions()
             .iter()
             .filter(|s| s.id != self.session.id)
             .filter_map(|s| {
@@ -863,16 +957,21 @@ impl Txn {
             head => head?,
         };
         let seq = head.snapshot.commit_seq();
+        // Rows this transaction emptied or rewrote are its own: whatever its snapshot had of them is gone.
+        let own: std::collections::BTreeMap<_, _> = (self.storage_changes.iter())
+            .filter(|(_, _, change)| *change == crate::later::StorageChange::Emptied)
+            .map(|(_, relid, change)| (*relid, change.clone()))
+            .collect();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
         if seq == snapshot.commit_seq {
             return Ok(());
         }
         // A commit shows its head before it records what it did to storage, so the same head can have more to tell.
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
-        if snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.changed() == changed) {
+        if snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.changed() == changed && *l.own() == own) {
             return Ok(());
         }
-        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
+        snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed, own)));
         Ok(())
     }
 
@@ -881,6 +980,60 @@ impl Txn {
     pub fn snapshot_with_catalog(&self) -> Option<TxnSnapshot> {
         let snapshot = self.snapshot.as_ref().filter(|s| s.later.is_some())?;
         Some(TxnSnapshot { later: None, ..snapshot.clone() })
+    }
+
+    /// `view` ([`Txn::snapshot_with_catalog`]) with what this transaction has written itself.
+    pub fn with_own_writes<'a>(&'a self, view: &'a TxnSnapshot) -> OwnView<'a> {
+        OwnView { view, overlay: &self.overlay }
+    }
+
+    /// Keep what `name` meant to a statement that is about to start again, or take it back.
+    pub fn set_named_before_restart(&mut self, named: Option<(String, u32)>) {
+        self.named_before_restart = named;
+    }
+
+    pub fn take_named_before_restart(&mut self) -> Option<(String, u32)> {
+        self.named_before_restart.take()
+    }
+
+    /// Whether rows or COPY data of the running statement have reached the client. It cannot be run again
+    /// then: it keeps the locks it gets and goes on, as PostgreSQL does.
+    pub fn output_left(&self) -> bool {
+        self.attempts.output_left
+    }
+
+    /// Returns what it was, to restore around a statement that can be run again by itself.
+    pub fn set_output_left(&mut self, left: bool) -> bool {
+        std::mem::replace(&mut self.attempts.output_left, left)
+    }
+
+    /// Whether the running statement has written catalog rows: then it goes on although another transaction
+    /// committed a catalog version, where a statement that has written none starts again or fails.
+    pub fn catalog_written_this_statement(&self) -> bool {
+        self.catalog_written_in == Some(self.statements)
+    }
+
+    /// Record a catalog row written by the running statement (see [`Txn::catalog_written_this_statement`]).
+    pub fn note_catalog_write(&mut self) {
+        self.catalog_written_in = Some(self.statements);
+    }
+
+    /// Whether catalog writes share the catalog lock with other transactions.
+    pub fn parallel_ddl(&self) -> bool {
+        self.parallel_ddl
+    }
+
+    /// Returns the previous setting.
+    pub fn set_parallel_ddl(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.parallel_ddl, on)
+    }
+
+    /// The value of `key` under this transaction's writes, as its snapshot has it.
+    pub fn committed_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        match self.snapshot.as_ref() {
+            Some(snapshot) => snapshot.base_get(key),
+            None => Ok(None),
+        }
     }
 
     /// Whether this transaction has written `key`.
@@ -1071,11 +1224,20 @@ impl Txn {
 
     /// The statement [`Txn::push_statement_snapshot`] started is over. Nothing goes back once the routine has
     /// ended the transaction the snapshot belonged to.
-    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
-        if outer.txn == self.id && self.snapshot.is_some() {
-            self.snapshot = Some(outer.snapshot);
-            self.xid_snapshot = outer.xids;
+    ///
+    /// A transaction that has written one of the catalog's version `catalog_keys` goes on reading the catalog as
+    /// of now: its changes were made to that one. Beside the older catalog of `outer` they would pass for the
+    /// whole catalog of their version, without what others had committed in between.
+    pub fn pop_statement_snapshot(&mut self, outer: OuterSnapshot, catalog_keys: &[&[u8]]) -> Result<()> {
+        if outer.txn != self.id || self.snapshot.is_none() {
+            return Ok(());
         }
+        self.snapshot = Some(outer.snapshot);
+        self.xid_snapshot = outer.xids;
+        if catalog_keys.iter().any(|key| self.has_written_key(key)) {
+            self.renew_catalog()?;
+        }
+        Ok(())
     }
 
     /// How many writes this transaction has made so far, rolled-back ones included.
@@ -1151,7 +1313,12 @@ impl Txn {
             if res == AcquireResult::NotAvailable {
                 return Ok(LockOutcome::NotAvailable);
             }
-            self.held_keys.insert(key.to_vec(), HeldKey { mode, subxact });
+            let new = self.held_keys.insert(key.to_vec(), HeldKey { mode, subxact }).is_none();
+            if let Some(spec) = self.speculative.last_mut().filter(|_| new) {
+                spec.keys.push(key.to_vec());
+                let token = spec.token.clone();
+                self.engine.speculative.key_taken(tag, self.id, token);
+            }
         }
         if self.snapshot.is_none() {
             return Ok(LockOutcome::Unchanged);
@@ -1223,7 +1390,7 @@ impl Txn {
         }
     }
 
-    fn key_tag(&self, key: &[u8]) -> LockTag {
+    pub(crate) fn key_tag(&self, key: &[u8]) -> LockTag {
         // A shared row is one object for every database: lock it under one tag.
         let database = if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
         LockTag::Key { branch: self.branch, database, key: key.to_vec() }
@@ -1293,10 +1460,18 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
+        // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();
         self.savepoints.clear();
+        for spec in std::mem::take(&mut self.speculative) {
+            for key in &spec.keys {
+                let tag = self.key_tag(key);
+                self.engine.speculative.forget_key(&tag, self.id);
+            }
+        }
         self.held_keys.clear();
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
@@ -1351,7 +1526,8 @@ impl Drop for Txn {
     /// A transaction dropped without commit/rollback is rolled back (connection loss, panic
     /// unwinding in the caller). Errors are ignored.
     fn drop(&mut self) {
-        if !self.finished {
+        // One that `COMMIT PREPARED` rebuilt and could not use leaves its locks to the prepared one.
+        if !self.finished && self.prepared_gid.is_none() {
             crate::ssi::finish_txn(&*self, false);
             self.record_rolled_back();
             let _ = self.release_all();

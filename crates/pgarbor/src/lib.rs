@@ -26,10 +26,12 @@
 #![allow(dead_code)]
 
 pub mod apply;
+mod autovacuum;
 pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;
 pub mod database;
+mod rebuild_keys;
 pub mod engine_info;
 pub mod extended;
 mod fastpath;
@@ -43,9 +45,13 @@ pub mod guc_value;
 pub mod notify;
 pub mod portal;
 pub mod prepared;
+mod query_id;
+pub mod row_stream;
 pub mod run_stmt;
+mod server_config;
 pub mod session;
 mod table_at;
+mod session_load;
 pub mod session_utility;
 pub mod simple_query;
 pub mod txn_block;

@@ -119,6 +119,10 @@ struct Parser<'a> {
     stack: Vec<(NodeId, usize)>,
     entities: Vec<(String, Option<String>)>,
     halted: bool,
+    /// `standalone='yes'` in the XML declaration.
+    standalone: bool,
+    /// The DOCTYPE names an external subset, which may declare entities we cannot see.
+    external_subset: bool,
 }
 
 /// `Char` of XML 1.0.
@@ -142,6 +146,30 @@ pub fn is_name_start(c: char) -> bool {
 /// `NameChar` without the colon.
 pub fn is_name_char(c: char) -> bool {
     is_name_start(c) || matches!(c, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
+}
+
+/// Whether the text is a URI reference that libxml2's URI parser accepts: RFC 3986
+/// characters, with `%` only before two hex digits. The empty text is accepted.
+fn is_valid_uri(uri: &str) -> bool {
+    const RESERVED_AND_UNRESERVED: &[u8] = b"-._~:/?#[]@!$&'()*+,;=";
+    let bytes = uri.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let hex = |j: usize| bytes.get(j).is_some_and(u8::is_ascii_hexdigit);
+            if !(hex(i + 1) && hex(i + 2)) {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || RESERVED_AND_UNRESERVED.contains(&b)) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// A URI reference without a scheme.
@@ -366,7 +394,18 @@ impl<'a> Parser<'a> {
                     self.leaf(Kind::EntityRef, &name, value.as_deref().unwrap_or(""));
                 }
             }
-            None => self.error(format!("Entity '{name}' not defined")),
+            None if self.standalone || !self.external_subset => {
+                self.error(format!("Entity '{name}' not defined"));
+            }
+            None => {
+                // With an external subset libxml2 only warns, and PostgreSQL drops that
+                // warning, so the reference stays as written.
+                if !in_attr {
+                    let text = std::mem::take(out);
+                    self.add_text(&text);
+                    self.leaf(Kind::EntityRef, &name, "");
+                }
+            }
         }
     }
 
@@ -585,7 +624,16 @@ impl<'a> Parser<'a> {
                             };
                             match declaration {
                                 Some(p) => {
-                                    if p.is_none() && is_relative_uri(&value) {
+                                    // Namespace errors count only for the callers that check namespaces.
+                                    if !is_valid_uri(&value) {
+                                        if self.opts.strict_namespaces {
+                                            let message = match &p {
+                                                None => format!("xmlns: '{value}' is not a valid URI"),
+                                                Some(prefix) => format!("xmlns:{prefix}: '{value}' is not a valid URI"),
+                                            };
+                                            self.error(message);
+                                        }
+                                    } else if p.is_none() && is_relative_uri(&value) {
                                         let message = format!("xmlns: URI {value} is not absolute");
                                         let line = self.line_at(self.pos);
                                         let warning = format_error(self.s, self.pos, line, &message);
@@ -822,7 +870,9 @@ impl<'a> Parser<'a> {
             let quote = self.peek().filter(|c| matches!(c, '"' | '\''));
             if let Some(q) = quote {
                 self.pos += 1;
-                if !self.eat("yes") && !self.eat("no") {
+                if self.eat("yes") {
+                    self.standalone = true;
+                } else if !self.eat("no") {
                     self.error("standalone accepts only 'yes' or 'no'");
                 }
                 if self.peek() == Some(q) {
@@ -854,11 +904,13 @@ impl<'a> Parser<'a> {
         }
         self.skip_blanks();
         if self.eat("SYSTEM") {
+            self.external_subset = true;
             self.skip_blanks();
             if self.quoted().is_none() {
                 self.error("SystemLiteral \" or ' expected");
             }
         } else if self.eat("PUBLIC") {
+            self.external_subset = true;
             self.skip_blanks();
             if self.quoted().is_none() {
                 self.error("PublicLiteral \" or ' expected");
@@ -1035,6 +1087,8 @@ pub fn parse(text: &str, opts: Options) -> Result<Doc, String> {
         stack: Vec::new(),
         entities: Vec::new(),
         halted: false,
+        standalone: false,
+        external_subset: false,
     };
     if opts.document {
         p.document();
@@ -1062,5 +1116,35 @@ mod tests {
         assert_eq!(doc.namespace_warnings.len(), count);
         assert!(doc.namespace_warnings[0].starts_with("line 2: xmlns: URI relative is not absolute\n"));
         assert!(doc.namespace_warnings[count - 1].starts_with(&format!("line {}: ", count + 1)));
+    }
+
+    fn opts(strict_namespaces: bool) -> Options {
+        Options { document: true, drop_blanks: false, strict_namespaces }
+    }
+
+    /// PostgreSQL 18.6: an entity declared by an external subset is accepted without a
+    /// declaration; without one it is "Entity 'nbsp' not defined".
+    #[test]
+    fn undeclared_entity_depends_on_external_subset() {
+        let external = "<!DOCTYPE chapter PUBLIC \"-//OASIS//DTD DocBook XML V4.1.2//EN\" \"http://www.oasis-open.org/docbook/xml/4.1.2/docbookx.dtd\"><chapter>&nbsp;</chapter>";
+        assert!(parse(external, opts(false)).is_ok());
+        let internal = "<chapter>&nbsp;</chapter>";
+        let err = parse(internal, opts(false)).err().unwrap_or_default();
+        assert!(err.contains("Entity 'nbsp' not defined"), "{err}");
+        let standalone = "<?xml version=\"1.0\" standalone=\"yes\"?>".to_string() + external;
+        assert!(parse(&standalone, opts(false)).is_err());
+    }
+
+    /// PostgreSQL 18.6: `xmlns='&lt;'` is not a valid URI. xpath() reports it, xmlparse() does not.
+    #[test]
+    fn invalid_namespace_uri_is_an_error_only_when_namespaces_are_checked() {
+        let text = "<invalidns xmlns='&lt;'/>";
+        assert!(parse(text, opts(false)).is_ok());
+        let err = parse(text, opts(true)).err().unwrap_or_default();
+        assert!(err.contains("xmlns: '<' is not a valid URI"), "{err}");
+        assert!(is_valid_uri("http://example.com/a%20b?c#d"));
+        assert!(is_valid_uri(""));
+        assert!(!is_valid_uri("a b"));
+        assert!(!is_valid_uri("%zz"));
     }
 }

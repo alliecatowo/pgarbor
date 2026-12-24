@@ -47,11 +47,21 @@ pub struct BuildCtx<'p, 'c, 'a> {
     pub(crate) stores: NodeStores,
     cte_stores: Vec<(u32, SharedStore)>,
     /// The relations of the nodes built so far.
-    relations: Vec<pgarbor_common::Oid>,
+    pub(crate) relations: Vec<pgarbor_common::Oid>,
     /// A `LockRows` node was built.
     pub locks_rows: bool,
+    /// A recheck runs a side of a semijoin again to find the partner a row had.
+    pub(crate) looks_again: bool,
     /// The parent reads the result of the next node more than once (PG `EXEC_FLAG_REWIND`, `EXEC_FLAG_MARK`).
     rewinds: bool,
+    /// The node being built may run more than once: it is inside the inner side of a nested loop, a
+    /// sub-plan run per row, or a recursive term.
+    pub(crate) again: bool,
+    /// Set in a participant of a parallel plan: which scans it shares.
+    pub(crate) participant: Option<crate::node_gather::Participant>,
+    /// Set while the root of an uncorrelated sub-plan is built: a `Materialize` there keeps its rows for
+    /// every later read, as nothing it depends on changes (PG rescans it only for changed parameters).
+    pub(crate) keeps_rows: bool,
     /// Operators built so far that change a table.
     pub(crate) changes: usize,
 }
@@ -59,7 +69,7 @@ pub struct BuildCtx<'p, 'c, 'a> {
 impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn new(plan: &'p Plan, cx: &'c ExecContext<'a>) -> BuildCtx<'p, 'c, 'a> {
         let stats = if cx.se.options.collect_stats { Some(Rc::new(RefCell::new(Vec::new()))) } else { None };
-        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, rewinds: false, changes: 0 }
+        BuildCtx { plan, cx, stats, counter: 0, stores: Vec::new(), cte_stores: Vec::new(), relations: Vec::new(), locks_rows: false, looks_again: false, rewinds: false, again: false, participant: None, changes: 0, keeps_rows: false }
     }
 
     /// Cached table description (`tabledesc::table_desc`).
@@ -71,6 +81,15 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
     pub fn rewound_child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
         self.rewinds = true;
         self.child(node)
+    }
+
+    /// [`BuildCtx::child`] for a part of the plan that may run more than once if `again`.
+    pub(crate) fn repeated<T>(&mut self, again: bool, build: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let outer = self.again;
+        self.again |= again;
+        let built = build(self);
+        self.again = outer;
+        built
     }
 
     pub fn take_rewinds(&mut self) -> bool {
@@ -118,14 +137,20 @@ impl<'p, 'c, 'a> BuildCtx<'p, 'c, 'a> {
         Some(store)
     }
 
-    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
-    /// collecting statistics.
-    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+    /// The number of the next node in plan order, whose measurements it is.
+    pub(crate) fn number(&mut self) -> usize {
         let idx = self.counter;
         self.counter += 1;
         if let Some(s) = &self.stats {
             s.borrow_mut().push(NodeActual::default());
         }
+        idx
+    }
+
+    /// Build the operator for `node`, numbering it and wrapping it in `Instrumented` when
+    /// collecting statistics.
+    pub fn child(&mut self, node: &PlanNode) -> Result<Box<dyn RowSource>> {
+        let idx = self.number();
         if !matches!(node.kind, NodeKind::Project(_) | NodeKind::Filter(_) | NodeKind::Limit(_) | NodeKind::Sort(_)) {
             self.rewinds = false;
         }
@@ -153,6 +178,7 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::Result(n) => node_scan::build_result(node, n, b),
         NodeKind::SeqScan(n) => node_scan::build_seq_scan(node, n, b),
         NodeKind::IndexScan(n) => node_scan::build_index_scan(node, n, b),
+        NodeKind::BitmapHeapScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => node_scan::build_catalog_bitmap_scan(node, n, b),
         NodeKind::BitmapHeapScan(n) => node_bitmap::build_bitmap_heap_scan(n, b),
         NodeKind::BitmapIndexScan(n) => node_bitmap::build_bitmap_index_scan(n, b),
         NodeKind::BitmapAnd(inputs) => node_bitmap::build_bitmap_and(inputs, b),
@@ -172,12 +198,15 @@ pub fn build_node(b: &mut BuildCtx, node: &PlanNode) -> Result<Box<dyn RowSource
         NodeKind::MergeJoin(n) => node_mergejoin::build_merge_join(node, n, b),
         NodeKind::Aggregate(n) => node_agg::build_aggregate(node, n, b),
         NodeKind::WindowAgg(n) => node_window::build_window_agg(node, n, b),
+        NodeKind::Sort(n) if n.presorted > 0 => crate::node_incremental_sort::build_incremental_sort(node, n, b),
         NodeKind::Sort(n) => node_sort::build_sort(node, n, b),
         NodeKind::Limit(n) => node_sort::build_limit(node, n, b),
         NodeKind::Distinct(n) => node_setops::build_distinct(node, n, b),
         NodeKind::SetOp(n) => node_setops::build_setop(node, n, b),
+        NodeKind::Append(n) if !n.merge.is_empty() => crate::node_merge_append::build_merge_append(n, b),
         NodeKind::Append(n) => node_basic::build_append(node, n, b),
         NodeKind::Materialize(n) => node_basic::build_materialize(node, n, b),
+        NodeKind::Gather(n) => crate::node_gather::build_gather(node, n, b),
         NodeKind::Memoize(n) => node_memoize::build_memoize(node, n, b),
         NodeKind::LockRows(n) => {
             b.locks_rows = true;
@@ -253,14 +282,20 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
     lock_partitioned(plan, cx)?;
-    let pruned = crate::part_prune::at_start(cx, plan)?;
+    let pruned = match crate::part_prune::at_start(cx, plan) {
+        // A generic plan that is only explained has no values to prune by.
+        Err(_) if cx.se.options.explain_only && cx.se.params.is_empty() => std::borrow::Cow::Borrowed(plan),
+        pruned => pruned?,
+    };
     let plan: &Plan = &pruned;
-    let (root, mut rt, relations, locks_rows) = {
+    let (root, mut rt, relations, locks_rows, looks_again) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;
         let mut rt = Runtime::default();
         for def in &plan.subplans {
-            let op = b.child(&def.plan)?;
+            rt.subplan_actuals.push(b.counter);
+            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, NodeKind::Materialize(_));
+            let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,
                 kind: def.kind,
@@ -277,7 +312,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         }
         rt.stats = b.stats.clone();
         rt.stores = std::mem::take(&mut b.stores);
-        (root, rt, b.relations, b.locks_rows)
+        (root, rt, b.relations, b.locks_rows, b.looks_again)
     };
     crate::perm::require_plan_functions(&cx.se, plan)?;
     let modify_ctes = plan.ctes.iter().any(|c| matches!(c.body, CteBodyPlan::Modify(_)));
@@ -285,7 +320,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     // sub-queries reads its whole input before writing, so it needs no view, unless it may call a
     // STABLE function, which runs its own queries with the statement's view between the writes.
     let dml = matches!(plan.kind, PlanKind::Insert | PlanKind::Update | PlanKind::Delete | PlanKind::Merge);
+    // The recheck of a concurrently updated row may run a side of a semijoin again, between the writes.
     let reads_after_writes = modify_ctes
+        || (dml && looks_again)
         || (dml
             && (!(plan.subplans.is_empty() && plan.ctes.is_empty())
                 || cx.se.env.snapshot().has_non_volatile_functions()))

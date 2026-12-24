@@ -30,6 +30,12 @@ impl StatementVersions {
         self.latest.filter(|(r, id, _)| (*r, *id) == (relid, rowid)).map(|(.., header)| header)
     }
 
+    /// The slots of the versions of a row of `relid` that the change just made ended (`old`) and wrote.
+    pub(crate) fn changed_slots(&self, relid: Oid, old: bool, new: bool) -> [Option<u64>; 2] {
+        let slot = |version: &Option<(Oid, RowHeader)>| version.filter(|(table, _)| *table == relid).map(|(_, v)| v.slot);
+        [slot(&self.old).filter(|_| old), slot(&self.new).filter(|_| new)]
+    }
+
     pub(crate) fn locked(&mut self, relid: Oid, rowid: u64, version: RowHeader) {
         self.latest = Some((relid, rowid, version));
     }

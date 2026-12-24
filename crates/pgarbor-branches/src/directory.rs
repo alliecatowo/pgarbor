@@ -154,6 +154,20 @@ pub fn default_branch(dir: &dyn KvRead) -> Result<Option<BranchId>> {
     }
 }
 
+/// The `ALTER SYSTEM` settings under `Mauto_conf`.
+pub fn auto_conf(dir: &dyn KvRead) -> Result<Vec<(String, String)>> {
+    match dir.get(&keys::meta_key(meta::META_AUTO_CONF))? {
+        Some(value) => serde_json::from_slice(&value).map_err(|_| crate::error::directory_corrupt("bad server settings")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Write `Mauto_conf`.
+pub fn store_auto_conf(dir: &mut dyn KvWrite, settings: &[(String, String)]) -> Result<()> {
+    let bytes = serde_json::to_vec(settings).map_err(|_| PgError::internal("cannot encode server settings"))?;
+    dir.put(&keys::meta_key(meta::META_AUTO_CONF), &bytes)
+}
+
 /// `Morigin` decoded, if present.
 pub fn origin(dir: &dyn KvRead) -> Result<Option<ExportOrigin>> {
     match dir.get(&keys::meta_key(meta::META_ORIGIN))? {
@@ -197,9 +211,76 @@ pub fn next_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
     dir.get(&keys::meta_key(meta::META_NEXT_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
 }
 
+/// `Moldest_xid` decoded; `None` in files that began at `FirstNormalTransactionId`.
+pub fn oldest_xid(dir: &dyn KvRead) -> Result<Option<u64>> {
+    dir.get(&keys::meta_key(meta::META_OLDEST_XID))?.map(|v| meta::decode_next_xid(&v)).transpose()
+}
+
+/// `Mattribute_version` decoded; `None` in files that never gave one out.
+pub fn attribute_version(dir: &dyn KvRead) -> Result<Option<u64>> {
+    let value = dir.get(&keys::meta_key(meta::META_ATTRIBUTE_VERSION))?;
+    value
+        .map(|v| v.try_into().map(u64::from_le_bytes).map_err(|_| crate::error::directory_corrupt("bad attribute version marker")))
+        .transpose()
+}
+
+/// Raise `Mattribute_version` to `version`, if it is below.
+pub fn raise_attribute_version(dir: &mut dyn KvWrite, version: u64) -> Result<()> {
+    if attribute_version(dir)?.is_some_and(|stored| stored >= version) {
+        return Ok(());
+    }
+    dir.put(&keys::meta_key(meta::META_ATTRIBUTE_VERSION), &version.to_le_bytes())
+}
+
+/// Write `Moldest_xid`.
+pub fn store_oldest_xid(dir: &mut dyn KvWrite, oldest: u64) -> Result<()> {
+    dir.put(&keys::meta_key(meta::META_OLDEST_XID), &oldest.to_le_bytes())
+}
+
 /// Write `Mnext_xid`.
 pub fn store_next_xid(dir: &mut dyn KvWrite, next: u64) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_NEXT_XID), &next.to_le_bytes())
+}
+
+/// Key prefix of the transactions of two-phase commit that are prepared and not yet resolved. A value
+/// starts with a format byte, the branch id and the database of the transaction.
+const PREPARED: &str = "prepared:";
+
+/// Every prepared transaction as `(gid, record)`, in gid order.
+pub fn prepared_records(dir: &dyn KvRead) -> Result<Vec<(String, Vec<u8>)>> {
+    let prefix = keys::meta_key(PREPARED);
+    let mut out = Vec::new();
+    for entry in dir.scan(std::ops::Bound::Included(&prefix), std::ops::Bound::Unbounded)? {
+        let (key, value) = entry?;
+        let Some(gid) = key.strip_prefix(prefix.as_slice()) else { break };
+        let gid = String::from_utf8(gid.to_vec())
+            .map_err(|_| PgError::corruption("invalid identifier of a prepared transaction"))?;
+        out.push((gid, value.to_vec()));
+    }
+    Ok(out)
+}
+
+pub fn store_prepared(dir: &mut dyn KvWrite, gid: &str, record: &[u8]) -> Result<()> {
+    dir.put(&keys::meta_key(&format!("{PREPARED}{gid}")), record)
+}
+
+pub fn remove_prepared(dir: &mut dyn KvWrite, gid: &str) -> Result<()> {
+    dir.delete(&keys::meta_key(&format!("{PREPARED}{gid}")))?;
+    Ok(())
+}
+
+/// Refuse to delete or move a branch that a prepared transaction has still to commit into.
+pub fn require_no_prepared(dir: &dyn KvRead, branch: &BranchId, name: &str) -> Result<()> {
+    let count = prepared_records(dir)?.iter().filter(|(_, r)| r.get(1..17) == Some(&branch.0[..])).count();
+    if count == 0 {
+        return Ok(());
+    }
+    let detail = match count {
+        1 => "There is 1 prepared transaction using the branch.".to_string(),
+        n => format!("There are {n} prepared transactions using the branch."),
+    };
+    Err(PgError::new(pgarbor_common::SqlState(*b"55006"), format!("branch \"{name}\" is being used by prepared transactions"))
+        .with_detail(detail))
 }
 
 /// Write `Morigin`.

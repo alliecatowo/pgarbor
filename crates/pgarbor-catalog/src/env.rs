@@ -23,8 +23,12 @@ pub struct CatalogEnv {
     database: Oid,
     /// The `row_security` GUC (amendment pgarbor-catalog-policies-rules); `true` unless the session set it off.
     row_security: bool,
+    /// `session_replication_role = replica` (PG `SessionReplicationRole`): rules enabled `R` fire, `O` do not.
+    replica_role: bool,
     /// The `check_function_bodies` GUC; `false` skips SQL and PL/pgSQL body validation at CREATE FUNCTION.
     check_function_bodies: bool,
+    /// The `standard_conforming_strings` GUC; `false` lexes plain `'...'` literals of PL/pgSQL bodies with backslash escapes.
+    standard_strings: bool,
     /// The `icu_validation_level` GUC; `None` = `disabled`.
     icu_validation_level: Option<Severity>,
     /// `plpgsql.extra_errors` and `plpgsql.extra_warnings` as bits (`CatalogEnv::XCHECK_*`).
@@ -40,6 +44,10 @@ pub struct CatalogEnv {
     committed: Option<CatalogSnapshot>,
     /// See [`CatalogEnv::with_transaction_catalog`].
     transaction_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_shown_catalog`].
+    shown_catalog: Option<CatalogSnapshot>,
+    /// See [`CatalogEnv::with_indexed_later`].
+    indexed_later: Vec<Oid>,
     /// The ids in flight when the transaction's snapshot was taken: the first id past the finished ones, and
     /// those below it that still ran.
     snapshot_xids: Option<(u64, Vec<u64>)>,
@@ -72,6 +80,7 @@ pub struct BindingContext {
     current_user: Oid,
     session_user: Oid,
     row_security: bool,
+    replica_role: bool,
 }
 
 /// The kind and OID of each `reg*` value named while writing values.
@@ -86,6 +95,7 @@ impl CatalogEnv {
             current_user: self.current_user,
             session_user: self.session_user,
             row_security: self.row_security,
+            replica_role: self.replica_role,
         }
     }
 
@@ -97,6 +107,7 @@ impl CatalogEnv {
             && context.current_user == self.current_user
             && context.session_user == self.session_user
             && context.row_security == self.row_security
+            && context.replica_role == self.replica_role
     }
 
     /// Resolve `search_path` for `current_user` (its name looked up in the snapshot; an unknown
@@ -158,7 +169,9 @@ impl CatalogEnv {
             session_user: current_user,
             database: crate::builtin::POSTGRES_DATABASE,
             row_security: true,
+            replica_role: false,
             check_function_bodies: true,
+            standard_strings: true,
             icu_validation_level: Some(Severity::Warning),
             plpgsql_extra_errors: 0,
             plpgsql_extra_warnings: 0,
@@ -168,6 +181,8 @@ impl CatalogEnv {
             pending: Default::default(),
             committed: None,
             transaction_catalog: None,
+            indexed_later: Vec::new(),
+            shown_catalog: None,
             snapshot_xids: None,
             changed_catalog: false,
             branch_catalogs: None,
@@ -227,17 +242,25 @@ impl CatalogEnv {
     }
 
     /// The session's temporary namespace, when it has been created.
-    /// `tables` without the temporary tables of other sessions, which no statement reads through
-    /// their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
+    /// The inheritance tree `tables`, its root first, without the temporary tables of other sessions below
+    /// the root: no statement reads them through their permanent parents (PG `RELATION_IS_OTHER_TEMP` in `expand_inherited_rtentry`).
     pub fn without_other_temp(&self, mut tables: Vec<Oid>) -> Vec<Oid> {
         let own = self.path.temp_namespace;
+        let root = tables.first().copied();
         tables.retain(|oid| {
-            self.snapshot.relation(*oid).is_none_or(|r| {
-                r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
-            })
+            Some(*oid) == root
+                || self.snapshot.relation(*oid).is_none_or(|r| {
+                    r.persistence != crate::model::Persistence::Temp || Some(r.namespace) == own
+                })
         });
         tables
     }
+    /// PG `get_namespace_name_or_temp`: the session's own temporary schema is named `pg_temp` in deparsed
+    /// text (function, operator, type and relation names), whatever its number.
+    pub fn namespace_name_or_temp(&self, namespace: Oid, name: &str) -> String {
+        if Some(namespace) == self.path.temp_namespace { "pg_temp".to_string() } else { name.to_string() }
+    }
+
     pub fn existing_temp_namespace(&self) -> Option<Oid> {
         self.path.temp_namespace.filter(|t| self.snapshot.namespace(*t).is_some())
     }
@@ -311,6 +334,17 @@ impl CatalogEnv {
         self.check_function_bodies
     }
 
+    /// Same env with the `standard_conforming_strings` setting.
+    pub fn with_standard_strings(mut self, on: bool) -> CatalogEnv {
+        self.standard_strings = on;
+        self
+    }
+
+    /// The `standard_conforming_strings` GUC as of statement start.
+    pub fn standard_strings(&self) -> bool {
+        self.standard_strings
+    }
+
     /// Same env with the `row_security` setting.
     pub fn with_record_shapes(mut self, shapes: Arc<RecordShapes>) -> CatalogEnv {
         self.record_shapes = shapes;
@@ -345,10 +379,26 @@ impl CatalogEnv {
         self
     }
 
+    /// The `session_replication_role` GUC is `replica` as of statement start.
+    pub fn with_replica_role(mut self, on: bool) -> CatalogEnv {
+        self.replica_role = on;
+        self
+    }
+
+    pub fn replica_role(&self) -> bool {
+        self.replica_role
+    }
+
     /// Same env with the last committed catalog of the branch. Without it every label of the
     /// snapshot counts as committed.
     pub fn with_committed(mut self, committed: Option<CatalogSnapshot>) -> CatalogEnv {
         self.committed = committed;
+        self
+    }
+
+    /// Tables this transaction indexed from rows newer than its snapshot: their indexes may miss rows it sees.
+    pub fn with_indexed_later(mut self, tables: Vec<Oid>) -> CatalogEnv {
+        self.indexed_later = tables;
         self
     }
 
@@ -371,11 +421,22 @@ impl CatalogEnv {
         self
     }
 
+    /// The catalog of the transaction's snapshot with the transaction's own changes, for one that changed
+    /// the catalog after others had.
+    pub fn with_shown_catalog(mut self, catalog: Option<CatalogSnapshot>) -> CatalogEnv {
+        self.shown_catalog = catalog;
+        self
+    }
+
     /// The env that shows catalog tables read as tables: those follow the transaction's snapshot. A
-    /// transaction that changed the catalog sees its changes, and with them what others committed.
+    /// transaction that changed the catalog sees its changes too.
     pub fn as_of_snapshot(&self) -> std::borrow::Cow<'_, CatalogEnv> {
-        match &self.transaction_catalog {
-            Some(catalog) if !self.changed_catalog => {
+        let shown = match self.changed_catalog {
+            true => &self.shown_catalog,
+            false => &self.transaction_catalog,
+        };
+        match shown {
+            Some(catalog) => {
                 std::borrow::Cow::Owned(CatalogEnv { snapshot: catalog.clone(), ..self.clone() })
             }
             _ => std::borrow::Cow::Borrowed(self),
@@ -391,6 +452,10 @@ impl CatalogEnv {
     /// Whether `index` leads to all rows of its table that the transaction's snapshot shows. One made after
     /// that snapshot does not, unless its table is as new or this transaction made it.
     pub fn index_covers_snapshot(&self, index: &crate::model::Index) -> bool {
+        // Indexed by this transaction from rows newer than its snapshot.
+        if self.indexed_later.contains(&index.table) {
+            return false;
+        }
         self.transaction_catalog.as_ref().is_none_or(|then| {
             then.index(index.oid).is_some()
                 || then.relation(index.table).is_none()

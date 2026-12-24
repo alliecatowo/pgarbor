@@ -567,11 +567,7 @@ fn parse_explain_options(b: &Binder, list: &[UtilityOption]) -> Result<ExplainOp
             "EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together",
         ));
     }
-    // Accepted by PostgreSQL but without an effect PGArbor can report yet: turning them on is an
-    // explicit 0A000 rather than a silent no-op.
-    if memory {
-        return Err(diag::unsupported_construct("EXPLAIN option MEMORY", None));
-    }
+    o.memory = memory;
     // Marker read (and cleared) by `bind_explain`.
     o.unbound_param = generic_plan.then_some((0, None));
     Ok(o)
@@ -667,8 +663,24 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         },
         other => other,
     };
-    let mut explain_options = match options {
-        Some(list) => parse_explain_options(b, list)?,
+    // PG `ExplainQuery` checks the option list when the statement runs, after the statement was analyzed
+    // (`transformExplainStmt`). A bad list is therefore kept and raised by the executor, once the body binds.
+    let (mut explain_options, option_error) = match options {
+        Some(list) => match parse_explain_options(b, list) {
+            Ok(o) => (o, None),
+            Err(e) => {
+                // EXECUTE has no body to analyze: its name and arguments must not be looked at.
+                if matches!(inner, Statement::Execute { .. }) {
+                    return Err(e);
+                }
+                // The body still binds as GENERIC_PLAN says (its `$n` stay unbound). A bad value of that one
+                // option is an error of the analysis itself (`transformExplainStmt`), so it is raised here.
+                let generic = list.iter().rev().find(|o| o.name.value.eq_ignore_ascii_case("generic_plan"));
+                let generic = generic.map(|o| option_bool("generic_plan", o.arg.as_ref())).transpose()?;
+                let o = ExplainOptions { unbound_param: (generic == Some(true)).then_some((0, None)), ..ExplainOptions::default() };
+                (o, Some(e))
+            }
+        },
         None => {
             // Legacy `EXPLAIN [ANALYZE] [VERBOSE] stmt`: the same defaults as the option list.
             let mut o = ExplainOptions::default();
@@ -677,7 +689,7 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             o.timing = o.analyze;
             o.buffers = o.analyze;
             o.summary = o.analyze;
-            o
+            (o, None)
         }
     };
     let bound = if matches!(inner, Statement::Execute { .. }) {
@@ -712,7 +724,11 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         explain_options.unbound_param = b.first_param_ref;
     }
     explain_options.cursor = b.explained_cursor;
-    Ok(BoundStatement::Explain(Box::new(BoundExplain { options: explain_options, statement: Box::new(bound) })))
+    Ok(BoundStatement::Explain(Box::new(BoundExplain {
+        options: explain_options,
+        statement: Box::new(bound),
+        option_error,
+    })))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -838,7 +854,7 @@ pub fn bind_maintenance(b: &mut Binder, stmt: Option<&Statement>, extra: Option<
     }
     match extra {
         Some(ExtraStatement::Reindex { kind, options, name, concurrently }) => {
-            bind_reindex(b, *kind, options, name.as_ref(), *concurrently)
+            bind_reindex(b, *kind, options, name.as_ref(), *concurrently).map_err(|error| tablespace_first(b, options, error))
         }
         Some(ExtraStatement::Cluster { table, index, verbose }) => {
             bind_cluster(b, table.as_ref(), index.as_ref(), *verbose)
@@ -993,6 +1009,8 @@ pub fn bind_vacuum(
         full,
         skip_locked,
         only_database_stats,
+        freeze,
+        skip_database_stats,
         process_main,
         process_toast,
         truncate,
@@ -1126,6 +1144,22 @@ fn may_reindex_all(env: &CatalogEnv, owner: Option<Oid>) -> Result<bool> {
         })
 }
 
+/// PG `ExecReindex` looks the tablespace up before the name of the target, so its error comes before
+/// `error` of the target. A statement without one of those looks it up when it runs, after the event triggers.
+fn tablespace_first(b: &Binder, options: &[MaintenanceOption], error: PgError) -> PgError {
+    let Ok(Some(name)) = reindex_options(options).map(|o| o.tablespace) else { return error };
+    let (snap, database) = (b.env.snapshot(), b.env.database());
+    let Some(space) = snap.tablespace_by_name(&name) else { return pgarbor_catalog::errors::tablespace_does_not_exist(&name) };
+    if space.oid == snap.default_tablespace_of(database) {
+        return error;
+    }
+    match snap.may_create_in_tablespace(space, database, b.env.current_user()) {
+        Ok(true) => error,
+        Ok(false) => pgarbor_catalog::errors::permission_denied_for("tablespace", &name),
+        Err(e) => e,
+    }
+}
+
 /// REINDEX {INDEX|TABLE|SCHEMA|DATABASE|SYSTEM}. Accepted with no physical effect.
 fn bind_reindex(
     b: &mut Binder,
@@ -1135,15 +1169,8 @@ fn bind_reindex(
     concurrently: bool,
 ) -> Result<BoundStatement> {
     let opts = reindex_options(options)?;
-    if let Some(name) = &opts.tablespace {
-        use pgarbor_catalog::errors;
-        let (snap, database) = (b.env.snapshot(), b.env.database());
-        let space = snap.tablespace_by_name(name).ok_or_else(|| errors::tablespace_does_not_exist(name))?;
-        let is_default = space.oid == snap.default_tablespace_of(database);
-        if !is_default && !snap.may_create_in_tablespace(space, database, b.env.current_user())? {
-            return Err(errors::permission_denied_for("tablespace", name));
-        }
-    }
+    // The tablespace is looked up and its CREATE right checked when the command runs (PG `ExecReindex`), after
+    // the event triggers for the command have fired.
     let tablespace = opts.tablespace.clone();
     let concurrently = concurrently || opts.concurrently;
     // indexcmds.c `ExecReindex`: system catalogs cannot be rebuilt concurrently.
@@ -1209,7 +1236,9 @@ fn bind_reindex(
                 if tablespace.is_some() && ns == pgarbor_catalog::builtin::PG_CATALOG_NAMESPACE {
                     b.notice(super::ddl_alter::system_relations_stay());
                 }
-                let kind = MaintenanceKind::ReindexEmptySchema { concurrently };
+                // indexcmds.c `ReindexMultipleInternal`: a catalog table is skipped by a concurrent REINDEX.
+                let catalogs = pgarbor_catalog::builtin::SYSTEM_RELS.iter().any(|r| r.namespace == ns && r.kind == b'r');
+                let kind = MaintenanceKind::ReindexEmptySchema { concurrently, catalogs };
                 return Ok(BoundStatement::Maintenance { kind, targets: Vec::new(), tablespace });
             }
             tables
@@ -1371,7 +1400,8 @@ fn bind_cluster(
                 return Err(not_table());
             }
             let rel = env.resolve_relation(qn.schema.as_deref(), &qn.name)?.clone();
-            if !is_table_like(rel.kind) {
+            // cluster.c accepts TOAST tables too (RELKIND_TOASTVALUE in check_relation_is_table).
+            if !is_table_like(rel.kind) && rel.kind != RelKind::Toast {
                 return Err(not_table());
             }
             env.check_relation_privilege(&rel, acl_mode::MAINTAIN)?;

@@ -48,6 +48,10 @@ struct FunctionScanOp {
     ticks: u32,
     /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
     store: Option<SharedStore>,
+    /// The functions whose results outlive a rescan: PG calls a function again only if a parameter it
+    /// reads changed, so a call without outer references runs once even beside lateral ones.
+    keep_results: Vec<bool>,
+    results: Vec<Option<std::rc::Rc<Vec<Datum>>>>,
     /// The rows read so far, when the scan also goes backwards.
     trail: Option<Trail<Row>>,
 }
@@ -109,9 +113,13 @@ impl FunctionScanOp {
     }
 
     /// Evaluate every function over the empty row (module docs).
-    fn start(&self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
+    fn start(&mut self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
-        for item in &self.funcs {
+        for (i, item) in self.funcs.iter().enumerate() {
+            if let Some(Some(kept)) = self.results.get(i) {
+                iters.push(Some(replay(kept.clone())));
+                continue;
+            }
             let it: SrfIter = match &item.expr.kind {
                 ExprKind::FuncCall(call) => {
                     let desc: Option<Vec<(String, pgarbor_types::TypeId)>> = (item.expr.ty.oid == pgarbor_types::oids::RECORD)
@@ -121,12 +129,12 @@ impl FunctionScanOp {
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
                     self.keep(ex, &rows);
-                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::record(r))))
                 }
                 ExprKind::Xml(table) if matches!(table.op, XmlOp::Table { .. }) => {
                     let rows = crate::eval_xml::table_rows(ex, table, &[])?;
                     self.keep(ex, &rows);
-                    Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
+                    Box::new(rows.into_iter().map(|r| Ok(Datum::record(r))))
                 }
                 _ => {
                     // Not a call (defensive): a scalar expression yields exactly one row.
@@ -134,6 +142,14 @@ impl FunctionScanOp {
                     let once: SrfIter = Box::new(std::iter::once(Ok(v)));
                     once
                 }
+            };
+            let it = match self.results.get_mut(i) {
+                Some(slot) if self.keep_results.get(i) == Some(&true) => {
+                    let all = std::rc::Rc::new(it.collect::<Result<Vec<Datum>>>()?);
+                    *slot = Some(all.clone());
+                    replay(all)
+                }
+                _ => it,
             };
             iters.push(Some(it));
         }
@@ -164,13 +180,20 @@ impl FunctionScanOp {
                     let composite = item.expr.ty.oid == pgarbor_types::oids::RECORD
                         || ex.se().env.composite_fields(item.expr.ty.oid).is_some();
                     if composite {
+                        let value = crate::record_check::readable(&ex.cx, item.expr.ty.oid, value)?;
+                        // The columns of a column definition list are live attributes. Those of a named type
+                        // keep a place for each dropped one.
+                        let value = if item.expr.ty.oid == pgarbor_types::oids::RECORD {
+                            crate::record_check::live_values(&ex.cx, item.expr.ty.oid, value)
+                        } else {
+                            value
+                        };
                         if let (pgarbor_types::oids::RECORD, Datum::Record(fields)) = (item.expr.ty.oid, &value) {
                             check_returned_row(ex, fields, &item.columns)?;
                         }
                         match value {
                             Datum::Record(fields) if fields.len() == width => row.extend(fields),
-                            // A row built from the live attributes only: the columns of the item
-                            // keep a place for each dropped one.
+                            // A row built from the live attributes only.
                             Datum::Record(fields) if ex.se().env.composite_fields(item.expr.ty.oid).is_some_and(|desc| {
                                 desc.len() == width && desc.iter().filter(|a| !a.dropped).count() == fields.len()
                             }) => {
@@ -206,6 +229,15 @@ impl FunctionScanOp {
         self.iters = Some(iters);
         Ok(Some(row))
     }
+}
+
+fn replay(values: std::rc::Rc<Vec<Datum>>) -> SrfIter {
+    let mut next = 0;
+    Box::new(std::iter::from_fn(move || {
+        let value = values.get(next).cloned()?;
+        next += 1;
+        Some(Ok(value))
+    }))
 }
 
 impl RowSource for FunctionScanOp {
@@ -269,14 +301,16 @@ impl RowSource for FunctionScanOp {
 
 /// One output slot of a `ProjectSet` for the current input row.
 enum Slot {
-    /// Non-set expression: value computed once for the input row.
-    Fixed(Datum),
+    /// Non-set expression (its place in the target list), computed anew for every output row. As in PG it is
+    /// computed once more by the call that finds every set exhausted, so a volatile call in it runs then too.
+    /// Where an expression reads a set's result, PG computes these above the sets, and that call is not made.
+    Plain(usize),
     /// Set expression: its iterator (`None` once exhausted).
     Srf(Option<SrfIter>),
     /// Expression with set-returning calls nested inside it (`prepare_items`): the calls advance in
     /// lock step with the other slots, and the expression is evaluated over the input row extended
     /// with their current values (NULL once a call is exhausted).
-    Nested { expr: BoundExpr, srfs: Vec<Option<SrfIter>>, values: Vec<Datum>, row: Row },
+    Nested { expr: BoundExpr, srfs: Vec<Option<SrfIter>>, values: Vec<Datum> },
 }
 
 /// A target-list item of `ProjectSet`, prepared once at build time.
@@ -319,17 +353,14 @@ fn prepare_items(exprs: &[BoundExpr], width: usize) -> Result<Vec<ProjItem>> {
 /// Open the slots of one input row.
 fn open_slots(ex: &mut Executor, items: &[ProjItem], row: &[Datum]) -> Result<Vec<Slot>> {
     let mut slots: Vec<Slot> = Vec::with_capacity(items.len());
-    for item in items {
+    for (at, item) in items.iter().enumerate() {
         match item {
             ProjItem::Plain(e) => match &e.kind {
                 ExprKind::FuncCall(call) if call.retset => {
                     let it = open_srf(ex, call, e.ty, row)?;
                     slots.push(Slot::Srf(Some(it)));
                 }
-                _ => {
-                    let v = eval(ex, e, row)?;
-                    slots.push(Slot::Fixed(v));
-                }
+                _ => slots.push(Slot::Plain(at)),
             },
             ProjItem::Nested { expr, calls, .. } => {
                 let mut srfs: Vec<Option<SrfIter>> = Vec::with_capacity(calls.len());
@@ -340,7 +371,7 @@ fn open_slots(ex: &mut Executor, items: &[ProjItem], row: &[Datum]) -> Result<Ve
                     }
                 }
                 let values = vec![Datum::Null; calls.len()];
-                slots.push(Slot::Nested { expr: expr.clone(), srfs, values, row: row.to_vec() });
+                slots.push(Slot::Nested { expr: expr.clone(), srfs, values });
             }
         }
     }
@@ -367,7 +398,7 @@ struct ProjectSetOp {
     input: Box<dyn RowSource>,
     exprs: Vec<ProjItem>,
     /// Slots of the current input row; `None` when the next input row must be fetched.
-    slots: Option<Vec<Slot>>,
+    slots: Option<(Row, Vec<Slot>)>,
     done: bool,
     ticks: u32,
 }
@@ -379,24 +410,34 @@ impl RowSource for ProjectSetOp {
                 return Ok(None);
             }
             ex.tick(&mut self.ticks)?;
-            let mut slots = match self.slots.take() {
-                Some(s) => s,
+            let (input_row, mut slots) = match self.slots.take() {
+                Some(open) => open,
                 None => match self.input.next(ex)? {
-                    Some(input_row) => open_slots(ex, &self.exprs, &input_row)?,
+                    Some(input_row) => {
+                        let slots = open_slots(ex, &self.exprs, &input_row)?;
+                        (input_row, slots)
+                    }
                     None => {
                         self.done = true;
                         return Ok(None);
                     }
                 },
             };
-            let any_srf = slots.iter().any(|s| !matches!(s, Slot::Fixed(_)));
+            let any_srf = slots.iter().any(|s| !matches!(s, Slot::Plain(_)));
+            let above = slots.iter().any(|s| matches!(s, Slot::Nested { .. }));
             let mut out: Row = Vec::with_capacity(slots.len());
             // Output positions of nested items, evaluated once every set has been advanced.
             let mut pending: Vec<(usize, usize)> = Vec::new();
             let mut live = false;
             for (si, slot) in slots.iter_mut().enumerate() {
                 match slot {
-                    Slot::Fixed(v) => out.push(v.clone()),
+                    Slot::Plain(at) => {
+                        pending.push((si, out.len()));
+                        out.push(match &self.exprs[*at] {
+                            ProjItem::Plain(e) if !above => eval(ex, e, &input_row)?,
+                            _ => Datum::Null,
+                        });
+                    }
                     Slot::Srf(it) => match advance(it)? {
                         Some(v) => {
                             out.push(v);
@@ -423,14 +464,22 @@ impl RowSource for ProjectSetOp {
             // row is finished once every one of them is exhausted (the loop then fetches the next).
             if live || !any_srf {
                 for (si, oi) in pending {
-                    if let Slot::Nested { expr, values, row, .. } = &slots[si] {
-                        let mut extended: Row = row.clone();
-                        extended.extend(values.iter().cloned());
-                        out[oi] = eval(ex, expr, &extended)?;
+                    match &slots[si] {
+                        Slot::Nested { expr, values, .. } => {
+                            let mut extended: Row = input_row.clone();
+                            extended.extend(values.iter().cloned());
+                            out[oi] = eval(ex, expr, &extended)?;
+                        }
+                        Slot::Plain(at) if above => {
+                            if let ProjItem::Plain(e) = &self.exprs[*at] {
+                                out[oi] = eval(ex, e, &input_row)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if any_srf {
-                    self.slots = Some(slots);
+                    self.slots = Some((input_row, slots));
                 }
                 return Ok(Some(out));
             }
@@ -454,23 +503,28 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
     });
     let store = if table { b.store(node.out_types()) } else { None };
     // PG keeps the rows the functions returned and replays them on rescan unless a parameter the
-    // functions read changed, so volatile functions do not run again. The filter is evaluated above
-    // the kept rows, on every pass. Other functions give the same rows when re-run.
+    // functions read changed, so no function runs again. The filter is evaluated above the kept rows,
+    // on every pass. A scan that runs once streams, unless a volatile function asks for the store.
     let volatile = n.funcs.iter().any(|f| pgarbor_plan::pushdown::is_volatile(&f.expr));
-    let param_free =
-        !n.funcs.iter().any(|f| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_))));
+    let kept_whole = volatile || b.again;
+    let reads_params = |f: &FunctionItem| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_)));
+    let param_free = !n.funcs.iter().any(reads_params);
+    // A scan without parameters keeps whole rows below; otherwise each such function keeps its own.
+    let keep_results: Vec<bool> = n.funcs.iter().map(|f| kept_whole && !param_free && !reads_params(f)).collect();
     let scan: Box<dyn RowSource> = Box::new(FunctionScanOp {
         funcs: n.funcs.clone(),
         with_ordinality: n.with_ordinality,
-        filter: if volatile { None } else { n.filter.clone() },
+        filter: if kept_whole { None } else { n.filter.clone() },
         iters: None,
         done: false,
         ordinal: 0,
         ticks: 0,
         store,
+        results: vec![None; keep_results.len()],
+        keep_results,
         trail: None,
     });
-    if !volatile {
+    if !kept_whole {
         return Ok(scan);
     }
     let kept = crate::node_basic::materialize(scan, param_free, None);
@@ -531,7 +585,7 @@ mod tests {
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             ty,
             collation: 0,
@@ -588,7 +642,11 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            store: None, ticks: 0, trail: None,
+            store: None,
+            keep_results: Vec::new(),
+            results: Vec::new(),
+            ticks: 0,
+            trail: None,
         }
     }
 

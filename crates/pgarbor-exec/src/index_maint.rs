@@ -30,6 +30,12 @@
 //! * Multi-row statements check uniqueness row by row against the transaction view (own earlier rows
 //!   included), like PG's immediate unique constraints.
 //!
+//! ## Keys that became equal
+//! ALTER TYPE DROP ATTRIBUTE can take away the field that told two keys apart. PostgreSQL does not check
+//! an index for that: the drop succeeds, and a later row with that key is a duplicate. The rebuild keeps
+//! such rows under suffixed entries ([`rebuild_unchecked`]), which a check for a free key looks for in
+//! the indexes that can have them ([`can_hold_equal_keys`]).
+//!
 //! ## Deferrable unique indexes (`IndexDesc::deferrable`)
 //! The unsuffixed entry of a key belongs to one row, its owner. A row whose key has an owner already, or
 //! may get one from a transaction still running, is stored under a suffixed entry (`[probe][rowid]`,
@@ -68,7 +74,7 @@ use std::ops::Bound;
 
 use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
@@ -137,12 +143,45 @@ enum KeyState {
 /// Lock the unique key `probe` of `idx` and find out who has it (module docs, "Unique check"). With
 /// `wait = false`, `Busy` stands for a key another transaction holds.
 fn lock_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], wait: bool) -> Result<KeyState> {
-    lock_key_as(ex, td, idx, probe, wait, false)
+    lock_key_as(ex, td, idx, probe, wait, false, None)
+}
+
+/// Whether an index can hold rows with equal keys that no recheck waits for: a key column of a type of
+/// this database may hold a composite value, which compares without its dropped attributes.
+fn can_hold_equal_keys(idx: &IndexDesc) -> bool {
+    idx.unique && idx.key_cols.iter().any(|c| c.ty.oid >= FIRST_NORMAL_OID)
+}
+
+/// A row other than `own` that has the key `probe` in a suffixed entry.
+fn suffixed_holder(ex: &mut Executor, idx: &IndexDesc, probe: &[u8], own: Option<u64>) -> Result<Option<u64>> {
+    if !can_hold_equal_keys(idx) {
+        return Ok(None);
+    }
+    let upper = prefix_upper_bound(probe);
+    let upper = upper.as_deref().map_or(Bound::Unbounded, Bound::Excluded);
+    for (key, value) in ex.txn().latest_scan_vec(Bound::Included(probe), upper, usize::MAX)? {
+        if key.len() == probe.len() || ex.txn().is_private(&key) {
+            continue;
+        }
+        let rowid = index_key::rowid_of_entry_value(&value)?;
+        if own != Some(rowid) {
+            return Ok(Some(rowid));
+        }
+    }
+    Ok(None)
 }
 
 /// `named`: the caller gives an error of the wait its CONTEXT. Else that is the row waited for, as when
-/// PG checks before an insert.
-fn lock_key_as(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], wait: bool, named: bool) -> Result<KeyState> {
+/// PG checks before an insert. `own`: the stored row the key is locked for.
+fn lock_key_as(
+    ex: &mut Executor,
+    td: &TableDesc,
+    idx: &IndexDesc,
+    probe: &[u8],
+    wait: bool,
+    named: bool,
+    own: Option<u64>,
+) -> Result<KeyState> {
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
@@ -154,10 +193,16 @@ fn lock_key_as(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8],
             }
             // An ON CONFLICT probe may have left constraint locks, which the holder may need.
             crate::exclusion::release_all(ex, td)?;
+            if ex.txn().wait_for_speculative(probe)? {
+                continue;
+            }
             read = ex.txn().lock_current(probe, LockMode::ForUpdate, WaitPolicy::Block)?;
         }
         let rowid = match read {
-            LatestRead::Locked { value: None, .. } => return Ok(KeyState::Free),
+            LatestRead::Locked { value: None, .. } => match suffixed_holder(ex, idx, probe, own)? {
+                Some(rowid) => rowid,
+                None => return Ok(KeyState::Free),
+            },
             LatestRead::Locked { value: Some(v), .. } => index_key::rowid_of_entry_value(&v)?,
             LatestRead::NotAvailable => {
                 return Err(PgError::internal(format!(
@@ -191,7 +236,7 @@ fn row_unsettled(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<bool> 
 
 /// [`lock_key`] for the entry of the stored row `rowid`: PG names it when the wait fails.
 fn lock_key_for(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8], rowid: u64) -> Result<KeyState> {
-    lock_key_as(ex, td, idx, probe, true, true).map_err(|e| {
+    lock_key_as(ex, td, idx, probe, true, true, Some(rowid)).map_err(|e| {
         let slot = ex.rt.versions.latest(td.oid, rowid).map_or(rowid, |v| v.slot);
         rowstore::wait_context_at(e, slot, &idx.name, "inserting index")
     })
@@ -253,11 +298,11 @@ fn put_entry(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, e: &EntryKey, r
     }
 }
 
-/// The key `e` of row `rowid` is stored under: in a deferrable unique index the row may not be the
-/// owner of its key.
+/// The key `e` of row `rowid` is stored under: in a deferrable unique index, and after keys became
+/// equal, the row may not be the owner of its key.
 fn stored_key(ex: &mut Executor, idx: &IndexDesc, e: EntryKey, rowid: u64) -> Result<Vec<u8>> {
     match &e.probe {
-        Some(probe) if idx.deferrable => {
+        Some(probe) if idx.deferrable || can_hold_equal_keys(idx) => {
             let suffixed = index_key::with_rowid(probe, rowid);
             Ok(if ex.txn().get_untracked(&suffixed)?.is_some() { suffixed } else { e.key })
         }
@@ -274,13 +319,13 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
         Some(idx) => recheck(ex, &td, idx, rowid, &row)?,
         // REINDEX CONCURRENTLY has given the constraint its new index since.
         None if index_unfinished::is_unfinished(&td, index) => {
-            for idx in td.indexes.iter().filter(|i| i.deferrable) {
+            if let Some(idx) = td.index(index_unfinished::checked_with(ex, index)) {
                 recheck(ex, &td, idx, rowid, &row)?;
             }
         }
         None => return Err(PgError::internal(format!("cache lookup failed for index {index}"))),
     }
-    index_unfinished::settle(ex, &td, rowid, &row)
+    index_unfinished::settle(ex, &td, index, rowid, &row)
 }
 
 /// [`fire_unique_recheck`] in one finished index, for the stored image `row`.
@@ -321,6 +366,68 @@ fn recheck(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: 
 /// aborts and the transaction layer discards them). Returns the indexes that need a recheck of the row.
 pub fn insert_entries(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<Vec<Oid>> {
     insert_entries_with(ex, td, rowid, row, &mut Vec::new())
+}
+
+/// What [`insert_speculative_entries`] found.
+pub(crate) struct Speculative {
+    /// Deferred checks to queue, as [`insert_entries`] returns them.
+    pub(crate) rechecks: Vec<Oid>,
+    /// Another row has an arbiter's key: the insertion must be taken back (PG `specConflict`).
+    pub(crate) conflict: bool,
+    /// The keys of the expression arbiters, with which a waiter computes this row's key.
+    pub(crate) computed: Vec<Vec<u8>>,
+}
+
+/// [`insert_entries`] for a speculative insertion: a taken arbiter key is noted, not waited for or
+/// reported, and the other indexes are still evaluated.
+pub(crate) fn insert_speculative_entries(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+) -> Result<Speculative> {
+    let mut out = Speculative { rechecks: Vec::new(), conflict: false, computed: Vec::new() };
+    for idx in &td.indexes {
+        if index_method::handles(idx) {
+            index_method::insert(ex, idx, rowid, row)?;
+        } else if let Some(e) = index_key::make_entry(ex, idx, rowid, row)? {
+            e.check_size(ex, idx, rowid, row)?;
+            match &e.probe {
+                Some(probe) if is_arbiter(idx, arbiters) => match lock_key(ex, td, idx, probe, false)? {
+                    KeyState::Free => {
+                        put_owner(ex, probe, &e.key, &e.value)?;
+                        if idx.keys.iter().any(|k| k.column.is_none()) {
+                            let bytes = rowstore::encode_row(td, row)?;
+                            ex.txn().speculative_row(probe, rowid, bytes);
+                            out.computed.push(probe.clone());
+                        }
+                    }
+                    KeyState::Taken(_) | KeyState::Busy(_) => out.conflict = true,
+                },
+                _ => {
+                    if put_entry(ex, td, idx, &e, rowid, true)? {
+                        out.rechecks.push(idx.oid);
+                    }
+                }
+            }
+        }
+        check_exclusion(ex, td, idx, rowid, row, &mut out.rechecks)?;
+    }
+    if !out.conflict {
+        index_unfinished::row_changed(ex, td, rowid, None, Some(row))?;
+    }
+    Ok(out)
+}
+
+/// Whether `ON CONFLICT` can insert speculatively: every arbiter is a unique B-tree index whose keys
+/// are stored as they are. The others are locked while the row is checked.
+pub(crate) fn speculative_arbiters(td: &TableDesc, arbiters: Option<&[Oid]>) -> bool {
+    let mut any = false;
+    td.indexes.iter().filter(|i| is_arbiter(i, arbiters)).all(|i| {
+        any = true;
+        i.exclusion.is_empty() && !i.deferrable && !i.is_compared() && !index_method::handles(i)
+    }) && any
 }
 
 /// [`insert_entries`] with the entries of `ready` (by index OID) already evaluated for `row`.
@@ -511,7 +618,7 @@ pub(crate) fn find_conflict_holding(
         ex.tick(&mut ticks)?;
         crate::exclusion::lock_all(ex, td)?;
         let mut probed = Vec::new();
-        let mut probe = probe_arbiters(ex, td, row, arbiters, lock, &mut probed)?;
+        let mut probe = probe_arbiters(ex, td, row, arbiters, lock, hold, &mut probed)?;
         if matches!(probe, Probe::Done(None)) && arbiters.is_none() {
             probe = match index_unfinished::look(ex, td, row)? {
                 index_unfinished::Look::Clear => probe,
@@ -533,6 +640,16 @@ pub(crate) fn find_conflict_holding(
                 None => return Ok(None),
             },
             Probe::Done(found) => {
+                if let Some(conflict) = &found {
+                    let counter = crate::stat_counts::reads(ex, conflict.index);
+                    crate::stat_counts::found_by_probe(&counter);
+                    // The row decides what the statement does, so SERIALIZABLE counts it as read even when
+                    // nothing is written: DO UPDATE locks the newest image, which records no read (PG 18.7
+                    // `check_exclusion_or_unique_constraint`).
+                    if !ex.txn().isolation().uses_statement_snapshot() {
+                        ex.txn().get(&rowstore::row_key(td.oid, conflict.rowid))?;
+                    }
+                }
                 if found.is_none() && !hold {
                     for key in probed {
                         ex.txn().release_key(&key)?;
@@ -551,7 +668,9 @@ pub(crate) fn find_conflict_holding(
         let Some(blocker) = blocker else { continue };
         match blocker {
             Blocker::Writer(writer) => {
-                ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+                if !ex.txn().wait_for_speculative(&writer)? {
+                    ex.txn().wait_for_key(&writer, WaitPolicy::Block)?;
+                }
             }
             Blocker::ComparedKey(key) => {
                 ex.txn().wait_for_key(&key, WaitPolicy::Block)?;
@@ -662,10 +781,12 @@ fn probe_arbiters(
     row: &[Datum],
     arbiters: Option<&[Oid]>,
     lock: Option<LockMode>,
+    hold: bool,
     probed: &mut Vec<Vec<u8>>,
 ) -> Result<Probe> {
     let excluding = td.indexes.iter().any(|i| !i.exclusion.is_empty());
     for idx in td.indexes.iter().filter(|i| is_arbiter(i, arbiters)) {
+        crate::stat_counts::index_probe(ex, idx.oid, false);
         if idx.deferrable {
             return Err(PgError::new(
                 SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -711,8 +832,7 @@ fn probe_arbiters(
                 ex.txn().release_key(&key)?;
             }
             let Some(mode) = lock else {
-                let found = ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false };
-                return Ok(Probe::Done(Some(found)));
+                return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid: entry.rowid, row: Vec::new(), changed: false })));
             };
             let row_key = rowstore::row_key(td.oid, entry.rowid);
             let held = ex.txn().holds_key(&row_key);
@@ -739,11 +859,23 @@ fn probe_arbiters(
         };
         // Do not wait for a key while holding a constraint lock.
         let held = ex.txn().holds_key(&probe);
-        let rowid = match lock_key(ex, td, idx, &probe, !excluding)? {
+        // Nor wait for a key while holding the key of an earlier arbiter of this pass: the writer of this
+        // key may need that one to finish. The blocker is returned, its waits come after the keys are let go.
+        let state = if excluding || !probed.is_empty() {
+            lock_key(ex, td, idx, &probe, false)?
+        } else {
+            check_key(ex, td, idx, &probe)?
+        };
+        let rowid = match state {
             KeyState::Taken(rowid) => rowid,
             KeyState::Free => {
                 if !held {
-                    probed.push(probe);
+                    // A speculative insertion keeps no key from one arbiter to the next.
+                    if hold {
+                        probed.push(probe);
+                    } else {
+                        ex.txn().release_key(&probe)?;
+                    }
                 }
                 continue;
             }
@@ -759,7 +891,18 @@ fn probe_arbiters(
         if !held {
             ex.txn().release_key(&probe)?;
         }
+        // No insert follows, so the free keys of the earlier arbiters go too.
+        for key in probed.drain(..) {
+            ex.txn().release_key(&key)?;
+        }
         let Some(mode) = lock else {
+            // PG computes the key of the row it found, to compare.
+            if idx.keys.iter().any(|k| k.column.is_none()) {
+                if let Some(image) = crate::exclusion::latest_image(ex, td, rowid)? {
+                    let found = rowstore::decode_row(td, &image, None)?;
+                    index_key::make_entry(ex, idx, rowid, &found)?;
+                }
+            }
             return Ok(Probe::Done(Some(ConflictRow { index: idx.oid, rowid, row: Vec::new(), changed: false })));
         };
         return Ok(match conflicting_row(ex, td, idx, rowid, Some(&probe), mode)? {
@@ -774,6 +917,31 @@ fn probe_arbiters(
         });
     }
     Ok(Probe::Done(None))
+}
+
+/// [`lock_key`] for an arbiter's check. An expression index makes PG compute the key of the row it
+/// finds before it waits for that row's writer.
+fn check_key(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probe: &[u8]) -> Result<KeyState> {
+    if idx.keys.iter().all(|k| k.column.is_some()) {
+        return lock_key(ex, td, idx, probe, true);
+    }
+    let mut ticks = 0u32;
+    loop {
+        ex.tick(&mut ticks)?;
+        match lock_key(ex, td, idx, probe, false)? {
+            KeyState::Busy(held) if held == probe => {
+                for (rowid, bytes) in ex.txn().rows_behind_key(probe) {
+                    let row = rowstore::stored_values(td, &bytes, None)?;
+                    index_key::make_entry(ex, idx, rowid, &row)?;
+                }
+                if !ex.txn().wait_for_speculative(probe)? {
+                    ex.txn().wait_for_key(probe, WaitPolicy::Block)?;
+                }
+            }
+            KeyState::Busy(_) => return lock_key(ex, td, idx, probe, true),
+            state => return Ok(state),
+        }
+    }
 }
 
 /// Whether the key `probe` is free for an insert to claim, after waiting for a writer of it. It is
@@ -812,7 +980,12 @@ fn conflicting_row(
     if let Some(probe) = probe {
         let entry = ex.txn().latest_scan_vec(Bound::Included(probe), Bound::Included(probe), 1)?;
         let owner = entry.first().map(|(_, value)| index_key::rowid_of_entry_value(value)).transpose()?;
-        if owner != Some(rowid) {
+        let mut has_key = owner == Some(rowid);
+        if !has_key && can_hold_equal_keys(idx) {
+            let own = index_key::with_rowid(probe, rowid);
+            has_key = !ex.txn().latest_scan_vec(Bound::Included(&own), Bound::Included(&own), 1)?.is_empty();
+        }
+        if !has_key {
             if !held {
                 ex.txn().release_key(&row_key)?;
             }
@@ -847,7 +1020,7 @@ pub fn lookup_unique(ex: &mut Executor, idx: &IndexDesc, values: &[Datum]) -> Re
     let probe = index_key::encode_prefix(&ex.se().env, idx.oid, &idx.key_cols, values)?;
     match ex.txn().get(&probe)? {
         Some(v) => Ok(Some(index_key::rowid_of_entry_value(&v)?)),
-        None => Ok(None),
+        None => suffixed_holder(ex, idx, &probe, None),
     }
 }
 
@@ -863,23 +1036,55 @@ pub(crate) fn rebuild_all(ex: &mut Executor, td: &TableDesc) -> Result<Vec<Built
     td.indexes.iter().map(|idx| build_index(ex, td, idx)).collect()
 }
 
+/// [`rebuild_all`] where PostgreSQL leaves the constraints unchecked (ALTER TYPE, CLUSTER, VACUUM
+/// FULL): rows with equal keys stay, and only later rows are refused.
+pub(crate) fn rebuild_unchecked(ex: &mut Executor, td: &TableDesc) -> Result<()> {
+    for idx in td.indexes.iter().chain(&td.unfinished) {
+        rowstore::delete_relation_data(ex, idx.oid)?;
+    }
+    for idx in &td.unfinished {
+        index_unfinished::refill(ex, td, idx)?;
+    }
+    for idx in &td.indexes {
+        build_checking(ex, td, idx, false)?;
+    }
+    Ok(())
+}
+
 /// Populate a NEW index from the table's rows (module docs, "Building") and return its size. As in PG `index_build`, the functions of an expression index run as the table's
 /// owner, under `pg_catalog, pg_temp`, in a security-restricted operation.
 pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<BuiltIndex> {
+    build_checking(ex, td, idx, true)
+}
+
+/// [`build_index`], without its uniqueness and exclusion checks unless `check`.
+pub(crate) fn build_checking(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: bool) -> Result<BuiltIndex> {
     let env = &ex.cx.se.env;
     let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
     let rt = &mut *ex.rt;
     let cx = &mut *ex.cx;
     crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
         let mut ex = Executor::new(rt, cx);
-        let (entries, key_size) = build_index_in(&mut ex, td, idx)?;
+        let (entries, key_size) = build_index_in(&mut ex, td, idx, check)?;
         Ok(BuiltIndex { index: idx.oid, method: idx.method, entries, key_size })
     })
 }
 
+/// Fill `idx`, which is invalid and holds no data, without checking its constraint. It runs as
+/// [`build_index`] does.
+pub(crate) fn refill_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<()> {
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
+    let rt = &mut *ex.rt;
+    let cx = &mut *ex.cx;
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        crate::index_unfinished::refill(&mut Executor::new(rt, cx), td, idx)
+    })
+}
+
 /// The index build itself, already running as the owner (see [`build_index`]).
-fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<(u64, usize)> {
-    if !idx.exclusion.is_empty() {
+fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, check: bool) -> Result<(u64, usize)> {
+    if check && !idx.exclusion.is_empty() {
         crate::exclusion::check_all(ex, td, idx)?;
     }
     if index_method::handles(idx) {
@@ -922,6 +1127,11 @@ fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<
         }
         if let Some(probe) = &e.probe {
             if let Some(first) = seen.insert(probe.clone(), rowid) {
+                if !check {
+                    ex.txn().put(&index_key::with_rowid(probe, rowid), &e.value)?;
+                    written += 1;
+                    continue;
+                }
                 let first_row = crate::rowstore::get_row(ex, td, first)?;
                 let first_entry = match &first_row {
                     Some(row) => index_key::make_entry(ex, idx, first, row)?,
@@ -970,11 +1180,12 @@ mod tests {
                 missing: None,
                 storage: None,
             compression: None,
+            collation: 0,
             }],
             unfinished: Vec::new(),
             indexes: vec![IndexDesc {
                 valid: true,
-                stale: false,
+                stale: None,
                 oid: 16401,
                 name: "t_a_key".into(),
                 unique: true,
@@ -998,6 +1209,7 @@ mod tests {
                 without_overlaps: false,
                 checks: Vec::new(),
                 rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+                key_options: Vec::new(),
                 returned: Vec::new(),
                 support: vec![None],
                 options: Vec::new(),
@@ -1007,6 +1219,7 @@ mod tests {
             stored_generated: Vec::new(),
             renamed_labels: None,
             toast_target: None,
+            fill_reserve: 0,
             fks_out: Vec::new(),
             fks_in: Vec::new(),
         }

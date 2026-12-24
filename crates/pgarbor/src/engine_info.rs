@@ -12,8 +12,8 @@
 //!   `result_types` (None when no result), `from_sql`, plan counters.
 //! * `cursors()`: the session's SQL cursors (`DECLARE`), snapshot taken by `ctx_build` -> `pg_cursors`. `server_start_time()`: the
 //!   database's open time. `config_load_time()`: the same until
-//!   `reload_config()`. The server reads no configuration file (`ALTER SYSTEM` is 0A000), so a reload
-//!   finds the settings it already has and only that time moves.
+//!   `reload_config()`. There is no configuration file: a reload reads what `ALTER SYSTEM` stored in the
+//!   database file (module `server_config`) and moves that time.
 //! * `current_query()`: the activity record's query text. `database_name()`: the session's database.
 //! * `cancel_backend(pid, terminate)`: `engine.cancel_backend/terminate_backend(SessionId(pid))`; other
 //!   branches' sessions are unknown. The executor checks the rights of the current user over `backend_role(pid)`.
@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::cell::RefCell;
 
 use pgarbor_types::Datum;
-use pgarbor_catalog::session::{ActivityRow, BranchOp, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow};
+use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
@@ -100,6 +100,7 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         datid: r.datid,
         datname: r.datname,
         pid: r.pid,
+        number: r.number,
         leader_pid: r.leader_pid,
         usesysid: r.usesysid,
         usename: r.usename,
@@ -167,6 +168,9 @@ fn prepared_row(ps: &PreparedStatement) -> PreparedStatementRow {
 }
 
 impl EngineServices for SessionServices<'_> {
+    fn publish_copy_progress(&self, progress: Option<pgarbor_core::session::CopyProgress>) {
+        self.shared.update_activity(|a| a.copy = progress);
+    }
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
@@ -212,11 +216,12 @@ impl EngineServices for SessionServices<'_> {
     }
     fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
         if let Some(ps) = self.prepared.get(name).filter(|_| !self.prepared.dropped.borrow().contains(name)) {
-            return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone() });
+            let columns = ps.columns.as_ref().map(|c| c.iter().map(|c| pgarbor_types::TypeId { oid: c.type_oid, typmod: c.type_mod }).collect());
+            return Some(SessionPrepared { statement: ps.raw.clone(), param_types: ps.param_types.clone(), columns });
         }
         let queued = self.prepared.queued.borrow();
         let p = queued.iter().find(|p| p.name == name)?;
-        Some(SessionPrepared { statement: pgarbor_sql::parse_one(&p.text).ok(), param_types: p.param_types.clone() })
+        Some(SessionPrepared { statement: pgarbor_sql::parse_one(&p.text).ok(), param_types: p.param_types.clone(), columns: None })
     }
     fn prepare_statement(&self, prepare: pgarbor_sql::ir::BoundPrepare) -> Result<()> {
         if self.prepared_statement(&prepare.name).is_some() {
@@ -253,12 +258,52 @@ impl EngineServices for SessionServices<'_> {
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
-        Ok(rows.into_iter().map(activity_from_diag).collect())
+        let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        rows.extend(crate::autovacuum::launcher_row(self.db)?);
+        Ok(rows)
+    }
+    fn copy_progress(&self) -> Result<Vec<CopyProgressRow>> {
+        let engine: &Engine = self.db.engine();
+        let rows = diag::copy_rows(engine, Some(self.shared.branch));
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let p = r.progress;
+                CopyProgressRow {
+                    pid: r.pid,
+                    datid: r.datid,
+                    datname: r.datname,
+                    usesysid: r.usesysid,
+                    relid: p.relid,
+                    from: p.from,
+                    from_file: p.from_file,
+                    bytes_processed: p.bytes_processed,
+                    bytes_total: p.bytes_total,
+                    tuples_processed: p.tuples_processed,
+                    tuples_excluded: p.tuples_excluded,
+                    tuples_skipped: p.tuples_skipped,
+                }
+            })
+            .collect())
     }
     fn locks(&self) -> Result<Vec<LockRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::lock_rows(engine, Some(self.shared.branch), Some(self.shared.id))?;
         rows.into_iter().map(lock_from_diag).collect()
+    }
+    fn prepared_xacts(&self) -> Result<Vec<PreparedXactRow>> {
+        // timestamptz counts from 2000-01-01.
+        const PG_EPOCH_UNIX_US: i64 = 946_684_800_000_000;
+        let here = self.shared.branch;
+        let all = self.db.engine().prepared_transactions();
+        let rows = all.into_iter().filter(|p| p.branch == here).map(|p| PreparedXactRow {
+            transaction: p.xid,
+            gid: p.gid,
+            prepared: i64::try_from(p.prepared_unix_us).unwrap_or(i64::MAX).saturating_sub(PG_EPOCH_UNIX_US),
+            owner: p.owner,
+            database: p.database,
+        });
+        Ok(rows.collect())
     }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {
         let mut rows = Vec::new();
@@ -396,15 +441,19 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.conf_load_time_us.load(Ordering::Relaxed)
     }
     fn reload_config(&self) -> Result<()> {
+        self.db.inner.server.load(&self.db.inner.engine)?;
+        if let Some(autovacuum) = &self.db.autovacuum {
+            autovacuum.reloaded();
+        }
         self.db.inner.conf_load_time_us.store(crate::ctx_build::now_pg_us()?, Ordering::Relaxed);
         Ok(())
     }
     fn current_query(&self) -> Option<String> {
         Some(self.shared.activity().query)
     }
-    fn backend_role(&self, pid: i32) -> Option<String> {
+    fn backend_role(&self, pid: i32) -> Option<Oid> {
         // A backend of another branch is not in this session's pg_stat_activity, so it is unknown here.
-        self.db.engine().sessions().get(SessionId(pid)).filter(|s| s.branch == self.shared.branch).map(|s| s.user.clone())
+        self.db.engine().sessions().get(SessionId(pid)).filter(|s| s.branch == self.shared.branch).map(|s| s.authenticated_role)
     }
     fn cancel_backend(&self, pid: i32, terminate: bool) -> Result<bool> {
         if self.backend_role(pid).is_none() {

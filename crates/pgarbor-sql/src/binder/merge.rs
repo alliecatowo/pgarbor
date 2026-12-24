@@ -24,6 +24,7 @@ use super::scope::{QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
 use super::insert_target::InsertCol;
 use super::returning::{bind_returning, BoundReturning};
+use super::virtual_wrap;
 use super::update_delete::{bind_assignments, over_target, plain_table_target};
 use super::values::{self, InsertTargetCol};
 use crate::diag::{self, ExprClause};
@@ -61,10 +62,18 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
         let kinds = change_kinds(m);
         let oid = merge.target.oid;
         match kinds.first() {
+            // Only DO NOTHING actions: no view has to be updatable, and the target is only read.
+            None => super::rule_rewrite::read_view(b, oid, &mut merge.range_table, merge.target_rt)?,
             Some(kind) if super::rule_rewrite::triggers_handle_merge(b, oid, &kinds) => {
                 super::rule_rewrite::read_triggered_view(b, oid, *kind, &mut merge.range_table, merge.target_rt)?;
             }
-            _ => super::view_dml::rewrite_merge(b, &mut merge)?,
+            first => {
+                super::view_dml::rewrite_merge(b, &mut merge)?;
+                // The rewrite may have ended at a view underneath whose triggers take the changes.
+                if let Some(kind) = first.filter(|_| merge.target.kind == RelKind::View) {
+                    super::rule_rewrite::read_triggered_view(b, merge.target.oid, *kind, &mut merge.range_table, merge.target_rt)?;
+                }
+            }
         }
     }
     apply_rls(b, &mut merge)?;
@@ -127,8 +136,9 @@ fn match_kind(k: MergeClauseKind) -> MergeMatchKind {
 }
 
 /// PG `errdetail_relkind_not_supported` wording for a MERGE target of the wrong kind.
-fn relkind_detail(kind: RelKind) -> &'static str {
+pub(super) fn relkind_detail(kind: RelKind) -> &'static str {
     match kind {
+        RelKind::View => "This operation is not supported for views.",
         RelKind::MatView => "This operation is not supported for materialized views.",
         RelKind::Sequence => "This operation is not supported for sequences.",
         RelKind::Index | RelKind::PartitionedIndex => "This operation is not supported for indexes.",
@@ -140,6 +150,8 @@ fn relkind_detail(kind: RelKind) -> &'static str {
 }
 
 fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
+    b.merge_overriding = crate::parser::merge_insert_overriding(b.src.text(), m.merge_token.0.span.start);
+    b.merge_insert_seq = 0;
     let (name, alias) = match &m.table {
         TableFactor::Table { name, alias, args: None, .. } => (name, alias.as_ref().map(|a| &a.name)),
         other => plain_table_target(other)?,
@@ -178,7 +190,9 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
     let before_source = b.scope_mut()?.namespace.len();
+    virtual_wrap::allow_merge_source(b, Some(&m.source))?;
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
+    virtual_wrap::allow_merge_source(b, None)?;
     let source = match source_items.into_iter().next() {
         Some(item) => item,
         None => return Err(PgError::internal("binder: MERGE source produced no FROM item")),
@@ -210,7 +224,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     let join_condition = bind_boolean(b, &m.on, ExprCtx::join_on(), "JOIN/ON")?;
 
     // RETURNING with `merge_action()`.
-    let action_rt = add_pseudo_entry(b, "*MERGE ACTION*", vec![RangeColumn { name: "merge_action".into(), ty: TypeId::TEXT, dropped: false }])?;
+    let action_rt = add_pseudo_entry(b, "*MERGE ACTION*", vec![RangeColumn { name: "merge_action".into(), ty: TypeId::TEXT, dropped: false, mark: Default::default() }])?;
     let returning = match &m.output {
         Some(OutputClause::Returning { select_items, .. }) => {
             let level = b.scopes.len().saturating_sub(1);
@@ -245,7 +259,8 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     set_visibility(b, target_rt, true, true)?;
     set_source_visibility(b, source_from, &source_names, true)?;
 
-    Ok(BoundMerge {
+    let expansions = virtual_wrap::wrap_marked(b)?;
+    let mut merge = BoundMerge {
         target,
         target_rt,
         range_table: Vec::new(),
@@ -258,7 +273,12 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         action_rt,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
-    })
+    };
+    let mut range_table = std::mem::take(&mut b.scope_mut()?.range_table);
+    let expanded = virtual_wrap::expand_merge(&mut merge, &mut range_table, &expansions);
+    b.scope_mut()?.range_table = range_table;
+    expanded?;
+    Ok(merge)
 }
 
 /// Privileges on what a MERGE reads of its target, and the target's row-level security (PG
@@ -329,34 +349,42 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
                 MergeInsertKind::Row => return Err(diag::syntax_error_near("ROW", b.pos_span(ins.kind_token.0.span))),
                 MergeInsertKind::Wildcard => return Err(diag::syntax_error_near("*", b.pos_span(ins.kind_token.0.span))),
             };
-            if vals.rows.len() > 1 {
-                return Err(diag::syntax_error_near(",", None));
+            if let [first, _, ..] = vals.rows.as_slice() {
+                // The comma follows the first row's closing parenthesis.
+                let comma = b.pos_span(first.closing_token.0.span).map(|p| p + 1);
+                return Err(diag::syntax_error_near(",", comma));
             }
-            let overriding = b.overriding;
+            // Each INSERT action has its own OVERRIDING clause (gram.y `merge_insert`).
+            let overriding = b.merge_overriding.get(b.merge_insert_seq).copied().flatten();
+            b.merge_insert_seq += 1;
             let explicit = !ins.columns.is_empty();
             let entries: Vec<InsertCol> = if explicit {
                 insert::resolve_column_list(b, &ins.columns, target)?
             } else {
                 insert::implicit_column_list(target).into_iter().map(InsertCol::whole).collect()
             };
-            if let Some(part) = entries.iter().find(|e| !e.path.is_empty()) {
-                return Err(diag::unsupported_construct("assignment to a field or subscript of a column in MERGE INSERT", part.pos));
-            }
-            let cols: Vec<(i16, Option<u32>)> = entries.iter().map(|e| (e.attnum, e.pos)).collect();
             let row_len = vals.rows.first().map(|r| r.content.len()).unwrap_or(0);
-            let used: &[(i16, Option<u32>)] = if !explicit && row_len < cols.len() { &cols[..row_len] } else { &cols };
-            let attnums: Vec<i16> = used.iter().map(|(a, _)| *a).collect();
-            let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(attnums.len());
-            for (attnum, pos) in used.iter().copied() {
-                let col = insert::col_of(target, attnum)?;
-                targets.push(InsertTargetCol { attnum, name: col.name.clone(), ty: col.ty, indirect: None, pos });
+            let used: &[InsertCol] = if !explicit && row_len < entries.len() { &entries[..row_len] } else { &entries };
+            let attnums = super::insert_target::distinct_attnums(used);
+            let mut targets: Vec<InsertTargetCol> = Vec::with_capacity(used.len());
+            for entry in used {
+                let col = insert::col_of(target, entry.attnum)?;
+                targets.push(InsertTargetCol {
+                    attnum: entry.attnum,
+                    name: col.name.clone(),
+                    ty: entry.value_ty(col.ty),
+                    indirect: entry.indirect(),
+                    pos: entry.pos,
+                });
             }
             let bound = values::bind_values_body(b, vals, Some(targets.as_slice()))?;
             let row = bound.rows.into_iter().next().unwrap_or_default();
-            let mut out: Vec<BoundExpr> = Vec::with_capacity(row.len());
-            for (cell, &attnum) in row.into_iter().zip(attnums.iter()) {
-                out.push(insert::bind_value_cell(target, attnum, cell, overriding)?);
+            let mut cells: Vec<BoundExpr> = Vec::with_capacity(row.len());
+            for (cell, entry) in row.into_iter().zip(used) {
+                cells.push(insert::bind_entry_cell(target, entry, cell, overriding)?);
             }
+            // A row of another width than the column list was refused above.
+            let out = if cells.len() == used.len() { insert::fold_cells(b, target, used, &attnums, &cells)? } else { cells };
             insert::mark_insert_columns(b, target_rt, &attnums)?;
             Ok(MergeActionKind::Insert { columns: attnums, values: out, overriding })
         }
@@ -429,9 +457,13 @@ fn set_visibility(b: &mut Binder, rt: u32, rel_visible: bool, cols_visible: bool
 /// Shows or hides the namespace items of the source, which start at `from`; `shown` is what each of them
 /// shows when the source is visible.
 fn set_source_visibility(b: &mut Binder, from: usize, shown: &[(bool, bool)], visible: bool) -> Result<()> {
-    for (item, (rel, cols)) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown) {
-        item.rel_visible = visible && *rel;
-        item.cols_visible = visible && *cols;
+    // PG `setNamespaceForMergeWhen` hides only the source itself. Of a join that is its own item, the last one, and
+    // its `USING` alias; the tables inside keep their names.
+    let last = shown.len().saturating_sub(1);
+    for (at, (item, (rel, cols))) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown).enumerate() {
+        let own = at == last || (at + 1 == last && item.using_alias);
+        item.rel_visible = (visible || !own) && *rel;
+        item.cols_visible = (visible || !own) && *cols;
     }
     Ok(())
 }
@@ -445,6 +477,7 @@ fn add_pseudo_entry(b: &mut Binder, alias: &str, columns: Vec<RangeColumn>) -> R
         columns,
         lateral: false,
         visible: false,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     super::scope::add_range_entry(b, entry)

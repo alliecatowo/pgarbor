@@ -75,6 +75,7 @@ const POLL: Duration = Duration::from_millis(100);
 #[derive(Debug, Default)]
 pub struct LockManager {
     pub(crate) table: Mutex<LockTable>,
+    pub(crate) yielding: crate::autovacuum::Yielding,
 }
 
 fn unix_ms() -> u64 {
@@ -325,12 +326,17 @@ fn tag_info(tag: &LockTag, locktype: &'static str) -> LockTagInfo {
         LockTag::Advisory { key1, key2, field4, .. } => (None, Some(*key1), Some(*key2), Some(i32::from(*field4))),
         LockTag::Object { classid, objid, objsubid, .. } => (None, Some(*classid), Some(*objid), Some(*objsubid)),
         LockTag::VirtualTransaction { .. } => (None, None, None, None),
+        LockTag::SpeculativeToken { token, .. } => (None, None, Some(*token), None),
     };
     let transaction = match tag {
         LockTag::VirtualTransaction { session, txn, .. } => Some((*session, *txn)),
         _ => None,
     };
-    LockTagInfo { locktype, database: tag.database(), relation, classid, objid, objsubid, transaction }
+    let xid = match tag {
+        LockTag::SpeculativeToken { xid, .. } => Some(*xid),
+        _ => None,
+    };
+    LockTagInfo { xid, locktype, database: tag.database(), relation, classid, objid, objsubid, transaction }
 }
 
 enum Step {
@@ -431,7 +437,7 @@ impl LockManager {
     ) -> Result<AcquireResult> {
         let sid = session.id;
         let start = Instant::now();
-        let deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
+        let mut deadlock_at = start + Duration::from_millis(limits.deadlock_timeout_ms);
         let lock_deadline = (limits.lock_timeout_ms > 0).then(|| start + Duration::from_millis(limits.lock_timeout_ms));
         let mut deadlock_checked = false;
         // (Only reached when the lock was not free.)
@@ -479,6 +485,11 @@ impl LockManager {
                 }
                 Step::Deadlock => {
                     drop(guard);
+                    // A worker in the way leaves first; a cycle through it is not this waiter's to break.
+                    if self.cancel_yielding(sid) {
+                        deadlock_at = Instant::now() + Duration::from_millis(limits.deadlock_timeout_ms);
+                        continue;
+                    }
                     deadlock_checked = true;
                     match self.deadlock_check(sid, tag, slot) {
                         Ok(DeadlockOutcome::Clear) => {}
@@ -606,6 +617,55 @@ impl LockManager {
         }
         self.acquire(session, scope, &tag, LockMode::Share, WaitPolicy::Block, limits)?;
         self.release_one(session.id, scope, &tag, LockMode::Share)?;
+        Ok(())
+    }
+
+    /// The transaction-scope locks of `txn` as `(tag, mode, subtransaction)`.
+    pub(crate) fn transaction_locks(&self, session: SessionId, txn: TxnId) -> Vec<(LockTag, LockMode, SubXactId)> {
+        let guard = self.lock();
+        let tags = guard.held_by.get(&session).into_iter().flatten();
+        let mut out = Vec::new();
+        for tag in tags.filter(|t| !matches!(t, LockTag::VirtualTransaction { .. })) {
+            for g in guard.entries.get(tag).into_iter().flat_map(|e| &e.granted) {
+                match g.scope {
+                    LockScope::Transaction { txn: x, subxact } if g.session == session && x == txn => {
+                        out.push((tag.clone(), g.mode, subxact));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether `session` holds `tag` for itself as well as for a transaction.
+    pub(crate) fn holds_for_session(&self, session: SessionId, tag: &LockTag) -> bool {
+        let guard = self.lock();
+        let granted = guard.entries.get(tag).into_iter().flat_map(|e| &e.granted);
+        granted.into_iter().any(|g| g.session == session && g.scope == LockScope::Session)
+    }
+
+    /// Give `session` the locks of a prepared transaction, moving them from `from` if it holds them
+    /// (nobody can get one in between), granting them anew after a restart.
+    pub(crate) fn adopt_locks(
+        &self,
+        from: Option<SessionId>,
+        session: SessionId,
+        txn: TxnId,
+        locks: &[(LockTag, LockMode, SubXactId)],
+    ) -> Result<()> {
+        let mut guard = self.lock();
+        let t: &mut LockTable = &mut guard;
+        for (tag, mode, subxact) in locks {
+            add_grant(t, tag, session, LockScope::Transaction { txn, subxact: *subxact }, *mode);
+        }
+        t.session_txn.insert(session, txn);
+        if let Some(from) = from {
+            release_matching(t, from, &|_, g| matches!(g.scope, LockScope::Transaction { txn: x, .. } if x == txn))?;
+            if t.session_txn.get(&from) == Some(&txn) {
+                t.session_txn.remove(&from);
+            }
+        }
         Ok(())
     }
 

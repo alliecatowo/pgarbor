@@ -18,7 +18,7 @@
 //! with ties emits nothing. Output row = input row. Int8 limit values (`Datum::Int8`).
 use std::cmp::Ordering;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::explain_fmt::{ScanCounters, SortReport};
 use pgarbor_plan::plan::{LimitNode, PlanNode, SortNode};
 use pgarbor_sql::ir::BoundExpr;
@@ -27,6 +27,8 @@ use pgarbor_types::{Datum, TypeId};
 use crate::build::BuildCtx;
 use crate::error;
 use crate::eval::eval;
+use crate::node_window::same_keys;
+use pgarbor_types::context::TypeEnv;
 use crate::runtime::{Executor, Row, RowPosition, RowSource, Walk};
 use crate::sort_space::SortSpace;
 use crate::sortutil::{compare_keys, eval_keys, sort_rows, SortKeyRt, TopN};
@@ -212,11 +214,12 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         Some(l) => Some(usize::try_from(l).unwrap_or(usize::MAX)),
         None => None,
     };
-    Ok(Box::new(SortOp {
+    let keys: Vec<SortKeyRt> = n.keys.iter().map(SortKeyRt::from_spec).collect();
+    let sort = SortOp {
         locks: Vec::new(),
         current: None,
         input,
-        keys: n.keys.iter().map(SortKeyRt::from_spec).collect(),
+        keys,
         limit,
         rows: Vec::new(),
         walk: Walk::default(),
@@ -227,7 +230,8 @@ pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box
         ticks: 0,
         measured,
         report: None,
-    }))
+    };
+    Ok(Box::new(sort))
 }
 
 /// Why a limit gives no more rows.

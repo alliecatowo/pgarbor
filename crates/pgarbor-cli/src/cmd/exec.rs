@@ -34,7 +34,13 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
         read_stdin()?
     };
 
-    let items = split_script(&sql)?;
+    // psql -c sends a query string as one query: its statements run in one implicit transaction.
+    // --continue-on-error asks for the statements one by one, so the string is split as before.
+    let items = if args.command.is_some() && !args.continue_on_error && !sql.trim_start().starts_with('\\') {
+        vec![crate::sql_script::ScriptItem { kind: crate::sql_script::ItemKind::Statement, text: sql.clone(), line: 1, index: 1 }]
+    } else {
+        split_script(&sql)?
+    };
     let interval = match args.watch {
         Some(seconds) => Some(shell_tools::watch_interval(seconds).map_err(CliError::usage)?),
         None => None,
@@ -118,9 +124,17 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                     if !args.continue_on_error { break; }
                 }
             },
-            ItemKind::CopyFromStdin { .. } | ItemKind::Statement => {
+            ItemKind::Sent { command } if command.as_str() != "\\g" => {
+                return Err(crate::ctx::CliError::from(pgarbor_common::PgError::unimplemented("CLI-09", &format!("{command} in exec"))));
+            }
+            ItemKind::CopyFromStdin { .. } | ItemKind::Statement | ItemKind::Sent { .. } => {
                 let copy = crate::copy_io::install(session, item);
-                let mut output = session.simple_query_raw(&item.text);
+                // Under --watch the loop owns Ctrl-C, so a Ctrl-C cancels the run in progress.
+                let mut output = if args.watch.is_some() {
+                    crate::cmd::shell::query_until_interrupted(session, &item.text)
+                } else {
+                    session.simple_query_raw(&item.text)
+                };
                 session.set_copy_channel(None);
                 if !ctx.json { crate::copy_io::hide_stdout_tags(&item.text, &mut output); }
                 let copied = copy.take();
@@ -144,13 +158,16 @@ fn execute_items(ctx: &mut Ctx, args: &ExecArgs, session: &mut Session, branch: 
                 }
                 if let Some(error) = output.error {
                     failed = true;
+                    // Notices raised by the failing statement before it failed come before its error (PG sends them first).
                     if ctx.json {
                         report.statements.push(ExecStatementJson {
                             index: report.statements.len() + 1,
-                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None, notices: Vec::new(), copy_data: None,
+                            sql: item.text.clone(), tag: None, earlier: Vec::new(), columns: None, rows: None,
+                            notices: output.error_notices.iter().map(|n| n.message.clone()).collect(), copy_data: None,
                             error: Some(ErrorJson::from(&error)),
                         });
                     } else {
+                        crate::render::print_notices(ctx, &output.error_notices);
                         crate::render::print_error_in(ctx, session, &item.text, &error)?;
                     }
                     if !args.continue_on_error { break; }

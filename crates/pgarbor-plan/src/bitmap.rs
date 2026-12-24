@@ -28,7 +28,7 @@ use pgarbor_types::{oids, registry, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
-use pgarbor_sql::predicate::implied_by;
+use crate::proof::implied;
 use crate::index::{coerce_value, implied_prefix_test, index_ref, value_ok};
 use crate::plan::{
     BitmapIndexScan, Estimate, IndexProbe, MethodSearch, NodeKind, OutCol, PlanNode, ProbeTest, SortKeySpec, TableRef,
@@ -159,7 +159,7 @@ pub(crate) fn direct_scans<'c>(
             Some(m) => (m.probes, m.conds, m.used.iter().filter_map(|&pos| quals.get(pos).cloned()).collect()),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
-        let left = all.iter().filter(|q| !matched.contains(q) && !implied_by(&c.predicate, q)).cloned().collect();
+        let left = all.iter().filter(|q| !matched.contains(q) && !implied(env, &c.predicate, q)).cloned().collect();
         out.push(Direct { index: c.index, search: MethodSearch { probes, order_by, backward: c.index.method == IndexMethod::Hash }, conds, predicate: c.predicate, left });
     }
     Ok(out)
@@ -219,10 +219,10 @@ fn index_node(st: &PlannerState, all: &[Candidate], m: Match, table: &TableRef, 
 fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &[BoundExpr]) -> Result<Vec<Candidate<'c>>> {
     let env: &'c CatalogEnv = st.ctx.env;
     let mut out = Vec::new();
-    'next: for index in env.snapshot().indexes_of(table.oid) {
+    'next: for index in crate::system_index::indexes_of(env, table.oid) {
         if !index.valid
             || !env.index_covers_snapshot(index)
-            || index.stale_citext_fold(env)
+            || index.stale_keys(env).is_some()
             || index.method == IndexMethod::Btree
             || index.key_columns().iter().any(|k| key_rule(env, k.opclass).is_none_or(|r| r == KeyRule::Ordered))
         {
@@ -232,7 +232,7 @@ fn candidates<'c>(st: &mut PlannerState<'c>, table: &TableRef, rt: u32, quals: &
         if let Some(pred) = &index.predicate {
             let Some(pred) = key_expr(st, pred, table.oid, rt)? else { continue };
             predicate = split_conjuncts(pred);
-            if !predicate.iter().all(|p| implied_by(quals, p)) {
+            if !predicate.iter().all(|p| implied(env, quals, p)) {
                 continue;
             }
         }
@@ -320,7 +320,7 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
             continue;
         }
         hits.sort_by_key(|(k, _, _)| k.column);
-        let score = (hits.iter().any(|(k, _, _)| k.rule != KeyRule::MinMax), hits.len());
+        let score = (hits.iter().any(|(k, _, _)| !k.rule.summarizes_values()), hits.len());
         if best.as_ref().is_some_and(|(s, _)| score <= *s) {
             continue;
         }
@@ -333,7 +333,7 @@ fn best_match(env: &CatalogEnv, all: &[Candidate], quals: &[BoundExpr], rt: u32)
                 m.used.push(pos);
             }
         }
-        let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied_by(&m.recheck, p)).cloned().collect();
+        let unproven: Vec<BoundExpr> = c.predicate.iter().filter(|p| !implied(env, &m.recheck, p)).cloned().collect();
         m.recheck.extend(unproven);
         best = Some((score, m));
     }
@@ -378,7 +378,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
                 // A minmax summary holds the key's own values. A value of another type is compared by the operator
                 // of the family, which the search does not evaluate: it keeps every range that has values, and the
                 // filter still checks each row.
-                None if k.rule == KeyRule::MinMax => value.clone(),
+                None if k.rule.summarizes_values() => value.clone(),
                 None => return None,
             };
             let cond = OpExpr { op: op.clone(), args: vec![key.clone(), value.clone()] };
@@ -391,7 +391,7 @@ fn probe(env: &CatalogEnv, k: &Key, q: &BoundExpr, rt: u32) -> Option<Hit> {
         ExprKind::ScalarArrayOp(s) if s.use_or && is_key(&s.left) && reads_code_point_order(env, &s.op) => any_probe(env, k, s, rt).map(|test| Hit {
             test,
             cond: q.clone(),
-            per_element: k.rule != KeyRule::MinMax,
+            per_element: !k.rule.summarizes_values(),
         }),
         ExprKind::NullTest(n) if !n.row_semantics && is_key(&n.arg) && k.rule.answers_null_tests() => {
             Some(Hit { test: ProbeTest::Null(n.is_null), cond: q.clone(), per_element: false })
@@ -414,7 +414,7 @@ fn any_probe(env: &CatalogEnv, k: &Key, s: &ScalarArrayOp, rt: u32) -> Option<Pr
 fn takes_operand(env: &CatalogEnv, k: &Key, ty: Oid) -> bool {
     match k.rule {
         KeyRule::Ordered | KeyRule::Compared => false,
-        KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax => same_encoding(env, ty, k.ty.oid),
+        KeyRule::Hash | KeyRule::HashBy | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom => same_encoding(env, ty, k.ty.oid),
         KeyRule::GinArray => {
             let elem = |oid: Oid| env.type_info(registry::base_type(env, oid)).map(|i| i.elem).filter(|e| *e != 0);
             elem(ty).zip(elem(k.ty.oid)).is_some_and(|(v, key)| same_encoding(env, v, key))
@@ -434,7 +434,7 @@ fn probe_value(env: &CatalogEnv, k: &Key, value: &BoundExpr) -> Option<BoundExpr
         return Some(value.clone());
     }
     match k.rule {
-        KeyRule::Hash | KeyRule::MinMax => coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid))),
+        KeyRule::Hash | KeyRule::MinMax | KeyRule::MinMaxMulti | KeyRule::Bloom => coerce_value(env, value, TypeId::of(registry::base_type(env, k.ty.oid))),
         _ => None,
     }
 }

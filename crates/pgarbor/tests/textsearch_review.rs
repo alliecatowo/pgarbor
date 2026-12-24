@@ -107,7 +107,11 @@ fn deep_tsquery_trees_do_not_overflow_the_stack() {
     int(&mut s, "SELECT numnode(phraseto_tsquery('simple', repeat('a ',2048)))", 4095);
     int(&mut s, "SELECT length(querytree((repeat('a & ',2047)||'a')::tsquery))", 12285);
     int(&mut s, "SELECT numnode((repeat('(',1023)||'a'||repeat(')',1023))::tsquery)", 1);
-    int(&mut s, "SELECT numnode((repeat('!',1023)||'a')::tsquery)", 1024);
+    // A tree of 1023 negations. Written without parentheses, PostgreSQL 18.6 and 18.7 both refuse it: only
+    // 32 operators may wait in one pair of parentheses.
+    int(&mut s, "SELECT numnode((repeat('!(',1023)||'a'||repeat(')',1023))::tsquery)", 1024);
+    let error = s.simple_query("SELECT (repeat('!',1023)||'a')::tsquery").expect_err("too complex");
+    assert_eq!(error.sqlstate.code(), "54000");
     int(&mut s, "SELECT numnode(ts_rewrite((repeat('a & ',2047)||'a')::tsquery, 'b'::tsquery, 'c'::tsquery))", 4095);
     assert_eq!(
         rows(&mut s, "SELECT ts_headline('simple','a b',(repeat('a & ',2047)||'a')::tsquery)"),

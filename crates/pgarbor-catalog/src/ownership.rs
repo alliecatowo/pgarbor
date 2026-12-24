@@ -126,6 +126,8 @@ fn schema_of(snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<Oid> {
             ExtObject::Collation(c) => Some(c.namespace),
             ExtObject::TsConfig(c) => Some(c.namespace),
             ExtObject::TsDict(d) => Some(d.namespace),
+            ExtObject::TsParser(p) => Some(p.namespace),
+            ExtObject::TsTemplate(t) => Some(t.namespace),
             ExtObject::Statistic(s) => Some(s.namespace),
             _ => None,
         },
@@ -202,6 +204,7 @@ pub fn owner_of(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Oid> {
             None => builtin_or_missing_owner(oid, class_word(addr.class)),
         },
         ObjClass::AccessMethod if env.access_method_display_name(oid).is_some() => Ok(BOOTSTRAP_SUPERUSER),
+        ObjClass::TsParser | ObjClass::TsTemplate => Ok(BOOTSTRAP_SUPERUSER),
         other => builtin_or_missing_owner(oid, class_word(other)),
     }
 }
@@ -330,6 +333,8 @@ fn class_word(class: ObjClass) -> &'static str {
         ObjClass::Subscription => "subscription",
         ObjClass::Statistic => "statistics object",
         ObjClass::TsDictionary => "text search dictionary",
+        ObjClass::TsParser => "text search parser",
+        ObjClass::TsTemplate => "text search template",
         ObjClass::Transform => "transform",
         ObjClass::ParameterAcl => "parameter ACL",
         ObjClass::DefaultAcl => "default acl",

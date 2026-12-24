@@ -143,6 +143,25 @@ pub struct GroupingInfo {
     pub is_grouped: bool,
 }
 
+/// Which tables of a `SELECT` become sub-selects that compute their VIRTUAL columns (`virtual_wrap`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VirtualWrap {
+    pub allowed: bool,
+    /// The query has grouping sets.
+    pub all: bool,
+    /// A join can fill what is being bound now with NULLs.
+    pub nullable: bool,
+    /// Range table indexes to wrap.
+    pub marked: Vec<u32>,
+    /// Those of them whose whole row is read, which only the sub-select can give.
+    pub whole: Vec<u32>,
+    /// What is being bound is a source of `MERGE` that is a join.
+    pub in_merge_join: bool,
+    /// The tables of such a source that are not wrapped. `MERGE` can still find no row for them, and their whole row
+    /// is then built from the columns, as PostgreSQL expands it.
+    pub expanded_in_merge_join: Vec<u32>,
+}
+
 /// One query level under construction.
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
@@ -184,6 +203,7 @@ pub struct QueryScope {
     /// Expansions of VIRTUAL generated columns, with the stored column they stand for (result
     /// metadata `table_oid`/`column_attnum`, see `target::origin_of`).
     pub virtual_origins: Vec<(BoundExpr, crate::ir::ColumnOrigin)>,
+    pub virtual_wrap: VirtualWrap,
     /// Column origins of the CTE references in `range_table`, by 1-based range index.
     pub cte_origins: Vec<(u32, Vec<Option<crate::ir::ColumnOrigin>>)>,
 }
@@ -212,6 +232,7 @@ impl QueryScope {
             sublink_ctx: None,
             row_type: None,
             virtual_origins: Vec::new(),
+            virtual_wrap: VirtualWrap::default(),
             cte_origins: Vec::new(),
         }
     }
@@ -253,7 +274,15 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
     // generation expression (table expression scopes keep the stored slots: that is where the
     // expressions themselves are bound).
     if let Some(rel_oid) = expandable_relation(b, rt_index)? {
-        for (slot, mut expr) in virtual_generation_exprs(b, rel_oid, rt_index)? {
+        let mut generated = virtual_generation_exprs(b, rel_oid, rt_index)?;
+        let wrap = &mut b.scope_mut()?.virtual_wrap;
+        if !generated.is_empty() && wrap.allowed && (wrap.all || wrap.nullable) {
+            wrap.marked.push(rt_index);
+            generated.clear();
+        } else if !generated.is_empty() && wrap.in_merge_join {
+            wrap.expanded_in_merge_join.push(rt_index);
+        }
+        for (slot, mut expr) in generated {
             // A generation expression that is just another column would be indistinguishable from
             // that column, which reports its own attribute number to the client.
             if matches!(expr.kind, ExprKind::Column(_)) {
@@ -280,7 +309,7 @@ pub fn add_namespace_item(b: &mut Binder, rt_index: u32, rel_visible: bool, cols
                 .namespace
                 .iter()
                 .skip(scope.alias_floor)
-                .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
+                .any(|ns| ns.rel_visible && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
             }
@@ -538,11 +567,13 @@ fn range_nsitem(scope: &QueryScope, rt_index: u32, rel_visible: bool, cols_visib
     };
     let mut columns = Vec::with_capacity(entry.columns.len());
     for (i, col) in entry.columns.iter().enumerate() {
+        // A column added since the stored text was written has no name in it (no identifier is empty).
+        let newer = col.mark == crate::ir::ColumnMark::Newer;
         columns.push(NsColumn {
-            name: col.name.clone(),
+            name: if newer { String::new() } else { col.name.clone() },
             expr: BoundExpr::column(0, rt_index, attnum_of(i)?, col.ty),
             dropped: col.dropped,
-            hidden_from_star: false,
+            hidden_from_star: newer,
         });
     }
     Ok(NsItem {
@@ -823,7 +854,7 @@ fn qualified_column(
 pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
-fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+pub(super) fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
     // A view that was expanded still has rows of its own type.
     if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid)) {
         if view.rowtype != 0 && entry.columns.len() == view.columns.len() {
@@ -853,9 +884,19 @@ fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Optio
                 Some(rel) => Ok(TypeId::of(rel.rowtype)),
                 None => Err(PgError::internal(format!("binder: relation {oid} missing from catalog snapshot"))),
             },
-            None => Ok(TypeId::RECORD),
+            None => Ok(function_row_type(b, entry).unwrap_or(TypeId::RECORD)),
         },
     }
+}
+
+/// PG `makeWholeRowVar` of `RTE_FUNCTION`: a single function without ordinality that returns a named row
+/// type has rows of that type. The scan has a slot for each attribute, dropped ones included.
+fn function_row_type(b: &Binder, entry: &RangeEntry) -> Option<TypeId> {
+    let RangeKind::Function { funcs, with_ordinality: false } = &entry.table().kind else { return None };
+    let [only] = funcs.as_slice() else { return None };
+    let ty = only.expr.ty;
+    let fields = pgarbor_types::TypeEnv::composite_fields(b.env, ty.oid)?;
+    (fields.len() == only.columns.len()).then_some(ty)
 }
 
 /// `row`, or NULL when none of the range entries `present` has a row: the whole row of a relation filled with NULLs
@@ -883,14 +924,18 @@ fn null_unless_join_row(row: BoundExpr, present: &[u32]) -> BoundExpr {
 /// A null-extended row from an outer join must stay NULL even if a generated expression
 /// returns a constant. Real rows with only NULL fields still have a tableoid.
 fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
+    super::returning::null_unless_row(row_of_columns(item, ty), rt)
+}
+
+/// A row of the columns of an item, which is not NULL where the item has no row.
+fn row_of_columns(item: &NsItem, ty: TypeId) -> BoundExpr {
     use crate::ir::RowExpr;
 
     let args = item.columns.iter().map(|c| {
         if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
     }).collect();
     let names = item.columns.iter().map(|c| c.name.clone()).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
-    super::returning::null_unless_row(row, rt)
+    BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty)
 }
 
 /// Whole-row reference `t` (attnum 0 unless virtual columns require expansion) to a relation item visible by name.
@@ -902,6 +947,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let Some((level, ii)) = find_rel_item(b, schema, name, pos)? else {
         return Ok(None);
     };
+    let mut whole_of_wrapped = None;
     let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
@@ -912,7 +958,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
             let args = shown.iter().map(|c| c.expr.clone()).collect();
             let names = shown.iter().map(|c| c.name.clone()).collect();
-            let row = crate::ir::RowExpr { args, names, explicit_cast: false };
+            let row = crate::ir::RowExpr { args, names, explicit_cast: false, join_alias: Some(name.to_string()), version: None };
             let mut expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
             if let Some(join) = item.join_row.as_ref().filter(|j| j.nulled) {
                 expr = null_unless_join_row(expr, &join.present);
@@ -926,6 +972,8 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             Some(view) => TypeId::of(view.rowtype),
             None => whole_row_type(b, scope, entry, pos)?,
         };
+        // A table that is to be wrapped has the row of the sub-select, which computes its VIRTUAL columns.
+        whole_of_wrapped = scope.virtual_wrap.marked.contains(&rt).then_some(rt);
         let (expr, origin) = match &entry.table().kind {
             _ if item.view.is_some() => (virtual_whole_row(item, rt, ty), None),
             // A function in FROM that returns a base type: its whole row is that one value (PG
@@ -941,8 +989,12 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
                 let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
                 (BoundExpr::column(0, rt, 0, ty), None)
             }
+            _ if scope.virtual_wrap.expanded_in_merge_join.contains(&rt) => {
+                let origin = entry.table_oid().map(|table| crate::ir::ColumnOrigin { table, attnum: 0 });
+                (row_of_columns(item, ty), origin)
+            }
             _ => match entry.table_oid() {
-                Some(table) if scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {
+                Some(table) if whole_of_wrapped.is_none() && scope.virtual_origins.iter().any(|(_, origin)| origin.table == table) => {
                     (virtual_whole_row(item, rt, ty), Some(crate::ir::ColumnOrigin { table, attnum: 0 }))
                 }
                 _ => (BoundExpr::column(0, rt, 0, ty), None),
@@ -950,6 +1002,9 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
         };
         (whole_row_refs(item)?, item.alias.clone().unwrap_or_default(), expr, origin)
     };
+    if let (Some(rt), Some(scope)) = (whole_of_wrapped, b.scopes.get_mut(level)) {
+        scope.virtual_wrap.whole.push(rt);
+    }
     let found = Found { level, expr, refs, display: (alias, name.to_string()) };
     let resolved = finalize(b, found, pos)?;
     if let Some(origin) = origin {
@@ -1147,6 +1202,11 @@ fn fuzzy_search(b: &Binder, qualifier: Option<&str>, name: &str) -> FuzzyState {
     st
 }
 
+/// PG `errorMissingColumn` for an unqualified name, as an inference element of ON CONFLICT reports it.
+pub(super) fn missing_unqualified_column(b: &Binder, name: &str, pos: Option<u32>) -> PgError {
+    error_missing_column(b, None, name, pos)
+}
+
 /// PG `errorMissingColumn`: 42703 with the DETAIL/HINT PG would print.
 fn error_missing_column(b: &Binder, qualifier: Option<&str>, name: &str, pos: Option<u32>) -> PgError {
     let st = fuzzy_search(b, qualifier, name);
@@ -1203,10 +1263,11 @@ mod tests {
             alias: alias.to_string(),
             columns: cols
                 .iter()
-                .map(|(n, dropped)| RangeColumn { name: n.to_string(), ty: TypeId::INT4, dropped: *dropped })
+                .map(|(n, dropped)| RangeColumn { name: n.to_string(), ty: TypeId::INT4, dropped: *dropped, mark: Default::default() })
                 .collect(),
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }

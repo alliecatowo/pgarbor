@@ -62,10 +62,14 @@
 //! `VACUUM`/`DISCARD ALL`/`CREATE DATABASE` use `prevent_in_transaction_block`.
 //! Statements other than ROLLBACK / ROLLBACK TO / COMMIT / END / ABORT in `Failed` fail with 25P02 BEFORE
 //! they are bound (`check_statement_allowed`).
+use std::sync::Arc;
 use pgarbor_exec::{cursors, large_object};
 use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_core::{CommitOutcome, IsolationLevel, SubXactId, Txn, TxnKind, TxnOptions};
 use pgarbor_exec::after;
+use pgarbor_catalog::persist::keys;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_common::KvRead;
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_sql::ir::{BoundStatement, IsolationLevel as SqlIsolation, TransactionStmt, TxnModes};
 
@@ -241,8 +245,11 @@ impl Session {
             return Ok(());
         }
         let mut attempt = 0;
+        let queued = self.pending_notices.len();
         loop {
             attempt += 1;
+            // Only the last attempt's notices are reported.
+            self.pending_notices.truncate(queued);
             self.current_txn_mut()?.begin_statement()?;
             let env = self.refresh_env()?;
             let fired = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), |cx| after::fire_deferred(cx, true));
@@ -274,10 +281,13 @@ impl Session {
         action: fn(&mut pgarbor_exec::context::ExecContext) -> Result<()>,
     ) -> Result<()> {
         self.current_txn_mut()?.begin_statement()?;
-        let env = self.refresh_env()?;
-        if env.existing_temp_namespace().is_none() {
+        // Look the namespace up by itself first. A whole catalog built here would be thrown away: the commit
+        // that follows changes its key, and the next statement builds another.
+        let temp = keys::object_key(ObjKind::Namespace, self.temp_namespace_oid());
+        if self.current_txn_mut()?.kv("SELECT").get(&temp)?.is_none() {
             return Ok(());
         }
+        let env = self.refresh_env()?;
         let ((), side) = self.with_exec(tag, &env, Vec::new(), Vec::new(), action)?;
         self.pending_notices.extend(side.notices);
         Ok(())
@@ -308,25 +318,37 @@ impl Session {
 
     /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
     /// for this backend: at session end, and at session start for one a dead process left behind.
-    pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
+    /// Without `wait` nothing is waited for, and false says that they are still there.
+    pub(crate) fn remove_temp_objects(&mut self, wait: bool) -> Result<bool> {
         let snapshot = self.committed_catalog()?;
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
-            return Ok(());
+            return Ok(true);
         }
+        let action = match wait {
+            true => pgarbor_exec::temp::drop_temp_objects,
+            false => pgarbor_exec::temp::drop_temp_objects_if_free,
+        };
+        // What the session chose for its own transactions must not keep its objects alive.
+        self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
         let mut attempt = 0;
-        loop {
+        let queued = self.pending_notices.len();
+        let removed = loop {
             attempt += 1;
-            // What the session chose for its own transactions must not keep its objects alive.
-            self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
-            let removed = match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
-                Ok(()) => self.end_core_transaction(true, &[]).map(drop),
-                Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
-            };
-            match removed {
-                // Another session changed the catalog in the meantime.
+            self.pending_notices.truncate(queued);
+            match self.run_temp_action("DISCARD TEMP", action) {
+                // Another session changed the catalog in the meantime. The transaction keeps the
+                // lock it waited for, so no further change gets in front of the next attempt.
                 Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
-                other => return other,
+                other => break other,
             }
+        };
+        let removed = match removed {
+            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+            Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+        };
+        match removed {
+            Err(e) if !wait && e.sqlstate == SqlState::LOCK_NOT_AVAILABLE => Ok(false),
+            other => other.map(|()| true),
         }
     }
 
@@ -498,9 +520,8 @@ impl Session {
         }
     }
 
-    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). `max_prepared_transactions`
-    /// is 0, PostgreSQL's default, and cannot be changed: a transaction is never prepared. The statement
-    /// ends it all the same, after the checks that come first at the end of any transaction.
+    /// `PREPARE TRANSACTION` (PG `PrepareTransactionBlock`, `PrepareTransaction`). Outside a block, or in a
+    /// failed one, it rolls back. A transaction that cannot be prepared is rolled back too.
     fn prepare_transaction(&mut self, gid: &str) -> Result<StatementResult> {
         if matches!(self.block, BlockState::Started | BlockState::ImplicitBlock) {
             self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
@@ -509,29 +530,38 @@ impl Session {
             self.end_transaction(false)?;
             return Ok(command("ROLLBACK"));
         }
-        let refused = self.check_preparable(gid);
-        self.end_transaction(false)?;
-        Err(refused)
+        if let Err(refused) = self.check_preparable(gid) {
+            self.end_transaction(false)?;
+            return Err(refused);
+        }
+        let max = self.db.inner.opts.max_prepared_transactions;
+        let owner = self.user_oid;
+        let txn = self.txn.take().ok_or_else(no_txn_err)?;
+        let wrote = txn.has_written();
+        self.block = BlockState::Idle;
+        self.deferred = Default::default();
+        let stored = txn.prepare_two_phase(gid, owner, max);
+        // For the session it ends like a commit: its settings stay.
+        let cleanup = self.finish_transaction(stored.is_ok(), wrote);
+        // The catalog this session has in mind is the prepared one, which is not committed.
+        self.env = None;
+        stored?;
+        cleanup?;
+        Ok(command("PREPARE TRANSACTION"))
     }
 
-    /// Why the open transaction cannot be prepared, in the order PG `PrepareTransaction` finds out.
-    fn check_preparable(&mut self, gid: &str) -> PgError {
+    /// Whether the open transaction can be prepared, checked in the order of PG `PrepareTransaction`.
+    fn check_preparable(&mut self, gid: &str) -> Result<()> {
         let refuse = |why: &str| {
-            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}"))
+            Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot PREPARE a transaction that has {why}")))
         };
-        if let Err(e) = self.run_deferred() {
-            return e;
-        }
+        self.run_deferred()?;
         if cursors::has_new_holdable(self.session_key()) {
             return refuse("created a cursor WITH HOLD");
         }
-        if let Err(e) = self.run_on_commit() {
-            return e;
-        }
-        match self.used_temp_relations() {
-            Ok(true) => return refuse("operated on temporary objects"),
-            Ok(false) => {}
-            Err(e) => return e,
+        self.run_on_commit()?;
+        if self.used_temp_relations()? {
+            return refuse("operated on temporary objects");
         }
         if self.txn.as_ref().is_some_and(Txn::has_exported_snapshots) {
             return refuse("exported snapshots");
@@ -539,10 +569,16 @@ impl Session {
         // PG `GIDSIZE`, with the terminating zero.
         if gid.len() >= 200 {
             let message = format!("transaction identifier \"{gid}\" is too long");
-            return PgError::new(SqlState::INVALID_PARAMETER_VALUE, message);
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message));
         }
-        PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
-            .with_hint("Set \"max_prepared_transactions\" to a nonzero value.")
+        if self.db.inner.opts.max_prepared_transactions == 0 {
+            return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, "prepared transactions are disabled")
+                .with_hint("Set \"max_prepared_transactions\" to a nonzero value."));
+        }
+        if self.listen.borrow().blocks_prepare() {
+            return refuse("executed LISTEN, UNLISTEN, or NOTIFY");
+        }
+        Ok(())
     }
 
     /// Whether the open transaction created a temporary relation or holds a lock on one (PG
@@ -558,14 +594,37 @@ impl Session {
         let locked = |oid| locks.iter().any(|l| l.session == session && l.granted && l.tag.relation == Some(oid));
         let created = |oid| env.committed().is_some_and(|c| c.relation(oid).is_none());
         let used = env.snapshot().user_relations().any(|r| r.namespace == temp && (created(r.oid) || locked(r.oid)));
-        Ok(used)
+        // PG marks the transaction when it creates or drops any object in the temporary namespace
+        // (functions, types, sequences, views, ...), not only relations.
+        let changed = env.committed().is_some_and(|c| (c.namespace(temp).is_none() && env.snapshot().namespace(temp).is_some()) || temp_objects(c.data(), temp) != temp_objects(env.snapshot().data(), temp));
+        Ok(used || changed)
     }
 
     /// `COMMIT PREPARED` / `ROLLBACK PREPARED`: no transaction is ever prepared.
-    fn finish_prepared(&mut self, what: &str, gid: &str) -> Result<StatementResult> {
+    fn finish_prepared(&mut self, what: &'static str, gid: &str) -> Result<StatementResult> {
         self.prevent_in_transaction_block(what)?;
-        let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
-        Err(PgError::new(SqlState::UNDEFINED_OBJECT, message))
+        let engine = Arc::clone(self.db.engine());
+        let Some(prepared) = engine.prepared_transaction(gid) else {
+            let message = format!("prepared transaction with identifier \"{gid}\" does not exist");
+            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, message));
+        };
+        if prepared.owner != self.user_oid && self.guc.show("is_superuser")? != "on" {
+            return Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, "permission denied to finish prepared transaction")
+                .with_hint("Must be superuser or the user that prepared the transaction."));
+        }
+        let elsewhere = |what: &str| {
+            PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("prepared transaction belongs to another {what}"))
+                .with_hint(format!("Connect to the {what} where the transaction was prepared to finish it."))
+        };
+        if prepared.branch != self.handle.shared().branch {
+            return Err(elsewhere("branch"));
+        }
+        if prepared.database != self.database_oid {
+            return Err(elsewhere("database"));
+        }
+        let commit = what == "COMMIT PREPARED";
+        engine.finish_prepared(gid, commit)?;
+        Ok(command(what))
     }
 
     /// `ROLLBACK [AND CHAIN]` / `ABORT` (module docs).
@@ -816,11 +875,26 @@ impl Session {
     }
 }
 
+/// The ids of the relations, sequences, types and functions in namespace `ns`, for comparing the
+/// catalog of a transaction with the committed one (PG `XACT_FLAGS_ACCESSEDTEMPNAMESPACE`).
+fn temp_objects(data: &pgarbor_catalog::CatalogData, ns: pgarbor_common::Oid) -> std::collections::BTreeSet<(u8, pgarbor_common::Oid)> {
+    let relations = data.relations.values().filter(|r| r.namespace == ns).map(|r| (0, r.oid));
+    let sequences = data.sequences.values().filter(|s| s.namespace == ns).map(|s| (1, s.oid));
+    let types = data.types.values().filter(|t| t.namespace == ns).map(|t| (2, t.oid));
+    let functions = data.functions.values().filter(|f| f.namespace == ns).map(|f| (3, f.oid));
+    let operators = data.ext.values().filter_map(|e| match e {
+        pgarbor_catalog::model::ext::ExtObject::Operator(o) if o.namespace == ns => Some((4, o.oid)),
+        _ => None,
+    });
+    relations.chain(sequences).chain(types).chain(functions).chain(operators).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::database::Database;
     use crate::types::{SessionOptions, TxnStatus};
+    use pgarbor_catalog::CatalogSnapshot;
     use pgarbor_sql::ir::BoundStatement;
 
     #[test]
@@ -840,6 +914,52 @@ mod tests {
         assert!(allowed_in_failed_block(&rb));
         assert!(allowed_in_failed_block(&rb_to));
         assert!(!allowed_in_failed_block(&sp));
+    }
+
+    /// A statement that changes the catalog builds it once, so that creating a table among thousands
+    /// does not read them all twice. A temporary table's `ON COMMIT` action still runs.
+    #[test]
+    fn a_committed_change_builds_the_catalog_once() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE warmup (id int PRIMARY KEY)")?;
+        s.simple_query("SELECT 1 FROM warmup")?;
+        let before = CatalogSnapshot::loads_on_this_thread();
+        for i in 0..10 {
+            s.simple_query(&format!("CREATE TABLE t{i} (id int PRIMARY KEY, a text)"))?;
+        }
+        s.simple_query("SELECT 1 FROM t9")?;
+        let loads = CatalogSnapshot::loads_on_this_thread() - before;
+        assert!(loads <= 11, "10 tables built the catalog {loads} times");
+
+        s.simple_query("CREATE TEMP TABLE kept (a int) ON COMMIT DELETE ROWS")?;
+        s.simple_query("INSERT INTO kept VALUES (1)")?;
+        let count = s.simple_query("SELECT count(*) FROM kept")?;
+        assert_eq!(format!("{:?}", count[0].result.rows()), "[[Int8(0)]]");
+        Ok(())
+    }
+
+    /// pg_dump locks every table it dumps. A lock that finds the catalog unchanged does not read it again,
+    /// and one that follows a change does.
+    #[test]
+    fn locking_a_table_does_not_read_an_unchanged_catalog() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE parent (a int); CREATE TABLE child () INHERITS (parent)")?;
+        s.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
+        s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        let before = CatalogSnapshot::loads_on_this_thread();
+        for _ in 0..10 {
+            s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        }
+        assert_eq!(CatalogSnapshot::loads_on_this_thread(), before);
+
+        let mut other = db.session("main", SessionOptions::default())?;
+        other.simple_query("CREATE TABLE later () INHERITS (parent)")?;
+        s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        let held = s.simple_query("SELECT count(*) FROM pg_locks WHERE mode = 'AccessShareLock' AND relation = 'later'::regclass")?;
+        assert_eq!(format!("{:?}", held[0].result.rows()), "[[Int8(1)]]");
+        Ok(())
     }
 
     #[test]

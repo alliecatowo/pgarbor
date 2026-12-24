@@ -75,3 +75,19 @@ fn explain_analyze_creates_the_table_and_starts_nothing() {
     assert!(plan.contains("Seq Scan on src (never executed)"), "{plan}");
     assert!(rows(&mut s, "SELECT a FROM t").is_empty());
 }
+
+#[test]
+fn ctas_checks_the_schema_after_the_name_and_the_query_analysis() {
+    // PG `ExecCreateTableAs` and the query come first: analysis errors and a name that is taken are reported
+    // before the CREATE check on the schema (42501, no position), and that check comes before the rows run.
+    let db = Database::in_memory().unwrap();
+    let mut owner = session(&db, "postgres");
+    execute(&mut owner, "CREATE SCHEMA sx");
+    execute(&mut owner, "CREATE TABLE sx.taken(a int)");
+    execute(&mut owner, "CREATE ROLE ctas_low LOGIN");
+    let mut low = session(&db, "ctas_low");
+    assert_eq!(code(&mut low, "CREATE TABLE sx.n AS SELECT * FROM missing_rel"), "42P01");
+    assert_eq!(code(&mut low, "CREATE TABLE sx.taken AS SELECT 1/0"), "42P07");
+    assert_eq!(code(&mut low, "CREATE TABLE sx.n AS SELECT 1/0"), "22012");
+    assert_eq!(code(&mut low, "CREATE TABLE sx.n AS SELECT 1"), "42501");
+}

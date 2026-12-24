@@ -28,6 +28,8 @@ pub mod proc_support;
 pub mod rel_acl;
 pub mod ext_rows;
 pub mod system_indexes;
+pub mod system_statistics;
+pub mod system_stats;
 pub mod system_toasts;
 pub mod system_rels;
 
@@ -388,6 +390,13 @@ pub fn builtin_description(classoid: Oid, objoid: Oid) -> Option<&'static str> {
     [BUILTIN_DESCRIPTIONS, OBJECT_DESCRIPTIONS].into_iter().find_map(|table| {
         table.binary_search_by(|(c, o, _)| (*c, *o).cmp(&(classoid, objoid))).ok().map(|i| table[i].2)
     })
+}
+
+/// Builtin description of `objoid` in any catalog (the first table row with that object oid).
+pub fn builtin_description_of_object(objoid: Oid) -> Option<&'static str> {
+    [BUILTIN_DESCRIPTIONS, OBJECT_DESCRIPTIONS]
+        .into_iter()
+        .find_map(|table| table.iter().find(|(_, o, _)| *o == objoid).map(|(_, _, d)| *d))
 }
 
 #[cfg(test)]

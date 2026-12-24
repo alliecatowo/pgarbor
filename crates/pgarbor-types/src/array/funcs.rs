@@ -298,8 +298,20 @@ fn random_index(ctx: &FuncCtx, span: usize) -> usize {
 // Comparison: array_eq / array_cmp
 // ---------------------------------------------------------------------------------------------
 
+/// The type the elements of two compared arrays are compared as. Anonymous records name their field types
+/// in the typmod of the argument arrays.
+fn compared_element(ctx: &FuncCtx, elem: pgarbor_common::Oid) -> TypeId {
+    let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
+    if elem == oids::RECORD && ctx.arg_types.iter().all(|t| t.typmod == shape) {
+        TypeId::new(elem, shape)
+    } else {
+        TypeId::of(elem)
+    }
+}
+
 /// PG `array_eq`: same dims and lower bounds, then element-wise equality.
-fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
+fn array_eq_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<bool> {
+    let env = ctx.env;
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
@@ -307,7 +319,7 @@ fn array_eq_impl(env: &dyn TypeEnv, x: &Array, y: &Array) -> Result<bool> {
     if x.dims != y.dims {
         return Ok(false);
     }
-    let elem = TypeId::of(x.elem);
+    let elem = compared_element(ctx, x.elem);
     for (a, b) in x.items.iter().zip(y.items.iter()) {
         if !elem_eq_nulls_equal(env, elem, a, b)? {
             return Ok(false);
@@ -322,14 +334,7 @@ fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
     if x.elem != y.elem {
         return Err(different_elem_types());
     }
-    // Anonymous records name their field types in the typmod of the argument arrays.
-    let mut elem = TypeId::of(x.elem);
-    if x.elem == oids::RECORD {
-        let shape = ctx.arg_types.first().map_or(-1, |t| t.typmod);
-        if ctx.arg_types.iter().all(|t| t.typmod == shape) {
-            elem = TypeId::new(x.elem, shape);
-        }
-    }
+    let elem = compared_element(ctx, x.elem);
     if !compare::is_orderable(env, elem)? || !compare::has_equality(env, x.elem) {
         return Err(PgError::new(
             SqlState::UNDEFINED_FUNCTION,
@@ -365,13 +370,13 @@ fn array_cmp_impl(ctx: &FuncCtx, x: &Array, y: &Array) -> Result<Ordering> {
 fn array_eq_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(array_eq_impl(ctx.env, x, y)?))
+    Ok(Datum::Bool(array_eq_impl(ctx, x, y)?))
 }
 
 fn array_ne_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let x = array_arg(arg(args, 0)?)?;
     let y = array_arg(arg(args, 1)?)?;
-    Ok(Datum::Bool(!array_eq_impl(ctx.env, x, y)?))
+    Ok(Datum::Bool(!array_eq_impl(ctx, x, y)?))
 }
 
 fn array_lt_fn(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
@@ -632,8 +637,8 @@ fn hash32(env: &dyn TypeEnv, kind: HashKind, d: &Datum) -> Result<u32> {
         (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32(*v),
         (HashKind::Float4, Datum::Float4(f)) => hash_float(*f as f64),
         (HashKind::Float8, Datum::Float8(f)) => hash_float(*f),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::encoding::server_bytes(env.database_text().encoding, s)),
-        (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::encoding::server_bytes(env.database_text().encoding, s.trim_end_matches(' '))),
+        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::collate::hash_input(env, s)?),
+        (HashKind::Bpchar, Datum::Text(s)) => compare::pg_hash_bytes(&crate::text::collate::hash_input(env, s.trim_end_matches(' '))?),
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes(b),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes(u),
         (HashKind::Numeric, Datum::Numeric(n)) => Ok(numeric::funcs::hash_value(n, None)? as u32),
@@ -661,9 +666,9 @@ fn hash64(env: &dyn TypeEnv, kind: HashKind, d: &Datum, seed: u64) -> Result<u64
         (HashKind::Oid, Datum::Oid(v)) => compare::pg_hash_uint32_extended(*v, seed),
         (HashKind::Float4, Datum::Float4(f)) => hash_float_extended(*f as f64, seed),
         (HashKind::Float8, Datum::Float8(f)) => hash_float_extended(*f, seed),
-        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes_extended(&crate::text::encoding::server_bytes(env.database_text().encoding, s), seed),
+        (HashKind::Text, Datum::Text(s)) => compare::pg_hash_bytes_extended(&crate::text::collate::hash_input(env, s)?, seed),
         (HashKind::Bpchar, Datum::Text(s)) => {
-            compare::pg_hash_bytes_extended(&crate::text::encoding::server_bytes(env.database_text().encoding, s.trim_end_matches(' ')), seed)
+            compare::pg_hash_bytes_extended(&crate::text::collate::hash_input(env, s.trim_end_matches(' '))?, seed)
         }
         (HashKind::Bytea, Datum::Bytea(b)) => compare::pg_hash_bytes_extended(b, seed),
         (HashKind::Uuid, Datum::Uuid(u)) => compare::pg_hash_bytes_extended(u, seed),
@@ -1201,17 +1206,19 @@ fn array_to_text_internal(ctx: &FuncCtx, a: &Array, sep: &str, null_str: Option<
         if item.is_null() {
             if let Some(ns) = null_str {
                 if printed {
-                    crate::text::format::push_checked(&mut out, sep)?;
+                    crate::text::format::push_formatted(&mut out, sep, ns)?;
+                } else {
+                    crate::text::format::push_checked(&mut out, ns)?;
                 }
-                crate::text::format::push_checked(&mut out, ns)?;
                 printed = true;
             }
         } else {
             let s = io::output(&io_ctx, ty, item)?;
             if printed {
-                crate::text::format::push_checked(&mut out, sep)?;
+                crate::text::format::push_formatted(&mut out, sep, &s)?;
+            } else {
+                crate::text::format::push_checked(&mut out, &s)?;
             }
-            crate::text::format::push_checked(&mut out, &s)?;
             printed = true;
         }
     }
@@ -1335,7 +1342,7 @@ fn pg_expandarray_fn(args: &[Datum], _ctx: &FuncCtx) -> Result<SetIter> {
         // `($1)[s]` with one subscript on a multi-dimensional array is NULL (fewer subscripts than dims).
         let x = if nd == 1 { a.items.get(k).cloned().unwrap_or(Datum::Null) } else { Datum::Null };
         let s = lb as i64 + k as i64;
-        out.push(Datum::Record(vec![x, Datum::Int4(s as i32)]));
+        out.push(Datum::record(vec![x, Datum::Int4(s as i32)]));
     }
     Ok(rows(out))
 }

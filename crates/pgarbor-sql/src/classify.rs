@@ -67,6 +67,7 @@ pub enum StmtFamily {
     Delete,
     /// DISCARD
     Discard,
+    Load,
     /// DROP of every object kind, incl. DropFunction/DropDomain/DropProcedure
     Drop,
     /// EXECUTE
@@ -174,7 +175,7 @@ pub fn classify(stmt: &Statement) -> StmtClass {
         Statement::Vacuum { .. } => StmtClass::Handled(StmtFamily::Maintenance),
         Statement::Reset { .. } => StmtClass::Handled(StmtFamily::Set),
         // PostgreSQL syntax PGArbor does not implement (0A000)
-        Statement::Load { .. } => StmtClass::Unsupported("LOAD"),
+        Statement::Load { .. } => StmtClass::Handled(StmtFamily::Load),
         Statement::Close { .. } => StmtClass::Unsupported("CLOSE (cursors)"),
         Statement::CreateServer { .. } => StmtClass::Unsupported("CREATE SERVER"),
         Statement::CreatePolicy { .. } => StmtClass::Handled(StmtFamily::Policy),

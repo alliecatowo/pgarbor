@@ -56,10 +56,12 @@
 //! ## Helpers
 //! [`relation_range_entry`] builds the `RangeEntry` for a catalog relation (also used by DML
 //! targets and `INSERT ... ON CONFLICT excluded`). [`apply_column_aliases`] applies alias lists.
-use pgarbor_catalog::model::RelKind;
+use pgarbor_catalog::model::{RelKind, RelShape};
+use pgarbor_catalog::snapshot::UserTypeRef;
 use pgarbor_catalog::{CatalogEnv, Relation};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::builtin_proc;
+use pgarbor_types::context::CompositeField;
 use pgarbor_types::{oids, TypeEnv, TypeId};
 use sqlparser::ast::{
     DataType, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident, ObjectName,
@@ -67,9 +69,9 @@ use sqlparser::ast::{
 };
 
 use super::context::{Binder, ExprCtx};
-use super::{coerce, cte, expr, expr_func, join, scope, select, types, values};
+use super::{coerce, cte, expr, expr_func, join, scope, select, types, values, virtual_wrap};
 use crate::diag;
-use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample};
+use crate::ir::{AccessNeeded, BoundExpr, ExprKind, FromItem, OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeFunction, RangeKind, SampleMethod, TableSample, ColumnMark};
 use crate::names::QualName;
 use crate::parser;
 
@@ -109,9 +111,15 @@ const JOIN_FRAME: u32 = 336;
 fn bind_joined(b: &mut Binder, twj: &TableWithJoins, lateral_ok: bool) -> Result<FromItem> {
     let frames = u32::try_from(twj.joins.len()).unwrap_or(u32::MAX).saturating_mul(JOIN_FRAME);
     b.enter(frames)?;
+    let nullable = virtual_wrap::nullable_factors(twj);
+    let outer = b.scope()?.virtual_wrap.nullable;
+    let mut factors = nullable.iter().map(|n| *n || outer);
+    b.scope_mut()?.virtual_wrap.nullable = factors.next().unwrap_or(outer);
     let mut item = bind_table_factor(b, &twj.relation, lateral_ok)?;
     for j in &twj.joins {
+        b.scope_mut()?.virtual_wrap.nullable = factors.next().unwrap_or(outer);
         item = join::bind_join(b, item, j)?;
+        b.scope_mut()?.virtual_wrap.nullable = outer;
         b.leave(JOIN_FRAME);
     }
     Ok(item)
@@ -164,7 +172,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 None => {
                     // Reserved SQL value functions are function calls even without parentheses.
                     if is_sql_value_function(name) {
-                        return bind_function_factor(b, name, Vec::new(), *with_ordinality, alias.as_ref());
+                        // The bare keyword is an expression written as an item (`parser_from_expr`).
+                        let [ObjectNamePart::Identifier(keyword)] = name.0.as_slice() else {
+                            return Err(PgError::internal("binder: value function without a name"));
+                        };
+                        let marker = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(crate::parser_from_expr::FROM_EXPR_MARKER))]);
+                        let value = FunctionArg::Unnamed(FunctionArgExpr::Expr(value_function_expr(name, keyword)));
+                        return bind_function_factor(b, &marker, vec![value], *with_ordinality, alias.as_ref());
                     }
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));
@@ -222,6 +236,12 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             result
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
+            // PG's grammar: parentheses hold a joined table, and an aliased one is no longer that.
+            if table_with_joins.joins.is_empty()
+                && matches!(table_with_joins.relation, TableFactor::NestedJoin { alias: Some(_), .. })
+            {
+                return Err(diag::syntax_error_near(")", None));
+            }
             let base = b.scope()?.namespace.len();
             let outer = b.scope()?.alias_floor;
             if alias.is_some() {
@@ -229,9 +249,12 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let item = bind_joined(b, table_with_joins, lateral_ok);
             b.scope_mut()?.alias_floor = outer;
-            let item = item?;
+            let mut item = item?;
             if let Some(alias) = alias {
-                join::apply_join_alias(b, base, alias, &item)?;
+                let named = join::apply_join_alias(b, base, alias, &item)?;
+                if let FromItem::Join(j) = &mut item {
+                    j.alias = Some(named);
+                }
             }
             Ok(item)
         }
@@ -260,10 +283,16 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
         .namespace(rel.namespace)
         .map(|n| n.name.clone())
         .ok_or_else(|| PgError::internal(format!("namespace of relation \"{}\" not found", rel.name)))?;
+    let shape = b.env.stored_shape(rel.oid);
     let columns = rel
         .columns
         .iter()
-        .map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: c.dropped })
+        .map(|c| RangeColumn {
+            name: c.name.clone(),
+            ty: c.type_id.clone(),
+            dropped: c.dropped,
+            mark: column_mark(shape.as_ref(), c.attnum, c.dropped),
+        })
         .collect();
     Ok(RangeEntry {
         kind: RangeKind::Relation {
@@ -279,8 +308,37 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded { check_as: b.check_as, ..select_access() },
     })
+}
+
+/// The columns a function returning the composite type `rowtype` gives.
+fn composite_columns(b: &Binder, rowtype: Oid, fields: &[CompositeField]) -> Vec<RangeColumn> {
+    let shape = match b.env.snapshot().user_type(rowtype) {
+        Some(UserTypeRef::RowType(relid)) => b.env.stored_shape(relid),
+        _ => None,
+    };
+    // A table's recorded width follows its new columns, what a function gave does not.
+    let shape = shape.map(|s| RelShape { natts: s.function_natts.unwrap_or(s.natts), ..s });
+    (1i16..)
+        .zip(fields)
+        .map(|(attnum, f)| RangeColumn {
+            name: f.name.clone(),
+            ty: f.type_id,
+            dropped: f.dropped,
+            mark: column_mark(shape.as_ref(), attnum, f.dropped),
+        })
+        .collect()
+}
+
+/// What column `attnum` of a relation with the recorded columns `shape` is to the stored text.
+fn column_mark(shape: Option<&RelShape>, attnum: i16, dropped: bool) -> ColumnMark {
+    match shape {
+        Some(s) if attnum > s.natts => ColumnMark::Newer,
+        Some(s) if dropped && !s.dropped.contains(&attnum) => ColumnMark::DroppedSince,
+        _ => ColumnMark::Plain,
+    }
 }
 
 /// Apply a `TableAlias` (name + column list) to `entry`: renames the first N visible columns;
@@ -294,15 +352,24 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
     if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
         return Err(diag::syntax_error_near(&dt.to_string(), None));
     }
-    let available = entry.columns.iter().filter(|c| !c.dropped).count();
+    let takes_alias = |c: &RangeColumn| match c.mark {
+        ColumnMark::DroppedSince => true,
+        ColumnMark::Newer => false,
+        _ => !c.dropped,
+    };
+    let available = entry.columns.iter().filter(|c| takes_alias(c)).count();
     if alias.columns.len() > available {
         return Err(diag::too_many_column_aliases(&entry.alias, available, alias.columns.len(), None));
     }
     let names: Vec<String> = alias.columns.iter().map(|c| b.ident(&c.name)).collect();
     let mut names = names.into_iter();
-    for col in entry.columns.iter_mut().filter(|c| !c.dropped) {
+    for col in entry.columns.iter_mut().filter(|c| takes_alias(c)) {
         match names.next() {
-            Some(n) => col.name = n,
+            Some(n) if col.dropped => drop(n),
+            Some(n) => {
+                col.name = n;
+                col.mark = ColumnMark::Aliased;
+            }
             None => break,
         }
     }
@@ -329,7 +396,7 @@ fn select_access() -> AccessNeeded {
 
 /// Output columns of a bound query or VALUES list as range columns (none dropped).
 fn range_columns(out: &[OutputColumn]) -> Vec<RangeColumn> {
-    out.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false }).collect()
+    out.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect()
 }
 
 /// A query with no WITH / ORDER BY / LIMIT / FETCH / locking clause (plain `VALUES` body).
@@ -389,11 +456,13 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                     levels_up: cr.levels_up,
                     recursive_self: cr.recursive_self,
                     collations: cr.collations,
+                    frame: cr.frame,
                 },
                 alias: alias_name.clone().unwrap_or_else(|| qn.name.clone()),
                 columns: range_columns(&cr.columns),
                 lateral: false,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded::default(),
             };
             if let Some(a) = alias {
@@ -439,9 +508,9 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 .map(|n| n.name.clone())
                 .ok_or_else(|| PgError::internal(format!("namespace of sequence \"{}\" not found", seq.name)))?;
             let columns = vec![
-                RangeColumn { name: "last_value".to_string(), ty: TypeId::of(oids::INT8), dropped: false },
-                RangeColumn { name: "log_cnt".to_string(), ty: TypeId::of(oids::INT8), dropped: false },
-                RangeColumn { name: "is_called".to_string(), ty: TypeId::of(oids::BOOL), dropped: false },
+                RangeColumn { name: "last_value".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() },
+                RangeColumn { name: "log_cnt".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() },
+                RangeColumn { name: "is_called".to_string(), ty: TypeId::of(oids::BOOL), dropped: false, mark: Default::default() },
             ];
             let mut entry = RangeEntry {
                 kind: RangeKind::Relation {
@@ -457,6 +526,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {
@@ -507,6 +577,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         b.inherited.push(rel.oid);
     }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
+    entry.written_alias = alias.is_some();
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }
@@ -526,13 +597,19 @@ fn expand_view(
     pos: Option<u32>,
 ) -> Result<FromItem> {
     let bound = bind_view_query(b, rel, pos)?;
-    let columns = range_columns(&bound.output);
+    let mut columns = range_columns(&bound.output);
+    if let Some(shape) = b.env.stored_shape(rel.oid) {
+        for (attnum, column) in (1i16..).zip(columns.iter_mut()) {
+            column.mark = column_mark(Some(&shape), attnum, false);
+        }
+    }
     let mut entry = RangeEntry {
         kind: RangeKind::Subquery { query: Box::new(bound) },
         alias: alias_name.unwrap_or_else(|| rel.name.clone()),
         columns,
         lateral: false,
         visible: true,
+        written_alias: alias.is_some(),
         access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
@@ -620,6 +697,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
                 columns,
                 lateral,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded::default(),
             };
             if let Some(a) = alias {
@@ -644,6 +722,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
         columns,
         lateral,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -658,6 +737,8 @@ fn register_derived(b: &mut Binder, entry: RangeEntry, named: bool) -> Result<Fr
     if named {
         return register_entry(b, entry);
     }
+    // Nor can a locking clause name it, whatever name it is printed under.
+    let entry = RangeEntry { visible: false, ..entry };
     let rt = scope::add_range_entry(b, entry)?;
     scope::add_namespace_for_range(b, rt, false, true)?;
     if let Some(ns) = b.scope_mut()?.namespace.last_mut() {
@@ -678,8 +759,26 @@ fn is_sql_value_function(name: &ObjectName) -> bool {
         && matches!(
             id.value.to_ascii_lowercase().as_str(),
             "current_catalog" | "current_date" | "current_role" | "current_schema" | "current_time"
-                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "user"
+                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "system_user"
+                | "user"
         )
+}
+
+/// A value keyword as the expression parser reads it: most are calls without arguments.
+fn value_function_expr(name: &ObjectName, keyword: &Ident) -> Expr {
+    if ["current_role", "current_schema", "system_user"].iter().any(|k| keyword.value.eq_ignore_ascii_case(k)) {
+        return Expr::Identifier(keyword.clone());
+    }
+    Expr::Function(Function {
+        name: name.clone(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::None,
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    })
 }
 
 /// A function call in FROM: `ROWS FROM (..)`, multi-array `unnest`, or a single function.
@@ -760,8 +859,32 @@ fn bind_function_factor(
     let is_record = ret.oid == oids::RECORD;
     let rowtype = pgarbor_types::registry::base_type(b.env, ret.oid);
     let composite = !is_record && b.env.type_info(rowtype).map_or(false, |t| t.is_composite());
+    // PG `get_expr_result_type`: a pseudo-type result (not void, cstring, record or composite) gives the
+    // call no row description, so the function cannot be called in FROM (PG `get_type_func_class` treats
+    // void and cstring as scalars). Pseudo-typed arrays such as `_record` are ordinary arrays.
+    let pseudo_result = !is_record && !composite && outs.is_empty() && ret.oid != oids::VOID && ret.oid != oids::CSTRING
+        && b.env.type_info(ret.oid).is_some_and(|t| t.typtype == b'p' && t.elem == 0);
     // Errors about a column definition list that must not be there point at its first column.
     let defs_pos = alias.and_then(|a| a.columns.first()).and_then(|c| b.pos_span(c.name.span));
+    if pseudo_result {
+        // PG checks the column definition list first: for any result that is not a record or a composite
+        // type, a list is refused as only allowed for "record" (parse_relation.c, the coldeflist switch).
+        if any_typed {
+            return Err(only_record_error(defs_pos));
+        }
+        let fname = func_oid
+            .and_then(|f| match b.env.snapshot().function(f) {
+                Some(func) => Some(func.name.clone()),
+                None => pgarbor_types::catalog_data::builtin_proc(f).map(|p| p.name.to_string()),
+            })
+            .unwrap_or_default();
+        let mut e = PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("function \"{fname}\" in FROM has unsupported return type {}", pgarbor_types::names::display_name(b.env, ret.oid)),
+        );
+        e.position = pos;
+        return Err(e);
+    }
 
     let mut names_from_defs = false;
     let mut fn_columns: Vec<RangeColumn> = if let Some(columns) = branch_columns {
@@ -774,7 +897,7 @@ fn bind_function_factor(
             return Err(unwanted_defs_error(is_record, composite, defs_pos));
         }
         outs.iter()
-            .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
+            .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false, mark: Default::default() })
             .collect()
     } else if is_record {
         let defs = match alias {
@@ -789,8 +912,16 @@ fn bind_function_factor(
                 None => return Err(required_record_error(pos)),
             };
             let col_name = b.ident(&d.name);
-            let ty = types::resolve_data_type(b, dt, None)?.id;
-            cols.push(RangeColumn { name: col_name, ty, dropped: false });
+            let ty = types::resolve_data_type(b, dt, types::custom_type_pos(b, dt))?.id;
+            // PG `addRangeTableEntryForFunction` -> `CheckAttributeNamesTypes(CHKATYPE_ANYRECORD)`: a column
+            // of a pseudo-type is refused (no position), except `record` and `record[]`, whose values
+            // carry their own structure at run time.
+            let anon_record = matches!(ty.oid, pgarbor_types::oids::RECORD | pgarbor_types::oids::RECORD_ARRAY);
+            if !anon_record && pgarbor_types::registry::type_info(b.env, ty.oid)?.is_pseudo() {
+                let shown = b.type_name(ty);
+                return Err(pgarbor_catalog::errors::column_has_pseudo_type(&col_name, &shown));
+            }
+            cols.push(RangeColumn { name: col_name, ty, dropped: false, mark: Default::default() });
         }
         describe_json_record(b, &item_name, &mut call, &cols)?;
         cols
@@ -802,10 +933,7 @@ fn bind_function_factor(
             .env
             .composite_fields(rowtype)
             .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {rowtype}")))?;
-        fields
-            .iter()
-            .map(|f| RangeColumn { name: f.name.clone(), ty: f.type_id.clone(), dropped: f.dropped })
-            .collect()
+        composite_columns(b, rowtype, &fields)
     } else {
         if any_typed {
             return Err(unwanted_defs_error(is_record, composite, defs_pos));
@@ -815,12 +943,12 @@ fn bind_function_factor(
         let col_name = single_out_name(b, func_oid)
             .or_else(|| table_alias.clone())
             .unwrap_or_else(|| item_name.clone());
-        vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
+        vec![RangeColumn { name: col_name, ty: ret, dropped: false, mark: Default::default() }]
     };
 
     let fn_count = fn_columns.len();
     if with_ordinality {
-        fn_columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+        fn_columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
@@ -828,6 +956,7 @@ fn bind_function_factor(
         columns: fn_columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -881,7 +1010,7 @@ fn register_table(
 ) -> Result<FromItem> {
     let count = columns.len();
     if with_ordinality {
-        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
@@ -889,6 +1018,7 @@ fn register_table(
         columns,
         lateral: true,
         visible: true,
+        written_alias: alias.is_some(),
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -934,10 +1064,10 @@ fn bind_multi_unnest(
     let fn_count = calls.len();
     let mut columns: Vec<RangeColumn> = calls
         .iter()
-        .map(|c| RangeColumn { name: "unnest".to_string(), ty: c.ty.clone(), dropped: false })
+        .map(|c| RangeColumn { name: "unnest".to_string(), ty: c.ty.clone(), dropped: false, mark: Default::default() })
         .collect();
     if with_ordinality {
-        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
@@ -945,6 +1075,7 @@ fn bind_multi_unnest(
         columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -1250,7 +1381,7 @@ fn bind_rows_from(
                 return Err(unwanted_defs_error(is_record, composite, defs_pos));
             }
             outs.iter()
-                .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false })
+                .map(|(n, t)| RangeColumn { name: n.clone(), ty: TypeId::of(*t), dropped: false, mark: Default::default() })
                 .collect()
         } else if is_record {
             if defs.is_empty() {
@@ -1260,7 +1391,7 @@ fn bind_rows_from(
             for (name, dt) in &defs {
                 let col_name = b.ident(name);
                 let ty = types::resolve_data_type(b, dt, None)?.id;
-                cols.push(RangeColumn { name: col_name, ty, dropped: false });
+                cols.push(RangeColumn { name: col_name, ty, dropped: false, mark: Default::default() });
             }
             describe_json_record(b, &name, &mut call, &cols)?;
             cols
@@ -1272,10 +1403,7 @@ fn bind_rows_from(
                 .env
                 .composite_fields(rowtype)
                 .ok_or_else(|| PgError::internal(format!("no attributes known for composite type {rowtype}")))?;
-            fields
-                .iter()
-                .map(|f| RangeColumn { name: f.name.clone(), ty: f.type_id.clone(), dropped: f.dropped })
-                .collect()
+            composite_columns(b, rowtype, &fields)
         } else {
             if !defs.is_empty() {
                 return Err(unwanted_defs_error(is_record, composite, defs_pos));
@@ -1284,14 +1412,14 @@ fn bind_rows_from(
                 (Some(a), 1) => a.clone(),
                 _ => name.clone(),
             });
-            vec![RangeColumn { name: col_name, ty: ret, dropped: false }]
+            vec![RangeColumn { name: col_name, ty: ret, dropped: false, mark: Default::default() }]
         };
         parts.push((call, columns));
     }
     let counts: Vec<usize> = parts.iter().map(|(_, cols)| cols.len()).collect();
     let mut columns: Vec<RangeColumn> = parts.iter().flat_map(|(_, cols)| cols.iter().cloned()).collect();
     if with_ordinality {
-        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false });
+        columns.push(RangeColumn { name: "ordinality".to_string(), ty: TypeId::of(oids::INT8), dropped: false, mark: Default::default() });
     }
     let mut entry = RangeEntry {
         kind: RangeKind::Function { funcs: Vec::new(), with_ordinality },
@@ -1299,16 +1427,19 @@ fn bind_rows_from(
         columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
-    if let Some(a) = alias {
-        apply_column_aliases(b, &mut entry, a)?;
-    }
+    // Each function keeps the names its own columns have (a column definition list or the function's
+    // output): a column alias list of the whole ROWS FROM renames the entry's columns only.
     let mut funcs: Vec<RangeFunction> = Vec::with_capacity(parts.len());
     let mut at = 0usize;
     for ((expr, _), n) in parts.into_iter().zip(counts) {
         funcs.push(RangeFunction { expr, columns: entry.columns[at..at + n].to_vec() });
         at += n;
+    }
+    if let Some(a) = alias {
+        apply_column_aliases(b, &mut entry, a)?;
     }
     entry.kind = RangeKind::Function { funcs, with_ordinality };
     register_entry(b, entry)
@@ -1400,7 +1531,7 @@ fn branch_table_columns(b: &Binder, call: &mut BoundExpr) -> Result<Option<Vec<R
         fc.func = TABLE_AT_SHAPED_OID;
     }
     let columns = rel.columns.iter().filter(|c| !c.dropped);
-    Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false }).collect()))
+    Ok(Some(columns.map(|c| RangeColumn { name: c.name.clone(), ty: c.type_id.clone(), dropped: false, mark: Default::default() }).collect()))
 }
 
 /// The JSON record functions read the wanted columns from their result type, so a column definition
@@ -1553,11 +1684,11 @@ mod tests {
     }
 
     fn col(name: &str) -> RangeColumn {
-        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: false }
+        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: false, mark: Default::default() }
     }
 
     fn dropped(name: &str) -> RangeColumn {
-        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: true }
+        RangeColumn { name: name.to_string(), ty: TypeId::of(oids::INT4), dropped: true, mark: Default::default() }
     }
 
     fn entry_with(columns: Vec<RangeColumn>) -> RangeEntry {
@@ -1567,6 +1698,7 @@ mod tests {
             columns,
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }

@@ -8,6 +8,7 @@ use crate::ddl_drop::truncate_storage;
 use pgarbor_catalog::ddl::spec::OnCommitAction;
 use pgarbor_catalog::model::{ObjClass, ObjectAddress, Persistence, TypeDef};
 use pgarbor_catalog::snapshot::CatalogSnapshot;
+use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 /// PG `DefineRelation`: maintenance code running another user's functions may not create
@@ -45,6 +46,44 @@ pub(crate) fn check_restricted_types(snapshot: &CatalogSnapshot, created: &[Obje
             return refuse("a type in a temporary schema");
         }
     }
+    Ok(())
+}
+
+/// PG `RELATION_IS_OTHER_TEMP`: only the session that owns a temporary relation has its contents. `what`
+/// finishes the message `cannot {what} temporary tables of other sessions`.
+pub(crate) fn check_not_other_temp(env: &CatalogEnv, relid: Oid, what: &str) -> Result<()> {
+    if !is_other_temp(env, relid) {
+        return Ok(());
+    }
+    let preposition = if what == "create indexes" { " on" } else { "" };
+    Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot {what}{preposition} temporary tables of other sessions")))
+}
+
+/// Whether `relid`, a table or a sequence, is a temporary relation of another session.
+pub(crate) fn is_other_temp(env: &CatalogEnv, relid: Oid) -> bool {
+    let Some(own) = env.path().temp_namespace else { return false };
+    let snap = env.snapshot();
+    let found = snap.relation(relid).map(|r| (r.persistence, r.namespace));
+    let found = found.or_else(|| snap.sequence(relid).map(|s| (s.persistence, s.namespace)));
+    found.is_some_and(|(persistence, namespace)| persistence == Persistence::Temp && namespace != own)
+}
+
+/// Create the session's temporary namespace when `pg_temp` is where unqualified names are created and it
+/// does not exist yet: asking for the current schema initializes it (PG `fetch_search_path`,
+/// `activeTempCreationPending`).
+pub(crate) fn init_pending_namespace(cx: &mut ExecContext) -> Result<()> {
+    let path = cx.se.env.path();
+    let Some(temp) = path.temp_namespace else { return Ok(()) };
+    if path.creation_namespace != Some(temp) || cx.se.env.existing_temp_namespace().is_some() {
+        return Ok(());
+    }
+    if cx.txn.is_read_only() {
+        return Err(PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "cannot create temporary tables during a read-only transaction",
+        ));
+    }
+    run_ddl(cx, |ddl| ddl.check_creatable_namespace(temp, ""))?;
     Ok(())
 }
 
@@ -90,7 +129,27 @@ pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
 /// Drop every object in this session's temporary namespace (`DISCARD TEMP`, session end).
 pub fn drop_temp_objects(cx: &mut ExecContext) -> Result<()> {
     let Some(temp) = cx.se.env.existing_temp_namespace() else { return Ok(()) };
-    let target = [ObjectAddress::new(ObjClass::Namespace, temp)];
-    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_quietly(&target))?;
+    let mut targets = vec![ObjectAddress::new(ObjClass::Namespace, temp)];
+    let toast = pgarbor_catalog::temp_schema::toast_namespace_of_temp(temp);
+    if cx.se.env.snapshot().namespace(toast).is_some() {
+        targets.push(ObjectAddress::new(ObjClass::Namespace, toast));
+    }
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_quietly(&targets))?;
+    run_followups(cx, &outcome.follow_ups, None, &[])
+}
+
+/// [`drop_temp_objects`] for a session that is starting and finds what a dead one left: it waits
+/// for nobody's schema change, and fails with 55P03 instead.
+pub fn drop_temp_objects_if_free(cx: &mut ExecContext) -> Result<()> {
+    if !cx.txn.try_lock_ddl(true)? {
+        return Err(PgError::new(SqlState::LOCK_NOT_AVAILABLE, "could not obtain lock on the catalog"));
+    }
+    drop_temp_objects(cx)
+}
+
+/// `DISCARD TEMP`: everything temporary goes, the session's temporary schemas stay.
+pub fn discard_temp_objects(cx: &mut ExecContext) -> Result<()> {
+    let Some(temp) = cx.se.env.existing_temp_namespace() else { return Ok(()) };
+    let (_, outcome) = run_ddl(cx, |ddl| ddl.drop_schema_contents_quietly(temp))?;
     run_followups(cx, &outcome.follow_ups, None, &[])
 }

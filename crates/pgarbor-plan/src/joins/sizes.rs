@@ -1,4 +1,5 @@
 //! How many rows conditions leave (PG `clausesel.c` and the join part of `costsize.c`).
+use crate::pushdown::is_volatile;
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
@@ -25,7 +26,7 @@ impl Problem {
         if let ExprKind::Column(c) = &strip_relabel(e).kind {
             let scan = self.entry(NullSets::entry(c.rt_index)).filter(|_| c.levels_up == 0).and_then(|e| e.scan());
             if let Some(scan) = scan {
-                return values_of_scan(st, scan, c.attnum);
+                return values_of_scan(st, self.level, scan, c.attnum);
             }
         }
         Ok(Values { column: None, tuples: rows, rows, unique: false })
@@ -41,12 +42,30 @@ impl Problem {
                 all *= known;
                 continue;
             }
+            // PG `clause_selectivity`: a condition that reads no relation of this level and is not a constant passes
+            // all rows or none, and counts as passing all.
+            if clause.relids.and(self.base).is_empty() && !matches!(clause.expr.kind, ExprKind::Const(_)) && !is_volatile(&clause.expr) {
+                continue;
+            }
             match clause.relids.and(self.base).single().filter(|_| !clause.constant) {
                 Some(entry) => match single.iter_mut().find(|(e, _)| *e == entry) {
                     Some((_, quals)) => quals.push(self.plain(&clause.expr)?),
                     None => single.push((entry, vec![self.plain(&clause.expr)?])),
                 },
-                None => all *= self.share_of(st, &clause.expr, partners)?,
+                None => {
+                    let key = (*id, partners.map(|p| (p.right, p.right_rows.to_bits())));
+                    let known = self.shares.as_ref().and_then(|s| s.borrow().get(&key).copied());
+                    all *= match known {
+                        Some(known) => known,
+                        None => {
+                            let found = self.share_of(st, &clause.expr, partners)?;
+                            if let Some(s) = &self.shares {
+                                s.borrow_mut().insert(key, found);
+                            }
+                            found
+                        }
+                    };
+                }
             }
         }
         for (entry, quals) in single {

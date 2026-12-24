@@ -15,6 +15,7 @@
 //! | `DropSequenceState{sequence}` | `seq_drop` |
 //! | `RestartSequence{sequence, value}` | `seq_restart(oid, value)` |
 //! | `PopulateMatView{relation}` | `ctas::populate_matview(cx, relation)` |
+//! | `RebuildIndexes{table}` | `index_maint::rebuild_unchecked` |
 //! | `ConformComposite{..}` | rewrite the stored values of a composite type to its new attribute list |
 //! | `Refuse(error)` | fail with `error` |
 //! Validation scans run under the DDL's relation lock; they read the transaction view and take no row
@@ -41,6 +42,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::binder::target_table::type_default_of;
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::record_version;
 use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
@@ -56,6 +58,9 @@ use crate::index_maint;
 use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
+
+/// PG `AT_REWRITE_ACCESS_METHOD`.
+const REWRITE_ACCESS_METHOD: i32 = 8;
 
 /// How a column of a rewritten table obtains its new value (module docs).
 // CONTRACT
@@ -73,7 +78,8 @@ pub enum ColumnRewrite {
 }
 
 /// PG `tab->rewrite`: AT_REWRITE_DEFAULT_VAL (2) for an added volatile default or a generated column,
-/// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both.
+/// with AT_REWRITE_COLUMN_REWRITE (4) for a changed type: one statement may give both. A rewrite that
+/// changes no column is AT_REWRITE_ALTER_PERSISTENCE (1).
 fn rewrite_reason(rewrites: &[ColumnRewrite]) -> i32 {
     if rewrites.is_empty() {
         return 1;
@@ -115,9 +121,45 @@ pub(crate) fn run_followups_by_table(
     let mut scanned: Vec<Oid> = follow_ups.iter().filter_map(scanned_table).collect();
     scanned.sort_unstable();
     scanned.dedup();
-    if !scanned.is_empty() {
-        cx.txn.ensure_rewrite_snapshot(&scanned)?;
+    // Composite values are changed in place: the latest rows would then show as this transaction's own.
+    let changed_in_place: Vec<Oid> = (follow_ups.iter())
+        .filter_map(|f| match f {
+            FollowUp::ConformComposite { table, .. } => Some(*table),
+            _ => None,
+        })
+        .collect();
+    if !changed_in_place.is_empty() {
+        cx.txn.ensure_rewrite_snapshot(&changed_in_place)?;
     }
+    with_table_rows(cx, &scanned, |cx| run_followups_on_rows(cx, follow_ups, rewrites))
+}
+
+/// Run `work`, which reads all rows of `tables` and of their partitions and children.
+pub(crate) fn with_table_rows<T>(
+    cx: &mut ExecContext,
+    tables: &[Oid],
+    work: impl FnOnce(&mut ExecContext) -> Result<T>,
+) -> Result<T> {
+    let snap = cx.se.env.snapshot();
+    let mut all: Vec<Oid> = tables.iter().flat_map(|t| snap.inheritance_tree(*t)).chain(tables.iter().copied()).collect();
+    all.sort_unstable();
+    all.dedup();
+    let prior = match all.is_empty() {
+        true => None,
+        false => cx.txn.begin_table_read(&all)?,
+    };
+    let result = work(cx);
+    if let Some(prior) = prior {
+        cx.txn.end_latest_read(prior);
+    }
+    result
+}
+
+fn run_followups_on_rows(
+    cx: &mut ExecContext,
+    follow_ups: &[FollowUp],
+    rewrites: &[(Oid, ColumnRewrite)],
+) -> Result<()> {
     // Several sub-commands of one ALTER TABLE each queue a rewrite, but `rewrites` already holds
     // every column change: rewrite each table once (tablecmds.c phase 3), or the USING expressions
     // would be applied again to already converted rows.
@@ -128,11 +170,24 @@ pub(crate) fn run_followups_by_table(
     for fu in follow_ups.iter().filter(creates) {
         with_executor(&mut *cx, |ex| run_one(ex, fu))?;
     }
-    for fu in follow_ups.iter().filter(|f| !creates(f)) {
+    // PG `ATRewriteTables` passes over a relation without storage: a foreign child or partition is neither
+    // rewritten nor scanned.
+    let foreign = |f: &&FollowUp| {
+        scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
+    };
+    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
                 ctas::populate_matview(&mut *cx, *relation)?;
+            }
+            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are. A table that is
+            // rewritten as well gets one event, with the reasons together.
+            FollowUp::RewriteAccessMethod { table } => {
+                if !follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table)) {
+                    crate::event_trigger::table_rewrite(&mut *cx, *table, REWRITE_ACCESS_METHOD)?;
+                }
             }
             FollowUp::RewriteTable { table } => {
                 if rewritten.contains(table) {
@@ -141,7 +196,11 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                crate::event_trigger::table_rewrite(&mut *cx, *table, rewrite_reason(&rw))?;
+                let mut reason = rewrite_reason(&rw);
+                if follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteAccessMethod { table: t } if t == table)) {
+                    reason |= REWRITE_ACCESS_METHOD;
+                }
+                crate::event_trigger::table_rewrite(&mut *cx, *table, reason)?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;
@@ -190,7 +249,8 @@ fn scanned_table(follow_up: &FollowUp) -> Option<Oid> {
         | FollowUp::ValidateForeignKey { table, .. }
         | FollowUp::CheckPartitionRemoval { table, .. }
         | FollowUp::ValidatePartitionRows { table, .. }
-        | FollowUp::ConformComposite { table, .. } => Some(*table),
+        | FollowUp::ConformComposite { table, .. }
+        | FollowUp::RebuildIndexes { table } => Some(*table),
         _ => None,
     }
 }
@@ -224,13 +284,25 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
                 PgError::internal(format!("attnum {attnum} of relation {table} does not exist"))
             })?;
             let slot = slot_index(*attnum)?;
+            // A VIRTUAL generated column stores no value: its NULL-ness is that of its expression.
+            let virtual_expr = if col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
+                let expr = td.virtual_not_null.iter().find(|(s, _)| *s == slot).map(|(_, e)| e);
+                Some(expr.ok_or_else(|| {
+                    PgError::internal(format!("virtual column {attnum} of relation {table} has no generation expression"))
+                })?)
+            } else {
+                None
+            };
             let mut cursor = HeapCursor::new(*table);
             let mut counter: u32 = 0;
             while let Some((_rowid, row)) = cursor.next(ex, &td, None)? {
                 ex.tick(&mut counter)?;
-                let is_null = match row.get(slot) {
-                    Some(d) => d.is_null(),
-                    None => true,
+                let is_null = match virtual_expr {
+                    Some(expr) => eval::eval(ex, expr, &row)?.is_null(),
+                    None => match row.get(slot) {
+                        Some(d) => d.is_null(),
+                        None => true,
+                    },
                 };
                 if is_null {
                     return Err(error::column_contains_nulls(&td.schema, &td.name, &col.name));
@@ -261,6 +333,16 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::DropRelationData { relation } => {
             rowstore::delete_relation_data(ex, *relation)?;
         }
+        FollowUp::DropStats { function, oid } => {
+            let (_, subxact) = ex.txn().writer_id();
+            if let Some(stats) = ex.txn().stats() {
+                stats.dropped(subxact, *function, *oid);
+                // Its counts in this transaction read zero until the drop is rolled back (PG `pgstat_drop_relation`).
+                if !*function {
+                    stats.truncated(subxact, *oid);
+                }
+            }
+        }
         FollowUp::CreateSequenceState { sequence } => {
             let params = sequence_params(ex.se(), *sequence)?;
             ex.txn().seq_create(*sequence, &params)?;
@@ -275,10 +357,17 @@ fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
         FollowUp::ValidatePartitionRows { table, default_update, attaching } => {
             validate_partition_rows(ex, *table, *default_update, *attaching)?;
         }
+        FollowUp::RebuildIndexes { table } => {
+            let td = crate::tabledesc::table_desc(&*ex.cx, *table)?;
+            index_maint::rebuild_unchecked(ex, &td)?;
+        }
         FollowUp::ConformComposite { table, attnum, type_oid, old_dropped, new_dropped } => {
             conform_composite(ex, *table, *attnum, &CompositeShape { type_oid: *type_oid, old_dropped, new_dropped })?;
         }
-        FollowUp::PopulateMatView { .. } | FollowUp::RewriteTable { .. } | FollowUp::BuildIndex { .. } => {
+        FollowUp::PopulateMatView { .. }
+        | FollowUp::RewriteTable { .. }
+        | FollowUp::RewriteAccessMethod { .. }
+        | FollowUp::BuildIndex { .. } => {
             return Err(PgError::internal("follow-up must run outside an executor"));
         }
     }
@@ -342,7 +431,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
     }
     // Preserve the constraint evaluation order used by the executor.
     td.checks.sort_by(|a, b| a.name.cmp(&b.name));
-    rowstore::renumber_rows(ex, table)?;
+    rowstore::renumber_rows(ex, table, Some(old_rows.unwrap_or(&td)))?;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
     while let Some((rowid, version, old)) = cursor.next_version(ex, old_rows.unwrap_or(&td), None)? {
@@ -371,7 +460,7 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
                 set_slot(&mut new_row, *attnum, v)?;
             }
         }
-        constraints::check_not_null(ex, &td, &new_row)?;
+        constraints::check_not_null_on_rewrite(ex, &td, &new_row)?;
         // PostgreSQL tablecmds.c (ATRewriteTable) reports CHECK failures on existing rows.
         for check in &td.checks {
             if eval::eval_bool3(ex, &check.expr, &new_row)? == Some(false) {
@@ -380,6 +469,8 @@ fn rewrite_table_in(ex: &mut Executor, table: Oid, rewrites: &[ColumnRewrite]) -
         }
         rowstore::rewrite_row(ex, &td, rowid, &version, &new_row)?;
     }
+    // The new rows have other sizes: lay them out again.
+    rowstore::renumber_rows(ex, table, None)?;
 
     for relid in std::iter::once(table).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
         ex.txn().note_storage_change(relid, StorageChange::Emptied);
@@ -396,12 +487,12 @@ struct CompositeShape<'a> {
 
 impl CompositeShape<'_> {
     /// Move `fields` to the new attribute positions, NULL in dropped and added ones.
-    fn apply(&self, fields: &mut Vec<Datum>) {
+    fn apply(&self, mut fields: Vec<Datum>) -> Vec<Datum> {
         let live = self.old_dropped.iter().filter(|d| !**d).count();
         // A value built at run time may carry the live attributes only.
         if fields.len() == live && live < self.old_dropped.len() {
-            let mut values = std::mem::take(fields).into_iter();
-            *fields = self
+            let mut values = fields.into_iter();
+            fields = self
                 .old_dropped
                 .iter()
                 .map(|dropped| if *dropped { Datum::Null } else { values.next().unwrap_or(Datum::Null) })
@@ -413,20 +504,24 @@ impl CompositeShape<'_> {
                 *value = Datum::Null;
             }
         }
+        fields
     }
 
-    /// Reshape every value of the composite inside `value`, which has type `ty`.
-    fn walk(&self, env: &dyn TypeEnv, value: &mut Datum, ty: Oid) -> Result<()> {
+    /// Reshape every value of the composite inside `value`, which has type `ty`, that has no stamp to tell
+    /// which attributes it holds (it was written before attribute versions). Whether there was one.
+    fn walk(&self, env: &dyn TypeEnv, value: &mut Datum, ty: Oid) -> Result<bool> {
+        let mut changed = false;
         let ty = base_type(env, ty);
         match value {
             Datum::Record(fields) => {
-                if ty == self.type_oid {
-                    self.apply(fields);
+                if ty == self.type_oid && fields.stamp().is_none() {
+                    *fields = record_version::stamped(env, ty, self.apply(std::mem::take(fields).into_fields()));
+                    changed = true;
                 }
                 if let Some(defs) = env.composite_fields(ty) {
-                    for (field, def) in fields.iter_mut().zip(defs.iter()) {
+                    for (field, def) in fields.fields_mut().iter_mut().zip(defs.iter()) {
                         if !def.dropped {
-                            self.walk(env, field, def.type_id.oid)?;
+                            changed |= self.walk(env, field, def.type_id.oid)?;
                         }
                     }
                 }
@@ -434,36 +529,38 @@ impl CompositeShape<'_> {
             Datum::Array(array) => {
                 let elem = array.elem;
                 for item in &mut array.items {
-                    self.walk(env, item, elem)?;
+                    changed |= self.walk(env, item, elem)?;
                 }
             }
-            Datum::Range(range) => self.walk_range(env, range)?,
+            Datum::Range(range) => changed = self.walk_range(env, range)?,
             Datum::Multirange(multirange) => {
                 for range in &mut multirange.ranges {
-                    self.walk_range(env, range)?;
+                    changed |= self.walk_range(env, range)?;
                 }
             }
             _ => {}
         }
-        Ok(())
+        Ok(changed)
     }
 
-    fn walk_range(&self, env: &dyn TypeEnv, range: &mut Range) -> Result<()> {
+    fn walk_range(&self, env: &dyn TypeEnv, range: &mut Range) -> Result<bool> {
+        let mut changed = false;
         let Some(subtype) = range_subtype_of(env, range.type_oid) else {
             return Err(PgError::internal(format!("cache lookup failed for range type {}", range.type_oid)));
         };
         if let Some((lower, upper)) = &mut range.bounds {
             for bound in [lower, upper] {
                 if let Some(value) = &mut bound.value {
-                    self.walk(env, value, subtype)?;
+                    changed |= self.walk(env, value, subtype)?;
                 }
             }
         }
-        Ok(())
+        Ok(changed)
     }
 }
 
-/// Write every row of `table` again with column `attnum` reshaped, then rebuild its indexes.
+/// Write the rows of `table` again whose column `attnum` holds values without a stamp, reshaped and with
+/// one, then rebuild its indexes.
 fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &CompositeShape) -> Result<()> {
     let td = tabledesc::build_table_desc(ex.se(), table)?;
     let slot = slot_index(attnum)?;
@@ -473,20 +570,17 @@ fn conform_composite(ex: &mut Executor, table: Oid, attnum: i16, shape: &Composi
     let column_type = column.ty.oid;
     let mut cursor = HeapCursor::new(table);
     let mut counter: u32 = 0;
-    let mut changed = false;
-    while let Some((rowid, version, mut row)) = cursor.next_version(ex, &td, None)? {
+    let dropped = shape.new_dropped.contains(&true);
+    while let Some((rowid, version, mut row)) = if dropped { cursor.next_version(ex, &td, None)? } else { None } {
         ex.tick(&mut counter)?;
         let Some(value) = row.get_mut(slot) else {
             return Err(PgError::internal("row is shorter than its table"));
         };
-        shape.walk(&ex.se().env, value, column_type)?;
-        rowstore::store_version(ex, &td, rowid, &version, &row)?;
-        changed = true;
+        if shape.walk(&ex.se().env, value, column_type)? {
+            rowstore::store_version(ex, &td, rowid, &version, &row)?;
+        }
     }
-    if changed {
-        index_maint::rebuild_all(ex, &td)?;
-    }
-    Ok(())
+    index_maint::rebuild_unchecked(ex, &td)
 }
 
 /// Parameters of a sequence from the snapshot of the session environment.

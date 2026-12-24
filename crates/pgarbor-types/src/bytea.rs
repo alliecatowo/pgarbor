@@ -718,7 +718,14 @@ fn f_substr_no_len(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn f_encode(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let data = arg_bytes(arg(args, 0)?)?;
     let name = arg_text(arg(args, 1)?)?;
-    let out = match find_format(name)? {
+    let fmt = find_format(name)?;
+    let encoded_len = match fmt {
+        BinFormat::Hex => 2 * data.len(),
+        BinFormat::Base64 => crate::text::size_limit::base64_encoded_len(data.len()),
+        BinFormat::Escape => crate::text::size_limit::escape_encoded_len(data),
+    };
+    crate::text::size_limit::encode_result_check(encoded_len)?;
+    let out = match fmt {
         BinFormat::Hex => format_bytea(data, true)?[2..].to_string(),
         BinFormat::Base64 => base64_encode(data),
         BinFormat::Escape => escape_encode(data),

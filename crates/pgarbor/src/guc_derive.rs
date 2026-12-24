@@ -30,6 +30,7 @@ use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::PlanOptions;
 use pgarbor_types::context::{ByteaOutput, DateOrder, DateStyle, IntervalStyle, TimeZoneSetting};
 use pgarbor_types::datetime::tz::parse_timezone_setting;
+use pgarbor_types::context::CompositeMismatch;
 use pgarbor_types::IoConfig;
 
 use crate::guc::GucTable;
@@ -55,6 +56,12 @@ pub fn io_config(g: &GucTable) -> Result<IoConfig> {
         xml_option_document,
         xml_binary_hex,
         client_encoding: g.text_codec()?.client,
+        max_stack_depth_kb: u32::try_from(int_setting(g, "max_stack_depth")?).unwrap_or(u32::MAX),
+        composite_mismatch: match g.show("composite_type_mismatch")?.as_str() {
+            "warn" => CompositeMismatch::Warn,
+            "disabled" => CompositeMismatch::Disabled,
+            _ => CompositeMismatch::Error,
+        },
     })
 }
 
@@ -91,6 +98,7 @@ pub fn wait_limits(g: &GucTable, statement_start: Instant) -> Result<WaitLimits>
 /// Planner enable flags from the `enable_*` GUCs; the remaining planner options keep their defaults.
 pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
     Ok(PlanOptions {
+        parallel: pgarbor_plan::parallel::ParallelOptions::from_settings(|name| g.show(name).ok()),
         enable_seqscan: bool_setting(g, "enable_seqscan")?,
         enable_indexscan: bool_setting(g, "enable_indexscan")?,
         enable_self_join_elimination: bool_setting(g, "enable_self_join_elimination")?,
@@ -102,14 +110,22 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
         enable_nestloop: bool_setting(g, "enable_nestloop")?,
         enable_hashagg: bool_setting(g, "enable_hashagg")?,
         enable_sort: bool_setting(g, "enable_sort")?,
+        enable_incremental_sort: bool_setting(g, "enable_incremental_sort")?,
+        enable_presorted_aggregate: bool_setting(g, "enable_presorted_aggregate")?,
+        enable_group_by_reordering: bool_setting(g, "enable_group_by_reordering")?,
+        enable_distinct_reordering: bool_setting(g, "enable_distinct_reordering")?,
         enable_material: bool_setting(g, "enable_material")?,
         enable_memoize: bool_setting(g, "enable_memoize")?,
+        from_collapse_limit: int_setting(g, "from_collapse_limit")? as usize,
+        join_collapse_limit: int_setting(g, "join_collapse_limit")? as usize,
+        geqo_threshold: if bool_setting(g, "geqo")? { int_setting(g, "geqo_threshold")? as usize } else { usize::MAX },
         enable_partition_pruning: bool_setting(g, "enable_partition_pruning")?,
         enable_partitionwise_join: bool_setting(g, "enable_partitionwise_join")?,
         enable_partitionwise_aggregate: bool_setting(g, "enable_partitionwise_aggregate")?,
         constraint_exclusion: ConstraintExclusion::named(&g.show("constraint_exclusion")?),
         work_mem: int_setting(g, "work_mem")? as f64 * 1024.0,
         hash_mem: int_setting(g, "work_mem")? as f64 * 1024.0 * g.show("hash_mem_multiplier")?.parse::<f64>().unwrap_or(2.0),
+        io_config: io_config(g)?,
         ..PlanOptions::default()
     })
 }
@@ -117,6 +133,16 @@ pub fn plan_options(g: &GucTable) -> Result<PlanOptions> {
 /// `row_security` (amendment pgarbor-catalog-policies-rules).
 pub fn row_security(g: &GucTable) -> Result<bool> {
     bool_setting(g, "row_security")
+}
+
+/// `standard_conforming_strings`: plain literals of PL/pgSQL bodies keep their backslashes when on.
+pub fn standard_conforming_strings(g: &GucTable) -> Result<bool> {
+    bool_setting(g, "standard_conforming_strings")
+}
+
+/// `session_replication_role` is `replica`.
+pub fn replica_role(g: &GucTable) -> Result<bool> {
+    Ok(g.show("session_replication_role")? == "replica")
 }
 
 /// `check_function_bodies`.

@@ -286,13 +286,14 @@ impl CatalogTxn<'_> {
         let language = icu_language(locale);
         let known = matches!(language.as_str(), "" | "und")
             || builtin::COLLATIONS.iter().filter(|c| c.provider == b'i').filter_map(|c| c.locale).any(|l| icu_language(l) == language);
-        if known {
-            return Ok(());
+        if !known {
+            let e = format!("ICU locale \"{locale}\" has unknown language \"{language}\"");
+            self.report_icu_locale(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e).with_hint(
+                "To disable ICU locale validation, set the parameter \"icu_validation_level\" to \"disabled\".",
+            ))?;
         }
-        let e = format!("ICU locale \"{locale}\" has unknown language \"{language}\"");
-        self.report_icu_locale(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e).with_hint(
-            "To disable ICU locale validation, set the parameter \"icu_validation_level\" to \"disabled\".",
-        ))
+        // PostgreSQL opens the collator here, whatever the validation level is.
+        pgarbor_types::text::collate::check_settings(locale)
     }
 }
 

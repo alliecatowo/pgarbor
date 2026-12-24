@@ -12,6 +12,7 @@ use crate::context::PlannerState;
 use crate::cost;
 use crate::join_cost::Span;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+use crate::plan::TableRef;
 use crate::narrow::scan_of;
 use crate::plan::JoinType;
 use crate::pushdown::is_volatile;
@@ -109,18 +110,33 @@ fn from_part(plan: &LogicalPlan) -> &LogicalPlan {
     match &plan.node {
         LogicalNode::Sort(s) => from_part(&s.input),
         LogicalNode::LockRows(l) => from_part(&l.input),
+        // The steps of a query level name the columns of its scans.
+        LogicalNode::Project(p) => from_part(&p.input),
+        LogicalNode::Window(w) => from_part(&w.input),
+        LogicalNode::Aggregate(a) => from_part(&a.input),
+        LogicalNode::Distinct(d) => from_part(&d.input),
+        LogicalNode::Limit(l) => from_part(&l.input),
+        LogicalNode::BindCtes(b) => from_part(&b.input),
         _ => plan,
     }
 }
 
-pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
+pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan, attnum: i16) -> Result<Values<'a>> {
     let rows = cost::estimate_scan_rows(st, scan)?;
-    if let ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. } = &scan.source {
+    if let Some(rel) = tree_of(st, level, scan)? {
+        return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
+    }
+    if let Some(table) = estimated_table(scan) {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
             return Ok(Values { tuples: rel.tuples, rows, unique: false, column: Some((rel, attnum)) });
         }
     }
     let tuples = cost::table_rows(st, scan)?;
+    if let ScanSource::Table { table, is_virtual: false } = &scan.source {
+        if let Some(rel) = RelEstimate::of_partitioned(st, table.oid, tuples) {
+            return Ok(Values { tuples, rows, unique: false, column: Some((rel, attnum)) });
+        }
+    }
     if let ScanSource::Subquery(child) = &scan.source {
         let slot = usize::try_from(i32::from(attnum) - 1).unwrap_or(usize::MAX);
         if let Some((e, input, unique)) = output_of(child, slot) {
@@ -131,7 +147,7 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attn
             if let Some(c) = local_column(e) {
                 if let Some(below) = scan_of(input, c.rt_index) {
                     pgarbor_common::stack::check()?;
-                    return Ok(Values { rows, ..values_of_scan(st, below, c.attnum)? });
+                    return Ok(Values { rows, ..values_of_scan(st, input.level, below, c.attnum)? });
                 }
             }
         }
@@ -142,7 +158,7 @@ pub(crate) fn values_of_scan<'a>(st: &PlannerState<'a>, scan: &LogicalScan, attn
 fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_rows: f64) -> Result<Values<'a>> {
     if let Some(c) = local_column(e) {
         if let Some(scan) = scan_of(side, c.rt_index) {
-            return values_of_scan(st, scan, c.attnum);
+            return values_of_scan(st, side.level, scan, c.attnum);
         }
     }
     Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
@@ -259,6 +275,45 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
     }))
 }
 
+/// `estimate_multivariate_bucketsize`: the share of a bucket that statistics over several hash keys of one
+/// table tell, and which keys they account for. `scan_of` finds the scan of a range entry of level `level`.
+pub(crate) fn joint_bucket<'p>(
+    st: &PlannerState<'_>,
+    level: u32,
+    keys: &[Option<&BoundExpr>],
+    scan_of: impl Fn(u32) -> Option<&'p LogicalScan>,
+) -> Result<(f64, Vec<bool>)> {
+    let mut used = vec![false; keys.len()];
+    let mut share = 1.0f64;
+    let columns: Vec<Option<ColumnRef>> = keys.iter().map(|k| k.and_then(local_column)).collect();
+    let mut tables: Vec<u32> = columns.iter().flatten().map(|c| c.rt_index).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    for rt in tables {
+        let mut vars: Vec<i16> = columns.iter().flatten().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
+        vars.sort_unstable();
+        vars.dedup();
+        let Some(scan) = scan_of(rt).filter(|_| vars.len() > 1) else { continue };
+        let rel = match (tree_of(st, level, scan)?, &scan.source) {
+            (Some(rel), _) => rel,
+            (None, _) => match estimated_table(scan).map(|table| RelEstimate::of(st, table.oid)).transpose()?.flatten() {
+                Some(rel) => rel,
+                None => continue,
+            },
+        };
+        while let Some((counted, n)) = rel.counted_together(&vars) {
+            if n > 0.0 {
+                share = share.min(1.0 / n);
+            }
+            for (used, c) in used.iter_mut().zip(&columns) {
+                *used |= c.as_ref().is_some_and(|c| c.rt_index == rt && counted.contains(&c.attnum));
+            }
+            vars.retain(|a| !counted.contains(a));
+        }
+    }
+    Ok((share, used))
+}
+
 /// Share of the inner rows in the hash bucket of a value of `key`, with `buckets` buckets.
 pub(crate) fn bucket_share(st: &PlannerState<'_>, side: &LogicalPlan, key: &BoundExpr, side_rows: f64, buckets: f64) -> Result<f64> {
     Ok(share_of_bucket(&values(st, side, key, side_rows)?, buckets))
@@ -320,6 +375,33 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
     Ok([l, r])
 }
 
+/// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
+fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
+    let Some(scan) = scan_of(input, rt) else { return Ok(None) };
+    if let Some(rel) = tree_of(st, input.level, scan)? {
+        return Ok(Some(rel));
+    }
+    estimated_table(scan).map_or(Ok(None), |table| RelEstimate::of(st, table.oid))
+}
+
+/// The table `scan` reads, if something may be known of its size and values: a stored table or a system
+/// catalog with indexes.
+fn estimated_table(scan: &LogicalScan) -> Option<&TableRef> {
+    match &scan.source {
+        ScanSource::Table { table, is_virtual } if !is_virtual || crate::system_index::is_indexed_catalog(table.oid) => Some(table),
+        ScanSource::Sample { table, .. } => Some(table),
+        _ => None,
+    }
+}
+
+/// The estimate of a whole inheritance tree, if `scan` reads one and it has statistics.
+fn tree_of<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan) -> Result<Option<RelEstimate<'a>>> {
+    match &scan.source {
+        ScanSource::Table { table, is_virtual: false } if st.is_inherit_scan(level, scan.rt_index) => RelEstimate::of_tree(st, table.oid),
+        _ => Ok(None),
+    }
+}
+
 /// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
 pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
     let rows = clamp_rows(rows);
@@ -330,6 +412,11 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
     let mut guess = false;
     let input = from_part(input);
     let mut columns: Vec<ColumnRef> = Vec::new();
+    let add = |columns: &mut Vec<ColumnRef>, c: ColumnRef| {
+        if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
+            columns.push(c);
+        }
+    };
     for e in exprs {
         if e.ty == TypeId::BOOL {
             total *= 2.0;
@@ -340,34 +427,50 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         if found.is_empty() && is_volatile(e) {
             return Ok((rows, guess));
         }
-        for c in found {
-            if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
-                columns.push(c);
+        // An expression that statistics were made over is one value of its own.
+        if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
+            if let Some(id) = stored_of(st, input, rt)?.and_then(|rel| rel.expression_id(e)) {
+                add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
+                continue;
             }
         }
+        found.into_iter().for_each(|c| add(&mut columns, c));
     }
     let mut rels: Vec<u32> = columns.iter().map(|c| c.rt_index).collect();
     rels.sort_unstable();
     rels.dedup();
     for rt in rels {
-        let of_rel: Vec<&ColumnRef> = columns.iter().filter(|c| c.rt_index == rt).collect();
-        let (mut distinct, mut largest) = (1.0, 1.0f64);
+        let of_rel: Vec<i16> = columns.iter().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
         let (mut tuples, mut left) = (rows, rows);
-        for c in &of_rel {
-            let (n, guessed) = match scan_of(input, rt) {
-                Some(scan) => {
-                    let v = values_of_scan(st, scan, c.attnum)?;
+        let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
+            (Some(scan), Some(rel)) => {
+                for attnum in &of_rel {
+                    let v = values_of_scan(st, input.level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
-                    v.distinct()
+                    guess |= v.distinct().1;
                 }
-                None => (DEFAULT_DISTINCT.min(rows), true),
-            };
-            guess |= guessed;
-            distinct *= n;
-            largest = largest.max(n);
-        }
+                rel.distinct_factors(&of_rel)
+            }
+            (Some(scan), None) => {
+                let mut factors = Vec::new();
+                for attnum in &of_rel {
+                    let v = values_of_scan(st, input.level, scan, *attnum)?;
+                    (tuples, left) = (v.tuples, v.rows);
+                    let (n, guessed) = v.distinct();
+                    guess |= guessed;
+                    factors.push(n);
+                }
+                factors
+            }
+            (None, _) => {
+                guess = true;
+                vec![DEFAULT_DISTINCT.min(rows); of_rel.len()]
+            }
+        };
+        let mut distinct: f64 = factors.iter().product();
+        let largest = factors.iter().copied().fold(1.0, f64::max);
         if tuples > 0.0 {
-            let most = if of_rel.len() > 1 { (tuples * 0.1).max(largest).min(tuples) } else { tuples };
+            let most = if factors.len() > 1 { (tuples * 0.1).max(largest).min(tuples) } else { tuples };
             distinct = distinct.min(most);
             if distinct > 0.0 && left < tuples {
                 distinct *= 1.0 - ((tuples - left) / tuples).powf(tuples / distinct);

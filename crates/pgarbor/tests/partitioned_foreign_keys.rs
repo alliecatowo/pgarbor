@@ -415,3 +415,39 @@ fn detach_checks_a_partitioned_tables_key_on_the_departing_partition() {
     }
     execute(s, "DELETE FROM b; ALTER TABLE c DETACH PARTITION c1");
 }
+
+#[test]
+fn referenced_partitions_have_their_own_rows_and_triggers() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE pk(a int PRIMARY KEY) PARTITION BY RANGE (a);
+        CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (10);
+        CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a);
+        CREATE TABLE pk21 PARTITION OF pk2 FOR VALUES FROM (10) TO (20);
+        CREATE TABLE fk(a int REFERENCES pk ON DELETE RESTRICT);
+        CREATE TABLE pk3 PARTITION OF pk FOR VALUES FROM (20) TO (30);
+        INSERT INTO pk VALUES (1), (11); INSERT INTO fk VALUES (11)");
+    let row = |name: &str, table: &str, triggers: &str| vec![Datum::text(name), Datum::text(table), Datum::text(triggers)];
+    let listed = "SELECT conname::text, confrelid::regclass::text,
+            (SELECT count(*) FROM pg_trigger t WHERE t.tgconstraint = c.oid AND t.tgisinternal)::text
+        FROM pg_constraint c WHERE contype = 'f' ORDER BY conname";
+    assert_eq!(
+        rows(s, listed),
+        vec![
+            row("fk_a_fkey", "pk", "4"),
+            row("fk_a_fkey_1", "pk1", "2"),
+            row("fk_a_fkey_2", "pk2", "2"),
+            row("fk_a_fkey_3", "pk21", "2"),
+            row("fk_a_fkey_4", "pk3", "2"),
+        ]
+    );
+    fails(
+        s,
+        "DELETE FROM pk WHERE a = 11",
+        "23001",
+        "update or delete on table \"pk21\" violates RESTRICT setting of foreign key constraint \"fk_a_fkey_3\" on table \"fk\"",
+    );
+    execute(s, "DELETE FROM fk; ALTER TABLE pk DETACH PARTITION pk2");
+    assert_eq!(rows(s, listed), vec![row("fk_a_fkey", "pk", "4"), row("fk_a_fkey_1", "pk1", "2"), row("fk_a_fkey_4", "pk3", "2")]);
+}

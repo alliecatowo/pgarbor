@@ -66,6 +66,7 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_types::{Datum, TypeId};
 
+use crate::carried;
 use crate::build;
 use crate::cte;
 use crate::context::PlannerState;
@@ -117,8 +118,12 @@ pub fn plan_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode>
 
 /// CREATE TABLE AS source query.
 pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) -> Result<PlanNode> {
-    let mut root = planner::plan_query_node(st, &ctas.query)?;
-    if root.width() != ctas.table.columns.len() {
+    // The new table's columns are declared with no method.
+    let targets: Vec<(i16, Option<u8>)> = (1..).zip(&ctas.table.columns).map(|(attnum, _)| (attnum, None)).collect();
+    let carried = carried::carried_query(st.ctx.env, &ctas.query, &targets)?;
+    let query = carried.as_ref().unwrap_or(&ctas.query);
+    let mut root = planner::plan_query_node(st, query)?;
+    if root.width() != ctas.table.columns.len() + query.output.len() - ctas.query.output.len() {
         return Err(PgError::internal("CREATE TABLE AS column count does not match the query"));
     }
     // The column list (or the query's own names) becomes the new table's column names.
@@ -312,6 +317,12 @@ pub(crate) fn returning_system(entries: &[TargetEntry], rows: &[u32]) -> Result<
     Ok(attrs)
 }
 
+/// `ModifyTableNode::returning_routed_system` for an INSERT into `target`, `rows` being the entries that name
+/// the inserted row.
+pub(crate) fn reads_routed_system(st: &PlannerState, target: Oid, entries: &[TargetEntry], rows: &[u32]) -> Result<bool> {
+    Ok(st.ctx.env.snapshot().is_partitioned(target) && returning_system(entries, rows)?.iter().any(|a| *a <= -2))
+}
+
 /// INSERT ON CONFLICT: `existing row (ncols) ++ excluded row (ncols) ++ system` (of the existing row).
 fn conflict_slot(c: &ColumnRef, excluded_rt: u32, ncols: u32, system: &[i16]) -> Result<u32> {
     if c.levels_up != 0 {
@@ -478,7 +489,7 @@ pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &
     if row_source(a).is_some() {
         // One sub-plan evaluates the row; each target column selects its field from that row.
         let whole = plan_row_source(st, a)?;
-        return Ok(assign_fields(a, &whole));
+        return assign_fields(st, target, a, &whole);
     }
     if let [only] = a.targets.as_slice() {
         let v = lower_value(st, a.value.clone(), target, only.attnum)?;
@@ -502,27 +513,66 @@ pub(crate) fn lower_assignment(st: &mut PlannerState, target: &TargetTable, a: &
 
 /// The sub-select of `(a, b) = (SELECT ..)` (PG `MULTIEXPR_SUBLINK`); `None` for any other assignment.
 pub(crate) fn row_source(a: &Assignment) -> Option<&SubLink> {
-    match &a.value.kind {
-        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Some(link),
-        _ => None,
+    row_sublink(a).map(|(_, link)| link)
+}
+
+/// The row sub-link of an assignment: its whole value, or the one that the new column values of
+/// `(a[1], b) = (SELECT ..)` select their fields from.
+fn row_sublink(a: &Assignment) -> Option<(BoundExpr, &SubLink)> {
+    fn find(e: &BoundExpr) -> Option<(&BoundExpr, &SubLink)> {
+        match &e.kind {
+            ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Some((e, link)),
+            ExprKind::Row(row) => row.args.iter().find_map(find),
+            ExprKind::FieldSelect(sel) => find(&sel.arg),
+            ExprKind::FieldAssign(f) => find(&f.value).or_else(|| find(&f.container)),
+            ExprKind::SubscriptAssign(s) => find(&s.value).or_else(|| find(&s.container)),
+            _ => None,
+        }
     }
+    find(&a.value).map(|(e, link)| (e.clone(), link))
 }
 
 /// Plan the sub-select of [`row_source`].
 pub(crate) fn plan_row_source(st: &mut PlannerState, a: &Assignment) -> Result<BoundExpr> {
-    let whole = simplify::simplify_expr(st, a.value.clone())?;
+    let source = row_sublink(a).map(|(e, _)| e).ok_or_else(|| PgError::internal("assignment without a row sub-select"))?;
+    let whole = simplify::simplify_expr(st, source)?;
     let whole = subplan::process_sublinks(st, whole)?;
     reject_default(&whole)?;
     Ok(whole)
 }
 
 /// Each target column of `a` takes its field of the planned row `whole`.
-pub(crate) fn assign_fields(a: &Assignment, whole: &BoundExpr) -> Vec<(i16, BoundExpr)> {
-    let field = |(t, field): (&AssignTarget, i16)| {
-        let sel = FieldSelect { arg: whole.clone(), field, field_name: t.name.clone() };
-        (t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty))
+pub(crate) fn assign_fields(st: &mut PlannerState, target: &TargetTable, a: &Assignment, whole: &BoundExpr) -> Result<Vec<(i16, BoundExpr)>> {
+    if matches!(a.value.kind, ExprKind::SubLink(_)) {
+        let field = |(t, field): (&AssignTarget, i16)| {
+            let sel = FieldSelect { arg: whole.clone(), field, field_name: t.name.clone() };
+            (t.attnum, BoundExpr::new(ExprKind::FieldSelect(Box::new(sel)), t.ty))
+        };
+        return Ok(a.targets.iter().zip(1i16..).map(field).collect());
+    }
+    // New column values that select from the sub-select themselves: the planned row takes its place.
+    let values: &[BoundExpr] = match &a.value.kind {
+        ExprKind::Row(row) if a.targets.len() > 1 => &row.args,
+        _ => std::slice::from_ref(&a.value),
     };
-    a.targets.iter().zip(1i16..).map(field).collect()
+    let mut out = Vec::with_capacity(a.targets.len());
+    for (t, value) in a.targets.iter().zip(values) {
+        let held = value.clone().transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match &x.kind {
+                ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => Ok(BoundExpr::new(ExprKind::InputRef(u32::MAX), x.ty)),
+                _ => Ok(x),
+            }
+        })?;
+        let lowered = lower_value(st, held, target, t.attnum)?;
+        let placed = lowered.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            match x.kind {
+                ExprKind::InputRef(u32::MAX) => Ok(whole.clone()),
+                _ => Ok(x),
+            }
+        })?;
+        out.push((t.attnum, placed));
+    }
+    Ok(out)
 }
 
 /// Rewrite the stored generated columns of the target as expressions over the NEW row (`InputRef(attnum-1)`).
@@ -675,7 +725,7 @@ impl WholeRows<'_> {
                 names = (1..=args.len()).map(|i| format!("f{i}")).collect();
             }
         }
-        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+        let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None, version: None })), ty);
         let Some(arg) = identity else { return Some(row) };
         let missing = NullTest { arg, is_null: true, row_semantics: false };
         let cond = BoundExpr::new(ExprKind::NullTest(Box::new(missing)), TypeId::BOOL);
@@ -742,8 +792,16 @@ fn dml_input(
     where_: Option<&BoundExpr>,
     extras: &build::ScanExtras,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
+    let listed = crate::values_any::convert(st, where_)?;
+    let where_ = listed.as_ref().or(where_);
+    let joins = crate::semijoin_dml::pull_up(st, entries, target_rt, from, where_, extras)?;
+    let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
+    let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
     scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    if let ScanSource::Table { table, .. } = &scan.source {
+        st.stat_readers.iter_mut().filter(|r| r.table == table.oid).for_each(|r| r.secured |= !policies.is_empty());
+    }
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
     let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
     scan.with_rowid &= !catalog;
@@ -762,6 +820,7 @@ fn dml_input(
     if from.is_empty() {
         let (mut expected, mut out) = (target_lp.vars.clone(), target_lp.out.clone());
         let lp = pushdown::push_down_quals(st, target_lp, quals)?;
+        let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
         let mut node = planner::plan_logical(st, &lp)?;
         if no_rowid {
             expected.push(rowid);
@@ -804,6 +863,7 @@ fn dml_input(
             quals: join_quals,
             lateral: false,
             above: None,
+            from_list: None,
         })),
         vars,
         out,
@@ -811,6 +871,7 @@ fn dml_input(
         level: st.cur_level,
     };
     let lp = pushdown::push_down_quals(st, joined, quals)?;
+    let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
     let node = planner::plan_logical(st, &lp)?;
     // The join planner may put the FROM side first: restore the layout.
     let mut expected = target_vars;
@@ -974,6 +1035,8 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
         target_system: Vec::new(),
         returning_system: system,
         returning_versions: ins.old_rt != 0 || ins.new_rt != 0,
+        returning_routed_system: reads_routed_system(st, ins.target.oid, &ins.returning, &[1, ins.new_rt])?,
+        returning_routed_old_system: false,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
@@ -1006,7 +1069,7 @@ fn values_input(st: &mut PlannerState, ins: &BoundInsert, rows: &[Vec<BoundExpr>
         let exprs = out_rows.remove(0);
         return Ok(st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: None, unscanned: Vec::new() }), out));
     }
-    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan { rows: out_rows, filter: None }), out))
+    Ok(st.new_node(NodeKind::ValuesScan(ValuesScan::new(out_rows, None)), out))
 }
 
 /// PostgreSQL computes the new row's columns in attnum order, so a supplied value's domain check runs
@@ -1049,8 +1112,16 @@ fn defer_domain_checks(input: &mut PlanNode, columns: &[i16], defaults: &[(i16, 
 
 /// INSERT ... SELECT: the planned query, projected down to the kept columns when some were overridden.
 fn query_input(st: &mut PlannerState, q: &BoundQuery, ins: &BoundInsert, kept: &[usize]) -> Result<PlanNode> {
-    let root = planner::plan_query_node(st, q)?;
-    if root.width() != ins.columns.len() {
+    let declared = |attnum: &i16| {
+        let snap = st.ctx.env.snapshot();
+        (*attnum, snap.relation(ins.target.oid).and_then(|r| r.column(*attnum)).and_then(|c| c.compression))
+    };
+    let targets: Vec<(i16, Option<u8>)> = ins.columns.iter().map(declared).collect();
+    // A query with overridden columns is projected below, which drops what would be added.
+    let carried = if kept.len() == targets.len() { carried::carried_query(st.ctx.env, q, &targets)? } else { None };
+    let added = carried.as_ref().map_or(0, |c| c.output.len() - q.output.len());
+    let root = planner::plan_query_node(st, carried.as_ref().unwrap_or(q))?;
+    if root.width() != ins.columns.len() + added {
         return Err(PgError::internal("INSERT source width does not match the column list"));
     }
     if kept.len() == ins.columns.len() {
@@ -1076,7 +1147,10 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     st.note_relation(target.oid)?;
     check_update_targets(target, &upd.assignments)?;
 
-    let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value)).collect();
+    let carried_reads: Vec<(i16, BoundExpr)> = upd.assignments.iter().filter_map(|a| carried_assignment(st, upd, a)).collect();
+    let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value))
+        .chain(carried_reads.iter().map(|(_, e)| e))
+        .collect();
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
     let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
 
@@ -1090,6 +1164,11 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let mut assign_out = Vec::with_capacity(assignments.len());
     for (attnum, e) in assignments {
         assign_out.push((attnum, remap_columns(rows.spell_out(e)?, &input_map)?));
+    }
+
+    let mut carried = Vec::with_capacity(carried_reads.len());
+    for (attnum, e) in carried_reads {
+        carried.push((attnum, remap_columns(e, &input_map)?));
     }
 
     let generated = generated_exprs(st, target)?;
@@ -1113,15 +1192,29 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         input,
         rowid_slot: Some(ncols),
         insert: None,
-        update: Some(UpdateSpec { assignments: assign_out, generated }),
+        update: Some(UpdateSpec { assignments: assign_out, generated, carried }),
         returning,
         returning_extra_from: Some(ncols + 1),
         target_system: target_system(&from_vars, ncols + 1, upd.target_rt),
         returning_system: system,
         returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
+        returning_routed_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.target_rt, upd.new_rt])?,
+        returning_routed_old_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.old_rt])?,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+}
+
+/// For `SET column = other_column`: the method the value has now, if the target declares another.
+fn carried_assignment(st: &PlannerState, upd: &BoundUpdate, a: &Assignment) -> Option<(i16, BoundExpr)> {
+    let ([to], ExprKind::Column(c)) = (a.targets.as_slice(), &a.value.kind) else { return None };
+    if c.levels_up != 0 || c.attnum <= 0 {
+        return None;
+    }
+    let declared = st.ctx.env.snapshot().relation(upd.target.oid).and_then(|r| r.column(to.attnum))?.compression;
+    let entry = (c.rt_index as usize).checked_sub(1).and_then(|i| upd.range_table.get(i))?;
+    carried::differs(st.ctx.env, &entry.kind, c.attnum, declared)
+        .then(|| (to.attnum, carried::method_from_row(c.rt_index, c.attnum, a.value.clone())))
 }
 
 fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode> {
@@ -1160,6 +1253,8 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         target_system: target_system(&from_vars, ncols + 1, del.target_rt),
         returning_system: system,
         returning_versions: del.old_rt != 0 || del.new_rt != 0,
+        returning_routed_system: false,
+        returning_routed_old_system: false,
         merge: None,
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))

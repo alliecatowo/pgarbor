@@ -52,6 +52,7 @@ use pgarbor_branches::{
 use crate::rowmarks::RowMarks;
 use pgarbor_common::{BranchId, KvIter, KvRead, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::ops::Bound;
+use pgarbor_common::xid_horizon::{FRESH_NEXT_XID, FRESH_OLDEST_XID};
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;
@@ -108,9 +109,14 @@ pub struct Engine {
     pub(crate) path: PathBuf,
     pub(crate) locks: LockManager,
     pub(crate) announcements: crate::announce::Announcements,
+    pub(crate) speculative: crate::speculative::Speculations,
     pub(crate) storage_changes: crate::later::StorageChanges,
+    pub(crate) stats: Arc<pgarbor_common::relstats::StatsStore>,
     /// See [`crate::txn::Txn::mark_dead_entries`].
     pub(crate) dead_entry_marks: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), u64>>,
+    pub(crate) prepared: crate::twophase::Prepared,
+    /// See [`crate::txn::Txn::pending_list`].
+    pub(crate) pending_lists: std::sync::Mutex<std::collections::HashMap<(BranchId, Oid, Oid), crate::PendingList>>,
     pub(crate) exported: crate::exported::ExportedSnapshots,
     pub(crate) sessions: SessionRegistry,
     pub(crate) sequences: SequenceStore,
@@ -118,6 +124,10 @@ pub struct Engine {
     pub(crate) ssi: SsiTracker,
     pub(crate) marks: RowMarks,
     pub(crate) next_txn: AtomicU64,
+    /// The highest attribute version given out so far, 0 when this process gave out none yet.
+    pub(crate) attribute_version: AtomicU64,
+    /// See [`Engine::oldest_xid`].
+    oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) closed: AtomicBool,
 }
@@ -141,8 +151,11 @@ impl Engine {
             path,
             locks: LockManager::new(),
             announcements: Default::default(),
+            speculative: Default::default(),
             storage_changes: Default::default(),
+            stats: Default::default(),
             dead_entry_marks: Default::default(),
+            pending_lists: Default::default(),
             exported: Default::default(),
             sessions: SessionRegistry::new(),
             sequences: SequenceStore::new(),
@@ -150,7 +163,10 @@ impl Engine {
             ssi: SsiTracker::new(),
             marks: RowMarks::default(),
             next_txn: AtomicU64::new(FIRST_TXN_ID),
+            attribute_version: AtomicU64::new(0),
+            oldest_xid: FIRST_TXN_ID,
             aborted: crate::aborted::AbortedXids::new(),
+            prepared: Default::default(),
             closed: AtomicBool::new(false),
         }
     }
@@ -170,7 +186,15 @@ impl Engine {
         let container = Container::create_with(vfs, path, &copts)?;
         let branches = BranchManager::new(container.clone());
         branches.initialize(&options.initial_branch)?;
-        Ok(Arc::new(Engine::from_parts(container, branches, options.clone())))
+        // The new file starts its transaction ids where `initdb` leaves them.
+        branches.write(|dir, _| {
+            directory::store_next_xid(dir, FRESH_NEXT_XID)?;
+            directory::store_oldest_xid(dir, FRESH_OLDEST_XID)
+        })?;
+        let mut engine = Engine::from_parts(container, branches, options.clone());
+        engine.next_txn = AtomicU64::new(FRESH_NEXT_XID);
+        engine.oldest_xid = FRESH_OLDEST_XID;
+        Ok(Arc::new(engine))
     }
 
     fn vfs_of(options: &EngineOptions) -> Arc<dyn Vfs> {
@@ -204,6 +228,8 @@ impl Engine {
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
+        engine.oldest_xid = directory::oldest_xid(&engine.container.snapshot().directory())?.unwrap_or(FIRST_TXN_ID);
+        engine.restore_prepared()?;
         Ok(Arc::new(engine))
     }
 
@@ -232,6 +258,9 @@ impl Engine {
     pub fn branches(&self) -> &BranchManager {
         &self.branches
     }
+    pub fn stats(&self) -> &pgarbor_common::relstats::StatsStore {
+        &self.stats
+    }
     pub fn locks(&self) -> &LockManager {
         &self.locks
     }
@@ -257,6 +286,37 @@ impl Engine {
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
     }
+    /// The oldest transaction id of the file: what a new database's `datfrozenxid` is, and the id
+    /// before which the commit log says nothing (PG `oldestClogXid`).
+    pub fn oldest_xid(&self) -> u64 {
+        self.oldest_xid
+    }
+
+    /// A new version for attributes of a composite type (PG `GetNextAttributeVersion`): above `above`, the
+    /// durable end of the commit log and every version this file gave out, committed or not.
+    pub fn next_attribute_version(&self, above: u64) -> Result<u64> {
+        // No count of versions gets this far: it was written into the catalog by hand (PG `elog`).
+        if above > i64::MAX as u64 {
+            return Err(PgError::internal("version of attribute is not increasing"));
+        }
+        let stored = match self.attribute_version.load(Ordering::SeqCst) {
+            0 => directory::attribute_version(&self.container.snapshot().directory())?.unwrap_or(0),
+            _ => 0,
+        };
+        let floor = stored.max(above).max(self.container.commit_position());
+        let next = |last: u64| last.max(floor) + 1;
+        let last = self.attribute_version.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| Some(next(last)));
+        Ok(next(last.unwrap_or_else(|last| last)))
+    }
+
+    /// Before a commit ends: keep the versions given out from being given again after a crash.
+    pub(crate) fn store_attribute_version(&self, dir: &mut dyn pgarbor_common::KvWrite) -> Result<()> {
+        match self.attribute_version.load(Ordering::SeqCst) {
+            0 => Ok(()),
+            last => directory::raise_attribute_version(dir, last),
+        }
+    }
+
     /// Next in-process transaction id.
     pub fn next_txn_id(&self) -> TxnId {
         TxnId(self.next_txn.fetch_add(1, Ordering::SeqCst))
@@ -293,6 +353,12 @@ impl Engine {
     /// administrator command`; resolve `req.branch` (active only); v1: `req.database_oid` must have
     /// a root in the branch (`database_not_in_branch`); `sessions.register(..)`.
     pub fn attach_session(self: &Arc<Self>, req: &SessionRequest) -> Result<SessionHandle> {
+        self.attach_session_avoiding(req, &[])
+    }
+
+    /// [`Engine::attach_session`] that gives the session a session number in `avoid_numbers` only
+    /// when no other is free.
+    pub fn attach_session_avoiding(self: &Arc<Self>, req: &SessionRequest, avoid_numbers: &[i32]) -> Result<SessionHandle> {
         if self.is_closed() {
             return Err(error::terminated_by_administrator());
         }
@@ -300,7 +366,13 @@ impl Engine {
         if rec.database_root(req.database_oid).is_none() {
             return Err(error::database_not_in_branch(req.database_oid, &rec.name));
         }
-        let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, now_unix_ms())?;
+        let shared = self.sessions.register(rec.id, &rec.name, req, self.options.max_sessions, avoid_numbers, now_unix_ms())?;
+        if !req.internal {
+            // The counts of a session are those of its database on its branch.
+            pgarbor_common::relstats::TxnStats::new(Arc::clone(&self.stats), (rec.id, req.database_oid))
+                .server()
+                .session_started((rec.id, req.database_oid), shared.id.0);
+        }
         let handle = SessionHandle { engine: Arc::clone(self), shared };
         // Registration waits out a drop of the database: look again (PG `InitPostgres`). Dropping
         // the handle unregisters the session.
@@ -398,6 +470,7 @@ impl Engine {
 
     /// Other sessions on `rec`'s branch that are not already terminating.
     fn live_sessions_on(&self, rec: &BranchRecord, admin: &BranchAdminOptions) -> Vec<Arc<SessionShared>> {
+        self.sessions.stop_autovacuum(&rec.id, None);
         self.sessions
             .on_branch(&rec.id, admin.caller)
             .into_iter()
@@ -580,6 +653,7 @@ mod tests {
             server_port: None,
             cancel_key_len: 4,
             internal: false,
+            autovacuum: false,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

@@ -211,6 +211,10 @@ pub const SERVER_FILE_PROCS: &[&str] = &[
 
 /// Functions over session and transaction state, ACL columns and sizes, matched by `prosrc` (`age` also
 /// names the datetime functions).
+/// The builtin language validators (PG `fmgr_internal_validator`, `fmgr_c_validator`,
+/// `fmgr_sql_validator`, `plpgsql_validator`). The executor checks the function and its language.
+pub const VALIDATOR_PROCS: &[&str] = &["fmgr_internal_validator", "fmgr_c_validator", "fmgr_sql_validator", "plpgsql_validator"];
+
 pub const SESSION_STATE_SRCS: &[&str] = &[
     "inet_client_addr",
     "inet_client_port",
@@ -224,6 +228,22 @@ pub const SESSION_STATE_SRCS: &[&str] = &[
     "pg_tablespace_size_name",
     "pg_tablespace_databases",
     "pg_database_collation_actual_version",
+];
+
+/// `pg_stat_get_backend_*` on the sessions of the branch, which the catalog layer answers.
+const BACKEND_STATUS_PROCS: &[&str] = &[
+    "pg_stat_get_backend_idset",
+    "pg_stat_get_backend_pid",
+    "pg_stat_get_backend_dbid",
+    "pg_stat_get_backend_userid",
+    "pg_stat_get_backend_activity",
+    "pg_stat_get_backend_activity_start",
+    "pg_stat_get_backend_xact_start",
+    "pg_stat_get_backend_start",
+    "pg_stat_get_backend_client_addr",
+    "pg_stat_get_backend_client_port",
+    "pg_stat_get_backend_wait_event_type",
+    "pg_stat_get_backend_wait_event",
 ];
 
 /// Server signalling functions that `ImplModule` leaves unsupported and the executor implements.
@@ -318,6 +338,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| RECOVERY_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| WAL_POSITION_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SERVER_FILE_PROCS.contains(&p.name).then_some(FuncImpl::External))
+            .or_else(|| BACKEND_STATUS_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SIGNAL_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| STATS_IMPORT_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| LARGE_OBJECT_PROCS.contains(&p.name).then_some(FuncImpl::External))
@@ -325,6 +346,7 @@ fn module_lookup(p: &BuiltinProc) -> Option<FuncImpl> {
             .or_else(|| EVENT_TRIGGER_LISTING_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| EVENT_TRIGGER_REWRITE_PROCS.contains(&p.name).then_some(FuncImpl::External))
             .or_else(|| SESSION_STATE_SRCS.contains(&p.prosrc).then_some(FuncImpl::External))
+            .or_else(|| VALIDATOR_PROCS.contains(&p.prosrc).then_some(FuncImpl::External))
             .or_else(|| extra_types::lookup(p))
             .or_else(|| io_procs::lookup(p))
             .or_else(|| helpers::lookup(p)),

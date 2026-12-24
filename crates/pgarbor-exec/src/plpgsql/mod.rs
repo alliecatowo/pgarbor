@@ -25,6 +25,7 @@ use std::rc::Rc;
 use pgarbor_catalog::model::object::{Trigger, TriggerEvent};
 use pgarbor_catalog::model::{ArgMode, FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
+use pgarbor_types::datum::Record;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_sql::plpgsql::{compile_body, Compile, PlFunction, Routine};
 use pgarbor_types::{oids, Datum, TypeId};
@@ -41,9 +42,17 @@ thread_local! {
     static COMPILED: RefCell<HashMap<String, Rc<PlFunction>>> = RefCell::new(HashMap::new());
 }
 
+/// What loading the PL/pgSQL library does to the session: its settings' prefix is reserved.
+pub fn load_library(cx: &ExecContext) {
+    for warning in cx.se.guc.reserve_prefix("plpgsql") {
+        cx.se.notice(warning);
+    }
+}
+
 /// Compile (cached) the body of a routine. `CREATE FUNCTION` and `DO` have done it before; what is refused
 /// here was created with `check_function_bodies` off, or names an object that is gone.
 fn compile(cx: &ExecContext, body: &str, routine: &Routine) -> Result<Rc<PlFunction>> {
+    load_library(cx);
     let key = format!("{routine:?}\n{body}");
     if let Some(f) = COMPILED.with(|p| p.borrow().get(&key).cloned()) {
         return Ok(f);
@@ -81,6 +90,7 @@ pub fn call_function(
     args: Vec<Datum>,
     arg_types: Vec<TypeId>,
     result_type: TypeId,
+    collation: Oid,
 ) -> Result<CallOutput> {
     // Taken before any statement of the body runs, which may call other functions.
     let record_desc = cx.stmt.record_desc.take();
@@ -104,6 +114,7 @@ pub fn call_function(
     interp.ret_type = result_type;
     interp.record_desc = record_desc;
     interp.atomic = true;
+    interp.collation = collation;
     if result_type.oid == oids::TRIGGER || result_type.oid == oids::EVENT_TRIGGER {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -128,6 +139,12 @@ pub fn call_function(
             in_idx += 1;
         }
         let name = if a.name.is_empty() { format!("${}", pos + 1) } else { a.name.clone() };
+        let value = crate::record_check::readable(cx, ty.oid, value).map_err(|e| {
+            e.with_context_line(format!(
+                "PL/pgSQL function {} while storing call arguments into local variables",
+                interp.sig
+            ))
+        })?;
         let idx = interp.declare_var(cx, &name, ty, value)?;
         // `$n` names the n-th parameter, OUT parameters included.
         interp.param_slots.push(idx);
@@ -309,7 +326,11 @@ fn run_trigger_function(
         Some(_) if !trigger.row => Ok(None),
         Some((Datum::Record(values), ty)) => {
             let var_fields = interp.retval_fields.take();
-            returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref())
+            crate::record_check::readable(cx, ty.oid, Datum::Record(values))
+                .and_then(|value| match value {
+                    Datum::Record(values) => returned_trigger_row(cx, td, rowtype, values, ty, var_fields.as_deref()),
+                    _ => Err(PgError::internal("trigger function returned a scalar")),
+                })
                 .map(Some)
                 .map_err(|e| e.with_context_line(format!("PL/pgSQL function {}() during function exit", f.name)))
         }
@@ -324,19 +345,18 @@ fn returned_trigger_row(
     cx: &mut ExecContext,
     td: &TableDesc,
     rowtype: TypeId,
-    mut values: Vec<Datum>,
+    values: Record,
     ty: TypeId,
     var_fields: Option<&[(String, TypeId)]>,
 ) -> Result<Vec<Datum>> {
     let expected: Vec<&crate::tabledesc::ColDesc> = td.live_cols().collect();
-    if ty == rowtype && values.len() == expected.len() {
+    let own = pgarbor_types::record_version::own_type(ty.oid, &values);
+    let values = match crate::record_check::live_values(cx, ty.oid, Datum::Record(values)) {
+        Datum::Record(values) => values.into_fields(),
+        _ => Vec::new(),
+    };
+    if own == rowtype.oid && values.len() == expected.len() {
         return Ok(values);
-    }
-    if let Some(fields) = cx.se.env.composite_fields(ty.oid) {
-        // Named composites can carry slots for dropped attributes.
-        if values.len() == fields.len() {
-            values = values.into_iter().zip(fields.iter()).filter(|(_, f)| !f.dropped).map(|(v, _)| v).collect();
-        }
     }
     let want: Vec<(String, TypeId)> = expected.iter().map(|c| (c.name.clone(), c.ty)).collect();
     let got = rowmatch::RowColumns::of(cx, ty, var_fields);

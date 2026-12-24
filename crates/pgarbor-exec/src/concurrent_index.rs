@@ -120,6 +120,8 @@ fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, held: &mut SessionLo
 /// so the index of its TOAST table is replaced too.
 pub(crate) fn rebuild(cx: &mut ExecContext, table: Oid, indexes: &[Oid], space: Option<Oid>, whole: bool) -> Result<()> {
     let mut held = SessionLocks::default();
+    // An index expression must not drop an index while it is rebuilt (PG `CheckTableNotInUse`).
+    let _open = crate::in_use::InUse::new(cx.se.services.session_key(), indexes.to_vec());
     let rebuilt = rebuild_under(cx, table, indexes, space, whole, &mut held);
     held.release(cx).and(rebuilt)
 }
@@ -172,6 +174,22 @@ fn rebuild_under(
     indexes.iter().try_for_each(|index| rowstore::delete_relation_data(&mut ex, *index).map(drop))?;
     // The old indexes are gone even if an event trigger that runs at the end of the command fails.
     next_transaction(cx, true)
+}
+
+/// REINDEX CONCURRENTLY of the index of the TOAST table `toast` of `owner`. PGArbor keeps long values with
+/// their rows, so there are no entries to build: the index gets a new identity, once the transactions that
+/// write or delete such values are over.
+pub(crate) fn rebuild_toast(cx: &mut ExecContext, owner: Oid, toast: Oid) -> Result<()> {
+    let mut held = SessionLocks::default();
+    let rebuilt = held.lock(cx, toast).and_then(|()| {
+        next_transaction(cx, true)?;
+        wait_for_lockers(cx, toast, LockMode::Share)?;
+        change_catalog(cx, |ddl| ddl.rebuilt_toast_index(owner, true))?;
+        next_transaction(cx, true)?;
+        // Plans made before may still read the old index.
+        wait_for_lockers(cx, toast, LockMode::AccessExclusive)
+    });
+    held.release(cx).and(rebuilt)
 }
 
 /// The relations the session has locked in ShareUpdateExclusive mode, over the transactions of a command.

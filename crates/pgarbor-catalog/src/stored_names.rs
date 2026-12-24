@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
 use crate::env::CatalogEnv;
-use crate::model::{ObjClass, ObjectAddress, RelShape, StoredCast, StoredExpr};
 use crate::snapshot::UserTypeRef;
+use crate::model::{ObjClass, ObjectAddress, RelKind, RelShape, StoredCast, StoredExpr};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
@@ -380,10 +380,21 @@ impl CatalogEnv {
         out
     }
 
-    /// The shapes to record for a text printed again for this catalog, which writes every column there
-    /// is now.
+    /// The shapes to record for a text printed again for this catalog: it names (in its column alias
+    /// lists) every column a relation has now. A composite type keeps its width, because the alias list of
+    /// a function does not take the attributes the type gained.
     pub fn shapes_of_reprinted(&self, recorded: &[RelShape]) -> Vec<RelShape> {
-        recorded.iter().map(|old| self.shape_now(old.rel).unwrap_or_else(|| old.clone())).collect()
+        recorded
+            .iter()
+            .map(|old| {
+                let composite = self.snapshot().relation(old.rel).is_some_and(|r| r.kind == RelKind::CompositeType);
+                match self.shape_now(old.rel) {
+                    Some(now) if composite => RelShape { natts: old.natts, ..now },
+                    Some(now) => RelShape { function_natts: Some(old.function_natts.unwrap_or(old.natts)), ..now },
+                    None => old.clone(),
+                }
+            })
+            .collect()
     }
 
     fn shape_now(&self, rel: Oid) -> Option<RelShape> {
@@ -392,6 +403,7 @@ impl CatalogEnv {
             rel: rel.oid,
             natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
             dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+            function_natts: None,
         })
     }
 

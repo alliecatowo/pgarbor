@@ -14,7 +14,8 @@ def test_default_commands_match_frozen_real_cli(tmp_path):
     file = tmp_path / "fresh.pga"
     assert target._argv(target.command.create, file, None) == ["/bin/pgarbor", "create", str(file)]
     assert target._argv(target.command.serve, file, 5440) == [
-        "/bin/pgarbor", "serve", str(file), "--host", "127.0.0.1", "--port", "5440", "--branch", "main"]
+        "/bin/pgarbor", "serve", str(file), "--host", "127.0.0.1", "--port", "5440", "--branch", "main",
+        "-c", "autovacuum=off"]
 
 
 @pytest.mark.skipif(not os.environ.get("PGARBOR_REAL_BINARY"),

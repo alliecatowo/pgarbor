@@ -85,6 +85,14 @@ impl RelKind {
             RelKind::Toast => "toast table",
         }
     }
+    /// The object type word of a privilege error (PG `get_relkind_objtype`): a toast table is
+    /// reported as `table`, everything else as `description_word` does.
+    pub fn privilege_word(self) -> &'static str {
+        match self {
+            RelKind::Toast => "table",
+            other => other.description_word(),
+        }
+    }
     /// Kinds that hold rows in relation data space (`[relid][rowid]`): table, matview.
     pub fn has_storage(self) -> bool {
         matches!(self, RelKind::Table | RelKind::MatView | RelKind::Sequence | RelKind::Index | RelKind::Toast)
@@ -224,6 +232,9 @@ pub struct ColumnDefault {
     pub expr: StoredExpr,
 }
 
+/// The name in `attoptions` that is reserved for the attribute version (PG `ATTRIBUTE_VERSION_ATTOPTION`).
+pub const ATTRIBUTE_VERSION_OPTION: &str = "pg_attver";
+
 /// One column (`pg_attribute` row with attnum > 0).
 ///
 /// Invariants:
@@ -286,6 +297,10 @@ pub struct Column {
     /// What a dropped column keeps of its type: `attlen`, `attbyval`, `attalign`, `attstorage`.
     #[serde(default)]
     pub dropped_layout: Option<(i16, bool, u8, u8)>,
+    /// The attribute version (PG `pg_attver` in `attoptions`): when the type of this attribute, or of one
+    /// before it, last changed. 0 for attributes older than attribute versions.
+    #[serde(default)]
+    pub version: u64,
 }
 
 fn default_true() -> bool {
@@ -316,6 +331,7 @@ impl Column {
             storage: None,
             compression: None,
             dropped_layout: None,
+            version: 0,
         }
     }
     /// PG's name for a dropped column: `........pg.dropped.<attnum>........`.
@@ -379,13 +395,21 @@ pub struct PartitionKey {
 
 /// OIDs of the TOAST table of a relation and of its index. Long values are stored with their row, so these
 /// relations exist in the catalogs only: `snapshot::build` derives them from their owner.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToastTable {
     pub table: Oid,
     pub index: Oid,
+    /// `relfilenode` of the table after a VACUUM FULL that rewrote only the TOAST table, otherwise 0: its OID.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub table_filenode: Oid,
     /// `relfilenode` of the index after a rebuild, otherwise 0: its OID.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub index_filenode: Oid,
+    /// Names given by `ALTER ... RENAME`; otherwise they follow the OID of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_name: Option<String>,
 }
 
 fn is_zero(oid: &Oid) -> bool {
@@ -396,6 +420,10 @@ fn is_zero(oid: &Oid) -> bool {
 pub const TOAST_OPTION: &str = "toast.";
 
 impl Relation {
+    /// The version of the last attribute, the highest one (PG `TupleDescGetVersion`).
+    pub fn last_version(&self) -> u64 {
+        self.columns.last().map_or(0, |c| c.version)
+    }
     /// The TOAST table and its index as catalog objects (PG `create_toast_table`).
     pub fn toast_objects(&self) -> Option<(Relation, Index)> {
         const OID: Oid = 26;
@@ -403,7 +431,12 @@ impl Relation {
         const BYTEA: Oid = 17;
         const OID_OPS: Oid = 1981;
         const INT4_OPS: Oid = 1978;
-        let toast = self.toast?;
+        let toast = self.toast.as_ref()?;
+        // Those of temporary tables are in the session's own TOAST schema.
+        let namespace = match self.persistence {
+            Persistence::Temp => crate::temp_schema::toast_namespace_of_temp(self.namespace),
+            _ => PG_TOAST_NAMESPACE,
+        };
         let column = |attnum, name: &str, ty| Column {
             storage: Some(b'p'),
             ..Column::new(attnum, name, TypeId::of(ty), 0)
@@ -421,11 +454,12 @@ impl Relation {
             descending: false,
             nulls_first: false,
             stat_target: None,
+            opclass_options: Vec::new(),
         };
-        let index = Index { filenode: toast.index_filenode,
+        let index = Index { checked_with: 0, filenode: toast.index_filenode,
             oid: toast.index,
-            name: format!("pg_toast_{}_index", self.oid),
-            namespace: PG_TOAST_NAMESPACE,
+            name: toast.index_name.clone().unwrap_or_else(|| format!("pg_toast_{}_index", self.oid)),
+            namespace,
             table: toast.table,
             owner: self.owner,
             method: IndexMethod::Btree,
@@ -448,11 +482,12 @@ impl Relation {
             parent: 0,
             tablespace: self.tablespace,
             citext_by_ctype: true,
+            keys_by_opclass: true,
         };
-        let table = Relation { filenode: 0,
+        let table = Relation { filenode: toast.table_filenode,
             oid: toast.table,
-            name: format!("pg_toast_{}", self.oid),
-            namespace: PG_TOAST_NAMESPACE,
+            name: toast.name.clone().unwrap_or_else(|| format!("pg_toast_{}", self.oid)),
+            namespace,
             kind: RelKind::Toast,
             owner: self.owner,
             persistence: self.persistence,
@@ -707,5 +742,20 @@ impl Relation {
     }
     pub fn is_view(&self) -> bool {
         matches!(self.kind, RelKind::View)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RelKind;
+
+    /// PG `get_relkind_objtype`: a permission error names a TOAST table `table`, while object
+    /// descriptions keep `toast table` (`REINDEX TABLE pg_toast.pg_toast_1262` by a role without rights).
+    #[test]
+    fn privilege_word_names_toast_as_table() {
+        assert_eq!(RelKind::Toast.privilege_word(), "table");
+        assert_eq!(RelKind::Toast.description_word(), "toast table");
+        assert_eq!(RelKind::Index.privilege_word(), "index");
+        assert_eq!(RelKind::MatView.privilege_word(), "materialized view");
     }
 }

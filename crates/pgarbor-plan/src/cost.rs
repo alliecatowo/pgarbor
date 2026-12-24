@@ -21,13 +21,13 @@
 //!   inner_cost`.
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr, SubLinkKind};
 use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
-use crate::relstats::RelEstimate;
+use crate::relstats::{comparison_name, RelEstimate};
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, LogicalSetKind, ScanSource};
-use crate::plan::{CteBodyPlan, Estimate, JoinType, SetOpCmd};
+use crate::plan::{Estimate, JoinType, SetOpCmd};
 
 // PG `utils/adt/selfuncs.c` default selectivities and `optimizer/path/costsize.c` constants.
 const DEFAULT_EQ_SEL: f64 = 0.005;
@@ -84,14 +84,12 @@ pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
         }
         ScanSource::Values { rows } => Ok(rows.len() as f64),
         ScanSource::Cte { cte_id } => match st.ctes.get(*cte_id as usize) {
-            Some(cte) => Ok(match &cte.body {
-                CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => n.est.rows,
-                CteBodyPlan::Recursive { non_recursive, .. } => non_recursive.est.rows,
-            }),
+            Some(cte) => Ok(crate::initplans::cte_estimate(&cte.body).rows),
             None => Ok(opts.default_table_rows),
         },
-        // The working table of a recursive CTE has no estimate of its own: use the default.
-        ScanSource::WorkTable { .. } => Ok(opts.default_table_rows),
+        ScanSource::WorkTable { cte_id } => {
+            Ok(st.recursion_seeds.get(cte_id).map_or(opts.default_table_rows, |seed| crate::initplans::worktable_rows(*seed)))
+        }
         ScanSource::Transition { table, .. } => Ok(table.rows.len() as f64),
         ScanSource::OneRow => Ok(1.0),
     }
@@ -163,7 +161,24 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
                 DEFAULT_UNK_SEL
             }
         }
+        ExprKind::BooleanTest(t) => boolean_test(t.test, sel_of(&t.arg)),
+        // `boolvarsel` without statistics, `function_selectivity`.
+        ExprKind::Column(_) | ExprKind::Param(_) => 0.5,
+        ExprKind::FuncCall(_) => 0.333_333_3,
+        // A row compared with a sub-select is one sub-plan to PG's `clause_selectivity`, which knows nothing of it.
+        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => 0.5,
+        ExprKind::SubPlan(sub) if sub.kind == SubLinkKind::Row => 0.5,
         _ => DEFAULT_UNK_SEL,
+    }
+}
+
+/// `booltestsel` without statistics, if the tested expression is true in the share `is_true` of the rows.
+pub(crate) fn boolean_test(test: BoolTestKind, is_true: f64) -> f64 {
+    match test {
+        BoolTestKind::IsUnknown => DEFAULT_UNK_SEL,
+        BoolTestKind::IsNotUnknown => NOT_EQ_SEL,
+        BoolTestKind::IsTrue | BoolTestKind::IsNotFalse => is_true,
+        BoolTestKind::IsFalse | BoolTestKind::IsNotTrue => 1.0 - is_true,
     }
 }
 
@@ -175,7 +190,7 @@ fn op_selectivity(o: &OpExpr) -> f64 {
     if let Some(sel) = geometric_selectivity(o) {
         return sel;
     }
-    match o.op.name.as_str() {
+    match comparison_name(&o.op.name) {
         "=" => DEFAULT_EQ_SEL,
         "<>" => NOT_EQ_SEL,
         "<" | "<=" | ">" | ">=" => DEFAULT_INEQ_SEL,
@@ -222,7 +237,7 @@ fn range_bound(e: &BoundExpr) -> Option<(ColumnRef, Bound)> {
         ExprKind::Op(o) => o,
         _ => return None,
     };
-    let dir = match o.op.name.as_str() {
+    let dir = match comparison_name(&o.op.name) {
         ">" | ">=" => Bound::Lower,
         "<" | "<=" => Bound::Upper,
         _ => return None,
