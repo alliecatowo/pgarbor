@@ -5,6 +5,7 @@ mod extended;
 mod freeze;
 mod heap_count;
 pub(crate) mod sizes;
+pub(crate) mod store;
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -699,7 +700,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         return Ok(());
     }
     // The holder it waited for may have changed or dropped the relation: look again.
-    if cx.txn.catalog_moved_on()? {
+    if cx.txn.catalog_moved_on()? || store::moved_on(cx, oid)? {
         return Err(error::catalog_retry());
     }
     let Some((_, name, kind)) = snap.class_identity(shown) else {
@@ -769,30 +770,25 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         None
     };
     if v.analyze || v.process_main {
-        crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(oid, |s| {
-                let kept = (s.frozen_xid, s.freeze_limit);
-                *s = stats;
-                (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
-            })?;
-            d.clear_sticky_flags(oid)
+        store::store(cx, oid, |s| {
+            let kept = (s.frozen_xid, s.freeze_limit);
+            *s = stats;
+            (s.frozen_xid, s.freeze_limit) = frozen.map_or(kept, |f| (f.frozen_xid, f.freeze_limit));
         })?;
     }
     if let Some(toast) = toast {
-        crate::ddl_driver::run_ddl(cx, move |d| {
-            d.update_stats(toast.relation, |s| {
-                *s = toast;
-                if let Some(f) = frozen {
-                    (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
-                }
-            })
+        store::store(cx, toast.relation, |s| {
+            *s = toast;
+            if let Some(f) = frozen {
+                (s.frozen_xid, s.freeze_limit) = (f.frozen_xid, f.freeze_limit);
+            }
         })?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {
         crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
-    // After the catalog: taking its lock may restart the statement, which must not have written yet.
+    // After the catalog: the rebuild of VACUUM FULL takes its lock, which may restart the statement.
     match space {
         SpaceChange::None => {}
         SpaceChange::Vacuumed(outcome, indexes, free) => {
@@ -825,6 +821,14 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         if v.analyze {
             stats.analyzed(oid, live, dead, elapsed);
         }
+    }
+    // Last, so that the lock of the schema is held only until the commit. PostgreSQL never waits here; when
+    // the lock is taken, the flags stay for the next run.
+    if (v.analyze || v.process_main)
+        && cx.se.env.snapshot().has_stale_class_flags(oid)
+        && cx.txn.try_lock_ddl(false)?
+    {
+        crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
     }
     Ok(())
 }
