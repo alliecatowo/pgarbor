@@ -414,6 +414,7 @@ mod index_build_statistics;
 
 mod vacuum_cost_delay;
 mod view_only;
+mod view_generated_aliases;
 mod view_function_row_columns;
 mod procedural_execute;
 mod update_array_targets;

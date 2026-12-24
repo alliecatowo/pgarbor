@@ -577,7 +577,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
         b.inherited.push(rel.oid);
     }
     let mut entry = relation_range_entry(b, rel, alias_name.as_deref(), only)?;
-    entry.written_alias = alias.is_some();
+    entry.written_alias = alias.is_some() && !alias_name.as_deref().is_some_and(|a| b.env.stored_alias_is_generated(a));
     if let Some(a) = alias {
         apply_column_aliases(b, &mut entry, a)?;
     }

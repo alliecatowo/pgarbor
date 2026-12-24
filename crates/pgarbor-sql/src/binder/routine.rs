@@ -1237,7 +1237,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
         }
     }
     let shapes = b.env.shapes_of(&depends_on);
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, null_const: false });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, shapes, generated_aliases: Vec::new(), null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 

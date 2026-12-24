@@ -364,6 +364,7 @@ pub fn type_default_of(snap: &pgarbor_catalog::CatalogSnapshot, ty: Oid) -> Opti
     match &obj.def {
         TypeDef::Domain { default: Some(d), .. } => Some(d.clone()),
         TypeDef::Base(base) => base.default.as_deref().map(|text| StoredExpr {
+            generated_aliases: Vec::new(),
             sql: format!("'{}'", text.replace('\'', "''")),
             bound: None,
             depends_on: Vec::new(),
