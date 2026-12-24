@@ -76,3 +76,20 @@ fn on_conflict_checks_policies_before_the_where_clause() {
         &[(&format!("{insert} false"), refused), (&format!("{insert} 1 / (length(c.secret) - 6) > 0"), refused)],
     );
 }
+
+/// CVE-2026-116311: DROP OWNED leaves the policies of a table the caller does not own.
+#[test]
+fn drop_owned_leaves_policies_of_other_owners() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE eve; CREATE TABLE d(id int, owner name); INSERT INTO d VALUES (1, 'eve'), (2, 'bob')");
+    execute(&mut s, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO eve");
+    execute(&mut s, "CREATE POLICY a ON d USING (true)");
+    execute(&mut s, "CREATE POLICY only_own ON d AS RESTRICTIVE TO eve USING (owner = current_user)");
+    execute(&mut s, "SET ROLE eve");
+    let warnings = s.simple_query("DROP OWNED BY eve").expect("drop owned");
+    let notices: Vec<String> = warnings.iter().flat_map(|o| o.notices.iter().map(|n| n.message.clone())).collect();
+    assert!(notices.contains(&"role \"eve\" could not be removed from policy \"only_own\" for table \"d\"".to_string()), "{notices:?}");
+    execute(&mut s, "RESET ROLE; GRANT ALL ON d TO eve; SET ROLE eve");
+    check(&mut s, &[("SELECT count(*) FROM d", "1")]);
+}

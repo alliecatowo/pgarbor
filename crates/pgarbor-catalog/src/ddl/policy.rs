@@ -2,8 +2,9 @@
 //! Policies live inside their table's `Relation::policies`; dropping the table drops them.
 use crate::errors;
 use crate::model::{ObjClass, ObjectAddress, Policy, RelKind, StoredExpr};
+use crate::acl::RoleGraph;
 use crate::txn::CatalogTxn;
-use pgarbor_common::{Oid, PgError, Result, SqlState, FIRST_NORMAL_OID};
+use pgarbor_common::{Oid, PgError, Result, Severity, SqlState, FIRST_NORMAL_OID};
 
 /// Input of [`CatalogTxn::create_policy`] (the binder resolved names and bound the expressions).
 #[derive(Clone, Debug, PartialEq)]
@@ -125,15 +126,28 @@ impl<'a> CatalogTxn<'a> {
     /// DROP OWNED cleanup of policy role lists (PG `RemoveRoleFromObjectPolicy`): the dropped roles leave
     /// every policy's TO list, and a policy left with no roles is dropped. Permission was checked by the caller.
     pub(crate) fn remove_roles_from_policies(&mut self, roles: &[Oid]) -> Result<()> {
-        let snap = self.snapshot()?;
+        let env = self.env()?;
+        let snap = env.snapshot();
+        let graph = RoleGraph::build(snap, env.database())?;
+        let caller = self.current_user();
         let mut touched: Vec<(Oid, Vec<String>)> = Vec::new();
         for rel in snap.user_relations() {
-            let names: Vec<String> = rel
-                .policies
-                .iter()
-                .filter(|p| p.roles.iter().any(|r| roles.contains(r)))
-                .map(|p| p.name.clone())
-                .collect();
+            let owned = graph.has_privs_of_role(caller, rel.owner)?;
+            let mut names = Vec::new();
+            for policy in &rel.policies {
+                for role in policy.roles.iter().filter(|r| roles.contains(r)) {
+                    // Only the table owner can take a role out of a policy, or a role could lift a
+                    // restrictive policy off itself (18.7 `RemoveRoleFromObjectPolicy`).
+                    if !owned {
+                        let name = snap.role(*role).map(|r| r.name.clone()).unwrap_or_default();
+                        let message =
+                            format!("role \"{name}\" could not be removed from policy \"{}\" for table \"{}\"", policy.name, rel.name);
+                        self.notice(PgError::new(SqlState(*b"01006"), message).with_severity(Severity::Warning));
+                    } else if !names.contains(&policy.name) {
+                        names.push(policy.name.clone());
+                    }
+                }
+            }
             if !names.is_empty() {
                 touched.push((rel.oid, names));
             }
