@@ -664,9 +664,18 @@ fn collect_dml<'q>(
                 match &oc.arbiter.spec {
                     ArbiterSpec::Any => {},
                     ArbiterSpec::Constraint { oid, .. } => d.add(ObjAddr::new(ObjClass::Constraint, *oid)),
-                    ArbiterSpec::Inferred { elements, predicate, .. } => {
+                    ArbiterSpec::Inferred { elements, predicate, quals } => {
                         for e in elements.iter().chain(predicate) {
                             collect_expr(e, stack, d)?;
+                        }
+                        // The COLLATE and operator class written on an element are stored with the action too.
+                        for q in quals {
+                            if q.collation != 0 {
+                                d.add(ObjAddr::new(ObjClass::Collation, q.collation));
+                            }
+                            if q.opclass != 0 {
+                                d.add(ObjAddr::new(ObjClass::OpClass, q.opclass));
+                            }
                         }
                     }
                 }
