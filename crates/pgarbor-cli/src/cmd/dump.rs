@@ -526,7 +526,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let comments=super::dump_extras::comments(s,&mut blockers)?;
     let rules=super::dump_extras::rules(s,&mut blockers)?;
     let mut relation_privileges=super::dump_extras::schema_privileges(s,&mut blockers)?;
-    relation_privileges.extend(super::dump_extras::relation_privileges(s,&mut blockers)?);
+    let access=super::dump_extras::relation_privileges(s,&mut blockers)?;
+    relation_privileges.extend(access.privileges);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
     let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers,args.data_only)?;
@@ -848,7 +849,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                 _=>blockers.push(format!("{qualified} (table): constraint {} has an unsupported type",quote_ident(required(&c,0)?)?)),
             }
         }
-        for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
+        for i in text_rows(s,&format!("SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i LEFT JOIN pg_constraint c ON c.conindid=i.indexrelid AND c.contype IN ('p','u','x') WHERE i.indrelid={oid} AND c.oid IS NULL ORDER BY i.indexrelid"))? {indexes.push(format!("{};\n",required(&i,0)?));}
         // A table with no columns at all is loaded as DEFAULT VALUES rows; one whose columns are all
         // generated has no way to receive its rows yet.
         if names.is_empty() && !zero_columns {
@@ -857,9 +858,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         // A partitioned table holds no rows of its own; its partitions are dumped instead.
         if kind=="r" {tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});}
     }
-    // A partition's index joins its parent's index once both exist. An index that backs a constraint
-    // is attached by the constraint itself.
-    let constraint_indexes:std::collections::HashSet<String>=text_rows(s,"SELECT conindid FROM pg_constraint WHERE conindid<>0")?.iter().map(|r|required(r,0).map(str::to_owned)).collect::<CliResult<_>>()?;
+    // A partition's index joins its parent's index once both exist. A constraint that creates an index
+    // attaches it itself. A foreign key only names one, so it does not count here or above.
+    let constraint_indexes:std::collections::HashSet<String>=text_rows(s,"SELECT conindid FROM pg_constraint WHERE contype IN ('p','u','x')")?.iter().map(|r|required(r,0).map(str::to_owned)).collect::<CliResult<_>>()?;
     for row in text_rows(s,"SELECT i.inhparent, i.inhrelid FROM pg_inherits i JOIN pg_class c ON c.oid=i.inhrelid WHERE c.relkind IN ('i','I') ORDER BY i.inhrelid")? {
         if constraint_indexes.contains(required(&row,0)?) {continue;}
         let name=|oid:&str|->CliResult<String>{
@@ -871,7 +872,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     let statistics=if args.data_only {Vec::new()} else {super::dump_extras::extended_statistics(s,&mut blockers)?};
     let index_settings=super::dump_extras::index_settings(s)?;
     if args.data_only {routines.clear();}
-    let views=super::dump_objects::views(s,&relations,&mut blockers)?;
+    let views=super::dump_objects::views(s,&relations,&access.view_owners,&mut blockers)?;
     // Indexes and materialized views take their tablespace after they are created.
     let mut moves=String::new();
     if !args.data_only {for r in &relations {
@@ -901,7 +902,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         blockers.retain(|b|seen.insert(b.clone()));
         return Err(refuse(&blockers));
     }
-    if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults) {text.push_str(&ddl);}}
+    // Index builds and refreshes run as the owner, so owners are set before any of them. An owned
+    // sequence follows its table, so the tables change owner after OWNED BY.
+    if !args.data_only {for ddl in owned.into_iter().chain(delayed_defaults).chain(access.owners) {text.push_str(&ddl);}}
     let mut rows=0;
     // Rows that name an index or an index-backed constraint only load once it exists, so such a dump
     // builds them all before its rows. A row type may hold such a name in any of its fields.
@@ -928,7 +931,6 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // follow the views, since one may be on a materialized view that must exist first. So do the index settings:
     // a materialized view's indexes are created with it.
     if !args.data_only {for ddl in after_rows.into_iter().chain(foreign_keys).chain(index_defaults).chain([views.definitions, view_defaults, moves]).chain(index_settings).chain(statistics).chain(triggers) {text.push_str(&ddl);}}
-    if !args.schema_only {text.push_str(&views.refreshes);}
     // Positions are restored after everything else, so that nothing moves a restored sequence.
     // By name, so that a restored database, which numbers its objects anew, dumps the same text.
     if !args.schema_only {
@@ -941,5 +943,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     text.push_str(&large_creates);
     if !args.schema_only {text.push_str(&large_contents);}
     if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments).chain(super::dump_extras::event_triggers(s)?) {text.push_str(&c);}}
+    // A refresh runs the view's query as its owner, who may read only once the privileges are back.
+    if !args.schema_only {text.push_str(&views.refreshes);}
     Ok((text,tables.len(),rows))
 }

@@ -459,11 +459,22 @@ fn acl_statements(s: &mut pgarbor::Session, roles: &std::collections::HashMap<St
     Ok(statements)
 }
 
+/// The statements for who owns and may use the relations. They are apart because a reload needs the
+/// owners early and the privileges late.
+#[derive(Default)]
+pub(super) struct RelationAccess {
+    /// Of tables and sequences.
+    pub owners: Vec<String>,
+    /// Of views and materialized views, by OID, to go with their definitions.
+    pub view_owners: std::collections::HashMap<String, String>,
+    pub privileges: Vec<String>,
+}
+
 /// `ALTER ... OWNER TO` and the privileges of the user relations whose owner is not the bootstrap
 /// superuser or whose ACL is set. Indexes follow their table, so they have no statements of their own.
-pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
+pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<RelationAccess> {
     let roles = role_names(s)?;
-    let mut statements = Vec::new();
+    let mut access = RelationAccess::default();
     for r in text_rows(s, "SELECT c.oid, n.nspname, c.relname, c.relkind, c.relowner, c.relacl IS NOT NULL, EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid='pg_class'::regclass AND d.objid=c.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i')) FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid >= 16384 AND c.relkind IN ('r','p','v','m','S') AND (c.relowner <> 10 OR c.relacl IS NOT NULL) ORDER BY c.oid")? {
         let object = qualified_name(required(&r, 1)?, required(&r, 2)?)?;
         let (kind, grant_kind) = match required(&r, 3)? {
@@ -478,14 +489,19 @@ pub(super) fn relation_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<S
         let owned_sequence = kind == "SEQUENCE" && required(&r, 6)? == "t";
         if owner != OWNER && !owned_sequence {
             let name = roles.get(owner).ok_or_else(|| CliError::internal("relation names a missing owner"))?;
-            statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
+            let statement = format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?);
+            if matches!(kind, "VIEW" | "MATERIALIZED VIEW") {
+                access.view_owners.insert(required(&r, 0)?.to_owned(), statement);
+            } else {
+                access.owners.push(statement);
+            }
         }
         if required(&r, 5)? == "t" {
             let source = format!("pg_class c, aclexplode(c.relacl) a WHERE c.oid={}", required(&r, 0)?);
-            statements.extend(acl_statements(s, &roles, &source, &object, owner, grant_kind, kind, blockers)?);
+            access.privileges.extend(acl_statements(s, &roles, &source, &object, owner, grant_kind, kind, blockers)?);
         }
     }
-    Ok(statements)
+    Ok(access)
 }
 
 /// `ALTER SCHEMA ... OWNER TO` and the privileges of the schemas, `public` among them when they are

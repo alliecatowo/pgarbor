@@ -25,12 +25,19 @@ fn dump_writes_collations_comments_and_policies_for_a_reload() {
 
 /// Dumps what `setup` makes, loads the dump into a new file, and asks both the same questions.
 fn reloads_alike(setup: &str, questions: &[&str]) {
+    reloads_alike_into("SELECT 1",setup,questions)
+}
+
+/// `globals` runs on both files first: a dump does not create roles.
+fn reloads_alike_into(globals: &str, setup: &str, questions: &[&str]) {
     let c=Cli::new(); c.init();
+    json_ok(c.sql("main",globals));
     json_ok(c.sql("main",setup));
     let dump=c.dir.path().join("dump.sql");
     ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
     let copy=c.dir.path().join("copy.pgarbor");
     ok(c.run(&["init",path(&copy)]));
+    json_ok(c.run(&["--json","exec",path(&copy),"--branch","main","-c",globals]));
     ok(c.run(&["import",path(&dump),"--db",path(&copy)]));
     let again=c.dir.path().join("again.sql");
     ok(c.run(&["dump",path(&copy),"--output",path(&again)]));
@@ -272,4 +279,43 @@ fn a_check_that_calls_a_definer_routine_sees_the_routine_owner_the_source_had() 
         json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
     };
     assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}
+
+/// A foreign key names a unique index that no constraint owns. The index and its partitions'
+/// attachments are still the dump's to write.
+#[test]
+fn a_reload_keeps_unique_indexes_that_only_a_foreign_key_names() {
+    reloads_alike(
+        "CREATE TABLE p(a int) PARTITION BY RANGE (a); CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10); \
+         CREATE UNIQUE INDEX pi ON p(a); CREATE TABLE cp(a int REFERENCES p(a)); \
+         CREATE TABLE s(a int); CREATE UNIQUE INDEX si ON s(a); CREATE TABLE cs(a int REFERENCES s(a)); \
+         INSERT INTO p VALUES (1); INSERT INTO cp VALUES (1); INSERT INTO s VALUES (1); INSERT INTO cs VALUES (1)",
+        &[
+            "SELECT indexrelid::regclass::text, indisvalid, indisunique FROM pg_index WHERE indrelid::regclass::text IN ('p','p1','s') ORDER BY 1",
+            "SELECT conrelid::regclass::text, conname, conindid::regclass::text FROM pg_constraint WHERE contype='f' ORDER BY 1, 2",
+            "SELECT inhrelid::regclass::text, inhparent::regclass::text FROM pg_inherits ORDER BY 1",
+        ],
+    );
+}
+
+/// PostgreSQL builds indexes and refreshes materialized views as their owner, so a reload must set
+/// the owner first: `f` fails for anyone else, and `m` records who ran its query.
+#[test]
+fn a_reload_runs_the_code_of_an_object_as_its_owner() {
+    reloads_alike_into(
+        "CREATE ROLE stack12_o; CREATE ROLE stack12_r",
+        "CREATE SCHEMA s; GRANT USAGE, CREATE ON SCHEMA s TO stack12_o, stack12_r; SET ROLE stack12_o; \
+         CREATE FUNCTION s.f(int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \
+           $$BEGIN IF current_user <> 'stack12_o' THEN RAISE EXCEPTION 'f run by %', current_user; END IF; RETURN $1; END$$; \
+         CREATE TABLE s.t(a int PRIMARY KEY, b int); CREATE INDEX ti ON s.t (s.f(b)); INSERT INTO s.t VALUES (1,1); \
+         CREATE MATERIALIZED VIEW s.m AS SELECT current_user::text AS u, a FROM s.t; CREATE INDEX mi ON s.m (s.f(a)); \
+         CREATE VIEW s.v AS SELECT a FROM s.t; CREATE MATERIALIZED VIEW s.mm AS SELECT current_user::text AS u FROM s.v; \
+         REVOKE INSERT ON s.m FROM stack12_o; GRANT REFERENCES ON s.t TO stack12_r; RESET ROLE; \
+         SET ROLE stack12_r; CREATE TABLE s.c(a int REFERENCES s.t); INSERT INTO s.c VALUES (1); RESET ROLE",
+        &[
+            "SELECT u, a FROM s.m",
+            "SELECT u FROM s.mm",
+            "SELECT relname, pg_get_userbyid(relowner), relacl::text FROM pg_class WHERE relnamespace = 's'::regnamespace ORDER BY 1",
+        ],
+    );
 }
