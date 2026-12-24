@@ -1,11 +1,11 @@
-//! Static description of one configuration parameter (PostgreSQL 18.6 `pg_settings` row) and the
+//! Static description of one configuration parameter (PostgreSQL 18.7 `pg_settings` row) and the
 //! table generated from the oracle (`guc_table.rs`, produced by `gen/gen_guc.py`). Fully implemented,
 //! frozen (v1).
 //!
 //! The generated table contains EVERY GUC of PG 18.7 (400 rows) with exact names (mixed case such as
 //! `DateStyle`, `TimeZone`, `IntervalStyle`), categories, descriptions, contexts, types, ranges, enum
 //! values and boot values. PGArbor overrides a few defaults (see `gen/gen_guc.py`): `server_version`
-//! `18.6`, `application_name` empty, `client_encoding` `UTF8`, `TimeZone` `UTC`, `server_encoding`
+//! `18.7`, `application_name` empty, `client_encoding` `UTF8`, `TimeZone` `UTC`, `server_encoding`
 //! `UTF8`, `data_directory` empty, `lc_*` `C.UTF-8`. Parameters PGArbor does not implement behaviorally
 //! (autovacuum, WAL, replication, ...) are accepted by SET (when their context allows) and stored,
 //! exactly like PG stores them; they have no effect.

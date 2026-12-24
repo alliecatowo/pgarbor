@@ -27,7 +27,7 @@
 //!   `[{"columns":[{"name":..,"type_oid":..}],"rows":[[..]],"tag":".."}]` produced by a small hand-written
 //!   serializer (this crate has no serde); strings escaped per RFC 8259, NULL as `null`.
 //! * `txn_status(session) -> u8` (`I`/`T`/`E`), `cancel(session)`, `branch_create(db, name, from)`,
-//!   `branch_list(db) -> Vec<String>`, `branch_delete(db, name)`, `version() -> &'static str` (`18.6`).
+//!   `branch_list(db) -> Vec<String>`, `branch_delete(db, name)`, `version() -> &'static str` (`18.7`).
 //! Handles are released by the matching `*_close`; leaking one leaks only that object.
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
