@@ -1001,7 +1001,10 @@ pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundAr
     if q.catalog.is_none() && q.schema.is_none() {
         // `rec.*` names a PL/pgSQL row or record variable's whole row before any FROM item (PG
         // `plpgsql_post_column_ref`).
-        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || Ok(None))?;
+        // The FROM whole-row lookup is the hook's column side, so the configured conflict policy sees both.
+        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || {
+            Ok(scope::whole_row_qualified(b, None, &q.name, q.pos)?.map(|row| row.expr))
+        })?;
         if let Some(e) = var {
             return Ok(BoundArg::new(e, q.pos));
         }
