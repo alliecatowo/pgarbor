@@ -220,6 +220,13 @@ pub fn composite_param(src: &SourceMap, qualifier: &[String]) -> Result<Option<B
     with_hook(src, |h| if h.composite_params() { h.resolve(outer, name, None) } else { Ok(None) })
 }
 
+/// What `$n` of the statement with source `src` names when the routine around it has a variable of that
+/// name: PL/pgSQL reads `$1` as the variable its first parameter is, so that `$1` and the parameter's name are
+/// one and the same expression.
+pub(crate) fn numbered_variable(src: &SourceMap, n: u32, pos: Option<u32>) -> Result<Option<BoundExpr>> {
+    with_hook(src, |h| h.resolve(&[], &format!("${n}"), pos))
+}
+
 thread_local! {
     /// Sources whose `$n` references are not limited by the routine around them ([`unlimited_params`]).
     static UNLIMITED: RefCell<Vec<*const SourceMap>> = const { RefCell::new(Vec::new()) };
