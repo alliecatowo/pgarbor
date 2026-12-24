@@ -1,0 +1,23 @@
+//! Equality of two types of one operator family is a hash and merge join condition, as in PostgreSQL 18.6.
+use pgarbor::{Database, SessionOptions, StatementResult};
+use pgarbor_types::Datum;
+
+#[test]
+fn integers_of_two_widths_join_by_hash_and_merge() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE n(x int2); CREATE TABLE w(x int8); INSERT INTO n SELECT generate_series(1, 1000); \
+         INSERT INTO w SELECT generate_series(501, 1500); ANALYZE n; ANALYZE w; SET enable_nestloop = off",
+    )
+    .expect("setup");
+    for (off, node) in [("enable_mergejoin", "Hash Join"), ("enable_hashjoin", "Merge Join")] {
+        s.simple_query(&format!("RESET enable_mergejoin; RESET enable_hashjoin; SET {off} = off")).expect("set");
+        let out = s.simple_query("EXPLAIN (COSTS OFF) SELECT count(*) FROM n, w WHERE n.x = w.x").expect("explain");
+        let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+        assert!(rows.iter().any(|r| matches!(&r[0], Datum::Text(line) if line.contains(node))), "{node}: {rows:?}");
+        let out = s.simple_query("SELECT count(*) FROM n, w WHERE n.x = w.x").expect("join");
+        let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+        assert_eq!(rows[0][0], Datum::Int8(500), "{node}");
+    }
+}

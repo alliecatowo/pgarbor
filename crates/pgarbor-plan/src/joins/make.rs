@@ -1,4 +1,5 @@
 //! From the chosen path to plan nodes (PG `createplan.c`).
+use pgarbor_types::join_key::join_key_type;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ExprKind, OpRef};
 
@@ -25,11 +26,11 @@ pub(crate) fn can_hash(st: &PlannerState, e: &BoundExpr) -> bool {
 }
 
 /// Whether the executor can hash or merge by this condition: it compares the keys of values of one type, so the operator
-/// has to be the usual one of the type.
+/// has to be the usual one of the type, or of two types one of which widens to the other.
 pub(crate) fn can_compare(st: &PlannerState, c: &Clause) -> bool {
     let ExprKind::Op(o) = &c.expr.kind else { return false };
     let Some((a, b)) = c.operands() else { return false };
-    let usual = o.op.name == "=" && a.ty == b.ty && a.ty.oid != pgarbor_types::oids::RECORD;
+    let usual = o.op.name == "=" && join_key_type(a.ty, b.ty).is_some() && a.ty.oid != pgarbor_types::oids::RECORD;
     usual && is_orderable(st.ctx.env, a.ty).unwrap_or(false) && can_hash(st, a)
 }
 
