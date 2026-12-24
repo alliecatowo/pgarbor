@@ -5,7 +5,9 @@
 //! so are joins of tables where a partition of one can have the keys of two partitions of another.
 use std::rc::Rc;
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_catalog::index_am;
+use pgarbor_catalog::partition::key_items;
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 
 use crate::context::PlannerState;
@@ -111,7 +113,19 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
-            if i == j && a != b {
+            // PG `have_partkey_equi_join`: the clause's collation is the key's `partcollation`, and its operator
+            // belongs to the key's operator family. Rows the clause calls equal then share a partition.
+            let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
+            let agrees = |t: usize| {
+                let Some(rel) = tables.get(t).and_then(|table| st.ctx.env.snapshot().relation(table.table.oid)) else {
+                    return false;
+                };
+                key_items(st.ctx.env, rel).get(i).is_some_and(|item| {
+                    item.collation == o.op.collation
+                        && index_am::opclass_family(st.ctx.env, item.opclass).is_some_and(|f| families.contains(&f))
+                })
+            };
+            if i == j && a != b && agrees(a) && agrees(b) {
                 out.push((i, a, b));
             }
         }
