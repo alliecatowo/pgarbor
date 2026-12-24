@@ -91,6 +91,10 @@ pub fn plan_dml_statement(st: &mut PlannerState, stmt: &BoundStatement) -> Resul
         BoundStatement::Delete(del) => Ok((plan_delete(st, del)?, PlanKind::Delete)),
         BoundStatement::Merge(m) => Ok((crate::build_merge::plan_merge(st, m)?, PlanKind::Merge)),
         BoundStatement::CreateTableAs(ctas) => Ok((plan_create_table_as(st, ctas)?, PlanKind::Populate)),
+        // Only EXPLAIN plans CREATE MATERIALIZED VIEW: its execution binds the stored definition.
+        BoundStatement::CreateView(v) if v.spec.materialized => {
+            Ok((planner::plan_query_node(st, &v.query)?, PlanKind::Populate))
+        }
         _ => Err(PgError::internal("statement is not plannable")),
     }
 }
@@ -925,9 +929,10 @@ fn plan_insert_inner(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &ins.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&ins.range_table, 1, &target.name));
+    let members = Vec::new();
     let node = ModifyTableNode {
         op: ModifyOp::Insert,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: 1, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: None,
         insert: Some(InsertSpec { columns: kept_attnums, defaults, supplied_checks, generated, on_conflict }),
@@ -1068,10 +1073,11 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &upd.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&upd.range_table, upd.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, upd.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Update,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: upd.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: Some(ncols),
         insert: None,
@@ -1108,10 +1114,11 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let (returning, out) = lower_returning(st, &del.returning, &rows, &ret_map)?;
 
     let table = table_ref(target, &target_alias(&del.range_table, del.target_rt, &target.name));
-    crate::inherit::name_only_member(&mut input, &table);
+    let mut members = Vec::new();
+    crate::inherit::changed_members(st, &input, del.target_rt, &mut members);
     let node = ModifyTableNode {
         op: ModifyOp::Delete,
-        target: ModifyTarget { table, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
+        target: ModifyTarget { table, rt: del.target_rt, members, meta: target.clone(), checks: target_checks(target)?, wco: target_wco(st, target)? },
         input,
         rowid_slot: Some(ncols),
         insert: None,

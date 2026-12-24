@@ -11,6 +11,8 @@
 //! * `WHERE` is a boolean over the target columns; no sub-queries, aggregates, window functions,
 //!   set-returning functions or generated columns.
 //! * Errors about the relation or the column lists carry no position, as in PostgreSQL.
+use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::{CatalogEnv, RelKind, Relation};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -143,6 +145,34 @@ pub fn bind_copy(b: &mut Binder, stmt: &CopyStmt) -> Result<BoundStatement> {
 
 type BoundSource = (CopyTarget, ResolvedOptions, ForceColumns, Option<BoundExpr>);
 
+/// 42501 unless the current user holds INSERT (`COPY FROM`) or SELECT on the table, or on every column copied.
+fn require_copy_privilege(b: &mut Binder, rel: &Relation, columns: &[Ident], is_from: bool) -> Result<()> {
+    let env = b.env;
+    let user = env.current_user();
+    let mode = if is_from { acl_mode::INSERT } else { acl_mode::SELECT };
+    let graph = RoleGraph::build(env.snapshot(), env.database())?;
+    let acl = effective_acl(AclObject::Table, rel.owner, rel.acl.as_ref())?;
+    if graph.predefined_data_privileges(user) & mode != 0 || has_privilege(&graph, user, rel.owner, &acl, mode)? {
+        return Ok(());
+    }
+    let names: Vec<String> = columns.iter().map(|id| b.ident(id)).collect();
+    // Without a column list, COPY leaves the generated columns out (PG `CopyGetAttnums`).
+    let listed = |name: &String, generated: bool| if names.is_empty() { !generated } else { names.contains(name) };
+    let mut copied = rel.columns.iter().filter(|c| !c.dropped && listed(&c.name, c.generated.is_some())).peekable();
+    let mut held = copied.peek().is_some();
+    for column in copied {
+        held = held
+            && match &column.acl {
+                Some(acl) => has_privilege(&graph, user, rel.owner, acl, mode)?,
+                None => false,
+            };
+    }
+    if held {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, format!("permission denied for table {}", rel.name)))
+}
+
 fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: &[Ident]) -> Result<BoundSource> {
     let is_from = stmt.is_from;
     let mut notices = Vec::new();
@@ -165,7 +195,12 @@ fn bind_table_copy(b: &mut Binder, stmt: &CopyStmt, name: &ObjectName, columns: 
         Some(e) => Some(bind_where(b, e, &table)?),
         None => None,
     };
-    let rls = super::rls::rls_active(b, rel)?;
+    let rls = super::rls::rls_active(b, rel);
+    if !matches!(rls, Ok(false)) {
+        // PG `DoCopy` checks the privileges before it looks at the policies.
+        require_copy_privilege(b, rel, columns, is_from)?;
+    }
+    let rls = rls?;
     if rls && is_from {
         return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "COPY FROM not supported with row-level security")
             .with_hint("Use INSERT statements instead."));

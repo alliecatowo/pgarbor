@@ -891,7 +891,7 @@ fn look_up(st: &mut PlannerState, inner: &LogicalPlan, plain: &PlanNode, quals: 
     let LogicalNode::Scan(scan) = &inner.node else { return Ok(None) };
     let ScanSource::Table { is_virtual: false, .. } = &scan.source else { return Ok(None) };
     let rt = scan.rt_index;
-    if st.is_inherit_scan(inner.level, rt) || matches!(plain.kind, NodeKind::Result(_)) {
+    if matches!(plain.kind, NodeKind::Result(_)) {
         return Ok(None);
     }
     let mut lookup = scan.as_ref().clone();
@@ -944,6 +944,11 @@ fn searches_by_outer(node: &PlanNode) -> bool {
         NodeKind::SeqScan(n) => n.tid.as_ref().is_some_and(|t| by_outer(&t.conds)),
         NodeKind::BitmapHeapScan(_) | NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {
             node.children().into_iter().any(searches_by_outer)
+        }
+        // The members of a tree, each under the projection that gives it the parent's columns.
+        NodeKind::Append(n) => n.children.iter().any(searches_by_outer),
+        NodeKind::Project(n) if matches!(n.input.kind, NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) | NodeKind::Append(_)) => {
+            searches_by_outer(&n.input)
         }
         _ => false,
     }
@@ -1254,10 +1259,14 @@ fn map_kind_exprs(kind: &mut NodeKind, f: &mut dyn FnMut(BoundExpr) -> Result<Bo
         NodeKind::Memoize(n) => map_list(&mut n.keys, f)?,
         NodeKind::Distinct(_)
         | NodeKind::SetOp(_)
-        | NodeKind::Append(_)
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_)
         | NodeKind::ModifyTable(_) => {}
+        NodeKind::Append(n) => {
+            if let Some(prune) = &mut n.prune {
+                prune.each_expr_mut(&mut |e| map_in_place(e, f))?;
+            }
+        }
     }
     Ok(())
 }

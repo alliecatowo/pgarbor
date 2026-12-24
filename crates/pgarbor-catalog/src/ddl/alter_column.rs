@@ -720,15 +720,27 @@ impl<'a> CatalogTxn<'a> {
         }
         let attnum = (idx + 1) as i16;
         let snap = self.snapshot()?;
-        let cons = snap.constraints_of(table);
-        if cons.iter().any(|c| c.kind == ConstraintKind::PrimaryKey && c.columns.contains(&attnum)) {
-            return Err(errors::column_in_primary_key(column));
+        if rel.partition_of.is_some() {
+            let parent = rel.inherits.first().and_then(|p| snap.relation(*p));
+            if parent.and_then(|p| p.column_by_name(column)).is_some_and(|c| c.not_null) {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("column \"{column}\" is marked NOT NULL in parent table"),
+                ));
+            }
         }
-        let nn_name: Option<String> = cons
+        let constraint = snap
+            .constraints_of(table)
             .iter()
             .find(|c| c.kind == ConstraintKind::NotNull && c.columns.contains(&attnum))
-            .map(|c| c.name.clone());
-        if let Some(name) = nn_name {
+            .map(|c| (c.name.clone(), c.inh_count));
+        if let Some((name, inherited)) = constraint {
+            if inherited > 0 {
+                return Err(PgError::new(
+                    SqlState::INVALID_TABLE_DEFINITION,
+                    format!("cannot drop inherited constraint \"{name}\" of relation \"{}\"", rel.name),
+                ));
+            }
             self.drop_constraint(table, &name, DropBehavior::Restrict, false)?;
         }
         // The NOT NULL constraint row (if any) is gone; make sure the mirror flag is cleared.
@@ -925,6 +937,9 @@ impl<'a> CatalogTxn<'a> {
                     column, rel.name
                 )));
             }
+        }
+        if gk == GeneratedKind::Stored {
+            self.refuse_row_type_use(&rel)?;
         }
         let oid = match &col.default {
             Some(d) => d.oid,
@@ -1213,15 +1228,13 @@ impl<'a> CatalogTxn<'a> {
         if self.is_system_class(rel) {
             return Err(errors::system_catalog_permission(&name));
         }
+        let unmovable = |m: String, hint: &str| PgError::new(SqlState::WRONG_OBJECT_TYPE, m).with_hint(hint);
         match kind {
             RelKind::Toast => {
-                return Err(errors::alter_action_not_supported("SET SCHEMA", &name, kind_plural(kind)));
+                return Err(unmovable(format!("cannot change schema of TOAST table \"{name}\""), "Change the schema of the table instead."));
             }
             RelKind::Index | RelKind::PartitionedIndex => {
-                return Err(PgError::unimplemented(
-                    "CAT-15",
-                    "ALTER INDEX SET SCHEMA (indexes live in their table's schema)",
-                ));
+                return Err(unmovable(format!("cannot change schema of index \"{name}\""), "Change the schema of the table instead."));
             }
             RelKind::Sequence => {
                 if let Some(seq) = snap.sequence(rel) {
@@ -1262,7 +1275,6 @@ impl<'a> CatalogTxn<'a> {
         if old_ns == new_schema {
             return Ok(());
         }
-        self.check_creatable_namespace(new_schema, &name)?;
 
         // Everything that moves with the relation.
         let idx_moves: Vec<(Oid, String)> = snap.indexes_of(rel).iter().map(|i| (i.oid, i.name.clone())).collect();
@@ -1364,6 +1376,10 @@ impl<'a> CatalogTxn<'a> {
     /// OWNER TO.
     // CONTRACT
     pub fn alter_relation_owner(&mut self, rel: Oid, new_owner: Oid) -> Result<()> {
+        if self.data().relations.get(&rel).is_some_and(|r| r.detach_pending) {
+            self.require_owner(&ObjectAddress::relation(rel))?;
+            self.require_no_pending_detach(rel)?;
+        }
         self.change_relation_owner(rel, new_owner, true)
     }
 

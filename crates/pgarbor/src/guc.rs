@@ -915,6 +915,9 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
     if name.eq_ignore_ascii_case("transaction_isolation") || name.eq_ignore_ascii_case("default_transaction_isolation") {
         return isolation_value(def, text);
     }
+    if name.eq_ignore_ascii_case("createrole_self_grant") {
+        check_key_words(def, text, &["set", "inherit"])?;
+    }
     let value = guc_value::normalize(def, text)?;
     // PG `check_default_with_oids`: tables cannot be declared WITH OIDS, so only `off` is accepted.
     if name.eq_ignore_ascii_case("default_with_oids") && value == "on" {
@@ -924,6 +927,20 @@ fn validate_value(inner: &GucInner, idx: usize, text: &str) -> Result<String> {
         return Ok(clean_ascii(&value));
     }
     Ok(value)
+}
+
+/// The hook of a setting that lists key words (PG `check_createrole_self_grant`).
+fn check_key_words(def: &GucDef, text: &str, words: &[&str]) -> Result<()> {
+    let invalid = |detail: String| {
+        PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"{}\": \"{text}\"", def.name))
+            .with_detail(detail)
+    };
+    let list = pgarbor_catalog::search_path::split_identifier_string(text)
+        .ok_or_else(|| invalid("List syntax is invalid.".to_string()))?;
+    match list.iter().find(|item| !words.iter().any(|w| item.eq_ignore_ascii_case(w))) {
+        Some(item) => Err(invalid(format!("Unrecognized key word: \"{item}\"."))),
+        None => Ok(()),
+    }
 }
 
 /// `TimeZone` hook: the types crate resolves the zone and its SHOW form is returned. The keywords
@@ -1409,6 +1426,16 @@ mod tests {
                 e
             }
         }
+    }
+
+    #[test]
+    fn createrole_self_grant_lists_set_and_inherit() {
+        let g = GucTable::new(true);
+        let mut set = |v: &str| g.set("createrole_self_grant", &[v.to_string()], GucScope::Session);
+        assert!(set("Set, inherit").is_ok() && set("").is_ok());
+        let detail = |r: Result<String>| r.expect_err("rejected").detail.unwrap_or_default();
+        assert_eq!(detail(set("set,foo")), "Unrecognized key word: \"foo\".");
+        assert_eq!(detail(set(",set")), "List syntax is invalid.");
     }
 
     #[test]

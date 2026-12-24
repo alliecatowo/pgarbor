@@ -258,6 +258,7 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     let sql = cycle_values_as_constants(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?);
     let sql = nesting::readable(sql, parse)?;
 
+    super::type_usage::require_in_query(b.env, &bq, &b.views)?;
     let mut deps = view_dependencies(b.env, &bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {
         if !deps.contains(&dep) {

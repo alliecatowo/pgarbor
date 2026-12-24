@@ -20,6 +20,7 @@ use pgarbor_common::{BranchId, Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_plan::plan::ColumnDesc;
+use pgarbor_plan::context::ConstraintExclusion;
 use pgarbor_plan::inline::FunctionInlining;
 use pgarbor_plan::{PlanContext, PlanOptions};
 use pgarbor_sql::binder::plhook::{bind_with_hook, PlVarHook};
@@ -184,6 +185,10 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
         enable_sort: on("enable_sort"),
         enable_material: on("enable_material"),
         enable_memoize: on("enable_memoize"),
+        enable_partition_pruning: on("enable_partition_pruning"),
+        enable_partitionwise_join: on("enable_partitionwise_join"),
+        enable_partitionwise_aggregate: on("enable_partitionwise_aggregate"),
+        constraint_exclusion: g.get("constraint_exclusion").map_or(standard.constraint_exclusion, |v| ConstraintExclusion::named(&v)),
         hash_mem: crate::memory_model::hash_mem(cx) as f64,
         work_mem: g.get("work_mem").and_then(|v| crate::memory_model::bytes(&v)).map_or(standard.work_mem, |b| b as f64),
         io_config: cx.se.io.clone(),

@@ -541,7 +541,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             }
             if !is_virtual {
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
-                if !only && !env.snapshot().inheritance_children(*oid).is_empty() {
+                // A partitioned table stores nothing itself, so without a partition nothing is scanned.
+                let partitioned = rel.kind == RelKind::PartitionedTable;
+                if !only && (partitioned || !env.snapshot().inheritance_children(*oid).is_empty()) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);

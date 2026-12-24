@@ -523,6 +523,8 @@ pub enum AlterTableCmd {
     ReplicaIdentity(ReplicaIdentitySetting),
     /// `INHERIT parent` / `NO INHERIT parent`: `add_inherit` / `drop_inherit`.
     Inherit { parent: Oid, inherit: bool },
+    /// `OF type` (the composite type) / `NOT OF`: `set_of_type`.
+    OfType(Option<Oid>),
     /// `DETACH PARTITION`: `detach_partition(relation, partition)`.
     DetachPartition { partition: Oid, mode: DetachMode },
     /// `set_row_security(table, enable, force)`.
@@ -531,6 +533,8 @@ pub enum AlterTableCmd {
     ClusterOn { index: Option<Oid> },
     /// `ENABLE [REPLICA|ALWAYS] TRIGGER` / `DISABLE TRIGGER`: `set_trigger_enabled`.
     EnableTrigger { which: TriggerSelector, mode: TriggerEnabled },
+    /// `ENABLE [REPLICA|ALWAYS] RULE name` / `DISABLE RULE name`: `set_rule_enabled` (PG `EnableDisableRule`).
+    SetRuleEnabled { name: String, mode: TriggerEnabled },
 }
 
 /// `ALTER TABLE`/`VIEW`/`MATERIALIZED VIEW`/`TYPE (composite)` with a command list.

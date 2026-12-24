@@ -177,6 +177,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     let target_alias = entry_mut(b, target_rt)?.alias.clone();
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
+    let before_source = b.scope_mut()?.namespace.len();
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
     let source = match source_items.into_iter().next() {
         Some(item) => item,
@@ -193,7 +194,18 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         }
     }
     set_visibility(b, target_rt, true, true)?;
-    let source_rts = source_rt_indexes(&source);
+    // PG puts the source in the namespace before the target, which `*` shows.
+    let namespace = &mut b.scope_mut()?.namespace;
+    let mut source_from = before_source;
+    if let Some(i) = namespace.iter().position(|item| item.rt_index == Some(target_rt)) {
+        let item = namespace.remove(i);
+        namespace.push(item);
+        source_from = source_from.saturating_sub(1);
+    }
+    let source_end = namespace.len().saturating_sub(1);
+    // What the source shows: a join hides the columns of the tables below it, which stays so.
+    let source_names: Vec<(bool, bool)> =
+        b.scope_mut()?.namespace.iter().take(source_end).skip(source_from).map(|i| (i.rel_visible, i.cols_visible)).collect();
 
     let join_condition = bind_boolean(b, &m.on, ExprCtx::join_on(), "JOIN/ON")?;
 
@@ -203,13 +215,6 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         Some(OutputClause::Returning { select_items, .. }) => {
             let level = b.scopes.len().saturating_sub(1);
             b.scratch.insert(MERGE_ACTION_KEY, format!("{level}:{action_rt}"));
-            // PG puts the source in the namespace before the target, which `*` shows.
-            let level = b.scopes.len().saturating_sub(1);
-            let namespace = &mut b.scopes[level].namespace;
-            if let Some(i) = namespace.iter().position(|item| item.rt_index == Some(target_rt)) {
-                let item = namespace.remove(i);
-                namespace.push(item);
-            }
             let r = bind_returning(b, Some(select_items.as_slice()), target_rt);
             b.scratch.remove(MERGE_ACTION_KEY);
             r?
@@ -226,9 +231,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
             MergeMatchKind::NotMatchedByTarget => (false, true),
         };
         set_visibility(b, target_rt, target_vis, target_vis)?;
-        for rt in &source_rts {
-            set_visibility(b, *rt, source_vis, source_vis)?;
-        }
+        set_source_visibility(b, source_from, &source_names, source_vis)?;
         let condition = match &c.predicate {
             Some(p) => {
                 let ec = ExprCtx { clause: ExprClause::Other(WHEN_CONDITIONS), ..ExprCtx::where_() };
@@ -240,9 +243,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         whens.push(BoundMergeWhen { match_kind: kind, condition, action });
     }
     set_visibility(b, target_rt, true, true)?;
-    for rt in &source_rts {
-        set_visibility(b, *rt, true, true)?;
-    }
+    set_source_visibility(b, source_from, &source_names, true)?;
 
     Ok(BoundMerge {
         target,
@@ -425,16 +426,14 @@ fn set_visibility(b: &mut Binder, rt: u32, rel_visible: bool, cols_visible: bool
     Ok(())
 }
 
-/// Range-table indexes of every leaf under a FROM item (the source of a MERGE may be a join).
-fn source_rt_indexes(item: &FromItem) -> Vec<u32> {
-    match item {
-        FromItem::Range(rt) => vec![*rt],
-        FromItem::Join(j) => {
-            let mut v = source_rt_indexes(&j.left);
-            v.extend(source_rt_indexes(&j.right));
-            v
-        }
+/// Shows or hides the namespace items of the source, which start at `from`; `shown` is what each of them
+/// shows when the source is visible.
+fn set_source_visibility(b: &mut Binder, from: usize, shown: &[(bool, bool)], visible: bool) -> Result<()> {
+    for (item, (rel, cols)) in b.scope_mut()?.namespace.iter_mut().skip(from).zip(shown) {
+        item.rel_visible = visible && *rel;
+        item.cols_visible = visible && *cols;
     }
+    Ok(())
 }
 
 /// A never-scanned range entry backing RETURNING-only references (module docs).

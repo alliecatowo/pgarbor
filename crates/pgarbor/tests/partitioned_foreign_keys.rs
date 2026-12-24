@@ -361,3 +361,15 @@ fn detach_follows_a_key_derived_through_an_intermediate_partition() {
     );
     execute(s, "UPDATE r SET ref = NULL; ALTER TABLE m DETACH PARTITION l");
 }
+
+#[test]
+fn truncate_follows_keys_through_partitions() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let s = &mut s;
+    execute(s, "CREATE TABLE p(a int PRIMARY KEY) PARTITION BY RANGE (a)");
+    execute(s, "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)");
+    execute(s, "CREATE TABLE c(a int REFERENCES p)");
+    fails(s, "TRUNCATE p1", "0A000", "cannot truncate a table referenced in a foreign key constraint");
+    execute(s, "TRUNCATE p1 CASCADE");
+}

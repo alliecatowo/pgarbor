@@ -39,7 +39,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::model::{acl_mode, Persistence, TriggerEvent};
+use pgarbor_catalog::model::{acl_mode, Persistence, RelKind, TriggerEvent};
 use pgarbor_common::{PgError, Result};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -147,7 +147,7 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
     let oid = n.target.table.oid;
     let as_user = n.target.table.check_as;
     require_target(&b.cx.se, n)?;
-    if crate::catalog_update::handles(oid) {
+    if b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.is_virtual() || r.kind == RelKind::Toast) {
         return crate::catalog_update::build(n, b);
     }
     let (command, mode, columns): (&str, u32, Vec<i16>) = match n.op {

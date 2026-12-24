@@ -66,6 +66,12 @@ fn cuts(sql: &str) -> Vec<usize> {
                 if cut || &b[run..i] == b"&>" {
                     cuts.push(i);
                 }
+                // Names sqlparser only knows as the start of a longer operator; the parser joins the
+                // tokens of a run again (`parser::spell_operator_runs`).
+                if matches!(&b[run..i], b"|&" | b"|>" | b"@-") {
+                    let at = cuts.partition_point(|c| *c <= run + 1);
+                    cuts.insert(at, run + 1);
+                }
             }
             // A word is read whole: `a$$` is a name, and only the word `e` starts an escape string.
             c if is_word_start(c) => {

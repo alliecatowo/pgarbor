@@ -18,9 +18,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use pgarbor_common::Result;
+use pgarbor_common::{Oid, Result};
+use pgarbor_core::locks::LockMode;
+use pgarbor_core::WaitPolicy;
 use pgarbor_plan::explain_fmt::NodeActual;
-use pgarbor_plan::plan::{CteBodyPlan, CteDef, NodeKind, Plan, PlanKind, PlanNode};
+use pgarbor_plan::plan::{CteBodyPlan, CteDef, ModifyOp, NodeKind, Plan, PlanKind, PlanNode};
 use pgarbor_types::TypeId;
 
 use crate::trigger_stats::TriggerStats;
@@ -192,6 +194,42 @@ fn nested_writes_possible(plan: &Plan, cx: &ExecContext) -> bool {
         })
 }
 
+/// Lock the partitioned tables whose partitions `plan` reads, in the mode in which their partitions are
+/// locked when they are scanned. The partitions alone would not hold up a change to the list of them.
+fn lock_partitioned(plan: &Plan, cx: &mut ExecContext) -> Result<()> {
+    if plan.partitioned.is_empty() {
+        return Ok(());
+    }
+    let snapshot = cx.se.env.snapshot().clone();
+    let written = match &plan.root.kind {
+        NodeKind::ModifyTable(n) if n.op != ModifyOp::Insert => Some(n.target.table.oid),
+        _ => None,
+    };
+    let mut marked = Vec::new();
+    let mut nodes = vec![&plan.root];
+    while let Some(node) = nodes.pop() {
+        if let NodeKind::LockRows(n) = &node.kind {
+            marked.extend(n.targets.iter().map(|t| t.table_oid));
+        }
+        nodes.extend(node.children());
+    }
+    for &table in &plan.partitioned {
+        let below = |targets: &[Oid]| {
+            targets.contains(&table) || snapshot.partition_ancestors(table).iter().any(|t| targets.contains(t))
+        };
+        let mode = match () {
+            () if below(written.as_slice()) => LockMode::RowExclusive,
+            () if below(&marked) => LockMode::RowShare,
+            () => LockMode::AccessShare,
+        };
+        if !cx.txn.lock_relation(table, mode, WaitPolicy::Block)? {
+            let name = snapshot.relation(table).map(|r| r.name.clone()).unwrap_or_default();
+            return Err(crate::error::relation_lock_not_available(&name));
+        }
+    }
+    Ok(())
+}
+
 /// Open `plan` for execution (module docs).
 pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     // PG checks the target before the relations in FROM.
@@ -204,6 +242,9 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
     for v in &plan.view_access {
         crate::perm::require_select(&cx.se, v.view, &v.select_cols, v.check_as)?;
     }
+    lock_partitioned(plan, cx)?;
+    let pruned = crate::part_prune::at_start(cx, plan)?;
+    let plan: &Plan = &pruned;
     let (root, mut rt, locks_rows) = {
         let mut b = BuildCtx::new(plan, cx);
         let root = b.child(&plan.root)?;

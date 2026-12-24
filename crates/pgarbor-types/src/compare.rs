@@ -509,8 +509,29 @@ fn check_similar_columns(a: &Datum, b: &Datum, column: usize) -> Result<()> {
     ))
 }
 
+fn column_count_error() -> PgError {
+    PgError::new(SqlState::DATATYPE_MISMATCH, "cannot compare record types with different numbers of columns")
+}
+
 fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool) -> Result<Ordering> {
     if let Kind::Composite(oid) = kind {
+        if x.len() != y.len() {
+            // PG `record_cmp` and `record_eq` compare the columns both sides have; only when all of them
+            // are equal does the count matter. The column types are those of the side that has the type.
+            let own = composite_pairs(env, *oid, x).or_else(|_| composite_pairs(env, *oid, y))?;
+            for (((toid, collation), _), (a, b)) in own.iter().zip(x.iter().zip(y)) {
+                require_comparable(env, *toid, eq)?;
+                if a.is_null() && b.is_null() {
+                    continue;
+                }
+                let k = classify(env, *toid)?;
+                let o = with_collation(env, *collation, |env| cmp_nullable(env, &k, a, b, eq))?;
+                if o != Ordering::Equal {
+                    return Ok(o);
+                }
+            }
+            return Err(column_count_error());
+        }
         let px = composite_pairs(env, *oid, x)?;
         let py = composite_pairs(env, *oid, y)?;
         for (column, (((toid, collation), a), (_, b))) in px.iter().zip(py.iter()).enumerate() {
@@ -527,12 +548,6 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
             }
         }
         return Ok(Ordering::Equal);
-    }
-    if x.len() != y.len() {
-        return Err(PgError::new(
-            SqlState::DATATYPE_MISMATCH,
-            "cannot compare record types with different numbers of columns",
-        ));
     }
     for (column, (a, b)) in x.iter().zip(y.iter()).enumerate() {
         // PG looks the column type's function up before it looks at the values.
@@ -553,6 +568,9 @@ fn record_cmp(env: &dyn TypeEnv, kind: &Kind, x: &[Datum], y: &[Datum], eq: bool
         if o != Ordering::Equal {
             return Ok(o);
         }
+    }
+    if x.len() != y.len() {
+        return Err(column_count_error());
     }
     Ok(Ordering::Equal)
 }

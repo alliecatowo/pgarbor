@@ -205,7 +205,7 @@ fn arg_type_oids(b: &mut Binder, list: &[OperateFunctionArg], pos: Option<u32>) 
 
 /// Targets of `DROP FUNCTION f(...)`, `DROP PROCEDURE p(...)`: `args` is `None` when the argument
 /// list was omitted.
-fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTarget>> {
+fn routine_targets(b: &mut Binder, descs: &[FunctionDesc], if_exists: bool) -> Result<Vec<DropTarget>> {
     let mut out = Vec::with_capacity(descs.len());
     for desc in descs {
         let q = name_of(b, &desc.name)?;
@@ -213,7 +213,15 @@ fn routine_targets(b: &mut Binder, descs: &[FunctionDesc]) -> Result<Vec<DropTar
         // carries no position.
         let (args, arg_spellings) = match &desc.args {
             None => (None, None),
-            Some(list) => (Some(arg_type_oids(b, list, None)?), Some(arg_type_spellings(b, list, None)?)),
+            Some(list) => match arg_type_oids(b, list, None) {
+                Ok(types) => (Some(types), Some(arg_type_spellings(b, list, None)?)),
+                // IF EXISTS skips a routine whose argument types are not there.
+                Err(e) if if_exists && matches!(e.sqlstate, SqlState::UNDEFINED_OBJECT | SqlState::INVALID_SCHEMA_NAME) => {
+                    b.notice(notice(format!("{}, skipping", e.message)));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            },
         };
         // PG `LookupFuncWithArgs`: a non-empty list with no parameter mode at all (no IN/OUT/INOUT/VARIADIC).
         let all_args_lookup = desc.args.as_ref().is_some_and(|list| !list.is_empty() && list.iter().all(|a| a.mode.is_none()));
@@ -279,13 +287,21 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
         Statement::DropFunction(d) => {
-            let targets = routine_targets(b, &d.func_desc)?;
             // `DROP ROUTINE` (PG `OBJECT_ROUTINE`) matches a function or a procedure of any kind.
-            let kind = if b.scratch.contains_key(DROP_ROUTINE_KEY) { DropKind::Routine } else { DropKind::Function };
+            let routine = b.scratch.contains_key(DROP_ROUTINE_KEY);
+            let (kind, tag) =
+                if routine { (DropKind::Routine, "DROP ROUTINE") } else { (DropKind::Function, "DROP FUNCTION") };
+            let targets = routine_targets(b, &d.func_desc, d.if_exists)?;
+            if targets.is_empty() {
+                return Ok(BoundStatement::Noop { tag: tag.to_string(), notices: Vec::new() });
+            }
             Ok(drop_bound(kind, targets, d.if_exists, is_cascade(&d.drop_behavior)))
         }
         Statement::DropProcedure { if_exists, proc_desc, drop_behavior } => {
-            let targets = routine_targets(b, proc_desc)?;
+            let targets = routine_targets(b, proc_desc, *if_exists)?;
+            if targets.is_empty() {
+                return Ok(BoundStatement::Noop { tag: "DROP PROCEDURE".to_string(), notices: Vec::new() });
+            }
             Ok(drop_bound(DropKind::Procedure, targets, *if_exists, is_cascade(drop_behavior)))
         }
         Statement::DropDomain(d) => {

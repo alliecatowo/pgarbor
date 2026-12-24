@@ -62,7 +62,7 @@ use pgarbor_catalog::ddl::spec::{
 };
 use pgarbor_catalog::ddl::trigger::TriggerSelector;
 use pgarbor_catalog::errors;
-use pgarbor_catalog::model::{GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled};
+use pgarbor_catalog::model::{ConstraintKind, GeneratedKind, IdentityKind, ObjectAddress, RelKind, StoredExpr, TriggerEnabled};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -70,7 +70,6 @@ use pgarbor_types::registry;
 use pgarbor_types::cast::apply_cast;
 use pgarbor_types::catalog_data::{builtin_proc, CastContext, ImplModule, Volatility};
 use pgarbor_types::context::{FuncCtx, TestSession, TypeEnv};
-use pgarbor_types::datetime::tz::fixed_offset;
 use pgarbor_types::io::output_opt;
 use pgarbor_types::{oids, Datum, TypeId};
 use sqlparser::parser::Parser;
@@ -91,7 +90,7 @@ use crate::ir::{
     CoercionForm, ExprKind,
 };
 use crate::names::QualName;
-use crate::table_layout::TableElement;
+use crate::table_layout::{ConstraintAttrs, TableElement};
 
 use super::inline_volatility::inlined_volatility;
 use super::coerce::try_coerce;
@@ -99,10 +98,11 @@ use super::target_table::type_default;
 use super::context::{Binder, BoundArg, ExprCtx};
 use super::ddl_view::check_alter_view_check_option;
 use super::ddl_constraint::{bind_column_constraint, bind_table_constraint, ConstraintTableCtx};
-use super::ddl_table::{identity_option_list, place_constraint_index};
+use super::ddl_table::{identity_option_list, mark_not_null, needs_inherited_not_null, place_constraint_clause};
 use super::expr::bind_expr;
 use super::rights::require_owner;
-use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_expr, table_row_scope};
+use super::ddl_table::reject_generated_refs;
+use super::stored::{bind_alter_generated_expr, bind_ddl_column_default, bind_ddl_expr, bind_stored_default, bind_stored_expr, reject_regrole_constants, store_again, table_row_scope};
 use super::types::{custom_type_pos, is_pseudo_type, resolve_data_type};
 
 // ---------------------------------------------------------------------------------------------
@@ -149,6 +149,7 @@ struct EvCol {
     not_null: bool,
     has_default: bool,
     identity: bool,
+    generated: bool,
 }
 
 /// The relation as the sub-commands leave it so far.
@@ -161,6 +162,10 @@ struct Evolving {
 }
 
 impl Evolving {
+    fn is_generated(&self, attnum: i16) -> bool {
+        usize::try_from(attnum - 1).ok().and_then(|i| self.cols.get(i)).is_some_and(|c| c.generated)
+    }
+
     fn load(env: &CatalogEnv, oid: Oid, rel_name: &str) -> Evolving {
         let cols: Vec<EvCol> = match env.snapshot().relation(oid) {
             Some(rel) => rel
@@ -175,6 +180,7 @@ impl Evolving {
                             not_null: false,
                             has_default: false,
                             identity: false,
+                            generated: false,
                         }
                     } else {
                         EvCol {
@@ -184,6 +190,7 @@ impl Evolving {
                             not_null: c.not_null,
                             has_default: c.default.is_some(),
                             identity: c.identity.is_some(),
+                            generated: c.generated.is_some(),
                         }
                     }
                 })
@@ -233,7 +240,24 @@ fn with_new_column(base: &[(String, TypeId)], name: &str, ty: TypeId) -> Vec<(St
 }
 
 /// Run `f` with a synthetic table scope over `cols` (named `name`), popping it afterwards.
+/// PostgreSQL has no query text when ALTER TABLE analyzes a default, a generation expression or a CHECK
+/// constraint (`AddRelationNewConstraints`), so its errors carry no position.
+fn without_position(mut e: PgError) -> PgError {
+    e.position = None;
+    e
+}
+
+/// Bind a stored expression of the table; see [`without_position`].
 fn with_table_scope<T>(
+    b: &mut Binder,
+    name: &str,
+    cols: &[(String, TypeId)],
+    f: impl FnOnce(&mut Binder) -> Result<T>,
+) -> Result<T> {
+    with_row_scope(b, name, cols, f).map_err(without_position)
+}
+
+fn with_row_scope<T>(
     b: &mut Binder,
     name: &str,
     cols: &[(String, TypeId)],
@@ -324,7 +348,7 @@ fn lookup_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
 }
 
 /// [`lookup_target`] of the relation an ALTER statement changes, which the current user must own.
-fn alter_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
+pub(super) fn alter_target(b: &Binder, qn: &QualName) -> Result<Option<(Oid, RelKind)>> {
     let found = lookup_target(b, qn)?;
     if let Some((oid, _)) = found {
         require_owner(b, &ObjectAddress::relation(oid), None)?;
@@ -422,6 +446,47 @@ fn trigger_selector(b: &mut Binder, name: &Ident) -> TriggerSelector {
     }
 }
 
+/// The action word of a subcommand that is written as `VALIDATE CONSTRAINT "<marker>.."`.
+fn marked_action_word(name: &str) -> &'static str {
+    use crate::parser as p;
+    if let Some(rest) = name.strip_prefix(p::CLUSTER_MARKER) {
+        return if rest.is_empty() { "SET WITHOUT CLUSTER" } else { "CLUSTER ON" };
+    }
+    if let Some(rest) = name.strip_prefix(p::INHERIT_MARKER) {
+        return if rest.starts_with('i') { "INHERIT" } else { "NO INHERIT" };
+    }
+    if let Some(rest) = name.strip_prefix(p::OF_TYPE_MARKER) {
+        return if rest.is_empty() { "NOT OF" } else { "OF" };
+    }
+    for (marker, word) in [
+        (ALTER_CONSTRAINT_MARKER, "ALTER CONSTRAINT"),
+        (SET_ACCESS_METHOD_MARKER, "SET ACCESS METHOD"),
+        (SET_TABLESPACE_MARKER, "SET TABLESPACE"),
+        (p::WITHOUT_OIDS_MARKER, "SET WITHOUT OIDS"),
+    ] {
+        if name.starts_with(marker) {
+            return word;
+        }
+    }
+    "VALIDATE CONSTRAINT"
+}
+
+/// The same for `ALTER COLUMN c SET DEFAULT "<marker>"(..)`.
+fn marked_column_action_word(name: &str) -> &'static str {
+    use crate::parser as p;
+    match name {
+        p::SET_EXPRESSION_MARKER => "ALTER COLUMN ... SET EXPRESSION",
+        p::DROP_EXPRESSION_MARKER | p::DROP_EXPRESSION_IF_EXISTS_MARKER => "ALTER COLUMN ... DROP EXPRESSION",
+        p::DROP_IDENTITY_MARKER | p::DROP_IDENTITY_IF_EXISTS_MARKER => "ALTER COLUMN ... DROP IDENTITY",
+        p::SET_STATISTICS_MARKER => "ALTER COLUMN ... SET STATISTICS",
+        p::SET_STORAGE_MARKER => "ALTER COLUMN ... SET STORAGE",
+        p::SET_COMPRESSION_MARKER => "ALTER COLUMN ... SET COMPRESSION",
+        p::IDENTITY_ALTER_MARKER | p::SET_COLUMN_OPTIONS_MARKER => "ALTER COLUMN ... SET",
+        p::RESET_COLUMN_OPTIONS_MARKER => "ALTER COLUMN ... RESET",
+        _ => "ALTER COLUMN ... SET DEFAULT",
+    }
+}
+
 /// The action word of PG `alter_table_type_to_string`, used in `ALTER action X cannot be performed`.
 fn action_word(op: &AlterTableOperation) -> &'static str {
     match op {
@@ -431,29 +496,25 @@ fn action_word(op: &AlterTableOperation) -> &'static str {
         AlterTableOperation::AddConstraint { .. } => "ADD CONSTRAINT",
         AlterTableOperation::DropConstraint { .. } => "DROP CONSTRAINT",
         AlterTableOperation::RenameConstraint { .. } => "RENAME CONSTRAINT",
-        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(ALTER_CONSTRAINT_MARKER) => {
-            "ALTER CONSTRAINT"
-        }
-        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_ACCESS_METHOD_MARKER) => {
-            "SET ACCESS METHOD"
-        }
-        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(SET_TABLESPACE_MARKER) => "SET TABLESPACE",
-        AlterTableOperation::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",
+        AlterTableOperation::ValidateConstraint { name } => marked_action_word(&name.value),
         AlterTableOperation::AlterColumn { op, .. } => match op {
-            AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN TYPE",
-            AlterColumnOperation::SetNotNull => "ALTER COLUMN SET NOT NULL",
-            AlterColumnOperation::DropNotNull => "ALTER COLUMN DROP NOT NULL",
-            AlterColumnOperation::SetDefault { .. } => "ALTER COLUMN SET DEFAULT",
-            AlterColumnOperation::DropDefault => "ALTER COLUMN DROP DEFAULT",
-            AlterColumnOperation::AddGenerated { .. } => "ADD GENERATED",
+            AlterColumnOperation::SetDataType { .. } => "ALTER COLUMN ... SET DATA TYPE",
+            AlterColumnOperation::SetNotNull => "ALTER COLUMN ... SET NOT NULL",
+            AlterColumnOperation::DropNotNull => "ALTER COLUMN ... DROP NOT NULL",
+            AlterColumnOperation::SetDefault { value: Expr::Function(f) } => match f.name.0.first() {
+                Some(ObjectNamePart::Identifier(id)) => marked_column_action_word(&id.value),
+                _ => "ALTER COLUMN ... SET DEFAULT",
+            },
+            AlterColumnOperation::SetDefault { .. } | AlterColumnOperation::DropDefault => "ALTER COLUMN ... SET DEFAULT",
+            AlterColumnOperation::AddGenerated { .. } => "ALTER COLUMN ... ADD IDENTITY",
         },
         AlterTableOperation::SetLogged => "SET LOGGED",
         AlterTableOperation::SetUnlogged => "SET UNLOGGED",
         AlterTableOperation::ReplicaIdentity { .. } => "REPLICA IDENTITY",
-        AlterTableOperation::EnableRowLevelSecurity => "ENABLE ROW LEVEL SECURITY",
-        AlterTableOperation::DisableRowLevelSecurity => "DISABLE ROW LEVEL SECURITY",
-        AlterTableOperation::ForceRowLevelSecurity => "FORCE ROW LEVEL SECURITY",
-        AlterTableOperation::NoForceRowLevelSecurity => "NO FORCE ROW LEVEL SECURITY",
+        AlterTableOperation::EnableRowLevelSecurity => "ENABLE ROW SECURITY",
+        AlterTableOperation::DisableRowLevelSecurity => "DISABLE ROW SECURITY",
+        AlterTableOperation::ForceRowLevelSecurity => "FORCE ROW SECURITY",
+        AlterTableOperation::NoForceRowLevelSecurity => "NO FORCE ROW SECURITY",
         AlterTableOperation::SetOptionsParens { .. } => "SET",
         AlterTableOperation::EnableTrigger { name } if is_keyword(name, "ALL") => "ENABLE TRIGGER ALL",
         AlterTableOperation::EnableTrigger { name } if is_keyword(name, "USER") => "ENABLE TRIGGER USER",
@@ -500,6 +561,7 @@ fn disallowed_action(kind: RelKind, op: &AlterTableOperation) -> Option<&'static
         RelKind::View | RelKind::MatView => match op {
             AlterTableOperation::RenameColumn { .. }
             | AlterTableOperation::RenameTable { .. }
+            | AlterTableOperation::SetOptionsParens { .. }
             | AlterTableOperation::OwnerTo { .. } => None,
             _ => Some(action_word(op)),
         },
@@ -682,7 +744,7 @@ fn fold_const(b: &Binder, ts: &TestSession, e: &BoundExpr) -> Result<Option<Datu
 
 /// Whether `domain`, or a domain it is built on, has NOT NULL or a CHECK. Anything that is not a
 /// user domain counts as constrained.
-fn domain_has_constraints(b: &Binder, domain: Oid) -> bool {
+pub(super) fn domain_has_constraints(b: &Binder, domain: Oid) -> bool {
     use pgarbor_catalog::model::TypeDef;
     let snap = b.env.snapshot();
     let mut cur = domain;
@@ -698,6 +760,23 @@ fn domain_has_constraints(b: &Binder, domain: Oid) -> bool {
         cur = base.oid;
     }
     true
+}
+
+/// How the rows that exist get the value of an added column whose default is `default` (PG
+/// `ATExecAddColumn`): the table is rewritten for a volatile default and for a domain with constraints, which
+/// check NULL too; otherwise they read one missing value, which the executor computes when the binder cannot.
+fn fill_existing_rows(b: &Binder, spec: &mut ColumnSpec, default: Option<&BoundExpr>) -> Result<()> {
+    let ty = spec.type_id.oid;
+    let constrained = registry::type_info(b.env, ty)?.is_domain() && domain_has_constraints(b, ty);
+    if constrained || default.is_some_and(|d| d.volatility() == Volatility::Volatile) {
+        spec.default_is_volatile = true;
+        return Ok(());
+    }
+    let Some(default) = default else { return Ok(()) };
+    let (fast, unknown) = fast_default_of(b, default)?;
+    spec.fast_default = fast;
+    spec.default_is_stable = unknown;
+    Ok(())
 }
 
 /// `(fast_default, default_is_volatile)` for an ADD COLUMN default (PG stores a non-volatile
@@ -781,6 +860,12 @@ struct BoundColDef {
     constraints: Vec<ConstraintSpec>,
 }
 
+/// The attributes written after the `at`-th clause of the column being added.
+fn clause_attrs(ev: &Evolving, cd: &ColumnDef, at: usize) -> ConstraintAttrs {
+    let clauses = ev.added.as_ref().map(|e| e.clauses.as_slice()).unwrap_or_default();
+    clauses.get(at).filter(|_| clauses.len() == cd.options.len()).map(|c| c.attrs).unwrap_or_default()
+}
+
 fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<BoundColDef> {
     let name = b.ident(&cd.name);
     let table = ev.rel_name.clone();
@@ -819,9 +904,12 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
         let option = &od.option;
         match option {
             ColumnOption::NotNull => {
-                let (cname, no_inherit) = super::ddl_table::not_null_clause(b, od.name.as_ref());
-                spec.not_null = Some(cname);
-                spec.not_null_no_inherit = no_inherit;
+                let cname = match &od.name {
+                    Some(id) => Some(b.ident(id)),
+                    None => None,
+                };
+                let no_inherit = clause_attrs(ev, cd, at).no_inherit;
+                mark_not_null(&mut spec, cname, no_inherit, needs_inherited_not_null(serial.is_some(), &cd.options))?;
             }
             ColumnOption::Null => {
                 if spec.not_null.is_some() {
@@ -866,17 +954,8 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     )
                 })?;
                 reject_regrole_constants(&bound)?;
-                let (fast, mut volatile) = fast_default_of(b, &bound)?;
-                // A value the binder cannot compute, such as `current_user`, is computed when the
-                // statement runs. A domain's constraints make PostgreSQL rewrite the table instead.
-                if volatile && bound.volatility() != Volatility::Volatile {
-                    let is_domain = registry::type_info(b.env, ty.oid)?.is_domain();
-                    spec.default_is_stable = !is_domain;
-                    volatile = is_domain;
-                }
                 spec.default = Some(stored);
-                spec.fast_default = fast;
-                spec.default_is_volatile = volatile;
+                fill_existing_rows(b, &mut spec, Some(&bound))?;
                 has_default = true;
             }
             ColumnOption::Collation(cname) => {
@@ -901,6 +980,7 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     let oid = ev.oid;
                     let ty = type_id;
                     let col_names = |attnum: i16| scope_col_name(&base_cols, attnum);
+                    let mut refs = Vec::new();
                     let (bound, stored) = with_table_scope(b, &table, &base_cols, |b| {
                         bind_alter_generated_expr(
                             b,
@@ -908,9 +988,14 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                             ExprCtx::generated(),
                             Some(ty),
                             Some(oid),
-                            &mut Vec::new(),
+                            &mut refs,
                             &col_names,
                         )
+                    })?;
+                    // PG cooks these without the query text: no error position.
+                    reject_generated_refs(&bound, &refs, &col_names, &|attnum, _| ev.is_generated(attnum)).map_err(|mut e| {
+                        e.position = None;
+                        e
                     })?;
                     if inlined_volatility(b, &bound)? != Volatility::Immutable {
                         return Err(PgError::new(
@@ -959,11 +1044,11 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
                     columns: with_new_column(&base_cols, name.as_str(), type_id),
                     schema: None,
                 };
-                if let Some(mut c) =
-                    bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx)?
-                {
+                let bound = bind_column_constraint(b, name.as_str(), od.name.as_ref(), option, &tctx);
+                let check = matches!(option, ColumnOption::Check(_));
+                if let Some(mut c) = bound.map_err(|e| if check { without_position(e) } else { e })? {
                     let clauses = ev.added.as_ref().map(|e| e.clauses.as_slice()).unwrap_or_default();
-                    place_constraint_index(&mut c, clauses.get(at).filter(|_| clauses.len() == cd.options.len()));
+                    place_constraint_clause(&mut c, clauses.get(at).filter(|_| clauses.len() == cd.options.len()));
                     constraints.push(c);
                 }
             }
@@ -977,15 +1062,13 @@ fn bind_column_def(b: &mut Binder, cd: &ColumnDef, ev: &Evolving) -> Result<Boun
             spec.not_null = Some(None);
         }
     } else if !has_default && !is_identity && !is_generated {
-        // A column of a type with a DEFAULT: existing rows take the type's default as the
-        // column's missing value (PG `ATExecAddColumn` uses `get_typdefault`).
-        if let Some(stored) = type_default(b, type_id.oid) {
-            let coerced = bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?;
-            let (fast, volatile) = fast_default_of(b, &coerced)?;
-            if !volatile {
-                spec.fast_default = fast;
-            }
-        }
+        // A column of a type with a DEFAULT: existing rows take the type's default (PG
+        // `ATExecAddColumn` uses `get_typdefault`).
+        let default = match type_default(b, type_id.oid) {
+            Some(stored) => Some(bind_stored_default(b, &stored, ev.oid, ExprCtx::column_default(), &name, type_id)?),
+            None => None,
+        };
+        fill_existing_rows(b, &mut spec, default.as_ref())?;
     }
     Ok(BoundColDef { spec, constraints })
 }
@@ -1032,6 +1115,7 @@ fn cmd_add_column(
         not_null: spec.not_null.is_some(),
         has_default: spec.default.is_some() || spec.serial.is_some(),
         identity: spec.identity.is_some(),
+        generated: spec.generated.is_some(),
     };
     // IF NOT EXISTS on an existing column: the catalog raises the NOTICE and nothing else changes.
     out.push(AlterTableCmd::AddColumn {
@@ -1067,6 +1151,7 @@ fn cmd_drop_columns(
                     not_null: false,
                     has_default: false,
                     identity: false,
+                    generated: false,
                 };
                 out.push(AlterTableCmd::DropColumn {
                     name,
@@ -1138,7 +1223,8 @@ fn cmd_alter_column_type(
         ));
     }
     let new_ty = rt.id;
-    let scope = ev.scope_cols();
+    // USING reads the rows as they are before the statement (PG transforms it in the preparation phase).
+    let scope = Evolving::load(b.env, ev.oid, &ev.rel_name).scope_cols();
     let (collate, using) = split_type_collation(using);
     let new_collation = match &collate {
         Some(name) => Some(bind_collation(b, name, new_ty)?),
@@ -1146,13 +1232,13 @@ fn cmd_alter_column_type(
     };
 
     // The USING expression (bound against the table) or the implicit conversion of the old value.
-    let (using_bound, plain): (Option<BoundExpr>, bool) = match using {
-        None => (None, true),
+    let using_bound: Option<BoundExpr> = match using {
+        None => None,
         Some(e) => {
             if b.env.snapshot().inheritance_tree(ev.oid).len() > 1 {
                 b.scratch.insert(super::scope::INHERITED_USING, String::new());
             }
-            let bound = with_table_scope(b, &ev.rel_name, &scope, |b| {
+            let bound = with_row_scope(b, &ev.rel_name, &scope, |b| {
                 // The rewrite reads old rows under the new row type (PG refuses that at run time, 42804).
                 b.scope_mut()?.row_type = None;
                 let mut bound = bind_expr(b, e, transform_ctx())?;
@@ -1160,9 +1246,7 @@ fn cmd_alter_column_type(
                 Ok(bound)
             });
             b.scratch.remove(super::scope::INHERITED_USING);
-            let bound = bound?;
-            let plain = matches!(&bound.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1 && c.attnum == attnum);
-            (Some(bound), plain)
+            Some(bound?)
         }
     };
     let had_using = using.is_some();
@@ -1216,24 +1300,9 @@ fn cmd_alter_column_type(
         }
     };
 
-    let binary = if old_ty.oid == new_ty.oid {
-        true
-    } else {
-        pgarbor_types::cast::lookup::is_binary_coercible(
-            b.env as &dyn TypeEnv,
-            old_ty.oid,
-            new_ty.oid,
-        )?
-    };
-    // The two timestamps are the same number while the session's zone has no offset and never had one (PG
-    // `ATColumnChangeRequiresRewrite`).
-    let same_instants = matches!(
-        (old_ty.oid, new_ty.oid),
-        (oids::TIMESTAMP, oids::TIMESTAMPTZ) | (oids::TIMESTAMPTZ, oids::TIMESTAMP)
-    ) && fixed_offset(&b.ctx.io_config.time_zone)? == Some(0);
     // Nothing of a virtual column is stored.
-    let needs_rewrite =
-        generated != Some(GeneratedKind::Virtual) && rewrite_needed(old_ty, new_ty, binary || same_instants, plain);
+    let needs_rewrite = generated != Some(GeneratedKind::Virtual)
+        && !super::ddl_alter_rewrite::keeps_stored_value(b, &coerced, attnum);
 
     // The column default is re-bound to the new type (PG `RememberAllDependentForRebuilding`), in the
     // table and in every inheritor: an inheritor may have a default of its own.
@@ -1243,12 +1312,12 @@ fn cmd_alter_column_type(
         let snap = b.env.snapshot().clone();
         let own = snap.relation(ev.oid).and_then(|r| r.columns.get(idx)).and_then(|c| c.default.as_ref());
         if let Some(d) = own.filter(|_| ev.cols[idx].has_default) {
-            new_default = Some(Some(retyped_default(b, &d.expr, ev.oid, col, new_ty, generated.is_some())?));
+            new_default = Some(Some(retyped_default(b, &d.expr, ev.oid, col, new_ty)?));
         }
         for child in snap.inheritance_tree(ev.oid).into_iter().skip(1) {
             let default = snap.relation(child).and_then(|r| r.column_by_name(col)).and_then(|c| c.default.as_ref());
             if let Some(d) = default {
-                inheritor_defaults.push((child, retyped_default(b, &d.expr, child, col, new_ty, generated.is_some())?));
+                inheritor_defaults.push((child, retyped_default(b, &d.expr, child, col, new_ty)?));
             }
         }
     }
@@ -1290,13 +1359,18 @@ fn split_type_collation(using: Option<&Expr>) -> (Option<ObjectName>, Option<&Ex
 }
 
 /// The stored default `stored` of `table`, coerced to the new type of its column.
-fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, new_ty: TypeId, generated: bool) -> Result<StoredExpr> {
-    // A generation expression reads the columns of its row; a default reads none.
-    let context = if generated { ExprCtx::check() } else { ExprCtx::column_default() };
-    let bound = bind_stored_expr(b, stored, table, context)?;
+fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, new_ty: TypeId) -> Result<StoredExpr> {
+    // A generation expression reads its row; a default reads nothing.
+    let relation = b.env.snapshot().relation(table);
+    let generated = relation.and_then(|r| r.column_by_name(col)).is_some_and(|c| c.generated.is_some());
+    let columns: Vec<(i16, String)> =
+        relation.map(|r| r.columns.iter().map(|c| (c.attnum, c.name.clone())).collect()).unwrap_or_default();
+    let names = |attnum: i16| columns.iter().find(|(a, _)| *a == attnum).map(|(_, n)| n.clone());
+    let clause = if generated { ExprCtx::generated() } else { ExprCtx::column_default() };
+    let bound = bind_stored_expr(b, stored, table, clause)?;
     let arg = BoundArg::new(bound, None);
     match try_coerce(b, &arg, new_ty, CastContext::Assignment, CoercionForm::Implicit)? {
-        Some(e) => store_expr(b, &e, Some(table), &no_names),
+        Some(e) => store_again(b, &e, Some(table), &names),
         None => Err(PgError::new(
             SqlState::DATATYPE_MISMATCH,
             format!("default for column \"{col}\" cannot be cast automatically to type {}", b.type_name(new_ty)),
@@ -1306,22 +1380,6 @@ fn retyped_default(b: &mut Binder, stored: &StoredExpr, table: Oid, col: &str, n
 
 fn generated_kind(b: &Binder, table: Oid, col: &str) -> Option<GeneratedKind> {
     b.env.snapshot().relation(table).and_then(|r| r.column_by_name(col)).and_then(|c| c.generated)
-}
-
-/// Whether the ALTER TYPE rewrites the table (PG `ATColumnChangeRequiresRewrite`, simplified).
-/// `plain`: no USING, or USING is the bare column itself.
-fn rewrite_needed(old: TypeId, new: TypeId, binary: bool, plain: bool) -> bool {
-    if !plain {
-        return true;
-    }
-    if old.oid == new.oid {
-        let typmod_ok = new.typmod == -1 || (old.typmod != -1 && new.typmod >= old.typmod);
-        return !typmod_ok;
-    }
-    if new.typmod != -1 {
-        return true;
-    }
-    !binary
 }
 
 fn cmd_alter_column(
@@ -1335,10 +1393,12 @@ fn cmd_alter_column(
     let idx = match ev.find(&col) {
         Some(i) => i,
         None if is_system_column(&col) => {
-            return Err(PgError::new(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                format!("cannot alter system column \"{col}\""),
-            ));
+            let refusal = errors::cannot_alter_system_column(&col);
+            // PG finds the column of a type change while it still has the query text.
+            return Err(match op {
+                AlterColumnOperation::SetDataType { .. } => diag::with_position(refusal, b.pos_span(column.span)),
+                _ => refusal,
+            });
         }
         None => {
             return Err(errors::column_of_relation_does_not_exist(
@@ -1441,6 +1501,16 @@ fn cmd_alter_column(
                         b.pos_span(column.span),
                     ));
                 }
+            }
+            if ev.is_generated((idx + 1) as i16) && split_type_collation(using.as_ref()).1.is_some() {
+                return Err(diag::with_position(
+                    PgError::new(
+                        SqlState::INVALID_TABLE_DEFINITION,
+                        "cannot specify USING when altering type of generated column",
+                    )
+                    .with_detail(format!("Column \"{col}\" is a generated column.")),
+                    b.pos_span(column.span),
+                ));
             }
             let new_ty = cmd_alter_column_type(b, ev, idx, &col, data_type, using.as_ref(), out)?;
             ev.cols[idx].type_id = new_ty;
@@ -1568,6 +1638,11 @@ fn cmd_alter_expression(
                 "external" => b'e',
                 "extended" => b'x',
                 "main" => b'm',
+                // The storage of the column's type (PG `GetAttributeStorage`).
+                "default" => {
+                    let ty = ev.scope_cols().into_iter().find(|(name, _)| name == col).map(|(_, ty)| ty.oid);
+                    ty.and_then(|oid| TypeEnv::type_info(b.env, oid)).map_or(b'p', |t| t.storage)
+                }
                 _ => return Err(syntax_at("")),
             };
             out.push(AlterTableCmd::SetColumnAttribute { column: col.to_string(), attr: ColumnAttribute::Storage(code) });
@@ -1591,6 +1666,7 @@ fn cmd_alter_expression(
             let oid = ev.oid;
             let scope = ev.scope_cols();
             let col_names = |attnum: i16| scope_col_name(&scope, attnum);
+            let mut refs = Vec::new();
             let (bound, stored) = with_table_scope(b, &ev.rel_name, &scope, |b| {
                 bind_alter_generated_expr(
                     b,
@@ -1598,10 +1674,15 @@ fn cmd_alter_expression(
                     ExprCtx::generated(),
                     Some(ty),
                     Some(oid),
-                    &mut Vec::new(),
+                    &mut refs,
                     &col_names,
                 )
             })?;
+            // PG cooks these without the query text: no error position.
+                    reject_generated_refs(&bound, &refs, &col_names, &|attnum, _| ev.is_generated(attnum)).map_err(|mut e| {
+                        e.position = None;
+                        e
+                    })?;
             if inlined_volatility(b, &bound)? != Volatility::Immutable {
                 return Err(PgError::new(
                     SqlState::INVALID_OBJECT_DEFINITION,
@@ -1702,9 +1783,13 @@ fn bind_op(
             not_valid,
         } => {
             let tctx = ev.constraint_ctx(None);
-            let mut spec = bind_table_constraint(b, constraint, &tctx)?;
-            place_constraint_index(&mut spec, ev.added.as_ref().and_then(|e| e.clauses.first()));
-            if *not_valid {
+            let check = matches!(constraint, sqlparser::ast::TableConstraint::Check(_));
+            let bound = bind_table_constraint(b, constraint, &tctx);
+            let mut spec = bound.map_err(|e| if check { without_position(e) } else { e })?;
+            place_constraint_clause(&mut spec, ev.added.as_ref().and_then(|e| e.clauses.first()));
+            let written_not_valid =
+                ev.added.as_ref().and_then(|e| e.clauses.first()).is_some_and(|c| c.attrs.not_valid);
+            if *not_valid || written_not_valid {
                 spec.not_valid = true;
             }
             out.push(AlterTableCmd::AddConstraint(spec));
@@ -1766,6 +1851,26 @@ fn bind_op(
             out.push(AlterTableCmd::Inherit { parent: inherit_parent(b, &parent)?, inherit });
             Ok(())
         }
+        AlterTableOperation::ValidateConstraint { name } if name.value.starts_with(crate::parser::OF_TYPE_MARKER) => {
+            let written = &name.value[crate::parser::OF_TYPE_MARKER.len()..];
+            let of = if written.is_empty() {
+                None
+            } else {
+                let ty = Parser::new(&PostgreSqlDialect {})
+                    .try_with_sql(written)
+                    .and_then(|mut p| p.parse_object_name(false))
+                    .map_err(|_| PgError::internal("could not parse the type name"))?;
+                let found = super::ddl_like::open_of_type(b, &ty, 1).map_err(|mut e| {
+                    e.position = None;
+                    e
+                })?;
+                Some(found.0)
+            };
+            out.push(AlterTableCmd::OfType(of));
+            Ok(())
+        }
+        // Tables have no OIDs any more: there is nothing to remove.
+        AlterTableOperation::ValidateConstraint { name } if name.value == crate::parser::WITHOUT_OIDS_MARKER => Ok(()),
         AlterTableOperation::ValidateConstraint { name } => {
             let cname = b.ident(name);
             out.push(AlterTableCmd::ValidateConstraint { name: cname });
@@ -1854,11 +1959,21 @@ fn bind_op(
             out.push(AlterTableCmd::EnableTrigger { which, mode });
             Ok(())
         }
-        AlterTableOperation::EnableRule { .. } => Err(not_implemented("ENABLE RULE")),
-        AlterTableOperation::DisableRule { .. } => Err(not_implemented("DISABLE RULE")),
-        AlterTableOperation::EnableAlwaysRule { .. } => Err(not_implemented("ENABLE ALWAYS RULE")),
-        AlterTableOperation::EnableReplicaRule { .. } => {
-            Err(not_implemented("ENABLE REPLICA RULE"))
+        AlterTableOperation::EnableRule { name } => {
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Origin });
+            Ok(())
+        }
+        AlterTableOperation::DisableRule { name } => {
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Disabled });
+            Ok(())
+        }
+        AlterTableOperation::EnableAlwaysRule { name } => {
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Always });
+            Ok(())
+        }
+        AlterTableOperation::EnableReplicaRule { name } => {
+            out.push(AlterTableCmd::SetRuleEnabled { name: b.ident(name), mode: TriggerEnabled::Replica });
+            Ok(())
         }
         AlterTableOperation::RenameTable { .. } | AlterTableOperation::OwnerTo { .. } => Err(
             PgError::internal("ddl_alter: whole-statement action reached the sub-command binder"),
@@ -2208,6 +2323,9 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
                         kind_plural(kind),
                     ));
                 }
+                if b.env.snapshot().relation(oid).is_some_and(|r| r.of_type.is_some()) {
+                    refuse_on_typed_table(b, other)?;
+                }
                 bind_op(b, &mut ev, other, &mut cmds)?;
             }
         }
@@ -2218,6 +2336,20 @@ pub fn bind_alter_table(b: &mut Binder, at: &AlterTable) -> Result<BoundStatemen
         commands: cmds,
         only: at.only,
     })))
+}
+
+/// The columns of a typed table are the attributes of its type: they change through ALTER TYPE.
+fn refuse_on_typed_table(b: &Binder, op: &AlterTableOperation) -> Result<()> {
+    let (message, pos) = match op {
+        AlterTableOperation::AddColumn { .. } => ("cannot add column to typed table", None),
+        AlterTableOperation::DropColumn { .. } => ("cannot drop column from typed table", None),
+        AlterTableOperation::RenameColumn { .. } => ("cannot rename column of typed table", None),
+        AlterTableOperation::AlterColumn { column_name, op: AlterColumnOperation::SetDataType { .. } } => {
+            ("cannot alter column type of typed table", b.pos_span(column_name.span))
+        }
+        _ => return Ok(()),
+    };
+    Err(diag::with_position(PgError::new(SqlState::WRONG_OBJECT_TYPE, message), pos))
 }
 
 /// Position of the `AS` keyword that follows the view name in `ALTER VIEW v [(cols)] AS query`.
@@ -2267,25 +2399,35 @@ pub fn bind_alter_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStatemen
     }
 }
 
+/// `ALTER INDEX r RENAME TO new_name` renames any relation but a composite type (PG
+/// `RangeVarCallbackForAlterRelation`); only an index is renamed under the weaker lock.
+fn rename_by_alter_index(name: &str, (rel, kind): (Oid, RelKind), new_name: String) -> Result<BoundStatement> {
+    let keyword = match kind {
+        RelKind::CompositeType => {
+            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{name}\" is a composite type"))
+                .with_hint("Use ALTER TYPE instead."))
+        }
+        RelKind::Index | RelKind::PartitionedIndex => AlterRelKeyword::Index,
+        _ => AlterRelKeyword::Table,
+    };
+    let rename = AlterAction::RenameRelation { rel, new_name, keyword };
+    Ok(BoundStatement::Alter(Box::new(match keyword {
+        AlterRelKeyword::Index => rename,
+        _ => AlterAction::Routine { tag: "ALTER INDEX", inner: Box::new(rename) },
+    })))
+}
+
 /// `Statement::AlterIndex`: `ALTER INDEX i RENAME TO j` (the only form sqlparser represents).
 pub fn bind_alter_index(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     match stmt {
         Statement::AlterIndex { name, operation } => match operation {
             AlterIndexOperation::RenameIndex { index_name } => {
                 let qn = qualify(b, name)?;
-                let oid = match alter_target(b, &qn)? {
-                    Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
-                    Some(_) => return Err(errors::not_a(&qn.name, "index")),
-                    None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
+                let Some(target) = alter_target(b, &qn)? else {
+                    return Err(b.env.missing_relation(qn.schema_str(), &qn.name));
                 };
                 let new_name = rename_target(b, index_name)?;
-                Ok(BoundStatement::Alter(Box::new(
-                    AlterAction::RenameRelation {
-                        rel: oid,
-                        new_name,
-                        keyword: AlterRelKeyword::Index,
-                    },
-                )))
+                rename_by_alter_index(&qn.name, target, new_name)
             }
         },
         _ => Err(PgError::internal(
@@ -2303,9 +2445,8 @@ pub fn bind_alter_index_rename(
     new_name: &Ident,
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match alter_target(b, &qn)? {
-        Some((oid, RelKind::Index)) | Some((oid, RelKind::PartitionedIndex)) => oid,
-        Some(_) => return Err(errors::not_a(&qn.name, "index")),
+    let target = match alter_target(b, &qn)? {
+        Some(target) => target,
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER INDEX".to_string(),
@@ -2315,11 +2456,7 @@ pub fn bind_alter_index_rename(
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
     let new_name = b.ident(new_name);
-    Ok(BoundStatement::Alter(Box::new(AlterAction::RenameRelation {
-        rel: oid,
-        new_name,
-        keyword: AlterRelKeyword::Index,
-    })))
+    rename_by_alter_index(&qn.name, target, new_name)
 }
 
 pub(super) fn system_relations_stay() -> PgError {
@@ -2448,8 +2585,11 @@ pub fn bind_alter_table_options(
 ) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
     let oid = match alter_target(b, &qn)? {
-        Some((oid, RelKind::Table)) | Some((oid, RelKind::PartitionedTable)) => oid,
-        Some(_) => return Err(errors::not_a(&qn.name, "table")),
+        Some((oid, RelKind::Table | RelKind::PartitionedTable | RelKind::View | RelKind::MatView | RelKind::Index)) => oid,
+        Some((_, kind)) => {
+            let action = if matches!(actions.first(), Some(RelOptionAction::SetOptions(_))) { "SET" } else { "RESET" };
+            return Err(errors::alter_action_not_supported(action, &qn.name, kind_plural(kind)));
+        }
         None if if_exists => {
             return Ok(BoundStatement::Noop {
                 tag: "ALTER TABLE".to_string(),
@@ -2571,8 +2711,32 @@ pub fn bind_alter_table_inherit(
     parent: &ObjectName,
     inherit: bool,
 ) -> Result<BoundStatement> {
+    single_command(b, if_exists, name, |b| Ok(AlterTableCmd::Inherit { parent: inherit_parent(b, parent)?, inherit }))
+}
+
+/// `ExtraStatement::AlterTableOf`: `ALTER TABLE [IF EXISTS] t OF type` / `NOT OF`. The catalog makes every check
+/// after the lookup of the type.
+pub fn bind_alter_table_of(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    of_type: Option<&ObjectName>,
+) -> Result<BoundStatement> {
+    single_command(b, if_exists, name, |b| {
+        let named = |t: &ObjectName| super::types::resolve_data_type(b, &DataType::Custom(t.clone(), Vec::new()), None);
+        Ok(AlterTableCmd::OfType(of_type.map(named).transpose()?.map(|t| t.id.oid)))
+    })
+}
+
+/// `ALTER TABLE [IF EXISTS] name <command>`.
+fn single_command(
+    b: &mut Binder,
+    if_exists: bool,
+    name: &ObjectName,
+    command: impl FnOnce(&mut Binder) -> Result<AlterTableCmd>,
+) -> Result<BoundStatement> {
     let qn = qualify(b, name)?;
-    let oid = match alter_target(b, &qn)? {
+    let relation = match alter_target(b, &qn)? {
         Some((oid, _)) => oid,
         None if if_exists => {
             return Ok(BoundStatement::Noop {
@@ -2582,13 +2746,8 @@ pub fn bind_alter_table_inherit(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
-    let parent = inherit_parent(b, parent)?;
-    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable {
-        relation: oid,
-        keyword: AlterRelKeyword::Table,
-        commands: vec![AlterTableCmd::Inherit { parent, inherit }],
-        only: false,
-    })))
+    let commands = vec![command(b)?];
+    Ok(BoundStatement::AlterTable(Box::new(BoundAlterTable { relation, keyword: AlterRelKeyword::Table, commands, only: false })))
 }
 
 fn inherit_parent(b: &mut Binder, parent: &ObjectName) -> Result<Oid> {
@@ -2604,7 +2763,8 @@ fn inherit_parent(b: &mut Binder, parent: &ObjectName) -> Result<Oid> {
 fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<AlterTableCmd>> {
     let snap = b.env.snapshot();
     if snap.relation(parent).and_then(|r| r.partition_key.as_ref()).is_some_and(|k| k.strategy == b'h') {
-        return Err(PgError::unimplemented("SQL-14", "DETACH PARTITION CONCURRENTLY of a hash partition"));
+        // PG adds none: it would name the partitioned table by its OID.
+        return Ok(Vec::new());
     }
     let Some((namespace, name, _)) = snap.class_identity(child) else { return Ok(Vec::new()) };
     let Some(schema) = snap.namespace(namespace).map(|n| n.name.clone()) else { return Ok(Vec::new()) };
@@ -2621,24 +2781,42 @@ fn detached_bound_check(b: &mut Binder, parent: Oid, child: Oid) -> Result<Vec<A
     let BoundStatement::AlterTable(bound) = bind_alter_table(b, &at)? else {
         return Err(PgError::internal("partition constraint did not bind"));
     };
-    // A validated CHECK that already says the same thing makes a second one unnecessary.
-    let existing: Vec<String> = b
-        .env
-        .snapshot()
-        .constraints_of(child)
-        .into_iter()
-        .filter(|c| c.validated && c.enforced)
-        .filter_map(|c| c.check.as_ref().map(|e| e.sql.clone()))
-        .collect();
-    Ok(bound
-        .commands
-        .into_iter()
-        .filter(|cmd| {
-            !matches!(cmd, AlterTableCmd::AddConstraint(spec)
-                if matches!(&spec.kind, pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } if existing.contains(&expr.sql)))
-        })
-        .map(|cmd| AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) })
-        .collect())
+    let mut commands = Vec::with_capacity(bound.commands.len());
+    for cmd in bound.commands {
+        if let AlterTableCmd::AddConstraint(spec) = &cmd {
+            if let pgarbor_catalog::ddl::spec::ConstraintSpecKind::Check { expr, .. } = &spec.kind {
+                if implied_by_constraints(b, child, expr)? {
+                    continue;
+                }
+            }
+        }
+        commands.push(AlterTableCmd::OnTypedTable { table: child, cmd: Box::new(cmd) });
+    }
+    Ok(commands)
+}
+
+/// Whether the validated CHECK and NOT NULL constraints of `table` already say what `check` says (PG
+/// `PartConstraintImpliedByRelConstraint`).
+fn implied_by_constraints(b: &mut Binder, table: Oid, check: &StoredExpr) -> Result<bool> {
+    let env = b.env;
+    let snap = env.snapshot();
+    let constraints = snap.constraints_of(table);
+    let checks = constraints.iter().filter(|c| c.validated && c.enforced).filter_map(|c| c.check.clone());
+    let mut known: Vec<StoredExpr> = checks.collect();
+    if let Some(rel) = snap.relation(table) {
+        let unproven = |attnum: i16| {
+            constraints.iter().any(|c| c.kind == ConstraintKind::NotNull && !c.validated && c.columns.contains(&attnum))
+        };
+        for column in rel.columns.iter().filter(|c| c.not_null && !c.dropped && !unproven(c.attnum)) {
+            known.push(StoredExpr::new(format!("{} IS NOT NULL", pgarbor_types::text::format::quote_identifier(&column.name)?)));
+        }
+    }
+    let mut quals = Vec::with_capacity(known.len());
+    for stored in &known {
+        quals.push(super::stored::bind_stored_expr(b, stored, table, ExprCtx::check())?);
+    }
+    let needed = super::stored::bind_stored_expr(b, check, table, ExprCtx::check())?;
+    Ok(crate::predicate::implied_by(&quals, &needed))
 }
 
 /// `ExtraStatement::DetachPartition`.
@@ -2660,6 +2838,15 @@ pub fn bind_detach_partition(
         }
         None => return Err(b.env.missing_relation(qn.schema_str(), &qn.name)),
     };
+    if let Some((_, name, kind)) = b.env.snapshot().class_identity(oid) {
+        if kind != RelKind::PartitionedTable {
+            let action = match mode {
+                crate::ir::DetachMode::Finalize => "DETACH PARTITION ... FINALIZE",
+                _ => "DETACH PARTITION",
+            };
+            return Err(errors::alter_action_not_supported(action, name, kind_plural(kind)));
+        }
+    }
     let pn = qualify(b, partition)?;
     let child = match lookup_target(b, &pn)? {
         Some((p, _)) => p,
@@ -2772,40 +2959,6 @@ mod tests {
         assert_eq!(quote_ident("a b"), "\"a b\"");
         assert_eq!(quote_ident("q\"x"), "\"q\"\"x\"");
         assert_eq!(quote_ident(""), "\"\"");
-    }
-
-    #[test]
-    fn rewrite_rules_follow_pg_examples() {
-        let varchar10 = TypeId {
-            oid: 1043,
-            typmod: 14,
-        };
-        let varchar20 = TypeId {
-            oid: 1043,
-            typmod: 24,
-        };
-        let text = TypeId {
-            oid: 25,
-            typmod: -1,
-        };
-        let int4 = TypeId {
-            oid: 23,
-            typmod: -1,
-        };
-        let int8 = TypeId {
-            oid: 20,
-            typmod: -1,
-        };
-        // varchar(10) -> varchar(20): binary-compatible, length grows: no rewrite.
-        assert!(!rewrite_needed(varchar10, varchar20, true, true));
-        // varchar(20) -> varchar(10): length shrinks: rewrite.
-        assert!(rewrite_needed(varchar20, varchar10, true, true));
-        // varchar(10) -> text: binary-compatible, unlimited target: no rewrite.
-        assert!(!rewrite_needed(varchar10, text, true, true));
-        // integer -> bigint: representation changes: rewrite.
-        assert!(rewrite_needed(int4, int8, false, true));
-        // A USING expression other than the bare column always rewrites.
-        assert!(rewrite_needed(int4, int4, true, false));
     }
 
     #[test]

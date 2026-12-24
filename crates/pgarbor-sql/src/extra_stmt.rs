@@ -256,8 +256,8 @@ pub enum AlterTablespaceAction {
 pub enum AlterDatabaseAction {
     RenameTo(Ident),
     OwnerTo(Ident),
-    /// `WITH [ALLOW_CONNECTIONS b] [CONNECTION LIMIT n] [IS_TEMPLATE b]` (any subset, any order).
-    Options { allow_connections: Option<bool>, connection_limit: Option<i32>, is_template: Option<bool> },
+    /// `[WITH] option...`: the options of `CREATE DATABASE`; the binder rejects those it cannot change.
+    Options(Vec<DatabaseOption>),
     /// `SET ...` or `RESET ...`: a setting stored with the database.
     Setting(RoutineSetting),
     /// `REFRESH COLLATION VERSION`.
@@ -414,7 +414,10 @@ pub enum ExtraStatement {
     /// `CREATE {ROLE|USER|GROUP} name [WITH] [options in any order]`.
     CreateRole { kind: RoleStmtKind, name: Ident, options: Vec<RoleOptionItem> },
     /// `ALTER {ROLE|USER} name [WITH] [options in any order]` (RENAME stays with sqlparser).
-    AlterRole { name: Ident, options: Vec<RoleOptionItem> },
+    /// `ALTER GROUP g ADD | DROP USER m, ...` is the `RoleMembers` option; `drop_members` tells them apart.
+    AlterRole { name: Ident, options: Vec<RoleOptionItem>, drop_members: bool },
+    /// `ALTER GROUP g RENAME TO name`.
+    RenameGroup { name: Ident, new_name: Ident },
     /// `ALTER {ROLE|USER} {name | ALL} [IN DATABASE d] {SET ... | RESET ...}`.
     AlterRoleSetting { name: Ident, database: Option<Ident>, change: RoutineSetting },
     /// `ALTER SEQUENCE [IF EXISTS] name action`.
@@ -483,6 +486,8 @@ pub enum ExtraStatement {
     AlterTableCluster { if_exists: bool, name: ObjectName, index: Option<Ident> },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent`.
     AlterTableInherit { if_exists: bool, name: ObjectName, parent: ObjectName, inherit: bool },
+    /// `ALTER TABLE [IF EXISTS] [ONLY] name OF type` (`Some`) / `NOT OF`.
+    AlterTableOf { if_exists: bool, name: ObjectName, of_type: Option<ObjectName> },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name DETACH PARTITION partition`.
     DetachPartition { if_exists: bool, name: ObjectName, partition: ObjectName, mode: crate::ir::DetachMode },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA new`.

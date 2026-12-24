@@ -266,11 +266,8 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     spec.extra.on_commit = ddl_partition::bind_on_commit(ct, persistence == Persistence::Temp)?;
     if ct.partition_by.is_some() {
         spec.kind = RelKind::PartitionedTable;
-        if !hierarchy.inherits.is_empty() {
-            return Err(PgError::new(
-                SqlState::INVALID_OBJECT_DEFINITION,
-                "cannot create partitioned table as inheritance child",
-            ));
+        if persistence == Persistence::Unlogged {
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "partitioned tables cannot be unlogged"));
         }
         if !matches!(ct.table_options, CreateTableOptions::None) {
             return Err(PgError::new(
@@ -523,12 +520,6 @@ fn transform_column(
     let (mut saw_identity, mut saw_generated) = (false, false);
     let conflicting = "conflicting NULL/NOT NULL declarations";
     // A sequence or key that needs the not-null constraint needs one children inherit.
-    let inherited_only = serial
-        || def.options.iter().any(|o| {
-            matches!(o.option, ColumnOption::PrimaryKey(_) | ColumnOption::Generated { generation_expr: None, .. })
-        });
-    // The name and NO INHERIT of the first NOT NULL clause, which later ones must agree with.
-    let mut first: Option<(Option<String>, bool)> = None;
     for (i, opt) in def.options.iter().enumerate() {
         let pos = positions.as_ref().and_then(|p| p.get(i)).copied();
         let error = |msg: &str| Err(diag::with_position(column_error(msg, &name, table), pos));
@@ -546,36 +537,12 @@ fn transform_column(
                 if saw_null {
                     return error(conflicting);
                 }
-                let (name, no_inherit) = not_null_clause(b, opt.name.as_ref());
+                let no_inherit = written.and_then(|w| w.clauses.get(i)).is_some_and(|c| c.attrs.no_inherit);
                 if no_inherit && ct.partition_by.is_some() {
-                    return Err(PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        "not-null constraints on partitioned tables cannot be NO INHERIT",
-                    ));
+                    return Err(errors::partitioned_not_null_no_inherit());
                 }
-                if no_inherit && inherited_only {
-                    return Err(no_inherit_conflict(&column.name));
-                }
-                match &mut first {
-                    None => first = Some((name, no_inherit)),
-                    Some((kept, kept_no_inherit)) => {
-                        if let (Some(kept), Some(name)) = (kept.as_ref(), name.as_ref()) {
-                            if kept != name {
-                                return Err(PgError::internal(format!(
-                                    "conflicting not-null constraint names \"{kept}\" and \"{name}\""
-                                )));
-                            }
-                        }
-                        if *kept_no_inherit != no_inherit {
-                            return Err(no_inherit_conflict(&column.name));
-                        }
-                        if kept.is_none() {
-                            *kept = name;
-                        }
-                    }
-                }
-                column.not_null = first.as_ref().map(|(name, _)| name.clone());
-                column.not_null_no_inherit = no_inherit;
+                let name = opt.name.as_ref().map(|n| b.ident(n));
+                mark_not_null(column, name, no_inherit, needs_inherited_not_null(serial, &def.options))?;
             }
             ColumnOption::Default(_) => {
                 if saw_default {
@@ -722,15 +689,63 @@ impl PendingConstraint<'_> {
             ConstraintSource::Table(tc) => Some(ddl_constraint::bind_table_constraint(b, tc, tctx)?),
         };
         Ok(spec.map(|mut s| {
-            place_constraint_index(&mut s, self.clause);
+            place_constraint_clause(&mut s, self.clause);
             s
         }))
     }
 }
 
-/// Gives a constraint the `WITH (...)` and `USING INDEX TABLESPACE name` written for its index.
-pub(super) fn place_constraint_index(spec: &mut ConstraintSpec, clause: Option<&Clause>) {
+/// `NOT NULL [NO INHERIT]` of a column (PG `transformColumnDefinition`). `inheritable`: the column has a
+/// clause that needs a constraint which is inherited.
+pub(super) fn mark_not_null(column: &mut ColumnSpec, name: Option<String>, no_inherit: bool, inheritable: bool) -> Result<()> {
+    let conflict = |column: &ColumnSpec| {
+        Err(PgError::new(
+            SqlState::SYNTAX_ERROR,
+            format!("conflicting NO INHERIT declarations for not-null constraints on column \"{}\"", column.name),
+        ))
+    };
+    if no_inherit && inheritable {
+        return conflict(column);
+    }
+    let Some(prior) = &mut column.not_null else {
+        column.not_null = Some(name);
+        column.not_null_no_inherit = no_inherit;
+        return Ok(());
+    };
+    if let (Some(prior), Some(name)) = (&*prior, &name) {
+        if prior != name {
+            return Err(PgError::internal(format!("conflicting not-null constraint names \"{prior}\" and \"{name}\"")));
+        }
+    }
+    if prior.is_none() {
+        *prior = name;
+    }
+    if column.not_null_no_inherit != no_inherit {
+        return conflict(column);
+    }
+    Ok(())
+}
+
+/// Does a clause of the column need a NOT NULL constraint that is inherited?
+pub(super) fn needs_inherited_not_null(serial: bool, options: &[ColumnOptionDef]) -> bool {
+    serial
+        || options.iter().any(|o| {
+            matches!(o.option, ColumnOption::PrimaryKey(_) | ColumnOption::Generated { generation_expr: None, .. })
+        })
+}
+
+/// Gives a constraint the `WITH (...)` and `USING INDEX TABLESPACE name` written for its index, and the
+/// attributes that follow a CHECK or NOT NULL constraint.
+pub(super) fn place_constraint_clause(spec: &mut ConstraintSpec, clause: Option<&Clause>) {
     if let Some(clause) = clause {
+        if let ConstraintSpecKind::Check { no_inherit, .. } | ConstraintSpecKind::NotNull { no_inherit, .. } = &mut spec.kind {
+            *no_inherit |= clause.attrs.no_inherit;
+        }
+        if let (ConstraintSpecKind::Check { .. }, Some(enforced)) = (&spec.kind, clause.attrs.enforced) {
+            spec.enforced = enforced;
+            // A NOT ENFORCED constraint is always created NOT VALID.
+            spec.not_valid = !enforced;
+        }
         spec.index_options.clone_from(&clause.index_options);
         spec.index_tablespace.clone_from(&clause.index_tablespace);
     }
@@ -866,7 +881,7 @@ fn bind_column_exprs(
     for (i, column) in columns.iter_mut().enumerate() {
         if let Some((_, like)) = like_of.iter().find(|(c, _)| *c == i) {
             if let Some(source) = likes.get(*like) {
-                ddl_like::like_defaults(source, scope, column)?;
+                ddl_like::like_defaults(b, source, scope, column)?;
             }
             continue;
         }
@@ -907,6 +922,40 @@ fn bind_default(b: &mut Binder, expr: &Expr, column: &mut ColumnSpec, scope: &[(
     Ok(())
 }
 
+/// A generation expression reads no generated column (PG `check_nested_generated`).
+pub(super) fn reject_generated_refs(
+    bound: &crate::ir::BoundExpr,
+    refs: &[i16],
+    names: &dyn Fn(i16) -> Option<String>,
+    is_generated: &dyn Fn(i16, &str) -> bool,
+) -> Result<()> {
+    let Some((attnum, name)) =
+        refs.iter().filter_map(|a| names(*a).map(|n| (*a, n))).find(|(a, n)| is_generated(*a, n))
+    else {
+        return Ok(());
+    };
+    // The error position is the offending column reference (PG ParseState location).
+    let mut ref_pos: Option<u32> = None;
+    bound.walk(&mut |x| {
+        if ref_pos.is_none() {
+            if let crate::ir::ExprKind::Column(c) = &x.kind {
+                if c.levels_up == 0 && c.attnum == attnum && c.pos > 0 {
+                    ref_pos = Some(c.pos);
+                }
+            }
+        }
+        ref_pos.is_none()
+    });
+    Err(diag::with_position(
+        PgError::new(
+            SqlState::INVALID_OBJECT_DEFINITION,
+            format!("cannot use generated column \"{name}\" in column generation expression"),
+        )
+        .with_detail("A generated column cannot reference another generated column."),
+        ref_pos,
+    ))
+}
+
 /// `GENERATED ALWAYS AS (expr) [STORED|VIRTUAL]`. `generated` names the statement's generated columns,
 /// which the expression may not use.
 fn bind_generated(
@@ -934,30 +983,7 @@ fn bind_generated(
         &mut refs,
         &names,
     )?;
-    if let Some((attnum, name)) =
-        refs.iter().filter_map(|a| names(*a).map(|n| (*a, n))).find(|(_, n)| generated.contains(n))
-    {
-        // The error position is the offending column reference (PG ParseState location).
-        let mut ref_pos: Option<u32> = None;
-        bound.walk(&mut |x| {
-            if ref_pos.is_none() {
-                if let crate::ir::ExprKind::Column(c) = &x.kind {
-                    if c.levels_up == 0 && c.attnum == attnum && c.pos > 0 {
-                        ref_pos = Some(c.pos);
-                    }
-                }
-            }
-            ref_pos.is_none()
-        });
-        return Err(diag::with_position(
-            PgError::new(
-                SqlState::INVALID_OBJECT_DEFINITION,
-                format!("cannot use generated column \"{name}\" in column generation expression"),
-            )
-            .with_detail("A generated column cannot reference another generated column."),
-            ref_pos,
-        ));
-    }
+    reject_generated_refs(&bound, &refs, &names, &|_, name| generated.iter().any(|g| g == name))?;
     if inlined_volatility(b, &bound)? != Volatility::Immutable {
         return Err(PgError::new(SqlState::INVALID_OBJECT_DEFINITION, "generation expression is not immutable"));
     }
@@ -1357,28 +1383,6 @@ fn into_name(b: &mut Binder, target: &Expr, pos: Option<u32>) -> Result<QualName
     let schema = if n >= 2 { parts.pop() } else { None };
     let catalog = if n == 3 { parts.pop() } else { None };
     Ok(QualName { catalog, schema, name, pos })
-}
-
-fn no_inherit_conflict(column: &str) -> PgError {
-    PgError::new(
-        SqlState::SYNTAX_ERROR,
-        format!("conflicting NO INHERIT declarations for not-null constraints on column \"{column}\""),
-    )
-}
-
-/// The constraint name and NO INHERIT of a column `NOT NULL` clause (the parser folds the latter into the
-/// name, see [`crate::parser::NOT_NULL_NO_INHERIT_MARKER`]).
-pub(super) fn not_null_clause(b: &mut Binder, name: Option<&Ident>) -> (Option<String>, bool) {
-    let Some(name) = name else { return (None, false) };
-    let Some(rest) = name.value.strip_prefix(crate::parser::NOT_NULL_NO_INHERIT_MARKER) else {
-        return (Some(b.ident(name)), false);
-    };
-    let mut written = name.clone();
-    let mut chars = rest.chars();
-    let flag = chars.next();
-    written.value = chars.as_str().to_string();
-    written.quote_style = (flag == Some('q')).then_some('"');
-    ((flag != Some('-')).then(|| b.ident(&written)), true)
 }
 
 fn set_implied_not_null(col: &mut ColumnSpec) {

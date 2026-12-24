@@ -103,7 +103,7 @@ pub struct ColumnSpec {
     pub ndims: i32,
     /// Column-level `NOT NULL [name]` (the optional constraint name from `CONSTRAINT n NOT NULL`).
     pub not_null: Option<Option<String>>,
-    /// The column's `NOT NULL` was written `NO INHERIT`.
+    /// The column-level `NOT NULL` was written `NO INHERIT`.
     pub not_null_no_inherit: bool,
     /// `DEFAULT expr`.
     pub default: Option<StoredExpr>,
@@ -605,6 +605,16 @@ pub struct CreateRoleSpec {
     pub members: Vec<Oid>,
     /// `ADMIN a, b` (members WITH ADMIN OPTION).
     pub admins: Vec<Oid>,
+    /// What `createrole_self_grant` asks for: a creator who is not a superuser also grants the role to
+    /// itself, with these options.
+    pub self_grant: Option<SelfGrant>,
+}
+
+/// The options that `createrole_self_grant` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelfGrant {
+    pub inherit: bool,
+    pub set: bool,
 }
 
 impl CreateRoleSpec {
@@ -626,6 +636,7 @@ impl CreateRoleSpec {
             in_roles: Vec::new(),
             members: Vec::new(),
             admins: Vec::new(),
+            self_grant: None,
         }
     }
 }
@@ -645,6 +656,16 @@ pub struct RoleChanges {
     /// `Some(None)` = `PASSWORD NULL`.
     pub password: Option<Option<String>>,
     pub valid_until: Option<Option<i64>>,
+    /// `ALTER ROLE r USER m, ...` and `ALTER GROUP g ADD | DROP USER m, ...`.
+    pub members: Option<RoleMembersChange>,
+}
+
+/// Members that `ALTER ROLE` or `ALTER GROUP` adds or drops. Their names are looked up after the check that
+/// the user may change the role (PG `AlterRole`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleMembersChange {
+    pub drop: bool,
+    pub members: Vec<String>,
 }
 
 /// Privilege request set.
@@ -748,14 +769,9 @@ pub enum FollowUp {
     RestartSequence { sequence: Oid, value: i64 },
     /// REFRESH MATERIALIZED VIEW / WITH DATA: (re)populate the matview from its query.
     PopulateMatView { relation: Oid },
-    /// ALTER TYPE (composite) ADD/DROP/ALTER ATTRIBUTE while `table.attnum` is declared with that
-    /// composite type: PG allows it only when the table holds no rows (its
-    /// `find_composite_type_dependencies` skips empty tables; oracle-verified). The executor raises
-    /// 0A000 `cannot alter type "c" because column "u.c" uses it` (`errors::cannot_alter_type_column_uses_it`)
-    /// when the table is not empty. `origin_table` is true when the change was ALTER TABLE on the
-    /// table whose row type is `type_oid` (ADD COLUMN that rewrites), which raises 0A000
-    /// `cannot alter table "t" because column "u.c" uses its row type` (`errors::cannot_alter_table_column_uses_row_type`).
-    RequireEmptyTable { table: Oid, attnum: i16, type_oid: Oid, origin_table: bool },
+    /// The command fails with this error where PostgreSQL raises it, in the pass over the data (phase 3 of ALTER
+    /// TABLE): 0A000 `cannot alter table "t" because column "u.c" uses its row type`.
+    Refuse(Box<pgarbor_common::PgError>),
     /// ALTER TYPE ADD/DROP ATTRIBUTE: reshape the values of composite `type_oid` stored (at any depth)
     /// in column `attnum` of `table`. The flags are "is dropped" per attribute, before and after.
     /// Once an attribute is dropped, stored values carry every attribute position.
@@ -764,8 +780,9 @@ pub enum FollowUp {
     /// when partitioned) must satisfy `table`'s partition constraint as the catalog now describes it.
     /// Violation -> 23514 `updated partition constraint for default partition "t" would be
     /// violated by some row` (`default_update`) or `partition constraint of relation "t" is
-    /// violated by some row` (ATTACH PARTITION).
-    ValidatePartitionRows { table: Oid, default_update: bool },
+    /// violated by some row` (ATTACH PARTITION). ATTACH PARTITION (`attaching`) names the partition the
+    /// row is stored in, CREATE TABLE ... PARTITION OF names `table`.
+    ValidatePartitionRows { table: Oid, default_update: bool, attaching: bool },
 }
 
 /// A name change that invalidates the CANONICAL TEXT of stored expressions (defaults, CHECK bodies,

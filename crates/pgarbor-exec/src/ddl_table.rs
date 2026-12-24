@@ -51,7 +51,7 @@ use pgarbor_sql::binder::stored::{bind_stored_default, bind_stored_expr_collatio
 use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use std::borrow::Cow;
 use pgarbor_sql::SourceMap;
-use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr};
+use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, DetachMode};
 
 use crate::after::check_no_pending_events;
 use crate::context::ExecContext;
@@ -150,14 +150,37 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
     }
     let commands: Vec<(Oid, &AlterTableCmd)> = evaluated.iter().map(|(t, c)| (*t, c.as_ref())).collect();
     let mut rewrites: Vec<(Oid, ColumnRewrite)> = Vec::new();
+    for &(table, cmd) in &commands {
+        if matches!(cmd, AlterTableCmd::AlterColumnType { needs_rewrite: true, .. }) {
+            for member in cx.se.env.snapshot().inheritance_tree(table) {
+                // A foreign table holds no rows of its own to rewrite.
+                let stored = cx.se.env.snapshot().relation(member).is_some_and(|r| r.kind.has_storage() || r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
+                if stored && !rewrites.iter().any(|(t, _)| *t == member) {
+                    rewrites.push((member, ColumnRewrite::OldRows(crate::tabledesc::table_desc(cx, member)?)));
+                }
+            }
+        }
+    }
     let default_am = cx.se.guc.get("default_table_access_method").unwrap_or_else(|| "heap".to_string());
+    let detach = commands.iter().find_map(|(_, cmd)| match cmd {
+        AlterTableCmd::DetachPartition { partition, mode } => Some((*partition, *mode)),
+        _ => None,
+    });
+    if matches!(detach, Some((_, DetachMode::Finalize))) {
+        crate::detach::wait_for_readers(cx)?;
+    }
     let ((), outcome) = run_ddl(cx, |ddl| {
         // PG `RangeVarCallbackForAlterRelation`, whatever the sub-commands do.
         ddl.require_owner(&pgarbor_catalog::ObjectAddress::relation(table))?;
+        if !alter.commands.iter().all(renames) && !matches!(detach, Some((_, DetachMode::Finalize))) {
+            ddl.require_no_pending_detach(table)?;
+        }
         for &(table, cmd) in &commands {
             check_inheritance(ddl, table, cmd, alter.only)?;
             if let AlterTableCmd::EnableTrigger { which, mode } = cmd {
                 ddl.set_trigger_enabled(table, which, *mode, !alter.only)?;
+            } else if let AlterTableCmd::SetRuleEnabled { name, mode } = cmd {
+                ddl.set_rule_enabled(table, name, mode.as_char())?;
             } else if let AlterTableCmd::SetAccessMethod(method) = cmd {
                 let default = method.is_none().then_some(default_am.as_str());
                 ddl.set_access_method(table, method.as_deref(), default)?;
@@ -180,8 +203,18 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
         redefine_statistics(cx, table, commands.iter().filter(|(t, _)| *t == table).map(|(_, cmd)| *cmd))?;
     }
     recollate_index_expressions(cx, &commands)?;
+    let retyped = commands.iter().any(|(_, cmd)| matches!(cmd, AlterTableCmd::AlterColumnType { .. }));
+    let composite = |t: &Oid| {
+        cx.se.env.snapshot().relation(*t).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::CompositeType)
+    };
+    if retyped && tables.iter().any(composite) {
+        crate::eval_cast::rebind_domain_checks(&cx.se)?;
+    }
     if !outcome.follow_ups.is_empty() {
         run_followups_by_table(cx, &outcome.follow_ups, &rewrites)?;
+    }
+    if let Some((partition, DetachMode::Concurrently)) = detach {
+        crate::detach::complete(cx, table, partition)?;
     }
     Ok(ExecResult::command(alter_tag(alter.keyword)))
 }
@@ -434,20 +467,12 @@ fn alter_column_type_one(
     let AlterTableCmd::AlterColumnType { column, new_type, new_collation, new_ndims, needs_rewrite, .. } = cmd else {
         return Err(PgError::internal("not an ALTER COLUMN TYPE command"));
     };
-    let old_missing = if *needs_rewrite {
-        let snap = ddl.snapshot()?;
-        snap.relation(table)
-            .and_then(|r| r.column_by_name(column))
-            .and_then(|c| c.missing_value.clone().map(|m| (m, c.type_id)))
-    } else {
-        None
-    };
     ddl.alter_column_type(table, column, *new_type, *new_collation, *new_ndims, default, *needs_rewrite)?;
     if *needs_rewrite {
         let (attnum, _) = column_info(ddl, table, column)?;
         let expr =
             using.ok_or_else(|| PgError::internal("ALTER COLUMN TYPE needs a row rewrite but has no USING expression"))?;
-        rewrites.push((table, ColumnRewrite::Using { attnum, expr, old_missing }));
+        rewrites.push((table, ColumnRewrite::Using { attnum, expr }));
     }
     Ok(())
 }
@@ -498,7 +523,7 @@ fn add_column_rewrite(spec: &ColumnSpec, attnum: i16) -> Option<ColumnRewrite> {
             None
         };
     }
-    if spec.serial.is_some() || spec.identity.is_some() || (spec.default.is_some() && spec.default_is_volatile) {
+    if spec.serial.is_some() || spec.identity.is_some() || spec.default_is_volatile {
         Some(ColumnRewrite::FromDefault { attnum })
     } else {
         None
@@ -509,7 +534,13 @@ fn add_column_rewrite(spec: &ColumnSpec, attnum: i16) -> Option<ColumnRewrite> {
 /// value (PG `ATExecAddColumn`). Other commands are returned as they are.
 fn with_missing_value<'c>(cx: &mut ExecContext, table: Oid, cmd: &'c AlterTableCmd) -> Result<Cow<'c, AlterTableCmd>> {
     let AlterTableCmd::AddColumn { spec, if_not_exists } = cmd else { return Ok(Cow::Borrowed(cmd)) };
-    let Some(stored) = spec.default.as_ref().filter(|_| spec.default_is_stable) else { return Ok(Cow::Borrowed(cmd)) };
+    // A constrained domain's values are checked as the rows are rewritten, not ahead of them.
+    if cx.se.env.snapshot().is_constrained_domain(spec.type_id.oid) {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    if !spec.default_is_stable {
+        return Ok(Cow::Borrowed(cmd));
+    }
     let expr = {
         let env = cx.se.stored_text_env();
         let bctx = BindContext {
@@ -520,9 +551,11 @@ fn with_missing_value<'c>(cx: &mut ExecContext, table: Oid, cmd: &'c AlterTableC
             declared_params: Vec::new(),
             transform_null_equals: false,
         };
-        let src = SourceMap::new(&stored.sql);
+        let src = SourceMap::new(spec.default.as_ref().map_or("", |d| &d.sql));
         let mut b = Binder::new(&bctx, &src);
-        bind_stored_default(&mut b, stored, table, ExprCtx::column_default(), &spec.name, spec.type_id)?
+        let of_type = || pgarbor_sql::binder::target_table::type_default(&b, spec.type_id.oid);
+        let Some(stored) = spec.default.clone().or_else(of_type) else { return Ok(Cow::Borrowed(cmd)) };
+        bind_stored_default(&mut b, &stored, table, ExprCtx::column_default(), &spec.name, spec.type_id)?
     };
     let value = crate::eval::eval_standalone(cx, &expr, &[])?;
     let mut spec = spec.clone();
@@ -540,9 +573,14 @@ fn apply_command(
 ) -> Result<()> {
     match cmd {
         AlterTableCmd::EnableTrigger { .. } => return Err(PgError::internal("trigger command reached apply_command")),
+        AlterTableCmd::SetRuleEnabled { .. } => return Err(PgError::internal("rule command reached apply_command")),
         AlterTableCmd::AddColumn { spec, if_not_exists } => {
             for (relation, attnum) in ddl.alter_add_column(table, spec, *if_not_exists, only)? {
-                if let Some(rw) = add_column_rewrite(spec, attnum) {
+                let snap = ddl.snapshot()?;
+                // PG `ATExecAddColumn`: a domain with constraints needs every row's value checked.
+                let checked = spec.generated.is_none() && snap.is_constrained_domain(spec.type_id.oid);
+                let rewrite = add_column_rewrite(spec, attnum).or(checked.then_some(ColumnRewrite::FromDefault { attnum }));
+                if let Some(rw) = rewrite {
                     rewrites.push((relation, rw));
                 }
             }
@@ -624,6 +662,7 @@ fn apply_command(
             // Policies are enforced by the binder (pgarbor_sql::binder::rls, amendment pgarbor-exec-merge-wco-rls).
             ddl.set_row_security(table, *enable, *force)?;
         }
+        AlterTableCmd::OfType(of) => ddl.set_of_type(table, *of)?,
         AlterTableCmd::Inherit { parent, inherit } => {
             if *inherit {
                 ddl.add_inherit(table, *parent)?;
@@ -631,11 +670,12 @@ fn apply_command(
                 ddl.drop_inherit(table, *parent)?;
             }
         }
+        AlterTableCmd::OfType(of_type) => ddl.set_of_type(table, *of_type)?,
         AlterTableCmd::DetachPartition { partition, mode } => {
             match mode {
-                pgarbor_sql::ir::DetachMode::Plain => ddl.detach_partition(table, *partition)?,
-                pgarbor_sql::ir::DetachMode::Concurrently => ddl.detach_partition_concurrently(table, *partition)?,
-                pgarbor_sql::ir::DetachMode::Finalize => ddl.finalize_detach_partition(table, *partition)?,
+                DetachMode::Plain => ddl.detach_partition(table, *partition)?,
+                DetachMode::Concurrently => ddl.detach_partition_concurrently(table, *partition)?,
+                DetachMode::Finalize => ddl.finalize_detach_partition(table, *partition)?,
             }
         }
         AlterTableCmd::OnTypedTable { table, cmd } => apply_command(ddl, *table, cmd, only, rewrites)?,

@@ -296,6 +296,11 @@ pub fn constraint_already_exists(con: &str, rel: &str) -> PgError {
     PgError::new(SqlState::DUPLICATE_OBJECT, format!("constraint \"{con}\" for relation \"{rel}\" already exists"))
 }
 
+/// 0A000 `not-null constraints on partitioned tables cannot be NO INHERIT`.
+pub fn partitioned_not_null_no_inherit() -> PgError {
+    PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "not-null constraints on partitioned tables cannot be NO INHERIT")
+}
+
 /// 42P16 `multiple primary keys for table "g" are not allowed`.
 pub fn multiple_primary_keys(table: &str) -> PgError {
     PgError::new(SqlState::INVALID_TABLE_DEFINITION, format!("multiple primary keys for table \"{table}\" are not allowed"))
@@ -928,13 +933,13 @@ pub fn option_out_of_bounds(value: &str, option: &str, min: &str, max: &str) -> 
 }
 
 /// 0A000 `cannot alter type "c" because column "u.c" uses it` (composite type change while a
-/// non-empty table has a column of that type; `column` is `table.column`).
+/// table has a column of that type; `column` is `table.column`).
 pub fn cannot_alter_type_column_uses_it(type_name: &str, column: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter type \"{type_name}\" because column \"{column}\" uses it"))
 }
 
 /// 0A000 `cannot alter table "t" because column "u.c" uses its row type` (ALTER TABLE on `t` whose
-/// row type a non-empty table column uses; `column` is `table.column`).
+/// row type a table column uses; `column` is `table.column`).
 pub fn cannot_alter_table_column_uses_row_type(table_name: &str, column: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot alter table \"{table_name}\" because column \"{column}\" uses its row type"))
 }

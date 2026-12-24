@@ -223,7 +223,7 @@ pub fn virtual_generation_exprs(b: &mut Binder, rel_oid: Oid, rt_index: u32) -> 
 pub fn table_expr_scope(b: &mut Binder, table_name: &str, columns: &[(String, TypeId)]) -> Result<()> {
     let cols: Vec<RangeColumn> = columns
         .iter()
-        .map(|(name, ty)| RangeColumn { name: name.clone(), ty: *ty, dropped: false })
+        .map(|(name, ty)| RangeColumn { name: name.clone(), ty: *ty, dropped: ty.oid == 0 })
         .collect();
     let kind = RangeKind::Relation {
         oid: 0,
@@ -283,7 +283,14 @@ pub fn row_type_of(b: &Binder, oid: Oid) -> Option<TypeId> {
 
 /// Deparse + dependencies -> `StoredExpr` (module docs, direction 1). `table`: OID of the owning table
 /// when it exists (ALTER), `None` for CREATE TABLE (catalog supplies those edges).
+/// The user needs USAGE on the types that the expression names.
 pub fn store_expr(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
+    super::type_usage::require(b.env, bound)?;
+    store_again(b, bound, table, column_names)
+}
+
+/// [`store_expr`] of an expression that the catalog already has, in another form.
+pub fn store_again(b: &mut Binder, bound: &BoundExpr, table: Option<Oid>, column_names: &dyn Fn(i16) -> Option<String>) -> Result<StoredExpr> {
     let table_name = table.and_then(|oid| b.env.snapshot().relation(oid)).map(|r| r.name.as_str());
     let row = b.scopes.last().filter(|s| s.kind == ScopeKind::TableExpr).and_then(|s| s.range_table.first());
     let row = row.map(|entry| entry.alias.as_str()).or(table_name).map(quote_identifier).transpose()?;
@@ -515,7 +522,11 @@ fn bind_ddl_expr_impl(
     if bare_null && matches!(bound.kind, ExprKind::Const(Datum::Null)) {
         printed.to_mut().ty.typmod = -1;
     }
-    let mut stored = store_expr(b, &printed, table, column_names)?;
+    match ec.clause {
+        crate::diag::ExprClause::IndexExpression | crate::diag::ExprClause::IndexPredicate => super::type_usage::require_for_index(b.env, &printed)?,
+        _ => super::type_usage::require(b.env, &printed)?,
+    }
+    let mut stored = store_again(b, &printed, table, column_names)?;
     // PG drops a default that is a bare null constant. A typmod puts a length conversion around the
     // constant, except for a scalar interval, whose input function takes the typmod.
     let length_checked = target.is_some_and(|t| t.typmod >= 0 && t.oid != pgarbor_types::oids::INTERVAL);
@@ -568,7 +579,8 @@ fn bind_text_in_scope(b: &mut Binder, sql: &str, ec: ExprCtx) -> Result<BoundExp
 
 fn internal_stored(e: PgError) -> PgError {
     // The definition is sound by itself, but not where it is used: a policy or a view that reads itself.
-    if e.sqlstate == pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION {
+    // Nor is what the place of use does not allow, such as the sub-select of a policy that is open already.
+    if matches!(e.sqlstate, pgarbor_common::SqlState::INVALID_OBJECT_DEFINITION | pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED) {
         return e;
     }
     PgError::internal("could not bind stored expression").with_detail(e.message)
@@ -790,6 +802,7 @@ mod tests {
                 sql_normalize: false,
                 sql_at_time_zone: false,
                 sql_at_local: false,
+                identity_next: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

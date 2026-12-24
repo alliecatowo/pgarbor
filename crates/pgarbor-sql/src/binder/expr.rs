@@ -240,6 +240,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
                 return bind_any_all(b, expr, &op, pattern, false, ec);
             }
+            if let Some(array) = all_operand(pattern) {
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotLikeMatch } else { BinaryOperator::PGLikeMatch };
+                return bind_any_all(b, expr, &op, &array, true, ec);
+            }
             expr_ops::bind_like(b, 0, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
         Expr::ILike { negated, any, expr, pattern, escape_char } => {
@@ -250,6 +257,13 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
                 }
                 let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
                 return bind_any_all(b, expr, &op, pattern, false, ec);
+            }
+            if let Some(array) = all_operand(pattern) {
+                if escape_char.is_some() {
+                    return Err(diag::syntax_error_near("ESCAPE", pos));
+                }
+                let op = if *negated { BinaryOperator::PGNotILikeMatch } else { BinaryOperator::PGILikeMatch };
+                return bind_any_all(b, expr, &op, &array, true, ec);
             }
             expr_ops::bind_like(b, 1, *negated, expr, pattern, escape_char.as_deref(), ec)
         }
@@ -517,6 +531,16 @@ pub fn bind_cast(
             let type_pos = type_pos_after(b.src, operand).or(pos);
             let target = types::resolve_data_type(b, data_type, type_pos)?.id;
             if let Some(empty) = expr_misc::cast_empty_array(b, target) {
+                // `check_valid_oidvector`: a vector type has exactly one dimension, which an empty
+                // array lacks.
+                if let Some(name) = match target.oid {
+                    pgarbor_types::oids::OIDVECTOR => Some("oidvector"),
+                    pgarbor_types::oids::INT2VECTOR => Some("int2vector"),
+                    _ => None,
+                } {
+                    let msg = format!("array is not a valid {name}");
+                    return Err(PgError::new(SqlState::DATATYPE_MISMATCH, msg));
+                }
                 return Ok(empty);
             }
         }
@@ -580,6 +604,15 @@ pub fn bind_cast(
     } else {
         coerce::try_coerce(b, &arg, resolved.id, CastContext::Explicit, CoercionForm::Explicit)?
     };
+    // PG `coerce_type_typmod`: a cast naming no type modifier still forgets the operand's one, with a
+    // `RelabelType`, so `numeric(18,3)` cast to `numeric` is a plain `numeric`.
+    if resolved.id.typmod < 0 && !arg.is_unknown() && arg.ty().oid == resolved.id.oid && arg.ty().typmod >= 0 {
+        if let Some(e) = coerced.as_ref().filter(|e| e.ty == arg.ty()) {
+            let env = b.env as &dyn pgarbor_types::TypeEnv;
+            let plan = pgarbor_types::cast::plan_cast(env, e.ty, resolved.id, CastContext::Explicit)?;
+            return Ok(coerce::make_cast_node(e.clone(), plan, CoercionForm::Explicit));
+        }
+    }
     coerced.ok_or_else(|| {
             // `CAST(x AS t)` is reported at CAST, `x::t` at the `::`.
             let cast_pos = match kind {
@@ -597,6 +630,24 @@ pub fn bind_cast(
 fn check_sublink(ec: ExprCtx, pos: Option<u32>) -> Result<()> {
     // `expr_sublink` words the clause as PG `transformSubLink` does (`index predicate`, `check constraint`).
     expr_sublink::check_sublinks_allowed(ec, pos)
+}
+
+/// The operand of `x LIKE ALL (..)`. The parser reads it as a call of `all`, which is a reserved
+/// word and so can name no function.
+fn all_operand(pattern: &Expr) -> Option<Expr> {
+    let Expr::Function(f) = pattern else { return None };
+    let [sqlparser::ast::ObjectNamePart::Identifier(name)] = f.name.0.as_slice() else { return None };
+    if name.quote_style.is_some() || !name.value.eq_ignore_ascii_case("all") {
+        return None;
+    }
+    match &f.args {
+        sqlparser::ast::FunctionArguments::Subquery(q) => Some(Expr::Subquery(q.clone())),
+        sqlparser::ast::FunctionArguments::List(list) => match list.args.as_slice() {
+            [sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(e))] => Some(e.clone()),
+            _ => None,
+        },
+        sqlparser::ast::FunctionArguments::None => None,
+    }
 }
 
 /// `left op ANY (..)` / `left op ALL (..)`: a subquery right side goes to `expr_sublink`, anything

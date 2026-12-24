@@ -445,19 +445,16 @@ pub fn key_method(key: &PartitionKey) -> IndexMethod {
 /// `text_ops` and `bpchar_ops` here (`pgarbor_types::compare`).
 const PATTERN_COMPARE: [Oid; 2] = [2166, 2180];
 
-/// Whether `opclass` orders (or hashes) `ty` the way partition bounds are compared: with the
-/// comparison or extended hash function of the type's default class.
+/// Whether partitions can be told apart by `opclass`. A hash class needs its extended hash function, which is called for
+/// every row. A btree class must order `ty` the way partition bounds are compared: with the comparison of the type's
+/// default class.
 pub fn supports_opclass(env: &CatalogEnv, ty: Oid, opclass: Oid, method: IndexMethod) -> bool {
-    let number = if method == IndexMethod::Hash { 2 } else { 1 };
-    let support = |class: Oid| {
-        let input = index_am::opclass_input_type(env, class)?;
-        env.family_procs(index_am::opclass_family(env, class)?)
-            .into_iter()
-            .find(|p| p.lefttype == input && p.righttype == input && p.procnum == number)
-            .map(|p| p.proc)
-    };
-    let Some(proc) = support(opclass) else { return false };
-    PATTERN_COMPARE.contains(&proc) || index_am::type_opclass(env, ty, method.am_oid()).and_then(support) == Some(proc)
+    if method == IndexMethod::Hash {
+        return index_am::support_proc(env, opclass, HASH_EXTENDED_PROC).is_some();
+    }
+    let Some(proc) = index_am::support_proc(env, opclass, 1) else { return false };
+    let default = index_am::type_opclass(env, ty, method.am_oid());
+    PATTERN_COMPARE.contains(&proc) || default.and_then(|class| index_am::support_proc(env, class, 1)) == Some(proc)
 }
 
 /// Collations and operator classes of the items of `rel`'s partition key.
@@ -780,7 +777,7 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
         PartitionBound::Default => {
             let types: Vec<TypeId> = keys.iter().map(|k| k.ty).collect();
             let mut siblings = Vec::new();
-            for (oid, sibling) in partitions_of(snap, parent)? {
+            for (oid, sibling) in all_partitions_of(snap, parent)? {
                 if sibling != PartitionBound::Default {
                     siblings.push((oid, sibling));
                 }
@@ -838,8 +835,16 @@ fn partition_terms(env: &CatalogEnv, parent: Oid, child: Oid, out: &mut Vec<Stri
     Ok(())
 }
 
-/// Direct partitions of `parent` with their stored bounds, ordered by OID.
+/// Direct partitions of `parent` with their stored bounds, ordered by OID. Without one that is being
+/// detached concurrently.
 pub fn partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, PartitionBound)>> {
+    let mut out = all_partitions_of(snap, parent)?;
+    out.retain(|(oid, _)| !snap.relation(*oid).is_some_and(|r| snap.is_leaving(r)));
+    Ok(out)
+}
+
+/// [`partitions_of`] with the partition that is being detached: its bound counts until that is done.
+pub fn all_partitions_of(snap: &CatalogSnapshot, parent: Oid) -> Result<Vec<(Oid, PartitionBound)>> {
     let mut out = Vec::new();
     for r in snap.user_relations() {
         if let Some((p, text)) = &r.partition_of {
@@ -886,7 +891,7 @@ fn cmp_bound_key(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], bound: &[RangeDatum]
 }
 
 /// Compare two range bound value lists (MINVALUE < any value < MAXVALUE).
-fn cmp_bounds(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
+pub fn cmp_bounds(env: &dyn TypeEnv, keys: &[(TypeId, Oid)], a: &[RangeDatum], b: &[RangeDatum]) -> Result<Ordering> {
     for i in 0..a.len().max(b.len()) {
         let rank = |d: Option<&RangeDatum>| match d {
             Some(RangeDatum::MinValue) => 0,
@@ -954,6 +959,32 @@ pub fn hash_combine64(a: u64, b: u64) -> u64 {
         .wrapping_add(0x49a0_f4dd_15e5_a8e3)
         .wrapping_add(a << 54)
         .wrapping_add(a >> 7))
+}
+
+/// Support function of a hash operator class that takes a seed (`HASHEXTENDED_PROC`).
+pub const HASH_EXTENDED_PROC: i16 = 2;
+
+/// The function that hashes the values of key item `item`: the extended hash function of its operator class.
+pub fn hash_proc(env: &CatalogEnv, item: &KeyItem) -> Option<Oid> {
+    index_am::support_proc(env, item.opclass, HASH_EXTENDED_PROC)
+}
+
+/// [`hash_proc`] of every key item of the hash partitioned table `rel`, or the error of `RelationBuildPartitionKey` for an
+/// operator class without one.
+pub fn hash_procs(env: &CatalogEnv, rel: &Relation) -> Result<Vec<Oid>> {
+    let proc = |item: &KeyItem| {
+        hash_proc(env, item).ok_or_else(|| {
+            let class = env.snapshot().user_opclass(item.opclass);
+            let name = class.map(|c| c.name.as_str()).unwrap_or_default();
+            let input = class.map_or(item.ty.oid, |c| c.input_type);
+            let ty = pgarbor_types::names::format_type(env, input, -1).unwrap_or_default();
+            PgError::new(
+                SqlState::INVALID_OBJECT_DEFINITION,
+                format!("operator class \"{name}\" of access method hash is missing support function {HASH_EXTENDED_PROC} for type {ty}"),
+            )
+        })
+    };
+    key_items(env, rel).iter().map(proc).collect()
 }
 
 /// The extended hash support function (`amprocnum` 2 of the default hash operator class) for

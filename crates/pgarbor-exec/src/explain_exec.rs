@@ -105,15 +105,21 @@ fn merge_documents(format: ExplainFormat, documents: Vec<Vec<String>>) -> Vec<St
 /// Plan `stmt`, run it when ANALYZE asks for that, and render its plan.
 fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOptions) -> Result<Vec<String>> {
     ensure_plannable(stmt)?;
+    // PG (`CreateTableAsRelExists`) looks for the new relation before it plans the query.
+    if explain_of_existing_relation(cx, stmt)? {
+        return Ok(Vec::new());
+    }
     // Step 2: plan the inner statement, timing the planner for EXPLAIN ANALYZE.
     let planner = crate::spi::plan_options(cx);
     let t_plan = Instant::now();
     let plan = {
+        // What the start of the plan leaves out is not shown, and takes no names.
+        let start_params = cx.stmt.generic_plan.is_some().then(|| cx.se.params.clone());
         let pctx = PlanContext {
             env: &cx.se.env,
             param_types: cx.se.param_types.clone(),
             param_values: if cx.se.params.is_empty() || cx.stmt.generic_plan.is_some() { None } else { Some(cx.se.params.clone()) },
-            options: PlanOptions { for_explain: true, verbose: opts.verbose, ..planner.clone() },
+            options: PlanOptions { for_explain: true, verbose: opts.verbose, start_params, ..planner.clone() },
             rows_written: Some(Box::new(|table| match &cx.stmt.generic_plan {
                 Some(sizes) => sizes.of(table, || cx.txn.rows_written(table)),
                 None => cx.txn.rows_written(table),
@@ -128,6 +134,16 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
         plan
     };
     let planning_ms = elapsed_ms(t_plan);
+    // What stable functions rule out when the plan starts is left out too, so that the plan shown is the one that
+    // runs. A generic plan explained without values for its parameters keeps everything.
+    let plan = match crate::part_prune::at_start(cx, &plan) {
+        Ok(pruned) => match pruned {
+            std::borrow::Cow::Owned(pruned) => pruned,
+            std::borrow::Cow::Borrowed(_) => plan,
+        },
+        Err(_) if !opts.analyze && cx.se.params.is_empty() => plan,
+        Err(error) => return Err(error),
+    };
 
     // Step 3: render, running the plan first when ANALYZE was requested.
     let settings = if opts.settings { cx.se.guc.explain_settings()? } else { Vec::new() };
@@ -154,11 +170,29 @@ fn check_privileges_only(cx: &mut ExecContext, plan: &Plan) -> Result<()> {
 /// Step 1: only statements that read or write relation data can be explained (PG: every statement
 /// that is not plannable reaches `ExplainOneQuery`'s utility branch and fails there).
 fn ensure_plannable(stmt: &BoundStatement) -> Result<()> {
-    if stmt.is_plannable() {
+    if stmt.is_plannable() || matches!(stmt, BoundStatement::CreateView(v) if v.spec.materialized) {
         Ok(())
     } else {
         Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "EXPLAIN of this statement is not supported"))
     }
+}
+
+/// `true` when `stmt` is a CREATE TABLE AS or CREATE MATERIALIZED VIEW `IF NOT EXISTS` whose name is
+/// taken, so there is nothing to explain. Without `IF NOT EXISTS` a taken name is an error.
+fn explain_of_existing_relation(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<bool> {
+    let (namespace, name, if_not_exists) = match stmt {
+        BoundStatement::CreateTableAs(c) => (c.table.namespace, &c.table.name, c.table.if_not_exists),
+        BoundStatement::CreateView(v) => (v.spec.namespace, &v.spec.name, v.spec.if_not_exists),
+        _ => return Ok(false),
+    };
+    if cx.se.env.snapshot().class_in_namespace(namespace, name).is_none() {
+        return Ok(false);
+    }
+    if !if_not_exists {
+        return Err(pgarbor_catalog::errors::relation_already_exists(name));
+    }
+    cx.notice(pgarbor_catalog::errors::relation_already_exists_skipping(name));
+    Ok(true)
 }
 
 /// Step 3 with ANALYZE: execute the plan to completion with per-node instrumentation and render the
@@ -200,6 +234,9 @@ fn run_instrumented(
             Some(nodes) => (nodes, TriggerReport::default()),
             None => return Ok(None),
         },
+        BoundStatement::CreateView(view) => {
+            (ctas::analyze_create_matview(cx, view, plan)?, TriggerReport::default())
+        }
         _ => {
             let mut stream = open_plan(plan, cx)?;
             while !stream.is_done() {

@@ -28,6 +28,7 @@
 //! `commands/view.c`, `commands/matview.c` (`ExecRefreshMatView`), `commands/typecmds.c`,
 //! `commands/functioncmds.c`, `commands/user.c`, `commands/comment.c`, `catalog/aclchk.c`.
 use pgarbor_catalog::ddl::spec::{
+    SelfGrant,
     CreateCompositeSpec, CreateDomainSpec, CreateEnumSpec, CreateRoleSpec, CreateSequenceSpec, DefaultPrivilegesSpec, GrantSpec, GrantTarget, IndexSpec,
     MembershipOption, MembershipSpec,
 };
@@ -389,7 +390,15 @@ pub(crate) fn routine_config(cx: &ExecContext, mut config: Vec<String>, changes:
 pub fn exec_create_role(cx: &mut ExecContext, spec: &CreateRoleSpec) -> Result<ExecResult> {
     let mut spec = spec.clone();
     let role_name = spec.name.clone();
-    spec.password = spec.password.take().map(|p| crate::role_password::encrypt_password_for(&cx.se, &p, &role_name));
+    if let Some(p) = &mut spec.password {
+        *p = crate::role_password::encrypt_password_for(cx, p, &role_name)?;
+    }
+    let self_grant = cx.se.guc.get("createrole_self_grant").unwrap_or_default();
+    let self_grant = pgarbor_catalog::search_path::split_identifier_string(&self_grant).unwrap_or_default();
+    let listed = |word: &str| self_grant.iter().any(|w| w.eq_ignore_ascii_case(word));
+    if listed("set") || listed("inherit") {
+        spec.self_grant = Some(SelfGrant { inherit: listed("inherit"), set: listed("set") });
+    }
     ddl_command(cx, "CREATE ROLE", |ddl| ddl.create_role(&spec))
 }
 

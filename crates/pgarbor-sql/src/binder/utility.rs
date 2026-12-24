@@ -418,7 +418,7 @@ pub fn coerce_execute_args_at(
 fn is_explainable(s: &Statement) -> bool {
     match s {
         Statement::Query(_) | Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => true,
-        Statement::Execute { .. } | Statement::Declare { .. } => true,
+        Statement::Merge(_) | Statement::Execute { .. } | Statement::Declare { .. } => true,
         Statement::CreateTable(ct) => ct.query.is_some(),
         Statement::CreateView(cv) => cv.materialized,
         _ => false,
@@ -706,6 +706,16 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
             bind_inner(b)?
         }
     };
+    let mut bound = bound;
+    // The query a materialized view stores keeps its views unexpanded; the plan to explain is that of
+    // the query as it would run.
+    if let (Statement::CreateView(cv), BoundStatement::CreateView(view)) = (inner, &mut bound) {
+        let query = Statement::Query(cv.query.clone());
+        let levels = super::rule_rewrite::bind_levels(b, |b| dispatch::bind_inner_statement(b, &query, false))?;
+        if let BoundStatement::Query(q) = super::rule_rewrite::rewrite(b, levels)? {
+            view.query = q;
+        }
+    }
     if explain_options.unbound_param.is_some() {
         // GENERIC_PLAN: unbound parameters are what it is for.
         explain_options.unbound_param = None;

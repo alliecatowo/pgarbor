@@ -744,7 +744,14 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let mut targets = Vec::new();
         for op in ops {
-            match lookup_oper_with_args(&env, op, if_exists)? {
+            let found = match lookup_oper_with_args(&env, op, if_exists) {
+                Err(e) if if_exists && matches!(e.sqlstate, SqlState::UNDEFINED_OBJECT | SqlState::INVALID_SCHEMA_NAME) => {
+                    self.notice(PgError::notice(format!("{}, skipping", e.message)));
+                    continue;
+                }
+                found => found?,
+            };
+            match found {
                 Some(oid) => {
                     let info = env.operator_info(oid).ok_or_else(|| errors::cache_lookup_failed("operator", oid))?;
                     let addr = ObjectAddress::new(ObjClass::Operator, oid);
