@@ -136,15 +136,25 @@ impl Source {
         Source::Rows { rows, walk: Walk::default() }
     }
 
+    /// Run a query that changes data, all of it, and keep its rows with the walk at their start. Any other source
+    /// stays as it is.
+    fn start(&mut self, cx: Option<&mut ExecContext>) -> Result<()> {
+        if let Source::Unstarted { plan, params } = self {
+            let cx = cx.ok_or_else(|| PgError::internal("a cursor's query was read outside a statement"))?;
+            let rows = params.during(cx, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
+            *self = Source::rows(rows);
+        }
+        Ok(())
+    }
+
     /// The next `max_rows` rows in one direction (`None` = all). Fewer mean that there are no more.
     fn read(&mut self, cx: Option<&mut ExecContext>, forward: bool, max_rows: Option<u64>) -> Result<Vec<Row>> {
         let outside = || PgError::internal("a cursor's query was read outside a statement");
-        if let Source::Unstarted { plan, params } = self {
-            let rows = params.during(cx.ok_or_else(outside)?, |cx| crate::build::open_plan(plan, cx)?.fetch(cx, None))?;
-            *self = Source::rows(rows);
-            return self.read(None, forward, max_rows);
-        }
         match self {
+            Source::Unstarted { .. } => {
+                self.start(cx)?;
+                self.read(None, forward, max_rows)
+            }
             Source::Query(Query { stream, params }) => params.during(cx.ok_or_else(outside)?, |cx| match forward {
                 true => stream.fetch(cx, whole(max_rows)),
                 false => stream.fetch_back(cx, whole(max_rows)),
@@ -162,7 +172,7 @@ impl Source {
                 }
                 Ok(out)
             }
-            Source::Unstarted { .. } | Source::Running | Source::Failed => {
+            Source::Running | Source::Failed => {
                 Err(PgError::internal("a cursor was read that is not ready"))
             }
         }
@@ -186,6 +196,8 @@ impl Source {
     /// cursor that can go back runs its query again from the start.
     fn persist(self, cx: &mut ExecContext, scroll: bool, place: Place) -> Result<Source> {
         let mut source = self;
+        // A query that has not started yet has no place to keep: its whole result is the cursor's.
+        source.start(Some(&mut *cx))?;
         if let Source::Rows { .. } = source {
             return Ok(source);
         }
@@ -280,10 +292,7 @@ impl Motion<'_, '_> {
     fn run(&mut self, dir: Direction, count: i64, mut out: Option<&mut Vec<Row>>) -> Result<u64> {
         // A query that changes data runs all of its rows at its first motion, even one that fetches none (PG
         // `PORTAL_ONE_RETURNING` materializes before the fetch count is applied). The rows then start at the beginning.
-        if matches!(self.source, Source::Unstarted { .. }) {
-            let rows = self.source.read(self.cx.as_deref_mut(), true, None)?;
-            self.source = Source::rows(rows);
-        }
+        self.source.start(self.cx.as_deref_mut())?;
         let (mut forward, mut count) = match dir {
             Direction::Forward if count < 0 => (false, count.saturating_neg()),
             Direction::Forward => (true, count),
