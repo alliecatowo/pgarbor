@@ -533,6 +533,14 @@ fn row_fields(ctx: &FuncCtx, row_ty: TypeId, name: &str) -> Result<Arc<[Composit
     .with_hint("Provide a non-null record argument, or call the function in the FROM clause using a column definition list."))
 }
 
+/// The type of a field of an anonymous record, where its value alone tells (not for NULL).
+fn value_type(ctx: &FuncCtx, value: &Datum) -> Option<TypeId> {
+    match value {
+        Datum::Array(a) => registry::array_type_of(ctx.env, a.elem).map(TypeId::of),
+        other => crate::record::natural_type(other),
+    }
+}
+
 /// The row type of a function call. A non-null anonymous record passed as the base brings its
 /// own columns (`f1`, `f2`, ... for `ROW(...)`), which a column definition list has to agree with.
 fn target_fields(
@@ -543,10 +551,15 @@ fn target_fields(
 ) -> Result<Arc<[CompositeField]>> {
     let shapes = ctx.env.record_shapes();
     let base_ty = ctx.arg_type(0);
+    let numbered = |types: &[TypeId]| -> Vec<(String, TypeId)> {
+        types.iter().enumerate().map(|(i, ty)| (format!("f{}", i + 1), *ty)).collect()
+    };
     let own: Option<Vec<(String, TypeId)>> = match (base, shapes.field_types(base_ty)) {
-        (Some(Datum::Record(_)), Some(types)) => Some(shapes.named_fields(base_ty).unwrap_or_else(|| {
-            types.iter().enumerate().map(|(i, ty)| (format!("f{}", i + 1), *ty)).collect()
-        })),
+        (Some(Datum::Record(_)), Some(types)) => Some(shapes.named_fields(base_ty).unwrap_or_else(|| numbered(&types))),
+        // A column of type `record` can hold a different shape in each row, which only the value tells.
+        (Some(Datum::Record(values)), None) if base_ty.oid == oids::RECORD => {
+            values.iter().map(|v| value_type(ctx, v)).collect::<Option<Vec<_>>>().map(|types| numbered(&types))
+        }
         _ => None,
     };
     let Some(own) = own else { return row_fields(ctx, row_ty, name) };

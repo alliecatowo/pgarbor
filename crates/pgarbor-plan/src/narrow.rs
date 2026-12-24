@@ -252,15 +252,26 @@ impl Cutter<'_, '_> {
         let (cut, mode) = match &mut node.kind {
             NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
-                let (table, needed) = match &mut node.kind {
-                    NodeKind::SeqScan(n) => (&n.table, &mut n.needed),
-                    NodeKind::IndexScan(n) => (&n.table, &mut n.needed),
-                    NodeKind::BitmapHeapScan(n) => (&n.table, &mut n.needed),
+                let table = match &node.kind {
+                    NodeKind::SeqScan(n) => &n.table,
+                    NodeKind::IndexScan(n) => &n.table,
+                    NodeKind::BitmapHeapScan(n) => &n.table,
                     _ => return Err(PgError::internal("not a table scan")),
                 };
                 let ncols = table.ncols as usize;
                 let physical = need.iter().all(|&s| s < ncols) && table.col_types.iter().all(|t| t.oid != 0);
                 let table = table.clone();
+                if let NodeKind::IndexScan(crate::plan::IndexScan { index_only: Some(only), .. }) = &mut node.kind
+                    && !only.all_returnable
+                {
+                    only.listed = Some((0..ncols).map(|slot| need.contains(&slot)).collect());
+                }
+                let needed = match &mut node.kind {
+                    NodeKind::SeqScan(n) => &mut n.needed,
+                    NodeKind::IndexScan(n) => &mut n.needed,
+                    NodeKind::BitmapHeapScan(n) => &mut n.needed,
+                    _ => return Err(PgError::internal("not a table scan")),
+                };
                 for (slot, flag) in needed.iter_mut().enumerate() {
                     *flag = need.contains(&slot) || marks.own.0.contains(&slot);
                 }

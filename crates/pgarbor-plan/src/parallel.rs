@@ -432,6 +432,21 @@ fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortK
     }
     let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     node.props = input.props.iter().filter(|p| p.key == "Output").cloned().collect();
+    // The entries of the Gather are PG Vars over those of its input, and a Var of what is no Var itself prints in
+    // parentheses. Only a `Result` has its expressions at hand, one for each entry.
+    if let NodeKind::Result(r) = &input.kind {
+        for prop in &mut node.props {
+            if let PropValue::List(items) = &mut prop.value
+                && items.len() == r.exprs.len()
+            {
+                for (item, expr) in items.iter_mut().zip(&r.exprs) {
+                    if !matches!(expr.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_)) {
+                        *item = format!("({item})");
+                    }
+                }
+            }
+        }
+    }
     node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
     if single_copy {
         node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
