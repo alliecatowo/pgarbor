@@ -120,6 +120,13 @@ pub(super) fn read_triggered_view(
     if !has_instead_of_trigger(b, view, kind) || replaced {
         return Ok(());
     }
+    read_view(b, view, range_table, target_rt)
+}
+
+/// Make the target's range-table entry the query of view `view`.
+pub(super) fn read_view(b: &mut Binder, view: Oid, range_table: &mut [RangeEntry], target_rt: u32) -> Result<()> {
+    let env = b.env;
+    let Some(rel) = env.snapshot().relation(view).filter(|r| r.kind == RelKind::View) else { return Ok(()) };
     let query = super::from::bind_view_query(b, rel, None)?;
     let entry = (target_rt as usize)
         .checked_sub(1)

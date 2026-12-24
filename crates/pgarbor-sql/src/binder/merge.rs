@@ -61,6 +61,8 @@ pub fn bind_merge(b: &mut Binder, m: &Merge) -> Result<BoundStatement> {
         let kinds = change_kinds(m);
         let oid = merge.target.oid;
         match kinds.first() {
+            // Only DO NOTHING actions: no view has to be updatable, and the target is only read.
+            None => super::rule_rewrite::read_view(b, oid, &mut merge.range_table, merge.target_rt)?,
             Some(kind) if super::rule_rewrite::triggers_handle_merge(b, oid, &kinds) => {
                 super::rule_rewrite::read_triggered_view(b, oid, *kind, &mut merge.range_table, merge.target_rt)?;
             }
