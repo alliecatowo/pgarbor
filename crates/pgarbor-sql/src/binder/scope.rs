@@ -891,7 +891,7 @@ fn virtual_whole_row(item: &NsItem, rt: u32, ty: TypeId) -> BoundExpr {
         if c.dropped { BoundExpr::null(TypeId::TEXT) } else { c.expr.clone() }
     }).collect();
     let names = item.columns.iter().map(|c| c.name.clone()).collect();
-    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), ty);
+    let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), ty);
     super::returning::null_unless_row(row, rt)
 }
 
@@ -914,7 +914,7 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
             let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
             let args = shown.iter().map(|c| c.expr.clone()).collect();
             let names = shown.iter().map(|c| c.name.clone()).collect();
-            let row = crate::ir::RowExpr { args, names, explicit_cast: false };
+            let row = crate::ir::RowExpr { args, names, explicit_cast: false, join_alias: Some(name.to_string()) };
             let mut expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
             if let Some(join) = item.join_row.as_ref().filter(|j| j.nulled) {
                 expr = null_unless_join_row(expr, &join.present);

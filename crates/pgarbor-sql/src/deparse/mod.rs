@@ -51,6 +51,10 @@ pub trait ColumnNamer {
     fn refnames(&self) -> Vec<String> {
         Vec::new()
     }
+    /// The quoted name this level or one around it prints for the aliased join `alias`.
+    fn join_refname(&self, _alias: &str) -> Option<String> {
+        None
+    }
     /// The quoted name of the merged `USING` column of a join that reads as `e`.
     fn merged_column(&self, _e: &crate::ir::BoundExpr) -> Option<String> {
         None

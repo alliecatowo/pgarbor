@@ -79,3 +79,23 @@ fn a_lateral_item_in_parentheses_reads_the_rows_an_outer_join_made_null() {
         assert_eq!(count(&mut s, from), [[Datum::Int8(n)]], "{from}");
     }
 }
+
+#[test]
+fn a_view_keeps_the_column_names_of_a_whole_join_row() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE a (x int, y int)", "INSERT INTO a VALUES (1, 2)",
+        "CREATE TABLE b (x int, z text)", "INSERT INTO b VALUES (1, 'q')",
+        "CREATE VIEW vv AS SELECT row_to_json(j) AS c FROM (a LEFT JOIN b USING (x)) AS j",
+        "CREATE VIEW vi AS SELECT row_to_json(j.*) AS c FROM (a JOIN b USING (x)) AS j",
+    ] {
+        execute(&mut s, sql);
+    }
+    for view in ["vv", "vi"] {
+        let got = rows(&mut s, &format!("SELECT c::text FROM {view}"));
+        assert_eq!(got, [[Datum::Text(r#"{"x":1,"y":2,"z":"q"}"#.to_string())]], "{view}");
+        let definition = rows(&mut s, &format!("SELECT pg_get_viewdef('{view}') LIKE '%row_to_json(j.*)%'"));
+        assert_eq!(definition, [[Datum::Bool(true)]], "{view}");
+    }
+}
