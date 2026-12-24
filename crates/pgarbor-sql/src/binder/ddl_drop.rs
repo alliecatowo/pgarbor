@@ -287,12 +287,14 @@ pub fn bind_drop(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             Ok(drop_bound(kind, targets, *if_exists, *cascade))
         }
         Statement::DropFunction(d) => {
+            // `DROP ROUTINE` (PG `OBJECT_ROUTINE`) matches a function or a procedure of any kind.
+            let routine = b.scratch.contains_key(DROP_ROUTINE_KEY);
+            let (kind, tag) =
+                if routine { (DropKind::Routine, "DROP ROUTINE") } else { (DropKind::Function, "DROP FUNCTION") };
             let targets = routine_targets(b, &d.func_desc, d.if_exists)?;
             if targets.is_empty() {
-                return Ok(BoundStatement::Noop { tag: "DROP FUNCTION".to_string(), notices: Vec::new() });
+                return Ok(BoundStatement::Noop { tag: tag.to_string(), notices: Vec::new() });
             }
-            // `DROP ROUTINE` (PG `OBJECT_ROUTINE`) matches a function or a procedure of any kind.
-            let kind = if b.scratch.contains_key(DROP_ROUTINE_KEY) { DropKind::Routine } else { DropKind::Function };
             Ok(drop_bound(kind, targets, d.if_exists, is_cascade(&d.drop_behavior)))
         }
         Statement::DropProcedure { if_exists, proc_desc, drop_behavior } => {
