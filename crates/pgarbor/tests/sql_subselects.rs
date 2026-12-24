@@ -63,3 +63,16 @@ fn conditions_on_a_sub_select_under_a_window() {
     let plan = text(rows(&mut s, repeated));
     assert!(plan.iter().any(|line| line.trim() == "Sort Key: n DESC"), "{plan:?}");
 }
+
+/// A VIRTUAL generated column is NULL where an outer join or a grouping set makes it so, whatever its expression.
+#[test]
+fn virtual_columns_under_outer_joins_and_grouping_sets() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2), c int GENERATED ALWAYS AS (10 + 10))");
+    execute(&mut s, "INSERT INTO g VALUES (1), (2)");
+    let sql = "SELECT t2.b, t2.c FROM g t1 LEFT JOIN g t2 ON false";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Null, Datum::Null]; 2]);
+    let sql = "SELECT c, b FROM g GROUP BY GROUPING SETS (c, b) HAVING c = 20";
+    assert_eq!(rows(&mut s, sql), vec![vec![Datum::Int4(20), Datum::Null]]);
+}
