@@ -1,5 +1,6 @@
 //! One test binary for this crate: each linked binary costs about 60 MB. Add new tests as a module here.
 
+mod apps;
 mod c_functions;
 mod partition_whole_row_key;
 mod group_key_unique_index;
@@ -9,6 +10,7 @@ mod set_operation_column_names;
 mod sorted_group_key_text;
 mod explain_gather_output;
 mod sqljson_domain_null;
+mod drop_in_system_schema;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
@@ -24,6 +26,7 @@ mod plpgsql_body_escape_warnings;
 mod epq_sublinks;
 mod numa_shmem_view;
 mod activity_query_id;
+mod restricted_relation_kind;
 mod query_identifier;
 mod catalog_lock_waits;
 mod view_limit_all;
@@ -174,6 +177,7 @@ mod event_trigger_commands;
 mod group_by_row;
 mod group_key_sequence;
 mod grouped_set_returning;
+mod locked_query_subquery_scan;
 mod rule_rows_not_scanned;
 mod run_condition_pulled_sublink;
 mod project_set_scan_output;
@@ -435,6 +439,7 @@ mod viewdef_alias_and_json_default;
 mod explain_merge_returning;
 mod statement_restart;
 mod autovacuum;
+mod vacuum_room;
 mod computed_outer_join_columns;
 mod sub_queries_without_from;
 mod constant_grouping_keys;
@@ -449,3 +454,4 @@ mod partitionwise_computed_columns;
 mod removed_join_contradiction;
 mod session_start_beside_ddl;
 mod embed_query_after_create;
+mod encoding_conversions;

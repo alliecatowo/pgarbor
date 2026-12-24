@@ -181,6 +181,9 @@ pub(crate) fn call_extension(
     if f.body.starts_with("dblink_") {
         return crate::fdw::dblink::call(cx, &f.body, args);
     }
+    if let Some(out) = crate::tablefunc::call(cx, f, args)? {
+        return Ok(out);
+    }
     let changes: RefCell<Vec<(String, String)>> = RefCell::default();
     let output = with_collation(&cx.se.env, collation, |env| contrib::call(&contrib::Session {
         env,

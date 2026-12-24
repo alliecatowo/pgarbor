@@ -1,10 +1,9 @@
 //! Encoding conversion functions (`convert`, `convert_from`, `convert_to`,
 //! `length(bytea, name)`), after the rules of `mbutils.c`.
 //!
-//! UTF8, SQL_ASCII and the single-byte encodings are complete, also as the encoding of a database. The
-//! multibyte East Asian encodings are verified and converted to and from UTF8 by [`encoding_mb`] (EUC_JP,
-//! EUC_CN, EUC_KR, EUC_TW, SJIS, BIG5, GBK, UHC, JOHAB); as the encoding of a database, or for EUC_JIS_2004,
-//! SHIFT_JIS_2004 and GB18030 conversions, they are 0A000.
+//! Every conversion PostgreSQL has is here (`encoding_conv`), between all its encodings. UTF8, SQL_ASCII and
+//! the single-byte server encodings can also be the encoding of a database; the multibyte server encodings
+//! (EUC_*, MULE_INTERNAL) cannot.
 //!
 //! Values are Rust strings whatever the encoding of the database is:
 //!
@@ -19,7 +18,8 @@ use std::borrow::Cow;
 
 use pgarbor_common::{PgError, Result, SqlState};
 
-use super::encoding_data::{DIRECT, TO_UNICODE};
+use super::encoding_conv::{self, Stop};
+use super::encoding_data::TO_UNICODE;
 use super::encoding_mb;
 use crate::catalog_data::BuiltinProc;
 use crate::context::{FuncCtx, TypeEnv};
@@ -29,10 +29,9 @@ use crate::json::Jsonb;
 use crate::system_funcs::ENCODINGS;
 pub use crate::system_funcs::encoding_id;
 
-const LEASE: &str = "TYP-14";
 pub const SQL_ASCII: i32 = 0;
 pub const UTF8: i32 = 6;
-const MULE_INTERNAL: i32 = 7;
+pub const MULE_INTERNAL: i32 = 7;
 
 pub(crate) fn lookup(proc: &BuiltinProc) -> Option<FuncImpl> {
     let f: ScalarFn = match proc.prosrc {
@@ -61,10 +60,6 @@ pub fn name_of(encoding: i32) -> &'static str {
 
 fn single_byte(encoding: i32) -> Option<&'static [u16; 128]> {
     TO_UNICODE.iter().find(|(id, _)| *id == encoding).map(|(_, table)| table)
-}
-
-fn multibyte_unsupported(encoding: i32) -> PgError {
-    PgError::unimplemented(LEASE, format!("non-ASCII text in encoding {}", name_of(encoding)))
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -218,9 +213,9 @@ fn no_conversion(from: i32, to: i32) -> PgError {
 
 /// Whether clients with the encoding `client` can use a database in `server` (PG `SetClientEncoding`).
 pub fn check_client_encoding(client: i32, server: i32) -> Result<()> {
-    let direct = |from, to| DIRECT.iter().any(|(f, t, _)| *f == from && *t == to);
     let same = client == server || client == SQL_ASCII || server == SQL_ASCII;
-    if same || client == UTF8 || server == UTF8 || direct(client, server) { Ok(()) } else { Err(no_conversion(client, server)) }
+    let both_ways = encoding_conv::exists(client, server) && encoding_conv::exists(server, client);
+    if same || both_ways { Ok(()) } else { Err(no_conversion(client, server)) }
 }
 
 /// What a client sent, as the string a database in `server` keeps (PG `pg_client_to_server`).
@@ -228,7 +223,15 @@ pub fn from_client(bytes: &[u8], client: i32, server: i32) -> Result<Cow<'_, str
     if client == server || client == SQL_ASCII {
         return server_text(server, bytes);
     }
-    verify(bytes, client)?;
+    if server == SQL_ASCII {
+        // The bytes are kept as they are; those of an encoding only clients have must be ASCII.
+        if is_server_encoding(client) {
+            verify(bytes, client)?;
+        } else if let Some(at) = bytes.iter().position(|&b| b == 0 || b >= 0x80) {
+            return Err(invalid_sequence(SQL_ASCII, bytes.get(at..).unwrap_or_default()));
+        }
+        return server_text(server, bytes);
+    }
     match transcode(bytes, client, server)? {
         converted if converted == bytes => server_text(server, bytes),
         converted => Ok(Cow::Owned(server_text(server, &converted)?.into_owned())),
@@ -287,44 +290,64 @@ fn verify(bytes: &[u8], encoding: i32) -> Result<usize> {
     if encoding_mb::is_multibyte(encoding) {
         return encoding_mb::check(encoding, bytes).map_err(bad_from);
     }
-    if let Some(at) = nul {
-        return Err(bad_from(at));
+    match nul {
+        Some(at) => Err(bad_from(at)),
+        None => Ok(bytes.len()),
     }
-    if encoding == SQL_ASCII || single_byte(encoding).is_some() || bytes.is_ascii() {
-        return Ok(bytes.len());
-    }
-    Err(multibyte_unsupported(encoding))
 }
 
 /// Convert as far as the input is good, which is what a conversion function reports when it may not fail:
 /// the bytes consumed, their conversion and the error that stopped it. `Err` when there is no conversion.
 pub fn convert_prefix(bytes: &[u8], from: i32, to: i32) -> Result<(usize, Vec<u8>, Option<PgError>)> {
-    transcode(&[], from, to)?;
-    // The encoding whose characters the input holds.
-    let source = if from == SQL_ASCII { to } else { from };
-    let (mut at, mut out) = (0, Vec::new());
-    while let Some(&lead) = bytes.get(at) {
-        let length = match lead {
-            0..=0x7f => 1,
-            0xc0..=0xdf if source == UTF8 => 2,
-            0xe0..=0xef if source == UTF8 => 3,
-            0xf0..=0xf7 if source == UTF8 => 4,
-            _ if encoding_mb::is_multibyte(source) => encoding_mb::mblen(source, &bytes[at..]),
-            _ => 1,
+    let copied = from == to || from == SQL_ASCII || to == SQL_ASCII;
+    if !copied && !encoding_conv::exists(from, to) {
+        return Err(PgError::new(
+            SqlState::UNDEFINED_FUNCTION,
+            format!(
+                "default conversion function for encoding \"{}\" to \"{}\" does not exist",
+                name_of(from),
+                name_of(to)
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    if copied {
+        // Nothing to convert: the bytes have to be good in the encoding that gives them a meaning.
+        let source = if from == SQL_ASCII { to } else { from };
+        let good = match verify(bytes, source) {
+            Ok(_) => (bytes.len(), None),
+            Err(e) => (good_length(bytes, source), Some(e)),
         };
-        let end = bytes.len().min(at + length.max(1));
-        let one = &bytes[at..end];
-        match verify(one, from).and_then(|_| transcode(one, from, to)) {
-            Ok(converted) => out.extend_from_slice(&converted),
-            // Only bad input stops a conversion; a table that is missing here is no result.
-            Err(e) if matches!(e.sqlstate, SqlState::CHARACTER_NOT_IN_REPERTOIRE | SqlState::UNTRANSLATABLE_CHARACTER) => {
-                return Ok((at, out, Some(e)))
+        out.extend_from_slice(bytes.get(..good.0).unwrap_or_default());
+        return Ok((good.0, out, good.1));
+    }
+    let mut at = 0;
+    while let Some(rest) = bytes.get(at..).filter(|rest| !rest.is_empty()) {
+        match encoding_conv::step(from, to, rest, &mut out) {
+            Ok(taken) => at += taken.max(1),
+            Err(Stop::Invalid(bad)) => return Ok((at, out, Some(invalid_sequence(from, bad)))),
+            Err(Stop::Untranslatable(bad)) => {
+                let length = announced_length(from, bad).min(bad.len());
+                return Ok((at, out, Some(untranslatable(bad.get(..length).unwrap_or(bad), from, to))));
             }
-            Err(e) => return Err(e),
         }
-        at = end;
     }
     Ok((at, out, None))
+}
+
+/// The number of bytes before the first character that is bad in `encoding`.
+fn good_length(bytes: &[u8], encoding: i32) -> usize {
+    if encoding == UTF8 {
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(_) => bytes.len(),
+            Err(e) => e.valid_up_to(),
+        };
+        return bytes.iter().position(|&b| b == 0).map_or(valid, |nul| nul.min(valid));
+    }
+    if encoding_mb::is_multibyte(encoding) {
+        return encoding_mb::check(encoding, bytes).map_or_else(|at| at, |_| bytes.len());
+    }
+    bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())
 }
 
 /// PG `pg_encoding_mblen`: the length the first character announces.
@@ -345,115 +368,15 @@ pub fn invalid_character(encoding: i32, bytes: &[u8]) -> PgError {
 
 /// PG `pg_verify_mbstr` with `noError`: whether the bytes are good, and how many are before the first bad one.
 pub fn valid_prefix(encoding: i32, bytes: &[u8]) -> usize {
-    match convert_prefix(bytes, encoding, encoding) {
-        Ok((good, _, _)) => good,
-        Err(_) => 0,
-    }
+    good_length(bytes, encoding)
 }
 
-/// Convert bytes already verified as `from` into `to`.
+/// Convert all of `bytes`, which are `from`, into `to`.
 fn transcode(bytes: &[u8], from: i32, to: i32) -> Result<Vec<u8>> {
-    if from == to || to == SQL_ASCII {
-        return Ok(bytes.to_vec());
+    match convert_prefix(bytes, from, to)? {
+        (_, converted, None) => Ok(converted),
+        (_, _, Some(error)) => Err(error),
     }
-    if from == SQL_ASCII {
-        verify(bytes, to)?;
-        return Ok(bytes.to_vec());
-    }
-    if let Some((_, _, table)) = DIRECT.iter().find(|(f, t, _)| *f == from && *t == to) {
-        return bytes
-            .iter()
-            .map(|&b| match b.checked_sub(0x80).and_then(|i| table.get(usize::from(i))) {
-                None => Ok(b),
-                Some(0) => Err(untranslatable(&[b], from, to)),
-                Some(&mapped) => Ok(mapped),
-            })
-            .collect();
-    }
-    let other = if from == UTF8 { to } else { from };
-    if (from != UTF8 && to != UTF8) || other == MULE_INTERNAL {
-        return Err(PgError::new(
-            SqlState::UNDEFINED_FUNCTION,
-            format!(
-                "default conversion function for encoding \"{}\" to \"{}\" does not exist",
-                name_of(from),
-                name_of(to)
-            ),
-        ));
-    }
-    if bytes.is_ascii() {
-        return Ok(bytes.to_vec());
-    }
-    if encoding_mb::is_multibyte(other) {
-        return transcode_multibyte(bytes, from, to, other);
-    }
-    let table = single_byte(other).ok_or_else(|| multibyte_unsupported(other))?;
-    if from == UTF8 {
-        let s = std::str::from_utf8(bytes).map_err(|_| invalid_sequence(UTF8, bytes))?;
-        s.chars()
-            .map(|c| {
-                if c.is_ascii() {
-                    return Ok(c as u8);
-                }
-                table
-                    .iter()
-                    .position(|&u| u != 0 && u32::from(u) == u32::from(c))
-                    .and_then(|i| u8::try_from(i + 0x80).ok())
-                    .ok_or_else(|| untranslatable(c.encode_utf8(&mut [0; 4]).as_bytes(), from, to))
-            })
-            .collect()
-    } else {
-        let mut out = String::with_capacity(bytes.len());
-        for &b in bytes {
-            let c = match b.checked_sub(0x80).and_then(|i| table.get(usize::from(i))) {
-                None => char::from(b),
-                Some(&u) => char::from_u32(u32::from(u))
-                    .filter(|_| u != 0)
-                    .ok_or_else(|| untranslatable(&[b], from, to))?,
-            };
-            out.push(c);
-        }
-        Ok(out.into_bytes())
-    }
-}
-
-/// Converts bytes verified as `from` (UTF-8 or the multibyte encoding `other`) to `to` through the table of
-/// `other`. A character the table does not have is 22P05 (PG `pg_do_encoding_conversion`).
-fn transcode_multibyte(bytes: &[u8], from: i32, to: i32, other: i32) -> Result<Vec<u8>> {
-    if !encoding_mb::has_table(other) {
-        return Err(multibyte_unsupported(other));
-    }
-    let mut out = Vec::with_capacity(bytes.len());
-    if from == UTF8 {
-        let s = std::str::from_utf8(bytes).map_err(|_| invalid_sequence(UTF8, bytes))?;
-        for c in s.chars() {
-            if c.is_ascii() {
-                out.push(c as u8);
-                continue;
-            }
-            let code = encoding_mb::from_unicode(other, u32::from(c));
-            let code = code.ok_or_else(|| untranslatable(c.encode_utf8(&mut [0; 4]).as_bytes(), from, to))?;
-            // A multibyte character starts with a byte of 0x80 or more, so no leading zero is dropped by mistake.
-            out.extend(code.to_be_bytes().into_iter().skip_while(|&b| b == 0));
-        }
-        return Ok(out);
-    }
-    let mut at = 0;
-    while at < bytes.len() {
-        let len = if bytes[at] < 0x80 { 1 } else { encoding_mb::mblen(other, &bytes[at..]) };
-        let ch = bytes.get(at..at + len).ok_or_else(|| invalid_sequence(other, &bytes[at..]))?;
-        let mut buf = [0u8; 4];
-        let c = if len == 1 && ch[0] < 0x80 {
-            char::from(ch[0])
-        } else {
-            let key = ch.iter().fold(0u32, |n, &b| (n << 8) | u32::from(b));
-            let code = encoding_mb::to_unicode(other, key).and_then(char::from_u32);
-            code.ok_or_else(|| untranslatable(ch, from, to))?
-        };
-        out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
-        at += len;
-    }
-    Ok(out)
 }
 
 fn bytes_arg(args: &[Datum], i: usize) -> Result<&[u8]> {
