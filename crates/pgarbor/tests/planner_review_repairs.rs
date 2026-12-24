@@ -40,3 +40,14 @@ fn an_antijoin_made_of_a_left_join_gives_nulls_for_the_missing_side() {
     assert_eq!(seen(s, &format!("SELECT a.k, b.k, coalesce(b.id, 7) {from}")), "NULL|NULL|7");
     assert_eq!(seen(s, &format!("SELECT count(b.k), count(*) {from}")), "0|1");
 }
+
+#[test]
+fn a_parameterised_brin_bitmap_scan_counts_its_pages() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    execute(s, "CREATE TABLE t (d date); INSERT INTO t VALUES ('2020-01-05'), ('2019-12-31'); CREATE INDEX ON t USING brin (d)");
+    execute(s, "SET enable_seqscan = off");
+    assert_eq!(seen(s, "SELECT count(*) FROM t a JOIN t b ON a.d = b.d"), "2");
+    let got = plan(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) SELECT count(*) FROM t a JOIN t b ON a.d = b.d");
+    assert!(got.contains("Bitmap Index Scan on t_d_idx (actual rows=10.00 loops=2)"), "{got}");
+}
