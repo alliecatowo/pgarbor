@@ -4,7 +4,7 @@
 //! Only conversion tables for the East Asian encodings listed in [`has_table`] exist; the others verify but do
 //! not convert, and the caller reports them as unimplemented.
 
-use super::encoding_mb_data::{MB_FROM_UNICODE, MB_TO_UNICODE};
+use super::encoding_mb_data::{has_table as blob_has_table, tables};
 
 pub const EUC_JP: i32 = 1;
 pub const EUC_CN: i32 = 2;
@@ -29,7 +29,7 @@ pub fn is_multibyte(encoding: i32) -> bool {
 
 /// Whether PGArbor has conversion tables to and from UTF-8 for `encoding`.
 pub fn has_table(encoding: i32) -> bool {
-    MB_TO_UNICODE.iter().any(|(e, _)| *e == encoding)
+    blob_has_table(encoding)
 }
 
 fn high(c: u8) -> bool {
@@ -181,34 +181,20 @@ pub fn check(encoding: i32, bytes: &[u8]) -> Result<usize, usize> {
     Ok(chars)
 }
 
-/// Looks `key` up in flat `(key, value)` pairs sorted by key.
-fn lookup(pairs: &[u32], key: u32) -> Option<u32> {
-    let (mut lo, mut hi) = (0, pairs.len() / 2);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let k = *pairs.get(2 * mid)?;
-        if k == key {
-            return pairs.get(2 * mid + 1).copied();
-        }
-        if k < key {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    None
+/// Looks `key` up in `(key, value)` pairs sorted by key.
+fn lookup(pairs: &[(u32, u32)], key: u32) -> Option<u32> {
+    let index = pairs.binary_search_by_key(&key, |&(k, _)| k).ok()?;
+    Some(pairs.get(index)?.1)
 }
 
 /// The code of the character `key` (its bytes as a big-endian number) in Unicode, if the table has it.
 pub fn to_unicode(encoding: i32, key: u32) -> Option<u32> {
-    let pairs = MB_TO_UNICODE.iter().find(|(e, _)| *e == encoding)?.1;
-    lookup(pairs, key)
+    lookup(&tables(encoding)?.to_unicode, key)
 }
 
 /// The bytes (as a big-endian number) PostgreSQL uses for the Unicode code point `code` in `encoding`.
 pub fn from_unicode(encoding: i32, code: u32) -> Option<u32> {
-    let pairs = MB_FROM_UNICODE.iter().find(|(e, _)| *e == encoding)?.1;
-    lookup(pairs, code)
+    lookup(&tables(encoding)?.from_unicode, code)
 }
 
 #[cfg(test)]
