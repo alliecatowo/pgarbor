@@ -26,7 +26,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, CastExpr, CoercionForm, ExprKind, SetOpBody, SetOpKind};
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, SetOpBody, SetOpKind};
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
@@ -43,9 +43,21 @@ use crate::wanted::Equal;
 
 /// Logical plan of a set-operation body.
 pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPlan> {
-    let left = build::build_query(st, &body.left)?;
-    let right = build::build_query(st, &body.right)?;
+    let left = input(st, &body.left)?;
+    let right = input(st, &body.right)?;
     wrap_setop(body.op, body.all, &body.types, &body.collations, left, right)
+}
+
+/// The plan of one input. PostgreSQL makes the partitions that an input reads inputs of the `UNION ALL` itself only
+/// where the input is one relation without conditions (`is_safe_append_member`).
+fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
+    let plan = build::build_query(st, q)?;
+    if let QueryBody::Select(sel) = &q.body {
+        if sel.where_.is_some() || !matches!(sel.from.as_slice(), [FromItem::Range(_)]) {
+            st.nested_members.insert(plan.level);
+        }
+    }
+    Ok(plan)
 }
 
 /// The paths of a `LogicalSetOp`.
@@ -205,7 +217,13 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
         let key = |(slot, k): (&usize, &SortKeySpec)| own.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() });
         let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
         let below = Goal { order: keys.clone(), order_by: Vec::new(), every_order: false, ..goal.clone() };
-        inputs.push(Input { rel: crate::upper::paths(st, lp, below)?, keys });
+        let mut rel = crate::upper::paths(st, lp, below)?;
+        if st.nested_members.contains(&lp.level) {
+            for path in &mut rel.paths {
+                *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
+            }
+        }
+        inputs.push(Input { rel, keys });
     }
     crate::append::paths(st, &inputs, goal, shape)
 }

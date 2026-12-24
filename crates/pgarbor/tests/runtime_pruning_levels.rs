@@ -69,3 +69,33 @@ fn sorted_partitioned_partitions_stay_nodes_when_pruned_at_run_time() {
     let want: Vec<Vec<Datum>> = [(28, 0), (28, 0), (29, 1), (29, 1)].map(|(a, b)| vec![Datum::Int4(a), Datum::Int4(b)]).to_vec();
     assert_eq!(found, want);
 }
+
+/// An input with a condition of its own keeps its `Append`, as in PostgreSQL 18.6.
+#[test]
+fn partitions_of_a_filtered_union_all_input_keep_their_own_append() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ab (a int, b int) PARTITION BY LIST (a);
+        CREATE TABLE ab1 PARTITION OF ab FOR VALUES IN (1);
+        CREATE TABLE ab2 PARTITION OF ab FOR VALUES IN (2)");
+    let plan: Vec<Datum> = rows(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM ab WHERE b > 0 UNION ALL SELECT * FROM ab")
+        .into_iter()
+        .flatten()
+        .collect();
+    let want = [
+        "Append",
+        "  ->  Append",
+        "        ->  Seq Scan on ab1",
+        "              Filter: (b > 0)",
+        "        ->  Seq Scan on ab2",
+        "              Filter: (b > 0)",
+        "  ->  Seq Scan on ab1",
+        "  ->  Seq Scan on ab2",
+    ];
+    // The aliases are numbered otherwise than PostgreSQL numbers them.
+    let shape: Vec<String> = plan.iter().map(|line| match line {
+        Datum::Text(line) => line.split(" ab_").next().unwrap_or_default().to_string(),
+        other => panic!("plan line is not text: {other:?}"),
+    }).collect();
+    assert_eq!(shape, want);
+}
