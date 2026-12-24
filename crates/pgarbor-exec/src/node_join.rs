@@ -42,7 +42,7 @@ pub fn build_nested_loop(node: &PlanNode, n: &NestedLoopNode, b: &mut BuildCtx) 
     let _ = node;
     check_join_type(n.join_type)?;
     let outer = b.child(&n.outer)?;
-    let inner = b.rewound_child(&n.inner)?;
+    let inner = b.repeated(true, |b| b.rewound_child(&n.inner))?;
     Ok(Box::new(NestLoop::new(
         n.join_type,
         outer,
