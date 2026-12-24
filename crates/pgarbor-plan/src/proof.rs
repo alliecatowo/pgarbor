@@ -14,6 +14,10 @@ use pgarbor_types::{Datum, TypeId};
 const MOST_ELEMENTS: usize = 100;
 /// `<>`, the negation of the strategy for equality.
 const NOT_EQUAL: i16 = 6;
+const RECORD_IMAGE_OPS: u32 = 3194;
+/// `text_pattern_ops` and `bpchar_pattern_ops`, which order by bytes whatever the collation.
+const PATTERN_OPS: [u32; 2] = [2095, 2097];
+const C_COLLATION: u32 = 950;
 
 /// A condition seen as a list of others.
 enum Parts {
@@ -196,8 +200,12 @@ fn operators(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, refute
     if pv.is_null() {
         return p.op.strict && refute && weak;
     }
-    let (Some(cs), Some(ps)) = (strategy(env, cop), strategy(env, pop)) else { return false };
-    let Some(order) = compare(env, &pv, pty, &cv, cty, c.op.collation) else { return false };
+    let Some((family, cs, ps)) = common_family(env, cop, pop) else { return false };
+    if family == RECORD_IMAGE_OPS {
+        return false;
+    }
+    let collation = if PATTERN_OPS.contains(&family) { C_COLLATION } else { c.op.collation };
+    let Some(order) = compare(env, &pv, pty, &cv, cty, collation) else { return false };
     let (above, below) = (order == Ordering::Greater, order == Ordering::Less);
     // `order` is that of the predicate's constant against the clause's.
     if refute {
@@ -230,7 +238,10 @@ fn same_operands(env: &CatalogEnv, clause: u32, predicate: u32, refute: bool, _w
     if refute && env.operator_info(predicate).is_some_and(|o| o.negator == clause) {
         return true;
     }
-    let (Some(c), Some(p)) = (strategy(env, clause), strategy(env, predicate)) else { return false };
+    if !refute && clause == predicate {
+        return true;
+    }
+    let Some((_, c, p)) = common_family(env, clause, predicate) else { return false };
     if refute {
         matches!(
             (c, p),
@@ -241,15 +252,25 @@ fn same_operands(env: &CatalogEnv, clause: u32, predicate: u32, refute: bool, _w
     }
 }
 
-/// Strategy of a built-in operator in the btree classes.
-fn strategy(env: &CatalogEnv, op: u32) -> Option<i16> {
+/// The first btree operator family that holds both operators, with their strategies there. Only its operators agree
+/// on one order (PG `lookup_proof_cache`).
+fn common_family(env: &CatalogEnv, a: u32, b: u32) -> Option<(u32, i16, i16)> {
+    let of_b = strategies(env, b);
+    let both = strategies(env, a).into_iter().filter_map(|(f, s)| of_b.iter().find(|o| o.0 == f).map(|o| (f, s, o.1)));
+    both.min_by_key(|t| t.0)
+}
+
+/// The families of a built-in operator in the btree classes; `<>` belongs where its negator is equality.
+fn strategies(env: &CatalogEnv, op: u32) -> Vec<(u32, i16)> {
     if op >= pgarbor_common::FIRST_NORMAL_OID {
-        return None;
+        return Vec::new();
     }
-    index_am::btree_strategy(op).or_else(|| {
-        let negator = env.operator_info(op)?.negator;
-        index_am::btree_strategy(negator).filter(|s| *s == 3).map(|_| NOT_EQUAL)
-    })
+    let own: Vec<_> = index_am::btree_interpretations(op).collect();
+    if !own.is_empty() {
+        return own;
+    }
+    let Some(negator) = env.operator_info(op).map(|o| o.negator) else { return Vec::new() };
+    index_am::btree_interpretations(negator).filter(|(_, s)| *s == 3).map(|(f, _)| (f, NOT_EQUAL)).collect()
 }
 
 /// The order of two constants, if their types have one in common.

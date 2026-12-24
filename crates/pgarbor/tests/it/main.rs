@@ -288,4 +288,5 @@ mod freeze_horizon;
 mod view_security_estimates;
 mod composite_constant_row;
 mod subplan_materialize;
+mod partial_index_proofs;
 mod pseudoconstant_join;
