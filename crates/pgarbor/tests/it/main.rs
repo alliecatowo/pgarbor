@@ -206,6 +206,7 @@ mod case_collation;
 mod strings_collate;
 mod collation_for_runtime;
 mod json_user_casts;
+mod fk_column_cast;
 mod icu_collations;
 mod values_list_operands;
 mod ctas_column_collation;
