@@ -257,8 +257,9 @@ impl<'a> Planner<'a> {
                     if stack_present_add_flags(&other, 0, stack) {
                         continue;
                     }
-                    // Not recursing from the owner: delete the owner instead.
-                    self.find(other, F_REVERSE, stack)?;
+                    // Not recursing from the owner: delete the owner instead. A row type that goes with
+                    // its extension takes its composite type along.
+                    self.find(other, F_REVERSE | (objflags & F_EXTENSION), stack)?;
                     if !present_add_flags(&object, objflags, &mut self.list) {
                         return Err(PgError::internal(format!(
                             "deletion of owning object {} failed to delete {}",

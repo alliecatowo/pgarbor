@@ -426,6 +426,11 @@ impl QueryCursor {
         self.0.desc.iter().map(|c| c.type_id.oid).collect()
     }
 
+    /// Result column types with their modifiers.
+    pub fn column_types(&self) -> Vec<TypeId> {
+        self.0.desc.iter().map(|c| c.type_id).collect()
+    }
+
     /// The next `max_rows` rows (`None` = all); empty once the query is finished.
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
         // The query takes no parameters, whatever the calling statement has.

@@ -178,6 +178,9 @@ pub(crate) fn call_extension(
         let value = unaccent(cx, f, args)?;
         return Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) });
     }
+    if let Some(out) = crate::tablefunc::call(cx, f, args)? {
+        return Ok(out);
+    }
     if crate::contrib_triggers::SYMBOLS.contains(&f.body.as_str()) {
         return Err(crate::contrib_triggers::called_directly(&f.body));
     }

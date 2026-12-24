@@ -10,6 +10,7 @@ mod set_operation_column_names;
 mod sorted_group_key_text;
 mod explain_gather_output;
 mod sqljson_domain_null;
+mod drop_in_system_schema;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
@@ -453,3 +454,4 @@ mod partitionwise_computed_columns;
 mod removed_join_contradiction;
 mod session_start_beside_ddl;
 mod embed_query_after_create;
+mod encoding_conversions;

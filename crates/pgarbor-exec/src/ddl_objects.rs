@@ -497,7 +497,16 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     }
     // PG `fmgr_c_validator`: the file and the symbol must be there, whatever check_function_bodies says.
     if let Some(file) = &function.probin {
-        crate::native::function(file, &function.body)?;
+        match pgarbor_catalog::native::bundled(file) {
+            Some(symbols) if !symbols.contains(&function.body.as_str()) => {
+                let message = format!("could not find function \"{}\" in file \"{file}\"", function.body);
+                return Err(PgError::new(SqlState::UNDEFINED_FUNCTION, message));
+            }
+            Some(_) => {}
+            None => {
+                crate::native::function(file, &function.body)?;
+            }
+        }
     }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
