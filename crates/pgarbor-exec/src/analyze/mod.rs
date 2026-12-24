@@ -16,6 +16,7 @@ use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
 use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::builtin::is_shared_relation;
+use pgarbor_catalog::vrel;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -289,6 +290,13 @@ fn read_rows(
 fn own_rows(ex: &mut Executor, td: &TableDesc, want: usize, used: Option<&mut UsedSlots>) -> Result<Rows> {
     let mut sampler = Sampler::new(want, u64::from(td.oid));
     let space = read_rows(ex, td, &mut sampler, None, used)?;
+    // A system catalog keeps no heap: its rows are the ones its virtual relation produces (PG reads them
+    // from the catalog's heap, so ANALYZE samples them the same way).
+    if vrel::lookup(td.oid).is_some() {
+        for (slot, row) in crate::relsize::produced_rows(ex, td.oid)?.into_iter().enumerate() {
+            sampler.push(slot as u64, row, None);
+        }
+    }
     let (rows, total) = sampler.finish();
     Ok(Rows { rows, total, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
 }

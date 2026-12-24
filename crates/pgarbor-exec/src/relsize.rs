@@ -388,20 +388,26 @@ fn stored_value_size(env: &CatalogEnv, col: &KeyColumn, entry: &[u8], suffix: us
     }
 }
 
+/// The rows of the system catalog `oid` as they are produced now: the stored rows of a catalog that has
+/// them, else what its virtual relation produces. Both `pg_relation_size` and `ANALYZE` read these.
+pub(crate) fn produced_rows(ex: &mut Executor, oid: Oid) -> Result<Vec<vrel::Row>> {
+    match crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::latest(&*ex.cx.txn), oid)? {
+        Some(rows) => Ok(rows),
+        None => {
+            let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+            let ctx = ScanContext { env: &ex.cx.se.env, session: &info, io_config: &ex.cx.se.io };
+            vrel::scan(&ctx, oid, &ScanRequest::all())
+        }
+    }
+}
+
 /// A system catalog, whose rows are produced on demand. One that PGArbor has no rows for is empty.
 fn catalog_pages(ex: &mut Executor, oid: Oid) -> Result<Pages> {
     let Some(rel) = builtin::system_rel(oid).filter(|_| vrel::lookup(oid).is_some()) else {
         return Ok(Pages::default());
     };
     let types: Vec<TypeId> = rel.columns.iter().map(|c| TypeId::of(c.type_oid)).collect();
-    let rows = match crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::latest(&*ex.cx.txn), oid)? {
-        Some(rows) => rows,
-        None => {
-            let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-            let ctx = ScanContext { env: &ex.cx.se.env, session: &info, io_config: &ex.cx.se.io };
-            vrel::scan(&ctx, oid, &ScanRequest::all())?
-        }
-    };
+    let rows = produced_rows(ex, oid)?;
     let env: &CatalogEnv = &ex.se().env;
     let mut layout = HeapLayout::new(100);
     for row in &rows {
