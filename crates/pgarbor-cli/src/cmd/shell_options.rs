@@ -10,6 +10,7 @@ use crate::cli::{ShellArgs, ShellSource};
 use crate::cmd::shell_display;
 use crate::cmd::shell_meta::ShellSettings;
 use crate::ctx::{CliError, CliResult};
+use crate::table::Separator;
 
 /// The `-c` and `-f` actions of the `shell` command, in the order they were typed. clap keeps
 /// each flag in its own list, so the position of every value is read from the matches.
@@ -63,10 +64,10 @@ pub fn settings_for(args: &ShellArgs, quiet: bool) -> CliResult<ShellSettings> {
         }
     }
     if let Some(separator) = &args.field_separator {
-        settings.display.style.field_sep = separator.clone();
+        settings.display.style.field_sep = Separator { text: separator.clone(), zero: false };
     }
     if args.field_separator_zero {
-        settings.display.style.field_sep = "\0".to_string();
+        settings.display.style.field_sep = Separator { text: String::new(), zero: true };
     }
     for item in &args.variables {
         // `-v NAME` without a value unsets the variable, as psql does.
@@ -104,7 +105,7 @@ mod tests {
         let cli = Cli::from_arg_matches(&matches).expect("the matches convert");
         if let Command::Shell(args) = &cli.command {
             let settings = settings_for(args, false).expect("the settings are valid");
-            assert!(settings.display.style.unaligned);
+            assert_eq!(settings.display.style.format, crate::table::Format::Unaligned);
             assert_eq!(settings.variables.get("A").map(String::as_str), Some("1"));
         } else {
             unreachable!("the argv names the shell command");

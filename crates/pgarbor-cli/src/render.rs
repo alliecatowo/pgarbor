@@ -32,7 +32,7 @@ use crate::cli::FormatArg;
 use crate::ctx::{CliError, Ctx};
 use crate::reports::{ErrorJson, ExecColumnJson, ExecRowsJson, ExecStatementJson};
 use crate::display::{self, Display};
-use crate::table::{self, Expanded, Table};
+use crate::table::{self, Expanded, Format, Table};
 use std::io::Write;
 
 use unicode_width::UnicodeWidthChar;
@@ -120,7 +120,7 @@ fn result_text(session: &Session, result: &StatementResult, fmt: FormatArg, disp
             }
             FormatArg::Csv => {
                 let t = rows_to_table(session, columns, rows)?;
-                let text = if display.style.psql_csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
+                let text = if display.style.format == Format::Csv { table::render_psql_csv(&t, &display.style) } else { table::render_csv(&t)? };
                 Ok(with_dml_tag(text, tag))
             }
             FormatArg::Json => {
