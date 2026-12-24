@@ -1807,7 +1807,11 @@ fn node_props(
                         Some(e) => e,
                         None => return Err(PgError::new(SqlState::INTERNAL_ERROR, "could not deparse variable")),
                     };
-                    items.push(render_one(st, e, sc_keys)?);
+                    // A constant stays one above a scan or an inheritance tree (PG `fix_upper_expr`). Above the
+                    // members of a set operation it is a column of theirs, shown in parentheses like any other.
+                    let constant = matches!(e.kind, ExprKind::Const(_))
+                        && !matches!(&d.input.kind, NodeKind::Append(a) if a.rels.is_empty());
+                    items.push(if constant { render_one(st, e, sc_keys)? } else { key_text(st, e, sc_keys)? });
                 }
                 if !items.is_empty() {
                     props.push(prop_list("Group Key", items));
