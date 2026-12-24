@@ -54,3 +54,22 @@ fn attribute_added_to_a_function_row_type_is_not_nameable() {
         [[Datum::Int4(1), Datum::Int4(2), Datum::Int4(1), Datum::Int8(1)]]
     );
 }
+
+#[test]
+fn a_column_added_under_an_outer_using_join_is_not_merged() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE tt11 (x int, y int)");
+    execute(&mut s, "CREATE TABLE tt12 (x int, z int)");
+    execute(&mut s, "CREATE TABLE tt13 (z int, q int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT x, y, z, q FROM (tt11 JOIN tt12 USING (x)) JOIN tt13 USING (z)");
+    execute(&mut s, "ALTER TABLE tt11 ADD COLUMN z int");
+    assert!(rows(&mut s, "SELECT * FROM v").is_empty());
+    assert_eq!(
+        rows(&mut s, "SELECT pg_get_viewdef('v', true)"),
+        [[text(
+            " SELECT tt11.x,\n    tt11.y,\n    tt12.z,\n    tt13.q\n   FROM tt11 tt11(x, y, z_1)\n     \
+             JOIN tt12 USING (x)\n     JOIN tt13 USING (z);"
+        )]]
+    );
+}

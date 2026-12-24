@@ -325,7 +325,7 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
         RangeKind::Relation { oid, .. } => env.snapshot().relation(*oid),
         _ => None,
     };
-    entry
+    let mut names: Vec<String> = entry
         .columns
         .iter()
         .enumerate()
@@ -338,7 +338,16 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
                 relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
             }
         })
-        .collect()
+        .collect();
+    // Columns added since the query was bound (a definition printed again after `ADD COLUMN`).
+    let added = relation.into_iter().flat_map(|r| r.columns.iter().skip(entry.columns.len()));
+    names.extend(added.map(|c| if c.dropped { String::new() } else { c.name.clone() }));
+    names
+}
+
+/// Whether the input column `column` is one that a `USING` of `name` can merge.
+fn merges(column: &RangeColumn, name: &str) -> bool {
+    !column.dropped && column.mark != ColumnMark::Newer && column.name == name
 }
 
 /// PG `make_colname_unique`: `name`, or the first `name_N` that `taken` does not hold.
@@ -385,7 +394,7 @@ impl UsingNames<'_> {
                 .filter_map(|idx| (*idx as usize).checked_sub(1))
                 .flat_map(|i| {
                     let entry = self.rt.get(i);
-                    let found = entry.and_then(|e| e.columns.iter().position(|c| !c.dropped && c.name == *name));
+                    let found = entry.and_then(|e| e.columns.iter().position(|c| merges(c, name)));
                     found.map(|j| (i, j))
                 })
                 .collect();
@@ -459,7 +468,7 @@ fn using_name(join: &JoinItem, name: &str, rt: &[RangeEntry], cols: &[Vec<String
         .iter()
         .filter_map(|idx| (*idx as usize).checked_sub(1))
         .find_map(|i| {
-            let j = rt.get(i)?.columns.iter().position(|c| !c.dropped && c.name == name)?;
+            let j = rt.get(i)?.columns.iter().position(|c| merges(c, name))?;
             cols.get(i)?.get(j).cloned()
         })
         .unwrap_or_else(|| name.to_string())
