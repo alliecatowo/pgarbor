@@ -145,6 +145,32 @@ fn foreign_key_checks_need_execute_on_the_cast_function() {
     );
 }
 
+/// One query over both tables checks existing rows as the current user. Without the privilege to read
+/// them, each row is checked as its trigger would, as the owner of the referenced table.
+#[test]
+fn validating_a_foreign_key_calls_casts_as_the_current_user() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE o; CREATE ROLE w; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
+    execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
+    execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
+    execute(&mut s, "CREATE TABLE pk(i int PRIMARY KEY); INSERT INTO pk VALUES (1); ALTER TABLE pk OWNER TO o");
+    execute(&mut s, "CREATE TABLE fk(v f); INSERT INTO fk VALUES ('1'); ALTER TABLE fk OWNER TO w");
+    check(
+        &mut s,
+        &[
+            ("ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk", ""),
+            ("ALTER TABLE fk DROP CONSTRAINT c", ""),
+            ("GRANT EXECUTE ON FUNCTION f_int(f) TO w; GRANT REFERENCES, SELECT ON pk TO w", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk; RESET ROLE", ""),
+            ("ALTER TABLE fk DROP CONSTRAINT c; REVOKE SELECT ON pk FROM w", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk", "42501 permission denied for function f_int"),
+            ("RESET ROLE; GRANT EXECUTE ON FUNCTION f_int(f) TO o", ""),
+            ("SET ROLE w; ALTER TABLE fk ADD CONSTRAINT c FOREIGN KEY (v) REFERENCES pk; RESET ROLE", ""),
+        ],
+    );
+}
+
 /// CVE-2026-116316: a security-restricted operation creates no temporary types either.
 #[test]
 fn security_restricted_operations_create_no_temporary_types() {
