@@ -20,39 +20,53 @@ pub fn strip_relabel(e: &BoundExpr) -> &BoundExpr {
 
 /// Whether every row passing all of `quals` also passes `clause`.
 pub fn implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+    implied(quals, clause, false)
+}
+
+/// Whether `clause` is not false for any row for which no one of `quals` is false, which is how CHECK constraints
+/// pass a row (PG `predicate_implied_by` with `weak`). A condition that is NULL for a NULL passes, so it does not
+/// say IS NOT NULL.
+pub fn weakly_implied_by(quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+    implied(quals, clause, true)
+}
+
+fn implied(quals: &[BoundExpr], clause: &BoundExpr, weak: bool) -> bool {
     if quals.contains(clause) {
         return true;
     }
     if let ExprKind::Bool(b) = &clause.kind {
         match b.op {
-            BoolOp::And => return b.args.iter().all(|a| implied_by(quals, a)),
-            BoolOp::Or if b.args.iter().any(|a| implied_by(quals, a)) => return true,
+            BoolOp::And => return b.args.iter().all(|a| implied(quals, a, weak)),
+            BoolOp::Or if b.args.iter().any(|a| implied(quals, a, weak)) => return true,
             _ => {}
         }
     }
     quals.iter().any(|q| match &q.kind {
-        ExprKind::Bool(b) if b.op == BoolOp::And => implied_by(&b.args, clause),
+        ExprKind::Bool(b) if b.op == BoolOp::And => implied(&b.args, clause, weak),
         // Every arm of the OR must imply the clause on its own, or one arm of a clause that is an OR too.
         ExprKind::Bool(b) if b.op == BoolOp::Or => {
             let arms = match &clause.kind {
                 ExprKind::Bool(c) if c.op == BoolOp::Or => c.args.as_slice(),
                 _ => std::slice::from_ref(clause),
             };
-            b.args.iter().all(|a| arms.iter().any(|arm| implied_by(std::slice::from_ref(a), arm)))
+            b.args.iter().all(|a| arms.iter().any(|arm| implied(std::slice::from_ref(a), arm, weak)))
         }
-        _ => atom_implies(q, clause),
+        _ => atom_implies(q, clause, weak),
     })
 }
 
 /// One indivisible condition implying another.
-fn atom_implies(qual: &BoundExpr, clause: &BoundExpr) -> bool {
+fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
     match &clause.kind {
         // A strict condition on x is never true when x is null.
-        ExprKind::NullTest(t) if !t.is_null && !t.row_semantics => {
+        ExprKind::NullTest(t) if !weak && !t.is_null && !t.row_semantics => {
             let x = strip_relabel(&t.arg);
             match &qual.kind {
                 ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strip_relabel(a) == x),
-                ExprKind::ScalarArrayOp(s) => s.use_or && s.op.strict && strip_relabel(&s.left) == x,
+                // ALL over an empty array is true whatever x is, so the array must be known to have elements, or be NULL.
+                ExprKind::ScalarArrayOp(s) => {
+                    s.op.strict && strip_relabel(&s.left) == x && (s.use_or || not_an_empty_array(&s.right))
+                }
                 _ => false,
             }
         }
@@ -72,6 +86,16 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr) -> bool {
             },
             _ => false,
         },
+    }
+}
+
+/// Whether an array operand is known not to be an empty array: it has elements, or it is NULL.
+fn not_an_empty_array(e: &BoundExpr) -> bool {
+    match &strip_relabel(e).kind {
+        ExprKind::Array(a) => !a.elements.is_empty(),
+        ExprKind::Const(Datum::Array(a)) => !a.items.is_empty(),
+        ExprKind::Const(Datum::Null) => true,
+        _ => false,
     }
 }
 

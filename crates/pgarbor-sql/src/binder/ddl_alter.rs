@@ -2817,7 +2817,7 @@ fn implied_by_constraints(b: &mut Binder, table: Oid, check: &StoredExpr) -> Res
         quals.push(super::stored::bind_stored_expr(b, stored, table, ExprCtx::check())?);
     }
     let needed = super::stored::bind_stored_expr(b, check, table, ExprCtx::check())?;
-    Ok(crate::predicate::implied_by(&quals, &needed))
+    Ok(crate::predicate::weakly_implied_by(&quals, &needed))
 }
 
 /// `ExtraStatement::DetachPartition`.
