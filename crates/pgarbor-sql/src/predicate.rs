@@ -63,7 +63,10 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
             let x = strip_relabel(&t.arg);
             match &qual.kind {
                 ExprKind::Op(o) => o.op.strict && o.args.iter().any(|a| strip_relabel(a) == x),
-                ExprKind::ScalarArrayOp(s) => s.use_or && s.op.strict && strip_relabel(&s.left) == x,
+                // ALL over an empty array is true whatever x is, so the array must be known to have elements, or be NULL.
+                ExprKind::ScalarArrayOp(s) => {
+                    s.op.strict && strip_relabel(&s.left) == x && (s.use_or || not_an_empty_array(&s.right))
+                }
                 _ => false,
             }
         }
@@ -83,6 +86,16 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
             },
             _ => false,
         },
+    }
+}
+
+/// Whether an array operand is known not to be an empty array: it has elements, or it is NULL.
+fn not_an_empty_array(e: &BoundExpr) -> bool {
+    match &strip_relabel(e).kind {
+        ExprKind::Array(a) => !a.elements.is_empty(),
+        ExprKind::Const(Datum::Array(a)) => !a.items.is_empty(),
+        ExprKind::Const(Datum::Null) => true,
+        _ => false,
     }
 }
 

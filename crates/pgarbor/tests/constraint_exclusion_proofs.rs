@@ -114,3 +114,22 @@ fn detach_concurrently_keeps_nulls_out() {
         assert_eq!(error.sqlstate.code(), "23514", "{table}: {error:?}");
     }
 }
+
+/// ON CONFLICT takes a partial index when the inference WHERE proves its predicate. NOT IN over some values proves
+/// IS NOT NULL; over none it is true for a NULL too.
+#[test]
+fn not_in_proves_is_not_null_for_on_conflict() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE w (a int, b int);
+        CREATE UNIQUE INDEX ON w (b) WHERE b IS NOT NULL;
+        INSERT INTO w VALUES (1, 1)");
+    let insert = |test: &str| format!("INSERT INTO w VALUES (2, 1) ON CONFLICT (b) WHERE {test} DO NOTHING");
+    for test in ["b NOT IN (5, 4)", "b >= ALL (ARRAY[5, 0])", "b <> ALL ('{1}'::int[])", "b <> ALL (NULL::int[])"] {
+        execute(&mut s, &insert(test));
+    }
+    for test in ["b <> ALL ('{}'::int[])", "b <> ALL (ARRAY[]::int[])"] {
+        assert_eq!(s.simple_query(&insert(test)).expect_err(test).sqlstate.code(), "42P10", "{test}");
+    }
+    assert_eq!(count(&mut s, "w"), Datum::Int8(1));
+}
