@@ -26,6 +26,8 @@ pub struct Var {
     pub collation: Oid,
     /// Bound cursor declaration (`c CURSOR (args) FOR query`).
     pub cursor: Option<Rc<CursorDecl>>,
+    /// Row variables of a composite type with dropped attributes: which attributes those are.
+    pub layout: Option<Rc<[bool]>>,
 }
 
 #[derive(Clone, Debug)]
@@ -38,6 +40,18 @@ pub struct CursorDecl {
 }
 
 impl Var {
+    /// The value as it leaves the function. A variable holds the live attributes only, a value of a
+    /// composite type keeps a place for every dropped one.
+    pub fn outer_value(&self) -> Datum {
+        match (&self.layout, &self.value) {
+            (Some(dropped), Datum::Record(values)) if values.len() == dropped.iter().filter(|d| !**d).count() => {
+                let mut live = values.iter().cloned();
+                Datum::Record(dropped.iter().map(|d| if *d { Datum::Null } else { live.next().unwrap_or(Datum::Null) }).collect())
+            }
+            _ => self.value.clone(),
+        }
+    }
+
     pub fn is_record(&self) -> bool {
         self.ty.oid == oids::RECORD
     }
@@ -231,7 +245,10 @@ impl Interp {
     pub fn declare_var(&mut self, cx: &ExecContext, name: &str, ty: TypeId, value: Datum) -> Result<usize> {
         let rec_fields = if ty.oid == oids::RECORD { None } else { plfunc::composite_fields(cx, ty.oid) };
         let is_rec = ty.oid == oids::RECORD;
+        let layout = plfunc::dropped_attributes(cx, ty.oid);
+        let value = plfunc::live_attributes(cx, ty.oid, value);
         let var = Var {
+            layout,
             name: name.to_string(),
             ty,
             rec_fields: if is_rec { None } else { rec_fields },
@@ -269,7 +286,7 @@ impl Interp {
     }
 
     pub fn var_value(&self, idx: usize) -> Datum {
-        self.vars.borrow().get(idx).map(|v| v.value.clone()).unwrap_or(Datum::Null)
+        self.vars.borrow().get(idx).map(Var::outer_value).unwrap_or(Datum::Null)
     }
 
     pub fn var(&self, idx: usize) -> Option<Var> {
@@ -338,6 +355,7 @@ impl Interp {
             if !matches!(value, Datum::Record(_) | Datum::Null) {
                 return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a record variable"));
             }
+            let value = plfunc::live_attributes(cx, from.oid, value);
             // The shape is that of the value held now, not of the first one.
             let ty = match &fields {
                 _ if from.oid == oids::RECORD && !value.is_null() => from,
@@ -353,7 +371,7 @@ impl Interp {
         }
         if let Some(fields) = var.rec_fields.clone() {
             // Row variable of a composite type: field-wise coercion.
-            let new = match value {
+            let new = match plfunc::live_attributes(cx, from.oid, value) {
                 Datum::Null => Datum::Null,
                 Datum::Record(vals) => {
                     let src_fields = plfunc::composite_fields(cx, from.oid).or_else(|| record_fields_of(&Datum::Record(vals.clone()), from));

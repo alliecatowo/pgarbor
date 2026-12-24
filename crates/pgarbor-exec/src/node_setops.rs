@@ -193,6 +193,8 @@ struct SetOpOp {
     key: KeySpec,
     right_counts: HashMap<Vec<u8>, u64>,
     right_drained: bool,
+    /// The left input with its keys, read to its end before the first row is returned.
+    left_rows: VecDeque<(Vec<u8>, Row)>,
     /// Distinct variants: keys already emitted from the left input.
     seen: HashSet<Vec<u8>>,
     counter: u32,
@@ -243,20 +245,26 @@ impl SetOpOp {
 
 impl RowSource for SetOpOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        // PG `setop_fill_hash_table`: all of the left input, then the right one, unless the left was
+        // empty. An error of a later row is raised even if a LIMIT above wants only the first.
         if !self.right_drained {
+            while let Some(row) = self.left.next(ex)? {
+                ex.tick(&mut self.counter)?;
+                let key = self.key.key(ex, &row)?;
+                self.left_rows.push_back((key, row));
+            }
+            if self.left_rows.is_empty() {
+                return Ok(None);
+            }
             self.drain_right(ex)?;
         }
-        loop {
-            let row = match self.left.next(ex)? {
-                Some(r) => r,
-                None => return Ok(None),
-            };
+        while let Some((key, row)) = self.left_rows.pop_front() {
             ex.tick(&mut self.counter)?;
-            let key = self.key.key(ex, &row)?;
             if self.admit(key) {
                 return Ok(Some(row));
             }
         }
+        Ok(None)
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
@@ -264,6 +272,7 @@ impl RowSource for SetOpOp {
         self.right.rescan(ex, params)?;
         self.right_counts.clear();
         self.right_drained = false;
+        self.left_rows.clear();
         self.seen.clear();
         Ok(())
     }
@@ -418,6 +427,7 @@ pub fn build_setop(node: &PlanNode, n: &SetOpNode, b: &mut BuildCtx) -> Result<B
         key: KeySpec { types, collations: n.collations.clone(), slots },
         right_counts: HashMap::new(),
         right_drained: false,
+        left_rows: VecDeque::new(),
         seen: HashSet::new(),
         counter: 0,
     }))
@@ -478,6 +488,7 @@ mod tests {
             key: key1(),
             right_counts: HashMap::new(),
             right_drained: false,
+            left_rows: VecDeque::new(),
             seen: HashSet::new(),
             counter: 0,
         }
