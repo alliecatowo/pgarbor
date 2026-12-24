@@ -330,13 +330,77 @@ impl<'a> CatalogTxn<'a> {
     /// A change of `composite` that rewrites its rows is refused while a column stores such rows, whether or
     /// not there are any. For a table PostgreSQL finds this out when it rewrites the table.
     pub(crate) fn refuse_row_type_use(&mut self, composite: &Relation) -> Result<()> {
-        let Some(column) = self.row_type_use(composite)? else { return Ok(()) };
+        let Some(column) = self.row_type_use(composite)? else { return self.refuse_row_type_in_expression(composite) };
         if composite.kind == RelKind::CompositeType {
             return Err(errors::cannot_alter_type_column_uses_it(&composite.name, &column));
         }
         let refusal = errors::cannot_alter_table_column_uses_row_type(&composite.name, &column);
         self.follow_up(FollowUp::Refuse(Box::new(refusal)));
         Ok(())
+    }
+
+    /// A stored expression over rows of `composite` was built for its present columns, so changing them is
+    /// refused too (18.7 `check_composite_type_dependency`).
+    fn refuse_row_type_in_expression(&mut self, composite: &Relation) -> Result<()> {
+        let Some(object) = self.row_type_expression_use(composite)? else { return Ok(()) };
+        let name = &composite.name;
+        if composite.kind == RelKind::CompositeType {
+            let message = format!("cannot alter type \"{name}\" because {object} uses it");
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+        }
+        let message = format!("cannot alter table \"{name}\" because {object} uses its row type");
+        self.follow_up(FollowUp::Refuse(Box::new(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message))));
+        Ok(())
+    }
+
+    /// The description of the first object with an expression that depends on a type that holds rows of
+    /// `composite`. Column types are [`Self::row_type_use`]'s business; signatures of functions, operators and
+    /// casts stay good, since they hold no values.
+    fn row_type_expression_use(&mut self, composite: &Relation) -> Result<Option<String>> {
+        let containing = self.types_containing(composite)?;
+        let env = self.env()?;
+        let snapshot = env.snapshot();
+        let graph = crate::depend::graph_for(&env)?;
+        let uses = |expr: &StoredExpr, ty: Oid| expr.depends_on.contains(&ObjectAddress::type_(ty));
+        for &ty in &containing {
+            for edge in graph.dependents_of(&ObjectAddress::type_(ty)) {
+                let dependent = edge.dependent;
+                let mut rule = "";
+                match dependent.class {
+                    ObjClass::Relation if dependent.sub_id != 0 => continue,
+                    ObjClass::Relation => match snapshot.relation(dependent.oid) {
+                        Some(r) if r.rowtype == ty || r.kind == RelKind::CompositeType => continue,
+                        Some(r) if matches!(r.kind, RelKind::View | RelKind::MatView) => rule = "rule _RETURN on ",
+                        _ => {}
+                    },
+                    ObjClass::Proc => {
+                        let found = snapshot.function(dependent.oid).is_some_and(|f| {
+                            let defaults = f.args.iter().filter_map(|a| a.default.as_ref());
+                            defaults.chain(f.sql_body.as_ref()).any(|e| uses(e, ty))
+                        });
+                        if !found {
+                            continue;
+                        }
+                    }
+                    // A type made of rows of `composite` is in `containing` itself; only its default counts.
+                    ObjClass::Type => {
+                        let found = snapshot.type_obj(dependent.oid).is_some_and(|t| match &t.def {
+                            TypeDef::Domain { default: Some(default), .. } => uses(default, ty),
+                            _ => false,
+                        });
+                        if !found {
+                            continue;
+                        }
+                    }
+                    ObjClass::Operator | ObjClass::Cast => continue,
+                    _ => {}
+                }
+                if let Some(object) = crate::describe::describe(&env, &dependent)? {
+                    return Ok(Some(format!("{rule}{object}")));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// `ty`, the type of a column of `rel`, may not hold rows of `rel` (PG `CheckAttributeType`).
