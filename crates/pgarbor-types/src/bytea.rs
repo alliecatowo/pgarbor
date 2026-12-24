@@ -797,6 +797,7 @@ fn f_smaller(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 fn f_cat(args: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let a = arg_bytes(arg(args, 0)?)?;
     let b = arg_bytes(arg(args, 1)?)?;
+    crate::text::funcs::check_value_size(a.len() + b.len())?;
     let mut out = Vec::with_capacity(a.len() + b.len());
     out.extend_from_slice(a);
     out.extend_from_slice(b);

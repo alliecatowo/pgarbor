@@ -397,3 +397,11 @@ fn a_function_body_depends_on_the_fields_it_reads() {
         ],
     );
 }
+
+/// A string may not outgrow PostgreSQL's limit by the four bytes of its header.
+#[test]
+fn repeat_stops_at_the_size_limit_of_a_value() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(&mut s, &[("SELECT repeat('x', 1073741820)", "54000 requested length too large")]);
+}
