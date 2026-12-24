@@ -61,3 +61,12 @@ fn self_join_keeps_rows_that_a_case_insensitive_join_tells_apart_under_the_index
     );
 }
 
+#[test]
+fn a_filter_on_grouping_in_a_plain_group_by_is_applied_above_the_aggregate() {
+    // GROUPING(a) is 0 for every row of a plain GROUP BY, so the filter keeps both groups. It is evaluated by the
+    // aggregate, so it cannot move below it.
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE gt (a int, b int); INSERT INTO gt VALUES (1, 1), (1, 2), (2, 3)");
+    assert_eq!(seen(&mut s, "SELECT * FROM (SELECT a, GROUPING(a) AS g FROM gt GROUP BY a) s WHERE g = 0 ORDER BY a"), "1|0; 2|0");
+}
