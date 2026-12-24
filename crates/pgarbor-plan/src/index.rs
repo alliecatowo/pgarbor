@@ -1578,7 +1578,13 @@ pub(crate) fn candidates<'c>(
             continue;
         }
         let Some(usable) = index_usable(st, idx, table.oid, rt, &scan.quals)? else { continue };
-        let mut m = build_match(env, idx, &usable, &allowed, &infos, rt, false);
+        // What the partial predicate guarantees is no index condition either, unless rows will be locked or changed
+        // (PG `check_index_predicates`).
+        let matched: Vec<BoundExpr> =
+            allowed.iter().filter(|q| scan.with_rowid || usable.predicate.is_empty() || !implied(env, &usable.predicate, q)).cloned().collect();
+        // The descriptions of the conditions say where each one stands among them.
+        let own = (matched.len() < allowed.len()).then(|| collect_infos(env, &matched, rt, false));
+        let mut m = build_match(env, idx, &usable, &matched, own.as_ref().unwrap_or(&infos), rt, false);
         if let Some(m) = &mut m {
             m.remaining.extend(scan.quals.iter().filter(|q| !allowed.contains(q)).cloned());
         }
