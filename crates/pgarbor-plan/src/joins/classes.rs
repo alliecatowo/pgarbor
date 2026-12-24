@@ -233,7 +233,8 @@ impl Problem {
             return known;
         }
         let relids = self.relids(e);
-        let constant = relids.is_empty() && !is_volatile(e);
+        // A set-returning call gives each row of its set, whatever its arguments are.
+        let constant = relids.is_empty() && !is_volatile(e) && !e.contains_srf();
         self.classes.add(Class {
             families: families.clone(),
             collation,
