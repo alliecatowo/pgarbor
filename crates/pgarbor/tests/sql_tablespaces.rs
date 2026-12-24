@@ -157,3 +157,11 @@ fn a_qualified_table_named_tablespace_is_created() {
     execute(&mut s, "CREATE TABLE public.tablespace (id integer)");
     assert_eq!(text(&mut s, "SELECT 'tablespace'::regclass::text"), vec!["tablespace"]);
 }
+
+/// Shared catalogs keep their indexes in `global/` too, as PostgreSQL 18.6 reports for pg_authid's index.
+#[test]
+fn shared_catalog_indexes_are_reported_in_global() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    assert_eq!(text(&mut s, "SELECT (pg_relation_filepath('pg_authid_rolname_index') LIKE 'global/%')::text"), vec!["true"]);
+}
