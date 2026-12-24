@@ -31,3 +31,15 @@ fn an_expression_in_from_is_printed_as_a_function() {
         json!([[" SELECT i4.i4,\n    ct.ct\n   FROM CAST(1 + 2 AS integer) i4(i4),\n    CURRENT_TIMESTAMP ct(ct);"]])
     );
 }
+
+#[test]
+fn any_over_a_scalar_sub_select_keeps_its_cast() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE VIEW v AS SELECT 'a'::text = ANY ((SELECT array['a']::text[])::text[]) AS c"));
+    assert_eq!(
+        c.rows("main", "SELECT pg_get_viewdef('v')"),
+        json!([[" SELECT ('a'::text = ANY (( SELECT ARRAY['a'::text] AS \"array\")::text[])) AS c;"]])
+    );
+    assert_eq!(c.rows("main", "SELECT c FROM v"), json!([[true]]));
+}
