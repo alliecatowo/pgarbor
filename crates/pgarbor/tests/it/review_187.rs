@@ -56,3 +56,26 @@ fn alter_table_runs_its_actions_in_the_order_of_postgresqls_passes() {
         assert_eq!(error.sqlstate.code(), code, "{actions}: {}", error.message);
     }
 }
+
+#[test]
+fn a_lateral_item_in_parentheses_reads_the_rows_an_outer_join_made_null() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE a (x int)", "INSERT INTO a VALUES (0)",
+        "CREATE TABLE b (y int)", "INSERT INTO b VALUES (7)",
+        "CREATE TABLE d (z int)", "INSERT INTO d VALUES (1)",
+    ] {
+        execute(&mut s, sql);
+    }
+    let count = |s: &mut pgarbor::Session, from: &str| rows(s, &format!("SELECT count(*) FROM {from}"));
+    for (from, n) in [
+        ("a LEFT JOIN b ON a.x = b.y CROSS JOIN (LATERAL (SELECT d.z FROM d WHERE b.y IS NOT NULL) s CROSS JOIN d e)", 0),
+        ("a LEFT JOIN b ON a.x = b.y CROSS JOIN (LATERAL (SELECT d.z FROM d WHERE b.y = 7) s CROSS JOIN d e)", 0),
+        ("a LEFT JOIN b ON a.x = b.y JOIN (LATERAL (SELECT d.z FROM d WHERE b.y IS NOT NULL) s CROSS JOIN d e) ON true", 0),
+        ("a LEFT JOIN b ON a.x = b.y CROSS JOIN (d e CROSS JOIN LATERAL (SELECT d.z FROM d WHERE b.y IS NOT NULL) s)", 0),
+        ("a FULL JOIN b ON a.x = b.y CROSS JOIN (LATERAL (SELECT d.z FROM d WHERE a.x IS NOT NULL) s CROSS JOIN d e)", 1),
+    ] {
+        assert_eq!(count(&mut s, from), [[Datum::Int8(n)]], "{from}");
+    }
+}
