@@ -717,7 +717,7 @@ fn feed_row(
         if c.sort_keys.is_empty() {
             inst.transition(ex, c, &args)?;
             if let Some((memory, table, group)) = &mut memory {
-                memory.transition(ex.cx, (*table, *group, i), &args, || state_value(ex, c, inst))?;
+                memory.transition(ex.cx, (*table, *group, i), &args, || state_value(ex, c, inst));
             }
         } else {
             let mut keyvals = Vec::with_capacity(c.order_exprs.len());
@@ -986,7 +986,7 @@ impl RowSource for AggregateOp {
     }
 
     fn scan_counters(&self) -> ScanCounters {
-        ScanCounters { hash_kilobytes: self.memory.as_ref().map(HashMemory::kilobytes), ..ScanCounters::default() }
+        ScanCounters { hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
 

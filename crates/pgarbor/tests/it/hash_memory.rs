@@ -134,3 +134,15 @@ fn grouping_sets_and_states_outside_of_the_tuple_count() {
 ";
     assert!(plan.starts_with(expected), "{plan}");
 }
+
+#[test]
+fn a_state_of_unknown_size_drops_the_figure_not_the_query() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE g(k int); INSERT INTO g VALUES (1), (1), (2); SET enable_sort = off").expect("setup");
+    let sql = "SELECT k, array_agg(ROW(k, k)) FROM g GROUP BY k";
+    assert_eq!(seen(&mut s, "SELECT k, array_agg(ROW(k, k))::text FROM g GROUP BY k ORDER BY k"), "1|{\"(1,1)\",\"(1,1)\"}; 2|{\"(2,2)\"}");
+    // PostgreSQL also shows `Batches: 1  Memory Usage: 32kB`.
+    let plan = explain(&mut s, "COSTS OFF", sql);
+    assert!(plan.starts_with("HashAggregate (actual rows=2.00 loops=1)\n  Group Key: k\n"), "{plan}");
+}
