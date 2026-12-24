@@ -100,3 +100,18 @@ fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
         ],
     );
 }
+
+/// An ordered-set aggregate defaults to READ_WRITE final functions, so only a READ_ONLY one is
+/// written. PostgreSQL 18.6 `pg_dump` writes `FINALFUNC_MODIFY = READ_ONLY` for it and omits the
+/// default; the reloaded catalog then stores `aggfinalmodify = 'r'`.
+#[test]
+fn dump_writes_a_non_default_final_modify_for_ordered_set_aggregates() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE FUNCTION s2sf(int,int) RETURNS int LANGUAGE sql AS 'SELECT $1'; CREATE FUNCTION s2ff(int,int) RETURNS int LANGUAGE sql AS 'SELECT $1'; CREATE AGGREGATE s2os(int ORDER BY int) (SFUNC = s2sf, STYPE = int, FINALFUNC = s2ff, FINALFUNC_MODIFY = READ_ONLY); CREATE AGGREGATE s2ow(int ORDER BY int) (SFUNC = s2sf, STYPE = int, FINALFUNC = s2ff, FINALFUNC_MODIFY = READ_WRITE)"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    assert_eq!(text.matches("FINALFUNC_MODIFY").count(), 1, "only the READ_ONLY aggregate differs:\n{text}");
+    let block = text.split("CREATE AGGREGATE public.s2os").nth(1).expect("s2os written");
+    assert!(block.contains("FINALFUNC_MODIFY = READ_ONLY"), "{block}");
+}

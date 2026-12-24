@@ -401,6 +401,16 @@ pub(super) fn casts(s: &mut pgarbor::Session) -> CliResult<String> {
     Ok(text)
 }
 
+/// The CREATE AGGREGATE keyword for a `[m]finalfunc_modify` catalog code (`r`, `s`, `w`).
+fn modify_keyword(code: &str) -> Option<&'static str> {
+    match code {
+        "r" => Some("READ_ONLY"),
+        "s" => Some("SHAREABLE"),
+        "w" => Some("READ_WRITE"),
+        _ => None,
+    }
+}
+
 /// `CREATE AGGREGATE` for the user aggregates. Ordered-set and hypothetical aggregates, moving-
 /// aggregate, combine and serial functions, and sort operators are added to `blockers`.
 pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<String> {
@@ -443,10 +453,11 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
         }
         // A normal aggregate defaults to read-only final functions, an ordered-set one to read-write.
         let default_modify = if kind == "n" { "r" } else { "w" };
-        match required(&r, 17)? {
-            "s" if default_modify != "s" => options.push("FINALFUNC_MODIFY = SHAREABLE".to_owned()),
-            "w" if default_modify != "w" => options.push("FINALFUNC_MODIFY = READ_WRITE".to_owned()),
-            _ => {}
+        let modify = required(&r, 17)?;
+        if modify != default_modify {
+            if let Some(keyword) = modify_keyword(modify) {
+                options.push(format!("FINALFUNC_MODIFY = {keyword}"));
+            }
         }
         for (slot, keyword) in [(5, "COMBINEFUNC"), (6, "SERIALFUNC"), (7, "DESERIALFUNC")] {
             if let Some(function) = optional(slot) {
@@ -470,10 +481,11 @@ pub(super) fn aggregates(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -
             if required(&r, 25)? == "t" {
                 options.push("MFINALFUNC_EXTRA".to_owned());
             }
-            match required(&r, 26)? {
-                "s" => options.push("MFINALFUNC_MODIFY = SHAREABLE".to_owned()),
-                "w" => options.push("MFINALFUNC_MODIFY = READ_WRITE".to_owned()),
-                _ => {}
+            let mmodify = required(&r, 26)?;
+            if mmodify != default_modify {
+                if let Some(keyword) = modify_keyword(mmodify) {
+                    options.push(format!("MFINALFUNC_MODIFY = {keyword}"));
+                }
             }
             if let Some(initial) = r.get(27).and_then(|v| v.as_deref()) {
                 options.push(format!("MINITCOND = {}", quote_literal(initial)?));
