@@ -1428,6 +1428,8 @@ fn is_plain_scan(node: &PlanNode) -> bool {
     match &node.kind {
         NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => true,
         NodeKind::Filter(f) => is_plain_scan(&f.input),
+        // A scan cut down to the columns the statement reads (narrow.rs) is the table row still: its projection only picks.
+        NodeKind::Project(p) => p.scan.is_none() && p.exprs.iter().all(|e| p.input.vars.contains(e)) && is_plain_scan(&p.input),
         _ => false,
     }
 }
