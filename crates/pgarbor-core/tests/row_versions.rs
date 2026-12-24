@@ -32,7 +32,7 @@ fn begin(e: &Arc<Engine>, s: &SessionHandle) -> Txn {
 
 fn insert(t: &mut Txn) -> (u64, RowHeader) {
     let cid = t.next_command().unwrap();
-    let (rowid, slot, moved) = t.alloc_rows(T, 1).unwrap().row(0);
+    let (rowid, slot, moved) = t.alloc_rows(T, &[32], 0).unwrap().rows[0];
     let header = RowHeader { moved, ..RowHeader::new(t.write_xid(), cid, slot) };
     store(t, rowid, &header);
     (rowid, header)
@@ -74,7 +74,8 @@ fn ids_and_slots_continue_after_a_restart() {
     assert!(t.request_xid().0 > xid, "{} was used before the restart", t.request_xid().0);
     // Row 1 sits at slot 2, which only the stored counter tells.
     let (rowid, header) = insert(&mut t);
-    assert_eq!((rowid, header.slot), (2, 3));
+    // A row placed after all others takes its slot as row id.
+    assert_eq!((rowid, header.slot), (3, 3));
 }
 
 #[test]

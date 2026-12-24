@@ -393,7 +393,7 @@ pub fn move_row(
 /// as they are, without the marks of finished transactions, and get the slots from 1. Row ids do not
 /// change, so neither do the indexes, nor what a branch comparison sees. The caller holds ACCESS
 /// EXCLUSIVE and reads the latest commit.
-pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
+pub fn renumber_rows(ex: &mut Executor, relid: Oid, stored_as: Option<&TableDesc>) -> Result<()> {
     let (prefix, end) = (row_key(relid, 0), row_key(relid, u64::MAX));
     let mut order: Vec<(u64, u64)> = Vec::new();
     let mut last: Option<Vec<u8>> = None;
@@ -413,13 +413,18 @@ pub fn renumber_rows(ex: &mut Executor, relid: Oid) -> Result<()> {
     }
     order.sort_unstable();
     start_storage(ex, relid)?;
-    let described = if order.is_empty() { None } else { Some(crate::tabledesc::build_table_desc(ex.se(), relid)?) };
+    // The rows decide where they go by their size; `stored_as` describes them while ALTER TABLE converts them.
+    let built = match stored_as {
+        None if !order.is_empty() => Some(crate::tabledesc::build_table_desc(ex.se(), relid)?),
+        _ => None,
+    };
+    let described = stored_as.or(built.as_ref());
     let in_place = row_order::in_place(order.iter().map(|(_, rowid)| *rowid));
     for (i, ((_, rowid), in_place)) in order.into_iter().zip(in_place).enumerate() {
         if i % 1024 == 0 {
             ex.check_interrupts()?;
         }
-        let Some(td) = described.as_ref() else { break };
+        let Some(td) = described else { break };
         let key = row_key(relid, rowid);
         let Some(value) = ex.txn().get(&key)? else { continue };
         let (old, tuple) = RowHeader::split(rowid, &value)?;
@@ -1075,7 +1080,7 @@ mod tests {
             let mut cur = HeapCursor::by_rowid(RELID);
             assert_eq!(cur.next(ex, &td, None).unwrap(), Some((2, row3(21))));
             // A new storage keeps the order, and rows written later still come last.
-            renumber_rows(ex, RELID).unwrap();
+            renumber_rows(ex, RELID, Some(&td)).unwrap();
             assert_eq!(scan(ex, &td), [3, 4, 5, 2]);
             assert_eq!(insert_heap(ex, &td, &row3(6)).unwrap(), 6);
             write_row(ex, &td, 4, &row3(40)).unwrap();
