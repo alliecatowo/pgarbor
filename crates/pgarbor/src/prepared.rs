@@ -108,6 +108,9 @@ pub struct PreparedStatement {
     pub custom_plans: i64,
     /// Search path the statement was last bound with (PG `CachedPlanSource.search_path`).
     pub(crate) bound_path: ResolvedSearchPath,
+    /// Whether `session_replication_role` was `replica` when the statement was last bound: rule firing
+    /// depends on it (`R` and `O` rules), so a change of role rebinds the statement (PG re-plans then).
+    pub(crate) bound_replica: bool,
     /// The role the statement was last bound for, if row-level security made a difference (PG
     /// `CachedPlanSource.rewriteRoleId`, `rewriteRowSecurity`).
     pub(crate) bound_role: Option<PlanRole>,
@@ -387,6 +390,7 @@ impl Session {
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
         let bound_path = env.path().clone();
+        let bound_replica = env.replica_role();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             views,
@@ -405,6 +409,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path,
+            bound_replica,
             bound_role,
             bound_snapshot,
         });
@@ -457,6 +462,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path: env.path().clone(),
+            bound_replica: env.replica_role(),
             bound_role: None,
             bound_snapshot: Some(env.snapshot().clone()),
         });
@@ -486,10 +492,11 @@ impl Session {
             let version_changed = ps.catalog_version != new_version;
             let path_changed = ps.bound_path != *env.path();
             let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
+            let replica_changed = ps.bound_replica != env.replica_role();
             match ps.raw.as_ref() {
                 // With row-level security any catalog change counts: a role's attributes and memberships
                 // decide which policies apply, and no plan dependency records them.
-                Some(raw) if path_changed || role_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
+                Some(raw) if path_changed || role_changed || replica_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
                     let (out, columns) =
                         self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);
@@ -502,6 +509,7 @@ impl Session {
         ps.catalog_version = new_version;
         ps.bound_snapshot = Some(snap.clone());
         ps.bound_path = env.path().clone();
+        ps.bound_replica = env.replica_role();
         if let Some(r) = rebound {
             ps.bound = Some(r.bound);
             ps.views = r.views;
@@ -685,6 +693,7 @@ impl Session {
         let catalog_version = env.snapshot().version();
         let bound_snapshot = Some(env.snapshot().clone());
         let bound_path = env.path().clone();
+        let bound_replica = env.replica_role();
         let prepare_time = self.statement_timestamp()?;
         self.prepared.put(PreparedStatement {
             views,
@@ -703,6 +712,7 @@ impl Session {
             generic_plans: 0,
             custom_plans: 0,
             bound_path,
+            bound_replica,
             bound_role: plan_role(&env, p.depends_on_role),
             bound_snapshot,
         });
@@ -887,6 +897,7 @@ mod tests {
             generic_plans: 0,
             custom_plans: 0,
             bound_path: ResolvedSearchPath::default(),
+            bound_replica: false,
             bound_role: None,
             bound_snapshot: None,
         }
