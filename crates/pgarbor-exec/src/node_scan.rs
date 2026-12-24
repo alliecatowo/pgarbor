@@ -45,7 +45,7 @@
 //! For each row of `rows` evaluate the cell expressions over the empty row and apply `filter` over
 //! the produced row. Cells with sub-plans/volatile functions are evaluated per row, lazily.
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
 use std::rc::Rc;
 
@@ -1274,9 +1274,6 @@ struct VirtualScanSource {
     width: usize,
     /// The index whose conditions and order the rows are to follow.
     index: Option<crate::catalog_index::CatalogIndex>,
-    /// All rows by the OID an index scan searches for, once it is searched a second time.
-    by_key: Option<(usize, HashMap<Oid, Vec<Row>>)>,
-    searched: bool,
     /// System columns after them.
     system: Vec<i16>,
     /// What `EXPLAIN ANALYZE` measures of the nodes below a bitmap scan of a catalog.
@@ -1322,7 +1319,10 @@ impl VirtualScanSource {
         } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), self.oid)? {
             rows
         } else {
-            self.catalog_rows(ex, eq)?
+            let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+            let env = ex.cx.se.env.as_of_snapshot();
+            let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
+            vrel_scan(&ctx, self.oid, &ScanRequest { eq })?
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
@@ -1339,35 +1339,6 @@ impl VirtualScanSource {
 }
 
 impl VirtualScanSource {
-    /// The catalog's rows that may pass `eq`. Making them all costs time in proportion to the size of
-    /// the catalog, so a scan that is searched again (the inner side of a join) keeps them by the OID
-    /// it searches for, unless the statement changes the catalog itself.
-    fn catalog_rows(&mut self, ex: &Executor, eq: Vec<(usize, Datum)>) -> Result<Vec<Row>> {
-        let all_of = |eq| {
-            let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-            let env = ex.cx.se.env.as_of_snapshot();
-            let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
-            vrel_scan(&ctx, self.oid, &ScanRequest { eq })
-        };
-        let again = std::mem::replace(&mut self.searched, true);
-        let key = eq.iter().find_map(|(column, value)| match value {
-            Datum::Oid(oid) => Some((*column, *oid)),
-            _ => None,
-        });
-        let keeps = again && self.index.is_some() && !ex.cx.stmt.catalog_changed && !self.system.contains(&CTID);
-        let Some((column, oid)) = key.filter(|_| keeps) else { return all_of(eq) };
-        if self.by_key.as_ref().is_none_or(|(of, _)| *of != column) {
-            let mut by_key: HashMap<Oid, Vec<Row>> = HashMap::new();
-            for row in all_of(Vec::new())? {
-                if let Some(Datum::Oid(value)) = row.get(column) {
-                    by_key.entry(*value).or_default().push(row);
-                }
-            }
-            self.by_key = Some((column, by_key));
-        }
-        Ok(self.by_key.as_ref().and_then(|(_, rows)| rows.get(&oid)).cloned().unwrap_or_default())
-    }
-
     /// Appends the system columns. A visible catalog row was not ended by anyone, so `xmax` is 0, and
     /// `cmin` and `cmax` show the command that wrote it.
     fn add_system_columns(&self, ex: &Executor, rows: &mut [Row], is_sequence: bool) -> Result<()> {
@@ -1511,8 +1482,6 @@ pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan:
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         index: None,
-        by_key: None,
-        searched: false,
         width: node.width(),
         system: Vec::new(),
         bitmap: BitmapCounts::of(b, &n.source),
@@ -1533,8 +1502,6 @@ fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) ->
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         index: Some(crate::catalog_index::CatalogIndex::new(n)),
-        by_key: None,
-        searched: false,
         width: node.width(),
         system: Vec::new(),
         bitmap: None,
@@ -1564,8 +1531,6 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
     Ok(Box::new(VirtualScanSource {
         oid: n.table.oid,
         index: None,
-        by_key: None,
-        searched: false,
         width: node.width().saturating_sub(n.system.len()),
         system: n.system.clone(),
         bitmap: None,

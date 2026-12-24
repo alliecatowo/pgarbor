@@ -69,24 +69,3 @@ fn a_function_puts_a_setting_back_to_its_default() {
     );
     assert_eq!(rows(&mut s, "SELECT f()"), [[Datum::Text("4MB \"$user\", public".into())]]);
 }
-
-/// Tools join the catalogs; the inner side is searched once for every outer row.
-#[test]
-fn a_catalog_searched_again_gives_each_search_its_rows() {
-    let db = Database::in_memory().unwrap();
-    let mut s = session(&db, "main");
-    for table in 1..=20 {
-        execute(&mut s, &format!("CREATE TABLE k{table} (id int PRIMARY KEY, a int, b text)"));
-    }
-    for setting in ["on", "off"] {
-        execute(&mut s, &format!("SET enable_hashjoin = {setting}"));
-        execute(&mut s, &format!("SET enable_mergejoin = {setting}"));
-        let found = rows(
-            &mut s,
-            "SELECT c.relname, x.n FROM pg_class c, LATERAL (SELECT count(*) AS n FROM pg_attribute a \
-             WHERE a.attrelid = c.oid AND a.attnum > 0) x WHERE c.relname ~ '^k[0-9]+$'",
-        );
-        assert_eq!(found.len(), 20);
-        assert!(found.iter().all(|r| r[1] == Datum::Int8(3)), "{found:?}");
-    }
-}
