@@ -148,7 +148,7 @@ pub fn open_target_table(
                 if b.merge_kinds.is_some() {
                     super::rule_rewrite::reject_merge(b, rel.oid)?;
                 }
-                if super::rule_rewrite::has_conditional_instead_rule(rel, kind) {
+                if super::rule_rewrite::has_conditional_instead_rule(rel, kind, b.env.replica_role()) {
                     return Err(super::view_dml::conditional_rule_error(kind, &rel.name));
                 }
                 return super::view_dml::open_view_target(b, rel, alias, kind, bind_defaults);
