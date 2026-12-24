@@ -512,12 +512,12 @@ pub(super) fn schema_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
     Ok(statements)
 }
 
-/// `ALTER ... OWNER TO` and the privileges of the functions and procedures whose owner is not the
-/// bootstrap superuser or whose ACL is set.
+/// `ALTER ... OWNER TO` and the privileges of the functions, procedures and aggregates whose owner is
+/// not the bootstrap superuser or whose ACL is set. An aggregate is granted on as a function is.
 pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
-    for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl IS NOT NULL, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p') AND (p.proowner <> 10 OR p.proacl IS NOT NULL) ORDER BY p.oid")? {
+    for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, p.proacl IS NOT NULL, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p','a') AND (p.proowner <> 10 OR p.proacl IS NOT NULL) ORDER BY p.oid")? {
         let object = format!("{}({})", qualified_name(required(&r, 1)?, required(&r, 2)?)?, required(&r, 6)?);
         let kind = if required(&r, 3)? == "p" { "PROCEDURE" } else { "FUNCTION" };
         let owner = required(&r, 4)?;
