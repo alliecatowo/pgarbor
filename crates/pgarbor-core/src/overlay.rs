@@ -269,6 +269,17 @@ impl Overlay {
         Ok(())
     }
 
+    /// Forget every write. Open read views keep what they saw.
+    pub(crate) fn forget_all(&mut self) {
+        let keys: Vec<Vec<u8>> = self.map.keys().cloned().collect();
+        for key in keys {
+            self.preserve(&key, true);
+            self.remove_entry(&key);
+        }
+        self.private.clear();
+        self.undo.clear();
+    }
+
     /// Undo back to `mark` (see module docs). `mark > self.mark()` → XX000 internal error.
     pub fn rollback_to(&mut self, mark: OverlayMark) -> Result<()> {
         if mark > self.undo.len() {

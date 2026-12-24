@@ -458,7 +458,8 @@ impl Session {
         notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
         let mut attempt = 0;
-        loop {
+        self.notices_sent = 0;
+        let outcome = loop {
             attempt += 1;
             let mut raised = notices.clone();
             let run = self
@@ -470,9 +471,11 @@ impl Session {
                         && is_catalog_retry(&e)
                         && self.read_committed()
                         && !self.mid_statement_commit => {}
-                other => return other,
+                other => break other,
             }
-        }
+        };
+        let limits = guc_derive::wait_limits(&self.guc, pgarbor_common::time::Instant::now())?;
+        self.settle_attempts(outcome, &limits)
     }
 
     /// The bound plan stays, whatever names mean by now. Only if an object it uses was changed since Bind,

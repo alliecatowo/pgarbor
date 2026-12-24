@@ -257,7 +257,7 @@ impl EngineServices for SessionServices<'_> {
     }
     fn locks(&self) -> Result<Vec<LockRow>> {
         let engine: &Engine = self.db.engine();
-        let rows = diag::lock_rows(engine, Some(self.shared.branch))?;
+        let rows = diag::lock_rows(engine, Some(self.shared.branch), Some(self.shared.id))?;
         rows.into_iter().map(lock_from_diag).collect()
     }
     fn prepared_statements(&self) -> Result<Vec<PreparedStatementRow>> {

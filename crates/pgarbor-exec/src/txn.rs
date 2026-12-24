@@ -17,6 +17,8 @@
 //!    * brand-new heap rows use [`ExecTxn::alloc_rowids`] + [`ExecTxn::put_fresh`] (no lock).
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
+use pgarbor_catalog::CatalogSnapshot;
+use pgarbor_core::attempt::AttemptMark;
 use pgarbor_core::later::StorageChange;
 use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
@@ -489,6 +491,20 @@ pub trait ExecTxn: KvWrite {
     /// The latest committed rows of another database, `None` for one that stores none.
     fn committed_database(&self, oid: Oid) -> Result<Option<Box<dyn KvRead>>>;
 
+    /// See `Txn::mark_attempt`; `None` where there is nothing to undo with.
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        Ok(None)
+    }
+    /// Keep or abandon what was done since the mark.
+    fn end_attempt(&mut self, _mark: Option<AttemptMark>, _abandoned: bool) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether catalog changes committed since the statement was bound matter to writing `relid`.
+    fn catalog_change_concerns(&self, _relid: RelId) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Whether catalog changes were committed since the statement read the catalog: it starts again
     /// (`error::catalog_retry`).
     fn catalog_moved_on(&self) -> Result<bool> {
@@ -586,6 +602,23 @@ fn lock_sequence(kv: &mut TxnKv<'_>, relid: RelId) -> Result<()> {
         return Err(crate::error::catalog_retry());
     }
     Ok(())
+}
+
+/// Whether catalog changes committed since the statement was bound matter to writing `relid`. Other sessions
+/// creating and dropping what the statement does not use must not start it again.
+pub fn catalog_change_concerns(kv: &TxnKv<'_>, relid: RelId) -> Result<bool> {
+    let (local, shared) = (pgarbor_catalog::ddl_lock_key(), pgarbor_catalog::shared_ddl_lock_key());
+    if kv.txn().catalog_matches_head(&[&local, &shared])? {
+        return Ok(false);
+    }
+    if !kv.txn().storage_matches_head(relid) {
+        return Ok(true);
+    }
+    // With catalog changes of its own the transaction holds the lock: nobody else commits any.
+    let basis = kv.txn().statement_basis().filter(|_| !kv.txn().holds_key(&local));
+    let Some(bound) = basis.as_ref().and_then(|b| b.0.downcast_ref::<CatalogSnapshot>()) else { return Ok(true) };
+    let head = pgarbor_catalog::persist::load_data(&crate::ddl_driver::LatestCatalog { txn: kv })?;
+    Ok(pgarbor_catalog::invalidation::writes_differ(bound.data(), &head, relid))
 }
 
 /// Move the statement snapshot to the latest commit. If the catalog the statement was bound against
@@ -970,11 +1003,12 @@ impl ExecTxn for TxnKv<'_> {
             && self.txn().isolation().uses_statement_snapshot()
             && !self.txn().snapshot_matches_head(None)?;
         let keeps_snapshot = !self.txn().isolation().uses_statement_snapshot();
-        let stale_writer = (mode == LockMode::RowExclusive || waited && keeps_snapshot)
-            && !self.txn().catalog_matches_head(&[
-                &pgarbor_catalog::ddl_lock_key(),
-                &pgarbor_catalog::shared_ddl_lock_key(),
-            ])?;
+        // After a wait the holder's own changes are what a transaction snapshot must be bound against again.
+        let stale_writer = if waited && keeps_snapshot {
+            !self.txn().catalog_matches_head(&[&pgarbor_catalog::ddl_lock_key(), &pgarbor_catalog::shared_ddl_lock_key()])?
+        } else {
+            mode == LockMode::RowExclusive && catalog_change_concerns(self, relid)?
+        };
         if stale_reader || stale_writer {
             return Err(crate::error::catalog_retry());
         }
@@ -992,6 +1026,21 @@ impl ExecTxn for TxnKv<'_> {
         Ok(true)
     }
 
+
+    fn catalog_change_concerns(&self, relid: RelId) -> Result<bool> {
+        catalog_change_concerns(self, relid)
+    }
+
+    fn mark_attempt(&mut self) -> Result<Option<AttemptMark>> {
+        self.txn_mut().mark_attempt().map(Some)
+    }
+    fn end_attempt(&mut self, mark: Option<AttemptMark>, abandoned: bool) -> Result<()> {
+        match mark {
+            Some(mark) if abandoned => self.txn_mut().abandon_attempt(mark),
+            Some(mark) => self.txn_mut().keep_attempt(mark),
+            None => Ok(()),
+        }
+    }
 
     fn pin_snapshot(&mut self) {
         self.txn_mut().pin_snapshot();

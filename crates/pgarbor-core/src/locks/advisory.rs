@@ -95,16 +95,27 @@ pub fn lock(txn: &Txn, key: AdvisoryKey, mode: AdvisoryMode, scope: AdvisoryScop
     };
     let policy = if wait { WaitPolicy::Block } else { WaitPolicy::NoWait };
     let limits = txn.limits();
-    let result = txn.engine().locks().acquire(txn.session(), lock_scope, &tag, lock_mode(mode), policy, &limits)?;
-    Ok(matches!(result, AcquireResult::Acquired { .. }))
+    // Whether an attempt at the statement is open, which may be given up.
+    let note = txn.attempts.open > 0;
+    let (locks, id, mode) = (txn.engine().locks(), txn.session().id, lock_mode(mode));
+    if scope == AdvisoryScope::Transaction || !locks.advisory_spare(id, &tag, mode) {
+        let result = locks.acquire(txn.session(), lock_scope, &tag, mode, policy, &limits)?;
+        if !matches!(result, AcquireResult::Acquired { .. }) {
+            return Ok(false);
+        }
+    }
+    if note {
+        locks.advisory_locked(id, lock_scope, &tag, mode);
+    }
+    Ok(true)
 }
 
-/// `pg_advisory_unlock[_shared]`: `release_one(session, LockScope::Session, tag, mode)`; false →
+/// `pg_advisory_unlock[_shared]`: `advisory_release(session, tag, mode)`; false →
 /// `UnlockResult{released: false, warning: Some(advisory_not_owned("ExclusiveLock"|"ShareLock"))}`.
 pub fn unlock(txn: &Txn, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockResult> {
     let tag = advisory_tag(txn, key);
-    let released =
-        txn.engine().locks().release_one(txn.session().id, LockScope::Session, &tag, lock_mode(mode))?;
+    let note = txn.attempts.open > 0;
+    let released = txn.engine().locks().advisory_release(txn.session().id, &tag, lock_mode(mode), note)?;
     if released {
         Ok(UnlockResult { released: true, warning: None })
     } else {
@@ -113,12 +124,10 @@ pub fn unlock(txn: &Txn, key: AdvisoryKey, mode: AdvisoryMode) -> Result<UnlockR
 }
 
 /// `pg_advisory_unlock_all()`: release every Session-scope ADVISORY grant of the session
-/// (`release_session_where(.., |t| matches!(t, LockTag::Advisory{..}))`); transaction-level
+/// (`advisory_release_all`); transaction-level
 /// advisory locks are untouched (PG behavior).
 pub fn unlock_all(txn: &Txn) -> Result<()> {
-    let is_advisory = |t: &LockTag| matches!(t, LockTag::Advisory { .. });
-    txn.engine().locks().release_session_where(txn.session().id, &is_advisory)?;
-    Ok(())
+    txn.engine().locks().advisory_release_all(txn.session().id, txn.attempts.open > 0)
 }
 
 /// Table-level mode used for the advisory tag (lockfuncs.c: EXCLUSIVE_LOCK / SHARE_LOCK).

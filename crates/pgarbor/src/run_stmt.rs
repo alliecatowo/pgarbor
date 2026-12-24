@@ -41,6 +41,8 @@
 //!    is_catalog_retry(&e)` and fewer than `MAX_CATALOG_ATTEMPTS`
 //!    attempts were made: `txn.begin_statement()` (fresh snapshot), `refresh_env`, re-bind, re-plan,
 //!    re-execute. Any other error propagates (the caller aborts per `txn_block`).
+//!    What the given-up attempt did is undone first, inside `with_exec` (amendment pgarbor-restart-01). A
+//!    statement that has exchanged COPY data with the client is not run again.
 //! 8. **After success**: `guc.take_reported_changes()` -> `param_status`, pending notices, `listen`/NOTIFY
 //!    stay queued until commit. Row-returning results are materialized (`Vec<Vec<Datum>>`).
 //! Statement text for `pg_stat_activity.query`: the WHOLE submitted string (`raw.source.text()`).
@@ -51,19 +53,21 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::ddl::drop_stmt::DropKind;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_core::types::{IsolationLevel, TxnState};
+use pgarbor_core::attempt::Basis;
+use pgarbor_core::types::{IsolationLevel, TxnState, WaitLimits};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::{AcquireResult, BackendState, Txn, WaitPolicy};
 use pgarbor_catalog::model::{ObjClass, Persistence, RelKind};
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_exec::error::is_catalog_retry;
+use pgarbor_exec::copy::CopyChannel;
 use pgarbor_exec::eval::eval_standalone;
 use pgarbor_exec::execute::NoCopyChannel;
 use pgarbor_exec::{execute_with_channel, vacuum_relation, vacuum_work_list, ExecResult};
 use pgarbor_plan::Plan;
 use pgarbor_sql::classify::{classify_parsed, StmtClass, StmtFamily};
 use pgarbor_sql::extra_stmt::ExtraStatement;
-use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
+use pgarbor_sql::ir::{BoundCreateTableAs, BoundDrop, CopyDirection, BoundExecute, BoundExplain, BoundStatement, BoundVacuum, CopyTarget, MaintenanceKind};
 use pgarbor_sql::{BindOutput, RawStatement};
 use pgarbor_types::text::encoding::UTF8;
 use pgarbor_types::{Datum, TypeId};
@@ -72,6 +76,30 @@ use crate::guc_derive;
 use crate::session::Session;
 use crate::txn_block::{allowed_in_failed_block, BlockState};
 use crate::types::{StatementOutput, StatementResult};
+
+/// A COPY channel that notes that data went through it.
+struct Watched<'a> {
+    chan: &'a mut dyn CopyChannel,
+    used: &'a mut bool,
+}
+
+impl CopyChannel for Watched<'_> {
+    fn start(&mut self, direction: CopyDirection, binary: bool, columns: usize) -> Result<()> {
+        *self.used = true;
+        self.chan.start(direction, binary, columns)
+    }
+    fn read_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        *self.used = true;
+        self.chan.read_chunk()
+    }
+    fn write_chunk(&mut self, data: &[u8]) -> Result<()> {
+        *self.used = true;
+        self.chan.write_chunk(data)
+    }
+    fn notices(&mut self, queue: &mut Vec<PgError>) -> Result<()> {
+        self.chan.notices(queue)
+    }
+}
 
 /// Parameters for one execution (empty for the simple protocol).
 // CONTRACT
@@ -236,9 +264,10 @@ impl Session {
         if locks.is_empty() || self.block == BlockState::Failed {
             return Ok(());
         }
+        let basis = self.env.as_ref().map(|env| Basis(Arc::new(env.snapshot().clone())));
         let txn = self.live_txn()?;
         let mut waited = false;
-        for (relation, mode) in locks {
+        for &(relation, mode) in &locks {
             if txn.lock_relation(relation, mode, WaitPolicy::NoWait)? == AcquireResult::NotAvailable {
                 txn.lock_relation(relation, mode, WaitPolicy::Block)?;
                 waited = true;
@@ -250,7 +279,16 @@ impl Session {
         let current = if waited && txn.isolation().uses_statement_snapshot() {
             txn.snapshot_matches_head(None)?
         } else {
-            txn.snapshot_matches_head(Some(&catalog_keys))?
+            // Catalog changes that leave these relations alone, other sessions' own tables say, do not count.
+            txn.snapshot_matches_head(Some(&catalog_keys))? || {
+                txn.set_statement_basis(basis);
+                let kv = txn.kv("");
+                let mut concerned = false;
+                for (relation, _) in &locks {
+                    concerned = concerned || pgarbor_exec::txn::catalog_change_concerns(&kv, *relation)?;
+                }
+                !concerned
+            }
         };
         if !current {
             return Err(pgarbor_exec::error::catalog_retry());
@@ -265,11 +303,21 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }
+        self.notices_sent = 0;
         let outcome = self.run_attempts(raw, params);
         if let Some(txn) = self.txn.as_mut() {
             txn.end_passing_statement();
         }
-        outcome
+        self.settle_attempts(outcome, &limits)
+    }
+
+    /// No attempt follows: what abandoned ones left to account for is settled.
+    pub(crate) fn settle_attempts<T>(&mut self, outcome: Result<T>, limits: &WaitLimits) -> Result<T> {
+        if let Some(txn) = self.txn.as_mut() {
+            txn.forget_attempts();
+        }
+        let settled = self.db.engine().locks().advisory_settle(self.handle.shared(), limits);
+        outcome.and_then(|done| settled.map(|()| done))
     }
 
     /// Steps 1-8 with the restarts of step 7.
@@ -277,6 +325,7 @@ impl Session {
         let mut notices: Vec<PgError> = Vec::new();
         let mut attempt: u32 = 0;
         self.mid_statement_commit = false;
+        self.copied = false;
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
@@ -288,7 +337,8 @@ impl Session {
                 Err(e)
                     if attempt < MAX_CATALOG_ATTEMPTS
                         && is_catalog_retry(&e)
-                        && !self.mid_statement_commit => continue,
+                        && !self.mid_statement_commit
+                        && !self.copied => continue,
                 Err(e) => {
                     if let Some(txn) = self.txn.as_mut() {
                         txn.unpin_snapshot();
@@ -368,6 +418,13 @@ impl Session {
             }
         }
         self.lock_views(&views)?;
+        // Every query of a rewritten statement is locked before the first one runs (PG `AcquireRewriteLocks`),
+        // so that a change committed meanwhile is found while nothing is written yet.
+        if let BoundStatement::Rewritten(rewritten) = &statement {
+            for query in &rewritten.queries {
+                self.lock_prepared(query)?;
+            }
+        }
 
         if let BoundStatement::Drop(drop) = &mut statement {
             if raw.drops_index_concurrently()? {
@@ -505,6 +562,8 @@ impl Session {
             earlier.append(&mut self.pending_notices);
         }
         let mut channel = self.copy_channel.take();
+        // Data the client has sent or been sent cannot be asked for, or sent, a second time.
+        let mut copied = false;
         let for_cursor = self.declaring.is_some();
         let backward = plan.as_ref().is_some_and(|p| p.root.supports_backward_scan());
         let mut source = None;
@@ -516,7 +575,7 @@ impl Session {
             cx.stmt.generic_plan = generic_explain;
             cx.se.notices.borrow_mut().append(&mut earlier);
             let result = match channel.as_deref_mut() {
-                Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, chan),
+                Some(chan) => execute_with_channel(&statement, plan.as_ref(), cx, &mut Watched { chan, used: &mut copied }),
                 None => execute_with_channel(&statement, plan.as_ref(), cx, &mut NoCopyChannel),
             };
             source = cx.stmt.cursor_source.take();
@@ -525,6 +584,7 @@ impl Session {
         });
         // Put the COPY channel back on success and on error alike.
         self.copy_channel = channel;
+        self.copied |= copied;
         notices.append(&mut earlier);
         let (exec_result, side) = executed?;
         notices.extend(side.notices);

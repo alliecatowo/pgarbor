@@ -92,6 +92,8 @@ pub struct LockTable {
     /// Transaction id of each session's current transaction (deadlock report text
     /// `ShareLock on transaction <txn>`; pg_locks virtualtransaction/transactionid).
     pub session_txn: HashMap<SessionId, TxnId>,
+    /// Advisory locks of statements that are run again (`balance`).
+    pub advisory: HashMap<SessionId, crate::locks::balance::Balance>,
 }
 
 // CONTRACT
