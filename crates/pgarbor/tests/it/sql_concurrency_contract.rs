@@ -99,7 +99,7 @@ fn ddl_sees_the_rows_committed_while_it_waited() {
         ("REINDEX TABLE t", "2 2"),
     ] {
         for isolation in ["read committed", "repeatable read"] {
-            let db = Database::in_memory().expect("database");
+            let db = crate::support::autovacuum_off();
             let mut writer = db.session("main", SessionOptions::default()).expect("writer");
             writer.simple_query("CREATE TABLE t(a int PRIMARY KEY, b text); INSERT INTO t VALUES (1, 'x')").expect("setup");
             writer.simple_query("BEGIN; INSERT INTO t VALUES (2, 'y')").expect("insert");
