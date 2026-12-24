@@ -190,10 +190,17 @@ fn run_sources_with(ctx: &mut Ctx, args: &ShellArgs, session: &mut Session, bran
 /// One `-c` action: a backslash command or a query string, sent as one query as psql sends it.
 fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, text: &str) -> Exit {
     ctx.failed = false;
+    // psql keeps the previous query per input source, and each -c is its own source: a bare `\g` sends nothing.
+    settings.previous_query = None;
     if settings.echo_all {
         ctx.out_line(text);
     }
-    let result = if text.trim_start().starts_with('\\') {
+    let (name, _, _) = crate::meta::parse(text.trim_start());
+    let result = if matches!(name.as_str(), "g" | "gx" | "gset" | "gexec") {
+        // A send command with no statement before it sends the empty buffer, which prints nothing (psql -c).
+        let item = ScriptItem { kind: ItemKind::Sent { command: text.to_string() }, text: String::new(), line: 1, index: 1 };
+        shell_send::run_sent(ctx, session, settings, &item, text)
+    } else if text.trim_start().starts_with('\\') {
         shell_meta::run_meta(ctx, session, settings, branch, text).map(drop)
     } else {
         let item = ScriptItem { kind: ItemKind::Statement, text: text.to_string(), line: 1, index: 1 };
@@ -211,6 +218,8 @@ fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut Shell
 
 /// One `-f` action. `-` reads standard input.
 fn run_action_file(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, path: &std::path::Path) -> Exit {
+    // Each file is its own input source, so a bare `\g` in it has no previous query (as psql).
+    settings.previous_query = None;
     let text = if path == std::path::Path::new("-") {
         let mut text = String::new();
         match std::io::stdin().read_to_string(&mut text) {

@@ -181,3 +181,15 @@ fn backticks_in_a_backslash_argument_take_the_command_output() {
     assert_eq!(code, 0);
     assert_eq!(out, "[hi]\n[5] [true] [2]\n[a`b`c]\n");
 }
+
+/// Each `-c` is its own input source: a bare `\g` in a later one has no previous query, so it sends
+/// nothing and prints nothing (oracle: psql 18.6, `-c 'select 7 as seven' -c '\g'`).
+#[test]
+fn a_bare_send_command_in_its_own_command_string_sends_nothing() {
+    let c = Cli::new();
+    c.init();
+    let out = c.run(&["shell", path(&c.db), "-X", "-c", "select 7 as seven", "-c", "\\g"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), " seven \n-------\n     7\n(1 row)\n\n");
+    assert!(out.stderr.is_empty());
+}
