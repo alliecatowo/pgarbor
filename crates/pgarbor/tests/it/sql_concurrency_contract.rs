@@ -151,6 +151,7 @@ fn a_bound_query_survives_ddl_of_another_session() {
     let db = Database::in_memory().expect("database");
     let mut a = db.session("main", SessionOptions::default()).expect("session a");
     let mut b = db.session("main", SessionOptions::default()).expect("session b");
+    let mut watcher = db.session("main", SessionOptions::default()).expect("watcher");
     a.simple_query("CREATE TABLE t(a int, b int); INSERT INTO t VALUES (1, 10), (2, 20); CREATE INDEX ix ON t(b)").expect("setup");
     // As in PostgreSQL, the bound query locks `t` until the Sync, so the DDL of another session waits for it.
     for ddl in ["DROP INDEX ix", "ALTER TABLE t ADD c int DEFAULT 7", "ALTER TABLE t DROP c", "ALTER TABLE t ALTER b TYPE bigint", "VACUUM FULL t"] {
@@ -162,8 +163,7 @@ fn a_bound_query_survives_ddl_of_another_session() {
                 b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
                 b.simple_query(ddl).map(drop).map_err(|e| e.message)
             });
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let waited = !other.is_finished();
+            let waited = crate::support::until_someone_waits(&mut watcher);
             // The Sync releases the portal's locks before anything can fail, so the DDL thread is never left waiting.
             let out = a.execute("", 0);
             let synced = a.sync();
@@ -196,8 +196,7 @@ fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_jo
             b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
             b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message)
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let waited = !merge.is_finished();
+        let waited = crate::support::until_someone_waits(&mut a);
         let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
         let merged = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
@@ -224,8 +223,7 @@ fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joini
                      RETURNING concat_ws(',',merge_action(),t.id,old.ctid IS NULL,new.ctid=t.ctid,t.xmin IS NOT NULL,new.tableoid::regclass)";
             b.simple_query(sql).map(|mut output| output.remove(0).result).map_err(|e| e.message)
         });
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let waited = !merge.is_finished();
+        let waited = crate::support::until_someone_waits(&mut a);
         let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
         let got = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
