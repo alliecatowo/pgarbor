@@ -536,6 +536,18 @@ fn reject_restricted_identity_change(cx: &ExecContext, name: &str) -> Result<()>
     ))
 }
 
+/// PG `CheckRestrictedOperation`: a command that touches session state is refused in a security-restricted
+/// operation (a maintenance command or a materialized view refresh run for another owner).
+pub(crate) fn restricted_operation(cx: &ExecContext, command: &str) -> Result<()> {
+    if cx.stmt.security_restricted {
+        return Err(PgError::new(
+            SqlState::INSUFFICIENT_PRIVILEGE,
+            format!("cannot execute {command} within security-restricted operation"),
+        ));
+    }
+    Ok(())
+}
+
 /// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
 fn reset_role(cx: &mut ExecContext) -> Result<()> {
     reject_restricted_identity_change(cx, "role")?;
@@ -645,17 +657,28 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reset_role(cx)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
+        S::Discard(_) => {
+            restricted_operation(cx, "DISCARD")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
+        S::Listen(_) => {
+            restricted_operation(cx, "LISTEN")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
+        S::Unlisten(_) => {
+            restricted_operation(cx, "UNLISTEN")?;
+            Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag())))
+        }
         S::Reset(_)
         | S::Show(None)
-        | S::Execute(_)
-        | S::Discard(_)
-        | S::Listen(_)
-        | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        | S::Execute(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
         S::Deallocate(name) => {
+            restricted_operation(cx, "DEALLOCATE")?;
             cx.se.services.deallocate_statement(name.as_deref())?;
             Ok(Some(SpiResult { tag: stmt.tag(), ..SpiResult::default() }))
         }
         S::Prepare(p) => {
+            restricted_operation(cx, "PREPARE")?;
             cx.se.services.prepare_statement((**p).clone())?;
             Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))
         }
