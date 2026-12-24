@@ -14,8 +14,8 @@ use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlSta
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 
 // CONTRACT
@@ -185,6 +185,42 @@ pub struct SessionShared {
     pub activity: Mutex<Activity>,
     /// currval/lastval and CACHE>1 ranges (sequence/store.rs).
     pub sequences: Mutex<SessionSequences>,
+    /// What other sessions can wait for (`Txn::wait_for_lockers`, `Txn::wait_for_older_snapshots`).
+    pub running: Mutex<Option<Running>>,
+}
+
+/// The transaction a session is in.
+#[derive(Debug)]
+pub struct Running {
+    pub txn: TxnId,
+    pub snapshot: Option<HeldSnapshot>,
+    /// Suspended queries that still read under a snapshot.
+    pub cursors: Arc<AtomicUsize>,
+}
+
+/// The oldest data snapshot a transaction reads under.
+#[derive(Clone, Copy, Debug)]
+pub struct HeldSnapshot {
+    pub commit_seq: CommitSeq,
+    /// Kept to the end of the transaction, not only by statements (REPEATABLE READ and SERIALIZABLE).
+    pub whole_transaction: bool,
+}
+
+/// Counts a suspended query among [`Running::cursors`] for as long as it lives.
+#[derive(Debug)]
+pub(crate) struct CursorMark(Arc<AtomicUsize>);
+
+impl CursorMark {
+    pub fn new(cursors: &Arc<AtomicUsize>) -> CursorMark {
+        cursors.fetch_add(1, Ordering::SeqCst);
+        CursorMark(Arc::clone(cursors))
+    }
+}
+
+impl Drop for CursorMark {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SessionShared {
@@ -193,7 +229,36 @@ impl SessionShared {
     }
     /// Update activity in place.
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
-        f(&mut self.activity.lock().unwrap_or_else(|e| e.into_inner()))
+        let active = {
+            let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            f(&mut activity);
+            activity.state == BackendState::Active
+        };
+        // A statement's snapshot ends with the statement, unless a cursor still reads under it.
+        if !active && let Some(running) = self.running().as_mut() {
+            let kept = |s: &HeldSnapshot| s.whole_transaction || running.cursors.load(Ordering::SeqCst) > 0;
+            running.snapshot = running.snapshot.filter(kept);
+        }
+    }
+
+    pub(crate) fn running(&self) -> MutexGuard<'_, Option<Running>> {
+        self.running.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The transaction this session is in, until it starts to give its locks back.
+    pub fn running_transaction(&self) -> Option<TxnId> {
+        self.running().as_ref().map(|r| r.txn)
+    }
+
+    /// The transaction this session is in, if it reads under a snapshot taken at `limit` or before.
+    pub fn transaction_reading_as_of(&self, limit: CommitSeq) -> Option<TxnId> {
+        let (txn, snapshot, cursors) = {
+            let running = self.running();
+            let r = running.as_ref()?;
+            (r.txn, r.snapshot?, r.cursors.load(Ordering::SeqCst))
+        };
+        let in_use = snapshot.whole_transaction || cursors > 0 || self.activity().state == BackendState::Active;
+        (in_use && snapshot.commit_seq <= limit).then_some(txn)
     }
     pub fn branch_name(&self) -> String {
         self.branch_name.lock().unwrap_or_else(|e| e.into_inner()).clone()
@@ -300,6 +365,7 @@ impl SessionRegistry {
                 wait: None,
             }),
             sequences: Mutex::new(SessionSequences::default()),
+            running: Mutex::new(None),
         });
         sessions.insert(id, Arc::clone(&shared));
         Ok(shared)

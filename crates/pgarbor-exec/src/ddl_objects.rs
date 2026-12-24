@@ -189,44 +189,24 @@ fn run_schema_elements(cx: &mut ExecContext, name: &str, owner: Oid, elements: &
 }
 
 /// CREATE INDEX reads the table once, so no writer may be active while it does and every committed
-/// row must be visible to it: PG `DefineIndex` takes the same `ShareLock`.
+/// row must be visible to it: PG `DefineIndex` takes the same `ShareLock`. CONCURRENTLY lets them
+/// write (`concurrent_index`), except to a temporary table, which has no other writers.
 pub fn exec_create_index(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
     use pgarbor_core::{locks::LockMode, WaitPolicy};
-    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
+    let temporary = cx.se.env.snapshot().relation(spec.table).is_some_and(|r| r.persistence == Persistence::Temp);
+    let concurrently = spec.concurrently && !temporary;
+    let mode = if concurrently { LockMode::ShareUpdateExclusive } else { LockMode::Share };
+    if !cx.txn.lock_relation(spec.table, mode, WaitPolicy::Block)? {
         return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
     }
-    cx.txn.ensure_rewrite_snapshot()?;
+    if !concurrently {
+        cx.txn.ensure_rewrite_snapshot()?;
+    }
     crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), spec.table, "CREATE INDEX")?;
-    let temporary = cx.se.env.snapshot().relation(spec.table).is_some_and(|r| r.persistence == Persistence::Temp);
-    if spec.concurrently && !temporary {
-        return create_index_concurrently(cx, spec);
+    if concurrently {
+        return crate::concurrent_index::create(cx, spec);
     }
     ddl_command(cx, "CREATE INDEX", |ddl| ddl.create_index(spec))
-}
-
-/// CREATE INDEX CONCURRENTLY commits the index as invalid before building it (PG
-/// `DefineIndex`), so a failed build leaves it behind.
-fn create_index_concurrently(cx: &mut ExecContext, spec: &IndexSpec) -> Result<ExecResult> {
-    use pgarbor_core::{locks::LockMode, WaitPolicy};
-    let (index, outcome) = run_ddl(cx, |ddl| {
-        let index = ddl.create_index(spec)?;
-        if let Some(index) = index {
-            ddl.set_index_valid(index, false)?;
-        }
-        Ok(index)
-    })?;
-    let Some(index) = index else { return Ok(ExecResult::command("CREATE INDEX")) };
-    let (build, now): (Vec<_>, Vec<_>) =
-        outcome.follow_ups.into_iter().partition(|f| matches!(f, pgarbor_catalog::FollowUp::BuildIndex { .. }));
-    run_followups(cx, &now, None, &[])?;
-    crate::utility::procedure_txn_control(cx, true, false)?;
-    if !cx.txn.lock_relation(spec.table, LockMode::Share, WaitPolicy::Block)? {
-        return Err(crate::error::relation_lock_not_available(&spec.table.to_string()));
-    }
-    cx.txn.ensure_rewrite_snapshot()?;
-    run_ddl(cx, |ddl| ddl.set_index_valid(index, true))?;
-    run_followups(cx, &build, None, &[])?;
-    Ok(ExecResult::command("CREATE INDEX"))
 }
 
 pub fn exec_create_sequence(cx: &mut ExecContext, spec: &CreateSequenceSpec) -> Result<ExecResult> {

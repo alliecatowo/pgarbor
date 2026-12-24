@@ -78,6 +78,7 @@ use crate::env::CatalogEnv;
 use crate::errors;
 use crate::index_am;
 use crate::model::*;
+use crate::printer::{PrintStyle, TextOwner};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::{builtin_aggregate, builtin_proc, AggKind, ProcKind};
 use pgarbor_types::context::TypeEnv;
@@ -119,38 +120,6 @@ fn flatten_reloptions(opts: &[String]) -> Result<Option<String>> {
         simple_quote_literal(&mut s, value);
     }
     Ok(Some(s))
-}
-
-/// Pretty mode drops the parentheses around a top-level operator expression. Only the unambiguous
-/// shape is rewritten: one enclosing pair whose interior has no parentheses other than call syntax.
-/// Nested operator trees keep their stored (fully parenthesized) text.
-fn pretty_top_level(sql: &str) -> &str {
-    let Some(inner) = sql.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-        return sql;
-    };
-    let (mut depth, mut quote, mut prev) = (0i32, None, ' ');
-    for c in inner.chars() {
-        match quote {
-            Some(q) if c == q => quote = None,
-            Some(_) => {}
-            None if c == '\'' || c == '"' => quote = Some(c),
-            None if c == '(' => {
-                if !(prev.is_alphanumeric() || prev == '_' || prev == '"') {
-                    return sql;
-                }
-                depth += 1;
-            }
-            None if c == ')' => {
-                depth -= 1;
-                if depth < 0 {
-                    return sql;
-                }
-            }
-            None => {}
-        }
-        prev = c;
-    }
-    inner
 }
 
 /// How an index expression key is printed by `pg_get_indexdef` (ruleutils.c): bare when it looks like a function call, otherwise wrapped in parentheses.
@@ -475,7 +444,7 @@ fn build_indexdef(
                     .as_ref()
                     .ok_or_else(|| PgError::internal("too few entries in indexprs list"))?;
                 if wanted {
-                    buf.push_str(&index_expr_key_text(&e.sql));
+                    buf.push_str(&index_expr_key_text(&env.print_stored(TextOwner::Relation(idx.table), e, PrintStyle::new(pretty))?));
                 }
                 keycoltype = key.type_id.oid;
                 keycolcollation = match key.expr_collation {
@@ -530,13 +499,11 @@ fn build_indexdef(
             buf.push(')');
         }
         if let Some(p) = &idx.predicate {
+            let text = env.print_stored(TextOwner::Relation(idx.table), p, PrintStyle::new(pretty))?;
             if exclusion_ops.is_some() {
-                buf.push_str(" WHERE (");
-                buf.push_str(&p.sql);
-                buf.push(')');
+                buf.push_str(&format!(" WHERE ({text})"));
             } else {
-                buf.push_str(" WHERE ");
-                buf.push_str(if pretty { pretty_top_level(&p.sql) } else { &p.sql });
+                buf.push_str(&format!(" WHERE {text}"));
             }
         }
     }
@@ -627,7 +594,7 @@ pub fn constraintdef(env: &CatalogEnv, constraint: Oid, pretty: bool) -> Result<
                 .as_ref()
                 .ok_or_else(|| errors::cache_lookup_failed("check constraint", c.oid))?;
             buf.push_str("CHECK (");
-            buf.push_str(if pretty { pretty_top_level(&e.sql) } else { &e.sql });
+            buf.push_str(&env.print_stored(c.text_owner(), e, PrintStyle::new(pretty))?);
             buf.push(')');
             if c.no_inherit {
                 buf.push_str(" NO INHERIT");
@@ -724,7 +691,8 @@ pub fn triggerdef(env: &CatalogEnv, trigger: Oid, pretty: bool) -> Result<Option
     }
     buf.push_str(if t.row { "FOR EACH ROW " } else { "FOR EACH STATEMENT " });
     if let Some(w) = &t.when {
-        buf.push_str(&format!("WHEN ({}) ", w.sql));
+        let text = env.print_stored(TextOwner::Trigger(t.relation), w, PrintStyle::new(pretty))?;
+        buf.push_str(&format!("WHEN ({text}) "));
     }
     buf.push_str(&trigger_action_statement(env, t)?);
     Ok(Some(buf))
@@ -746,11 +714,11 @@ pub(crate) fn trigger_action_statement(env: &CatalogEnv, t: &crate::model::objec
 /// `pg_get_viewdef(oid)`.
 // CONTRACT
 #[allow(unused_variables)]
-pub fn viewdef(env: &CatalogEnv, rel: Oid, pretty: bool) -> Result<Option<String>> {
+pub fn viewdef(env: &CatalogEnv, rel: Oid, style: PrintStyle) -> Result<Option<String>> {
     let snap = env.snapshot();
     if let Some(r) = snap.relation(rel) {
         if let Some(v) = &r.view {
-            return Ok(Some(v.query.sql.clone()));
+            return env.print_stored(TextOwner::View(rel), &v.query, style).map(|text| Some(text.into_owned()));
         }
         if let Some(def) = builtin::system_view_def(rel) {
             return Ok(Some(def.to_string()));
@@ -782,20 +750,20 @@ struct ProcView {
     retset: bool,
 }
 
-fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
+/// `defaults`: whether the caller prints them. A default is bound again to be printed, which can fail.
+fn proc_view(env: &CatalogEnv, func: Oid, defaults: bool) -> Result<Option<ProcView>> {
     if let Some(f) = env.snapshot().function(func) {
-        return Some(ProcView {
+        let default = |a: &FuncArg| -> Result<Option<String>> {
+            let shown = a.default.as_ref().filter(|_| defaults).map(|d| env.print_stored(TextOwner::Constant, d, PrintStyle::default()));
+            Ok(shown.transpose()?.map(|text| text.into_owned()))
+        };
+        return Ok(Some(ProcView {
             kind: f.kind,
             args: f
                 .args
                 .iter()
-                .map(|a| ArgView {
-                    name: a.name.clone(),
-                    ty: a.type_oid,
-                    mode: a.mode,
-                    default: a.default.as_ref().map(|d| d.sql.clone()),
-                })
-                .collect(),
+                .map(|a| Ok(ArgView { name: a.name.clone(), ty: a.type_oid, mode: a.mode, default: default(a)? }))
+                .collect::<Result<_>>()?,
             order_by_at: env
                 .snapshot()
                 .aggregate_def(func)
@@ -803,9 +771,9 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
                 .map(|a| usize::try_from(a.num_direct_args).unwrap_or(0)),
             ret: f.ret,
             retset: f.retset,
-        });
+        }));
     }
-    let p = builtin_proc(func)?;
+    let Some(p) = builtin_proc(func) else { return Ok(None) };
     let types = if p.all_arg_types.is_empty() { p.arg_types } else { p.all_arg_types };
     let mut args: Vec<ArgView> = types
         .iter()
@@ -847,7 +815,7 @@ fn proc_view(env: &CatalogEnv, func: Oid) -> Option<ProcView> {
     let order_by_at = builtin_aggregate(func)
         .filter(|a| a.kind != AggKind::Normal)
         .map(|a| usize::try_from(a.num_direct_args()).unwrap_or(0));
-    Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset })
+    Ok(Some(ProcView { kind, args, order_by_at, ret: p.ret, retset: p.retset }))
 }
 
 /// PG `print_function_arguments`; returns the number of arguments printed.
@@ -924,7 +892,7 @@ fn print_function_rettype(env: &CatalogEnv, pv: &ProcView) -> Result<String> {
 /// `pg_get_function_arguments` for a user or builtin function OID.
 // CONTRACT
 pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func, true)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -935,7 +903,7 @@ pub fn function_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>>
 /// `pg_get_function_identity_arguments`.
 // CONTRACT
 pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func, false)? else {
         return Ok(None);
     };
     let mut buf = String::new();
@@ -946,7 +914,7 @@ pub fn function_identity_arguments(env: &CatalogEnv, func: Oid) -> Result<Option
 /// `pg_get_function_result` (None for procedures and unknown OIDs).
 // CONTRACT
 pub fn function_result(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
-    let Some(pv) = proc_view(env, func) else {
+    let Some(pv) = proc_view(env, func, false)? else {
         return Ok(None);
     };
     if pv.kind == FuncKind::Procedure {
@@ -1044,7 +1012,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     if f.kind == FuncKind::Aggregate {
         return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is an aggregate function", f.name)));
     }
-    let pv = proc_view(env, func).ok_or_else(|| errors::cache_lookup_failed("function", func))?;
+    let pv = proc_view(env, func, true)?.ok_or_else(|| errors::cache_lookup_failed("function", func))?;
     let isfunction = f.kind != FuncKind::Procedure;
     let mut buf = String::new();
 
@@ -1131,7 +1099,7 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
 
     match (&f.sql_body, f.language == builtin::LANG_SQL) {
-        (Some(b), true) => buf.push_str(&routine_body_display(&f, &b.sql)?),
+        (Some(b), true) => buf.push_str(&routine_body(env, f, b)?),
         _ => {
             buf.push_str("AS ");
             if f.language == builtin::LANG_C {
@@ -1151,6 +1119,11 @@ pub fn functiondef(env: &CatalogEnv, func: Oid) -> Result<Option<String>> {
     }
     buf.push('\n');
     Ok(Some(buf))
+}
+
+/// The SQL-standard body `body` of `f` as `pg_get_function_sqlbody` prints it.
+pub fn routine_body(env: &CatalogEnv, f: &Function, body: &StoredExpr) -> Result<String> {
+    routine_body_display(f, &env.print_stored(TextOwner::Routine(f), body, PrintStyle::default())?)
 }
 
 /// A stored SQL-standard routine body with parameter names put back: the body keeps parameter `n` as `$n`
@@ -1242,6 +1215,45 @@ pub fn indexdef_for(env: &CatalogEnv, index: &Index) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    /// A printer of a session that cannot bind what is stored.
+    #[derive(Debug)]
+    struct Unbound;
+
+    impl crate::printer::DefinitionPrinter for Unbound {
+        fn print(&self, _: &CatalogEnv, _: TextOwner<'_>, _: &StoredExpr, _: PrintStyle) -> Result<String> {
+            Err(PgError::internal("does not bind"))
+        }
+        fn restyle(&self, _: &CatalogEnv, _: Oid, _: &str, _: PrintStyle) -> Result<String> {
+            Err(PgError::internal("does not bind"))
+        }
+        fn print_rule(&self, _: &CatalogEnv, _: Oid, _: &crate::model::Rule, _: PrintStyle) -> Result<crate::model::Rule> {
+            Err(PgError::internal("does not bind"))
+        }
+    }
+
+    /// PG: f(x integer DEFAULT 1) has identity arguments `x integer` and result `integer`.
+    #[test]
+    fn signatures_without_defaults_do_not_print_them() -> Result<()> {
+        let oid: Oid = 16384;
+        let function: Function = serde_json::from_value(serde_json::json!({
+            "oid": oid, "name": "f", "namespace": 2200, "owner": 10, "kind": FuncKind::Function, "language": 14,
+            "args": [FuncArg { name: "x".into(), type_oid: 23, mode: ArgMode::In,
+                default: Some(StoredExpr { sql: "pg_catalog.abs(1)".into(), ..StoredExpr::default() }) }],
+            "ret": 23, "retset": false, "volatility": crate::model::FuncVolatility::Volatile, "strict": false,
+            "cost": 100.0, "rows": 0.0, "body": "SELECT x",
+        }))
+        .map_err(|e| PgError::internal(e.to_string()))?;
+        let mut data = crate::data::CatalogData::default();
+        data.functions.insert(oid, function.into());
+        let snap = crate::snapshot::CatalogSnapshot::from_parts(Default::default(), data, Default::default());
+        let env = CatalogEnv::new(snap, &Default::default(), 10)?.with_printer(Arc::new(Unbound));
+        assert_eq!(function_identity_arguments(&env, oid)?.as_deref(), Some("x integer"));
+        assert_eq!(function_result(&env, oid)?.as_deref(), Some("integer"));
+        assert!(function_arguments(&env, oid).is_err());
+        Ok(())
+    }
 
     #[test]
     fn index_expr_key_text_wraps_non_function_expressions() {
@@ -1495,17 +1507,5 @@ mod tests {
             support: 0,
             extensions: Vec::new(),
         }
-    }
-}
-
-#[cfg(test)]
-mod pretty_tests {
-    use super::pretty_top_level;
-
-    #[test]
-    fn pretty_mode_strips_only_an_unambiguous_outer_pair() {
-        assert_eq!(pretty_top_level("(a > 0)"), "a > 0");
-        assert_eq!(pretty_top_level("(lower(b) = ')'::text)"), "lower(b) = ')'::text");
-        assert_eq!(pretty_top_level("((a > 0) AND (b > 0))"), "((a > 0) AND (b > 0))");
     }
 }

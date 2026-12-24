@@ -155,3 +155,13 @@ fn shared_keys_lock_across_databases() {
         Ok(LockOutcome::Unchanged)
     ));
 }
+
+#[test]
+fn a_guarded_write_of_a_shared_key_reaches_the_shared_tree() {
+    let engine = engine();
+    let (main, other) = (session(&engine, POSTGRES_DATABASE_OID), session(&engine, OTHER));
+    let mut txn = begin(&engine, &other);
+    txn.write_if_unchanged(ROLE, Some(b"r"), &[ROLE]).unwrap();
+    txn.commit().unwrap();
+    assert_eq!(begin(&engine, &main).kv("SELECT").get(ROLE).unwrap(), Some(b"r".to_vec()));
+}

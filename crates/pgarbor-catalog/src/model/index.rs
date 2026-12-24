@@ -150,9 +150,12 @@ pub struct Index {
     pub immediate: bool,
     #[serde(default)]
     pub clustered: bool,
-    /// `indisvalid` / `indisready` / `indislive` (always true in v1: no concurrent builds).
+    /// `indisvalid`: queries may use it.
     #[serde(default = "default_true")]
     pub valid: bool,
+    /// What writers do with it while it is not valid.
+    #[serde(default, skip_serializing_if = "IndexState::is_unready")]
+    pub state: IndexState,
     #[serde(default)]
     pub replident: bool,
     /// Partial index predicate (`WHERE ...` text as `pg_get_expr(indpred)` prints it, e.g. `(a > 0)`).
@@ -175,6 +178,26 @@ pub struct Index {
     pub citext_by_ctype: bool,
 }
 
+/// The stages of an index that queries cannot use: a concurrent build or removal is at work on it, or
+/// stopped there. It means nothing for a valid index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexState {
+    /// Writers leave it alone.
+    #[default]
+    Unready,
+    /// Writers keep it up to date (`indisready`).
+    Ready,
+    /// It waits for its removal (not `indislive`).
+    Dead,
+}
+
+impl IndexState {
+    fn is_unready(&self) -> bool {
+        *self == IndexState::Unready
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -192,6 +215,14 @@ impl Index {
     /// `pg_class.relam`.
     pub fn am_oid(&self) -> Oid {
         if self.user_am != 0 { self.user_am } else { self.method.am_oid() }
+    }
+    /// `indisready`: writers keep it up to date.
+    pub fn is_ready(&self) -> bool {
+        self.valid || self.state == IndexState::Ready
+    }
+    /// `indislive`.
+    pub fn is_live(&self) -> bool {
+        self.valid || self.state != IndexState::Dead
     }
     /// Key columns (excluding INCLUDE columns).
     pub fn key_columns(&self) -> &[IndexKey] {

@@ -73,10 +73,15 @@ pub(crate) fn decode(value: &[u8]) -> Result<Entry> {
     Ok(Entry { rowid: rowid_of_entry_value(rowid)?, keys: tuple::decode_row(keys)? })
 }
 
-fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
+/// Key and value of the entry of row `rowid`, whose key values are `keys`.
+pub(super) fn entry(ex: &Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum]) -> Result<(Vec<u8>, Vec<u8>)> {
     index_key::check_row_size(ex, idx, keys, row)?;
     let value = [&entry_value(rowid)[..], &tuple::encode_row(keys)?].concat();
-    let key = entry_key(idx, rowid);
+    Ok((entry_key(idx, rowid), value))
+}
+
+fn store(ex: &mut Executor, idx: &IndexDesc, rowid: u64, row: &[Datum], keys: &[Datum], fresh: bool) -> Result<()> {
+    let (key, value) = entry(ex, idx, rowid, row, keys)?;
     if fresh {
         ex.txn().put_fresh(&key, &value)
     } else {
@@ -383,9 +388,28 @@ pub(crate) enum Look {
     Wait(Vec<u8>),
 }
 
+/// Whether an entry that [`look`] found equal counts for the probe.
+pub(crate) enum Count {
+    Yes,
+    No,
+    /// Only the unfinished transaction that writes this key decides: wait for it, then look again.
+    Undecided(Vec<u8>),
+}
+
 /// Lock the unique index and look for the entry of a row other than `own` with the key of `row`. The
 /// lock is still held on return; give it up before waiting for [`Look::Wait`].
 pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[Datum]) -> Result<Look> {
+    look_that(ex, idx, own, row, &mut |_, _, _, _| Ok(Count::Yes))
+}
+
+/// [`look`] among the entries `counts` accepts.
+fn look_that(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    row: &[Datum],
+    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+) -> Result<Look> {
     let Some(keys) = keys_of(ex, idx, row)?.filter(|k| can_conflict(idx, k)) else { return Ok(Look::Clear) };
     let prefix = index_prefix(idx.oid);
     ex.txn().lock_and_read_latest(&prefix, LockMode::ForUpdate, WaitPolicy::Block)?;
@@ -415,7 +439,11 @@ pub(crate) fn look(ex: &mut Executor, idx: &IndexDesc, own: Option<u64>, row: &[
             // The writer may have committed between the scan and the look at its lock.
             let range = Bound::Included(key.as_slice());
             if ex.txn().latest_scan_vec(range, range, 1)?.first().is_some_and(|(_, now)| now == value) {
-                return Ok(Look::Conflict(entry, keys));
+                match counts(ex, key, value, entry.rowid)? {
+                    Count::Yes => return Ok(Look::Conflict(entry, keys)),
+                    Count::No => continue,
+                    Count::Undecided(writer) => return Ok(Look::Wait(writer)),
+                }
             }
             // It did: scan again.
             last = None;
@@ -435,18 +463,22 @@ pub(crate) fn find_equal(
     own: Option<u64>,
     row: &[Datum],
 ) -> Result<Option<(Entry, Vec<Datum>)>> {
+    find_equal_that(ex, idx, own, row, &mut |_, _, _, _| Ok(Count::Yes))
+}
+
+/// [`find_equal`] among the entries `counts` accepts, given key, value and row of each. Waits for the
+/// unfinished writers that decide.
+pub(crate) fn find_equal_that(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    row: &[Datum],
+    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+) -> Result<Option<(Entry, Vec<Datum>)>> {
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
-        let found = look(ex, idx, own, row)?;
-        if let Look::Clear = found {
-            // Before the lock goes: the next check must see these keys.
-            if let Some(rowid) = own {
-                publish(ex, idx, rowid)?;
-            }
-        }
-        ex.txn().release_key(&index_prefix(idx.oid))?;
-        match found {
+        match find_equal_once(ex, idx, own, row, counts)? {
             Look::Clear => return Ok(None),
             Look::Conflict(entry, keys) => return Ok(Some((entry, keys))),
             Look::Wait(writer) => {
@@ -454,6 +486,26 @@ pub(crate) fn find_equal(
             }
         }
     }
+}
+
+/// One look of [`find_equal_that`], which does not wait: [`Look::Wait`] is returned with the index lock
+/// given up, so that the caller may wait after it has let go of what it holds.
+pub(crate) fn find_equal_once(
+    ex: &mut Executor,
+    idx: &IndexDesc,
+    own: Option<u64>,
+    row: &[Datum],
+    counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
+) -> Result<Look> {
+    let found = look_that(ex, idx, own, row, counts)?;
+    if let Look::Clear = found {
+        // Before the lock goes: the next check must see these keys.
+        if let Some(rowid) = own {
+            publish(ex, idx, rowid)?;
+        }
+    }
+    ex.txn().release_key(&index_prefix(idx.oid))?;
+    Ok(found)
 }
 
 /// Let other transactions' checks see the entry of row `rowid`, whose keys have just passed this one's.

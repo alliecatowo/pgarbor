@@ -33,7 +33,7 @@ use pgarbor_common::{BranchId, CommitSeq, PageId, PgError, Result, RowHeader, Sq
 use pgarbor_storage::btree::node::{decode_node, InternalNode, LeafNode, LeafValue, LeafValueRef, Node};
 use pgarbor_storage::btree::read::materialize;
 use pgarbor_storage::gc::trace::trace;
-use pgarbor_storage::{NamedRoot, PageSource, Snapshot};
+use pgarbor_storage::{NamedRoot, PageSource, Snapshot, TreeSnapshot};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -312,11 +312,20 @@ enum Peek<'c> {
 struct Cursor<'a> {
     snap: &'a Snapshot,
     stack: Vec<Frame>,
+    /// Only keys from here on are visited (empty = all).
+    lower: Vec<u8>,
+    /// Only keys below this are visited.
+    upper: Option<Vec<u8>>,
 }
 
 impl<'a> Cursor<'a> {
     fn new(snap: &'a Snapshot, root: PageId) -> Result<Cursor<'a>> {
-        let mut c = Cursor { snap, stack: Vec::new() };
+        Cursor::within(snap, root, Vec::new(), None)
+    }
+
+    /// A cursor over the keys in `[lower, upper)`. Subtrees outside are not read.
+    fn within(snap: &'a Snapshot, root: PageId, lower: Vec<u8>, upper: Option<Vec<u8>>) -> Result<Cursor<'a>> {
+        let mut c = Cursor { snap, stack: Vec::new(), lower, upper };
         if !root.is_none() {
             c.push_node(root, Vec::new())?;
         }
@@ -335,13 +344,25 @@ impl<'a> Cursor<'a> {
         Ok(())
     }
 
-    /// Pop exhausted frames so the top (if any) has a pending item.
+    /// Pop exhausted frames so the top (if any) has a pending item, and pass what is below `lower`.
     fn settle(&mut self) {
+        let lower = self.lower.as_slice();
         loop {
-            let done = match self.stack.last() {
+            let done = match self.stack.last_mut() {
                 None => break,
-                Some(Frame::Internal { node, next, .. }) => *next >= node.num_children(),
-                Some(Frame::Leaf { node, next }) => *next >= node.entries.len(),
+                Some(Frame::Internal { node, next, .. }) => {
+                    // A child ends where the next one starts.
+                    while node.entries.get(*next).is_some_and(|e| e.key.as_slice() <= lower) {
+                        *next += 1;
+                    }
+                    *next >= node.num_children()
+                }
+                Some(Frame::Leaf { node, next }) => {
+                    while node.entries.get(*next).is_some_and(|e| e.key.as_slice() < lower) {
+                        *next += 1;
+                    }
+                    *next >= node.entries.len()
+                }
             };
             if done {
                 self.stack.pop();
@@ -353,6 +374,19 @@ impl<'a> Cursor<'a> {
 
     /// Requires a settled cursor.
     fn peek(&self) -> Peek<'_> {
+        let next = self.pending();
+        let from = match &next {
+            Peek::End => return next,
+            Peek::Subtree { lb, .. } => *lb,
+            Peek::Entry { key, .. } => *key,
+        };
+        if self.upper.as_deref().is_some_and(|upper| from >= upper) {
+            return Peek::End;
+        }
+        next
+    }
+
+    fn pending(&self) -> Peek<'_> {
         match self.stack.last() {
             None => Peek::End,
             Some(Frame::Internal { node, lb, next }) => Peek::Subtree {
@@ -524,8 +558,6 @@ fn walk_diff(
     if a == b {
         return Ok((Vec::new(), false));
     }
-    let mut ca = Cursor::new(snap, a)?;
-    let mut cb = Cursor::new(snap, b)?;
     let mut acc = Acc {
         spaces: BTreeMap::new(),
         total: 0,
@@ -534,13 +566,63 @@ fn walk_diff(
         truncated: false,
         visit,
     };
+    walk(
+        Cursor::new(snap, a)?,
+        Cursor::new(snap, b)?,
+        true,
+        &|key, a, b| same_content(snap, key, a, b),
+        &mut |key, change| acc.record(key, change),
+    )?;
+    Ok((acc.spaces.into_values().collect(), acc.truncated))
+}
+
+/// The keys in `[lower, upper)` stored with other bytes, or only once, in two snapshots of one tree, in
+/// key order. Rows count as changed when only their version header differs. The cost follows the number
+/// of changes, except across a compaction, which gives every page a new place.
+pub fn changed_keys(a: &TreeSnapshot, b: &TreeSnapshot, lower: &[u8], upper: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+    let (sa, sb) = (a.snapshot(), b.snapshot());
+    let shared_pages = std::sync::Arc::ptr_eq(sa.pager(), sb.pager());
+    let mut out = Vec::new();
+    if shared_pages && a.root() == b.root() {
+        return Ok(out);
+    }
+    let cursor = |snap, root| Cursor::within(snap, root, lower.to_vec(), upper.map(<[u8]>::to_vec));
+    walk(
+        cursor(sa, a.root())?,
+        cursor(sb, b.root())?,
+        shared_pages,
+        &|_, x, y| {
+            if shared_pages {
+                return values_equal(sb, x, y);
+            }
+            Ok(x.value_len() == y.value_len() && materialize(sa, value_ref(x))? == materialize(sb, value_ref(y))?)
+        },
+        &mut |key, _| {
+            if !pgarbor_common::rowver::is_version_key(key) {
+                out.push(key.to_vec());
+            }
+            true
+        },
+    )?;
+    Ok(out)
+}
+
+/// Merge two cursors in key order and hand every difference to `emit`, until it returns false.
+/// `shared_pages`: a page id means the same page in both trees, so that common subtrees are skipped unread.
+fn walk(
+    mut ca: Cursor<'_>,
+    mut cb: Cursor<'_>,
+    shared_pages: bool,
+    same: &dyn Fn(&[u8], &LeafValue, &LeafValue) -> Result<bool>,
+    emit: &mut dyn FnMut(&[u8], Change) -> bool,
+) -> Result<()> {
     loop {
         ca.settle();
         cb.settle();
         let act = match (ca.peek(), cb.peek()) {
             (Peek::End, Peek::End) => Act::Done,
             (Peek::Subtree { id: ia, lb: la, level: lva }, Peek::Subtree { id: ib, lb: lbb, level: lvb }) => {
-                if ia == ib {
+                if shared_pages && ia == ib {
                     Act::SkipBoth
                 } else {
                     match la.cmp(lbb) {
@@ -576,7 +658,7 @@ fn walk_diff(
                 Ordering::Less => Act::EmitA,
                 Ordering::Greater => Act::EmitB,
                 Ordering::Equal => {
-                    if same_content(snap, ka, va, vb)? {
+                    if same(ka, va, vb)? {
                         Act::Same
                     } else {
                         Act::Differ
@@ -598,7 +680,7 @@ fn walk_diff(
             }
             Act::EmitA => {
                 let go = match ca.peek() {
-                    Peek::Entry { key, .. } => acc.record(key, Change::OnlyA),
+                    Peek::Entry { key, .. } => emit(key, Change::OnlyA),
                     _ => true,
                 };
                 if !go {
@@ -608,7 +690,7 @@ fn walk_diff(
             }
             Act::EmitB => {
                 let go = match cb.peek() {
-                    Peek::Entry { key, .. } => acc.record(key, Change::OnlyB),
+                    Peek::Entry { key, .. } => emit(key, Change::OnlyB),
                     _ => true,
                 };
                 if !go {
@@ -622,7 +704,7 @@ fn walk_diff(
             }
             Act::Differ => {
                 let go = match ca.peek() {
-                    Peek::Entry { key, .. } => acc.record(key, Change::Changed),
+                    Peek::Entry { key, .. } => emit(key, Change::Changed),
                     _ => true,
                 };
                 if !go {
@@ -633,7 +715,7 @@ fn walk_diff(
             }
         }
     }
-    Ok((acc.spaces.into_values().collect(), acc.truncated))
+    Ok(())
 }
 
 #[cfg(test)]
@@ -832,6 +914,39 @@ mod tests {
         let (s, _) = diff_trees(&snap, base, f, &CompareOptions::default()).unwrap();
         assert_eq!(as_counts(&s), naive(&snap, base, f));
         assert_eq!(s[0].changed, 2);
+    }
+
+    #[test]
+    fn changed_keys_are_those_of_the_range() {
+        let c = container();
+        let keys = base_keys();
+        let old = build(&c, &keys);
+        let before = c.snapshot().tree(old).unwrap();
+        let mut w = c.begin_write().unwrap();
+        let new = {
+            let mut root = old;
+            for n in [3u32, 40, 9000] {
+                root = w.put(root, &key(16384, n), &val(n, 9)).unwrap().root;
+                root = w.put(root, &key(16385, n), &val(n, 9)).unwrap().root;
+            }
+            w.delete(root, &key(16384, 41)).unwrap().root
+        };
+        w.commit().unwrap();
+        let after = c.snapshot().tree(new).unwrap();
+        let (lower, upper) = (16384u32.to_be_bytes(), 16385u32.to_be_bytes());
+        let mut expected: Vec<Vec<u8>> = Vec::new();
+        let read = |t: &TreeSnapshot, k: &[u8]| pgarbor_common::KvRead::get(t, k).unwrap();
+        let mut candidates: Vec<Vec<u8>> = keys.iter().map(|(k, _)| k.clone()).chain([3, 40, 9000].map(|n| key(16384, n))).collect();
+        candidates.sort();
+        candidates.dedup();
+        for k in candidates {
+            if k.starts_with(&lower) && read(&before, &k) != read(&after, &k) {
+                expected.push(k);
+            }
+        }
+        assert!(!expected.is_empty());
+        assert_eq!(changed_keys(&before, &after, &lower, Some(&upper)).unwrap(), expected);
+        assert!(changed_keys(&after, &after, &lower, Some(&upper)).unwrap().is_empty());
     }
 
     #[test]

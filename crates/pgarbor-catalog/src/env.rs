@@ -46,6 +46,10 @@ pub struct CatalogEnv {
     pub(crate) reads_role_oids: bool,
     /// The `reg*` values whose names have been looked up for output, when a caller asks.
     pub(crate) reg_seen: Option<RegSeen>,
+    /// Prints stored definitions for this session (`printer`).
+    pub(crate) printer: Option<Arc<dyn crate::printer::DefinitionPrinter>>,
+    /// A catalog scan is listing definitions ([`CatalogEnv::for_listing`]).
+    pub(crate) listing: bool,
 }
 
 /// What decides how names in SQL text bind: two environments with the same context give the same
@@ -147,6 +151,8 @@ impl CatalogEnv {
             reg_as_oid: false,
             reads_role_oids: false,
             reg_seen: None,
+            printer: None,
+            listing: false,
             collations: Default::default(),
         }
     }
@@ -168,6 +174,19 @@ impl CatalogEnv {
     /// `$user` and schema USAGE depend on the user.
     pub fn with_current_user(&self, user: Oid, path: &SearchPath) -> Result<CatalogEnv> {
         Ok(CatalogEnv { current_user: user, ..self.clone() }.with_setting(path))
+    }
+
+    /// This environment for a catalog scan, which lists the definitions of many objects. One that no longer
+    /// binds must not hide the others: it is listed as it was written, and using or printing that object
+    /// alone reports why.
+    pub fn for_listing(&self) -> CatalogEnv {
+        CatalogEnv { listing: true, ..self.clone() }
+    }
+
+    /// Same env acting as the bootstrap superuser, with the search path left as it is: for reading what the
+    /// catalog stores, which takes no privilege on the objects it names.
+    pub fn with_full_privileges(&self) -> CatalogEnv {
+        CatalogEnv { current_user: crate::builtin::BOOTSTRAP_SUPERUSER, setting: None, ..self.clone() }
     }
 
     /// Same env for the session whose temporary namespace is `temp` (the namespace need not exist

@@ -492,8 +492,17 @@ fn expandable_relation(b: &Binder, rt_index: u32) -> Result<Option<pgarbor_commo
     if scope.kind == ScopeKind::TableExpr || b.keep_virtual_columns {
         return Ok(None);
     }
-    Ok(match entry_at(scope, rt_index).map(|e| &e.kind) {
-        Some(RangeKind::Relation { oid, .. }) => Some(*oid),
+    let Some(entry) = entry_at(scope, rt_index) else { return Ok(None) };
+    Ok(match &entry.kind {
+        RangeKind::Relation { oid, .. } => Some(*oid),
+        // The sub-select in the place of a table with row security has the table's columns.
+        RangeKind::Subquery { query } if entry.access.rls_wrapper => match &query.body {
+            crate::ir::QueryBody::Select(sel) => sel.range_table.first().and_then(|table| match &table.kind {
+                RangeKind::Relation { oid, .. } => Some(*oid),
+                _ => None,
+            }),
+            _ => None,
+        },
         _ => None,
     })
 }
@@ -669,8 +678,10 @@ fn item_column(b: &Binder, scope: &QueryScope, level: usize, item: &NsItem, name
         // `excluded` is a proposed row and not a stored one: it has none (PG gives it a composite type).
         // A view has no system columns: `old` of its rules, or the view as the target of a statement.
         let is_relation = entry_at(scope, rt).is_some_and(|e| {
-            matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
-                if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
+            // A table with row security is one too, whatever stands in for it.
+            e.access.rls_wrapper
+                || matches!(e.kind, RangeKind::Relation { pseudo, rel_kind, .. }
+                    if pseudo != Some(PseudoRelation::Excluded) && rel_kind != RelKind::View)
         });
         if is_relation {
             let ty = system_type(attnum);
@@ -785,6 +796,12 @@ pub(super) const INHERITED_USING: &str = "inherited USING";
 
 /// Type of a whole-row reference: the relation's rowtype, or `record` for other range kinds.
 fn whole_row_type(b: &Binder, scope: &QueryScope, entry: &RangeEntry, pos: Option<u32>) -> Result<TypeId> {
+    // A view that was expanded still has rows of its own type.
+    if let Some(view) = entry.access.view.and_then(|oid| b.env.snapshot().relation(oid)) {
+        if view.rowtype != 0 && entry.columns.len() == view.columns.len() {
+            return Ok(TypeId::of(view.rowtype));
+        }
+    }
     match &entry.kind {
         // The synthetic relation of a table expression scope (CHECK / DEFAULT / generation
         // expressions, `stored::table_expr_scope`) has no rowtype in the catalog.

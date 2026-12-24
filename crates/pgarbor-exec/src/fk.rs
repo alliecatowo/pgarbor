@@ -1125,6 +1125,7 @@ mod tests {
             label: format!("c{attnum}"),
         };
         let idx = IndexDesc {
+            valid: true,
             stale: false,
             exclusion: Vec::new(),
             oid: 4000,

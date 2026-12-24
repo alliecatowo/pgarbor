@@ -422,8 +422,8 @@ pub struct IndexKeySpec {
     /// Plain column key (name) or None for an expression key.
     pub column: Option<String>,
     pub expr: Option<StoredExpr>,
-    /// For expression keys: Some(function name) when the expression is a top-level function call
-    /// (drives the index attribute name `lower`), else None (`expr`, `expr1`, ...).
+    /// For expression keys: the name the expression suggests (PG `FigureIndexColname`: a function, a cast
+    /// column, a field), which the index attribute takes; else None (`expr`, `expr1`, ...).
     pub expr_func_name: Option<String>,
     /// Type of an expression key (typmod -1); ignored for column keys.
     pub expr_type: Option<TypeId>,

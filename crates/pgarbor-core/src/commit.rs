@@ -35,7 +35,7 @@ use crate::txn::{DatabaseOp, DatabaseSource, Txn};
 use crate::types::CommitOutcome;
 use pgarbor_branches::record::BranchState;
 use pgarbor_branches::{directory, ops, OpCtx};
-use pgarbor_common::{CommitSeq, Oid, RelId, Result, SpaceId};
+use pgarbor_common::{CommitSeq, KvRead, Oid, RelId, Result, SpaceId};
 use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
@@ -124,7 +124,7 @@ impl Txn {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
         // 3. Nothing to write: no storage access at all. A queued database operation is a write.
-        if self.overlay.is_empty() && self.database_ops.is_empty() {
+        if self.overlay.is_empty() && self.database_ops.is_empty() && self.guarded.is_empty() {
             crate::ssi::finish_txn(&self, true);
             let r = self.release_all();
             self.clear_activity();
@@ -220,14 +220,29 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     };
     let old_root = root_of(db)?;
     // Shared rows go to their own tree; both roots move in this one storage transaction.
-    let (local, shared) = if db == SHARED_DATABASE_OID {
-        (txn.overlay.to_batch()?, None)
-    } else {
-        let (shared, local): (BTreeMap<_, _>, BTreeMap<_, _>) =
-            txn.overlay.as_map().clone().into_iter().partition(|(k, _)| is_shared_key(k));
-        let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
-        (WriteBatch::from_map(local), shared)
-    };
+    // A session of the shared database keeps every key in that one tree.
+    let (shared, mut local): (BTreeMap<_, _>, BTreeMap<_, _>) =
+        txn.overlay.as_map().clone().into_iter().partition(|(k, _)| db != SHARED_DATABASE_OID && is_shared_key(k));
+    let mut shared = shared;
+    for write in &txn.guarded {
+        // As for the other writes: each key is read and written in the tree that has it.
+        let in_shared = |key: &[u8]| db != SHARED_DATABASE_OID && is_shared_key(key);
+        let mut holds = true;
+        if let Some(snapshot) = txn.snapshot.as_ref() {
+            for key in &write.unchanged {
+                let root = if in_shared(key) { root_of(SHARED_DATABASE_OID)? } else { old_root };
+                holds = holds && w.tree(root).get(key)? == snapshot.base_get(key)?;
+            }
+        } else {
+            holds = false;
+        }
+        if holds {
+            let tree = if in_shared(&write.key) { &mut shared } else { &mut local };
+            tree.insert(write.key.clone(), write.value.clone());
+        }
+    }
+    let shared = (!shared.is_empty()).then(|| WriteBatch::from_map(shared));
+    let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
     let new_root = w.apply(old_root, &local)?;
     let mut changed = Vec::with_capacity(2);

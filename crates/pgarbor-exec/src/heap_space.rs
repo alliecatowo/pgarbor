@@ -279,7 +279,7 @@ pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datu
 
 /// Whether an index of the table has an entry for each row version.
 fn has_entries(td: &TableDesc) -> bool {
-    td.indexes.iter().any(|i| i.method != IndexMethod::Brin)
+    td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin)
 }
 
 /// What an UPDATE makes of a row.
@@ -297,7 +297,7 @@ impl Update {
     pub(crate) fn of(ex: &Executor, td: &TableDesc, old: &[Datum], new: &[Datum]) -> Result<Update> {
         // PG `HeapDetermineColumnsInfo`: a heap-only update leaves the columns of every index alone.
         let changed: Vec<bool> = old.iter().zip(new).map(|(a, b)| a != b).collect();
-        let entry = td.indexes.iter().any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
+        let entry = td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin && index_changed(i, &changed));
         let (size, _) = stored_row(&ex.cx.se.env, &stored_columns(td), new)?;
         Ok(Update { entry, size, changed })
     }

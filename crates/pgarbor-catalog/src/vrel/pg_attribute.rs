@@ -43,6 +43,8 @@
 //! `oid` = `ColumnDefault::oid`, `adrelid`, `adnum` (attnum), `adbin` = the expression text
 //! (`StoredExpr::sql`; PG stores a node tree: `pg_get_expr(adbin, adrelid)` returns text unchanged,
 //! see `sysfuncs::info`). Fast path: eq on `adrelid` (col 1).
+use crate::env::CatalogEnv;
+use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
@@ -86,12 +88,12 @@ impl VirtualRelation for PgAttrdef {
         match req.oid_eq_on(1) {
             Some(adrelid) => {
                 if let Some(rel) = snap.relation(adrelid) {
-                    push_attrdef_rows(schema, rel, &mut out)?;
+                    push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
                 }
             }
             None => {
                 for rel in snap.user_relations() {
-                    push_attrdef_rows(schema, rel, &mut out)?;
+                    push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
                 }
             }
         }
@@ -475,14 +477,14 @@ fn push_system_index_rows(ctx: &ScanContext, schema: &'static SystemRel, sr: &Sy
 }
 
 /// One `pg_attrdef` row per column with a default or generation expression (attnum order).
-fn push_attrdef_rows(schema: &'static SystemRel, rel: &Relation, out: &mut Vec<Row>) -> Result<()> {
+fn push_attrdef_rows(env: &CatalogEnv, schema: &'static SystemRel, rel: &Relation, out: &mut Vec<Row>) -> Result<()> {
     for col in &rel.columns {
         if let Some(def) = &col.default {
             let mut b = RowBuilder::new(schema);
             b.set("oid", d::oid(def.oid))
                 .set("adrelid", d::oid(rel.oid))
                 .set("adnum", d::int2(col.attnum))
-                .set("adbin", d::text(&def.expr.sql));
+                .set("adbin", d::text(&env.list_stored(TextOwner::Relation(rel.oid), &def.expr)));
             out.push(b.finish()?);
         }
     }

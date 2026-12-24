@@ -74,6 +74,7 @@
 //!   filtered by `pg_has_role(member, 'USAGE')`). PG does not recurse; this filter already covers inherited roles.
 //!   Builtin predefined-role memberships from `builtin::AUTH_MEMBERS` are included.
 //! - `views.view_definition` is `deparse::viewdef`, shown only when `pg_has_role(relowner, 'USAGE')` holds, as in PG.
+use crate::printer::{PrintStyle, TextOwner};
 use crate::session::SessionInfo;
 use super::is_columns::describe_type_for_info_schema;
 use super::rowbuild::{d, RowBuilder};
@@ -390,7 +391,7 @@ impl<'a> Session<'a> {
                 continue;
             }
             let definition = if self.has_role_usage(rel.owner)? {
-                deparse::viewdef(self.env, rel.oid, false)?
+                deparse::viewdef(&self.env.for_listing(), rel.oid, PrintStyle::default())?
             } else {
                 None
             };
@@ -457,7 +458,7 @@ impl<'a> Session<'a> {
             previous = Some(group);
             let statement = deparse::trigger_action_statement(self.env, t)?;
             let condition = match &t.when {
-                Some(w) if self.has_role_usage(rel.owner)? => Some(w.sql.as_str()),
+                Some(w) if self.has_role_usage(rel.owner)? => Some(self.env.list_stored(TextOwner::Trigger(rel.oid), w)),
                 _ => None,
             };
             let mut b = RowBuilder::new(s);
@@ -469,7 +470,7 @@ impl<'a> Session<'a> {
                 .set("event_object_schema", d::text(group.0))
                 .set("event_object_table", d::text(&rel.name))
                 .set("action_order", d::int4(order))
-                .set("action_condition", d::opt_text(condition))
+                .set("action_condition", d::opt_text(condition.as_deref()))
                 .set("action_statement", d::text(&statement))
                 .set("action_orientation", d::text(if t.row { "ROW" } else { "STATEMENT" }))
                 .set("action_timing", d::text(t.timing.sql()))

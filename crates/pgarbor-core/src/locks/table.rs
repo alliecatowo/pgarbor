@@ -117,4 +117,6 @@ pub struct LockTagInfo {
     pub classid: Option<u32>,
     pub objid: Option<u32>,
     pub objsubid: Option<i32>,
+    /// The transaction a `virtualxid` tag names.
+    pub transaction: Option<(SessionId, TxnId)>,
 }
