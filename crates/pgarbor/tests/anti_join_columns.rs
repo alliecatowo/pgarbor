@@ -24,6 +24,8 @@ fn a_left_join_antijoin_reads_the_columns_of_the_missing_side() {
     assert_eq!(seen(s, &format!("SELECT x.id, y.c IS NULL {from} ORDER BY 1")), "1|t; 3|t");
     assert_eq!(seen(s, &format!("SELECT coalesce(y.c, 'none'), count(*) {from} GROUP BY 1 ORDER BY 1")), "none|2");
     assert_eq!(seen(s, &format!("SELECT count(y.b), count(*) {from}")), "0|2");
+    assert_eq!(seen(s, "SELECT * FROM x LEFT JOIN y ON x.id = y.id WHERE y.id IS NULL ORDER BY 1"), "3|NULL|NULL|NULL|NULL");
+    assert_eq!(seen(s, "SELECT x.id, y.c FROM x LEFT JOIN y ON y.b = x.a WHERE y.b IS NULL ORDER BY 1"), "1|NULL; 3|NULL");
 }
 
 #[test]
