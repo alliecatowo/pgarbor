@@ -6,6 +6,7 @@ use pgarbor_sql::ir::{
     BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
+use pgarbor_types::cast::CastStep;
 use pgarbor_types::text::encoding::{TextCodec, UTF8};
 use pgarbor_types::json::parse::{self, JsonValue};
 use pgarbor_types::json::Jsonb;
@@ -381,26 +382,54 @@ fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr,
         };
         return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
-    let value = eval(ex, d, row);
-    // With ERROR ON ERROR nothing here is a soft error. Otherwise PG `transformJsonBehavior` coerces a boolean
-    // default at run time (`json_populate_type`) unless the type is integer, and a domain is checked at run
-    // time too (a null it refuses as well); their errors name the clause. Any other cast is planned, and its
-    // error is raised as it is.
+    // With ERROR ON ERROR nothing here is a soft error.
     if matches!(e.on_error, Some(JsonBehavior::Error)) {
-        return value;
+        return eval(ex, d, row);
     }
-    value.map_err(|err| {
-        let runtime = match &d.kind {
-            ExprKind::CoerceToDomain(_) => true,
-            ExprKind::Cast(c) => {
-                let env: &dyn TypeEnv = &ex.cx.se.env;
-                err.sqlstate == SqlState::CHECK_VIOLATION
-                    || (c.arg.ty.oid == oids::BOOL && pgarbor_types::registry::base_type(env, d.ty.oid) != oids::INT4)
-            }
-            _ => false,
-        };
-        if runtime { coercion_error(err, empty, "DEFAULT") } else { err }
+    eval_soft_default(ex, d, row).map_err(|(err, soft)| if soft { coercion_error(err, empty, "DEFAULT") } else { err })
+}
+
+/// Evaluate a DEFAULT behavior value the way PG does with an error-save context: the input function of
+/// a conversion and a domain's checks, at any level of the coercions on top of the value, report their
+/// errors softly; a function that raises does not. The flag of an error says which of the two it is.
+fn eval_soft_default(ex: &mut Executor, d: &BoundExpr, row: &[Datum]) -> std::result::Result<Datum, (PgError, bool)> {
+    let arg = match &d.kind {
+        ExprKind::Cast(c) => &c.arg,
+        ExprKind::CoerceToDomain(c) => &c.arg,
+        _ => return eval(ex, d, row).map_err(|err| (err, false)),
+    };
+    let value = eval_soft_default(ex, arg, row)?;
+    let mut node = d.clone();
+    let soft = match &mut node.kind {
+        ExprKind::CoerceToDomain(c) => {
+            c.arg.kind = ExprKind::Const(value);
+            true
+        }
+        ExprKind::Cast(c) => {
+            // PG converts a constant through an immutable input function while planning: a hard error.
+            let folded = matches!(c.arg.kind, ExprKind::Const(_)) && immutable_input(&ex.cx.se.env, d.ty.oid);
+            c.arg.kind = ExprKind::Const(value);
+            let via_io = c.plan.steps.iter().any(|step| matches!(step, CastStep::ViaIo { .. }));
+            // PG coerces a boolean default at run time (`json_populate_type`) unless the type is integer.
+            let boolean = c.arg.ty.oid == oids::BOOL
+                && pgarbor_types::registry::base_type(&ex.cx.se.env, d.ty.oid) != oids::INT4;
+            boolean || (via_io && !folded)
+        }
+        _ => false,
+    };
+    eval(ex, &node, row).map_err(|err| {
+        let soft = soft || (matches!(d.kind, ExprKind::Cast(_)) && err.sqlstate == SqlState::CHECK_VIOLATION);
+        (err, soft)
     })
+}
+
+/// Whether the input function of `ty` is immutable, among the types a JSON value is commonly read as.
+fn immutable_input(env: &dyn TypeEnv, ty: u32) -> bool {
+    matches!(
+        pgarbor_types::registry::base_type(env, ty),
+        oids::BOOL | oids::INT2 | oids::INT4 | oids::INT8 | oids::FLOAT4 | oids::FLOAT8 | oids::NUMERIC
+            | oids::TEXT | oids::VARCHAR | oids::JSON | oids::JSONB | oids::UUID | oids::BYTEA
+    )
 }
 
 /// A bound expression that is the NULL constant (possibly under a cast).
