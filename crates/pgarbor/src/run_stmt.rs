@@ -213,6 +213,15 @@ impl Session {
         }
     }
 
+    /// PG `PreventCommandIfReadOnly` runs before parse analysis, so REFRESH MATERIALIZED VIEW is refused in a
+    /// read-only transaction before its relation is looked up.
+    pub(crate) fn check_refresh_read_only(&self, raw: &RawStatement) -> Result<()> {
+        if matches!(raw.as_extra(), Some(ExtraStatement::RefreshMaterializedView { .. })) {
+            self.txn.as_ref().map_or(Ok(()), |t| t.check_writable("REFRESH MATERIALIZED VIEW"))?;
+        }
+        Ok(())
+    }
+
     /// Only the analysis of `raw`, for its errors.
     pub(crate) fn analyze_statement(&mut self, raw: &RawStatement, params: &ParamValues) -> Result<()> {
         if statement_needs_snapshot(raw) {
@@ -336,6 +345,7 @@ impl Session {
         self.mid_statement_commit = false;
         self.rows_left = false;
         self.copied = false;
+        self.forget_kept_members();
         let queued = self.pending_notices.len();
         let result = loop {
             attempt += 1;
@@ -395,6 +405,7 @@ impl Session {
                 self.prevent_in_transaction_block("DROP INDEX CONCURRENTLY")?;
             }
             self.check_lock_table_block(raw)?;
+            self.check_refresh_read_only(raw)?;
             let needs_snapshot = match raw.as_extra() {
                 // Changing constraint modes reads only the catalog, unless postponed checks are waiting.
                 Some(ExtraStatement::SetConstraints { .. }) => self.deferred.has_pending(),

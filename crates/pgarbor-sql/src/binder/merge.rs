@@ -355,8 +355,12 @@ fn bind_action(b: &mut Binder, action: &MergeAction, target: &TargetTable, targe
                 return Err(diag::syntax_error_near(",", comma));
             }
             // Each INSERT action has its own OVERRIDING clause (gram.y `merge_insert`).
-            let overriding = b.merge_overriding.get(b.merge_insert_seq).copied().flatten();
+            let (overriding, default_values) = b.merge_overriding.get(b.merge_insert_seq).copied().unwrap_or((None, false));
             b.merge_insert_seq += 1;
+            // `INSERT DEFAULT VALUES` names no column and gives no value: every column takes its default.
+            if default_values {
+                return Ok(MergeActionKind::Insert { columns: Vec::new(), values: Vec::new(), overriding: None });
+            }
             let explicit = !ins.columns.is_empty();
             let entries: Vec<InsertCol> = if explicit {
                 insert::resolve_column_list(b, &ins.columns, target)?

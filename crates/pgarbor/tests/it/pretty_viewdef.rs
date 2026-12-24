@@ -53,7 +53,7 @@ fn only_parentheses_that_change_the_meaning_stay() {
         ("(label || 'a')::varchar", "(label || 'a'::text)::character varying"),
         ("v || 'z'", "v::text || 'z'::text"),
         ("NOT EXISTS (SELECT 1)", "NOT (EXISTS ( SELECT 1))"),
-        ("n + 1 IN (SELECT 1)", "(n + 1 IN ( SELECT 1))"),
+        ("n + 1 IN (SELECT 1)", "((n + 1) IN ( SELECT 1))"),
     ] {
         assert_eq!(pretty(&mut s, expr), want, "{expr}");
     }

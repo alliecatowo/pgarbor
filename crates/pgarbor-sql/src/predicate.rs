@@ -67,8 +67,14 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
                 ExprKind::ScalarArrayOp(s) => {
                     s.op.strict && strip_relabel(&s.left) == x && (s.use_or || not_an_empty_array(&s.right))
                 }
+                // PG `clause_is_strict_for`: a NULL condition passes no row, so it proves this.
+                ExprKind::Const(Datum::Null) => true,
                 _ => false,
             }
+        }
+        _ if any_of(qual, weak).is_some() => {
+            let (Some((x, values)), Some((y, cop, c))) = (any_of(qual, weak), int_comparison(clause)) else { return false };
+            x == y && values.iter().all(|&v| constant_holds(v, cop, c))
         }
         _ => match (int_comparison(qual), int_comparison(clause)) {
             (Some((x, qop, q)), Some((y, cop, c))) if x == y => match (qop, cop) {
@@ -87,6 +93,56 @@ fn atom_implies(qual: &BoundExpr, clause: &BoundExpr, weak: bool) -> bool {
             _ => false,
         },
     }
+}
+
+/// Whether `value operator c` holds.
+fn constant_holds(value: i64, operator: &str, c: i64) -> bool {
+    match operator {
+        "=" => value == c,
+        "<>" => value != c,
+        "<" => value < c,
+        "<=" => value <= c,
+        ">" => value > c,
+        ">=" => value >= c,
+        _ => false,
+    }
+}
+
+/// `(x, values)` for `x IN (integer constants)`, as `x = ANY` of an array of them. A NULL element makes no row
+/// pass, so a strong proof leaves it out; it leaves the condition NULL, which a weak proof would have to cover.
+fn any_of(e: &BoundExpr, weak: bool) -> Option<(&BoundExpr, Vec<i64>)> {
+    let ExprKind::ScalarArrayOp(s) = &e.kind else { return None };
+    let builtin = catalog_data::builtin_operator(s.op.op)?;
+    let integer = |oid| matches!(oid, oids::INT2 | oids::INT4 | oids::INT8);
+    if !s.use_or || builtin.proc != s.op.proc || builtin.name != "=" || builtin.left != s.left.ty.oid {
+        return None;
+    }
+    if !integer(builtin.left) || !integer(builtin.right) {
+        return None;
+    }
+    let elements: Vec<&Datum> = match &strip_relabel(&s.right).kind {
+        ExprKind::Array(a) => a
+            .elements
+            .iter()
+            .map(|e| match &e.kind {
+                ExprKind::Const(value) => Some(value),
+                _ => None,
+            })
+            .collect::<Option<_>>()?,
+        ExprKind::Const(Datum::Array(a)) => a.items.iter().collect(),
+        _ => return None,
+    };
+    let mut values = Vec::with_capacity(elements.len());
+    for element in elements {
+        match element {
+            Datum::Int2(v) => values.push(i64::from(*v)),
+            Datum::Int4(v) => values.push(i64::from(*v)),
+            Datum::Int8(v) => values.push(*v),
+            Datum::Null if !weak => {}
+            _ => return None,
+        }
+    }
+    Some((strip_relabel(&s.left), values))
 }
 
 /// Whether an array operand is known not to be an empty array: it has elements, or it is NULL.

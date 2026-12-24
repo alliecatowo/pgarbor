@@ -118,7 +118,10 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     let result = match &q.body {
         QueryBody::Select(sel) => build_select_block(st, sel, q),
         QueryBody::Values(bv) => build_values_block(st, bv, q),
-        QueryBody::SetOp(body) => build_setop_block(st, body, q),
+        QueryBody::SetOp(body) => {
+            st.scratch.insert(crate::explain::SET_OPERATION, 1);
+            build_setop_block(st, body, q)
+        }
     };
     if has_with {
         let binds = cte::unregister_ctes(st);
@@ -632,7 +635,7 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 // A partitioned table stores nothing itself, so without a partition nothing is scanned.
                 let partitioned = rel.kind == RelKind::PartitionedTable;
-                if !only && (partitioned || !env.snapshot().inheritance_children(*oid).is_empty()) {
+                if !only && (partitioned || env.inheritance_members(*oid).len() > 1) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);
@@ -1122,7 +1125,7 @@ pub(crate) fn append_columns(input: LogicalPlan, added: Vec<BoundExpr>) -> Logic
         return input;
     }
     let added = exprs.iter().skip(input.vars.len());
-    let has_srf = added.clone().any(BoundExpr::contains_srf);
+    let has_srf = added.clone().any(|e| crate::srf_cost::makes_set(e, &input.vars));
     let mut out = input.out.clone();
     out.extend(added.map(|e| OutCol { name: "?column?".into(), ty: e.ty }));
     let (rels, level, n_visible) = (input.rels.clone(), input.level, exprs.len());
@@ -1164,12 +1167,14 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
     let n_visible = sel.visible_targets().count();
     let rels = input.rels.clone();
     let level = st.current_level();
+    // Sets that are grouping or window values are columns of the input by now.
+    let has_srf = sel.has_target_srfs && exprs.iter().any(|e| crate::srf_cost::makes_set(e, &input.vars));
     Ok(LogicalPlan {
         node: LogicalNode::Project(Box::new(LogicalProject {
             input,
             exprs: exprs.clone(),
             n_visible,
-            has_srf: sel.has_target_srfs,
+            has_srf,
         })),
         vars: exprs,
         out,
@@ -1619,6 +1624,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         let plan = build_query(&mut st, &q)?;

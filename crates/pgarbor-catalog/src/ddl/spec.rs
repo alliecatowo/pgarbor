@@ -394,6 +394,8 @@ pub struct LikeObject {
 /// What one LIKE clause brought into the statement.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LikeClauseParts {
+    /// The source relation; the executor locks it.
+    pub source: Oid,
     /// The number of columns up to and including those of the clause.
     pub columns_end: usize,
     /// Its share of `like_objects`.

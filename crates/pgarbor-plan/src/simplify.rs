@@ -45,7 +45,11 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
-use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, Volatility};
+use pgarbor_catalog::model::Function;
+use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, procs_with_prosrc, Volatility};
+
+/// `pg_language.oid` of `internal`.
+const INTERNAL_LANGUAGE: Oid = 12;
 use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
@@ -202,6 +206,12 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                 return Ok(BoundExpr::constant(d, ty));
             }
             if never_called(&e) {
+                // The plan holds no call, and still depends on the function: CREATE OR REPLACE can end its strictness.
+                match &e.kind {
+                    ExprKind::FuncCall(f) => ctx.functions.note_folded(f.func),
+                    ExprKind::Op(o) => ctx.functions.note_folded(o.op.proc),
+                    _ => {}
+                }
                 return Ok(BoundExpr::constant(Datum::Null, ty));
             }
             if let ExprKind::FuncCall(call) = &e.kind {
@@ -649,6 +659,9 @@ fn scalar_handle(ctx: &PlanContext, proc: Oid) -> Option<FuncHandle> {
     if ctx.env.snapshot().builtin_routine_acl(proc).is_some() {
         return None;
     }
+    if let Some(function) = ctx.env.snapshot().function(proc) {
+        return range_constructor(function);
+    }
     match func::implementation(proc) {
         Ok(h) => {
             let is_scalar = matches!(h.imp, FuncImpl::Scalar(_));
@@ -660,6 +673,19 @@ fn scalar_handle(ctx: &PlanContext, proc: Oid) -> Option<FuncHandle> {
         }
         Err(_) => None,
     }
+}
+
+/// The constructor `CREATE TYPE ... AS RANGE` made: a `LANGUAGE internal` function that PG folds like any other
+/// immutable one. With privileges of its own it is left to the executor, which checks them.
+fn range_constructor(f: &Function) -> Option<FuncHandle> {
+    if f.language != INTERNAL_LANGUAGE || f.acl.is_some() || !f.config.is_empty() || f.security_definer {
+        return None;
+    }
+    if !f.body.starts_with("range_constructor") {
+        return None;
+    }
+    let proc = procs_with_prosrc(&f.body).find(|p| p.nargs as usize == f.args.len())?;
+    func::implementation_for(proc).ok()
 }
 
 /// Run `f` with a function context for constant evaluation: catalog types from the planner's

@@ -59,7 +59,13 @@ pub struct KeptStatement {
 }
 
 /// The bound statements of one function by their place in its body and text.
-pub type KeptStatements = RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>;
+#[derive(Default)]
+pub struct KeptStatements {
+    bound: RefCell<HashMap<usize, HashMap<String, Rc<KeptStatement>>>>,
+    /// Parsed under `standard_conforming_strings = off`, by body, place and text: PG's scanner warns when
+    /// it first reads an expression, not at each execution.
+    parsed: RefCell<HashMap<(u64, usize, String), Rc<Vec<RawStatement>>>>,
+}
 
 /// Session (backend pid), function, trigger (else 0) and input types.
 type KeptKey = (i32, Oid, Oid, Vec<TypeId>, Oid);
@@ -379,11 +385,11 @@ impl Interp {
         let keep = self.transition_tables.is_empty();
         let kept = self.statements(cx);
         if first.is_some() {
-            if let Some(m) = kept.borrow_mut().get_mut(&site) {
+            if let Some(m) = kept.bound.borrow_mut().get_mut(&site) {
                 m.remove(text);
             }
         }
-        let earlier = keep.then(|| kept.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
+        let earlier = keep.then(|| kept.bound.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
             if cx.se.env.binds_like(&k.context) && k.transform == transform && k.params == ptypes {
                 let hook = self.make_hook();
@@ -415,7 +421,7 @@ impl Interp {
                 lookups: hook.lookups.take(),
                 bound: Rc::clone(&bound),
             });
-            kept.borrow_mut().entry(site).or_default().insert(text.to_string(), statement);
+            kept.bound.borrow_mut().entry(site).or_default().insert(text.to_string(), statement);
         }
         spi::lock_views(cx, &bound)?;
         Ok((bound, hook))
@@ -453,6 +459,25 @@ impl Interp {
             Some(analyzed) => (analyzed, None),
             None => (spi::transform_null_equals(cx), Some((key, search_path))),
         })
+    }
+
+    /// The parse of one statement of the body.
+    fn parsed(&self, cx: &ExecContext, text: &str, site: usize) -> Result<Rc<Vec<RawStatement>>> {
+        if spi::lexing(cx).standard_conforming_strings {
+            return parse_cached(cx, text);
+        }
+        let mut body = DefaultHasher::new();
+        if self.fn_oid != 0 {
+            crate::plfunc::lookup(cx, self.fn_oid)?.body.hash(&mut body);
+        }
+        let key = (body.finish(), site, text.to_string());
+        let kept = self.statements(cx);
+        if let Some(parsed) = kept.parsed.borrow().get(&key) {
+            return Ok(Rc::clone(parsed));
+        }
+        let parsed = parse_cached(cx, text)?;
+        kept.parsed.borrow_mut().insert(key, Rc::clone(&parsed));
+        Ok(parsed)
     }
 
     /// The kept statements of this function; those of a DO block last as long as its run.
@@ -506,7 +531,7 @@ impl Interp {
         decorate: &dyn Fn(PgError, bool) -> PgError,
         check: &dyn Fn(&BoundStatement) -> Result<()>,
     ) -> Result<(SpiResult, bool)> {
-        let raws = parse_cached(cx, text).map_err(|e| decorate(e, true))?;
+        let raws = self.parsed(cx, text, site).map_err(|e| decorate(e, true))?;
         if raws.len() != 1 {
             let e = PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement");
             return Err(decorate(e, true));
@@ -591,7 +616,7 @@ impl Interp {
             }
             Ok(())
         })?;
-        rebase_expr_notices(cx, mark, &text, &e.text);
+        rebase_expr_notices(cx, mark, &text, &e.text, 0);
         if !simple {
             annotate_notices(cx, mark, &label);
         }
@@ -645,9 +670,7 @@ impl Interp {
             }
             Ok(())
         });
-        if assign.is_none() {
-            rebase_expr_notices(cx, mark, &text, &e.text);
-        }
+        rebase_expr_notices(cx, mark, &text, &query_text, prefix_chars);
         let (r, simple) = match res {
             Ok(x) => x,
             Err(e) => return Err(e),
@@ -881,15 +904,16 @@ fn not_read_only(command: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
 }
 
-/// Notices raised while lexing `SELECT <expr>` (the `escape_string_warning` ones) name the expression, as
-/// PG lexes the bare expression: its position and query text are the expression's.
-fn rebase_expr_notices(cx: &ExecContext, from: usize, text: &str, expr: &str) {
-    const PREFIX_CHARS: u32 = "SELECT ".len() as u32;
+/// Notices raised while lexing `SELECT <expr>` (the `escape_string_warning` ones) name `shown`, as PG
+/// lexes the bare expression or assignment: its position is in that text, where the expression begins
+/// after `before` characters.
+fn rebase_expr_notices(cx: &ExecContext, from: usize, text: &str, shown: &str, before: i64) {
+    const SELECT_CHARS: i64 = "SELECT ".len() as i64;
     let mut n = cx.se.notices.borrow_mut();
     for item in n.iter_mut().skip(from) {
         if item.internal_query.as_deref() == Some(text) {
-            item.internal_query = Some(expr.to_string());
-            item.internal_position = item.internal_position.map(|p| p.saturating_sub(PREFIX_CHARS).max(1));
+            item.internal_query = Some(shown.to_string());
+            item.internal_position = item.internal_position.map(|p| (i64::from(p) - SELECT_CHARS + before).max(1) as u32);
         }
     }
 }

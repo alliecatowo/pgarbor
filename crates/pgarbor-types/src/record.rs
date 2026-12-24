@@ -189,7 +189,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
 
 /// The type a datum prints as inside an anonymous record (`None` when the variant alone does not
 /// determine one).
-fn natural_type(d: &Datum) -> Option<TypeId> {
+pub(crate) fn natural_type(d: &Datum) -> Option<TypeId> {
     Some(match d {
         Datum::Bool(_) => TypeId::BOOL,
         Datum::Int2(_) => TypeId::INT2,

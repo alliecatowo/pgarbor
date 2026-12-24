@@ -141,7 +141,9 @@ pub fn part_info(cx: &ExecContext, oid: Oid) -> Result<Rc<PartInfo>> {
     Ok(info)
 }
 
-/// Key items of partitioned table `keyrel` computed over rows of `row_rel` (cached).
+/// Key items of partitioned table `keyrel` computed over rows of `row_rel` (cached). A `Slot` is a
+/// position in `row_rel`'s layout. An `Expr` reads a row of `keyrel` itself: it is bound to that table,
+/// whose name and row type a whole-row reference takes (PG `FormPartitionKeyDatum`).
 fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyItem>>> {
     if let Some(hit) = cx.stmt.partitions.borrow().keys.get(&(keyrel, row_rel)) {
         return Ok(Rc::clone(hit));
@@ -163,7 +165,7 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
             });
         } else {
             let e = exprs.next().ok_or_else(|| PgError::internal("partition key expression missing"))?;
-            let bound = columns_to_input_refs(bind_stored_text(&cx.se, e, row_rel)?)?;
+            let bound = columns_to_input_refs(bind_stored_text(&cx.se, e, keyrel)?)?;
             items.push(KeyItem::Expr(bound));
         }
     }
@@ -176,11 +178,21 @@ fn key_items(cx: &ExecContext, keyrel: Oid, row_rel: Oid) -> Result<Rc<Vec<KeyIt
 pub fn key_values(ex: &mut Executor, keyrel: Oid, row_rel: Oid, row: &[Datum]) -> Result<Vec<Datum>> {
     let items = key_items(&*ex.cx, keyrel, row_rel)?;
     let mut out = Vec::with_capacity(items.len());
+    // The row in `keyrel`'s layout, for the expressions, when it is a row of one of its partitions.
+    let mut key_row: Option<Vec<Datum>> = None;
     for it in items.iter() {
         out.push(match it {
             KeyItem::Slot(s) => row.get(*s).cloned().unwrap_or(Datum::Null),
             KeyItem::Missing => Datum::Null,
-            KeyItem::Expr(e) => eval::eval(ex, e, row)?,
+            KeyItem::Expr(e) if row_rel == keyrel => eval::eval(ex, e, row)?,
+            KeyItem::Expr(e) => {
+                if key_row.is_none() {
+                    let from = table_desc(&*ex.cx, row_rel)?;
+                    let to = table_desc(&*ex.cx, keyrel)?;
+                    key_row = Some(convert_row(&from, &to, row));
+                }
+                eval::eval(ex, e, key_row.as_deref().unwrap_or(row))?
+            }
         });
     }
     Ok(out)

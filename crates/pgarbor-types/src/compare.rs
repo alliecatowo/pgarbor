@@ -154,6 +154,29 @@ fn kind_of(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
     })
 }
 
+/// Two values of a polymorphic `anyarray` are compared only when their element types agree (PG `array_cmp`
+/// and `array_eq`: 42804 `cannot compare arrays of different element types`).
+fn check_anyarray_pair(ty: TypeId, a: &Datum, b: &Datum) -> Result<()> {
+    if let (ty_oid, Datum::Array(x), Datum::Array(y)) = (ty.oid, a, b) {
+        if ty_oid == oids::ANYARRAY && x.elem != y.elem {
+            return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot compare arrays of different element types"));
+        }
+    }
+    Ok(())
+}
+
+/// Kind of a non-NULL value of declared type `ty`. A polymorphic `anyarray` (a column of
+/// `pg_stats.histogram_bounds`, say) has no element type of its own: the value's array carries it.
+fn kind_for_value(env: &dyn TypeEnv, ty: TypeId, value: &Datum) -> Result<Kind> {
+    if ty.oid == oids::ANYARRAY {
+        if let Datum::Array(a) = value {
+            let elem = if a.elem == 0 { Kind::Text } else { classify(env, a.elem)? };
+            return Ok(Kind::Array(Box::new(elem)));
+        }
+    }
+    kind_of(env, ty)
+}
+
 /// Kind of one field of an anonymous record. An `unknown` field stays [`Kind::Unknown`] so that
 /// comparing it fails the way PG's `record_cmp` does, rather than comparing it as text.
 fn field_kind(env: &dyn TypeEnv, ty: TypeId) -> Result<Kind> {
@@ -571,7 +594,8 @@ pub fn cmp_datums(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result
         (false, true) => return Ok(Ordering::Less),
         (false, false) => {}
     }
-    let kind = kind_of(env, ty)?;
+    check_anyarray_pair(ty, a, b)?;
+    let kind = kind_for_value(env, ty, a)?;
     cmp_kind(env, &kind, a, b, false)
 }
 
@@ -596,7 +620,8 @@ pub fn sql_eq(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Result<Opt
     if a.is_null() || b.is_null() {
         return Ok(None);
     }
-    let kind = kind_of(env, ty)?;
+    check_anyarray_pair(ty, a, b)?;
+    let kind = kind_for_value(env, ty, a)?;
     Ok(Some(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal))
 }
 
@@ -608,7 +633,8 @@ pub fn not_distinct(env: &dyn TypeEnv, ty: TypeId, a: &Datum, b: &Datum) -> Resu
         (true, false) | (false, true) => return Ok(false),
         (false, false) => {}
     }
-    let kind = kind_of(env, ty)?;
+    check_anyarray_pair(ty, a, b)?;
+    let kind = kind_for_value(env, ty, a)?;
     Ok(cmp_kind(env, &kind, a, b, true)? == Ordering::Equal)
 }
 
@@ -837,7 +863,7 @@ pub fn hash_datum(env: &dyn TypeEnv, ty: TypeId, d: &Datum, state: &mut dyn Hash
         state.write_u8(0);
         return Ok(());
     }
-    let kind = kind_of(env, ty)?;
+    let kind = kind_for_value(env, ty, d)?;
     state.write_u8(1);
     hash_kind(env, &kind, d, state)
 }

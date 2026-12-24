@@ -342,16 +342,21 @@ impl<'a> CatalogTxn<'a> {
     /// built for the present columns (18.7 `check_composite_type_dependency`).
     fn row_type_refusal(&mut self, composite: &Relation) -> Result<Option<PgError>> {
         let (name, is_type) = (&composite.name, composite.kind == RelKind::CompositeType);
+        // 18.7 `find_composite_type_dependencies` names the kind of a foreign table.
+        let table = match composite.kind {
+            RelKind::ForeignTable => "foreign table",
+            _ => "table",
+        };
         if let Some(column) = self.row_type_use(composite)? {
             return Ok(Some(match is_type {
                 true => errors::cannot_alter_type_column_uses_it(name, &column),
-                false => errors::cannot_alter_table_column_uses_row_type(name, &column),
+                false => errors::cannot_alter_table_column_uses_row_type(table, name, &column),
             }));
         }
         let Some(object) = self.row_type_expression_use(composite)? else { return Ok(None) };
         let message = match is_type {
             true => format!("cannot alter type \"{name}\" because {object} uses it"),
-            false => format!("cannot alter table \"{name}\" because {object} uses its row type"),
+            false => format!("cannot alter {table} \"{name}\" because {object} uses its row type"),
         };
         Ok(Some(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)))
     }
@@ -360,6 +365,10 @@ impl<'a> CatalogTxn<'a> {
     /// `composite`. Column types are [`Self::row_type_use`]'s business; signatures of functions, operators and
     /// casts stay good, since they hold no values.
     fn row_type_expression_use(&mut self, composite: &Relation) -> Result<Option<String>> {
+        // PG `check_composite_type_dependency`: a partition key of the table's own row is a dependency of the table.
+        if keys_by_own_row(composite) {
+            return Ok(Some(format!("table {}", composite.name)));
+        }
         let containing = self.types_containing(composite)?;
         let env = self.env()?;
         let snapshot = env.snapshot();
@@ -616,6 +625,7 @@ impl<'a> CatalogTxn<'a> {
             r.columns.push(col);
             Ok(())
         })?;
+        self.reshape_row_bounds(table, crate::partition::RowChange::Added)?;
         let idx = (attnum - 1) as usize;
         if !column.fdw_options.is_empty() {
             self.set_added_column_options(table, attnum, &column.fdw_options)?;
@@ -1300,6 +1310,12 @@ impl<'a> CatalogTxn<'a> {
         }
         Ok(())
     }
+}
+
+/// Whether `rel` keys itself by its own row (`PARTITION BY LIST ((rel))`): its partition bounds are row literals
+/// of its rowtype.
+fn keys_by_own_row(rel: &Relation) -> bool {
+    rel.rowtype != 0 && rel.partition_key.as_ref().is_some_and(|k| k.expr_types.iter().any(|t| t.oid == rel.rowtype))
 }
 
 /// Whether a column is a partition key column of `rel`, directly or inside a key expression.

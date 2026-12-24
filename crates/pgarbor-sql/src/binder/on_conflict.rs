@@ -32,7 +32,9 @@
 //! * Runtime errors the executor raises (documented here for the bind side): 21000 `ON CONFLICT DO
 //!   UPDATE command cannot affect row a second time` HINT `Ensure that no rows proposed for insertion
 //!   within the same command have duplicate constrained values.`
+use crate::ir::BoolOp;
 use crate::predicate::implied_by;
+use pgarbor_types::Datum;
 use pgarbor_catalog::Index;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -225,7 +227,7 @@ pub(super) fn match_arbiters(
         }
         if let (Some(stored), Some(want)) = (&idx.predicate, &predicate) {
             // A partial index arbitrates when the written predicate implies the index predicate.
-            let want = form_free(want)?;
+            let want = settled(form_free(want)?);
             let have = form_free(&bind_stored_expr(b, stored, target.oid, ExprCtx::index_expr())?)?;
             if !implied_by(std::slice::from_ref(&want), &have) {
                 continue;
@@ -354,6 +356,40 @@ fn form_free(e: &BoundExpr) -> Result<BoundExpr> {
         }
         Ok(x)
     })
+}
+
+/// The inference predicate with its constant arms settled, as PG's planner simplifies it before the proof
+/// (`eval_const_expressions`, then `canonicalize_qual`): an OR drops the arms that are never true, an AND with such an
+/// arm is false, and arms that are all NULL leave NULL.
+fn settled(mut e: BoundExpr) -> BoundExpr {
+    let ExprKind::Bool(b) = &mut e.kind else { return e };
+    if !matches!(b.op, BoolOp::And | BoolOp::Or) {
+        return e;
+    }
+    let and = b.op == BoolOp::And;
+    let null = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Null));
+    let fals = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Bool(false)));
+    let always = |a: &BoundExpr| matches!(a.as_const(), Some(Datum::Bool(true)));
+    b.args = std::mem::take(&mut b.args).into_iter().map(settled).collect();
+    if and && b.args.iter().any(fals) {
+        return BoundExpr::constant(Datum::Bool(false), e.ty);
+    }
+    b.args.retain(|a| if and { !always(a) } else { !fals(a) });
+    if !b.args.is_empty() && b.args.iter().all(null) {
+        return BoundExpr::constant(Datum::Null, e.ty);
+    }
+    if and && b.args.iter().any(null) {
+        return BoundExpr::constant(Datum::Bool(false), e.ty);
+    }
+    b.args.retain(|a| !null(a));
+    match b.args.pop() {
+        None => BoundExpr::constant(Datum::Bool(and), e.ty),
+        Some(only) if b.args.is_empty() => only,
+        Some(last) => {
+            b.args.push(last);
+            e
+        }
+    }
 }
 
 /// PG `infer_collation_opclass_match`: an element written with a collation or operator class needs a key

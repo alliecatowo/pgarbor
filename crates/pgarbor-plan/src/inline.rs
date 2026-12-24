@@ -56,6 +56,13 @@ pub struct FunctionInlining<'a> {
 }
 
 impl<'a> FunctionInlining<'a> {
+    /// The plan depends on `function`, whose call was folded away. PG notes none for a call in an inlined body.
+    pub(crate) fn note_folded(&self, function: Oid) {
+        if self.active.borrow().is_empty() {
+            self.used.borrow_mut().push(function);
+        }
+    }
+
     pub fn new(settings: impl Fn() -> Result<BodySettings> + 'a) -> FunctionInlining<'a> {
         FunctionInlining { settings: Some(Box::new(settings)), ..FunctionInlining::default() }
     }

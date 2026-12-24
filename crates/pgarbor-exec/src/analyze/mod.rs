@@ -15,7 +15,10 @@ use rand::{Rng, SeedableRng};
 use pgarbor_catalog::model::stats::*;
 use pgarbor_catalog::model::{acl_mode, GeneratedKind, IndexMethod, RelKind, Relation};
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::persist::keys::object_key;
 use pgarbor_catalog::builtin::is_shared_relation;
+use pgarbor_catalog::vrel;
 use pgarbor_catalog::snapshot::ClassRef;
 use pgarbor_catalog::CatalogSnapshot;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
@@ -289,6 +292,13 @@ fn read_rows(
 fn own_rows(ex: &mut Executor, td: &TableDesc, want: usize, used: Option<&mut UsedSlots>) -> Result<Rows> {
     let mut sampler = Sampler::new(want, u64::from(td.oid));
     let space = read_rows(ex, td, &mut sampler, None, used)?;
+    // A system catalog keeps no heap: its rows are the ones its virtual relation produces (PG reads them
+    // from the catalog's heap, so ANALYZE samples them the same way).
+    if vrel::lookup(td.oid).is_some() {
+        for (slot, row) in crate::relsize::produced_rows(ex, td.oid)?.into_iter().enumerate() {
+            sampler.push(slot as u64, row, None);
+        }
+    }
     let (rows, total) = sampler.finish();
     Ok(Rows { rows, total, pages: space.pages, dead_rows: space.dead_rows(), space: Some(space) })
 }
@@ -826,7 +836,12 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
             stats.analyzed(oid, live, dead, elapsed);
         }
     }
-    // Last, so that the lock of the schema is held only until the commit. PostgreSQL never waits here; when
+    // PG `vac_update_relstats` updates the table's `pg_class` row in place, so it waits for a
+    // transaction that is changing that row, a GRANT for one.
+    if (v.analyze || v.process_main) && !cx.txn.wait_for_inplace_update(&object_key(ObjKind::Relation, oid))? {
+        return Ok(());
+    }
+    // Last, so that the lock of the schema is held only until the commit. It is not waited for; when
     // the lock is taken, the flags stay for the next run.
     if (v.analyze || v.process_main)
         && cx.se.env.snapshot().has_stale_class_flags(oid)

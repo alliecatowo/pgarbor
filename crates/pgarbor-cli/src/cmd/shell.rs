@@ -205,10 +205,10 @@ fn run_action_command(ctx: &mut Ctx, session: &mut Session, settings: &mut Shell
         ctx.out_line(text);
     }
     let (name, _, _) = crate::meta::parse(text.trim_start());
-    let result = if matches!(name.as_str(), "g" | "gx" | "gset" | "gexec") {
+    let result = if matches!(name.as_str(), "g" | "gx" | "gset" | "gexec" | "watch") {
         // A send command with no statement before it sends the empty buffer, which prints nothing (psql -c).
         let item = ScriptItem { kind: ItemKind::Sent { command: text.to_string() }, text: String::new(), line: 1, index: 1 };
-        shell_send::run_sent(ctx, session, settings, &item, text)
+        shell_send::run_sent(ctx, session, settings, branch, &item, text)
     } else if text.trim_start().starts_with('\\') {
         shell_meta::run_meta(ctx, session, settings, branch, text).map(drop)
     } else {
@@ -383,7 +383,7 @@ fn run_input(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings,
                 }
                 ItemKind::Sent { .. } if settings.skipping() => {}
                 ItemKind::Sent { ref command } => {
-                    if let Err(e) = shell_send::run_sent(ctx, session, settings, &item, command) { e.render(ctx); ctx.failed = true; }
+                    if let Err(e) = shell_send::run_sent(ctx, session, settings, branch, &item, command) { e.render(ctx); ctx.failed = true; }
                 }
                 ItemKind::Meta => match shell_meta::run_meta(ctx, session, settings, branch, &item.text) {
                     Ok(MetaOutcome::Continue) => (),
@@ -727,7 +727,7 @@ pub(crate) fn process_items(ctx: &mut Ctx, session: &mut Session, settings: &mut
                 run_statement(ctx, session, settings, &item, &query)?;
             }
             ItemKind::Sent { .. } if settings.skipping() => {}
-            ItemKind::Sent { ref command } => shell_send::run_sent(ctx, session, settings, &item, command)?,
+            ItemKind::Sent { ref command } => shell_send::run_sent(ctx, session, settings, branch, &item, command)?,
             ItemKind::Meta => if shell_meta::run_meta(ctx, session, settings, branch, &item.text)? == MetaOutcome::Quit { return Ok(true); },
         }
         // Not a `\q`: the caller sees the flag and ends its script with the status of the failure.

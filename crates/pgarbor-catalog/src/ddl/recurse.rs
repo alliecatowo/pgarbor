@@ -278,7 +278,12 @@ impl<'a> CatalogTxn<'a> {
 
     /// ALTER COLUMN SET NOT NULL with recursion.
     pub fn alter_set_not_null(&mut self, table: Oid, column: &str, only: bool) -> Result<()> {
-        self.not_null_recursing(table, column, only, true, |ddl| {
+        self.not_null_on_tree(table, column, only, true)
+    }
+
+    /// The NOT NULL of `column` on `table` and below, for SET NOT NULL or else as ADD CONSTRAINT makes one.
+    fn not_null_on_tree(&mut self, table: Oid, column: &str, only: bool, set_not_null: bool) -> Result<()> {
+        self.not_null_recursing(table, column, only, set_not_null, |ddl| {
             ddl.set_not_null(table, column)?;
             let inherited = match ddl.rec_relation_attnum(table, column)? {
                 Some(a) => ddl.rec_not_null(table, a)?.filter(|c| !c.is_local),
@@ -318,7 +323,7 @@ impl<'a> CatalogTxn<'a> {
             .ok_or_else(|| PgError::internal("a NOT NULL constraint without its column"))?;
         for child in self.rec_children(rel.oid)? {
             if inherit {
-                self.propagate_not_null(child, &column, &con.name, con.validated, false)?;
+                self.propagate_not_null(child, &column, &con.name, con.validated, true)?;
                 continue;
             }
             let Some(attnum) = self.rec_rel(child)?.column_by_name(&column).map(|c| c.attnum) else { continue };
@@ -359,12 +364,17 @@ impl<'a> CatalogTxn<'a> {
                 return Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, conflict.message)
                     .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
             }
-            if valid && !con.validated {
-                self.follow_up(FollowUp::ValidateNotNull { table: child, attnum });
+            // PG `ATExecSetNotNull` leaves a child's NOT VALID constraint as it is, `AdjustNotNullInheritance`
+            // refuses to make a valid one of it.
+            if valid && !con.validated && !set_not_null {
+                return Err(PgError::new(
+                    SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    format!("incompatible NOT VALID constraint \"{}\" on relation \"{}\"", con.name, rel.name),
+                )
+                .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
             }
             self.update_constraint(con.oid, |c| {
                 c.inh_count += 1;
-                c.validated |= valid;
                 Ok(())
             })?;
             return Ok(false);
@@ -422,7 +432,8 @@ impl<'a> CatalogTxn<'a> {
         for column in columns.iter().filter(|_| !has_key) {
             let Some(attnum) = rel.column_by_name(column).map(|c| c.attnum) else { continue };
             if self.rec_not_null(rel.oid, attnum)?.is_none() {
-                self.alter_set_not_null(rel.oid, column, false)?;
+                // PG `ATPrepAddPrimaryKey` queues an ADD CONSTRAINT.
+                self.not_null_on_tree(rel.oid, column, false, false)?;
             }
         }
         Ok(())

@@ -234,6 +234,11 @@ impl ListenState {
         }
     }
 
+    /// The lengths of channel and payload of the notifications the transaction will send.
+    pub fn notify_lengths(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.notifies.iter().map(|(c, p)| (c.len(), p.len()))
+    }
+
     /// Whether `PREPARE TRANSACTION` has to refuse. An UNLISTEN of a session that never listened is
     /// nothing (PG `Async_Unlisten`).
     pub fn blocks_prepare(&self) -> bool {

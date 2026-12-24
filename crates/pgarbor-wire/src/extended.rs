@@ -160,7 +160,7 @@ fn report_error(ctx: &mut SessionCtx<'_>, session: &mut Session, err: PgError) -
         result_encode::send_notices(&mut io, &notices)?;
         return Err(WireError::Pg(err));
     }
-    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &notices, &err, &[])?;
+    result_encode::send_error_cycle(&mut io, &mut ctx.reporter, &notices, &err, &session.take_reported_changes())?;
     match &ctx.copy {
         Some(copy) => copy.check_sync(),
         None => Ok(()),

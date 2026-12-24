@@ -27,7 +27,7 @@ use crate::plan::{
     InsertSpec, JoinType, MergePlanAction, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget,
     NodeKind, OutCol, PlanNode, UpdateSpec,
 };
-use crate::{planner, simplify, subplan};
+use crate::{planner, pushdown, simplify, subplan};
 
 /// The `(a, b) = (SELECT ..)` items that the statement's parameters stand for. PostgreSQL numbers these
 /// items within each action, but keeps one list of output parameters per number for the whole statement
@@ -122,7 +122,10 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     // Target scan (with rowid) and the source with its marker column.
     let extras = input_extras(m)?;
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
-    if !m.target_quals.is_empty() {
+    if is_triggered_view(&m.range_table, m.target_rt) {
+        let quals = m.target_quals.iter().cloned().flat_map(crate::simplify::split_conjuncts).collect();
+        scan.quals.extend(crate::simplify::simplify_quals(st, quals)?);
+    } else if !m.target_quals.is_empty() {
         scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
     // The rows of a system catalog have no rowid either: the executor finds them by OID.
@@ -163,6 +166,9 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         rels,
         level,
     };
+    // A condition of ON that reads one side only filters that side's scan, where the join keeps no row for failing it.
+    // The executor checks the whole condition again against a target row that changed meanwhile.
+    let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
     let mut input = planner::plan_logical(st, &joined)?;
 
     // Slots of the physical join output.

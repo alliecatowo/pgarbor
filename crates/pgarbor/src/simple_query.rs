@@ -348,7 +348,7 @@ impl Session {
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
     /// The changed settings to report to the client. `pg_stat_activity` shows `application_name`
     /// to other sessions from here on.
-    pub(crate) fn take_reported_changes(&self) -> Vec<(String, String)> {
+    pub fn take_reported_changes(&self) -> Vec<(String, String)> {
         let changes = self.guc.take_reported_changes();
         if let Some((_, name)) = changes.iter().find(|(setting, _)| setting == "application_name") {
             *self.handle.shared().application_name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();

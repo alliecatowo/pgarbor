@@ -4,7 +4,7 @@ use pgarbor_types::datum::TypeId;
 use pgarbor_types::text::format::quote_identifier;
 use pgarbor_types::xml::{unmap_name, Standalone};
 
-use super::expr::{expr, expr_showing_cast, type_display_name};
+use super::expr::{expr, expr_showing_cast, operand, own_paren, type_display_name, Parent};
 use super::DeparseCtx;
 use crate::ir::{BoundExpr, XmlColumn, XmlExpr, XmlOp};
 
@@ -157,16 +157,17 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             }
         }
         XmlOp::IsDocument { negated } => {
-            // PG has no XML expression for the negation, only a NOT around the test, and only
-            // `PRETTY_PAREN` puts its argument in parentheses.
+            // PG has no XML expression for the negation, only a NOT around the test.
             let (pretty, negated) = (ctx.opts.pretty_paren, *negated);
             if negated {
                 out.push_str(if pretty { "NOT " } else { "(NOT " });
             }
-            out.push_str(if pretty { "(" } else { "" });
-            list(ctx, &x.args, &[], out)?;
-            out.push_str(if pretty { ")" } else { "" });
+            own_paren(ctx, '(', out);
+            for arg in &x.args {
+                operand(ctx, arg, Parent::Other, true, out)?;
+            }
             out.push_str(" IS DOCUMENT");
+            own_paren(ctx, ')', out);
             if negated && !pretty {
                 out.push(')');
             }

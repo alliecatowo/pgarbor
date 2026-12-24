@@ -14,12 +14,19 @@ pub fn exec_policy(cx: &mut ExecContext, p: &PolicyStmt) -> Result<ExecResult> {
         PolicyStmt::Alter { .. } | PolicyStmt::Rename { .. } => "ALTER POLICY",
         PolicyStmt::Drop { .. } => "DROP POLICY",
     };
-    // PG `CreatePolicy`, `AlterPolicy`, `rename_policy`: writers of the table wait, and obey it afterwards.
+    // PG `CreatePolicy`, `AlterPolicy`, `rename_policy`: writers of the table wait, and obey it afterwards. A DROP
+    // IF EXISTS of a policy the table lacks locks nothing.
     let table = match p {
-        PolicyStmt::Create(spec) => spec.table,
-        PolicyStmt::Alter { table, .. } | PolicyStmt::Rename { table, .. } | PolicyStmt::Drop { table, .. } => *table,
+        PolicyStmt::Create(spec) => Some(spec.table),
+        PolicyStmt::Alter { table, .. } | PolicyStmt::Rename { table, .. } => Some(*table),
+        PolicyStmt::Drop { table, name, .. } => {
+            let relation = cx.se.env.snapshot().relation(*table);
+            relation.is_some_and(|r| r.policies.iter().any(|p| p.name == *name)).then_some(*table)
+        }
     };
-    crate::rel_locks::lock_relation(cx, table, pgarbor_core::locks::LockMode::AccessExclusive)?;
+    if let Some(table) = table {
+        crate::rel_locks::lock_relation(cx, table, pgarbor_core::locks::LockMode::AccessExclusive)?;
+    }
     run_ddl(cx, |ddl| match p {
         PolicyStmt::Create(spec) => ddl.create_policy(spec),
         PolicyStmt::Alter { table, name, changes } => ddl.alter_policy(*table, name, changes),

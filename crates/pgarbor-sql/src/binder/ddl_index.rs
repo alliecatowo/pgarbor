@@ -222,7 +222,7 @@ fn resolve_table<'a>(b: &mut Binder<'a>, n: &ObjectName) -> Result<&'a Relation>
     }
     // PG DefineIndex: only these kinds take an index; any other kind is "cannot create index on relation".
     if !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
-        return Err(at(kind_error(&rel.name, rel.kind), qn.pos));
+        return Err(kind_error(&rel.name, rel.kind));
     }
     Ok(rel)
 }

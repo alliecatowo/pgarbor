@@ -324,6 +324,25 @@ impl CatalogSnapshot {
         let children = self.user_relations().filter(|r| r.inherits.contains(&parent));
         children.filter(|r| !self.is_leaving(r)).map(|r| r.oid).collect()
     }
+    /// Whether an ancestor of `rel` has the row type `rowtype`: `rel` is then in its [`Self::inheritance_tree`].
+    pub(crate) fn inherits_rowtype(&self, rel: Oid, rowtype: Oid) -> bool {
+        let mut pending = vec![rel];
+        let mut seen = Vec::new();
+        while let Some(oid) = pending.pop() {
+            let Some(r) = self.relation(oid).filter(|r| !self.is_leaving(r)) else { continue };
+            for parent in &r.inherits {
+                if seen.contains(parent) {
+                    continue;
+                }
+                seen.push(*parent);
+                if self.relation(*parent).is_some_and(|p| p.rowtype == rowtype) {
+                    return true;
+                }
+                pending.push(*parent);
+            }
+        }
+        false
+    }
     /// `parent` followed by all its descendants, each once, in breadth-first order (PG
     /// `find_all_inheritors`). Partitions of a partitioned table are listed in bound order.
     pub fn inheritance_tree(&self, parent: Oid) -> Vec<Oid> {

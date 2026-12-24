@@ -798,7 +798,10 @@ fn dml_input(
     let (entries, extras) = (&joins.sel.range_table[..], &joins.extras);
     let where_ = joins.sel.where_.as_ref();
     let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
-    scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    // PostgreSQL 18.7 loses the conditions of `security_barrier` views over a view whose triggers do the work.
+    if !is_triggered_view(entries, target_rt) {
+        scan.policies = crate::qual_order::policies(st, policies.to_vec())?;
+    }
     if let ScanSource::Table { table, .. } = &scan.source {
         st.stat_readers.iter_mut().filter(|r| r.table == table.oid).for_each(|r| r.secured |= !policies.is_empty());
     }
@@ -1152,6 +1155,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         .chain(carried_reads.iter().map(|(_, e)| e))
         .collect();
     let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
+    st.changed_scan = Some((st.current_level(), upd.target_rt));
     let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
 
     let mut assignments = Vec::new();
@@ -1224,6 +1228,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
 
     let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
     let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
+    st.changed_scan = Some((st.current_level(), del.target_rt));
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
 
     let system = returning_system(&del.returning, &[del.target_rt, del.old_rt, del.new_rt])?;

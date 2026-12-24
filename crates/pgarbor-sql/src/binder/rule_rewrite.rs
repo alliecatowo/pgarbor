@@ -911,7 +911,7 @@ impl Source {
             BoundStatement::Update(upd) => {
                 sel.range_table = dml_range_table(b, &upd.range_table, upd.target_rt, rel)?;
                 sel.from = std::iter::once(FromItem::Range(upd.target_rt)).chain(upd.from.clone()).collect();
-                sel.where_ = with_policies(&upd.policies, &upd.where_);
+                sel.where_ = with_policies(rel, &upd.policies, &upd.where_);
                 sel.target_list = old_columns(rel, upd.target_rt);
                 let first_new = sel.target_list.len();
                 for c in &rel.columns {
@@ -942,7 +942,7 @@ impl Source {
             BoundStatement::Delete(del) => {
                 sel.range_table = dml_range_table(b, &del.range_table, del.target_rt, rel)?;
                 sel.from = std::iter::once(FromItem::Range(del.target_rt)).chain(del.using.clone()).collect();
-                sel.where_ = with_policies(&del.policies, &del.where_);
+                sel.where_ = with_policies(rel, &del.policies, &del.where_);
                 sel.target_list = old_columns(rel, del.target_rt);
                 sel.target_list.extend(nulls("new"));
             }
@@ -982,6 +982,7 @@ pub(super) fn query_of(body: QueryBody, output: Vec<OutputColumn>) -> BoundQuery
         limit: None,
         offset: None,
         limit_with_ties: false,
+        limit_all: false,
         locking: Vec::new(),
     }
 }
@@ -1148,8 +1149,10 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
     Ok(())
 }
 
-/// The condition of the rows a rewritten UPDATE or DELETE changes: `where_` behind the row security conditions.
-fn with_policies(policies: &[BoundExpr], where_: &Option<BoundExpr>) -> Option<BoundExpr> {
+/// The condition of the rows a rewritten UPDATE or DELETE of `rel` changes: `where_` behind the row security
+/// conditions. Where `rel` is a view, those are of `security_barrier` views over it, and PostgreSQL 18.7 loses them.
+fn with_policies(rel: &Relation, policies: &[BoundExpr], where_: &Option<BoundExpr>) -> Option<BoundExpr> {
+    let policies = if rel.kind == RelKind::View { &[] } else { policies };
     policies.iter().chain(where_).cloned().fold(None, |all, q| Some(conjoin(all, q)))
 }
 

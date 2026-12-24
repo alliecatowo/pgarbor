@@ -5,6 +5,8 @@
 //! oldest transaction running when VACUUM looked. `vacuum_freeze_table_age` only makes PostgreSQL
 //! read pages it would otherwise skip, which has no effect on either value here.
 use pgarbor_catalog::acl::RoleGraph;
+use pgarbor_catalog::model::ObjKind;
+use pgarbor_catalog::persist::keys::object_key;
 use pgarbor_common::xid_horizon::FIRST_NORMAL_XID;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::BoundVacuum;
@@ -69,6 +71,10 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
         return Ok(());
     }
     let database: Oid = cx.se.env.database();
+    // PostgreSQL locks the database's row before it looks whether there is anything to move.
+    if !cx.txn.wait_for_inplace_update(&object_key(ObjKind::Database, database))? {
+        return Ok(());
+    }
     let oldest = cx.txn.oldest_xid();
     let oldest_running = cx.txn.removable_before(false);
     let mut whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;
@@ -87,7 +93,7 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     if (catalogs, all) == before || !snap.data().databases.contains_key(&database) {
         return Ok(());
     }
-    // PostgreSQL does not wait here either: what another session keeps, the next VACUUM records.
+    // The lock of the schema is not waited for, since PostgreSQL has none: what another session keeps, the next VACUUM records.
     if cx.txn.try_lock_ddl(true)? {
         crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
     }

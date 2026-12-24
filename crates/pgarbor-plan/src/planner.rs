@@ -160,6 +160,7 @@ pub fn plan_statement(stmt: &BoundStatement, ctx: &PlanContext) -> Result<Plan> 
         catalog_version: ctx.env.snapshot().version(),
     };
     setrefs::finalize(&mut plan)?;
+    setrefs::stamp_rows(&mut plan, ctx.env)?;
     setrefs::note_function_deps(&mut plan);
     // A plan also depends on the functions whose bodies it has in place of a call.
     plan.deps.functions.extend(ctx.functions.used.take());
@@ -224,6 +225,9 @@ pub(crate) fn project_paths(st: &mut PlannerState, lp: &LogicalPlan, p: &Logical
         } else {
             costed.push(e.clone());
         }
+    }
+    if p.has_srf {
+        costed = costed.iter().map(|e| crate::srf_cost::above(e, &p.input.vars)).collect();
     }
     // A Sort, Unique or set operation computes nothing, so what is computed above one takes a Result node,
     // which hands every row on once more (PG `create_projection_path`).
@@ -336,7 +340,7 @@ fn project_node(st: &mut PlannerState, child: PlanNode, p_exprs: &[BoundExpr], h
         let (rows, added) = crate::srf_cost::set_projection(st, &exprs, child_est.rows);
         let est = Estimate { rows, total_cost: child_est.total_cost + added, width, ..child_est };
         // What is computed from the results of the calls is projected above them.
-        let remaining = exprs.iter().any(|e| e.any(&mut |part| is_set_call(part) && !child.vars.contains(part)));
+        let remaining = exprs.iter().any(|e| crate::srf_cost::makes_set(e, &child.vars));
         let kind = if remaining {
             NodeKind::ProjectSet(Box::new(ProjectSetNode { input: child, exprs }))
         } else {
@@ -366,38 +370,26 @@ fn is_set_call(e: &BoundExpr) -> bool {
 /// input through and computes every call that has no set in its arguments, siblings included. Where an
 /// expression computes something from a call's result, the last level is below as well.
 fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[BoundExpr]) -> PlanNode {
-    let is_srf = is_set_call;
-    let over = exprs.iter().any(|e| !is_srf(e) && e.any(&mut |n| is_srf(n)));
-    let takes_set = |e: &BoundExpr| match &e.kind {
-        ExprKind::FuncCall(f) => f.retset && f.args.iter().any(BoundExpr::contains_srf),
-        _ => false,
-    };
-    // Calls already computed below, which no longer count as sets above.
-    let mut done: Vec<BoundExpr> = Vec::new();
+    // The calls of `e` that the rows below do not hold, outermost first. What is inside a part they hold is not
+    // one of them; `setrefs` reads that part from its column.
+    let open = |e: &BoundExpr, computed: &[BoundExpr]| crate::srf_cost::parts_above(e, computed, is_set_call);
+    let over = exprs.iter().any(|e| !is_set_call(e) && !open(e, &input.vars).is_empty());
+    let takes_set = |e: &BoundExpr| matches!(&e.kind, ExprKind::FuncCall(f) if f.args.iter().any(BoundExpr::contains_srf));
     loop {
-        let mut ready: Vec<BoundExpr> = Vec::new();
-        let mut nested = false;
-        let mut visit = |e: &BoundExpr| {
-            if is_srf(e) && !done.contains(e) {
-                let waits = match &e.kind {
-                    ExprKind::FuncCall(f) => {
-                        f.args.iter().any(|a| a.any(&mut |n| is_srf(n) && !done.contains(n)))
-                    }
-                    _ => false,
-                };
-                if waits {
-                    nested = true;
-                } else if !ready.contains(e) {
-                    ready.push(e.clone());
-                }
-            }
-            false
-        };
-        if !over && !exprs.iter().any(|e| e.any(&mut |n| takes_set(n) && !done.contains(n))) {
+        let calls: Vec<BoundExpr> = exprs.iter().flat_map(|e| open(e, &input.vars)).collect();
+        if !over && !calls.iter().any(takes_set) {
             return input;
         }
-        for e in exprs {
-            e.any(&mut visit);
+        let mut ready: Vec<BoundExpr> = Vec::new();
+        let mut nested = false;
+        for call in calls {
+            let waits = matches!(&call.kind, ExprKind::FuncCall(f)
+                if f.args.iter().any(|a| crate::srf_cost::makes_set(a, &input.vars)));
+            if waits {
+                nested = true;
+            } else if !ready.contains(&call) {
+                ready.push(call);
+            }
         }
         if (!nested && !over) || ready.is_empty() {
             return input;
@@ -416,7 +408,6 @@ fn project_inner_srfs(st: &mut PlannerState, mut input: PlanNode, exprs: &[Bound
         node.est = est;
         node.vars = vars;
         input = node;
-        done.extend(ready);
     }
 }
 
@@ -553,9 +544,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             node.vars.extend_from_slice(&lp.vars[width..shown]);
             node.out.extend_from_slice(&lp.out[width..shown]);
-            // A relation that is provably empty is never scanned. Row-identity scans (DML, row locks)
-            // keep their scan: the nodes above locate the table through it.
-            if never && !scan.with_rowid {
+            // A relation that is provably empty is never scanned. The scans of row locks keep their scan: the
+            // nodes above locate the table through it.
+            if never && (!scan.with_rowid || st.changed_scan == Some((lp.level, scan.rt_index))) {
                 node = dummy_result(st, node);
             }
             if identity {
@@ -907,8 +898,14 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
         }
     };
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        below = &window.input;
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => &window.input,
+            LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            LogicalNode::Distinct(distinct) => &distinct.input,
+            _ => break,
+        };
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
     (!sets).then_some((project, keys))
@@ -939,9 +936,20 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
     };
     let mut partitions: Vec<&[BoundExpr]> = Vec::new();
     let mut below = &project.input;
-    while let LogicalNode::Window(window) = &below.node {
-        partitions.push(&window.partition_by);
-        below = &window.input;
+    // The windows may compute on a projection of their own.
+    loop {
+        below = match &below.node {
+            LogicalNode::Window(window) => {
+                partitions.push(&window.partition_by);
+                &window.input
+            }
+            LogicalNode::Project(project) => &project.input,
+            LogicalNode::Sort(sort) => &sort.input,
+            // Its keys are slots of a projection further down: nothing is moved past them.
+            LogicalNode::Distinct(distinct) if distinct.on => return false,
+            LogicalNode::Distinct(distinct) => &distinct.input,
+            _ => break,
+        };
     }
     if !partitions.is_empty() && tells_apart() {
         return false;
@@ -1131,8 +1139,8 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
 /// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
 pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
     let mut quals = scan.quals.clone();
-    // The members of an inheritance tree may disagree on what cannot be NULL. `level` is the query level of the scan.
-    if !st.is_inherit_scan(level, scan.rt_index) {
+    // `level` is the query level of the scan.
+    if judged_by_own_columns(st, level, scan) {
         drop_null_tests(st, scan, &mut quals);
     }
     let mut policies = scan.policies.clone();
@@ -1173,6 +1181,17 @@ pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut
     decide_null_tests(st, &[(scan.rt_index, table.oid)], quals);
 }
 
+/// Whether the NOT NULL columns of the scanned table hold for every row of the scan. The members of an inheritance
+/// tree may disagree with their parent, so theirs are judged one by one. Those of a partitioned table go by the
+/// parent's constraints (PG `var_is_nonnullable`), which vouch for the partitions even where one has its own NOT VALID.
+fn judged_by_own_columns(st: &PlannerState, level: u32, scan: &LogicalScan) -> bool {
+    let partitioned = match &scan.source {
+        ScanSource::Table { table, .. } => st.ctx.env.snapshot().is_partitioned(table.oid),
+        _ => false,
+    };
+    partitioned || !st.is_inherit_scan(level, scan.rt_index)
+}
+
 /// The same for the conditions of a join. A column that a join below may null-extend can be NULL here, and a table
 /// that stands for its inheritance tree is judged by its members alone.
 pub(crate) fn drop_join_null_tests(st: &PlannerState, left: &LogicalPlan, right: &LogicalPlan, quals: &mut Vec<BoundExpr>) {
@@ -1186,7 +1205,7 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
     match &plan.node {
         LogicalNode::Scan(scan) => {
             if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-                if !st.is_inherit_scan(plan.level, scan.rt_index) {
+                if judged_by_own_columns(st, plan.level, scan) {
                     out.push((scan.rt_index, table.oid));
                 }
             }

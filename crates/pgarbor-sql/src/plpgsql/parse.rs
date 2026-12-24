@@ -4,7 +4,7 @@
 //!
 //! Names are resolved against the routine and its declarations while the body is read ([`super::compile`]),
 //! and each check is made where PostgreSQL makes it, so the first error of a body is PostgreSQL's.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use pgarbor_catalog::CatalogEnv;
@@ -25,12 +25,14 @@ pub struct PlParseError {
     pub offset: Option<usize>,
     /// The line that `near line N` names (see [`Parser::line_read`]).
     pub line: u32,
+    /// Warnings raised before an error that ends the compile.
+    pub earlier: Vec<PlParseError>,
 }
 
 type PResult<T> = std::result::Result<T, PlParseError>;
 
 fn perr(e: PgError, offset: Option<usize>) -> PlParseError {
-    PlParseError { error: e, offset, line: 1 }
+    PlParseError { error: e, offset, line: 1, earlier: Vec::new() }
 }
 
 /// Words that end a statement list.
@@ -89,7 +91,7 @@ struct Parser<'a> {
     /// `standard_conforming_strings = off` (PG's scanner raises them as it lexes the body).
     lex_marks: HashMap<usize, Vec<PgError>>,
     /// Tokens of SQL expressions: PG checks each expression by lexing it again, so its warnings come twice.
-    dup_tokens: HashSet<usize>,
+    dup_tokens: RefCell<HashSet<usize>>,
     src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
@@ -132,11 +134,11 @@ pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFuncti
             ns.alias(name, idx);
         }
     }
-    let lex_marks = if cx.check_syntax && !cx.env.standard_strings() { escape_marks(src, &toks) } else { HashMap::new() };
+    let lex_marks = if cx.check_syntax && !cx.env.standard_strings() && cx.env.escape_string_warning() { escape_marks(src, &toks) } else { HashMap::new() };
     let mut p = Parser {
         warnings: Vec::new(),
         lex_marks,
-        dup_tokens: HashSet::new(),
+        dup_tokens: RefCell::default(),
         src,
         toks,
         pos: 0,
@@ -149,13 +151,19 @@ pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFuncti
     };
     let mut parsed = p.parse_function().map_err(|e| PlParseError { line: p.line_read, ..e });
     if let Ok(f) = parsed.as_mut() {
-        f.warnings = p.in_token_order(std::mem::take(&mut f.warnings));
+        f.warnings = p.in_token_order(std::mem::take(&mut f.warnings), p.toks.len());
     }
-    match lexical {
+    let mut result = match lexical {
         // PG scans as it parses, so it meets the bad token only when nothing before it is wrong.
         Some((error, offset)) if parsed.is_ok() || p.at_end.get() => Err(perr(error, Some(offset))),
         _ => parsed,
+    };
+    if let Err(e) = result.as_mut() {
+        // The scanner had warned of the literals it read: those up to where the parser stopped.
+        let others = std::mem::take(&mut p.warnings);
+        e.earlier = p.in_token_order(others, p.pos + 1);
     }
+    result
 }
 
 impl<'a> Parser<'a> {
@@ -670,19 +678,20 @@ impl<'a> Parser<'a> {
         let start = self.pos;
         let read = self.read_construct(until, expected, true)?;
         if self.check_syntax {
-            self.dup_tokens.extend(start..self.pos);
+            self.dup_tokens.borrow_mut().extend(start..self.pos);
         }
         Ok(read)
     }
 
     /// The lexer's warnings (see `lex_marks`) with the other warnings, in token order: a token's lexer
     /// warnings come before the warnings that follow it, and an expression's come a second time.
-    fn in_token_order(&self, rest: Vec<PlParseError>) -> Vec<PlParseError> {
+    fn in_token_order(&self, rest: Vec<PlParseError>, read: usize) -> Vec<PlParseError> {
         let mut out = Vec::with_capacity(rest.len());
-        for (idx, tok) in self.toks.iter().enumerate() {
+        let dup = self.dup_tokens.borrow();
+        for (idx, tok) in self.toks.iter().enumerate().take(read) {
             let Some(ws) = self.lex_marks.get(&idx) else { continue };
-            for _ in 0..(if self.dup_tokens.contains(&idx) { 2 } else { 1 }) {
-                out.extend(ws.iter().map(|w| PlParseError { error: w.clone(), offset: Some(tok.start), line: tok.line }));
+            for _ in 0..(if dup.contains(&idx) { 2 } else { 1 }) {
+                out.extend(ws.iter().map(|w| PlParseError { error: w.clone(), offset: Some(tok.start), line: tok.line, earlier: Vec::new() }));
             }
         }
         out.extend(rest);
@@ -784,6 +793,10 @@ impl<'a> Parser<'a> {
         if !self.check_syntax {
             return Ok(());
         }
+        // PG lexes the text again to check it, with its warnings.
+        let end = sql.offset + sql.text.len();
+        let checked = self.toks.iter().enumerate().filter(|(_, t)| t.start >= sql.offset && t.start < end);
+        self.dup_tokens.borrow_mut().extend(checked.map(|(i, _)| i));
         let Err(mut e) = crate::parser::parse(&format!("{prefix}{}{suffix}", sql.text)) else { return Ok(()) };
         // PostgreSQL has every statement; one PGArbor lacks is refused when it runs.
         if e.sqlstate == SqlState::FEATURE_NOT_SUPPORTED {

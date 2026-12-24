@@ -4,12 +4,14 @@
 //! All seven share one `Datum::Geo` payload; the SQL type travels next to it as usual.
 
 mod funcs;
+mod gist;
 mod io;
 mod math;
 mod ops;
 mod trig;
 
 pub(crate) use funcs::lookup;
+pub use gist::gist_reaches;
 pub use io::{input, output, recv, send};
 pub use ops::bounding_box;
 

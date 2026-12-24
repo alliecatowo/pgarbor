@@ -103,7 +103,9 @@ fn drop_under(cx: &mut ExecContext, table: Oid, index: Oid, held: &mut SessionLo
     change_catalog(cx, |ddl| ddl.set_index_state(index, IndexState::Dead))?;
     next_transaction(cx, true)?;
     wait_for_lockers(cx, table, LockMode::AccessExclusive)?;
-    rel_locks::lock_relation(cx, table, LockMode::ShareUpdateExclusive)?;
+    // Not a plain lock: another session's schema change since the wait must not end this command, which has
+    // committed already and cannot start again.
+    lock_table(cx, table)?;
     let outcome = loop {
         cx.txn.check_interrupts()?;
         match cx.txn.lock_ddl() {

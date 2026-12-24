@@ -356,6 +356,7 @@ impl Session {
             }
         }
         let mut attempt = 0;
+        self.forget_kept_members();
         let (env, bound, param_types, columns, notices, bound_role, views) = loop {
             attempt += 1;
             if let Some(txn) = self.txn.as_mut().filter(|_| self.block != BlockState::Failed) {
@@ -376,6 +377,7 @@ impl Session {
             self.pending_notices.append(&mut lost);
             if bound.is_err() {
                 self.check_lock_table_block(r)?;
+                self.check_refresh_read_only(r)?;
             }
             let out = bound?;
             match self.lock_prepared(&out.statement) {

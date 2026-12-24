@@ -339,6 +339,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
         let objects = ddl_like::like_objects(b, like, &scope)?;
         let copied = || list.like_of.iter().filter(|(_, clause)| *clause == i).map(|(column, _)| *column);
         spec.extra.like_clauses.push(LikeClauseParts {
+            source: like.rel.oid,
             columns_end: copied().max().map_or(0, |last| last + 1),
             objects: objects.len(),
             expressions: copied()

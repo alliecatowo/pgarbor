@@ -250,6 +250,7 @@ impl CatalogTxn<'_> {
                         }
                         inner = info.elem;
                     }
+                    check_pseudo_within(&env, inner)?;
                     // A lone expression may have any type: only its own statistics are collected.
                     if spec.keys.len() > 1 {
                         check_expression_type(&env, *ty)?;
@@ -549,6 +550,32 @@ fn virtual_columns() -> PgError {
 
 fn errors_invalid_definition(message: &str) -> PgError {
     PgError::new(SqlState::INVALID_OBJECT_DEFINITION, message)
+}
+
+/// PG `CheckAttributeType` (flags 0) below a statistics expression's type: a composite's attributes, a
+/// domain's base type, an array's element. Any pseudo-type found is named by the attribute holding it.
+fn check_pseudo_within(env: &CatalogEnv, ty: Oid) -> Result<()> {
+    let info = pgarbor_types::registry::type_info(env, ty)?;
+    if info.typtype == b'd' {
+        return check_pseudo_within(env, info.basetype);
+    }
+    if info.typtype == b'c' {
+        if let Some(rel) = env.snapshot().relation(info.relid) {
+            for col in rel.visible_columns() {
+                let cinfo = pgarbor_types::registry::type_info(env, col.type_id.oid)?;
+                if cinfo.is_pseudo() {
+                    let name = format_type(env, col.type_id.oid, -1)?;
+                    let message = format!("column \"{}\" has pseudo-type {name}", col.name);
+                    return Err(PgError::new(SqlState::INVALID_TABLE_DEFINITION, message));
+                }
+                check_pseudo_within(env, col.type_id.oid)?;
+            }
+        }
+    }
+    if info.is_array() && info.elem != 0 && info.elem != ty {
+        return check_pseudo_within(env, info.elem);
+    }
+    Ok(())
 }
 
 /// An expression of a multivariate object needs a type with a default btree operator class.

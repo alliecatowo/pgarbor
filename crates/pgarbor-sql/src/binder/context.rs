@@ -290,9 +290,9 @@ pub struct Binder<'a> {
     pub overriding: Option<crate::ir::stmt::Overriding>,
     /// The clause of the `INSERT`s that are CTE bodies (`parser::extract_cte_overriding`).
     pub cte_overriding: crate::parser::CteOverriding,
-    /// `OVERRIDING` of each MERGE `INSERT` action (`parser::RawStatement::merge_overriding`), and how many
-    /// of them the MERGE being bound has taken so far.
-    pub merge_overriding: Vec<Option<crate::ir::stmt::Overriding>>,
+    /// `OVERRIDING` and `DEFAULT VALUES` of each MERGE `INSERT` action (`parser::merge_insert_overriding`), and how
+    /// many of them the MERGE being bound has taken so far.
+    pub merge_overriding: crate::parser::MergeInsertForms,
     pub merge_insert_seq: usize,
     /// Clauses and positions of a CREATE TABLE / ALTER TABLE that the AST does not carry (`table_layout`).
     pub table_layout: Option<crate::table_layout::TableLayout>,

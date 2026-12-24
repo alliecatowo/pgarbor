@@ -569,8 +569,11 @@ fn lower_levels(e: &mut BoundExpr) -> bool {
 /// PG `looks_like_function`: whether the expression prints as `func_expr_windowless`.
 fn looks_like_function(e: &BoundExpr) -> bool {
     match &e.kind {
-        ExprKind::FuncCall(_)
-        | ExprKind::Coalesce(_)
+        // Of the SQL-syntax calls, the grammar does not take these in FROM.
+        ExprKind::FuncCall(f) => {
+            !(f.sql_at_time_zone || f.sql_at_local || (f.sql_normalize && matches!(f.name.as_str(), "is_normalized" | "overlaps")))
+        }
+        ExprKind::Coalesce(_)
         | ExprKind::NullIf(_)
         | ExprKind::MinMax(_)
         | ExprKind::SqlValue(_)
@@ -1098,7 +1101,12 @@ impl<'e> Printer<'e> {
                     self.level += PRETTYINDENT_STD;
                     self.buf.push(' ');
                 }
-                self.values_rows(v, scope)?;
+                // PG `get_simple_values_rte`: VALUES stands alone only while its columns keep their names.
+                let natural = natural_output_names(q);
+                match result_names.filter(|names| names.iter().zip(&natural).any(|(a, b)| a != b)) {
+                    Some(names) => self.renamed_values(v, scope, &natural, names)?,
+                    None => self.values_rows(v, scope)?,
+                }
                 self.tail_clauses(q, None, scope, None)
             }
             QueryBody::SetOp(s) => {
@@ -1106,6 +1114,28 @@ impl<'e> Printer<'e> {
                 self.tail_clauses(q, None, scope, None)
             }
         }
+    }
+
+    /// The select over a VALUES list whose columns were given other names.
+    fn renamed_values(&mut self, v: &BoundValues, scope: &ScopeNamer<'_>, natural: &[String], names: &[String]) -> Result<()> {
+        self.buf.push_str("SELECT");
+        for (i, own) in natural.iter().enumerate() {
+            let mut target = own.clone();
+            if let Some(name) = names.get(i).filter(|name| *name != own) {
+                target.push_str(" AS ");
+                target.push_str(&quote_identifier(name)?);
+            }
+            self.buf.push_str(if i == 0 { " " } else { ", " });
+            if self.pretty && i > 0 && self.overflows(&target) {
+                self.keyword("", -PRETTYINDENT_STD, PRETTYINDENT_STD, PRETTYINDENT_VAR);
+            }
+            self.buf.push_str(&target);
+        }
+        self.keyword(" FROM ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 2);
+        self.buf.push('(');
+        self.values_rows(v, scope)?;
+        self.buf.push_str(") \"*VALUES*\"");
+        Ok(())
     }
 
     /// `get_with_clause`.
@@ -1632,12 +1662,15 @@ impl<'e> Printer<'e> {
                 // The names are always listed: the function may change how it calls its columns.
                 // PG does not list an attribute the composite type gained since.
                 let shown = scope.cols.get(i).map(|c| c.as_slice()).unwrap_or(&[]);
+                // Nor one that is dropped now, when the text is printed again for the catalog after the drop.
+                let dropped_now = |position| composite_attribute(self.env, funcs, position).is_some_and(|(_, _, dropped)| dropped);
                 let col_names: Vec<String> = entry
                     .columns
                     .iter()
                     .zip(shown)
-                    .filter(|(c, _)| !c.dropped && c.mark != ColumnMark::Newer)
-                    .map(|(_, name)| name.clone())
+                    .enumerate()
+                    .filter(|(position, (c, _))| !c.dropped && c.mark != ColumnMark::Newer && !dropped_now(*position))
+                    .map(|(_, (_, name))| name.clone())
                     .collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete
                 // column alias list ("to protect against possible instability of the default column
@@ -1648,7 +1681,8 @@ impl<'e> Printer<'e> {
                 }
             }
             RangeKind::Values { values } => {
-                self.buf.push_str(if self.pretty { "( " } else { "(" });
+                // `*VALUES*` is PG's VALUES range entry, printed closed up; a written one is a sub-query.
+                self.buf.push_str(if self.pretty && entry.alias != "*VALUES*" { "( " } else { "(" });
                 self.values_rows(values, scope)?;
                 self.buf.push(')');
                 self.push_alias(&refname)?;
@@ -1865,6 +1899,7 @@ impl<'e> Printer<'e> {
         let need_paren = !node.ctes.is_empty()
             || !node.order_by.is_empty()
             || node.limit.is_some()
+            || node.limit_all
             || node.offset.is_some()
             || !node.locking.is_empty()
             || matches!(node.body, QueryBody::SetOp(_));
@@ -1935,6 +1970,9 @@ impl<'e> Printer<'e> {
                     self.buf.push_str(&t);
                 }
             }
+        } else if q.limit_all {
+            self.keyword(" LIMIT ", -PRETTYINDENT_STD, PRETTYINDENT_STD, 0);
+            self.buf.push_str("ALL");
         }
         if let Some(s) = sel {
             for lc in &q.locking {
@@ -2899,7 +2937,17 @@ fn add_column_dep(c: &ColumnRef, stack: &[&[RangeEntry]], d: &mut DepCollector) 
 /// The attribute behind column `attnum` of a `FROM` function that returns a composite type: reading it
 /// uses that attribute (18.6 `process_function_rte_ref`).
 fn function_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction], attnum: i16) -> Option<ObjAddr> {
-    let mut position = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    let position = usize::try_from(attnum).ok()?.checked_sub(1)?;
+    match composite_attribute(env, funcs, position)? {
+        (relid, attnum, false) => Some(ObjAddr::column(relid, attnum)),
+        _ => None,
+    }
+}
+
+/// The attribute of the composite type that column `position` (from 0) of a `FROM` item's functions is:
+/// its relation, its number and whether it is dropped. The columns are numbered as the attributes are,
+/// dropped ones included.
+fn composite_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction], mut position: usize) -> Option<(Oid, i16, bool)> {
     let func = funcs.iter().find(|f| match position.checked_sub(f.columns.len()) {
         Some(rest) => {
             position = rest;
@@ -2909,9 +2957,8 @@ fn function_attribute(env: &pgarbor_catalog::CatalogEnv, funcs: &[RangeFunction]
     })?;
     let composite = crate::binder::expr_misc::field_dependency(env, func.expr.ty.oid, 1)?;
     let snapshot = env.snapshot();
-    let mut attributes = snapshot.relation(composite.oid)?.columns.iter().enumerate().filter(|(_, c)| !c.dropped);
-    let (index, _) = attributes.nth(position)?;
-    Some(ObjAddr::column(composite.oid, i16::try_from(index + 1).ok()?))
+    let attribute = snapshot.relation(composite.oid)?.columns.get(position)?;
+    Some((composite.oid, attribute.attnum, attribute.dropped))
 }
 
 #[cfg(test)]
@@ -2977,6 +3024,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         }
     }
@@ -3142,6 +3190,7 @@ mod tests {
             limit: None,
             offset: None,
             limit_with_ties: false,
+            limit_all: false,
             locking: Vec::new(),
         };
         let text = deparse_viewdef(
