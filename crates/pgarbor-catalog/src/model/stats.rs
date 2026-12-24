@@ -376,6 +376,8 @@ mod tests {
             all_visible: 0,
             all_frozen: 0,
             visible_below: 0,
+            frozen_xid: 752,
+            freeze_limit: 752,
             counted_at: None,
             indexes: vec![IndexStats { index: 16390, pages: 2, tuples: 7.0, columns: vec![] }],
             columns: vec![ColumnStats {

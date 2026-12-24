@@ -604,6 +604,11 @@ impl Session {
         }
         // The caller ends the statement's transaction as it does for any other.
         self.ensure_txn()?;
+        if own_transactions {
+            let txn = self.live_txn()?;
+            txn.set_limits(limits);
+            txn.begin_statement()?;
+        }
         let env = self.refresh_env()?;
         let ((), side) = self.with_exec(command, &env, Vec::new(), Vec::new(), |cx| finish_vacuum(cx, v))?;
         notices.extend(side.notices);
