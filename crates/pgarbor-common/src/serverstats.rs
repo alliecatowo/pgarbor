@@ -8,7 +8,8 @@ use std::sync::{Mutex, MutexGuard};
 use crate::iocounts::IoCounts;
 use crate::relstats::StatScope;
 
-/// The SLRUs `pg_stat_slru` lists. PGArbor has none of them, so their counts stay zero.
+/// The SLRUs `pg_stat_slru` lists. PGArbor has none of them; only the pages PostgreSQL's notification
+/// queue would zero are counted.
 pub const SLRU_NAMES: [&str; 8] = [
     "commit_timestamp",
     "multixact_member",
@@ -19,6 +20,9 @@ pub const SLRU_NAMES: [&str; 8] = [
     "transaction",
     "other",
 ];
+
+/// Where `notify` is in [`SLRU_NAMES`].
+const NOTIFY_SLRU: usize = 3;
 
 /// What `pg_stat_database` counts for one database. Times are microseconds.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -50,6 +54,8 @@ pub struct Server {
     pub recovery_prefetch_reset: i64,
     pub io_reset: i64,
     pub slru_reset: [i64; 8],
+    /// `pg_stat_slru.blks_zeroed`.
+    pub slru_zeroed: [i64; 8],
     /// Checkpoints `CHECKPOINT` asked for; each is complete when it returns, as every commit is durable.
     pub checkpoints: i64,
     /// The log counts of `pg_stat_wal`.
@@ -61,6 +67,8 @@ pub struct Server {
 #[derive(Debug, Default)]
 struct State {
     server: Server,
+    /// Where the next entry of the notification queue would go, in bytes from its start.
+    notify_head: u64,
     databases: HashMap<StatScope, DbStats>,
     /// Per backend: what it did, and up to when the time of its session is counted.
     backends: HashMap<i32, (IoCounts, i64)>,
@@ -197,7 +205,7 @@ impl ServerStats {
             Shared::Checkpointer => (server.checkpointer_reset, server.checkpoints) = (now, 0),
             Shared::Io => (server.io_reset, server.io) = (now, IoCounts::default()),
             Shared::RecoveryPrefetch => server.recovery_prefetch_reset = now,
-            Shared::Slru => server.slru_reset = [now; 8],
+            Shared::Slru => (server.slru_reset, server.slru_zeroed) = ([now; 8], [0; 8]),
             Shared::Wal => (server.wal_reset, server.wal) = (now, IoCounts::default()),
         }
     }
@@ -205,6 +213,56 @@ impl ServerStats {
     /// `pg_stat_reset_slru(target)`: a name PostgreSQL does not know resets `other`.
     pub fn reset_slru(&self, name: &str) {
         let at = SLRU_NAMES.iter().position(|n| *n == name).unwrap_or(SLRU_NAMES.len() - 1);
-        self.lock().server.slru_reset[at] = crate::relstats::now_us();
+        let server = &mut self.lock().server;
+        (server.slru_reset[at], server.slru_zeroed[at]) = (crate::relstats::now_us(), 0);
+    }
+
+    /// Committed notifications, as `(channel length, payload length)`, go into the queue: count the
+    /// pages PostgreSQL would zero for them (`asyncQueueAddEntries`).
+    pub fn notify_queued(&self, entries: impl Iterator<Item = (usize, usize)>) {
+        const PAGE: u64 = 8192;
+        // An entry without channel and payload, aligned.
+        const EMPTY: u64 = 24;
+        let mut state = self.lock();
+        let State { server, notify_head, .. } = &mut *state;
+        let zeroed = &mut server.slru_zeroed[NOTIFY_SLRU];
+        for (channel, payload) in entries {
+            let length = (18 + channel + payload).next_multiple_of(8) as u64;
+            if *notify_head == 0 {
+                *zeroed += 1;
+            }
+            loop {
+                let offset = *notify_head % PAGE;
+                let fits = offset + length <= PAGE;
+                let end = if fits { offset + length } else { PAGE };
+                if end + EMPTY <= PAGE {
+                    *notify_head += end - offset;
+                } else {
+                    *notify_head += PAGE - offset;
+                    *zeroed += 1;
+                }
+                // What did not fit goes to the next page; no entry is as long as a page.
+                if fits || offset == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+
+    #[test]
+    fn large_notifications_take_a_new_page_each() {
+        let stats = ServerStats::default();
+        let zeroed = || stats.server().slru_zeroed[NOTIFY_SLRU];
+        stats.notify_queued([(4, 4096)].into_iter());
+        assert_eq!(zeroed(), 1);
+        stats.notify_queued([(4, 4096)].into_iter());
+        assert_eq!(zeroed(), 2);
+        stats.notify_queued([(4, 1)].into_iter());
+        assert_eq!(zeroed(), 2);
     }
 }

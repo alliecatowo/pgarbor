@@ -369,6 +369,7 @@ impl Session {
         {
             let mut listen = self.listen.borrow_mut();
             if committed {
+                self.db.inner.engine.stats().server().notify_queued(listen.notify_lengths());
                 listen.at_commit(self.db.notify_hub(), pid);
             } else {
                 listen.at_abort();
