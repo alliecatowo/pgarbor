@@ -333,6 +333,7 @@ fn seq_params_in(env: &CatalogEnv, relid: Oid) -> Result<SequenceParams> {
 
 /// [`seq_params_in`] over the executor's current catalog snapshot.
 fn sequence_params(ex: &Executor, relid: Oid) -> Result<SequenceParams> {
+    crate::temp::check_not_other_temp(&ex.se().env, relid, "access")?;
     seq_params_in(&ex.se().env, relid)
 }
 

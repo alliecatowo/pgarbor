@@ -287,6 +287,9 @@ pub fn build_modify_table(node: &PlanNode, n: &ModifyTableNode, b: &mut BuildCtx
             }
         }
     }
+    if !b.cx.se.options.explain_only {
+        crate::temp::check_not_other_temp(&b.cx.se.env, oid, "access")?;
+    }
     // PG `ExecCheckXactReadOnly`: a read-only transaction may still write its temporary tables.
     let temp_target = b.cx.se.env.snapshot().relation(oid).is_some_and(|r| r.persistence == Persistence::Temp);
     // It asks for the rights the statement needs: a MERGE whose actions all do nothing only reads.

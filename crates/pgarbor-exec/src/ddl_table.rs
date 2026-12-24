@@ -121,6 +121,7 @@ pub fn exec_alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result
 
 fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResult> {
     let table = alter.relation;
+    crate::temp::check_not_other_temp(&cx.se.env, table, "alter")?;
     // ALTER TYPE on a composite type goes on to its typed tables; the binder has required CASCADE.
     let mut tables = vec![table];
     if alter.keyword == AlterRelKeyword::Type {
