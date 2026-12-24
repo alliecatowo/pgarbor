@@ -254,6 +254,7 @@ mod pg_suite_plpgsql;
 mod cursor_execution;
 mod review_joins;
 mod concurrent_ddl_visibility;
+mod notices_of_restarted_statements;
 mod shared_roles_other_database;
 mod review_exec;
 mod review_catalog;
