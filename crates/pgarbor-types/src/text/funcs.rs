@@ -548,9 +548,19 @@ fn nameconcatoid(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
 // String functions
 // ---------------------------------------------------------------------------------------------
 
+/// Whether a value of `len` bytes and its header can be allocated (18.6 `palloc`, `AllocSizeIsValid`).
+pub(crate) fn check_value_size(len: usize) -> Result<()> {
+    const HEADER: usize = 4;
+    if len <= MAX_ALLOC_SIZE - HEADER {
+        return Ok(());
+    }
+    Err(PgError::internal(format!("invalid memory alloc request size {}", len.saturating_add(HEADER))))
+}
+
 fn textcat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     let x = text_arg(a, 0)?;
     let y = text_arg(a, 1)?;
+    check_value_size(x.len() + y.len())?;
     let mut s = String::with_capacity(x.len() + y.len());
     s.push_str(x);
     s.push_str(y);
@@ -839,7 +849,7 @@ fn repeat(a: &[Datum], _ctx: &FuncCtx) -> Result<Datum> {
     }
     let count = n as usize;
     let total = s.len().checked_mul(count).ok_or_else(requested_length_too_large)?;
-    if total > MAX_ALLOC_SIZE {
+    if check_value_size(total).is_err() {
         return Err(requested_length_too_large());
     }
     Ok(Datum::Text(s.repeat(count)))
@@ -1128,6 +1138,7 @@ fn cast_to_text(ctx: &FuncCtx, ty: TypeId, d: &Datum) -> Result<String> {
 fn textanycat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let head = text_arg(a, 0)?;
     let tail = cast_to_text(ctx, ctx.arg_type(1), datum_arg(a, 1)?)?;
+    check_value_size(head.len() + tail.len())?;
     Ok(Datum::Text(format!("{head}{tail}")))
 }
 
@@ -1135,12 +1146,22 @@ fn textanycat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
 fn anytextcat(a: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let head = cast_to_text(ctx, ctx.arg_type(0), datum_arg(a, 0)?)?;
     let tail = text_arg(a, 1)?;
+    check_value_size(head.len() + tail.len())?;
     Ok(Datum::Text(format!("{head}{tail}")))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The strings it takes to reach this are too big for a test, so the check is called by itself.
+    #[test]
+    fn a_value_and_its_header_stay_under_the_allocation_limit() {
+        assert!(check_value_size(1_073_741_819).is_ok());
+        let refused = check_value_size(1_200_000_000).map_err(|e| e.message);
+        assert_eq!(refused, Err("invalid memory alloc request size 1200000004".to_string()));
+        assert!(check_value_size(1_073_741_820).is_err());
+    }
     use crate::context::{IoConfig, TestSession};
     use crate::datum::TypeId;
 
