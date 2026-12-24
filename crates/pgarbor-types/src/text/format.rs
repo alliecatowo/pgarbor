@@ -573,6 +573,15 @@ pub(crate) fn check_room(len: usize, more: usize) -> Result<()> {
         .with_detail(format!("Cannot enlarge string buffer containing {len} bytes by {more} more bytes.")))
 }
 
+/// `appendStringInfo(buf, "%s%s", first, second)` with PostgreSQL's limit: the formatted text is asked
+/// for in one piece, with its terminator.
+pub(crate) fn push_formatted(out: &mut String, first: &str, second: &str) -> Result<()> {
+    check_room(out.len(), first.len() + second.len() + 1)?;
+    out.push_str(first);
+    out.push_str(second);
+    Ok(())
+}
+
 /// `appendStringInfoString` with PostgreSQL's limit.
 pub(crate) fn push_checked(out: &mut String, s: &str) -> Result<()> {
     check_room(out.len(), s.len())?;

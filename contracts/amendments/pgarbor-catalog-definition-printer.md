@@ -16,3 +16,6 @@ text written under the path of the creating statement, so it has to be bound and
 - `pg_get_viewdef(rel, true)` of a system view is printed pretty when its text binds, else as recorded.
 
 The stored form does not change, so files of older versions read as before.
+
+`TextOwner::Argument(type)` is the default of a parameter of that type. Like a constant it names no column; a
+`ROW(...)` in it is printed with a field for each attribute the composite type has now.

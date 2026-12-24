@@ -52,6 +52,7 @@ cluster_name,"",,Reporting and Logging / Process Title,"Sets the name of the clu
 commit_delay,0,,Write-Ahead Log / Settings,Sets the delay in microseconds between transaction commit and flushing WAL to disk.,,superuser,integer,default,0,100000,,0,0
 commit_siblings,5,,Write-Ahead Log / Settings,"Sets the minimum number of concurrent open transactions required before performing ""commit_delay"".",,user,integer,default,0,1000,,5,5
 commit_timestamp_buffers,32,8kB,Resource Usage / Memory,Sets the size of the dedicated buffer pool used for the commit timestamp cache.,"0 means use a fraction of ""shared_buffers"".",postmaster,integer,default,0,131072,,0,32
+composite_type_mismatch,error,,Developer Options,Sets how version mismatches of composite values are handled.,"Reading a composite value whose row type was altered incompatibly after the value was created normally causes PostgreSQL to report an error. This parameter controls that behavior. Anything other than ""error"", i.e. ""warn"" or ""disabled"", is not safe.",superuser,enum,default,,,"{error,warn,disabled}",error,error
 compute_query_id,auto,,Statistics / Monitoring,Enables in-core computation of query identifiers.,,superuser,enum,default,,,"{auto,regress,on,off}",auto,auto
 config_file,/var/lib/postgresql/18/docker/postgresql.conf,,File Locations,Sets the server's main configuration file.,,postmaster,string,override,,,,,/var/lib/postgresql/18/docker/postgresql.conf
 constraint_exclusion,partition,,Query Tuning / Other Planner Options,Enables the planner to use constraints to optimize queries.,Table scans will be skipped if their constraints guarantee that no rows match the query.,user,enum,default,,,"{partition,on,off}",partition,partition
@@ -290,8 +291,8 @@ send_abort_for_kill,off,,Developer Options,Send SIGABRT not SIGKILL to stuck chi
 seq_page_cost,1,,Query Tuning / Planner Cost Constants,Sets the planner's estimate of the cost of a sequentially fetched disk page.,,user,real,default,0,1.79769e+308,,1,1
 serializable_buffers,32,8kB,Resource Usage / Memory,Sets the size of the dedicated buffer pool used for the serializable transaction cache.,,postmaster,integer,default,16,131072,,32,32
 server_encoding,UTF8,,Preset Options,Shows the server (database) character set encoding.,,internal,string,default,,,,SQL_ASCII,UTF8
-server_version,18.6 (Debian 18.6-1.pgdg13+2),,Preset Options,Shows the server version.,,internal,string,default,,,,18.6 (Debian 18.6-1.pgdg13+2),18.6 (Debian 18.6-1.pgdg13+2)
-server_version_num,180006,,Preset Options,Shows the server version as an integer.,,internal,integer,default,180006,180006,,180006,180006
+server_version,18.7 (Debian 18.7-1.pgdg13+5),,Preset Options,Shows the server version.,,internal,string,default,,,,18.7 (Debian 18.7-1.pgdg13+5),18.7 (Debian 18.7-1.pgdg13+5)
+server_version_num,180007,,Preset Options,Shows the server version as an integer.,,internal,integer,default,180007,180007,,180007,180007
 session_preload_libraries,"",,Client Connection Defaults / Shared Library Preloading,Lists shared libraries to preload into each backend.,,superuser,string,default,,,,"",""
 session_replication_role,origin,,Client Connection Defaults / Statement Behavior,Sets the session's behavior for triggers and rewrite rules.,,superuser,enum,default,,,"{origin,replica,local}",origin,origin
 shared_buffers,16384,8kB,Resource Usage / Memory,Sets the number of shared memory buffers used by the server.,,postmaster,integer,configuration file,16,1073741823,,16384,16384

@@ -25,7 +25,7 @@ normalizations ONLY:
     ``application_name``, ``default_transaction_read_only``, ``in_hot_standby``,
     ``scram_iterations``, ``search_path``; ``server_version`` compared exactly too (clients
     parse it; PGArbor must report a PG18-compatible version string — the expected value is
-    the oracle's ``18.6 (...)``; a difference is a MISMATCH that the wire lease owner must
+    the oracle's ``18.7 (...)``; a difference is a MISMATCH that the wire lease owner must
     resolve by amendment, not a normalization). The ORDER of ParameterStatus messages within
     the startup burst is NOT compared (PG sends them in GUC-table order; clients must not
     depend on it) — compare as a set keyed by name;

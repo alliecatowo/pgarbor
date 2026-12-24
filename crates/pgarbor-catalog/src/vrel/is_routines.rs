@@ -355,7 +355,7 @@ impl<'a> ProcRef<'a> {
                         mode,
                         name: (!a.name.is_empty()).then_some(a.name.as_str()),
                         default: if is_input(mode) {
-                            a.default.as_ref().map(|e| env.list_stored(TextOwner::Constant, e))
+                            a.default.as_ref().map(|e| env.list_stored(TextOwner::Argument(a.type_oid), e))
                         } else {
                             None
                         },

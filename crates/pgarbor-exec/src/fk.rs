@@ -44,6 +44,7 @@ use crate::fk_probe::{self, Probe};
 use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
+use pgarbor_catalog::acl::RoleGraph;
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
@@ -226,11 +227,12 @@ fn triggers_fire(ex: &Executor, fk: Oid, table: Oid, check: bool) -> bool {
 pub fn fire_check(ex: &mut Executor, table: Oid, fk: Oid, rowid: u64) -> Result<()> {
     let (fk_td, fk) = find_fk(ex, table, fk)?;
     let Some(row) = rowstore::get_row(ex, &fk_td, rowid)? else { return Ok(()) };
-    check_row(ex, &fk_td, &fk, &row)
+    check_row(ex, &fk_td, &fk, &row, true)
 }
 
-/// The referencing row `row` satisfies `fk`.
-fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -> Result<()> {
+/// The referencing row `row` satisfies `fk`. `per_row` is a trigger's check of one row, whose query
+/// runs as the owner of the referenced table, unlike a query over the whole referencing table.
+fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], per_row: bool) -> Result<()> {
     let key = key_vals(row, &fk.cols)?;
     if !needs_parent(&key, fk) {
         return Ok(());
@@ -238,7 +240,7 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum]) -
     if key.iter().any(Datum::is_null) {
         return Err(mixed_nulls_error(fk));
     }
-    check_child_key(ex, fk_td, fk, &key)
+    check_child_key(ex, fk_td, fk, &key, per_row)
 }
 
 /// Fire an [`AfterEvent::FkAction`]: run the referential action of `fk` for a referenced key that was
@@ -376,11 +378,35 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     if let Some(name) = name {
         fk.name = name;
     }
+    let per_row = !initial_check_possible(ex, &fk_td, &fk)?;
     let mut cursor = HeapCursor::new(fk_td.oid);
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
-        check_row(ex, &fk_td, &fk, &row)?;
+        check_row(ex, &fk_td, &fk, &row, per_row)?;
     }
     Ok(())
+}
+
+/// Whether the current user can check every row of `fk_td` with one query (PG `RI_Initial_check`): it
+/// reads the key columns of both tables and no row security hides rows of either. PostgreSQL otherwise
+/// validates by firing the check trigger for each row.
+fn initial_check_possible(ex: &Executor, fk_td: &TableDesc, fk: &FkDesc) -> Result<bool> {
+    // No single query covers a temporal key.
+    if fk.period {
+        return Ok(false);
+    }
+    let env = &ex.cx.se.env;
+    let user = env.current_user();
+    for (table, columns) in [(fk_td.oid, &fk.cols), (fk.ref_table, &fk.ref_cols)] {
+        if crate::perm::require_select(&ex.cx.se, table, columns, None).is_err() {
+            return Ok(false);
+        }
+        let Some(rel) = env.snapshot().relation(table) else { continue };
+        let graph = RoleGraph::build(env.snapshot(), env.database())?;
+        if env.row_security_applies(rel, user)? && !graph.has_privs_of_role(user, rel.owner)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// After DETACH PARTITION: fail on a row of `table` whose key left with `departed` (PG
@@ -407,7 +433,7 @@ pub fn check_partition_removal(ex: &mut Executor, table: Oid, constraint: Oid, d
         if key_vals(&row, &fk.cols)?.iter().any(Datum::is_null) {
             continue;
         }
-        let Err(err) = check_row(ex, &fk_td, &fk, &row) else { continue };
+        let Err(err) = check_row(ex, &fk_td, &fk, &row, false) else { continue };
         if err.sqlstate != SqlState::FOREIGN_KEY_VIOLATION || holds_key(ex, &holders, &fk_td, &fk, &row)? {
             return Err(err);
         }
@@ -777,12 +803,13 @@ fn parent_reference_diagnostic(fk: &FkDesc, desc: &str, action: FkAction) -> PgE
 // ---------------------------------------------------------------------------------------------
 
 /// Verify that the referenced row for `key` (FK-column types) exists and is still live (module docs).
-fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Datum]) -> Result<()> {
+fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Datum], per_row: bool) -> Result<()> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let ref_td = table_desc(&*ex.cx, fk.ref_table)?;
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     // The query over the referenced table runs as its owner, so does a cast it calls (18.7 CVE-2026-116303).
-    let probe_ref = match as_owner(ex, fk.ref_table, |ex| cast_all(ex, key, &fk_types, &ref_types)) {
+    let cast = |ex: &mut Executor| cast_all(ex, key, &fk_types, &ref_types);
+    let probe_ref = match if per_row { as_owner(ex, fk.ref_table, cast) } else { cast(ex) } {
         // PG compares across the integer types: a value the referenced type cannot hold equals no key.
         Err(e)
             if e.sqlstate == SqlState::NUMERIC_VALUE_OUT_OF_RANGE

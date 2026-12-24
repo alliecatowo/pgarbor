@@ -345,8 +345,8 @@ pub struct StoredExpr {
     #[serde(default)]
     pub xml_names: Vec<Vec<String>>,
     /// The columns each relation or composite type had when the text was written. PG stores column
-    /// numbers, so a column added later must not change what a name or a column alias list in the
-    /// text means. Empty for text written before this was recorded (amendment
+    /// numbers, so one added or dropped later must not change what a name, a column alias list or a
+    /// `ROW(...)` in the text means. Empty for text written before this was recorded (amendment
     /// pgarbor-catalog-stored-shapes).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shapes: Vec<RelShape>,

@@ -196,6 +196,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
         self.require_schema_create(ns)?;
+        self.ensure_temp_namespace(ns)?;
         self.check_type_name_free(ns, &name.name)?;
         self.put_shell_type(ns, &name.name)
     }
@@ -206,6 +207,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
         self.require_schema_create(ns)?;
+        self.ensure_temp_namespace(ns)?;
         self.check_type_name_free(ns, &name.name)?;
         self.put_shell_type(ns, &name.name)
     }
@@ -239,6 +241,7 @@ impl<'a> CatalogTxn<'a> {
         let env = self.env()?;
         let ns = env.creation_namespace_for(name.schema.as_deref(), &name.name)?;
         self.require_schema_create(ns)?;
+        self.ensure_temp_namespace(ns)?;
         let shell = self.shell_to_define(ns, &name.name)?;
         let env = self.env()?;
 
@@ -273,6 +276,7 @@ impl<'a> CatalogTxn<'a> {
                     }
                     let multi_ns = env.creation_namespace_for(q.schema.as_deref(), &q.name)?;
                     self.require_schema_create(multi_ns)?;
+                    self.ensure_temp_namespace(multi_ns)?;
                     multirange_name = Some((multi_ns, q.name));
                 }
                 _ => {

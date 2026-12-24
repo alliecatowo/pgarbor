@@ -57,6 +57,9 @@ use crate::exec_session::ExecSessionContext;
 use crate::runtime::Executor;
 use crate::session_fns;
 
+/// `array_to_string(anyarray, text)`.
+const ARRAY_TO_STRING: u32 = 395;
+
 /// Lease that owns this file (used for `unimplemented` / user-function errors).
 const LEASE: &str = "EXE-06";
 
@@ -427,6 +430,17 @@ pub fn eval_func_call(ex: &mut Executor, f: &FuncCallExpr, result_type: TypeId, 
                 if null_yields_null {
                     return Ok(Datum::Null);
                 }
+            }
+            Some((array @ Datum::Array(_), ty)) if matches!(handle.proc.name, "concat" | "concat_ws") => {
+                // PG `concat_internal`: the elements are joined as `array_to_string` joins them, which
+                // also shows in the message about a result that gets too long.
+                let separator = match handle.proc.name {
+                    "concat_ws" => args.pop().unwrap_or(Datum::Null),
+                    _ => Datum::Text(String::new()),
+                };
+                let join = resolve_handle(ex, ARRAY_TO_STRING, "array_to_string")?;
+                let types = [ty, TypeId::TEXT];
+                return invoke_collated(ex, &join, true, &[array, separator], &types, result_type, f.input_collation);
             }
             Some((Datum::Array(arr), _)) => {
                 let elem = TypeId::of(arr.elem);

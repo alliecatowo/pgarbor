@@ -1,6 +1,6 @@
 //! `pgarbor version`. Fully implemented, no lease.
 //!
-//! Human: one line `pgarbor 0.1.0 (PostgreSQL 18.6 compatible; wire protocol 3.0-3.2; container format 1)`.
+//! Human: one line `pgarbor 0.1.0 (PostgreSQL 18.7 compatible; wire protocol 3.0-3.2; container format 1)`.
 //! `--json`: [`crate::reports::VersionReport`].
 use crate::ctx::{CliResult, Ctx};
 use crate::exit::Exit;

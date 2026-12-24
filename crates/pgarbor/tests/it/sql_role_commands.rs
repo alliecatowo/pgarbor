@@ -37,12 +37,10 @@ fn what_the_system_owns_is_neither_reassigned_nor_dropped() {
     execute(&mut s, "TABLE kept");
     // Rights are looked at first, and the message names the command.
     execute(&mut s, "SET ROLE e");
-    for (sql, verb, detail) in [
-        ("DROP OWNED BY postgres", "drop", "Only roles with privileges of role \"postgres\" may drop objects owned by it."),
-        ("REASSIGN OWNED BY e TO d", "reassign", "Only roles with privileges of role \"d\" may reassign objects to it."),
-    ] {
-        assert_eq!(refused(&mut s, sql), ("42501".into(), format!("permission denied to {verb} objects"), detail.into()), "{sql}");
-    }
+    let detail = "Only roles with privileges of role \"postgres\" may drop objects owned by it.";
+    assert_eq!(refused(&mut s, "DROP OWNED BY postgres"), ("42501".into(), "permission denied to drop objects".into(), detail.into()));
+    // As ALTER ... OWNER TO says it (18.7).
+    assert_eq!(refused(&mut s, "REASSIGN OWNED BY e TO d"), ("42501".into(), "must be able to SET ROLE \"d\"".into(), String::new()));
 }
 
 #[test]

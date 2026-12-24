@@ -419,7 +419,7 @@ pub(crate) fn store_update(
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);
     after::queue_row_events(ex, td, rowid, Some(old_row), Some(&new_row), &rechecks, updated)?;
-    constraints::check_rls_wco(ex, td, &new_row, WcoKind::ViewCheck)?;
+    constraints::check_stored_wco(ex, td, rowid, &new_row, WcoKind::ViewCheck)?;
     Ok(new_row)
 }
 

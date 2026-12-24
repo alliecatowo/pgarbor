@@ -167,7 +167,7 @@ fn statement_wco(ex: &Executor, td: &TableDesc) -> Result<StatementWco> {
 }
 
 /// The statement's checks of one kind, where [`enforce`] does not make them: the view check options of a
-/// stored row, the new row of an UPDATE that moves to another partition, or the existing row a MERGE /
+/// row that INSTEAD OF triggers returned, the new row of an UPDATE that moves to another partition, or the existing row a MERGE /
 /// `ON CONFLICT DO UPDATE` is about to change.
 pub fn check_rls_wco(ex: &mut Executor, td: &TableDesc, row: &[Datum], kind: WcoKind) -> Result<()> {
     statement_wco(ex, td)?.check(ex, td, row, None, kind)

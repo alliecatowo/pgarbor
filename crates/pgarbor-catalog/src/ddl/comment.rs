@@ -38,8 +38,9 @@
 //! (+ their indexes and owned sequences, which follow the table), types, functions, databases;
 //! each owner change rewrites that object's own ACL (`acl::aclnewowner`). Grants to or by
 //! `old_roles` on objects they do not own, and their default privileges, stay. Permission: the privileges of
-//! `old_roles` and of `new_owner` (42501 `permission denied to reassign objects` DETAIL `Only roles with
-//! privileges of role "r" may reassign objects owned by it.`). Roles that own nothing are skipped. The objects of
+//! `old_roles` (42501 `permission denied to reassign objects` DETAIL `Only roles with privileges of role
+//! "r" may reassign objects owned by it.`) and SET ROLE to `new_owner`; schemas, functions, databases
+//! and the objects of `alter_ext_owner` also meet the other conditions of their ALTER ... OWNER TO. Roles that own nothing are skipped. The objects of
 //! `postgres` and of the predefined roles belong to the system: naming such a role is 2BP01.
 //!
 //! ## DROP OWNED BY roles [CASCADE]
@@ -51,6 +52,7 @@
 use crate::ownership;
 use crate::acl::{aclnewowner, revoke_privileges, AclObject, AclRequest, RoleGraph};
 use crate::builtin;
+use crate::ddl::spec::{GrantSpec, GrantTarget, PrivilegeSet};
 use crate::depend::{self, SharedDepKind};
 use crate::errors;
 use crate::model::*;
@@ -58,16 +60,6 @@ use crate::snapshot::{CatalogSnapshot, ClassRef};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use std::collections::BTreeSet;
-
-/// The ACL-bearing object a privilege revocation works on: where its ACL lives and what it is called.
-struct AclSlot {
-    /// Whole-object address (sub_id cleared).
-    addr: ObjectAddress,
-    owner: Oid,
-    kind: AclObject,
-    name: String,
-    acl: Option<Acl>,
-}
 
 /// Name of a role for messages (XX000 when the OID is unknown).
 fn role_name(snap: &CatalogSnapshot, oid: Oid) -> Result<String> {
@@ -276,13 +268,13 @@ impl<'a> CatalogTxn<'a> {
                     ExtObject::EventTrigger(t) => t.owner,
                     ExtObject::Publication(p) => p.owner,
                     ExtObject::Subscription(s) => s.owner,
+                    ExtObject::Statistic(s) => s.owner,
                     ExtObject::ForeignDataWrapper(w) => w.owner,
                     ExtObject::ForeignServer(s) => s.owner,
                     ExtObject::PublicationRel(_)
                     | ExtObject::PublicationSchema(_)
                     | ExtObject::Aggregate(_)
                     | ExtObject::Cast(_)
-                    | ExtObject::Statistic(_)
                     | ExtObject::Transform(_)
                     | ExtObject::TsParser(_)
                     | ExtObject::TsTemplate(_)
@@ -343,17 +335,11 @@ impl<'a> CatalogTxn<'a> {
                 ExtObject::Extension(_) => ObjClass::Extension,
                 ExtObject::TsConfig(_) => ObjClass::TsConfig,
                 ExtObject::TsDict(_) => ObjClass::TsDictionary,
+                ExtObject::Statistic(_) => ObjClass::Statistic,
                 _ => continue,
             };
             self.alter_ext_owner(&ObjectAddress::new(class, oid), new_owner)?;
         }
-        let statistics: Vec<_> =
-            self.data().statistics_objects().filter(|s| old_roles.contains(&s.owner)).cloned().collect();
-        for mut s in statistics {
-            s.owner = new_owner;
-            self.put_ext(ExtObject::Statistic(s))?;
-        }
-
         for oid in self.large_objects_owned_by(old_roles)? {
             self.set_large_object_owner(oid, new_owner)?;
         }
@@ -412,76 +398,21 @@ impl<'a> CatalogTxn<'a> {
         // 1b. Policies whose TO list names the roles lose them; a policy left without roles is dropped.
         self.remove_roles_from_policies(roles)?;
 
-        // 2. Privileges granted to or by the roles, on the objects that survived step 1.
-        let env = self.env()?;
-        let mut acl_addrs: BTreeSet<ObjectAddress> = BTreeSet::new();
+        // 2. Privileges granted to the roles, on the objects that survived step 1. PG `RemoveRoleFromObjectACL`
+        // runs REVOKE ALL ... FROM role CASCADE as the current user: it takes away what that user can
+        // revoke (a superuser acts as the owner) and warns about the rest.
         for &role in roles {
-            for dep in depend::role_dependencies(env.snapshot(), role)? {
-                if dep.kind == SharedDepKind::Acl {
-                    // Column ACLs keep their sub_id: they live in the column row, not the table ACL.
-                    self.outcome.revoked.push(dep.object);
-                    acl_addrs.insert(dep.object);
-                }
+            let env = self.env()?;
+            let dependencies = depend::role_dependencies(env.snapshot(), role)?;
+            let mut objects = BTreeSet::new();
+            for dep in dependencies.iter().filter(|d| d.kind == SharedDepKind::Acl) {
+                // Column ACLs keep their sub_id here, and are revoked through their relation.
+                self.outcome.revoked.push(dep.object);
+                objects.insert(dep.object.whole());
             }
-        }
-        for addr in acl_addrs {
-            let slot = if addr.is_column() {
-                match self.column_acl_slot(env.snapshot(), &addr) {
-                    Some(s) => s,
-                    None => continue,
-                }
-            } else {
-                match self.acl_slot(env.snapshot(), &addr) {
-                    Some(s) => s,
-                    None => continue,
-                }
-            };
-            let original = match slot.acl.clone() {
-                Some(a) => a,
-                None => continue,
-            };
-            let items: Vec<AclItem> = original
-                .iter()
-                .filter(|i| roles.contains(&i.grantee))
-                .cloned()
-                .collect();
-            if items.is_empty() {
-                continue;
-            }
-            let mut working: Option<Acl> = Some(original.clone());
-            for item in items {
-                // The cascade from an earlier entry may have taken this one (two dropped roles).
-                if !working.iter().flatten().any(|a| a.grantee == item.grantee && a.grantor == item.grantor) {
-                    continue;
-                }
-                // Each entry is revoked as its grantor (PG RemoveRoleFromObjectACL). PG removes these
-                // entries silently, so the revoke's warnings are not raised here.
-                let change = revoke_privileges(&AclRequest {
-                    snapshot: env.snapshot(),
-                    kind: slot.kind,
-                    object_name: &slot.name,
-                    owner: slot.owner,
-                    current: working.as_ref(),
-                    caller: item.grantor,
-                    grantor: item.grantor,
-                    privileges: item.privileges,
-                    all: true,
-                    grantees: std::slice::from_ref(&item.grantee),
-                    grant_option: false,
-                    // Also under RESTRICT (PG `RemoveRoleFromObjectACL`).
-                    cascade: true,
-                })?;
-                working = change.acl;
-            }
-            if working.as_ref() != Some(&original) {
-                if slot.addr.is_column() {
-                    let attnum = slot.addr.sub_id as i16;
-                    self.update_relation_acl(slot.addr.oid, |r| {
-                        r.set_column_acl(attnum, working);
-                        Ok(())
-                    })?;
-                } else {
-                    self.store_acl(&slot.addr, working)?;
+            for object in objects {
+                if let Some(target) = self.revoke_target(&object) {
+                    self.revoke_all(target, role)?;
                 }
             }
         }
@@ -537,11 +468,9 @@ impl<'a> CatalogTxn<'a> {
                 return denied(format!("Only roles with privileges of role \"{name}\" may {verb} objects owned by it."));
             }
         }
+        // As for ALTER ... OWNER TO (18.7 `shdepReassignOwned`).
         if let Some(new) = new_owner {
-            if !graph.has_privs_of_role(cur, new)? {
-                let name = role_name(snap, new)?;
-                return denied(format!("Only roles with privileges of role \"{name}\" may reassign objects to it."));
-            }
+            super::schema::check_can_set_role(snap, &graph, cur, new)?;
         }
         for &old in old_roles {
             if ObjectAddress::new(ObjClass::Role, old).is_pinned() {
@@ -570,143 +499,44 @@ impl<'a> CatalogTxn<'a> {
         v
     }
 
-    /// Where the ACL of an address lives (None for objects without ACL storage: indexes, builtins,
-    /// constraints, ...). Column addresses resolve to their table.
-    /// ACL slot of a column address (`sub_id` = attnum): the owner is the relation's owner and the ACL
-    /// is the column's own (PG `attacl`). Unknown or dropped columns have no slot.
-    fn column_acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
-        let stored = self.data().relations.get(&addr.oid);
-        let r = stored.or_else(|| snap.relation(addr.oid))?;
-        let (name, acl) = r.column_acl(addr.sub_id as i16)?;
-        Some(AclSlot { addr: *addr, owner: r.owner, kind: AclObject::Column, name: name.to_string(), acl: acl.cloned() })
-    }
-
-    fn acl_slot(&self, snap: &CatalogSnapshot, addr: &ObjectAddress) -> Option<AclSlot> {
-        let d = self.data();
-        let whole = addr.whole();
-        let (owner, kind, name, acl) = match addr.class {
-            ObjClass::Namespace => {
-                let n = snap.namespace(addr.oid)?;
-                (n.owner, AclObject::Schema, n.name.clone(), n.acl.clone())
-            }
-            ObjClass::Relation => match d.relations.get(&addr.oid).or_else(|| snap.relation(addr.oid)) {
-                Some(r) => (r.owner, AclObject::Table, r.name.clone(), r.acl.clone()),
-                None => {
-                    let s = d.sequences.get(&addr.oid)?;
-                    (s.owner, AclObject::Sequence, s.name.clone(), s.acl.clone())
-                }
-            },
-            ObjClass::Type => {
-                let (owner, acl) = snap.type_owner_acl(addr.oid)?;
-                (owner, AclObject::Type, snap.type_name(addr.oid)?, acl.cloned())
-            }
-            ObjClass::Proc => match d.functions.get(&addr.oid) {
-                Some(f) => (f.owner, AclObject::Function, f.name.clone(), f.acl.clone()),
-                None => {
-                    let Some(ExtObject::BuiltinRoutineAcl(a)) = d.ext.get(&addr.oid) else { return None };
-                    let p = pgarbor_types::catalog_data::builtin_proc(addr.oid)?;
-                    (builtin::BOOTSTRAP_SUPERUSER, AclObject::Function, p.name.to_string(), a.acl.clone())
-                }
-            },
-            ObjClass::Database => {
-                let db = d.databases.get(&addr.oid)?;
-                (db.owner, AclObject::Database, db.name.clone(), db.acl.clone())
-            }
-            ObjClass::Language => {
-                let l = snap.language(addr.oid)?;
-                (l.owner, AclObject::Language, l.name, l.acl)
-            }
-            ObjClass::Tablespace => {
-                let t = snap.tablespace(addr.oid)?;
-                (t.owner, AclObject::Tablespace, t.name.clone(), t.acl.clone())
-            }
-            ObjClass::ForeignDataWrapper => match d.ext.get(&addr.oid)? {
-                ExtObject::ForeignDataWrapper(w) => {
-                    (w.owner, AclObject::ForeignDataWrapper, w.name.clone(), w.acl.clone())
-                }
-                _ => return None,
-            },
-            ObjClass::ForeignServer => match d.ext.get(&addr.oid)? {
-                ExtObject::ForeignServer(s) => (s.owner, AclObject::ForeignServer, s.name.clone(), s.acl.clone()),
-                _ => return None,
-            },
-            ObjClass::ParameterAcl => {
-                let p = d.parameter_acls.get(&addr.oid)?;
-                (builtin::BOOTSTRAP_SUPERUSER, AclObject::Parameter, p.name.clone(), Some(p.acl.clone()))
-            }
-            _ => return None,
-        };
-        Some(AclSlot { addr: whole, owner, kind, name, acl })
-    }
-
-    /// Write back the ACL of an address (`None` = equal to the default).
-    fn store_acl(&mut self, addr: &ObjectAddress, acl: Option<Acl>) -> Result<()> {
-        match addr.class {
-            ObjClass::Namespace if self.data().namespaces.contains_key(&addr.oid) => {
-                self.update_namespace(addr.oid, |n| {
-                    n.acl = acl;
-                    Ok(())
-                })
-            }
-            ObjClass::Namespace => {
-                let owner = self.snapshot()?.namespace(addr.oid).map(|n| n.owner);
-                let owner = owner.ok_or_else(|| errors::cache_lookup_failed("schema", addr.oid))?;
-                self.store_builtin_schema_acl(addr.oid, owner, acl)
-            }
+    /// The GRANT target of an address that carries an ACL (None: the object went with step 1, or its grants
+    /// are handled apart, as default privileges and large objects are).
+    fn revoke_target(&self, object: &ObjectAddress) -> Option<GrantTarget> {
+        let snapshot = self.env.snapshot();
+        let data = self.data();
+        let oid = object.oid;
+        let exists = match object.class {
             ObjClass::Relation => {
-                if self.data().relations.contains_key(&addr.oid) || builtin::builtin_relation(addr.oid).is_some() {
-                    self.update_relation_acl(addr.oid, |r| {
-                        r.acl = acl;
-                        Ok(())
-                    })
-                } else {
-                    self.update_sequence(addr.oid, |s| {
-                        s.acl = acl;
-                        Ok(())
-                    })
-                }
+                data.relations.contains_key(&oid) || data.sequences.contains_key(&oid) || snapshot.relation(oid).is_some()
             }
-            ObjClass::Type => self.store_type_acl(addr.oid, acl),
-            ObjClass::Proc if pgarbor_types::catalog_data::builtin_proc(addr.oid).is_some() => {
-                self.put_ext(ExtObject::BuiltinRoutineAcl(BuiltinRoutineAcl { oid: addr.oid, acl }))
-            }
-            ObjClass::Proc => self.update_function(addr.oid, |f| {
-                f.acl = acl;
-                Ok(())
-            }),
-            ObjClass::Database => self.update_database(addr.oid, |d| {
-                d.acl = acl;
-                Ok(())
-            }),
-            ObjClass::Language => {
-                let language = self.snapshot()?.language(addr.oid);
-                let mut language = language.ok_or_else(|| errors::cache_lookup_failed("language", addr.oid))?;
-                language.acl = acl;
-                self.put_ext(ExtObject::Language(language))
-            }
-            ObjClass::Tablespace => self.update_tablespace(addr.oid, |t| {
-                t.acl = acl;
-                Ok(())
-            }),
             ObjClass::ParameterAcl => {
-                let name = self.data().parameter_acls.get(&addr.oid).map(|p| p.name.clone());
-                let name = name.ok_or_else(|| errors::cache_lookup_failed("parameter ACL", addr.oid))?;
-                self.store_parameter_acl(Some(addr.oid), name, acl)
+                return data.parameter_acls.get(&oid).map(|p| GrantTarget::Parameter(p.name.clone()));
             }
-            ObjClass::Language | ObjClass::Tablespace | ObjClass::ForeignDataWrapper | ObjClass::ForeignServer => {
-                match self.ext_object(addr.oid) {
-                    Some(ExtObject::Language(l)) => self.put_ext(ExtObject::Language(Language { acl, ..l })),
-                    Some(ExtObject::ForeignDataWrapper(w)) => {
-                        self.put_ext(ExtObject::ForeignDataWrapper(ForeignDataWrapper { acl, ..w }))
-                    }
-                    Some(ExtObject::ForeignServer(s)) => {
-                        self.put_ext(ExtObject::ForeignServer(ForeignServer { acl, ..s }))
-                    }
-                    _ => self.store_builtin_object_acl(addr.class, addr.oid, acl),
-                }
-            }
-            _ => Ok(()),
-        }
+            ObjClass::Namespace
+            | ObjClass::Type
+            | ObjClass::Proc
+            | ObjClass::Database
+            | ObjClass::Language
+            | ObjClass::Tablespace
+            | ObjClass::ForeignDataWrapper
+            | ObjClass::ForeignServer => true,
+            _ => false,
+        };
+        exists.then_some(GrantTarget::Object(*object))
+    }
+
+    /// `REVOKE ALL ON target FROM role CASCADE`.
+    pub(crate) fn revoke_all(&mut self, target: GrantTarget, role: Oid) -> Result<()> {
+        let spec = GrantSpec {
+            target,
+            privileges: PrivilegeSet::All,
+            grantees: vec![role],
+            grant_option: false,
+            grantor: self.current_user(),
+            columns: Vec::new(),
+            cascade: true,
+        };
+        self.grant_object_privileges(&spec, true)
     }
 }
 

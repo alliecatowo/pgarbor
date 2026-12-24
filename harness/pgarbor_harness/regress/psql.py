@@ -2,7 +2,7 @@
 
 Lease HAR-16.
 
-No local psql is required or used: psql 18.6 from ``config.PG_IMAGE`` runs in a throwaway
+No local psql is required or used: psql 18.7 from ``config.PG_IMAGE`` runs in a throwaway
 container on the host network so it can reach any loopback target (PG oracle on 54319 or a
 PGArbor server on an ephemeral port).
 

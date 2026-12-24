@@ -106,10 +106,10 @@ fn convert(results: Vec<FfiResult>) -> PgaResult {
     }
 }
 
-/// Engine version string, e.g. "18.6". Static.
+/// Engine version string, e.g. "18.7". Static.
 #[unsafe(no_mangle)]
 pub extern "C" fn pga_version() -> *const c_char {
-    c"18.6".as_ptr()
+    c"18.7".as_ptr()
 }
 
 #[unsafe(no_mangle)]
