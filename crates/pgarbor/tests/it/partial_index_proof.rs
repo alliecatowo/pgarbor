@@ -21,3 +21,22 @@ fn predicates_over_names_and_text_are_proven_from_the_conditions() {
         );
     }
 }
+
+#[test]
+fn pattern_operators_are_estimated_like_the_comparisons() {
+    let db = Database::in_memory().expect("create");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
+    s.simple_query(
+        "CREATE TABLE p(f text COLLATE \"C\"); INSERT INTO p SELECT chr(65 + g % 26) || 'AAA' FROM generate_series(0, 999) g; ANALYZE p",
+    )
+    .expect("setup");
+    let mut top = |test: &str| {
+        let out = s.simple_query(&format!("EXPLAIN SELECT * FROM p WHERE f {test} 'D'")).expect("explain");
+        let StatementResult::Rows { rows, .. } = &out.last().expect("a statement").result else { panic!("expected rows") };
+        let Datum::Text(line) = &rows[0][0] else { panic!("expected text") };
+        line.split(" width").next().unwrap_or_default().to_string()
+    };
+    for (pattern, plain) in [("~<~", "<"), ("~<=~", "<="), ("~>~", ">"), ("~>=~", ">=")] {
+        assert_eq!(top(pattern), top(plain), "{pattern}");
+    }
+}
