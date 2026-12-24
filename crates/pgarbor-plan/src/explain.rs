@@ -1368,13 +1368,30 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
         && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
-/// The output of the scan under a DELETE: PG's scan returns only the row identity, the deleted row is read back by it.
-fn delete_scan_output(slot: Option<u32>, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+/// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
+/// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
+fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
     if !is_plain_scan(child) {
         return None;
     }
     let rowid = child.vars.get(slot? as usize)?.clone();
-    Some((vec![rowid], terms_level(child)))
+    let mut exprs = match op {
+        ModifyOp::Delete => Vec::new(),
+        ModifyOp::Update => {
+            // Field and element assignments have no expression form here yet (PG merges them into one
+            // FieldStore per column): keep the input row as the output rather than refuse the EXPLAIN.
+            let assigned = |(_, v): &(i16, BoundExpr)| v.any(&mut |x| matches!(x.kind, ExprKind::FieldAssign(_) | ExprKind::SubscriptAssign(_)));
+            if assigns.iter().any(assigned) {
+                return None;
+            }
+            let mut sorted: Vec<&(i16, BoundExpr)> = assigns.iter().collect();
+            sorted.sort_by_key(|(attnum, _)| *attnum);
+            sorted.into_iter().map(|(_, value)| over_input(value, child)).collect()
+        }
+        ModifyOp::Insert | ModifyOp::Merge => return None,
+    };
+    exprs.push(rowid);
+    Some((exprs, terms_level(child)))
 }
 
 /// A table scan, possibly under filters: its output is the table row.
@@ -1401,8 +1418,8 @@ fn ann_shown(
         NodeKind::NestedLoop(n) => Some(n.inner_params.clone()),
         _ => None,
     };
-    let delete_slot = match &node.kind {
-        NodeKind::ModifyTable(m) if m.op == ModifyOp::Delete => m.rowid_slot,
+    let dml = match &node.kind {
+        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default())),
         _ => None,
     };
     let mut under: Vec<Known> = Vec::new();
@@ -1416,7 +1433,7 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            child_pend.output = delete_scan_output(delete_slot, child);
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns)| dml_scan_output(*op, *slot, assigns, child));
         }
         let given = ann(st, child, child_pend, outer, visited);
         if params.is_some() {
