@@ -61,3 +61,17 @@ fn an_uncorrelated_quantified_sub_select_reads_a_volatile_function_once() {
         c.sql("main", "DROP SEQUENCE s");
     }
 }
+
+#[test]
+fn intersect_and_except_read_their_inputs_before_the_first_row() {
+    let c = Cli::new();
+    c.init();
+    c.sql("main", "CREATE TABLE t (a int)");
+    c.sql("main", "INSERT INTO t VALUES (1), (2), (3)");
+    for op in ["INTERSECT", "INTERSECT ALL", "EXCEPT", "EXCEPT ALL"] {
+        let sql = format!("SELECT * FROM (SELECT 6 / (3 - a) FROM t {op} SELECT 6 / (3 - a) FROM t WHERE a < 3) s LIMIT 1");
+        let output = c.sql("main", &sql);
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["statements"][0]["error"]["sqlstate"], json!("22012"), "{sql}");
+    }
+}
