@@ -115,48 +115,6 @@ pub fn push_down_quals(
     Ok(wrap_residual(plan, top))
 }
 
-/// Whether `qual` may tell apart the values a grouping under a nondeterministic collation keeps together: it
-/// reads a grouped column (one `grouped` knows) of such a collation otherwise than by comparing it under that
-/// collation. Such a condition has to be applied to the groups, not to the rows below them.
-pub(crate) fn splits_groups(env: &CatalogEnv, qual: &BoundExpr, grouped: &dyn Fn(&BoundExpr) -> bool) -> bool {
-    let merging = |e: &BoundExpr| {
-        e.collation != 0 && grouped(e) && crate::partitionwise::merging(env, e.collation)
-    };
-    let compares = |op: &OpRef| matches!(op.name.as_str(), "=" | "<>" | "<" | "<=" | ">" | ">=");
-    let whole = |e: &mut BoundExpr, collation: Oid| {
-        let key = strip_collate(e);
-        if merging(key) && key.collation == collation {
-            *e = BoundExpr::null(e.ty);
-        }
-    };
-    let rest = qual.clone().transform(&mut |mut e: BoundExpr| -> Result<BoundExpr> {
-        match &mut e.kind {
-            ExprKind::Op(o) if compares(&o.op) => {
-                let collation = o.op.collation;
-                o.args.iter_mut().for_each(|a| whole(a, collation));
-            }
-            ExprKind::ScalarArrayOp(a) if compares(&a.op) => whole(&mut a.left, a.op.collation),
-            // `CASE x WHEN v` compares `x` as each of its arms does.
-            ExprKind::Case(c) => {
-                if let Some(tested) = &mut c.arg {
-                    let collation = strip_collate(tested).collation;
-                    let as_tested = |cond: &BoundExpr| {
-                        matches!(&cond.kind, ExprKind::Op(o) if compares(&o.op) && o.op.collation == collation)
-                    };
-                    if c.arms.iter().all(|arm| as_tested(&arm.cond)) {
-                        whole(tested, collation);
-                    }
-                }
-            }
-            ExprKind::NullTest(t) if merging(&t.arg) => t.arg = BoundExpr::null(t.arg.ty),
-            _ => {}
-        }
-        Ok(e)
-    });
-    // A condition that cannot be read through stays where it is.
-    rest.map_or(true, |rest| rest.any(&mut |e| merging(e)))
-}
-
 /// Derive implied constant quals from equalities (module docs); returns the extra quals only.
 pub fn derive_constant_quals(st: &mut PlannerState, quals: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
     let _ = &*st;

@@ -577,6 +577,9 @@ pub(crate) fn for_each_expr_mut(kind: &mut NodeKind, f: &mut ExprFn<'_>) -> Resu
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
         NodeKind::Append(n) => {
+            for k in n.merge.iter_mut() {
+                f(&mut k.expr, Scope::Own)?;
+            }
             if let Some(prune) = &mut n.prune {
                 prune.each_expr_mut(&mut |e| f(e, Scope::NoRow))?;
             }
@@ -811,6 +814,7 @@ pub(crate) fn collect_exprs<'a>(kind: &'a NodeKind, out: &mut Vec<&'a BoundExpr>
         | NodeKind::Materialize(_)
         | NodeKind::LockRows(_) => {}
         NodeKind::Append(n) => {
+            out.extend(n.merge.iter().map(|k| &k.expr));
             if let Some(prune) = &n.prune {
                 prune.exprs(out);
             }
@@ -1034,7 +1038,7 @@ fn elide_identity_project(node: &mut PlanNode) {
     if !is_identity_project(node) {
         return;
     }
-    let placeholder = PlanNode::new(NodeKind::Append(AppendNode { children: Vec::new(), rels: Vec::new(), prune: None, removed: 0 }), Vec::new());
+    let placeholder = PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
     let old = std::mem::replace(node, placeholder);
     let PlanNode { kind, out, est, props, vars, ordering, level } = old;
     match kind {

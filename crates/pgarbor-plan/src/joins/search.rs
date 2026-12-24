@@ -23,9 +23,9 @@ use crate::scan_cost::{Cost, SortSize};
 /// From this many members on, not every order is looked at.
 const TOO_MANY: usize = 12;
 
-pub(crate) struct Search<'s> {
+pub(crate) struct Search {
     pub p: Problem,
-    pub from: &'s LogicalPlan,
+    pub from: Rc<LogicalPlan>,
     pub rels: Vec<Rel>,
     pub at: HashMap<Relids, usize>,
     /// The order the rows are wanted in, or grouped by, if `any_order`.
@@ -51,8 +51,8 @@ fn is_false(e: &BoundExpr) -> bool {
     matches!(&e.kind, ExprKind::Const(v) if !matches!(v, Datum::Bool(true)))
 }
 
-impl<'s> Search<'s> {
-    pub fn new(p: Problem, from: &'s LogicalPlan, first_rows: bool) -> Search<'s> {
+impl Search {
+    pub fn new(p: Problem, from: Rc<LogicalPlan>, first_rows: bool) -> Search {
         Search {
             p,
             from,
@@ -980,7 +980,8 @@ impl<'s> Search<'s> {
             let known = i.relids.or(i.needs);
             let checked = |c: usize| {
                 let serial = self.p.clauses[c].serial;
-                self.movable_into(c, i.relids, known) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
+                // An input does not check a condition with a sub-select (`Search::checks`): it stays on the join.
+                (self.movable_into(c, i.relids, known) && !self.p.has_plan(c)) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
             };
             clauses.retain(|c| !checked(*c));
         }
@@ -1152,7 +1153,7 @@ impl<'s> Search<'s> {
         for e in &by {
             plain.push(self.p.plain(e)?);
         }
-        let (distinct, guess) = join_size::groups(st, self.from, &plain, calls)?;
+        let (distinct, guess) = join_size::groups(st, &self.from, &plain, calls)?;
         let found = remembered(i.input(), calls, if guess { calls } else { distinct }, st.ctx.options.hash_mem);
         let Input { cost, again, .. } = found.input;
         Ok(Some(Path {
@@ -1231,7 +1232,7 @@ impl<'s> Search<'s> {
         if entry.is_some_and(|e| crate::join::is_unique_by(st, &e.plan, &plain)) {
             return Ok(Some(with(by, Unique::Already, rel.rows, input.cost, input.keys.clone())));
         }
-        let (groups, _) = join_size::groups(st, self.from, &plain, rel.rows)?;
+        let (groups, _) = join_size::groups(st, &self.from, &plain, rel.rows)?;
         let count = by.exprs.len();
         let sorted = by.sorts.then(|| {
             let size = SortSize { rows: rel.rows, width: input.width, kept: None, memory: st.ctx.options.work_mem };

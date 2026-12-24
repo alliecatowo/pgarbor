@@ -8,7 +8,7 @@ use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
 use super::classes::{Classes, Operators};
-use super::paths::{Path, Rel, Scanned, What};
+use super::paths::{Key, Path, Rel, Scanned, What};
 use super::problem::{above, forced_null, is_column, kind_of, Entry, Kind, Problem, Tree, Visible};
 use super::relids::{NullSets, Relids, LIMIT};
 use super::search::Search;
@@ -17,6 +17,7 @@ use crate::index::{self, Choice, Pick};
 use crate::join::MARK_LEVEL;
 use crate::join_cost::{keeps_rows, Input};
 use crate::logical::{LogicalFilter, LogicalNode, LogicalPlan, ScanSource};
+use crate::paths::Goal;
 use crate::planner::CTID_ATTNUM;
 use crate::plan::{NodeKind, PlanNode, ScanDirection, SortKeySpec, TableRef};
 use crate::pushdown::{is_strict_for_rels, is_volatile};
@@ -37,6 +38,7 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
         base: Relids::EMPTY,
         outer: Relids::EMPTY,
         specials: Vec::new(),
+        fixed: Relids::EMPTY,
         clauses: Vec::new(),
         domains: Vec::new(),
         classes: Classes::default(),
@@ -135,6 +137,7 @@ impl Problem {
                     read_by: Relids::EMPTY,
                     rows: 1.0,
                     node: None,
+                    others: Vec::new(),
                 };
                 if let Some(place) = self.entries.get_mut(id as usize) {
                     *place = Some(entry);
@@ -319,6 +322,7 @@ impl Problem {
             }
             let rows;
             let mut node = None;
+            let mut others = Vec::new();
             if table {
                 rows = match &plan.node {
                     LogicalNode::Scan(scan) => crate::cost::estimate_scan_rows(st, scan)?,
@@ -326,9 +330,13 @@ impl Problem {
                 };
             } else {
                 plan = crate::pushdown::push_down_quals(st, plan, quals)?;
-                let planned = crate::planner::plan_logical(st, &plan)?;
+                let goal = Goal { every_order: true, ..Goal::default() };
+                let rel = crate::planner::at_level(st, plan.level, |st| crate::upper::paths(st, &plan, goal))?;
+                let best = Rc::clone(rel.cheapest()?);
+                let planned = best.build(st)?;
                 rows = planned.est.rows;
                 node = Some(planned);
+                others = rel.paths.into_iter().filter(|p| !Rc::ptr_eq(p, &best) && !p.order.is_empty()).collect();
             }
             let mut reads = Vec::new();
             if let Some(node) = &node {
@@ -336,6 +344,7 @@ impl Problem {
             }
             if let Some(entry) = self.entry_mut(id) {
                 (entry.plan, entry.rows, entry.node, entry.reads) = (plan, clamp_rows(rows), node, reads);
+                entry.others = others;
             }
         }
         for id in self.base.iter() {
@@ -421,7 +430,7 @@ impl Entry {
     }
 }
 
-impl Search<'_> {
+impl Search {
     /// The ways to read each range entry.
     pub fn read_entries(&mut self, st: &mut PlannerState) -> Result<()> {
         for id in self.p.base.iter() {
@@ -446,6 +455,7 @@ impl Search<'_> {
                 self.table_paths(st, id, at)?;
             } else {
                 self.plan_paths(st, id, at)?;
+                self.other_paths(st, id, at)?;
             }
             self.rels[at].settle();
         }
@@ -491,6 +501,113 @@ impl Search<'_> {
         Ok(())
     }
 
+    /// The ways to read a sub-select, or the tables of a tree, in an order that is of use, and for given outer rows.
+    fn other_paths(&mut self, st: &mut PlannerState, id: u32, at: usize) -> Result<()> {
+        let Some(entry) = self.p.entry(id) else { return Ok(()) };
+        if !entry.reads_all.is_empty() || matches!(self.rels[at].paths.as_slice(), [only] if matches!(only.what, What::Nothing)) {
+            return Ok(());
+        }
+        let plan = entry.plan.clone();
+        for path in entry.others.clone() {
+            self.offer_upper(st, at, path)?;
+        }
+        if !crate::append::is_append_rel(st, &plan) {
+            return Ok(());
+        }
+        for order in self.orders_of(st, id, at) {
+            let goal = Goal { order, fraction: if self.first_rows { 1.0 } else { 0.0 }, ..Goal::default() };
+            for path in crate::upper::paths(st, &plan, goal)?.paths {
+                if !path.order.is_empty() {
+                    self.offer_upper(st, at, path)?;
+                }
+            }
+        }
+        let banned = self.p.entry(id).map(|e| e.read_by).unwrap_or_default();
+        let any = |_: &BoundExpr, _: pgarbor_common::Oid, _: &super::classes::Class| true;
+        let equal = self.p.column_equalities(st, id, banned, &any);
+        for needs in self.outer_sets(id, &equal) {
+            let (plan, checks) = self.with_checks(st, id, needs)?;
+            let goal = Goal { loops: Some(self.repeated(st, id, needs)?), ..Goal::default() };
+            let best = Rc::clone(crate::upper::paths(st, &plan, goal)?.cheapest()?);
+            let node = best.build(st)?;
+            if !crate::join::searches_by_outer(&node) {
+                continue;
+            }
+            let rel = &self.rels[at];
+            let path = Path {
+                relids: rel.relids,
+                rows: best.rows.max(1.0).min(rel.rows),
+                cost: best.cost,
+                again: best.cost,
+                disabled: best.disabled,
+                width: rel.width,
+                keys: Vec::new(),
+                needs,
+                checks,
+                searches: false,
+                keeps_rows: false,
+                goes_back: false,
+                what: What::Plan(Box::new(node)),
+            };
+            self.rels[at].add(path);
+        }
+        Ok(())
+    }
+
+    fn offer_upper(&mut self, st: &PlannerState, at: usize, upper: Rc<crate::paths::Path>) -> Result<()> {
+        let keys = self.p.known_keys(st, &upper.order)?;
+        let rel = &self.rels[at];
+        let keys = self.useful(rel, &keys);
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let path = Path {
+            relids: rel.relids,
+            rows: rel.rows,
+            cost: upper.cost,
+            again: upper.cost,
+            disabled: upper.disabled,
+            width: rel.width,
+            keys,
+            needs: Relids::EMPTY,
+            checks: Vec::new(),
+            searches: false,
+            keeps_rows: false,
+            goes_back: false,
+            what: What::Upper(upper),
+        };
+        self.rels[at].add(path);
+        Ok(())
+    }
+
+    /// The orders of entry `id` that something above it could use: that of the result, and those of join keys.
+    fn orders_of(&mut self, st: &PlannerState, id: u32, at: usize) -> Vec<Vec<SortKeySpec>> {
+        let own = Relids::one(id);
+        let mut out: Vec<Vec<SortKeySpec>> = Vec::new();
+        let wanted: Vec<Key> = self.keys.clone();
+        let whole: Vec<SortKeySpec> = wanted.iter().map_while(|k| self.p.sort_key(st, k, own).ok()).collect();
+        if !whole.is_empty() {
+            out.push(whole);
+        }
+        let mut keys: Vec<Key> = Vec::new();
+        for (class, c) in self.p.classes.each() {
+            if c.members.iter().any(|m| m.relids == own) {
+                keys.push(Key { class, family: c.families.first().copied().unwrap_or_default(), descending: false, nulls_first: false });
+            }
+        }
+        for key in keys {
+            if self.useful(&self.rels[at], std::slice::from_ref(&key)).is_empty() {
+                continue;
+            }
+            if let Ok(spec) = self.p.sort_key(st, &key, own) {
+                if !out.iter().any(|o| o[0] == spec) {
+                    out.push(vec![spec]);
+                }
+            }
+        }
+        out
+    }
+
     fn nothing(&mut self, at: usize, node: PlanNode) {
         let Input { cost, again, .. } = Input::of(&node);
         let rel = &mut self.rels[at];
@@ -520,8 +637,7 @@ impl Search<'_> {
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
         let mut out: Vec<usize> = joins.into_iter().filter(|c| self.movable_into(*c, own, known)).collect();
         out.extend(self.p.join_equalities(st, known, needs, own, false));
-        let has_plan = |c: &usize| self.p.clauses[*c].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)));
-        out.retain(|c| !has_plan(c));
+        out.retain(|c| !self.p.has_plan(*c));
         out
     }
 
@@ -572,6 +688,18 @@ impl Search<'_> {
             return Ok(());
         }
         // Searches for the values of outer rows.
+        let banned = self.p.entry(id).map(|e| e.read_by).unwrap_or_default();
+        let equal = self.column_searches(st, id, &table, banned);
+        for needs in self.outer_sets(id, &equal) {
+            self.searches(st, id, at, &names, needs)?;
+        }
+        Ok(())
+    }
+
+    /// The sets of outer rows whose values could find rows of entry `id` (PG `consider_index_join_clauses`): by its join
+    /// conditions, and by the equalities `equal` that follow from others.
+    fn outer_sets(&self, id: u32, equal: &[usize]) -> Vec<Relids> {
+        let relids = Relids::one(id);
         let read_by = self.p.entry(id).map(|e| e.read_by).unwrap_or_default();
         let nulled_by = self.p.entry(id).map(|e| e.nulled_by).unwrap_or_default();
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
@@ -583,9 +711,8 @@ impl Search<'_> {
                 searched.push(c);
             }
         }
-        let equal = self.column_searches(st, id, &table, read_by);
         let mut sets: Vec<Relids> = Vec::new();
-        for c in searched.iter().chain(&equal) {
+        for c in searched.iter().chain(equal) {
             let clause = &self.p.clauses[*c];
             let set = clause.relids.minus(relids);
             if set.is_empty() || sets.contains(&set) {
@@ -610,10 +737,7 @@ impl Search<'_> {
             }
             sets.push(set);
         }
-        for needs in sets {
-            self.searches(st, id, at, &names, needs)?;
-        }
-        Ok(())
+        sets
     }
 
     /// The equalities of the classes with an index key of the table, or with its `ctid`.
@@ -694,7 +818,7 @@ impl Search<'_> {
                 if let Some(by) = &s.unique {
                     let raw = s.right.iter().filter_map(|e| self.p.entry(e)).map(|e| e.rows).product::<f64>();
                     let exprs: Vec<BoundExpr> = by.exprs.iter().map(|e| self.p.plain(e)).collect::<Result<_>>()?;
-                    rows = rows.min(crate::join_size::groups(st, self.from, &exprs, raw)?.0);
+                    rows = rows.min(crate::join_size::groups(st, &self.from, &exprs, raw)?.0);
                 }
             }
             least = Some(least.map_or(rows, |l| l.min(rows)));
@@ -750,7 +874,7 @@ impl Search<'_> {
         let mut out: Vec<SortKeySpec> = Vec::new();
         for (_, class) in self.p.classes.each() {
             for m in class.members.iter().filter(|m| m.relids == own && !is_column(&m.expr) && !is_volatile(&m.expr)) {
-                if let Ok(expr) = self.p.plain(&m.expr) {
+                if let Ok(expr) = self.p.plain(&m.expr).map(|e| crate::join::sort_key(&e, class.collation)) {
                     out.push(SortKeySpec { expr, descending: false, nulls_first: false, collation: class.collation, using_op: None });
                 }
             }

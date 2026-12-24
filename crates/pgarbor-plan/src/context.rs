@@ -29,6 +29,9 @@ pub struct PlanOptions {
     pub enable_hashagg: bool,
     pub enable_incremental_sort: bool,
     pub enable_sort: bool,
+    pub enable_presorted_aggregate: bool,
+    pub enable_group_by_reordering: bool,
+    pub enable_distinct_reordering: bool,
     pub enable_material: bool,
     pub enable_memoize: bool,
     pub enable_partition_pruning: bool,
@@ -92,6 +95,9 @@ impl Default for PlanOptions {
             enable_hashagg: true,
             enable_incremental_sort: true,
             enable_sort: true,
+            enable_presorted_aggregate: true,
+            enable_group_by_reordering: true,
+            enable_distinct_reordering: true,
             enable_material: true,
             enable_memoize: true,
             enable_partition_pruning: true,
@@ -174,6 +180,9 @@ pub struct PlannerState<'a> {
     pub ctes: Vec<CteDef>,
     /// For EXPLAIN: `(level, sub-link, sub-plan)` of every conversion (`subplan::name_subplans`).
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
+    pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    pub(crate) planning_ahead: bool,
     /// CTEs of the WITH lists being planned whose bodies read outer columns, with those columns as the level that owns
     /// the list names them (`cte::unregister_ctes` hands them to `BindCtes`).
     pub cte_binds: Vec<CteBind>,
@@ -249,6 +258,8 @@ pub struct PlannerState<'a> {
     /// What the nodes above the one that is planned next want of its rows. Taken by the first node that decides
     /// itself what it reads.
     pub wanted: Option<Wanted>,
+    /// The statement has an `ORDER BY` somewhere.
+    pub orders_rows: bool,
 }
 
 impl<'a> PlannerState<'a> {
@@ -259,7 +270,10 @@ impl<'a> PlannerState<'a> {
             ctes: Vec::new(),
             cte_binds: Vec::new(),
             converted: Vec::new(),
+            preplanned: Vec::new(),
+            planning_ahead: false,
             wanted: None,
+            orders_rows: false,
             result_outputs: Default::default(),
             cte_scopes: Vec::new(),
             level_cte_scopes: Vec::new(),

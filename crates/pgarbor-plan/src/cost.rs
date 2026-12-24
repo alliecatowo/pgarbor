@@ -21,7 +21,7 @@
 //!   inner_cost`.
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
 use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
@@ -163,7 +163,21 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
                 DEFAULT_UNK_SEL
             }
         }
+        ExprKind::BooleanTest(t) => boolean_test(t.test, sel_of(&t.arg)),
+        // `boolvarsel` without statistics, `function_selectivity`.
+        ExprKind::Column(_) | ExprKind::Param(_) => 0.5,
+        ExprKind::FuncCall(_) => 0.333_333_3,
         _ => DEFAULT_UNK_SEL,
+    }
+}
+
+/// `booltestsel` without statistics, if the tested expression is true in the share `is_true` of the rows.
+pub(crate) fn boolean_test(test: BoolTestKind, is_true: f64) -> f64 {
+    match test {
+        BoolTestKind::IsUnknown => DEFAULT_UNK_SEL,
+        BoolTestKind::IsNotUnknown => NOT_EQ_SEL,
+        BoolTestKind::IsTrue | BoolTestKind::IsNotFalse => is_true,
+        BoolTestKind::IsFalse | BoolTestKind::IsNotTrue => 1.0 - is_true,
     }
 }
 
