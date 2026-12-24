@@ -107,3 +107,15 @@ fn the_queue_for_a_row() {
         assert_eq!(finished.recv().expect("a result"), Ok(()));
     }
 }
+
+#[test]
+fn a_strong_lock_on_another_branch_leaves_the_fast_path() {
+    let db = Database::in_memory().expect("create");
+    let mut main = session(&db, "main");
+    execute(&mut main, "CREATE TABLE t (v int)");
+    db.create_branch("other", "main").expect("branch");
+    let mut other = session(&db, "other");
+    execute(&mut other, "BEGIN; LOCK TABLE t IN ACCESS EXCLUSIVE MODE");
+    execute(&mut main, "BEGIN; SELECT * FROM t");
+    assert_eq!(relations(&mut main), ["t AccessShareLock true"]);
+}

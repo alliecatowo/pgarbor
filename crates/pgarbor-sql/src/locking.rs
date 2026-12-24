@@ -246,9 +246,13 @@ pub(crate) fn rewrite(toks: Vec<TokenWithSpan>, src: &SourceMap) -> Result<Vec<T
             out.push(word("LIMIT", None, Keyword::LIMIT, span));
             out.push(word("ALL", None, Keyword::ALL, span));
         }
-        // One clause only, on one side of the limit.
+        // One clause only, on one side of the limit; `FOR READ ONLY` is one.
+        let says_read_only = words.get(end..).is_some_and(|w| w.starts_with(&["FOR".into(), "READ".into(), "ONLY".into()]));
+        if says_read_only && !read_only && end == i {
+            return Err(token_problem(sig[end + 1], src));
+        }
         let again = words.get(end).is_some_and(|w| w == "FOR") && (end > i || read_only);
-        if again && strength_at(&words, end + 1).is_some() {
+        if again && (says_read_only || strength_at(&words, end + 1).is_some()) {
             return Err(token_problem(sig[end], src));
         }
         out.append(&mut clause);

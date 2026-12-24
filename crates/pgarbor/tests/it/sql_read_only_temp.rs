@@ -41,3 +41,22 @@ fn temporary_tables_need_temporary_on_the_database() {
     assert_eq!(e.sqlstate.code(), "42501");
     assert_eq!(e.message, "permission denied to create temporary tables in database \"postgres\"");
 }
+
+#[test]
+fn a_transaction_that_dropped_a_temporary_table_cannot_be_prepared() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db, "main");
+    for work in [
+        "INSERT INTO t VALUES (1); DROP TABLE t",
+        "DROP TABLE t",
+        "CREATE TEMP TABLE u(a int); DROP TABLE u",
+        "SAVEPOINT p; DROP TABLE t; ROLLBACK TO p",
+    ] {
+        execute(&mut s, "DROP TABLE IF EXISTS t; CREATE TEMP TABLE t(a int)");
+        execute(&mut s, "BEGIN");
+        execute(&mut s, work);
+        let e = s.simple_query("PREPARE TRANSACTION 'p'").expect_err(work);
+        assert_eq!(e.sqlstate.code(), "0A000", "{work}");
+        assert_eq!(e.message, "cannot PREPARE a transaction that has operated on temporary objects");
+    }
+}

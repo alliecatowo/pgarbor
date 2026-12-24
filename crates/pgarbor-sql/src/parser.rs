@@ -6414,7 +6414,7 @@ pub(crate) const NO_FROM_MARKER: &str = "\0pgarbor no from";
 fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let word = |i: Option<usize>| i.and_then(|i| bare_word(&toks[i].token));
     let mut out = Vec::with_capacity(toks.len());
-    // Whether a SELECT was seen at each level of parentheses: `AS SELECT` after one is a column label.
+    // Whether a SELECT or RETURNING was seen at each level of parentheses: `AS SELECT` after one is a column label.
     let mut selects = vec![false];
     let mut first = None;
     let (mut previous, mut marked) = (None, None);
@@ -6451,6 +6451,10 @@ fn mark_empty_select_list(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 *top = true;
             }
             marked = Some(i);
+        } else if word(Some(i)).as_deref() == Some("RETURNING") {
+            if let Some(top) = selects.last_mut() {
+                *top = true;
+            }
         } else if word(Some(i)).as_deref() == Some("ALL") && previous.is_some() && previous == marked {
             marked = Some(i);
         }

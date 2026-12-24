@@ -270,6 +270,8 @@ pub struct Txn {
     pub(crate) detached_sequences: Option<HashMap<RelId, SequenceState>>,
     pub(crate) savepoints: Vec<Savepoint>,
     pub(crate) new_storage: crate::savepoint::NewStorage,
+    /// See [`Txn::note_temp_drop`].
+    pub(crate) dropped_temp: bool,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
     /// Format features of the data written ([`Txn::require_feature`]).
@@ -395,6 +397,7 @@ impl Txn {
             savepoints: Vec::new(),
             new_storage: Default::default(),
             storage_changes: Vec::new(),
+            dropped_temp: false,
             features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
@@ -880,10 +883,14 @@ impl Txn {
         };
         let seq = head.snapshot.commit_seq();
         let Some(snapshot) = self.snapshot.as_mut() else { return Ok(()) };
-        if seq == snapshot.commit_seq || snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq) {
+        if seq == snapshot.commit_seq {
             return Ok(());
         }
+        // A commit shows its head before it records what it did to storage, so the same head can have more to tell.
         let changed = self.engine.storage_changes.since(self.branch, self.database, snapshot.commit_seq);
+        if snapshot.later.as_ref().is_some_and(|l| l.commit_seq() == seq && *l.changed() == changed) {
+            return Ok(());
+        }
         snapshot.later = Some(Arc::new(LaterCatalog::new(head.tree, head.shared, seq, changed)));
         Ok(())
     }
@@ -1301,10 +1308,11 @@ impl Txn {
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
         self.stop_running();
-        self.engine.storage_changes.remove_reader(self.id);
+        // In this order: an importer that still finds the snapshot registers while the changes are kept.
         if self.has_exported_snapshots() {
             self.engine.exported.forget(self.id);
         }
+        self.engine.storage_changes.remove_reader(self.id);
         let res = self.engine.locks().release_txn(self.session.id, self.id);
         self.engine.sessions().reopen(self.id);
         self.finished = true;
@@ -1409,5 +1417,28 @@ mod paired_snapshot_tests {
         assert!(writer.is_none());
         assert_eq!(data.commit_seq, engine.container().snapshot().commit_seq());
         assert!(xid < xids.xmax && !xids.running.contains(&xid), "{xids:?}");
+    }
+
+    /// A commit shows its head, then records its storage changes: a statement between the two saw neither
+    /// a truncate, and the next one has to.
+    #[test]
+    fn a_change_recorded_after_its_head_was_read_still_counts() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create("late-test.pga".as_ref(), &opts).unwrap();
+        let writer_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let reader_session = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let keeps = TxnOptions { isolation: IsolationLevel::RepeatableRead, ..TxnOptions::default() };
+        let mut reader = engine.begin(&reader_session, &keeps).unwrap();
+        reader.begin_statement().unwrap();
+        let mut writer = engine.begin(&writer_session, &TxnOptions::default()).unwrap();
+        writer.overlay.put(b"a", b"1").unwrap();
+        writer.commit().unwrap();
+        reader.begin_statement().unwrap();
+        let seq = engine.container().snapshot().commit_seq();
+        let change = (SubXactId::TOP, 16400, crate::later::StorageChange::Emptied);
+        engine.storage_changes.publish(reader.branch, reader.database, seq, &[change], || None);
+        reader.begin_statement().unwrap();
+        let later = reader.snapshot.as_ref().and_then(|s| s.later.as_ref()).unwrap();
+        assert_eq!(later.changed().len(), 1);
     }
 }

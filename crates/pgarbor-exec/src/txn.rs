@@ -532,6 +532,8 @@ pub trait ExecTxn: KvWrite {
 
     /// The current subtransaction created `table`, or (`created` = false) gave it new storage.
     fn note_new_storage(&mut self, _table: RelId, _created: bool) {}
+    /// A temporary relation is dropped (core `Txn::note_temp_drop`).
+    fn note_temp_drop(&mut self) {}
     /// The relation has other contents for older snapshots too once this commits.
     fn note_storage_change(&mut self, _relation: RelId, _change: StorageChange) {}
     /// Whether the current subtransaction or a committed child of it did so (core `Txn::has_new_storage`).
@@ -1158,6 +1160,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn seq_drop(&mut self, relid: RelId) -> Result<()> {
         seqstore::drop(self.txn_mut(), relid)
+    }
+    fn note_temp_drop(&mut self) {
+        self.txn_mut().note_temp_drop();
     }
     fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.txn_mut().note_storage_change(relation, change);

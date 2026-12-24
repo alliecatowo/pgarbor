@@ -108,3 +108,23 @@ fn rows_behind_views_and_sub_selects_are_locked() {
     let grouped = "SELECT * FROM (SELECT v FROM t GROUP BY v) s FOR UPDATE";
     is_error(&mut s, grouped, "0A000", "FOR UPDATE is not allowed with GROUP BY clause", None);
 }
+
+#[test]
+fn for_read_only_stands_alone() {
+    let (_db, mut s) = table();
+    for (sql, near, at) in [
+        ("SELECT * FROM t FOR UPDATE FOR READ ONLY", "READ", 32),
+        ("SELECT * FROM t FOR UPDATE LIMIT 1 FOR READ ONLY", "FOR", 36),
+    ] {
+        is_error(&mut s, sql, "42601", &format!("syntax error at or near \"{near}\""), Some(at));
+    }
+}
+
+#[test]
+fn returning_takes_select_as_a_column_label() {
+    let (_db, mut s) = table();
+    execute(&mut s, "CREATE TABLE r (x int)");
+    assert_eq!(rows(&mut s, "INSERT INTO r VALUES (1) RETURNING x AS select"), [[Datum::Int4(1)]]);
+    assert_eq!(rows(&mut s, "UPDATE r SET x = 2 RETURNING x AS SELECT;"), [[Datum::Int4(2)]]);
+    assert_eq!(rows(&mut s, "DELETE FROM r RETURNING x AS select"), [[Datum::Int4(2)]]);
+}
