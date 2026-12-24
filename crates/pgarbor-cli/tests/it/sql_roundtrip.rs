@@ -613,3 +613,17 @@ fn restricted_mode_refuses_a_stray_copy_terminator() {
     assert!(String::from_utf8_lossy(&refused.stderr).contains("backslash commands are restricted; only \\unrestrict is allowed"));
     sqlstate(c.sql("main","SELECT FROM late"),"42P01");
 }
+
+/// A data-only dump does not recreate tablespaces, so an unused one does not block it.
+#[test]
+fn a_data_only_dump_ignores_an_unused_tablespace() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE d(a int); INSERT INTO d VALUES (7)"));
+    // An in-place tablespace needs the setting in the same session as the statement, so a script runs both.
+    let script=c.dir.path().join("tablespace.sql");
+    std::fs::write(&script,"SET allow_in_place_tablespaces = on;\nCREATE TABLESPACE unused LOCATION '';\n").unwrap();
+    ok(c.run(&["import",path(&script),"--db",path(&c.db)]));
+    let dump=c.dir.path().join("data.sql");
+    ok(c.run(&["dump",path(&c.db),"--data-only","--output",path(&dump)]));
+    assert!(std::fs::read_to_string(&dump).unwrap().contains("7"));
+}

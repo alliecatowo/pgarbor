@@ -479,6 +479,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         ("SELECT oid FROM pg_language WHERE oid >= 16384","user-defined languages"),
         ("SELECT objoid FROM pg_seclabel","security labels"),
     ] {
+        // A data-only dump does not recreate tablespaces, so an unused one does not block it.
+        if args.data_only && what == "tablespaces" {continue;}
         if !text_rows(s,sql)?.is_empty() {blockers.push(what.to_owned());}
     }
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
