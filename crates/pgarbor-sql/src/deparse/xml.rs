@@ -138,12 +138,23 @@ pub(super) fn construct(ctx: &DeparseCtx, x: &XmlExpr, ty: TypeId, out: &mut Str
             out.push_str(if *preserve_whitespace { " PRESERVE WHITESPACE" } else { " STRIP WHITESPACE" });
         }
         XmlOp::Serialize { document, indent } => {
+            // PostgreSQL serializes to text and then coerces to the target type; ruleutils shows
+            // that coercion as a cast around the call, and no cast when the target is text.
+            let cast = ty != TypeId::TEXT;
+            if cast {
+                out.push('(');
+            }
             out.push_str("XMLSERIALIZE(");
             out.push_str(mode(*document));
             list(ctx, &x.args, &[], out)?;
             out.push_str(" AS ");
             out.push_str(&super::expr::type_display_name(ctx, ty)?);
             out.push_str(if *indent { " INDENT" } else { " NO INDENT" });
+            if cast {
+                out.push(')');
+                out.push_str("::");
+                out.push_str(&super::expr::type_display_name(ctx, ty)?);
+            }
         }
         XmlOp::IsDocument { negated } => {
             out.push('(');
