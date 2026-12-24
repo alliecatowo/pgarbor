@@ -218,6 +218,24 @@ pub fn split_position(key: &[u8], value: &[u8]) -> Result<(u64, u64)> {
     Ok((number(slot)?, number(value)?))
 }
 
+/// Start of the keys of the slots that a version has left, `"gap:"`, in the same key space.
+const VACATED: &[u8] = b"\0\0\0\x03gap:";
+
+/// Key that says that no row is in place at `slot` of table `relid`, because its version there was
+/// deleted or replaced. The value is empty.
+pub fn vacated_key(relid: u32, slot: u64) -> Vec<u8> {
+    let mut key = VACATED.to_vec();
+    key.extend_from_slice(&relid.to_be_bytes());
+    key.extend_from_slice(&slot.to_be_bytes());
+    key
+}
+
+/// The slot of a [`vacated_key`].
+pub fn split_vacated(key: &[u8]) -> Result<u64> {
+    let slot = key.strip_prefix(VACATED).and_then(|k| k.get(4..)).ok_or_else(bad_position)?;
+    <[u8; 8]>::try_from(slot).map(u64::from_be_bytes).map_err(|_| bad_position())
+}
+
 /// Value of [`positions_key`]: runs of slots without a row, ascending.
 pub fn encode_free_slots(runs: &[Range<u64>]) -> Vec<u8> {
     let mut out = Vec::new();
@@ -246,9 +264,9 @@ fn bad_position() -> PgError {
 }
 
 /// True for the keys that number and place row versions ([`slot_counter_key`], [`positions_key`],
-/// [`position_key`]): like the headers, they are not content.
+/// [`position_key`], [`vacated_key`]): like the headers, they are not content.
 pub fn is_version_key(key: &[u8]) -> bool {
-    key.starts_with(SLOT_COUNTER) || key.starts_with(POSITION)
+    [SLOT_COUNTER, POSITION, VACATED].iter().any(|prefix| key.starts_with(prefix))
 }
 
 /// The flags of the header, whether it has long values, and what follows the marker.

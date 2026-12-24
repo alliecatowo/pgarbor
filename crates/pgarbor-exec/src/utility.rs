@@ -1210,7 +1210,8 @@ fn build_indexes(cx: &mut ExecContext, table: Oid, indexes: &[Oid]) -> Result<Ve
     for &index in indexes {
         let env = &ex.cx.se.env;
         let keys = env.snapshot().index(index).map_or(&[][..], |i| &i.keys);
-        if keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
+        let stale = env.snapshot().index(index).is_some_and(|i| i.stale_citext_fold(env));
+        if stale || keys.iter().any(|k| k.collation != 0 && k.entry_collation == 0 && env.is_icu_collation(k.collation)) {
             crate::ddl_driver::run_ddl(ex.cx, |ddl| ddl.refresh_entry_order(index))?;
         }
     }

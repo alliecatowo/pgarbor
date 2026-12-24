@@ -101,6 +101,8 @@ mod catalog_toast_tables;
 mod copy_freeze;
 mod copy_error_context;
 mod row_versions;
+mod row_order_pages;
+mod citext_old_fold;
 mod timezone_views;
 mod record_shape_paths;
 mod record_shape_reassign;
