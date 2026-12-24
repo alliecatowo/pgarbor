@@ -222,9 +222,9 @@ mod tests {
         for src in ["float8send", "float8out", "int4in", "varcharin", "textout", "record_out", "numerictypmodin"] {
             assert!(found(src), "{src}");
         }
-        // Receive routines take `internal`; `array_in` cannot name its result type.
-        for src in ["float8recv", "array_in"] {
-            assert!(!found(src), "{src}");
-        }
+        // Receive routines take `internal`, so they have no input routine here.
+        assert!(!found("float8recv"));
+        // `array_in` names its result type from its element-type argument (`array_input`), so it resolves.
+        assert!(found("array_in"));
     }
 }
