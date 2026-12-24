@@ -166,6 +166,44 @@ pub(crate) fn store_new_row_with(
     Ok(rowid)
 }
 
+/// [`store_new_row`] as PG's speculative insertion (`ExecInsert`): the row and its index entries are
+/// written under a token. `None`: another row turned out to have an arbiter's key, and nothing of
+/// this one is left.
+pub(crate) fn store_speculative_row(
+    ex: &mut Executor,
+    td: &TableDesc,
+    row: &[Datum],
+    arbiters: Option<&[Oid]>,
+) -> Result<Option<u64>> {
+    ex.txn().speculative_begin()?;
+    let written = rowstore::insert_heap(ex, td, row).and_then(|rowid| {
+        Ok((rowid, index_maint::insert_speculative_entries(ex, td, rowid, row, arbiters)?))
+    });
+    let (rowid, entries) = match written {
+        Ok(written) => written,
+        Err(e) => {
+            ex.txn().speculative_end(false)?;
+            return Err(e);
+        }
+    };
+    // Shown under the transaction before the token goes, so that a waiter it wakes still finds the row.
+    if !entries.conflict && !entries.computed.is_empty() {
+        let bytes = rowstore::encode_row(td, row)?;
+        for key in &entries.computed {
+            ex.txn().announce(key, rowid, bytes.clone());
+        }
+    }
+    ex.txn().speculative_end(!entries.conflict)?;
+    if entries.conflict {
+        return Ok(None);
+    }
+    crate::stat_counts::changed(ex, td.oid, [1, 0, 0]);
+    after::queue_row_events(ex, td, rowid, None, Some(row), &entries.rechecks, &[])?;
+    constraints::check_rls_wco(ex, td, row, WcoKind::ViewCheck)?;
+    ex.cx.stmt.rows_modified += 1;
+    Ok(Some(rowid))
+}
+
 /// constraints -> heap -> index entries -> FK hooks; returns the new rowid.
 pub fn insert_row(ex: &mut Executor, td: &TableDesc, row: Vec<Datum>) -> Result<u64> {
     insert_row_ref(ex, td, &row, WcoKind::RlsInsert)

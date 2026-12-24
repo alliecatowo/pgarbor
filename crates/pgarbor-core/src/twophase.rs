@@ -468,7 +468,7 @@ impl Out {
                 self.u32(*objid);
                 self.u32(*objsubid as u32);
             }
-            LockTag::VirtualTransaction { .. } => {
+            LockTag::VirtualTransaction { .. } | LockTag::SpeculativeToken { .. } => {
                 return Err(PgError::internal("a transaction's own lock cannot be stored"));
             }
         }

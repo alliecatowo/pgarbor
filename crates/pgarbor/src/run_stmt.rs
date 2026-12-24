@@ -312,7 +312,7 @@ impl Session {
         // transaction-control layer queued while running this statement.
         notices.append(&mut self.pending_notices);
         self.filter_client_notices(&mut notices);
-        let param_status = self.guc.take_reported_changes();
+        let param_status = self.take_reported_changes();
         Ok(StatementOutput { earlier: Vec::new(), result, notices, param_status, result_formats: Vec::new() })
     }
 

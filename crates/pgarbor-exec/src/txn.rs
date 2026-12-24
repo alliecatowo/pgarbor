@@ -406,6 +406,29 @@ pub trait ExecTxn: KvWrite {
     fn row_moved_away(&self, _relid: RelId, _rowid: u64) -> bool {
         false
     }
+    /// Begin a speculative insertion: what is written until [`ExecTxn::speculative_end`] can be taken
+    /// back. A single-session implementation never has to.
+    fn speculative_begin(&mut self) -> Result<()> {
+        Ok(())
+    }
+    /// Confirm the speculative insertion (`keep`), or take back its writes and key locks.
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        if keep {
+            Ok(())
+        } else {
+            Err(PgError::internal("this transaction cannot take back a speculative insertion"))
+        }
+    }
+    /// Show the encoded row behind the unique key `key` of the speculative insertion.
+    fn speculative_row(&mut self, _key: &[u8], _rowid: u64, _row: Vec<u8>) {}
+    /// Wait out another transaction's speculative insertion of `key`. False when there is none.
+    fn wait_for_speculative(&mut self, _key: &[u8]) -> Result<bool> {
+        Ok(false)
+    }
+    /// The rows other unfinished transactions have shown behind `key`, as `(rowid, encoded row)`.
+    fn rows_behind_key(&self, _key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        Vec::new()
+    }
     /// Wait until no other transaction holds a write lock on `key`, keeping no lock on it. False
     /// when `policy` does not block and there is such a writer.
     fn wait_for_key(&mut self, _key: &[u8], _policy: WaitPolicy) -> Result<bool> {
@@ -985,6 +1008,26 @@ impl ExecTxn for TxnKv<'_> {
 
     fn wait_for_key(&mut self, key: &[u8], policy: WaitPolicy) -> Result<bool> {
         self.txn_mut().wait_for_key(key, policy)
+    }
+
+    fn speculative_begin(&mut self) -> Result<()> {
+        self.txn_mut().speculative_begin()
+    }
+
+    fn speculative_end(&mut self, keep: bool) -> Result<()> {
+        self.txn_mut().speculative_end(keep)
+    }
+
+    fn speculative_row(&mut self, key: &[u8], rowid: u64, row: Vec<u8>) {
+        self.txn_mut().speculative_row(key, rowid, row)
+    }
+
+    fn wait_for_speculative(&mut self, key: &[u8]) -> Result<bool> {
+        self.txn_mut().wait_for_speculative(key)
+    }
+
+    fn rows_behind_key(&self, key: &[u8]) -> Vec<(u64, std::sync::Arc<[u8]>)> {
+        self.txn().rows_behind_key(key)
     }
 
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead> {
