@@ -496,6 +496,12 @@ impl<'a> CatalogTxn<'a> {
         };
         let columns = remap(&key.columns)?;
         let Some(mut fk) = key.fk.clone() else { return Ok(()) };
+        if fk.ref_table == partition && !creating {
+            return Err(PgError::new(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                format!("cannot attach table \"{}\" as a partition because it is referenced by foreign key \"{}\"", to.name, key.name),
+            ));
+        }
         fk.delete_set_columns = remap(&fk.delete_set_columns)?;
         // PG `tryAttachPartitionForeignKey`: a partition's key on the same columns of the same table
         // is the candidate. Its enforceability must match (an error otherwise, checked before the
@@ -737,18 +743,6 @@ impl<'a> CatalogTxn<'a> {
 
     /// Make partition `child` of `par` a table of its own (PG `DetachPartitionFinalize`).
     fn remove_partition(&mut self, par: &Relation, child: Oid) -> Result<()> {
-        // PG `DetachPartitionFinalize`: the departed partition is no longer part of what keys on the
-        // parent reference.
-        let above: Vec<Oid> = self
-            .snapshot()?
-            .foreign_keys_referencing(child)
-            .into_iter()
-            .filter(|c| c.referenced_side)
-            .map(|c| c.parent)
-            .collect();
-        for key in above {
-            self.drop_referenced_rows(key, Some(child))?;
-        }
         let constraints: Vec<Oid> = self
             .snapshot()?
             .constraints_of(child)
@@ -805,6 +799,18 @@ impl<'a> CatalogTxn<'a> {
         })?;
         for key in standalone_keys {
             self.add_referenced_rows(key, None)?;
+        }
+        // PG `DetachPartitionFinalize`: the departed partition is no longer part of what keys on the
+        // parent reference. Its rows go last, so that the names just chosen do not reuse theirs.
+        let above: Vec<Oid> = self
+            .snapshot()?
+            .foreign_keys_referencing(child)
+            .into_iter()
+            .filter(|c| c.referenced_side)
+            .map(|c| c.parent)
+            .collect();
+        for key in above {
+            self.drop_referenced_rows(key, Some(child))?;
         }
         Ok(())
     }

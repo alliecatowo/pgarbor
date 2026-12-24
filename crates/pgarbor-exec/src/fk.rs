@@ -160,7 +160,7 @@ pub(crate) fn queue_moved_actions(
         let referenced = snap
             .foreign_keys_referencing(ancestor)
             .into_iter()
-            .any(|c| c.kind == ConstraintKind::ForeignKey && c.enforced);
+            .any(|c| c.kind == ConstraintKind::ForeignKey && c.enforced && !c.referenced_side);
         if referenced {
             let name = snap.relation(ancestor).map(|r| r.name.clone()).unwrap_or_default();
             return Err(PgError::new(
