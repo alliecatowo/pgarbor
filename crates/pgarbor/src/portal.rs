@@ -481,6 +481,7 @@ impl Session {
         notices: Vec<PgError>,
     ) -> Result<(PortalState, PortalOutput)> {
         let mut attempt = 0;
+        self.forget_kept_members();
         let queued = self.pending_notices.len();
         self.rows_left = false;
         self.notices_sent = 0;

@@ -122,7 +122,10 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     // Target scan (with rowid) and the source with its marker column.
     let extras = input_extras(m)?;
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
-    if !m.target_quals.is_empty() {
+    if is_triggered_view(&m.range_table, m.target_rt) {
+        let quals = m.target_quals.iter().cloned().flat_map(crate::simplify::split_conjuncts).collect();
+        scan.quals.extend(crate::simplify::simplify_quals(st, quals)?);
+    } else if !m.target_quals.is_empty() {
         scan.policies = crate::qual_order::policies(st, m.target_quals.clone())?;
     }
     // The rows of a system catalog have no rowid either: the executor finds them by OID.

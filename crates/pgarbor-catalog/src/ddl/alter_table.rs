@@ -436,35 +436,6 @@ impl<'a> CatalogTxn<'a> {
         Ok(None)
     }
 
-    /// ADD or DROP COLUMN in a partition tree where some level with partitions keys itself by its own row. Such a level's
-    /// bounds are row literals read against the row type as it is, and PGArbor stores them as text, so the
-    /// change would leave them unreadable. Refused with 0A000 until bounds are read by column number.
-    pub(crate) fn refuse_own_row_key_tree(&mut self, rel: &Relation) -> Result<()> {
-        let data = self.data();
-        let mut root = rel;
-        while let Some((parent, _)) = root.partition_of.as_ref() {
-            match data.relations.get(parent) {
-                Some(p) => root = p,
-                None => break,
-            }
-        }
-        let mut stack = vec![root.oid];
-        while let Some(oid) = stack.pop() {
-            let Some(r) = data.relations.get(&oid) else { continue };
-            // Only a level with partitions has bounds to strand; a table without any is changed freely.
-            let has_partitions = data.relations.values().any(|c| c.partition_of.as_ref().is_some_and(|(p, _)| *p == oid));
-            if keys_by_own_row(r) && has_partitions {
-                return Err(PgError::unimplemented(
-                    "CAT-PART-ROWKEY",
-                    "ADD or DROP COLUMN on a partition tree whose key is a whole row",
-                )
-                .with_detail(format!("Table \"{}\" has a partition key of its own row type.", r.name)));
-            }
-            stack.extend(data.relations.values().filter(|c| c.partition_of.as_ref().is_some_and(|(p, _)| *p == oid)).map(|c| c.oid));
-        }
-        Ok(())
-    }
-
     /// A relation other than an index or sequence that depends directly on `column` (a partition key reading a
     /// field of it). PG `RememberAllDependentForRebuilding` cannot rebuild such a relation, so it fails with an
     /// internal error rather than a refusal. Indexes are rebuilt and sequences do not care.
@@ -556,7 +527,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn add_column(&mut self, table: Oid, column: &ColumnSpec, if_not_exists: bool) -> Result<Option<i16>> {
         let rel = self.alterable_relation(table, "ADD COLUMN")?;
-        self.refuse_own_row_key_tree(&rel)?;
         let composite = rel.kind == RelKind::CompositeType;
 
         // Name collisions (PG check_for_column_name_collision).
@@ -650,6 +620,7 @@ impl<'a> CatalogTxn<'a> {
             r.columns.push(col);
             Ok(())
         })?;
+        self.reshape_row_bounds(table, crate::partition::RowChange::Added)?;
         let idx = (attnum - 1) as usize;
         if !column.fdw_options.is_empty() {
             self.set_added_column_options(table, attnum, &column.fdw_options)?;
@@ -752,9 +723,6 @@ impl<'a> CatalogTxn<'a> {
     // CONTRACT
     pub fn drop_column(&mut self, table: Oid, column: &str, behavior: DropBehavior, missing_ok: bool) -> Result<bool> {
         let rel = self.alterable_relation(table, "DROP COLUMN")?;
-        if rel.column_by_name(column).is_some() {
-            self.refuse_own_row_key_tree(&rel)?;
-        }
         let attnum = match rel.column_by_name(column) {
             Some(c) => c.attnum,
             None => {

@@ -987,16 +987,9 @@ impl TypeEnv for CatalogEnv {
         if snap.user_relations().into_iter().any(|r| r.rowtype == child && r.of_type == Some(parent)) {
             return true;
         }
-        let mut relations = snap.user_relations().into_iter();
-        let Some(top) = relations.find(|r| r.rowtype == parent) else { return false };
-        let mut pending = snap.inheritance_children(top.oid);
-        while let Some(rel) = pending.pop() {
-            if snap.relation(rel).is_some_and(|r| r.rowtype == child) {
-                return true;
-            }
-            pending.extend(snap.inheritance_children(rel));
-        }
-        false
+        // Upward from the child: the planner asks for each partition of a table, and finding the children of a
+        // relation reads them all.
+        snap.user_relations().find(|r| r.rowtype == child).is_some_and(|r| snap.inherits_rowtype(r.oid, parent))
     }
     fn range_info(&self, oid: Oid) -> Option<RangeInfo> {
         if let Some(r) = pgarbor_types::range::builtin_range_info(oid) {

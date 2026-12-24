@@ -302,6 +302,7 @@ fn build_session(
     let user_oid = apply_login_role(&guc, snapshot, role, database).map_err(fatal)?;
     let seed = rng_seed()?;
     let mut session = Session {
+        kept_members: Default::default(),
         db: db.clone(),
         handle,
         opts,
