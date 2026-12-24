@@ -156,3 +156,36 @@ fn sorted_groups_with_ordered_aggregates_are_merged_by_the_group_key() {
     let keys: Vec<&Datum> = found.iter().map(|row| &row[0]).collect();
     assert_eq!(keys, [&Datum::Int4(1), &Datum::Int4(2), &Datum::Int4(3), &Datum::Int4(4)]);
 }
+
+/// The first rows of a partitionwise join in an order come from the joins of the partitions, merged. The plan is
+/// PostgreSQL 18.6's.
+#[test]
+fn ordered_joins_of_partitions_are_merged() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE f (id bigint, PRIMARY KEY (id)) PARTITION BY RANGE (id);
+        CREATE TABLE f0 PARTITION OF f FOR VALUES FROM ('0') TO ('1000');
+        CREATE TABLE f1 PARTITION OF f FOR VALUES FROM ('1000') TO ('2000');
+        INSERT INTO f (id) (SELECT generate_series(0, 1999));
+        ANALYZE f;
+        SET enable_partitionwise_join = on;
+        SET max_parallel_workers_per_gather = 0");
+    let query = "SELECT x.id, y.id FROM f x LEFT JOIN f y USING (id) ORDER BY x.id LIMIT 3";
+    let plan: Vec<Datum> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}")).into_iter().flatten().collect();
+    let want = [
+        "Limit",
+        "  ->  Merge Append",
+        "        Sort Key: x.id",
+        "        ->  Merge Left Join",
+        "              Merge Cond: (x_1.id = y_1.id)",
+        "              ->  Index Only Scan using f0_pkey on f0 x_1",
+        "              ->  Index Only Scan using f0_pkey on f0 y_1",
+        "        ->  Merge Left Join",
+        "              Merge Cond: (x_2.id = y_2.id)",
+        "              ->  Index Only Scan using f1_pkey on f1 x_2",
+        "              ->  Index Only Scan using f1_pkey on f1 y_2",
+    ];
+    assert_eq!(plan, want.map(Datum::text));
+    let found = rows(&mut s, query);
+    assert_eq!(found, [0, 1, 2].map(|n| vec![Datum::Int8(n), Datum::Int8(n)]).to_vec());
+}
