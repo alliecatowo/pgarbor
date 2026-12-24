@@ -91,6 +91,70 @@ impl Numeric {
             _ => 0,
         }
     }
+    /// The bytes PostgreSQL stores for this value after its varlena header (`make_result`): the
+    /// short or long header, then the base-10000 digits, all little-endian as on x86 and arm64.
+    /// Specials are the two-byte header alone.
+    pub fn stored_payload(&self) -> Vec<u8> {
+        let d = match self {
+            Numeric::NaN => return 0xC000u16.to_le_bytes().to_vec(),
+            Numeric::PosInf => return 0xD000u16.to_le_bytes().to_vec(),
+            Numeric::NegInf => return 0xF000u16.to_le_bytes().to_vec(),
+            Numeric::Finite(d) => d,
+        };
+        let (int, exp) = d.as_bigint_and_exponent();
+        let text = int.to_string();
+        let mut neg = text.starts_with('-');
+        let mut digits: String = text.trim_start_matches('-').to_string();
+        let mut scale = exp;
+        if scale < 0 {
+            digits.extend(std::iter::repeat_n('0', scale.unsigned_abs() as usize));
+            scale = 0;
+        }
+        let dscale = scale as usize;
+        if digits.len() <= dscale {
+            let pad = dscale + 1 - digits.len();
+            digits = "0".repeat(pad) + &digits;
+        }
+        let point = digits.len() - dscale;
+        let (int_part, frac_part) = digits.split_at(point);
+        let int_padded = "0".repeat((4 - int_part.len() % 4) % 4) + int_part;
+        let frac_padded = frac_part.to_string() + &"0".repeat((4 - frac_part.len() % 4) % 4);
+        let mut weight = (int_padded.len() / 4) as i64 - 1;
+        let mut groups: Vec<i16> = int_padded
+            .as_bytes()
+            .chunks(4)
+            .chain(frac_padded.as_bytes().chunks(4))
+            .map(|c| c.iter().fold(0i16, |acc, b| acc * 10 + i16::from(b.wrapping_sub(b'0'))))
+            .collect();
+        let lead = groups.iter().take_while(|g| **g == 0).count();
+        groups.drain(..lead);
+        weight -= lead as i64;
+        while groups.last() == Some(&0) {
+            groups.pop();
+        }
+        if groups.is_empty() {
+            weight = 0;
+            neg = false;
+        }
+        let mut out = Vec::new();
+        if dscale <= 63 && (-64..=63).contains(&weight) {
+            let header = 0x8000u16
+                | if neg { 0x2000 } else { 0 }
+                | ((dscale as u16) << 7)
+                | if weight < 0 { 0x40 } else { 0 }
+                | ((weight & 0x3F) as u16);
+            out.extend(header.to_le_bytes());
+        } else {
+            let header = (if neg { 0x4000u16 } else { 0 }) | ((dscale as u16) & 0x3FFF);
+            out.extend(header.to_le_bytes());
+            out.extend((weight as i16).to_le_bytes());
+        }
+        for g in groups {
+            out.extend(g.to_le_bytes());
+        }
+        out
+    }
+
     /// PG total ordering: -Inf < finite < +Inf < NaN, NaN == NaN, finite by value.
     pub fn pg_cmp(&self, other: &Numeric) -> Ordering {
         fn rank(n: &Numeric) -> u8 {

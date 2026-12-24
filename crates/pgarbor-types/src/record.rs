@@ -714,33 +714,76 @@ fn check_image_column(ctx: &FuncCtx, types: Option<&(Vec<TypeId>, Vec<TypeId>)>,
     }
 }
 
+/// Order two non-NULL column values the way PostgreSQL's `record_image_cmp` does. A pass-by-value
+/// type compares its Datum word as unsigned (so a negative int4 sorts above 1, and float bits sort
+/// by their pattern), and a fixed or variable length type compares its stored bytes with memcmp.
+/// The stored image of a numeric is its header and base-10000 digits (`Numeric::stored_payload`).
+/// Types without a stored image here keep the encoded-bytes order (open: see PARITY).
+fn image_order_value(p: &Datum, q: &Datum) -> Result<Ordering> {
+    fn word(d: &Datum) -> Option<u64> {
+        Some(match d {
+            Datum::Bool(v) => *v as u64,
+            Datum::Int2(v) => *v as i64 as u64,
+            Datum::Int4(v) | Datum::Date(v) => *v as i64 as u64,
+            Datum::Int8(v) | Datum::Time(v) | Datum::Timestamp(v) | Datum::TimestampTz(v) => *v as u64,
+            Datum::Float4(v) => v.to_bits() as u64,
+            Datum::Float8(v) => v.to_bits(),
+            Datum::Oid(v) => *v as u64,
+            _ => return None,
+        })
+    }
+    fn bytes(d: &Datum) -> Option<Vec<u8>> {
+        Some(match d {
+            Datum::Uuid(v) => v.to_vec(),
+            Datum::TimeTz(t, zone) => [t.to_le_bytes().as_slice(), zone.to_le_bytes().as_slice()].concat(),
+            Datum::Interval(i) => [
+                i.micros.to_le_bytes().as_slice(),
+                i.days.to_le_bytes().as_slice(),
+                i.months.to_le_bytes().as_slice(),
+            ]
+            .concat(),
+            Datum::Numeric(n) => n.stored_payload(),
+            Datum::Text(t) | Datum::Json(t) => t.as_bytes().to_vec(),
+            Datum::Bytea(v) => v.clone(),
+            _ => return None,
+        })
+    }
+    if let (Some(x), Some(y)) = (word(p), word(q)) {
+        return Ok(x.cmp(&y));
+    }
+    if let (Some(x), Some(y)) = (bytes(p), bytes(q)) {
+        return Ok(x.cmp(&y));
+    }
+    Ok(image_bytes(p)?.cmp(&image_bytes(q)?))
+}
+
+/// `record_image_cmp`: columns compare in order and stop at the first difference. A column-count
+/// mismatch is an error only when every shared column is equal.
 fn image_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     let (x, y) = record_pair(a, b)?;
-    if x.len() != y.len() {
-        return Err(column_count_error());
-    }
     let types = image_column_types(ctx, x, y);
     for (column, (p, q)) in x.iter().zip(y.iter()).enumerate() {
         check_image_column(ctx, types.as_ref(), column)?;
-        match (p.is_null(), q.is_null()) {
-            (true, true) => continue,
-            (true, false) => return Ok(Ordering::Greater),
-            (false, true) => return Ok(Ordering::Less),
-            (false, false) => {}
-        }
-        let o = image_bytes(p)?.cmp(&image_bytes(q)?);
+        let o = match (p.is_null(), q.is_null()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (false, false) => image_order_value(p, q)?,
+        };
         if o != Ordering::Equal {
             return Ok(o);
         }
     }
-    Ok(Ordering::Equal)
-}
-
-fn image_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
-    let (x, y) = record_pair(a, b)?;
     if x.len() != y.len() {
         return Err(column_count_error());
     }
+    Ok(Ordering::Equal)
+}
+
+/// `record_image_eq`: as `record_image_cmp`, a column-count mismatch is an error only when the
+/// shared columns are all equal.
+fn image_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
+    let (x, y) = record_pair(a, b)?;
     let types = image_column_types(ctx, x, y);
     for (column, (p, q)) in x.iter().zip(y.iter()).enumerate() {
         check_image_column(ctx, types.as_ref(), column)?;
@@ -752,6 +795,9 @@ fn image_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
         if image_bytes(p)? != image_bytes(q)? {
             return Ok(false);
         }
+    }
+    if x.len() != y.len() {
+        return Err(column_count_error());
     }
     Ok(true)
 }
@@ -1086,6 +1132,71 @@ mod tests {
         assert!(record_eq_value(&fctx, &a, &a).is_err());
         let b = Datum::Record(vec![Datum::Int4(2), Datum::Null]);
         assert_eq!(record_eq_value(&fctx, &a, &b).unwrap(), false);
+    }
+
+    #[test]
+    fn record_image_order_follows_postgres_datum_words_and_stored_bytes() {
+        // Oracle (PostgreSQL 18.6): btrecordimagecmp and record_image_lt on these rows.
+        let sess = TestSession::default();
+        let cfg = IoConfig::default();
+        let types = [TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)];
+        let fctx = FuncCtx {
+            env: builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &types,
+            result_type: TypeId::of(oids::INT4),
+            collation: 0,
+        };
+        let row = |v: Vec<Datum>| Datum::Record(v);
+        let cmp = |a: Datum, b: Datum| image_ord_value(&fctx, &a, &b).unwrap();
+        assert_eq!(cmp(row(vec![Datum::Int4(256)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Int4(-1)]), row(vec![Datum::Int4(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Int8(1)]), row(vec![Datum::Int8(256)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Int2(-1)]), row(vec![Datum::Int2(1)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Float8(1.5)]), row(vec![Datum::Float8(2.5)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Float8(-1.5)]), row(vec![Datum::Float8(1.5)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Float4(-1.0)]), row(vec![Datum::Float4(1.0)])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Oid(1)]), row(vec![Datum::Oid(256)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Date(7305)]), row(vec![Datum::Date(-365)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Bool(false)]), row(vec![Datum::Bool(true)])), Ordering::Less);
+        assert_eq!(cmp(row(vec![Datum::Text("ab".into())]), row(vec![Datum::Text("a".into())])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![Datum::Bytea(vec![1])]), row(vec![Datum::Bytea(vec![1, 0])])), Ordering::Less);
+        let num = |s: &str| {
+            let d: bigdecimal::BigDecimal = s.parse().unwrap();
+            Datum::Numeric(crate::numeric::Numeric::from_decimal(d))
+        };
+        assert_eq!(cmp(row(vec![num("1.0")]), row(vec![num("1.00")])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![num("12")]), row(vec![num("2")])), Ordering::Greater);
+        assert_eq!(cmp(row(vec![num("1.5")]), row(vec![num("2.5")])), Ordering::Less);
+    }
+
+    #[test]
+    fn record_image_column_count_is_an_error_only_after_equal_columns() {
+        let sess = TestSession::default();
+        let cfg = IoConfig::default();
+        let types = [TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)];
+        let fctx = FuncCtx {
+            env: builtin_env(),
+            io: &cfg,
+            session: &sess,
+            arg_types: &types,
+            result_type: TypeId::of(oids::BOOL),
+            collation: 0,
+        };
+        let r = |v: Vec<Datum>| Datum::Record(v);
+        // Oracle: record_image_eq(row(1,2),row(3)) is false, record_image_lt(row(1,2),row(3)) is true,
+        // record_image_gt(row(2),row(1,5)) is true, and record_image_eq(row(1),row(1,2)) is 42804.
+        assert!(!image_eq_value(&fctx, &r(vec![Datum::Int4(1), Datum::Int4(2)]), &r(vec![Datum::Int4(3)])).unwrap());
+        assert_eq!(
+            image_ord_value(&fctx, &r(vec![Datum::Int4(1), Datum::Int4(2)]), &r(vec![Datum::Int4(3)])).unwrap(),
+            Ordering::Less
+        );
+        assert_eq!(
+            image_ord_value(&fctx, &r(vec![Datum::Int4(2)]), &r(vec![Datum::Int4(1), Datum::Int4(5)])).unwrap(),
+            Ordering::Greater
+        );
+        assert!(image_eq_value(&fctx, &r(vec![Datum::Int4(1)]), &r(vec![Datum::Int4(1), Datum::Int4(2)])).is_err());
     }
 
     #[test]
