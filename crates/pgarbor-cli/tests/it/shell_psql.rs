@@ -233,3 +233,179 @@ fn run_refuses_a_saved_query_that_is_already_running() {
     // The session goes on, and a query that has ended may run again.
     assert_eq!(stdout.matches(" t \n---\n 2\n").count(), 2, "{stdout}");
 }
+
+/// `\e` asks for a terminal on standard input, so the shell gets one end of a pseudo-terminal.
+#[cfg(unix)]
+#[test]
+fn what_the_editor_does_not_save_is_not_run() {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty writes two new descriptors, which are owned from here on.
+    let (_main, side) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(libc::openpty(&mut main, &mut side, null_mut(), null_mut(), null_mut()), 0);
+        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let c = Cli::new();
+    c.init();
+    let file = c.dir.path().join("q.sql");
+    std::fs::write(&file, "insert into t values (100);\n").unwrap();
+    let script = c.dir.path().join("in.sql");
+    std::fs::write(
+        &script,
+        format!(
+            "create table t(a int);\ncreate function f() returns int language sql as 'select 1';\n\
+             insert into t values (1);\n\\e\n\\e {}\n\\ef f\nselect count(*) as n from t;\n",
+            path(&file)
+        ),
+    )
+    .unwrap();
+    let run = |editor: &str| {
+        let out = c.command().env("EDITOR", editor).stdin(side.try_clone().unwrap())
+            .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+        assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let out = run("true");
+    assert!(out.contains("No changes\n") && out.contains(" n \n---\n 1\n"), "{out}");
+    // A save counts even if the text is the same: `\e` inserts again, and so does the file.
+    std::fs::write(&script, format!("insert into t values (2);\n\\e\n\\e {}\nselect count(*) as n from t;\n", path(&file))).unwrap();
+    let out = run("f() { cp \"$1\" \"$1.c\" && sleep 1 && cp \"$1.c\" \"$1\"; }; f");
+    assert!(out.contains(" n \n---\n 4\n"), "{out}");
+}
+
+#[test]
+fn a_failed_copy_and_a_misplaced_else_stop_a_script_that_stops_on_errors() {
+    for (lines, message) in [
+        ("\\copy", "\\copy: arguments required"),
+        ("\\copy t from", "\\copy: "),
+        ("\\copy t from '/nonexistent/x'", "/nonexistent/x: No such file or directory"),
+        ("\\copy (select 1) to '/nonexistent/x'", "/nonexistent/x: No such file or directory"),
+        ("\\if false\n\\else\n\\else\n\\endif", "\\else: cannot occur after \\else"),
+        ("\\if true\n\\else\n\\elif true\n\\endif", "\\elif: cannot occur after \\else"),
+        ("\\e /nonexistent/x", "needs an interactive terminal"),
+    ] {
+        let (code, out, err) = shell(&format!("\\set ON_ERROR_STOP on\ncreate table t(a int);\n{lines}\nselect 99 as after;\n"));
+        assert_eq!(code, 3, "{lines}: {err}");
+        assert!(err.contains(message) && !out.contains("after"), "{lines}: {err}{out}");
+    }
+    // Without ON_ERROR_STOP the second `\else` changes nothing: the first branch after `\else` goes on.
+    let (code, out, _) = shell("\\if false\n\\else\n\\else\nselect 1 as a;\n\\endif\n");
+    assert_eq!((code, out.as_str()), (0, " a \n---\n 1\n(1 row)\n\n"));
+}
+
+#[test]
+fn shells_that_save_at_the_same_time_keep_every_query() {
+    let c = Cli::new();
+    let store = c.dir.path().join("queries.json");
+    let shells: Vec<_> = (0..8)
+        .map(|shell| {
+            let db = c.dir.path().join(format!("{shell}.pgarbor"));
+            ok(c.run(&["init", path(&db)]));
+            let script = c.dir.path().join(format!("{shell}.sql"));
+            std::fs::write(&script, (0..25).map(|n| format!("\\save q{shell}_{n} select 1\n")).collect::<String>()).unwrap();
+            (db, script)
+        })
+        .collect();
+    let running: Vec<_> = shells
+        .iter()
+        .map(|(db, script)| {
+            c.command().env("PGARBOR_QUERIES", &store).args(["shell", path(db), "-f", path(script)])
+                .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().unwrap()
+        })
+        .collect();
+    for shell in running {
+        let out = shell.wait_with_output().unwrap();
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(0), ""));
+    }
+    let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+    assert_eq!(saved.as_object().unwrap().len(), 200);
+}
+
+/// A new export file is created, never opened: whatever took the name since it was looked at is kept. A link to a
+/// file that does not exist yet stands for that, since it looks free and is not.
+#[cfg(unix)]
+#[test]
+fn export_does_not_write_into_a_name_that_is_taken() {
+    let c = Cli::new();
+    c.init();
+    let (link, target) = (c.dir.path().join("out.csv"), c.dir.path().join("other"));
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let out = c.input(&["shell", path(&c.db)], &format!("select 1 as a;\n\\export {}\n", path(&link)));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already exists"), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!target.exists());
+}
+
+/// psql ends a script when `\c` cannot connect, so no later statement runs on the old connection:
+/// exit 2 without `ON_ERROR_STOP`, and 3 with it (checked against psql 18.6 for the same input).
+#[test]
+fn a_script_whose_connect_fails_stops_and_runs_nothing_after_it() {
+    let (code, out, err) = shell("select 1 as before;\n\\c no_such_branch\nselect 2 as after;\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(out.contains("before") && !out.contains("after"), "{out}");
+    let (code, out, _) = shell("\\set ON_ERROR_STOP 1\nselect 1 as before;\n\\c no_such_branch\nselect 2 as after;\n");
+    assert_eq!(code, 3);
+    assert!(out.contains("before") && !out.contains("after"), "{out}");
+}
+
+#[test]
+fn a_failed_connect_in_a_saved_query_ends_the_script_that_ran_it() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    for (first, status) in [("", 2), ("\\set ON_ERROR_STOP 1\n", 3)] {
+        std::fs::write(&script, format!("{first}\\save s \\c no_such_branch\n\\run s\n\\echo after\n")).unwrap();
+        let out = c.command().env("PGARBOR_QUERIES", c.dir.path().join("queries.json"))
+            .args(["shell", path(&c.db), "-f", path(&script)]).output().unwrap();
+        assert_eq!(out.status.code(), Some(status), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("after"));
+    }
+}
+
+#[test]
+fn a_failed_connect_given_to_c_exits_one() {
+    let c = Cli::new();
+    c.init();
+    let script = c.dir.path().join("s.sql");
+    std::fs::write(&script, "\\c no_such_branch\n").unwrap();
+    for command in ["\\c no_such_branch".to_owned(), format!("\\i {}", path(&script))] {
+        let out = c.run(&["shell", path(&c.db), "-c", &command]);
+        assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// At a prompt psql ends an included file whose `\c` fails, and is left without a connection.
+#[cfg(unix)]
+#[test]
+fn a_failed_connect_in_an_included_file_leaves_the_prompt_without_a_connection() {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let (mut main, mut side) = (0, 0);
+    // SAFETY: openpty writes two new descriptors, which are owned from here on.
+    let (main, side) = unsafe {
+        use std::ptr::null_mut;
+        assert_eq!(libc::openpty(&mut main, &mut side, null_mut(), null_mut(), null_mut()), 0);
+        (OwnedFd::from_raw_fd(main), OwnedFd::from_raw_fd(side))
+    };
+    let c = Cli::new();
+    c.init();
+    let inner = c.dir.path().join("inner.sql");
+    std::fs::write(&inner, "\\c no_such_branch\nselect 42 as ran_after;\n").unwrap();
+    let outer = c.dir.path().join("outer.sql");
+    std::fs::write(&outer, format!("\\i {}\nselect 43 as ran_after;\n", path(&inner))).unwrap();
+    let mut keys = std::fs::File::from(main);
+    write!(keys, "\\i {}\nselect 1 as still;\n\\dt\n\\c main\n\\echo end\n\\q\n", path(&outer)).unwrap();
+    let out = c.command().env("TERM", "dumb").env("HOME", c.dir.path()).stdin(side)
+        .args(["shell", path(&c.db)]).output().unwrap();
+    let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert_eq!((out.status.code(), stdout.as_ref()), (Some(0), "end\n"), "{stderr}");
+    assert_eq!(stderr.matches("You are currently not connected to a database.").count(), 2, "{stderr}");
+    assert!(stderr.contains("No database connection exists to re-use parameters from"), "{stderr}");
+}
+
+#[test]
+fn a_failed_connect_inside_an_open_if_keeps_its_exit_status() {
+    let (code, _, err) = shell("\\if true\n\\c no_such_branch\n\\endif\n");
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("reached EOF without finding closing"), "{err}");
+}

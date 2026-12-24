@@ -293,7 +293,7 @@ impl Problem {
             let mut quals = Vec::with_capacity(entry.quals.len());
             for c in &entry.quals {
                 let q = self.plain(&self.clauses[*c].expr)?;
-                if !quals.contains(&q) {
+                if is_volatile(&q) || !quals.contains(&q) {
                     quals.push(q);
                 }
             }

@@ -161,15 +161,21 @@ pub mod d {
             Some(items) => {
                 let role = |oid: Oid| format!("{ACL_ROLE_OID}{oid}");
                 let texts: Vec<Datum> = items.iter().map(|i| Datum::Text(i.to_text(&role))).collect();
-                // PG stores an ACL that revoked everything as a one-dimensional array of length 0 (not
-                // the '{}' literal with no dimensions), so `array_length(acl, 1)` is 0 and psql shows "(none)".
-                if texts.is_empty() {
-                    return Datum::Array(Box::new(Array { elem: oids::ACLITEM, dims: vec![(0, 1)], items: Vec::new() }));
-                }
-                Datum::Array(Box::new(Array::from_vec(oids::ACLITEM, texts)))
+                Datum::Array(Box::new(acl_vector(texts)))
             }
         }
     }
+}
+
+/// An ACL has one dimension even with no entry, unlike an empty array literal (PG `allocacl`); `aclexplode` and the
+/// privilege functions refuse any other shape.
+pub(crate) fn acl_vector(items: Vec<Datum>) -> Array {
+    let empty = items.is_empty();
+    let mut array = Array::from_vec(oids::ACLITEM, items);
+    if empty {
+        array.dims = vec![(0, 1)];
+    }
+    array
 }
 
 #[cfg(test)]
