@@ -851,7 +851,7 @@ fn push_into_subquery(
                 })
             });
             let safe = !distinct_on && (!barrier || qual_order::leakproof(env, q)) && !crate::cte::expr_volatile(q);
-            match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q)).flatten() {
+            match safe.then(|| window::run_condition(env, &project.input, &project.exprs, scan.1, q, &st.pulled_sublinks)).flatten() {
                 Some((condition, keep)) => {
                     run.push(condition);
                     keep

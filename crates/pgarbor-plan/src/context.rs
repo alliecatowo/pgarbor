@@ -215,6 +215,8 @@ pub struct PlannerState<'a> {
     pub partitioned: Vec<pgarbor_common::Oid>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// Sub-selects that pulling up a sub-query put where its column was read (see `window::run_condition`).
+    pub pulled_sublinks: Vec<BoundExpr>,
     /// Who scans each table, for who may see its statistics.
     pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
@@ -315,6 +317,7 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),
             view_access: Vec::new(),
+            pulled_sublinks: Vec::new(),
             stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,
