@@ -103,6 +103,8 @@ pub struct Interp {
     pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
     /// The query that runs next is that of a cursor or a loop, and is only opened.
     pub opening_cursor: bool,
+    /// The cursors `OPEN` has made in this call.
+    pub(crate) opened_cursors: Vec<String>,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.
     pub retval_fields: Option<Vec<(String, TypeId)>>,
@@ -170,6 +172,7 @@ impl Interp {
             atomic: true,
             statements: std::cell::OnceCell::new(),
             opening_cursor: false,
+            opened_cursors: Vec::new(),
             retval: None,
             retval_fields: None,
             returned: false,
@@ -280,6 +283,17 @@ impl Interp {
     /// Close cursors this frame opened that nobody else can reach (unnamed portals stay open while
     /// the refcursor value may be returned; PG closes portals at transaction end only).
     pub fn close_local_cursors(&mut self) {}
+
+    /// The transition tables end with the call, so the cursors a trigger function with such tables opened end
+    /// with it too (18.7 `DropQueryEnvPortals`, CVE-2026-120143).
+    pub(crate) fn close_cursors_over_transition_tables(&mut self, cx: &ExecContext) {
+        if self.transition_tables.is_empty() {
+            return;
+        }
+        for name in std::mem::take(&mut self.opened_cursors) {
+            crate::cursors::end_loop(crate::plpgsql::cursor::session(cx), &name);
+        }
+    }
 
     /// Assign `value` (of type `from`) to a target (PG `exec_assign_value`).
     pub fn assign_target(&mut self, cx: &mut ExecContext, target: &PlTarget, value: Datum, from: TypeId) -> Result<()> {

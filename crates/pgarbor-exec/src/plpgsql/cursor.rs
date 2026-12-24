@@ -14,7 +14,7 @@ use crate::context::ExecContext;
 use crate::cursors::{self, Direction, Portal};
 use crate::spi::SpiResult;
 
-fn session(cx: &ExecContext) -> crate::context::SessionKey {
+pub(super) fn session(cx: &ExecContext) -> crate::context::SessionKey {
     cx.se.services.session_key()
 }
 
@@ -151,7 +151,9 @@ impl Interp {
         if cursors::exists(session(cx), cx.txn.txn_id(), name) {
             return Err(cursors::already_in_use(name));
         }
-        cursors::open(session(cx), portal)
+        cursors::open(session(cx), portal)?;
+        self.opened_cursors.push(name.to_string());
+        Ok(())
     }
 
     /// A FOR loop over a query (PG `exec_for_query`). Its cursor takes a name and is listed. The loop reads ahead as
