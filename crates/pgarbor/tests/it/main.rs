@@ -5,6 +5,7 @@ mod sorted_group_key_text;
 mod support;
 mod rescanned_functions;
 
+mod dml_dummy_relation;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
 mod plpgsql_body_escape_warnings;

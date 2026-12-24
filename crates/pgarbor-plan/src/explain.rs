@@ -1473,11 +1473,20 @@ pub(crate) fn drops_junk(node: &PlanNode) -> bool {
 
 /// The output of the scan under a DELETE or UPDATE, as PostgreSQL's target list has it: a DELETE reads back the
 /// row by its row identity alone; an UPDATE computes the new values of the columns it sets, then the row identity.
-fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)], insert: Option<&InsertSpec>, child: &PlanNode) -> Option<(Vec<BoundExpr>, u32)> {
+fn dml_scan_output(
+    op: ModifyOp,
+    slot: Option<u32>,
+    assigns: &[(i16, BoundExpr)],
+    insert: Option<&InsertSpec>,
+    child: &PlanNode,
+    inherited: bool,
+) -> Option<(Vec<BoundExpr>, u32)> {
     if matches!(op, ModifyOp::Insert) {
         return insert.and_then(|spec| insert_output(spec, child));
     }
-    if !is_plain_scan(child) {
+    // The dummy relation in place of the scan has PostgreSQL's target list too.
+    let dummy = matches!(&child.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+    if !is_plain_scan(child) && !dummy {
         return None;
     }
     let rowid = child.vars.get(slot? as usize)?.clone();
@@ -1493,7 +1502,13 @@ fn dml_scan_output(op: ModifyOp, slot: Option<u32>, assigns: &[(i16, BoundExpr)]
         }
         ModifyOp::Insert | ModifyOp::Merge => return None,
     };
-    exprs.push(rowid);
+    // An inheritance tree with no member left has no row identity to hand up.
+    if dummy && inherited {
+        exprs.push(BoundExpr::null(TypeId::OID));
+        exprs.push(BoundExpr::null(rowid.ty));
+    } else {
+        exprs.push(rowid);
+    }
     Some((exprs, terms_level(child)))
 }
 
@@ -1591,7 +1606,10 @@ fn ann_shown(
         _ => None,
     };
     let dml = match &node.kind {
-        NodeKind::ModifyTable(m) => Some((m.op, m.rowid_slot, m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default(), m.insert.clone())),
+        NodeKind::ModifyTable(m) => {
+            let assigns = m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default();
+            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), !m.target.members.is_empty()))
+        }
         _ => None,
     };
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
@@ -1606,7 +1624,7 @@ fn ann_shown(
         }
         let mut child_pend = Pending::default();
         if i == 0 {
-            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child));
+            child_pend.output = dml.as_ref().and_then(|(op, slot, assigns, insert, inherited)| dml_scan_output(*op, *slot, assigns, insert.as_ref(), child, *inherited));
             child_pend.row_change = matches!(dml, Some((ModifyOp::Update | ModifyOp::Delete, ..))) && child_pend.output.is_some();
             // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
             if gate && pend.row_change && is_plain_scan(child) {

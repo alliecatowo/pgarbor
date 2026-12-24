@@ -553,9 +553,9 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             }
             node.vars.extend_from_slice(&lp.vars[width..shown]);
             node.out.extend_from_slice(&lp.out[width..shown]);
-            // A relation that is provably empty is never scanned. Row-identity scans (DML, row locks)
-            // keep their scan: the nodes above locate the table through it.
-            if never && !scan.with_rowid {
+            // A relation that is provably empty is never scanned. The scans of row locks keep their scan: the
+            // nodes above locate the table through it.
+            if never && (!scan.with_rowid || st.changed_scan == Some((lp.level, scan.rt_index))) {
                 node = dummy_result(st, node);
             }
             if identity {
