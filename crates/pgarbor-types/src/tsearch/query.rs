@@ -9,6 +9,9 @@ pub const MAX_DISTANCE: i32 = 1 << 14;
 /// Node limit. Trees are walked recursively, so their size must stay far below the thread stack.
 pub const MAX_NODES: usize = 4096;
 
+/// Operators a parenthesized group may hold pending at once (PostgreSQL's `STACKDEPTH`).
+const OP_STACK_DEPTH: usize = 32;
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Operand {
     pub word: String,
@@ -615,13 +618,21 @@ impl Parser<'_> {
             Paren,
             Binary(Op, Node),
         }
+        /// Pending operators of the parenthesized group being read, which PostgreSQL keeps on a
+        /// stack of 32 in each group.
+        fn pending(open: &[Open]) -> usize {
+            open.iter().rev().take_while(|o| !matches!(o, Open::Paren)).count()
+        }
+        fn too_complex() -> PgError {
+            PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "tsquery is too complex")
+        }
         let mut open: Vec<Open> = Vec::new();
         // The `!` and `(` among them.
         let mut depth = 0;
         loop {
             self.skip_space();
             if depth >= MAX_NODES / 4 {
-                return Err(too_long("tsquery is nested too deeply".into()));
+                return Err(pgarbor_common::stack::depth_error());
             }
             let mut node = match self.peek() {
                 None => {
@@ -633,6 +644,9 @@ impl Parser<'_> {
                 Some('!') => {
                     self.count()?;
                     self.bump();
+                    if pending(&open) >= OP_STACK_DEPTH {
+                        return Err(too_complex());
+                    }
                     open.push(Open::Not);
                     depth += 1;
                     continue;
@@ -662,6 +676,9 @@ impl Parser<'_> {
                 };
                 if let Some(op) = self.operator(min)? {
                     self.count()?;
+                    if pending(&open) >= OP_STACK_DEPTH {
+                        return Err(too_complex());
+                    }
                     open.push(Open::Binary(op, node));
                     break;
                 }
@@ -782,5 +799,29 @@ mod recv_tests {
         let err = TsQuery::recv(&phrase(16385)).unwrap_err();
         assert_eq!(err.message, "invalid tsquery: invalid phrase distance 16385");
         assert_eq!(err.sqlstate, SqlState::INTERNAL_ERROR);
+    }
+}
+
+#[cfg(test)]
+mod parse_limit_tests {
+    use super::TsQuery;
+    use pgarbor_common::SqlState;
+
+    #[test]
+    fn pending_negations_stop_at_the_operator_stack_limit() {
+        // Values from PostgreSQL 18.7: the 33rd pending `!` is "tsquery is too complex" (54000).
+        let nots = |n: usize| format!("{}a", "!".repeat(n));
+        assert!(TsQuery::parse(&nots(32)).is_ok());
+        let err = TsQuery::parse(&nots(33)).unwrap_err();
+        assert_eq!(err.message, "tsquery is too complex");
+        assert_eq!(err.sqlstate, SqlState::PROGRAM_LIMIT_EXCEEDED);
+    }
+
+    #[test]
+    fn nested_groups_report_the_stack_depth_limit() {
+        // Each group starts a fresh operator stack, so only the depth of nesting is refused.
+        let err = TsQuery::parse(&format!("{}a{}", "(".repeat(5000), ")".repeat(5000))).unwrap_err();
+        assert_eq!(err.message, "stack depth limit exceeded");
+        assert_eq!(err.sqlstate, SqlState::STATEMENT_TOO_COMPLEX);
     }
 }
