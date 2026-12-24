@@ -159,6 +159,7 @@ fn a_bound_query_survives_ddl_of_another_session() {
         std::thread::scope(|scope| {
             let other = scope.spawn(|| {
                 let mut b = db.session("main", SessionOptions::default()).expect("session b");
+                b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
                 b.simple_query(ddl).map(drop).map_err(|e| e.message)
             });
             std::thread::sleep(std::time::Duration::from_millis(100));
@@ -192,13 +193,16 @@ fn merge_puts_in_the_transition_table_the_row_inserted_after_the_target_stops_jo
     std::thread::scope(|scope| {
         let merge = scope.spawn(|| {
             let mut b=db.session("main",SessionOptions::default()).expect("session b");
+            b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
             b.simple_query("MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k)").map(drop).map_err(|e| e.message)
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         let waited = !merge.is_finished();
-        a.simple_query("COMMIT").expect("commit");
-        assert_eq!(merge.join().expect("merge thread"), Ok(()));
+        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
+        let merged = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
+        committed.expect("commit");
+        assert_eq!(merged, Ok(()));
     });
     let output=a.simple_query("SELECT id FROM log").expect("log");
     assert!(matches!(&output[0].result,StatementResult::Rows {rows,..} if rows == &[[Datum::Int4(2)]]), "{:?}", output[0].result);
@@ -215,19 +219,36 @@ fn merge_returns_system_columns_of_the_row_inserted_after_the_target_stops_joini
     let got = std::thread::scope(|scope| {
         let merge = scope.spawn(|| {
             let mut b=db.session("main",SessionOptions::default()).expect("session b");
+            b.simple_query("SET lock_timeout = '20s'").expect("lock_timeout");
             let sql="MERGE INTO t USING s ON t.k=s.k WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES(2,s.k) \
                      RETURNING concat_ws(',',merge_action(),t.id,old.ctid IS NULL,new.ctid=t.ctid,t.xmin IS NOT NULL,new.tableoid::regclass)";
             b.simple_query(sql).map(|mut output| output.remove(0).result).map_err(|e| e.message)
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         let waited = !merge.is_finished();
-        a.simple_query("COMMIT").expect("commit");
+        let committed = a.simple_query("COMMIT").map(drop).map_err(|e| e.message);
         let got = merge.join().expect("merge thread");
         assert!(waited, "did not wait");
+        committed.expect("commit");
         got
     });
     match got {
         Ok(StatementResult::Rows {rows,..}) => assert_eq!(rows, [[Datum::text("INSERT,2,t,t,t,t")]]),
         other => panic!("wrong result: {other:?}"),
     }
+}
+
+/// A DDL that waits behind a lock gives up at its lock_timeout, so a test that holds the lock too long fails with
+/// PostgreSQL's error instead of waiting forever.
+#[test]
+fn a_ddl_waiting_behind_a_lock_gives_up_at_its_lock_timeout() {
+    let db = Database::in_memory().expect("database");
+    let mut a = db.session("main", SessionOptions::default()).expect("session a");
+    let mut b = db.session("main", SessionOptions::default()).expect("session b");
+    a.simple_query("CREATE TABLE t(a int)").expect("setup");
+    a.simple_query("BEGIN; LOCK TABLE t IN ACCESS SHARE MODE").expect("lock");
+    b.simple_query("SET lock_timeout = '50ms'").expect("lock_timeout");
+    let error = b.simple_query("ALTER TABLE t ADD c int").expect_err("lock timeout");
+    assert_eq!((error.sqlstate.code(), error.message.as_str()), ("55P03", "canceling statement due to lock timeout"));
+    a.simple_query("COMMIT").expect("commit");
 }
