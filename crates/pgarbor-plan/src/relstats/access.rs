@@ -15,12 +15,14 @@ pub struct StatReader {
     pub table: Oid,
     pub check_as: Option<Oid>,
     pub secured: bool,
+    /// For a table scanned as a child of this one, whose privileges count in its place (PG `examine_variable`).
+    pub root: Option<Oid>,
 }
 
 /// Whether every scan of `table` may read `attnum` of all its rows; an expression (negative number) needs
 /// `SELECT` on the whole table. A table no scan was noted for is read as the current user.
 pub(super) fn readable(env: &CatalogEnv, readers: &[StatReader], table: Oid, attnum: i16) -> bool {
-    let current = StatReader { table, check_as: None, secured: false };
+    let current = StatReader { table, check_as: None, secured: false, root: None };
     let mut noted = readers.iter().filter(|r| r.table == table).peekable();
     if noted.peek().is_none() {
         return may_read(env, &current, attnum);
@@ -31,7 +33,18 @@ pub(super) fn readable(env: &CatalogEnv, readers: &[StatReader], table: Oid, att
 /// An error in a stored ACL counts as no permission: the statistics then stay unused.
 fn may_read(env: &CatalogEnv, reader: &StatReader, attnum: i16) -> bool {
     let snap = env.snapshot();
-    let Some(rel) = snap.relation(reader.table) else { return false };
+    let Some(mut rel) = snap.relation(reader.table) else { return false };
+    let mut attnum = attnum;
+    if let Some(root) = reader.root.and_then(|oid| snap.relation(oid)) {
+        // A column goes by its name; an expression keeps its number, which asks for the whole table.
+        if attnum > 0 {
+            let child = usize::try_from(attnum - 1).ok().and_then(|i| rel.columns.get(i));
+            let found = child.and_then(|c| root.columns.iter().find(|r| !r.dropped && r.name == c.name));
+            let Some(found) = found else { return false };
+            attnum = found.attnum;
+        }
+        rel = root;
+    }
     let user = reader.check_as.unwrap_or_else(|| env.current_user());
     if reader.secured {
         return false;
@@ -51,21 +64,39 @@ fn may_read(env: &CatalogEnv, reader: &StatReader, attnum: i16) -> bool {
     matches!(rel.column_acl(attnum), Some((_, Some(granted))) if grants(AclObject::Column, Some(granted)))
 }
 
-/// The comparison a user's operator is estimated as, by its `RESTRICT` function: the name of the built-in
-/// operator with the same estimator, `None` for an operator without one. Other operators keep their name.
-pub(super) fn estimated_as<'o>(env: &CatalogEnv, op: &'o OpRef) -> Option<&'o str> {
+/// How conditions of an operator are estimated, by its `RESTRICT` function.
+pub(super) enum Estimator<'o> {
+    /// Like the built-in comparison of this name. An operator with an estimator not known here keeps its own.
+    Comparison(&'o str),
+    /// The same share whatever the column holds: `areasel` and the like, or no estimator at all.
+    Fixed(f64),
+}
+
+pub(super) fn estimator<'o>(env: &CatalogEnv, op: &'o OpRef) -> Estimator<'o> {
+    let own = Estimator::Comparison(op.name.as_str());
     if op.op < pgarbor_common::FIRST_NORMAL_OID {
-        return Some(&op.name);
+        return own;
     }
-    let Some(info) = env.operator_info(op.op) else { return Some(&op.name) };
+    let Some(info) = env.operator_info(op.op) else { return own };
     match info.restrict {
-        0 => None,
-        101 => Some("="),
-        102 => Some("<>"),
-        103 => Some("<"),
-        104 => Some(">"),
-        336 => Some("<="),
-        337 => Some(">="),
-        _ => Some(&op.name),
+        // PG `restriction_selectivity`: an operator without an estimator selects half of the rows.
+        0 => Estimator::Fixed(0.5),
+        101 => Estimator::Comparison("="),
+        102 => Estimator::Comparison("<>"),
+        103 => Estimator::Comparison("<"),
+        104 => Estimator::Comparison(">"),
+        336 => Estimator::Comparison("<="),
+        337 => Estimator::Comparison(">="),
+        139 => Estimator::Fixed(0.005),
+        1300 | 1302 => Estimator::Fixed(0.001),
+        _ => own,
     }
+}
+
+/// Whether the histogram of a column is in the order of `op`: a user's operator has to be in a btree operator family
+/// (PG `comparison_ops_are_compatible`).
+pub(super) fn follows_histogram(env: &CatalogEnv, op: Oid) -> bool {
+    let btree = pgarbor_catalog::model::IndexMethod::Btree.am_oid();
+    op < pgarbor_common::FIRST_NORMAL_OID
+        || env.snapshot().user_opfamilies().filter(|f| f.method == btree).any(|f| f.operators.iter().any(|o| o.operator == op))
 }

@@ -8,7 +8,7 @@
 //! | all orders and methods of joins, by cost | [`search`], [`paths`], [`sizes`] |
 //! | the plan nodes of the cheapest one | [`make`] |
 mod base;
-mod classes;
+pub(crate) mod classes;
 mod make;
 mod paths;
 mod problem;

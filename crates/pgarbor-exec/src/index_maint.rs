@@ -277,13 +277,13 @@ pub fn fire_unique_recheck(ex: &mut Executor, table: Oid, index: Oid, rowid: u64
         Some(idx) => recheck(ex, &td, idx, rowid, &row)?,
         // REINDEX CONCURRENTLY has given the constraint its new index since.
         None if index_unfinished::is_unfinished(&td, index) => {
-            for idx in td.indexes.iter().filter(|i| i.deferrable) {
+            if let Some(idx) = td.index(index_unfinished::checked_with(ex, index)) {
                 recheck(ex, &td, idx, rowid, &row)?;
             }
         }
         None => return Err(PgError::internal(format!("cache lookup failed for index {index}"))),
     }
-    index_unfinished::settle(ex, &td, rowid, &row)
+    index_unfinished::settle(ex, &td, index, rowid, &row)
 }
 
 /// [`fire_unique_recheck`] in one finished index, for the stored image `row`.

@@ -483,9 +483,9 @@ impl SessionRegistry {
     /// Admit no new session to `database` of `branch` until `reopen(owner)`, and return the
     /// sessions connected to it other than `except`.
     pub(crate) fn close_database(&self, owner: TxnId, branch: BranchId, database: Oid, except: SessionId) -> Vec<Arc<SessionShared>> {
+        self.closed.lock().unwrap_or_else(|e| e.into_inner()).push((owner, branch, database));
+        // After the gate, so that no worker connects behind the ones that are stopped.
         self.stop_autovacuum(&branch, Some(database));
-        let mut closed = self.closed.lock().unwrap_or_else(|e| e.into_inner());
-        closed.push((owner, branch, database));
         let mut others = self.on_branch(&branch, Some(except));
         others.retain(|s| s.database_oid == database);
         others

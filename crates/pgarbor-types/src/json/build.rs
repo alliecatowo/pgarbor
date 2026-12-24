@@ -375,9 +375,14 @@ fn xsd_datetime(d: &Datum, ctx: &FuncCtx) -> Result<String> {
 
 /// Members of a record value as (field name, field type, value); dropped attributes are skipped.
 fn record_members<'d>(ctx: &FuncCtx, ty: TypeId, vals: &'d [Datum]) -> Result<Vec<(String, TypeId, &'d Datum)>> {
-    let fields = if ty.oid == oids::RECORD { None } else { ctx.env.composite_fields(ty.oid) };
+    // A domain over a composite type has the fields of that type.
+    let fields = if ty.oid == oids::RECORD { None } else { ctx.env.composite_fields(registry::base_type(ctx.env, ty.oid)) };
     if let Some(named) = ctx.env.record_shapes().named_fields(ty).filter(|named| named.len() == vals.len()) {
         return Ok(named.into_iter().zip(vals).map(|((name, ty), v)| (name, ty, v)).collect());
+    }
+    if let Some(shape) = ctx.env.record_shapes().field_types(ty).filter(|shape| shape.len() == vals.len()) {
+        let fields = shape.iter().zip(vals).enumerate();
+        return Ok(fields.map(|(i, (ty, v))| (format!("f{}", i + 1), *ty, v)).collect());
     }
     match fields {
         Some(fields) => {
@@ -584,7 +589,8 @@ fn is_non_scalar_key_type(env: &dyn TypeEnv, ty: TypeId) -> bool {
     if registry::is_array_type(env, base) || env.type_info(base).is_some_and(|t| t.is_composite()) {
         return true;
     }
-    base >= pgarbor_common::ids::FIRST_NORMAL_OID && env.user_cast(base, oids::JSON).is_some()
+    base >= pgarbor_common::ids::FIRST_NORMAL_OID
+        && env.user_cast(base, oids::JSON).is_some_and(|c| c.method == crate::catalog_data::CastMethod::Function)
 }
 
 /// Object key text (PG key handling: scalars only; booleans and datetimes as plain text).

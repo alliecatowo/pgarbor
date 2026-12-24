@@ -125,6 +125,13 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         slot_for.insert(i, slot);
         slot
     };
+    // Volatile targets that are written alike each have their own value. The projection above tells them apart by
+    // their order, so they take their slots in the order of the targets.
+    for (i, e) in p.exprs.iter().enumerate() {
+        if !later(i) && is_volatile(e) && p.exprs.iter().filter(|other| *other == e).count() > 1 {
+            slot_of(i);
+        }
+    }
     let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
     let distinct = match &sel.distinct {
         DistinctSpec::On(_) => DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect()),

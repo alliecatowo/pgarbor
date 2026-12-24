@@ -296,12 +296,12 @@ pub struct Txn {
     pub(crate) new_storage: crate::savepoint::NewStorage,
     /// Tables this transaction indexed with rows its snapshot does not have ([`Txn::note_indexed_later`]).
     pub(crate) indexed_later: std::collections::BTreeSet<RelId>,
+    /// Format features of the data written ([`Txn::require_feature`]).
+    pub(crate) features: u64,
     /// See [`Txn::note_temp_drop`].
     pub(crate) dropped_temp: bool,
     /// See [`Txn::note_storage_change`].
     pub(crate) storage_changes: Vec<(SubXactId, RelId, crate::later::StorageChange)>,
-    /// Format features of the data written ([`Txn::require_feature`]).
-    pub(crate) features: u64,
     /// Last subxact id handed out (ids start at 1; 0 = top level).
     pub(crate) last_subxact: u32,
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
@@ -433,9 +433,9 @@ impl Txn {
             cursors: Default::default(),
             savepoints: Vec::new(),
             new_storage: Default::default(),
+            features: 0,
             storage_changes: Vec::new(),
             dropped_temp: false,
-            features: 0,
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
@@ -646,10 +646,16 @@ impl Txn {
 
     /// 55006 when another session is connected to database `oid`, called `name`.
     pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
-        match self.other_database_sessions(oid).len() {
-            0 => self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")),
-            others => Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others)),
+        let others = self.close_database(oid);
+        if others.is_empty() {
+            let prepared = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users"));
+            if prepared.is_err() {
+                self.reopen_database(oid);
+            }
+            return prepared;
         }
+        self.reopen_database(oid);
+        Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()))
     }
 
     /// The latest committed tree of another database of the branch, `None` for one without a tree (a
@@ -673,13 +679,6 @@ impl Txn {
             return Ok(());
         }
         Err(error::cannot_run_in_subtransaction(command))
-    }
-
-    fn other_database_sessions(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
-        self.engine.sessions().stop_autovacuum(&self.branch, Some(oid));
-        let mut sessions = self.engine.sessions().on_branch(&self.branch, None);
-        sessions.retain(|s| s.database_oid == oid && s.id != self.session.id);
-        sessions
     }
 
     fn close_database(&self, oid: Oid) -> Vec<Arc<SessionShared>> {
