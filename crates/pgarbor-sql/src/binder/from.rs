@@ -308,6 +308,7 @@ pub fn relation_range_entry(b: &Binder, rel: &Relation, alias: Option<&str>, onl
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded { check_as: b.check_as, ..select_access() },
     })
 }
@@ -459,6 +460,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns: range_columns(&cr.columns),
                 lateral: false,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded::default(),
             };
             if let Some(a) = alias {
@@ -522,6 +524,7 @@ fn bind_named_table(b: &mut Binder, name: &ObjectName, alias: Option<&TableAlias
                 columns,
                 lateral: false,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded { check_as: b.check_as, ..select_access() },
             };
             if let Some(a) = alias {
@@ -603,6 +606,7 @@ fn expand_view(
         columns,
         lateral: false,
         visible: true,
+        written_alias: false,
         access: AccessNeeded { check_as: b.check_as, view: Some(rel.oid), ..select_access() },
     };
     if let Some(a) = alias {
@@ -690,6 +694,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
                 columns,
                 lateral,
                 visible: true,
+                written_alias: false,
                 access: AccessNeeded::default(),
             };
             if let Some(a) = alias {
@@ -714,6 +719,7 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
         columns,
         lateral,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -947,6 +953,7 @@ fn bind_function_factor(
         columns: fn_columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -1008,6 +1015,7 @@ fn register_table(
         columns,
         lateral: true,
         visible: true,
+        written_alias: alias.is_some(),
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -1064,6 +1072,7 @@ fn bind_multi_unnest(
         columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
@@ -1415,6 +1424,7 @@ fn bind_rows_from(
         columns,
         lateral: true,
         visible: true,
+        written_alias: false,
         access: AccessNeeded::default(),
     };
     // Each function keeps the names its own columns have (a column definition list or the function's
@@ -1685,6 +1695,7 @@ mod tests {
             columns,
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         }
     }

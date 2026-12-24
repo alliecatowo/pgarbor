@@ -44,6 +44,8 @@ pub mod guc_value;
 pub mod notify;
 pub mod portal;
 pub mod prepared;
+mod query_id;
+pub mod row_stream;
 pub mod run_stmt;
 pub mod session;
 mod table_at;

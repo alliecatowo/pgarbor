@@ -699,6 +699,10 @@ fn arg_pos(b: &Binder, e: &Expr) -> Option<u32> {
     while let Expr::Nested(x) = inner {
         inner = &**x;
     }
+    // The span of `ARRAY[..]` begins after its keyword.
+    if matches!(inner, Expr::Array(array) if array.named) {
+        return operand_start(b.src, inner).map(|at| b.src.pos_of_byte(at));
+    }
     b.pos(inner)
 }
 
@@ -888,7 +892,19 @@ fn operand_start(src: &SourceMap, operand: &Expr) -> Option<usize> {
         // The span of `ARRAY[..]` may begin at the bracket or at an element.
         Expr::Array(array) if array.named => {
             let at = src.byte_offset(operand.span().start)?.min(bytes.len());
-            let before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            let mut before = bytes[..at].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array"));
+            // Each array written as the first element has its own keyword, nearer than the outer one.
+            let mut first = array.elem.first();
+            while let Some(element) = first {
+                first = match element {
+                    Expr::Array(inner) if inner.named => {
+                        before = before.and_then(|near| bytes[..near].windows(5).rposition(|w| w.eq_ignore_ascii_case(b"array")));
+                        inner.elem.first()
+                    }
+                    Expr::Cast { expr, .. } => Some(expr),
+                    _ => None,
+                };
+            }
             return Some(before.filter(|_| !bytes[at..].get(..5).is_some_and(|w| w.eq_ignore_ascii_case(b"array"))).unwrap_or(at));
         }
         _ => return Some(src.byte_offset(operand.span().start)?.min(bytes.len())),

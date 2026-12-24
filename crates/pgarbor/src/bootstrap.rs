@@ -283,6 +283,8 @@ fn build_session(
         pipelining: false,
         closed: false,
         copy_channel: None,
+        row_sink: None,
+        rows_left: false,
         notice_sink: None,
         deferred: Default::default(),
         mid_statement_commit: false,

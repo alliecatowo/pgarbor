@@ -668,6 +668,7 @@ mod tests {
             columns: vec![RangeColumn { name: "a".to_string(), ty: TypeId::INT4, dropped: false, mark: Default::default() }],
             lateral: false,
             visible: true,
+            written_alias: false,
             access: AccessNeeded::default(),
         });
         b.scopes.push(scope_v);

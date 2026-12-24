@@ -41,7 +41,7 @@
 //!    `parser::parse_expr_text` + `bind_expr` in an empty scope; user functions: from the catalog
 //!    `Function` defaults), collect the last `nvariadic` args into ONE `ArrayExpr` argument unless
 //!    VARIADIC "any", set `FuncCallExpr { func, name, args, variadic, retset, volatility, strict,
-//!    is_cast_call }`. Result `ty` = `ResolvedFunc::ret`.
+//!    is_cast_call, written_args: None, }`. Result `ty` = `ResolvedFunc::ret`.
 //! 7. **Set-returning functions**: if `retset`: allowed in FROM (handled by `from`) and in the
 //!    SELECT list when `ec.srf_ok` (sets `scope.has_target_srfs`); elsewhere 0A000 `set-returning
 //!    functions are not allowed in WHERE` (`diag::srf_not_allowed`, clause from `ec.clause`); nested
@@ -393,7 +393,18 @@ pub fn bind_function_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<B
             }
             reject_nested_from_srf(b, &args, ec)?;
             check_srf_placement(b, resolved.retset, ec, pos)?;
-            build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)
+            let written = names.iter().position(Option::is_some).map(|positional| {
+                let named = names.iter().enumerate().skip(positional).filter_map(|(at, name)| {
+                    let parameter = resolved.arg_order.iter().position(|from| *from == at)?;
+                    Some((parameter, name.clone()?))
+                });
+                Box::new((positional, named.collect::<Vec<_>>()))
+            });
+            let mut call = build_call(b, &resolved, &name, args, variadic_kw, false, pos, ec)?;
+            if let ExprKind::FuncCall(f) = &mut call.kind {
+                f.written_args = written;
+            }
+            Ok(call)
         }
         ProcKind::Aggregate => {
             if args.is_empty() && !is_star_call(f) && f.within_group.is_empty() {
@@ -561,7 +572,7 @@ pub fn build_call(
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             resolved.ret,
         ));
@@ -697,7 +708,7 @@ pub fn build_call(
             sql_at_local: false,
             identity_next: false,
             input_collation,
-            packed_arg,
+            packed_arg, written_args: None,
         })),
         ret,
     );

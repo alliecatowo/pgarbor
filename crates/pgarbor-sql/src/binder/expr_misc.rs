@@ -587,7 +587,7 @@ fn collation_for_call(arg: BoundExpr) -> crate::ir::FuncCallExpr {
         sql_at_local: false,
         identity_next: false,
         input_collation: 0,
-        packed_arg: false,
+        packed_arg: false, written_args: None,
     }
 }
 

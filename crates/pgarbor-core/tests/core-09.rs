@@ -31,6 +31,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
             state: BackendState::Idle,
             query: String::new(),
             query_start_us: None,
+            query_id: None,
             xact_start_us: None,
             state_change_ms: 0,
             backend_xid: None,

@@ -154,6 +154,8 @@ pub struct Activity {
     pub query: String,
     /// Unix microseconds: `statement_timestamp()` and `now()` are read back from these.
     pub query_start_us: Option<u64>,
+    /// The identifier of the current or last statement, while identifiers are computed.
+    pub query_id: Option<i64>,
     pub xact_start_us: Option<u64>,
     pub state_change_ms: u64,
     /// Set once the current transaction has written (PG assigns an xid on first write).
@@ -284,6 +286,7 @@ impl SessionShared {
                 state: BackendState::Idle,
                 query: String::new(),
                 query_start_us: None,
+                query_id: None,
                 xact_start_us: None,
                 state_change_ms: 0,
                 backend_xid: None,
@@ -468,6 +471,7 @@ impl SessionRegistry {
                 state: BackendState::Idle,
                 query: String::new(),
                 query_start_us: None,
+                query_id: None,
                 xact_start_us: None,
                 state_change_ms: now_ms,
                 backend_xid: None,

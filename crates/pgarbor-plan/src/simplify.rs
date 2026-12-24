@@ -41,7 +41,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
     JsonCtorKind,
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
-    CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
+    CollateExpr, ExprKind, JsonBehavior, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
@@ -171,6 +171,7 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
         }),
         ExprKind::Case(c) => simp_case(ctx, *c, ty, case_val),
         ExprKind::Coalesce(args) => simp_coalesce(ctx, args, ty, case_val),
+        kind @ ExprKind::SqlJson(_) => simp_json(ctx, BoundExpr { kind, ty, collation }, case_val),
         kind => {
             let e = BoundExpr { kind, ty, collation }.map_children(&mut |c| simp(ctx, c, case_val))?;
             if let Some(d) = try_fold(ctx, &e)? {
@@ -195,6 +196,37 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
             Ok(rewrite(e))
         }
     }
+}
+
+/// A SQL/JSON function. The coercion of a JSON `DEFAULT` to another type happens when the value is used, and
+/// fails only then (PG makes it a `JsonCoercion`, which is never folded): only what is coerced is simplified.
+fn simp_json(ctx: &PlanContext, mut e: BoundExpr, case_val: Option<&Datum>) -> Result<BoundExpr> {
+    let is_json = |ty: pgarbor_types::TypeId| matches!(ty.oid, pgarbor_types::oids::JSON | pgarbor_types::oids::JSONB);
+    let mut kept = [None, None];
+    if let ExprKind::SqlJson(json) = &mut e.kind {
+        for (slot, behavior) in kept.iter_mut().zip([&mut json.on_empty, &mut json.on_error]) {
+            if let Some(JsonBehavior::Default(d)) = behavior {
+                if matches!(&d.kind, ExprKind::Cast(c) if is_json(c.arg.ty) && !is_json(d.ty)) {
+                    let ty = d.ty;
+                    *slot = Some(std::mem::replace(&mut **d, BoundExpr::constant(Datum::Null, ty)));
+                }
+            }
+        }
+    }
+    let mut e = e.map_children(&mut |c| simp(ctx, c, case_val))?;
+    if let ExprKind::SqlJson(json) = &mut e.kind {
+        for (slot, behavior) in kept.into_iter().zip([&mut json.on_empty, &mut json.on_error]) {
+            if let (Some(mut cast), Some(JsonBehavior::Default(d))) = (slot, behavior) {
+                if let ExprKind::Cast(c) = &mut cast.kind {
+                    let ty = c.arg.ty;
+                    let arg = std::mem::replace(&mut c.arg, BoundExpr::constant(Datum::Null, ty));
+                    c.arg = simp(ctx, arg, case_val)?;
+                }
+                **d = cast;
+            }
+        }
+    }
+    Ok(e)
 }
 
 /// A strict function or operator with a NULL argument gives NULL without being called, whatever the other arguments
@@ -670,6 +702,9 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
+                // `array_in` and `array_out` are STABLE.
+                && !is_array(from.oid)
+                && !is_array(to.oid)
         }
         CastStep::ArrayCoerce { elem_plan } => cast_foldable(elem_plan),
     }
@@ -679,6 +714,10 @@ fn step_foldable(step: &CastStep) -> bool {
 /// either, and anonymous records, which may hold them.
 fn prints_floats(oid: Oid) -> bool {
     matches!(oid, 700 | 701 | 1021 | 1022 | 600..=604 | 628 | 718 | 629 | 719 | 1017..=1020 | 1027 | 2249)
+}
+
+fn is_array(oid: Oid) -> bool {
+    pgarbor_types::catalog_data::builtin_type(oid).is_some_and(|t| t.input == "array_in")
 }
 
 fn is_text_like(oid: Oid) -> bool {
@@ -1096,7 +1135,7 @@ mod tests {
                 sql_at_local: false,
                 identity_next: false,
                 input_collation: 0,
-                packed_arg: false,
+                packed_arg: false, written_args: None,
             })),
             TypeId::of(1184),
         );

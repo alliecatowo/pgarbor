@@ -71,6 +71,7 @@ pub mod options_parse;
 pub mod param_report;
 pub mod registry;
 pub mod result_encode;
+pub mod row_sink;
 pub mod scram;
 pub mod server;
 pub mod session_loop;

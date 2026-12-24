@@ -13,7 +13,7 @@ use pgarbor_types::oids;
 use super::ast::*;
 use super::compile::{self, LabelKind, Namespace, ResultShape, Routine, VarType, Variable};
 use super::errcodes;
-use super::lex::{tokenize, Tok, TokKind};
+use super::lex::{tokenize_with, Tok, TokKind};
 
 /// A compile error with the byte offset (in the body) it refers to.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +99,7 @@ struct Parser<'a> {
 
 /// Compile the body of a routine.
 pub fn compile_body(src: &str, cx: &Compile<'_>) -> std::result::Result<PlFunction, PlParseError> {
-    let (toks, lexical) = tokenize(src);
+    let (toks, lexical) = tokenize_with(src, cx.env.standard_strings());
     let mut ns = Namespace::default();
     ns.push(Some(cx.routine.name.clone()), LabelKind::Block);
     for (names, ty) in &cx.routine.vars {

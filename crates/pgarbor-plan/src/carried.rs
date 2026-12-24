@@ -41,7 +41,7 @@ fn method_of(column: BoundExpr) -> BoundExpr {
         sql_at_local: false,
         identity_next: false,
         input_collation: 0,
-        packed_arg: true,
+        packed_arg: true, written_args: None,
     };
     BoundExpr::new(ExprKind::FuncCall(Box::new(call)), TypeId::of(oids::TEXT))
 }
