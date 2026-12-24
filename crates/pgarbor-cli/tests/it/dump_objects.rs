@@ -96,6 +96,20 @@ fn a_reload_keeps_a_dropped_default_of_a_column_that_inherits_one() {
 }
 
 #[test]
+fn a_reload_loads_a_child_whose_parents_have_conflicting_defaults_now() {
+    // PostgreSQL 18.6: a child of parents that now have different defaults for a column can only be created
+    // if it declares the column, so the dump declares it with the default the child has.
+    reloads_alike(
+        "CREATE TABLE p1(x int DEFAULT 1); CREATE TABLE p2(x int DEFAULT 1); CREATE TABLE kid() INHERITS (p1, p2); \
+         ALTER TABLE ONLY p1 ALTER x SET DEFAULT 2; INSERT INTO kid DEFAULT VALUES",
+        &[
+            "SELECT tableoid::regclass::text, x FROM p1 ORDER BY 1",
+            "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'kid' ORDER BY 1",
+        ],
+    );
+}
+
+#[test]
 fn a_reload_keeps_the_privileges_of_an_aggregate() {
     // PostgreSQL 18.6: the revoked EXECUTE leaves proacl as {postgres=X/postgres}, and an aggregate's ACL is
     // read like a function's.

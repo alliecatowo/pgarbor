@@ -655,6 +655,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // The columns that have a default, by table OID and column name.
     let defaulted:std::collections::HashSet<(String,String)>=text_rows(s,"SELECT d.adrelid, a.attname FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum")?
         .iter().map(|r|Ok((required(r,0)?.to_owned(),required(r,1)?.to_owned()))).collect::<CliResult<_>>()?;
+    // The default that each column of a table has, by table OID and column name.
+    let default_exprs:std::collections::HashMap<(String,String),String>=text_rows(s,"SELECT d.adrelid, a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum")?
+        .iter().map(|r|Ok(((required(r,0)?.to_owned(),required(r,1)?.to_owned()),required(r,2)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
@@ -697,7 +700,14 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             let name=required(&col,0)?.to_owned();
             // An inherited column is declared by its parent; only the local ones are in CREATE TABLE.
             let attislocal=required(&col,9)?=="t";
-            let local=(attislocal || reordered) && typed.is_none();
+            // Parents with different defaults for a column make CREATE TABLE refuse to inherit it, so a
+            // column that the child does not declare is declared with a default of its own.
+            let conflicting=typed.is_none() && !reordered && {
+                let defaults:std::collections::HashSet<&String>=inherits.get(&oid.to_string()).into_iter().flatten()
+                    .filter_map(|(parent,_)|default_exprs.get(&(parent.clone(),name.clone()))).collect();
+                defaults.len()>1
+            };
+            let local=(attislocal || reordered || conflicting) && typed.is_none();
             let identity=match required(&col,4)? {_ if !attislocal=>None,"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
             let generated=match required(&col,5)? {"s"=>Some("STORED"),"v"=>Some("VIRTUAL"),_=>None};
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
@@ -713,6 +723,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                     let delayed=if default_oid.is_some_and(|oid|index_needs.contains(oid)) {&mut index_defaults} else {&mut delayed_defaults};
                     delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
+            } else if conflicting {
+                def.push_str(" DEFAULT NULL");
             }
             // An inherited column takes its default from its parents when the child is created, which
             // misses a parent default set later and a child default that differs. So each one is stated.
