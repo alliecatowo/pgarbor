@@ -853,6 +853,10 @@ fn func_call(ctx: &DeparseCtx, f: &FuncCallExpr, ty: TypeId, out: &mut String) -
     if f.is_cast_call && f.args.len() == 1 {
         return coercion(ctx, &f.args[0], ty, false, out);
     }
+    if f.func == 6311 && f.args.is_empty() {
+        out.push_str("SYSTEM_USER");
+        return Ok(());
+    }
     // PG `COERCE_SQL_SYNTAX`: `EXTRACT(field FROM src)`; the field is the constant the binder put first.
     if f.sql_extract && f.args.len() == 2 {
         if let ExprKind::Const(field) = &f.args[0].kind {

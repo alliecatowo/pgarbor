@@ -166,7 +166,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 None => {
                     // Reserved SQL value functions are function calls even without parentheses.
                     if is_sql_value_function(name) {
-                        return bind_function_factor(b, name, Vec::new(), *with_ordinality, alias.as_ref());
+                        // The bare keyword is an expression written as an item (`parser_from_expr`).
+                        let [ObjectNamePart::Identifier(keyword)] = name.0.as_slice() else {
+                            return Err(PgError::internal("binder: value function without a name"));
+                        };
+                        let marker = ObjectName(vec![ObjectNamePart::Identifier(Ident::new(crate::parser_from_expr::FROM_EXPR_MARKER))]);
+                        let value = FunctionArg::Unnamed(FunctionArgExpr::Expr(value_function_expr(name, keyword)));
+                        return bind_function_factor(b, &marker, vec![value], *with_ordinality, alias.as_ref());
                     }
                     if *with_ordinality {
                         return Err(diag::syntax_error_near("WITH", pos));
@@ -731,8 +737,26 @@ fn is_sql_value_function(name: &ObjectName) -> bool {
         && matches!(
             id.value.to_ascii_lowercase().as_str(),
             "current_catalog" | "current_date" | "current_role" | "current_schema" | "current_time"
-                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "user"
+                | "current_timestamp" | "current_user" | "localtime" | "localtimestamp" | "session_user" | "system_user"
+                | "user"
         )
+}
+
+/// A value keyword as the expression parser reads it: most are calls without arguments.
+fn value_function_expr(name: &ObjectName, keyword: &Ident) -> Expr {
+    if ["current_role", "current_schema", "system_user"].iter().any(|k| keyword.value.eq_ignore_ascii_case(k)) {
+        return Expr::Identifier(keyword.clone());
+    }
+    Expr::Function(Function {
+        name: name.clone(),
+        uses_odbc_syntax: false,
+        parameters: FunctionArguments::None,
+        args: FunctionArguments::None,
+        within_group: Vec::new(),
+        filter: None,
+        null_treatment: None,
+        over: None,
+    })
 }
 
 /// A function call in FROM: `ROWS FROM (..)`, multi-array `unnest`, or a single function.
