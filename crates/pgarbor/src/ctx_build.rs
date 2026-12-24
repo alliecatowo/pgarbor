@@ -352,7 +352,6 @@ impl Session {
         let database_name = self.database_name().to_string();
         let in_block = self.prevent_in_transaction_block(command).is_err();
         let top_level = self.block == crate::txn_block::BlockState::Started;
-        let cx_is_call = matches!(command, "CALL" | "DO");
 
         let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         let notice_sink = self.notice_sink.clone();
@@ -389,7 +388,7 @@ impl Session {
             // the statement may be retried.
             std::mem::swap(&mut cx.stmt.deferred, deferred);
             let level = cx.stmt.deferred.begin_level();
-            let attempt = pgarbor_exec::restart::begin(&mut cx, !cx_is_call)?;
+            let attempt = pgarbor_exec::restart::begin(&mut cx)?;
             // Notices an abandoned attempt sent ahead of a wait are not sent again.
             let skip = Rc::new(Cell::new(*notices_sent));
             let sent = Rc::new(Cell::new(0));

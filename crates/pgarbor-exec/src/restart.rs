@@ -6,18 +6,16 @@ use crate::context::ExecContext;
 /// The level opened before an attempt.
 #[must_use = "an attempt is ended"]
 pub struct Level {
-    settings: bool,
+    /// [`crate::context::StmtState::boundaries`] when the level was opened.
+    boundaries: u64,
 }
 
-/// `settings`: false for a CALL or DO that may end the transaction, which settings levels do not outlive.
-pub fn begin(cx: &mut ExecContext, settings: bool) -> pgarbor_common::Result<Level> {
-    if settings {
-        cx.se.guc.push_nest()?;
-    }
+pub fn begin(cx: &mut ExecContext) -> pgarbor_common::Result<Level> {
+    cx.se.guc.push_nest()?;
     crate::large_object::begin_block(cx.se.services.backend_pid());
     cx.se.services.subtransaction_started();
     crate::cursors::begin_level(cx.se.services.session_key(), None);
-    Ok(Level { settings })
+    Ok(Level { boundaries: cx.stmt.boundaries })
 }
 
 pub fn end(cx: &mut ExecContext, level: Level, abandoned: bool) -> pgarbor_common::Result<()> {
@@ -26,7 +24,7 @@ pub fn end(cx: &mut ExecContext, level: Level, abandoned: bool) -> pgarbor_commo
     crate::cursors::end_block(cx.se.services.session_key(), abandoned);
     // A statement that ended the transaction it began in (CONCURRENTLY, COMMIT in a procedure) left its
     // settings level behind with it.
-    match level.settings && !cx.stmt.ended_transaction {
+    match level.boundaries == cx.stmt.boundaries {
         true if abandoned => cx.se.guc.pop_nest(),
         true => cx.se.guc.release_nest(),
         false => Ok(()),

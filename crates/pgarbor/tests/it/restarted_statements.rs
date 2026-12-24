@@ -105,6 +105,22 @@ fn a_handler_does_not_see_the_restart() {
     assert_eq!(seen(&mut a, "SELECT (SELECT count(*) FROM out), (SELECT count(*) FROM log)"), "1|2");
 }
 
+/// SET and set_config of a DO block or a procedure take effect once, also where it ends no transaction.
+#[test]
+fn a_do_block_or_procedure_changes_settings_once() {
+    let body = "BEGIN PERFORM set_config('x.seen', current_setting('x.seen') || '.', false);
+                  INSERT INTO log (p) VALUES (5); WITH w AS (INSERT INTO log (p) VALUES (1) RETURNING p)
+                  INSERT INTO out SELECT nextval('s') FROM w; END";
+    for statement in [format!("DO $${body}$$"), "CALL run()".to_string()] {
+        let db = Database::in_memory().expect("create");
+        let mut a = writes_before_a_lock(&db);
+        execute(&mut a, "DROP TRIGGER effects ON log");
+        execute(&mut a, &format!("CREATE PROCEDURE run() LANGUAGE plpgsql AS $${body}$$"));
+        run_across_a_change(&db, &mut a, CHANGE_S, &statement);
+        assert_eq!(seen(&mut a, "SELECT current_setting('x.seen'), (SELECT count(*) FROM log)"), ".|2", "{statement}");
+    }
+}
+
 /// PostgreSQL locks what all queries of a rewritten statement use before it runs the first. The action of an
 /// UPDATE rule reads the table and runs first; only the update itself has to wait for the index.
 #[test]
