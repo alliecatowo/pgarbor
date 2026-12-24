@@ -277,6 +277,11 @@ impl Problem {
         self.entries.get_mut(id as usize).and_then(Option::as_mut)
     }
 
+    /// Whether clause `id` holds a sub-select.
+    pub fn has_plan(&self, id: usize) -> bool {
+        self.clauses[id].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)))
+    }
+
     pub fn computed(&self, entry: u32, attnum: i16) -> Option<&Computed> {
         self.computed.iter().find(|c| c.entry == entry && c.attnum == attnum)
     }

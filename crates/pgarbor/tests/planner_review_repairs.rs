@@ -84,3 +84,17 @@ fn a_parallel_worker_takes_advisory_locks_and_gives_them_up_when_it_ends() {
     execute(s, "COMMIT");
     assert_eq!(seen(s, held), "0");
 }
+
+#[test]
+fn a_condition_with_a_sub_select_on_a_lateral_column_is_kept_under_a_left_join() {
+    let db = Database::in_memory().unwrap();
+    let s = &mut session(&db, "main");
+    execute(s, "CREATE TABLE c (oid int, kind text); INSERT INTO c VALUES (1,'r'); CREATE TABLE att (rel int); INSERT INTO att VALUES (1)");
+    execute(s, "CREATE TABLE st (rel int, inh bool); INSERT INTO st VALUES (1,false); CREATE TABLE lo (oid int); INSERT INTO lo VALUES (1)");
+    let from = "SELECT c.oid FROM c CROSS JOIN LATERAL (SELECT c.kind IN ('p','I')) p(inherited) LEFT JOIN lo ON lo.oid = c.oid";
+    let missing = "EXISTS (SELECT 1 FROM att a WHERE a.rel = c.oid AND NOT EXISTS \
+                   (SELECT 1 FROM st s WHERE s.rel = a.rel AND s.inh = p.inherited))";
+    assert_eq!(seen(s, &format!("{from} WHERE {missing} OR false")), "");
+    assert_eq!(seen(s, &format!("{from} WHERE (SELECT p.inherited) OR c.oid = 99")), "");
+    assert_eq!(seen(s, &format!("{from} WHERE (SELECT NOT p.inherited) OR c.oid = 99")), "1");
+}

@@ -980,7 +980,8 @@ impl Search {
             let known = i.relids.or(i.needs);
             let checked = |c: usize| {
                 let serial = self.p.clauses[c].serial;
-                self.movable_into(c, i.relids, known) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
+                // An input does not check a condition with a sub-select (`Search::checks`): it stays on the join.
+                (self.movable_into(c, i.relids, known) && !self.p.has_plan(c)) || i.checks.iter().any(|k| self.p.clauses[*k].serial == serial)
             };
             clauses.retain(|c| !checked(*c));
         }

@@ -637,8 +637,7 @@ impl Search {
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
         let mut out: Vec<usize> = joins.into_iter().filter(|c| self.movable_into(*c, own, known)).collect();
         out.extend(self.p.join_equalities(st, known, needs, own, false));
-        let has_plan = |c: &usize| self.p.clauses[*c].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)));
-        out.retain(|c| !has_plan(c));
+        out.retain(|c| !self.p.has_plan(*c));
         out
     }
 
