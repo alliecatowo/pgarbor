@@ -1136,7 +1136,9 @@ impl<'a> CatalogTxn<'a> {
             }
             ColumnAttribute::ResetOptions(reset) => {
                 let idx = find_column(&rel, column)?;
-                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], reset)?;
+                let reserved = |option: &&String| split_option(option).0 == ATTRIBUTE_VERSION_OPTION;
+                let reset: Vec<String> = reset.iter().filter(|option| !reserved(option)).cloned().collect();
+                let merged = merge_options(ATTRIBUTE_OPTIONS, &rel.columns[idx].options, &[], &reset)?;
                 self.update_relation(table, |r| {
                     r.columns[idx].options = merged;
                     Ok(())

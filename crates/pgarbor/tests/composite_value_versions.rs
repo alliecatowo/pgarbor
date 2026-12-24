@@ -317,3 +317,14 @@ fn an_attribute_added_after_a_value_was_made_is_null_in_it() {
     execute(&mut s, "ALTER TYPE t ADD ATTRIBUTE c int");
     assert_eq!(seen(&mut s, "SELECT (v IS NULL)::text || (v IS NOT NULL)::text || v::text FROM h"), "falsefalse(1,2,)");
 }
+
+#[test]
+fn a_version_written_by_hand_is_not_counted_past_and_cannot_be_reset() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE x (x int); ALTER TABLE x ALTER COLUMN x RESET (pg_attver = 1)");
+    execute(&mut s, "CREATE TYPE ct AS (a int)");
+    execute(&mut s, "UPDATE pg_attribute SET attoptions = '{pg_attver=18446744073709551615}' WHERE attrelid = 'ct'::regclass");
+    assert_eq!(seen(&mut s, "ALTER TYPE ct ALTER ATTRIBUTE a TYPE bigint"), "XX000 version of attribute is not increasing");
+    execute(&mut s, "CREATE TYPE after AS (a int); ALTER TYPE after ALTER ATTRIBUTE a TYPE bigint");
+}
