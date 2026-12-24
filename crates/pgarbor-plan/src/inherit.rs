@@ -19,7 +19,7 @@ use pgarbor_types::{Datum, TypeId};
 use crate::context::PlannerState;
 use crate::cost;
 use crate::index;
-use crate::logical::{LogicalPlan, LogicalScan, ScanSource};
+use crate::logical::{LogicalPlan, LogicalScan, ScanReads, ScanSource};
 use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, TableRef, UnscannedRelation};
 use crate::planner::rowid_slot;
 use crate::subplan;
@@ -107,6 +107,10 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             quals: mquals,
             with_rowid: scan.with_rowid,
             system: scan.system.clone(),
+            reads: match &scan.reads {
+                Some(reads) => Some(member_reads(reads, rt, &map)?),
+                None => None,
+            },
         };
         let mut node = index::choose_scan(st, &mscan, None, false)?;
         node.vars = mrel
@@ -119,6 +123,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
             .iter()
             .map(|c| OutCol { name: c.name.clone(), ty: if c.dropped { TypeId::of(0) } else { c.type_id } })
             .collect();
+        index::mark_unread(&mut node, rt);
         if scan.with_rowid {
             let (var, col) = rowid_slot(rt);
             node.vars.push(var);
@@ -138,6 +143,7 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
                 }
             }
         }
+        index::name_unread(&mut exprs, &node.vars);
         exprs.extend_from_slice(&lp.vars[width..shown]);
         if identity {
             exprs.push(BoundExpr::constant(Datum::Oid(member), TypeId::OID));
@@ -188,12 +194,33 @@ pub fn plan_inherited_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logic
     }
 }
 
+/// What a query that reads `reads` of the parent reads of a member.
+fn member_reads(reads: &ScanReads, rt: u32, map: &[Option<i16>]) -> Result<ScanReads> {
+    let of_member = |columns: &[i16]| -> Vec<i16> {
+        let mut out: Vec<i16> = columns
+            .iter()
+            .filter_map(|&a| match usize::try_from(a - 1) {
+                Ok(i) => map.get(i).copied().flatten(),
+                Err(_) => Some(a),
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    Ok(ScanReads {
+        columns: of_member(&reads.columns),
+        only_tested: of_member(&reads.only_tested),
+        tested_by: reads.tested_by.iter().map(|q| map_columns(q.clone(), rt, map)).collect::<Result<_>>()?,
+    })
+}
+
 /// `ROW(member oid, rowid)`: the identity of a row of an inheritance member.
 pub fn member_rowid(member: Oid, rowid: BoundExpr) -> BoundExpr {
     BoundExpr::new(
         ExprKind::Row(Box::new(RowExpr {
             args: vec![BoundExpr::constant(Datum::Oid(member), TypeId::OID), rowid],
             names: vec!["f1".to_string(), "f2".to_string()],
+            explicit_cast: false,
         })),
         TypeId::of(pgarbor_types::oids::RECORD),
     )

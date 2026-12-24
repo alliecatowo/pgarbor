@@ -188,6 +188,8 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         application_name: opts.application_name.clone(),
         client_addr: opts.client_addr.clone(),
         client_port: opts.client_port,
+        server_addr: opts.server_addr.clone(),
+        server_port: opts.server_port,
         cancel_key_len: opts.cancel_key_len,
         internal,
     };

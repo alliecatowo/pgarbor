@@ -40,7 +40,7 @@ use super::expr::bind_expr;
 use super::plhook::{bind_with_hook, PlConflict, PlVarHook};
 use super::stored::store_expr;
 use super::types::{lookup_data_type, resolve_data_type};
-use crate::deparse::query::{deparse_routine_body, statement_references};
+use crate::deparse::query::{deparse_routine_body, statement_references, xml_name_record};
 use crate::diag;
 use crate::extra_stmt::{
     CreateRoutine, RoutineBody, RoutineOption, RoutineOptionKind, RoutineParam, RoutineParamMode, RoutineReturns,
@@ -964,8 +964,10 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
     let sql = nesting::readable(deparse_routine_body(b.env, atomic, &stmts)?, parse_routine_body)?;
     let mut depends_on = Vec::new();
     let mut casts = Vec::new();
+    let mut xml = Vec::new();
     for (stmt, _) in &stmts {
-        let (deps, used) = statement_references(b.env, stmt)?;
+        let (deps, used, names) = statement_references(b.env, stmt)?;
+        xml.extend(names);
         for cast in used {
             if !casts.contains(&cast) {
                 casts.push(cast);
@@ -977,7 +979,7 @@ fn standard_body(b: &mut Binder<'_>, f: &mut Function, body: &RoutineBody) -> Re
             }
         }
     }
-    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, null_const: false });
+    f.sql_body = Some(StoredExpr { sql, bound: None, depends_on, casts, xml_names: xml_name_record(&xml)?, null_const: false });
     Ok(stmts.into_iter().map(|(s, _)| s).collect())
 }
 

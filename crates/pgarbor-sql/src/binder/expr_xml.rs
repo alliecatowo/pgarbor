@@ -3,7 +3,7 @@
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::datum::TypeId;
 use pgarbor_types::oids;
-use pgarbor_types::xml::{map_name, Standalone};
+use pgarbor_types::xml::{map_name, unmap_name, Standalone};
 use sqlparser::ast::{Expr, Function, FunctionArg, FunctionArgExpr, FunctionArguments, ObjectNamePart, Value};
 
 use super::coerce;
@@ -83,6 +83,12 @@ fn value_name(label: &str, e: &Expr, what: &str) -> Result<String> {
     };
     let name = if id.quote_style.is_some() { id.value.clone() } else { id.value.to_ascii_lowercase() };
     Ok(map_name(&name, true, false))
+}
+
+/// The names stored text means by the labels `names` (`StoredExpr::xml_names`).
+fn stored_names(b: &Binder, names: Vec<String>) -> Vec<String> {
+    let same = |stored: &[String]| stored.iter().map(|n| unmap_name(n)).eq(names.iter().map(|n| unmap_name(n)));
+    b.env.stored_xml_names().into_iter().find(|s| same(s)).unwrap_or(names)
 }
 
 /// `XMLTABLE` in FROM: the table expression and its columns.
@@ -175,6 +181,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
                 }
                 bound.push(value);
             }
+            let attributes = stored_names(b, attributes);
             XmlOp::Element { name: map_name(field(1)?, false, false), attributes }
         }
         "xmlforest" => {
@@ -184,7 +191,7 @@ pub(super) fn bind_call(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<Bou
                 names.push(value_name(field(1 + i)?, a, "element").map_err(|e| diag::with_position(e, pos))?);
                 bound.push(value);
             }
-            XmlOp::Forest { names }
+            XmlOp::Forest { names: stored_names(b, names) }
         }
         "xmlpi" => {
             for a in &args {

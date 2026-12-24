@@ -152,17 +152,27 @@ impl RangeColumns {
         }
         Some((alias, cols.get(col.attnum as usize - 1)?))
     }
+
+    /// `alias.*`: a whole row is qualified whatever `qualify` says (`old.*` in a rule).
+    fn whole_row(&self, col: &ColumnRef) -> Option<String> {
+        let level = self.scopes.len().checked_sub(1 + col.levels_up as usize)?;
+        let (alias, _) = self.scopes.get(level)?.get((col.rt_index as usize).checked_sub(1)?)?;
+        Some(format!("{}.*", pgarbor_types::text::format::quote_identifier(alias).ok()?))
+    }
 }
 
 impl ColumnNamer for RangeColumns {
     fn column(&self, col: &ColumnRef) -> Option<String> {
-        if self.qualify {
+        if self.qualify || col.attnum == 0 {
             return self.outer_column(col);
         }
         pgarbor_types::text::format::quote_identifier(self.entry(col)?.1).ok()
     }
     fn outer_column(&self, col: &ColumnRef) -> Option<String> {
         use pgarbor_types::text::format::quote_identifier;
+        if col.attnum == 0 {
+            return self.whole_row(col);
+        }
         let (alias, name) = self.entry(col)?;
         Some(format!("{}.{}", quote_identifier(alias).ok()?, quote_identifier(name).ok()?))
     }

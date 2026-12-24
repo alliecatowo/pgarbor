@@ -50,6 +50,8 @@ pub const NAMES: &[&str] = &[
     "pg_index_column_has_property",
     "_pg_index_position",
     "pg_collation_actual_version",
+    "pg_database_collation_actual_version",
+    "pg_get_acl",
     "pg_input_is_valid",
     "pg_input_error_info",
     "_pg_truetypid",
@@ -112,6 +114,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
         "pg_index_column_has_property" => index_column_has_property(ctx, args),
         "_pg_index_position" => index_position(ctx, args),
         "pg_collation_actual_version" => collation_actual_version(ctx, args),
+        "pg_database_collation_actual_version" => database_collation_actual_version(ctx, args),
+        "pg_get_acl" => get_acl(ctx, args),
         "pg_input_is_valid" => input_is_valid(ctx, args),
         "pg_input_error_info" => input_error_info(ctx, args),
         "_pg_truetypid" => {
@@ -482,6 +486,66 @@ fn collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datu
         }
         None => Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("collation with OID {oid} does not exist"))),
     }
+}
+
+/// `pg_database_collation_actual_version(oid)`: what the database's collation provider reports now.
+fn database_collation_actual_version(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let Some(oid) = oid_arg(args, 0) else {
+        return Ok(Datum::Null);
+    };
+    let Some(db) = ctx.env.snapshot().database(oid) else {
+        return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("database with OID {oid} does not exist")));
+    };
+    let locale = db.locale.as_deref();
+    let version = crate::ddl::ext_misc::actual_collation_version(db.locale_provider, Some(&db.collate), locale);
+    Ok(version.map_or(Datum::Null, Datum::Text))
+}
+
+// ---------------------------------------------------------------- ACLs
+
+/// `pg_get_acl(classid, objid, objsubid)`: the ACL column of the object's catalog row; NULL for an
+/// unpinned address, a missing object, or a catalog without ACLs.
+fn get_acl(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
+    let (Some(class), Some(object)) = (oid_arg(args, 0), oid_arg(args, 1)) else {
+        return Ok(Datum::Null);
+    };
+    let sub = args.get(2).and_then(Datum::as_i32).unwrap_or(0);
+    if class == 0 || object == 0 {
+        return Ok(Datum::Null);
+    }
+    let (relation, key, column) = match class {
+        1259 if sub != 0 => (1249, "attrelid", "attacl"),
+        1259 => (1259, "oid", "relacl"),
+        1255 => (1255, "oid", "proacl"),
+        1247 => (1247, "oid", "typacl"),
+        2615 => (2615, "oid", "nspacl"),
+        1262 => (1262, "oid", "datacl"),
+        2612 => (2612, "oid", "lanacl"),
+        // Large objects are addressed by the data catalog; their ACL is in the metadata one.
+        2613 => (2995, "oid", "lomacl"),
+        1213 => (1213, "oid", "spcacl"),
+        2328 => (2328, "oid", "fdwacl"),
+        1417 => (1417, "oid", "srvacl"),
+        826 => (826, "oid", "defaclacl"),
+        6243 => (6243, "oid", "paracl"),
+        _ if crate::vrel::lookup(class).is_some() => return Ok(Datum::Null),
+        _ => return Err(PgError::internal(format!("unrecognized class ID: {class}"))),
+    };
+    let Some(rel) = crate::vrel::lookup(relation) else {
+        return Ok(Datum::Null);
+    };
+    let schema = rel.schema()?;
+    let position = |name: &str| schema.columns.iter().position(|c| c.name == name);
+    let (Some(key), Some(column), attnum) = (position(key), position(column), position("attnum")) else {
+        return Err(PgError::internal(format!("catalog {relation} lacks its ACL columns")));
+    };
+    let scan = crate::vrel::ScanContext { env: ctx.env, session: ctx.session, io_config: ctx.io_config };
+    let rows = crate::vrel::scan(&scan, relation, &crate::vrel::ScanRequest::all())?;
+    let row = rows.iter().find(|row| {
+        row.get(key).and_then(Datum::as_oid) == Some(object)
+            && (relation != 1249 || attnum.and_then(|i| row.get(i)).and_then(Datum::as_i16).map(i32::from) == Some(sub))
+    });
+    Ok(row.and_then(|row| row.get(column).cloned()).unwrap_or(Datum::Null))
 }
 
 // ---------------------------------------------------------------- input validation

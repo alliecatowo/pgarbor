@@ -9,8 +9,7 @@
 //! - `xmin` must be at least 1, `xmax` at least `xmin`, and every `xip` lies in `[xmin, xmax)`;
 //! - `xip` values must not decrease; a repeated value is kept once; a trailing comma is accepted.
 //!
-//! `pg_current_snapshot()` needs the set of transactions in progress across sessions, which the engine
-//! does not track, so it still reports TYP-42 from `extra_types`.
+//! `pg_current_snapshot()` needs the transactions in progress across sessions, so the executor implements it.
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
 use crate::datum::{Datum, type_mismatch};

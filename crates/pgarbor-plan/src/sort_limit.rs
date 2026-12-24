@@ -227,7 +227,9 @@ pub fn plan_distinct(st: &mut PlannerState, d: &LogicalDistinct) -> Result<PlanN
         }
     }
     let level = d.input.level;
-    let mut hashable = true;
+    // PG has no hashing for anonymous records: they are deduplicated by comparison alone, so a
+    // field type without a comparison raises only if two rows get as far as that field.
+    let mut hashable = key_exprs.iter().all(|e| e.ty.oid != pgarbor_types::oids::RECORD);
     for key in &key_exprs {
         hashable &= pgarbor_types::compare::has_equality_key(st.ctx.env, key.ty)?;
     }

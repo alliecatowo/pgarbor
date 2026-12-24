@@ -112,7 +112,7 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
-    fn schema_name(&mut self, ns: Oid) -> Result<String> {
+    pub(super) fn schema_name(&mut self, ns: Oid) -> Result<String> {
         let snap = self.snapshot()?;
         Ok(snap.namespace(ns).map(|n| n.name.clone()).unwrap_or_else(|| ns.to_string()))
     }
@@ -122,6 +122,7 @@ impl<'a> CatalogTxn<'a> {
         match self.data().ext.get(&addr.oid) {
             Some(ExtObject::Operator(o)) => Ok((o.namespace, o.owner)),
             Some(ExtObject::OpClass(c)) => Ok((c.namespace, c.owner)),
+            Some(ExtObject::BuiltinNamed(b)) => Ok((b.namespace, b.owner)),
             Some(ExtObject::OpFamily(f)) => Ok((f.namespace, f.owner)),
             Some(ExtObject::Conversion(c)) => Ok((c.namespace, c.owner)),
             Some(ExtObject::Collation(c)) => Ok((c.namespace, c.owner)),
@@ -251,6 +252,7 @@ impl<'a> CatalogTxn<'a> {
         match &mut obj {
             ExtObject::Operator(o) => o.owner = new_owner,
             ExtObject::OpClass(c) => c.owner = new_owner,
+            ExtObject::BuiltinNamed(b) => b.owner = new_owner,
             ExtObject::OpFamily(f) => f.owner = new_owner,
             ExtObject::Conversion(c) => c.owner = new_owner,
             ExtObject::Collation(c) => c.owner = new_owner,
@@ -278,6 +280,7 @@ impl<'a> CatalogTxn<'a> {
         };
         match &mut obj {
             ExtObject::OpClass(c) => c.name = new_name.to_string(),
+            ExtObject::BuiltinNamed(b) => b.name = new_name.to_string(),
             ExtObject::OpFamily(f) => f.name = new_name.to_string(),
             ExtObject::Conversion(c) => c.name = new_name.to_string(),
             ExtObject::Collation(c) => c.name = new_name.to_string(),
@@ -307,6 +310,7 @@ impl<'a> CatalogTxn<'a> {
         let name = match self.data().ext.get(&addr.oid) {
             Some(ExtObject::Operator(o)) => o.name.clone(),
             Some(ExtObject::OpClass(c)) => c.name.clone(),
+            Some(ExtObject::BuiltinNamed(b)) => b.name.clone(),
             Some(ExtObject::OpFamily(f)) => f.name.clone(),
             Some(ExtObject::Conversion(c)) => c.name.clone(),
             Some(ExtObject::Collation(c)) => c.name.clone(),
@@ -322,6 +326,7 @@ impl<'a> CatalogTxn<'a> {
         match &mut obj {
             ExtObject::Operator(o) => o.namespace = new_ns,
             ExtObject::OpClass(c) => c.namespace = new_ns,
+            ExtObject::BuiltinNamed(b) => b.namespace = new_ns,
             ExtObject::OpFamily(f) => f.namespace = new_ns,
             ExtObject::Conversion(c) => c.namespace = new_ns,
             ExtObject::Collation(c) => c.namespace = new_ns,

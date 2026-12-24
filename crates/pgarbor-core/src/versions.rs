@@ -131,6 +131,14 @@ impl Txn {
         Ok((rowids, slots))
     }
 
+    /// Rows ever inserted into `relid`, by any transaction, and row versions written to its storage. Rows
+    /// that were rolled back or deleted count too, as their pages do in PostgreSQL.
+    pub fn rows_written(&self, relid: RelId) -> Result<(u64, u64)> {
+        let (rowids, slots, _) = alloc::next_rows(self, relid, 0, 0)?;
+        let next_slot = self.versions.storages.get(&relid).map_or(slots.start, |new| new.next);
+        Ok((rowids.start.saturating_sub(1), next_slot.saturating_sub(1)))
+    }
+
     /// Slots for the new versions of `n` existing rows.
     pub fn alloc_slots(&mut self, relid: RelId, n: u64) -> Result<Range<u64>> {
         if let Some(new) = self.versions.storages.get_mut(&relid) {

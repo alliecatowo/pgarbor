@@ -750,3 +750,38 @@ fn whole_rows_in_on_conflict_on_a_view_have_the_view_shape() {
         assert_eq!(got, vec![vec![pgarbor_types::Datum::text(want)]], "{value}");
     }
 }
+
+#[test]
+fn distinct_records_compare_only_as_far_as_they_must() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let count = |s: &mut Session, sql: &str| rows(s, sql).len();
+    assert_eq!(count(&mut s, "SELECT DISTINCT row(point '(1,1)')"), 1);
+    assert_eq!(count(&mut s, "SELECT DISTINCT row(x, point '(1,1)') FROM generate_series(1,3) x"), 3);
+    fails(
+        &mut s,
+        "SELECT DISTINCT row(x % 2, point '(1,1)') FROM generate_series(1,3) x",
+        "42883",
+        "could not identify a comparison function for type point",
+    );
+}
+
+#[test]
+fn returned_rows_are_checked_against_declared_types() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE FUNCTION f() RETURNS TABLE(a text) LANGUAGE plpgsql AS \
+         $$ DECLARE r record; BEGIN SELECT 'x'::varchar(3) AS a INTO r; RETURN QUERY SELECT (row(r.a)).*; END $$",
+    );
+    fails(&mut s, "SELECT * FROM f()", "42804", "structure of query does not match function result type");
+    execute(&mut s, "CREATE TYPE ct AS (a text, b int)");
+    execute(&mut s, "CREATE DOMAIN dct AS ct");
+    execute(
+        &mut s,
+        "CREATE FUNCTION g() RETURNS dct LANGUAGE plpgsql AS \
+         $$ DECLARE r record; BEGIN SELECT 'x'::varchar AS a, 1 AS b INTO r; RETURN r; END $$",
+    );
+    fails(&mut s, "SELECT g()", "42804", "returned record type does not match expected record type");
+}

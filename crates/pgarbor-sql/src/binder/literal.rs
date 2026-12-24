@@ -169,19 +169,40 @@ fn bit_literal(b: &Binder, digits: &str, binary: bool, negate: bool, pos: Option
 fn raw_token<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
     let start = src.byte_offset(span.start.clone())?;
     let end = src.byte_offset(span.end.clone())?;
-    src.text().get(start..end.checked_add(1)?)
+    // A span ends before the character that follows its token.
+    src.text().get(start..end)
 }
 
 /// Body of a `U&'..'` token between its quotes (the parser decodes `UESCAPE` forms itself).
-pub(crate) fn unicode_string_body<'s>(src: &'s SourceMap, span: &Span) -> Option<&'s str> {
-    quoted_body(raw_token(src, span)?, 2)
+pub(crate) fn unicode_string_body(src: &SourceMap, span: &Span) -> Option<String> {
+    Some(quoted_segments(raw_token(src, span)?, 2, false)?.concat())
 }
 
-/// The body of a quoted literal such as `'...'` preceded by `prefix_len` bytes of prefix
-/// (`E` -> 1, `U&` -> 2). `None` if the raw token does not have that shape.
-fn quoted_body(raw: &str, prefix_len: usize) -> Option<&str> {
-    let inner = raw.get(prefix_len..)?;
-    inner.strip_prefix('\'')?.strip_suffix('\'')
+/// The bodies of a quoted literal such as `'...'` preceded by `prefix_len` bytes of prefix
+/// (`E` -> 1, `U&` -> 2) and of the literals continuing it on later lines. `backslashes`: a
+/// backslash takes the next character with it. `None` if the raw token does not have that shape.
+pub(crate) fn quoted_segments(raw: &str, prefix_len: usize, backslashes: bool) -> Option<Vec<&str>> {
+    let b = raw.as_bytes();
+    let mut open = prefix_len;
+    let mut parts = Vec::new();
+    loop {
+        if b.get(open) != Some(&b'\'') {
+            return None;
+        }
+        let mut i = open + 1;
+        if backslashes {
+            i = crate::legacy_strings::escape_string_end(b, open).checked_sub(1)?;
+        } else {
+            while i < b.len() && (b[i] != b'\'' || b.get(i + 1) == Some(&b'\'')) {
+                i += if b[i] == b'\'' { 2 } else { 1 };
+            }
+        }
+        parts.push(raw.get(open + 1..i)?);
+        match crate::legacy_strings::continuation(b, i + 1) {
+            Some(next) => open = next,
+            None => return (i + 1 == b.len()).then_some(parts),
+        }
+    }
 }
 
 /// Decoded text of any string-like literal. `E'..'` and `U&'..'` are decoded from the raw source
@@ -192,12 +213,20 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
     match &v.value {
         Value::SingleQuotedString(s) | Value::NationalStringLiteral(s) => Ok(s.clone()),
         Value::DollarQuotedString(d) => Ok(d.value.clone()),
-        Value::EscapedStringLiteral(decoded) => match raw_token(b.src, &v.span).and_then(|r| quoted_body(r, 1)) {
-            Some(body) => decode_escape_string(body, pos),
+        // scan.l decodes escapes segment by segment into one buffer, and checks the encoding of the whole.
+        Value::EscapedStringLiteral(decoded) => match raw_token(b.src, &v.span).and_then(|r| quoted_segments(r, 1, true)) {
+            Some(parts) => {
+                let mut bytes = Vec::new();
+                parts
+                    .into_iter()
+                    .try_for_each(|body| decode_escape_bytes(body, &mut bytes))
+                    .and_then(|()| escaped_text(bytes))
+                    .map_err(|e| diag::with_position(e, pos))
+            }
             None => Ok(decoded.clone()),
         },
-        Value::UnicodeStringLiteral(decoded) => match raw_token(b.src, &v.span).and_then(|r| quoted_body(r, 2)) {
-            Some(body) => decode_uescape_string(body, pos),
+        Value::UnicodeStringLiteral(decoded) => match unicode_string_body(b.src, &v.span) {
+            Some(body) => decode_uescape_string(&body, pos),
             None => Ok(decoded.clone()),
         },
         other => Err(diag::syntax_error_near(&other.to_string(), pos)),

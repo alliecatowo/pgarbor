@@ -77,6 +77,10 @@ pub fn diff(old: &CatalogSnapshot, new: &CatalogSnapshot) -> Invalidation {
     diff_map(&o.indexes, &n.indexes, |k| {
         inv.changed.insert(ObjectAddress::relation(k));
     });
+    // New statistics may give another plan (PG `vac_update_relstats` invalidates the relation).
+    diff_map(&o.stats, &n.stats, |k| {
+        inv.changed.insert(ObjectAddress::relation(k));
+    });
     diff_map(&o.sequences, &n.sequences, |k| {
         inv.changed.insert(ObjectAddress::relation(k));
     });

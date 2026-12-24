@@ -52,6 +52,35 @@ pub fn transform_null_equals(cx: &ExecContext) -> bool {
     cx.se.guc.get("transform_null_equals").is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "on" | "true" | "yes" | "1"))
 }
 
+/// The settings SQL text inside a routine (embedded or dynamic) is lexed under: the session's,
+/// as for a client's query string.
+pub fn lexing(cx: &ExecContext) -> pgarbor_sql::Lexing {
+    let on = |name| cx.se.guc.get(name).is_none_or(|value| value != "off");
+    pgarbor_sql::Lexing {
+        standard_conforming_strings: on("standard_conforming_strings"),
+        escape_string_warning: on("escape_string_warning"),
+        backslash_quote: on("backslash_quote"),
+    }
+}
+
+/// [`parse`] under the session's string settings, raising the lexer's warnings.
+pub fn parse_in_session(cx: &ExecContext, text: &str) -> Result<Vec<RawStatement>> {
+    let lexing = lexing(cx);
+    if lexing.standard_conforming_strings {
+        return parse(text);
+    }
+    let mut warnings = Vec::new();
+    let parsed = pgarbor_sql::parse_client(text, lexing, &mut warnings);
+    cx.se.notices.borrow_mut().extend(warnings.into_iter().map(|mut w| {
+        if let Some(at) = w.position.take() {
+            w.internal_position = Some(at);
+            w.internal_query = Some(text.to_string());
+        }
+        w
+    }));
+    parsed
+}
+
 /// Bind one statement against the current environment. `declared` = types of `$1..$n`.
 /// The views it reads are locked ACCESS SHARE to the end of the transaction, as for top-level SQL.
 pub fn bind(cx: &mut ExecContext, raw: &RawStatement, declared: &[TypeId], hook: Option<Rc<dyn PlVarHook>>) -> Result<BindOutput> {
@@ -109,7 +138,7 @@ impl BranchCatalogs for TrackedCatalogs {
     }
 }
 
-fn bind_context<'a>(
+pub(crate) fn bind_context<'a>(
     cx: &ExecContext,
     env: &'a CatalogEnv,
     declared: &[TypeId],
@@ -141,6 +170,7 @@ pub fn plan_options(cx: &ExecContext) -> PlanOptions {
     PlanOptions {
         enable_seqscan: on("enable_seqscan"),
         enable_indexscan: on("enable_indexscan"),
+        enable_indexonlyscan: on("enable_indexonlyscan"),
         enable_bitmapscan: on("enable_bitmapscan"),
         enable_hashjoin: on("enable_hashjoin"),
         enable_mergejoin: on("enable_mergejoin"),
@@ -182,7 +212,7 @@ pub fn plan_custom(
         param_types: param_types.to_vec(),
         param_values: param_values.map(<[Datum]>::to_vec),
         options: plan_options(cx),
-        table_rows: Default::default(),
+        rows_written: Some(Box::new(|table| cx.txn.rows_written(table))),
         notices: Default::default()
     };
     let plan = pgarbor_plan::plan(to_plan, &ctx)?;
@@ -466,6 +496,11 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         S::CreateIndex(spec) if spec.concurrently => {
             Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE INDEX CONCURRENTLY cannot be executed from a function"))
         }
+        S::AlterTable(alter) if alter.commands.iter().any(|c| matches!(c,
+            pgarbor_sql::ir::AlterTableCmd::DetachPartition { mode: pgarbor_sql::ir::DetachMode::Concurrently, .. })) =>
+        {
+            Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "ALTER TABLE ... DETACH CONCURRENTLY cannot be executed from a function"))
+        }
         S::CreateDatabase(_) => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "CREATE DATABASE cannot be executed from a function")),
         S::DropDatabase { .. } => Err(PgError::new(SqlState::ACTIVE_SQL_TRANSACTION, "DROP DATABASE cannot be executed from a function")),
         S::Maintenance { kind: pgarbor_sql::ir::MaintenanceKind::ReindexMultiple(command), .. } => Err(PgError::new(
@@ -485,12 +520,15 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
         }
         S::Reset(_)
         | S::Show(None)
-        | S::Prepare(_)
         | S::Execute(_)
         | S::Deallocate(_)
         | S::Discard(_)
         | S::Listen(_)
         | S::Unlisten(_) => Err(PgError::unimplemented("EXE-06", format!("{} inside a function", stmt.tag()))),
+        S::Prepare(p) => {
+            cx.se.services.prepare_statement((**p).clone())?;
+            Ok(Some(SpiResult { tag: "PREPARE".into(), ..SpiResult::default() }))
+        }
         S::Notify { channel, payload } => {
             cx.se.services.notify(channel, payload.as_deref().unwrap_or(""))?;
             Ok(Some(SpiResult { tag: "NOTIFY".into(), ..SpiResult::default() }))

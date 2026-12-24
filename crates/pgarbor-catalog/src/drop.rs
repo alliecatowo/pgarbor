@@ -631,7 +631,7 @@ impl<'a> CatalogTxn<'a> {
                 | ObjClass::ForeignDataWrapper
                 | ObjClass::ForeignServer
                 | ObjClass::UserMapping => self.drop_ext_object(a)?,
-                ObjClass::Tablespace | ObjClass::Policy | ObjClass::ParameterAcl => {
+                ObjClass::Tablespace | ObjClass::Policy | ObjClass::ParameterAcl | ObjClass::DefaultAcl => {
                     return Err(PgError::unimplemented("CAT-24", format!("DROP of {:?} objects", a.class)));
                 }
             };
@@ -779,6 +779,7 @@ mod tests {
             .map(|i| Column::new(i, if i == 1 { "a" } else { "b" }, TypeId::INT4, 0))
             .collect::<Vec<_>>();
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
             namespace: NS,

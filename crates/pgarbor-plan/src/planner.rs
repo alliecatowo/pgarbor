@@ -346,6 +346,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
                 quals,
                 with_rowid: scan.with_rowid,
                 system: scan.system.clone(),
+                reads: scan.reads.clone(),
             };
             let never = is_const_false(&scan_with_quals.quals);
             let wanted = st
@@ -362,6 +363,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let width = shown.saturating_sub(scan.system.len());
             node.vars = lp.vars[..width].to_vec();
             node.out = lp.out[..width].to_vec();
+            index::mark_unread(&mut node, scan.rt_index);
             if scan.with_rowid {
                 let (var, col) = rowid_slot(scan.rt_index);
                 node.vars.push(var);
@@ -718,7 +720,6 @@ fn find_rowid_slot(node: &PlanNode, rt: u32) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
 
     use pgarbor_catalog::testing;
     use pgarbor_catalog::CatalogEnv;
@@ -749,7 +750,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         }
     }

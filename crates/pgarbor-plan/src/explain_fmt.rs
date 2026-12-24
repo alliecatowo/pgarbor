@@ -120,6 +120,9 @@ pub struct ScanCounters {
     pub heap_blocks: Option<u64>,
     /// Row ids a bitmap producer found; its output rows are ranges of them.
     pub bitmap_rows: Option<u64>,
+    /// Entries of an index-only scan whose heap page PostgreSQL would have to visit, because VACUUM has not
+    /// marked it all-visible or it changed since (`Heap Fetches`).
+    pub heap_fetches: Option<u64>,
 }
 
 /// What the rendering shows of the session besides the plan itself.
@@ -526,7 +529,7 @@ impl<'a> Builder<'a> {
                 };
                 let mut x = vec![("Scan Direction", vstr(dir)), ("Index Name", vstr(&s.index.name))];
                 x.extend(table_extra(&s.table, verbose));
-                ("Index Scan", x)
+                (if s.index_only.is_some() { "Index Only Scan" } else { "Index Scan" }, x)
             }
             NodeKind::BitmapHeapScan(s) => ("Bitmap Heap Scan", table_extra(&s.table, verbose)),
             NodeKind::BitmapIndexScan(s) => ("Bitmap Index Scan", vec![("Index Name", vstr(&s.index.name))]),
@@ -865,8 +868,8 @@ fn text_node(out: &mut Vec<String>, t: &TNode, arrow: Option<usize>, opts: &Expl
 /// EXPLAIN ANALYZE: a scan with a `Filter` shows `Rows Removed by Filter` right after it (PG:
 /// `show_instrumentation_count`, averaged per loop). Nodes without a filter or without a count get
 /// no extra line, and the text format also omits it when no row was removed. The other counters of a
-/// scan ([`ScanCounters`]) follow PostgreSQL's order: the recheck count after its condition, heap blocks
-/// and index searches last, as totals.
+/// scan ([`ScanCounters`]) follow PostgreSQL's order: the recheck count after its condition, heap blocks,
+/// heap fetches and index searches last, as totals.
 fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool) -> Vec<Prop> {
     let mut out = props.to_vec();
     let removed = actual.and_then(|a| a.removed_by_filter.map(|n| (n, a.loops))).filter(|(n, _)| !text || *n > 0.0);
@@ -892,6 +895,9 @@ fn with_removed_by_filter(props: &[Prop], actual: Option<NodeActual>, text: bool
         } else if n > 0 {
             out.push(Prop { key: "Heap Blocks".to_string(), value: PropValue::Text(format!("exact={n}")) });
         }
+    }
+    if let Some(n) = actual.scan.heap_fetches {
+        out.push(int("Heap Fetches", n));
     }
     if let Some(n) = actual.scan.index_searches {
         out.push(int("Index Searches", n));

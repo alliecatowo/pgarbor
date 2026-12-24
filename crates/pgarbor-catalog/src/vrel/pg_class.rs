@@ -468,9 +468,9 @@ fn relation_class_cols(snap: &CatalogSnapshot, rel: &Relation) -> ClassCols {
     c.relpersistence = rel.persistence.as_char();
     c.relnatts = count16(rel.columns.len());
     c.relchecks = count16(snap.constraints_of(rel.oid).into_iter().filter(|k| k.kind == ConstraintKind::Check).count());
-    c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && !snap.indexes_of(rel.oid).is_empty();
+    c.relhasindex = (storage || rel.kind == RelKind::PartitionedTable) && (rel.had_index || !snap.indexes_of(rel.oid).is_empty());
     c.relispartition = rel.partition_of.is_some();
-    c.relhassubclass = snap.data().relations.values().any(|r| {
+    c.relhassubclass = rel.had_subclass || snap.data().relations.values().any(|r| {
         r.inherits.contains(&rel.oid) || r.partition_of.as_ref().is_some_and(|(p, _)| *p == rel.oid)
     });
     c.relhasrules = matches!(rel.kind, RelKind::View | RelKind::MatView) || !rel.rules.is_empty();
@@ -718,6 +718,7 @@ mod tests {
 
     fn relation(oid: Oid, name: &str, kind: RelKind, ncols: i16) -> Relation {
         Relation {
+            had_subclass: false, had_index: false,
             oid,
             name: name.to_string(),
             namespace: 2200,

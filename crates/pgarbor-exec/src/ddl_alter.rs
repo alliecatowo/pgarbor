@@ -197,14 +197,17 @@ pub fn exec_alter(cx: &mut ExecContext, action: &AlterAction) -> Result<ExecResu
                 changes.reset_all = true;
             }
             run_plain(cx, |d| d.alter_function_attrs(func, &changes))?;
+            cx.se.services.forget_plpgsql_analyses(func);
         }
         AlterAction::RenameFunction { func, new_name } => {
             let func = *func;
             run_plain(cx, |d| d.rename_function(func, new_name, &rw))?;
+            cx.se.services.forget_plpgsql_analyses(func);
         }
         AlterAction::SetFunctionSchema { func, new_schema } => {
             let (func, new_schema) = (*func, *new_schema);
             run_plain(cx, |d| d.set_function_schema(func, new_schema, &rw))?;
+            cx.se.services.forget_plpgsql_analyses(func);
         }
         AlterAction::FunctionExtension { func, extension, remove } => {
             let (func, extension, remove) = (*func, *extension, *remove);
@@ -396,7 +399,7 @@ fn bind_domain_check(cx: &ExecContext, value_type: TypeId, stored: &StoredExpr) 
     let sql = stored.sql.as_str();
     let env = cx.se.stored_text_env();
     let _names = env.enter_stored(&stored.sql, &stored.depends_on);
-    let _casts = env.enter_stored_casts(&stored.casts);
+    let _casts = env.enter_stored_casts(&stored);
     let bctx = BindContext {
         env: &env,
         session: BindSession { database: cx.se.services.database_name() },

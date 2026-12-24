@@ -770,6 +770,12 @@ impl<'a> CatalogTxn<'a> {
                     is_default: c.is_default,
                 })
             }),
+            ObjClass::OpClass => env.opclass_info(addr.oid).map(|c| {
+                ExtObject::BuiltinNamed(crate::model::BuiltinNamed { oid: c.oid, family: false, name: c.name, namespace: c.namespace, owner: c.owner })
+            }),
+            ObjClass::OpFamily => env.opfamily_info(addr.oid).map(|f| {
+                ExtObject::BuiltinNamed(crate::model::BuiltinNamed { oid: f.oid, family: true, name: f.name, namespace: f.namespace, owner: f.owner })
+            }),
             _ => return Err(PgError::unimplemented("CAT-EXT-03", "altering a built-in catalog object")),
         };
         self.put_ext(row.ok_or_else(|| errors::cache_lookup_failed("object", addr.oid))?)

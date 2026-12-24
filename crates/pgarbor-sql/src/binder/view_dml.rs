@@ -114,7 +114,7 @@ pub(super) fn bind_view_query(b: &mut Binder, rel: &Relation) -> Result<BoundQue
     };
     let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
     let _names = b.env.enter_stored(&view.query.sql, &view.query.depends_on);
-    let _casts = b.env.enter_stored_casts(&view.query.casts);
+    let _casts = b.env.enter_stored_casts(&view.query);
     b.expanding_views.push(rel.oid);
     let check_as = (!super::ddl_view::is_security_invoker(rel)).then_some(rel.owner);
     let bound = b.with_check_as(check_as, |b| b.in_stored_text(|b| select::bind_subselect(b, &query, &names)));
@@ -760,7 +760,7 @@ fn expand_whole_rows(info: &ViewInfo, names: &[String], expr: &mut BoundExpr, rt
             };
             args.push(BoundExpr::column(depth, rt, attnum, column.ty));
         }
-        let row = RowExpr { args, names: names.to_vec() };
+        let row = RowExpr { args, names: names.to_vec(), explicit_cast: false };
         *e = BoundExpr::new(ExprKind::Row(Box::new(row)), e.ty);
         // The new references are still to be substituted, by the caller's next pass.
         Ok(true)
@@ -1002,9 +1002,17 @@ pub fn rewrite_merge(b: &mut Binder, m: &mut crate::ir::BoundMerge) -> Result<()
         }
     }
     for level in &info.levels {
-        if kinds.iter().any(|k| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k)) {
+        let triggered = |k: &DmlKind| super::rule_rewrite::has_instead_of_trigger(b, level.view_oid, *k);
+        if !kinds.iter().any(triggered) {
+            continue;
+        }
+        if kinds.iter().all(triggered) {
+            // A view underneath the target: MERGE does not retarget onto triggers yet.
             return Err(super::rule_rewrite::unsupported_instead_of());
         }
+        return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot merge into view \"{}\"", level.view_name))
+            .with_detail("MERGE is not supported for views with INSTEAD OF triggers for some actions but not all.")
+            .with_hint("To enable merging into the view, either provide a full set of INSTEAD OF triggers or drop the existing INSTEAD OF triggers."));
     }
     // PG reports the first action kind whose view support is missing; DELETE needs no columns.
     for level in &info.levels {

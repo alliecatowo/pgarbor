@@ -510,6 +510,40 @@ impl<'a> CatalogTxn<'a> {
         }
     }
 
+    /// `DETACH PARTITION ... CONCURRENTLY`. With one writer the whole detach is atomic, so it never
+    /// stays pending; PostgreSQL still refuses it next to a default partition.
+    pub fn detach_partition_concurrently(&mut self, parent: Oid, child: Oid) -> Result<()> {
+        let snap = self.snapshot()?;
+        if crate::partition::partitions_of(&snap, parent)?.iter().any(|(_, bound)| bound.is_default()) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "cannot detach partitions concurrently when a default partition exists",
+            ));
+        }
+        self.detach_partition(parent, child)
+    }
+
+    /// `DETACH PARTITION ... FINALIZE`: there is never a pending detach to complete.
+    pub fn finalize_detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
+        let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;
+        let rel = self
+            .snapshot()?
+            .relation(child)
+            .cloned()
+            .ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        if rel.partition_of.as_ref().map(|(p, _)| *p) != Some(parent) {
+            return Err(PgError::new(
+                SqlState::UNDEFINED_TABLE,
+                format!("relation \"{}\" is not a partition of relation \"{}\"", rel.name, par.name),
+            ));
+        }
+        Err(PgError::new(
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("cannot complete detaching partition \"{}\"", rel.name),
+        )
+        .with_detail("There's no pending concurrent detach."))
+    }
+
     /// `ALTER TABLE parent DETACH PARTITION child` (PG `ATExecDetachPartition`).
     pub fn detach_partition(&mut self, parent: Oid, child: Oid) -> Result<()> {
         let par = self.partition_cmd_relation(parent, "DETACH PARTITION", &[RelKind::PartitionedTable])?;

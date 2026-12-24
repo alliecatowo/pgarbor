@@ -194,8 +194,22 @@ fn on_conflict_waits_for_the_row_without_the_index_lock() {
     assert_eq!(insert_against_a_locked_row("DELETE FROM t WHERE id = 1", update), "50:-3");
     // A new key frees the old one.
     assert_eq!(insert_against_a_locked_row("UPDATE t SET v = 100 WHERE id = 1", update), "1:100 50:-3");
-    let nothing = "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING";
-    assert_eq!(insert_against_a_locked_row("INSERT INTO t VALUES (9, 100)", nothing), "1:3 9:100");
+    // DO NOTHING leaves the conflicting row unlocked, so it does not wait for the holder of its lock.
+    let db = Database::in_memory().expect("database");
+    let mut a = session(&db);
+    run(&mut a, ABS_CLASS);
+    run(&mut a, "DELETE FROM t WHERE id = 6; CREATE UNIQUE INDEX t_abs ON t (v abs_ops)");
+    run(&mut a, "BEGIN; SELECT * FROM t WHERE id = 1 FOR UPDATE");
+    thread::scope(|threads| {
+        let skipped = threads.spawn(|| {
+            let mut b = session(&db);
+            run(&mut b, "SET lock_timeout = '1s'");
+            run(&mut b, "INSERT INTO t VALUES (50, -3) ON CONFLICT DO NOTHING");
+        });
+        skipped.join().expect("the insert that skips");
+    });
+    run(&mut a, "COMMIT");
+    assert_eq!(column(&mut a, "SELECT id::text FROM t WHERE abs(v) = 3"), "1");
 }
 
 /// An insert that waits for the writer removing a key of one unique index must not keep other writers

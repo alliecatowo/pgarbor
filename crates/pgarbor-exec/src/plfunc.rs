@@ -532,7 +532,7 @@ pub fn call_sql_function(
     let record_desc = cx.stmt.record_desc.take();
     let stmts = match &f.sql_body {
         Some(body) => pgarbor_sql::parse_routine_body(&body.sql),
-        None => spi::parse(&f.body),
+        None => spi::parse_in_session(cx, &f.body),
     }
     .map_err(|e| sql_fn_context(e, f, 0, None))?;
     // PG evaluates an IMMUTABLE call with constant arguments at plan time through the SQL executor, so its
@@ -554,7 +554,7 @@ pub fn call_sql_function(
                 // A SQL-standard body keeps the objects it was created with, whatever the caller's
                 // search_path reaches; a string body is read again by its names.
                 let _names = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored(&body.sql, &body.depends_on));
-                let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(&body.casts));
+                let _casts = f.sql_body.as_ref().map(|body| cx.se.env.enter_stored_casts(body));
                 let transform = spi::transform_null_equals(cx);
                 spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
             };

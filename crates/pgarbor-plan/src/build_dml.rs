@@ -69,7 +69,7 @@ use crate::build;
 use crate::cte;
 use crate::context::PlannerState;
 use crate::join;
-use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan};
+use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, ScanSource};
 use crate::plan::{
     ConflictPlanAction, ConflictSpec, InsertSpec, JoinType, ModifyOp, ModifyTableNode, ModifyTarget, NodeKind, OutCol,
     PlanKind, PlanNode, ProjectNode, ResultNode, TableRef, UpdateSpec, ValuesScan,
@@ -189,14 +189,14 @@ pub(crate) fn table_ref(target: &TargetTable, alias: &str) -> TableRef {
 
 /// Whether the target entry `rt` is a view whose INSTEAD OF triggers do the work: its rows come from the
 /// view's query and have no rowid.
-fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
+pub(crate) fn is_triggered_view(entries: &[RangeEntry], rt: u32) -> bool {
     let entry = (rt as usize).checked_sub(1).and_then(|i| entries.get(i));
     entry.is_some_and(|e| matches!(e.kind, RangeKind::Subquery { .. }))
 }
 
 /// The columns the statement reads of a target view, for its SELECT privilege: no scan of the view
 /// itself checks that. 0 stands for the whole row.
-fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
+pub(crate) fn view_columns_read(entries: &[RangeEntry], rt: u32) -> Vec<i16> {
     if !is_triggered_view(entries, rt) {
         return Vec::new();
     }
@@ -624,7 +624,7 @@ pub(crate) fn expand_whole_rows(
                 })
                 .collect();
             let names = target.columns.iter().map(|col| col.name.clone()).collect();
-            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names })), x.ty);
+            let row = BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false })), x.ty);
             if !may_be_missing {
                 return Ok(row);
             }
@@ -691,14 +691,17 @@ fn dml_input(
     where_: Option<&BoundExpr>,
     extras: &build::ScanExtras,
 ) -> Result<(PlanNode, Vec<BoundExpr>)> {
-    let scan = build::build_range_scan(st, entries, target_rt, extras)?;
+    let mut scan = build::build_range_scan(st, entries, target_rt, extras)?;
+    // The rows of a system catalog have no rowid either: the executor finds them by OID.
+    let catalog = matches!(scan.source, ScanSource::Table { is_virtual: true, .. });
+    scan.with_rowid &= !catalog;
     let system = scan.system.len();
     let target_lp = build::scan_to_plan(st, entries, scan)?;
     let ncols = target_lp.vars.len().saturating_sub(system);
     // A view whose INSTEAD OF triggers do the work: its rows have no rowid, the slot is NULL.
-    let from_view = is_triggered_view(entries, target_rt);
+    let no_rowid = catalog || is_triggered_view(entries, target_rt);
     let (rowid_var, rowid_col) = planner::rowid_slot(target_rt);
-    let rowid = if from_view { BoundExpr::null(TypeId::TID) } else { rowid_var };
+    let rowid = if no_rowid { BoundExpr::null(TypeId::TID) } else { rowid_var };
     let quals = match where_ {
         Some(w) => simplify::simplify_quals(st, simplify::split_conjuncts(w.clone()))?,
         None => Vec::new(),
@@ -707,7 +710,7 @@ fn dml_input(
         let (mut expected, mut out) = (target_lp.vars.clone(), target_lp.out.clone());
         let lp = pushdown::push_down_quals(st, target_lp, quals)?;
         let mut node = planner::plan_logical(st, &lp)?;
-        if from_view {
+        if no_rowid {
             expected.push(rowid);
             out.push(rowid_col);
             node = project_input(st, node, expected, out);
@@ -751,7 +754,7 @@ fn dml_input(
     let mut expected = target_vars;
     expected.push(rowid);
     expected.extend(from_vars.iter().cloned());
-    if from_view || (node.vars != expected && expected.iter().all(|e| node.vars.contains(e))) {
+    if no_rowid || (node.vars != expected && expected.iter().all(|e| node.vars.contains(e))) {
         let mut out = target_out;
         out.push(rowid_col);
         for v in &from_vars {

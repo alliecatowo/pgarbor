@@ -506,6 +506,9 @@ pub struct RowExpr {
     /// Field names (`f1`, `f2`, ... for anonymous records; the composite's attribute names after
     /// coercion to a named type).
     pub names: Vec<String>,
+    /// The row was written with an explicit cast to the named composite type, which deparses as
+    /// `ROW(...)::type` (PG `RowExpr.row_format` = `COERCE_EXPLICIT_CAST`).
+    pub explicit_cast: bool,
 }
 
 /// `(composite).field` (PG `FieldSelect`). `ty` is the field type.

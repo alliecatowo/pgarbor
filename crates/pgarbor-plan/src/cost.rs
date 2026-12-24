@@ -7,7 +7,7 @@
 //! (`DEFAULT_EQ_SEL` 0.005, `DEFAULT_INEQ_SEL` 0.3333333333333333, `DEFAULT_RANGE_INEQ_SEL` 0.005,
 //! `DEFAULT_MATCH_SEL` 0.005, `DEFAULT_NUM_DISTINCT` 200, `DEFAULT_UNK_SEL` 0.005).
 //!
-//! * [`table_rows`]: `PlanContext::table_rows[oid]` when present, else the recorded or assumed size; virtual catalog relations 100;
+//! * [`table_rows`]: the recorded or assumed size; virtual catalog relations 100;
 //!   `VALUES` the row count; function scans `1000` for SRFs (`BuiltinProc`/`prorows` if known), 1 for
 //!   scalar functions; sub-queries their plan's estimate; CTE scans the CTE estimate.
 //! * [`selectivity`]: `=` against a constant 0.005 (full-key match of a unique index: `1/rows`), `<>`
@@ -59,17 +59,12 @@ fn sane_rows(x: f64) -> f64 {
 pub fn table_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
     let opts = &st.ctx.options;
     match &scan.source {
-        ScanSource::Sample { table, .. } => Ok(st.ctx.table_rows.get(&table.oid).copied().filter(|h| h.is_finite() && *h >= 0.0).unwrap_or(st.ctx.options.default_table_rows)),
+        ScanSource::Sample { .. } => Ok(opts.default_table_rows),
         ScanSource::Table { table, is_virtual } => {
-            if let Some(hint) = st.ctx.table_rows.get(&table.oid) {
-                if hint.is_finite() && *hint >= 0.0 {
-                    return Ok(*hint);
-                }
-            }
             if *is_virtual {
                 Ok(VIRTUAL_REL_ROWS)
             } else {
-                Ok(RelEstimate::of(st, table.oid).map_or(opts.default_table_rows, |r| r.tuples))
+                Ok(RelEstimate::of(st, table.oid)?.map_or(opts.default_table_rows, |r| r.tuples))
             }
         }
         ScanSource::Subquery(plan) => logical_rows(st, plan),
@@ -113,7 +108,7 @@ pub(crate) fn output_width(columns: &[crate::plan::OutCol]) -> u32 {
 /// Estimated rows of a scan after its own quals (`table_rows * selectivity(quals)`, at least 1).
 pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> {
     if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-        if let Some(rel) = RelEstimate::of(st, table.oid) {
+        if let Some(rel) = RelEstimate::of(st, table.oid)? {
             return Ok(rel.rows(&scan.quals));
         }
     }
@@ -517,7 +512,7 @@ mod tests {
             ncols: 1,
             col_types: vec![TypeId::INT4],
         };
-        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new() }
+        LogicalScan { rt_index: 1, source: ScanSource::Table { table, is_virtual }, quals, with_rowid: false, system: Vec::new(), reads: None }
     }
 
     #[test]
@@ -575,14 +570,14 @@ mod tests {
     }
 
     #[test]
-    fn table_rows_hint_virtual_and_default() -> Result<()> {
+    fn table_rows_virtual_and_default() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
-        let mut ctx = PlanContext {
+        let ctx = PlanContext {
             env: &env,
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: std::collections::HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let user = scan_of(16384, false, Vec::new());
@@ -592,9 +587,6 @@ mod tests {
             assert!(close(table_rows(&st, &user)?, 1000.0));
             assert!(close(table_rows(&st, &virt)?, 100.0));
         }
-        ctx.table_rows.insert(16384, 42.0);
-        let st = PlannerState::new(&ctx);
-        assert!(close(table_rows(&st, &user)?, 42.0));
         Ok(())
     }
 
@@ -606,7 +598,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: std::collections::HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let st = PlannerState::new(&ctx);

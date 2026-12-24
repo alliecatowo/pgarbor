@@ -451,6 +451,8 @@ impl Relation {
             view: None,
             partition_key: None,
             partition_of: None,
+            had_subclass: false,
+            had_index: false,
             inherits: Vec::new(),
             of_type: None,
             access_method: self.access_method,
@@ -534,6 +536,12 @@ pub struct Relation {
     /// Tables and materialized views with a column that may be stored out of line.
     #[serde(default)]
     pub toast: Option<ToastTable>,
+    /// Lost its last child or index: PG leaves `relhassubclass` / `relhasindex` set until ANALYZE
+    /// (amendment pgarbor-catalog-sticky-relation-flags).
+    #[serde(default)]
+    pub had_subclass: bool,
+    #[serde(default)]
+    pub had_index: bool,
 }
 
 /// What a foreign table has beyond a table.

@@ -13,6 +13,7 @@ use sqlparser::parser::Parser;
 
 use super::context::{Binder, ExprCtx};
 use super::{coerce, expr};
+use crate::ir::{CycleClause, SearchClause, SearchCycle};
 use crate::parser::{unescape_marker_field, CTE_SEARCH_CYCLE_MARKER, QUANTIFIED_OPERATOR_MARKER};
 
 struct Search {
@@ -88,14 +89,18 @@ fn select_of(query: &mut Query) -> Result<&mut Select> {
 /// The name under which `factor` exposes the columns of the WITH item `name`, if it holds a reference
 /// to it at this query level: in parentheses too (PG `rewriteSearchCycle` searches the level's range
 /// table), but not in a sub-query. An alias of a join hides the names inside it.
-fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<String>> {
+/// The alias the recursive term knows the item by, and the names its column alias list gives the columns.
+fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Option<(String, Vec<String>)>> {
     match factor {
         TableFactor::Table { name: table, alias, .. } => {
             let [part] = table.0.as_slice() else { return Ok(None) };
             if part.as_ident().is_none_or(|i| b.ident(i) != name) {
                 return Ok(None);
             }
-            Ok(Some(alias.as_ref().map_or_else(|| name.to_string(), |a| b.ident(&a.name))))
+            Ok(Some(match alias {
+                Some(a) => (b.ident(&a.name), a.columns.iter().map(|c| b.ident(&c.name)).collect()),
+                None => (name.to_string(), Vec::new()),
+            }))
         }
         TableFactor::NestedJoin { table_with_joins: twj, alias } => {
             let mut found = None;
@@ -110,7 +115,7 @@ fn self_reference(b: &mut Binder, factor: &TableFactor, name: &str) -> Result<Op
                     "SQL-01",
                     "a column alias list on a join holding the recursive reference with SEARCH or CYCLE",
                 )),
-                Some(a) => Ok(found.map(|_| b.ident(&a.name))),
+                Some(a) => Ok(found.map(|(_, columns)| (b.ident(&a.name), columns))),
                 None => Ok(found),
             }
         }
@@ -168,6 +173,22 @@ pub(super) fn is_placeholder(cte: &Cte) -> bool {
 }
 
 impl Clauses {
+    /// What the deparser needs to print the clauses again.
+    pub(super) fn bound(&self) -> SearchCycle {
+        SearchCycle {
+            search: self.search.as_ref().map(|s| SearchClause {
+                breadth: s.breadth,
+                columns: s.columns.clone(),
+                sequence: s.sequence.clone(),
+            }),
+            cycle: self.cycle.as_ref().map(|c| CycleClause {
+                columns: c.columns.clone(),
+                mark: c.mark.clone(),
+                path: c.path.clone(),
+            }),
+        }
+    }
+
     /// The clauses `parser::mark_cte_search_cycle` recorded on the item.
     pub(super) fn of(cte: &Cte) -> Result<Option<Clauses>> {
         let Some(marked) = cte.from.as_ref().and_then(|f| f.value.strip_prefix(CTE_SEARCH_CYCLE_MARKER)) else {
@@ -274,7 +295,6 @@ impl Clauses {
             return Err(unsupported_side("right"));
         };
         let mut select = select.clone();
-
         // The alias the recursive term knows the item by.
         let mut alias = None;
         for twj in &select.from {
@@ -284,23 +304,37 @@ impl Clauses {
                 }
             }
         }
-        let Some(alias) = alias else {
+        let Some((alias, renamed)) = alias else {
             let m = format!(
                 "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"{name}\" must be at the top level of its right-hand SELECT"
             );
             return Err(error(SqlState::FEATURE_NOT_SUPPORTED, m, position));
         };
-        // A wildcard over the self reference would also expand the added columns.
-        let expands_self = select.projection.iter().any(|item| match item {
-            SelectItem::Wildcard(_) => true,
-            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _) => {
-                n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias)
+        // A wildcard over the self reference would also expand the added columns, so it is expanded
+        // to the item's own columns first.
+        let self_columns = || -> Result<Vec<SelectItem>> {
+            let visible = renamed.iter().chain(columns.iter().skip(renamed.len()));
+            let list = visible.map(|c| format!("{}.{}", quote(&alias), quote(c))).collect::<Vec<_>>();
+            let mut q = parse_query(&format!("SELECT {}", list.join(", ")))?;
+            Ok(std::mem::take(&mut select_of(&mut q)?.projection))
+        };
+        let single_self = select.from.len() == 1 && select.from.iter().all(|t| t.joins.is_empty());
+        let mut projection = Vec::with_capacity(select.projection.len());
+        for item in std::mem::take(&mut select.projection) {
+            match &item {
+                SelectItem::Wildcard(_) if single_self => projection.extend(self_columns()?),
+                SelectItem::Wildcard(_) => {
+                    return Err(PgError::unimplemented("SQL-01", "SELECT * over a join with SEARCH or CYCLE"));
+                }
+                SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(n), _)
+                    if n.0.last().and_then(|p| p.as_ident()).is_some_and(|i| b.ident(i) == alias) =>
+                {
+                    projection.extend(self_columns()?)
+                }
+                _ => projection.push(item),
             }
-            _ => false,
-        });
-        if expands_self {
-            return Err(PgError::unimplemented("SQL-01", "SELECT * of the recursive reference with SEARCH or CYCLE"));
         }
+        select.projection = projection;
 
         // The wrapper of the recursive term passes the item's columns on by reference, which a name
         // declared twice cannot be, so such a column goes by its position inside it. A column the

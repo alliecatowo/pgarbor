@@ -337,7 +337,7 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
             // Input already grouped: consecutive groups, no Sort node.
             let ord: Vec<SortKeySpec> = child.ordering.iter().take(n).cloned().collect();
             (AggStrategy::Sorted, child, ord)
-        } else if st.ctx.options.enable_hashagg && hashable && !sorts_to_group(st, &child, a) {
+        } else if st.ctx.options.enable_hashagg && hashable && !sorts_to_group(st, &child, a)? {
             (AggStrategy::Hashed, child, Vec::new())
         } else {
             let keys = group_sort_keys(&a.group_exprs);
@@ -381,14 +381,14 @@ pub fn plan_aggregate(st: &mut PlannerState, a: &LogicalAggregate) -> Result<Pla
 
 /// Whether PG sorts the rows of `child` to group them although it may hash. Only scans of stored tables
 /// have costs that follow PG's; any other input is hashed.
-fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> bool {
+fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> Result<bool> {
     let table = match &child.kind {
         NodeKind::SeqScan(s) if s.sample.is_none() => s.table.oid,
         NodeKind::IndexScan(s) => s.table.oid,
         NodeKind::BitmapHeapScan(s) => s.table.oid,
-        _ => return false,
+        _ => return Ok(false),
     };
-    let Some(rel) = RelEstimate::of(st, table) else { return false };
+    let Some(rel) = RelEstimate::of(st, table)? else { return Ok(false) };
     let mut cols: Vec<ColumnRef> = Vec::new();
     for g in &a.group_exprs {
         g.collect_columns(0, &mut cols);
@@ -406,7 +406,7 @@ fn sorts_to_group(st: &PlannerState, child: &PlanNode, a: &LogicalAggregate) -> 
         .sum();
     let input = Cost { startup: child.est.startup_cost, total: child.est.total_cost };
     let rows = child.est.rows;
-    scan_cost::sorts_to_group(input, rows, rel.groups(&attnums, rows), a.group_exprs.len(), transitions)
+    Ok(scan_cost::sorts_to_group(input, rows, rel.groups(&attnums, rows), a.group_exprs.len(), transitions))
 }
 
 /// Can this HAVING conjunct be evaluated on the input rows? It must contain no aggregate of this
@@ -560,7 +560,6 @@ fn no_equality_error(env: &dyn TypeEnv, ty: TypeId) -> PgError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     use pgarbor_catalog::testing;
     use pgarbor_sql::ir::{Aggref, BoundSelect, DistinctSpec, GroupBy, TargetEntry};
@@ -611,7 +610,7 @@ mod tests {
                 rt_index: 1,
                 source: ScanSource::Values { rows: Vec::new() },
                 quals: Vec::new(),
-                with_rowid: false, system: Vec::new(),
+                with_rowid: false, system: Vec::new(), reads: None,
             })),
             vars: vec![col(1), col(2), col(3)],
             out,
@@ -649,7 +648,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -702,7 +701,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -739,7 +738,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -767,7 +766,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -795,7 +794,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);
@@ -826,7 +825,7 @@ mod tests {
             param_types: Vec::new(),
             param_values: None,
             options: PlanOptions::default(),
-            table_rows: HashMap::new(),
+            rows_written: None,
             notices: Default::default()
         };
         let mut st = PlannerState::new(&ctx);

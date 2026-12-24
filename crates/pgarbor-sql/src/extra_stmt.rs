@@ -442,7 +442,7 @@ pub enum ExtraStatement {
     /// `ALTER TABLE [IF EXISTS] [ONLY] name [NO] INHERIT parent`.
     AlterTableInherit { if_exists: bool, name: ObjectName, parent: ObjectName, inherit: bool },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name DETACH PARTITION partition`.
-    DetachPartition { if_exists: bool, name: ObjectName, partition: ObjectName },
+    DetachPartition { if_exists: bool, name: ObjectName, partition: ObjectName, mode: crate::ir::DetachMode },
     /// `ALTER TABLE [IF EXISTS] [ONLY] name SET SCHEMA new`.
     AlterTableSetSchema { if_exists: bool, name: ObjectName, schema: Ident },
     /// `ALTER TYPE name OWNER TO role` (role may be a `CURRENT_USER`/`SESSION_USER`/`CURRENT_ROLE` ident).

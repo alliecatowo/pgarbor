@@ -403,3 +403,14 @@ fn a_size_that_counts_the_indexes_of_a_system_catalog_is_unsupported() {
     );
     assert_eq!(rows(&mut s, "SELECT pg_database_size(current_database()) > 0"), [[Datum::Bool(true)]]);
 }
+
+/// PostgreSQL counts every database of a tablespace; what a created one holds is not known here.
+#[test]
+fn a_tablespace_size_is_refused_when_another_database_would_add_to_it() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    assert_eq!(rows(&mut s, "SELECT pg_tablespace_size('pg_default') > 0"), [[Datum::Bool(true)]]);
+    execute(&mut s, "CREATE DATABASE other");
+    let e = s.simple_query("SELECT pg_tablespace_size('pg_default')").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "0A000");
+}

@@ -509,3 +509,136 @@ fn pretty_rule_text_qualifies_a_shadowed_table() {
     let Datum::Text(def) = &def[0][0] else { panic!("expected text: {def:?}") };
     assert!(def.contains("ON INSERT TO s2.t"), "{def}");
 }
+
+#[test]
+fn a_rule_action_may_use_the_whole_old_or_new_row() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int, b text)");
+    execute(&mut s, "CREATE TABLE lg (x text)");
+    execute(&mut s, "CREATE RULE r AS ON UPDATE TO t WHERE old.* IS DISTINCT FROM new.* DO ALSO INSERT INTO lg VALUES (old::text || new::text)");
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("WHERE (old.* IS DISTINCT FROM new.*)"), "{def}");
+    assert!(def.contains("VALUES (((old.*)::text || (new.*)::text));"), "{def}");
+}
+
+#[test]
+fn search_and_cycle_work_in_a_view_and_with_a_wildcard_self_reference() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE VIEW v AS WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.n + 1 FROM t WHERE n < 3) \
+         SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path SELECT n, looped FROM t",
+    );
+    assert_eq!(rows(&mut s, "SELECT n FROM v ORDER BY n").len(), 3);
+    let def = rows(&mut s, "SELECT pg_get_viewdef('v')");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("SEARCH DEPTH FIRST BY n SET seq CYCLE n SET looped USING path"), "{def}");
+    assert_eq!(
+        rows(
+            &mut s,
+            "WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT t.* FROM t WHERE n < 1) \
+             SEARCH BREADTH FIRST BY n SET seq SELECT n FROM t",
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
+fn a_case_nested_in_an_expression_breaks_its_lines_in_a_view_definition() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE VIEW c AS SELECT coalesce(CASE WHEN 1 > 0 THEN 1 END, 2) AS x");
+    let def = rows(&mut s, "SELECT pg_get_viewdef('c', true)");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("CASE\n") && def.contains("END, 2) AS x"), "{def}");
+}
+
+#[test]
+fn a_rule_keeps_returning_aliases_that_nothing_reads() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "CREATE VIEW v AS SELECT a FROM t");
+    execute(&mut s, "CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (new.a) RETURNING WITH (OLD AS o, NEW AS n) a");
+    let def = rows(&mut s, "SELECT pg_get_ruledef(oid) FROM pg_rewrite WHERE rulename = 'r'");
+    let Some(Datum::Text(def)) = def.first().and_then(|r| r.first()) else { panic!("no definition") };
+    assert!(def.contains("WITH (OLD AS o, NEW AS n)"), "{def}");
+}
+
+#[test]
+fn backslash_quote_off_refuses_an_escaped_quote() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a\\'b'").unwrap_err();
+    assert_eq!(e.message, "unsafe use of \\' in a string literal");
+}
+
+#[test]
+fn a_schema_with_a_moved_builtin_operator_class_is_not_dropped() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR CLASS pg_catalog.int4_ops USING btree SET SCHEMA s");
+    execute(&mut s, "ALTER OPERATOR FAMILY pg_catalog.integer_ops USING btree SET SCHEMA s");
+    for sql in ["DROP SCHEMA s", "DROP SCHEMA s CASCADE"] {
+        let e = s.simple_query(sql).unwrap_err();
+        assert_eq!(
+            (e.sqlstate.code(), e.message.as_str()),
+            ("2BP01", "cannot drop operator class s.int4_ops for access method btree because it is required by the database system")
+        );
+    }
+}
+
+#[test]
+fn a_schema_qualified_call_in_from_is_not_the_special_form() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE SCHEMA s");
+    execute(&mut s, "CREATE FUNCTION s.substring(text, int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$");
+    assert_eq!(rows(&mut s, "SELECT * FROM s.substring('abc', 2)"), [[Datum::Text("mine".into())]]);
+}
+
+#[test]
+fn explain_of_a_catalog_update_runs_in_a_read_only_transaction() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "BEGIN READ ONLY");
+    assert_eq!(rows(&mut s, "EXPLAIN (COSTS OFF) UPDATE pg_collation SET collversion = NULL").len(), 2);
+    execute(&mut s, "ROLLBACK");
+}
+
+#[test]
+fn a_wildcard_self_reference_uses_its_column_aliases() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let sql = "WITH RECURSIVE t(n, m) AS (SELECT 1, 2 UNION ALL SELECT r.* FROM t AS r(n, renamed) WHERE n < 0) \
+               SEARCH DEPTH FIRST BY n SET seq SELECT n, m FROM t";
+    assert_eq!(rows(&mut s, sql), [[Datum::Int4(1), Datum::Int4(2)]]);
+}
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn backslash_quote_off_covers_every_continuation() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET backslash_quote = off");
+    let e = s.simple_query("SELECT E'a'\n'\\''").unwrap_err();
+    assert_eq!((e.message.as_str(), e.position), ("unsafe use of \\' in a string literal", Some(8)));
+}
+
+/// Results from PostgreSQL 18.6.
+#[test]
+fn continued_escape_strings_are_decoded_as_one() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let text = Datum::Text("é".into());
+    assert_eq!(rows(&mut s, "SELECT E'\\xC3'\n'\\xA9', E'\\303'\n''\n'\\251'"), [[text.clone(), text]]);
+    // Text after the literal is not part of it.
+    let a = Datum::Text("aA".into());
+    assert_eq!(rows(&mut s, "SELECT E'a'\n'\\x41', 1"), [[a, Datum::Int4(1)]]);
+}

@@ -64,7 +64,11 @@ use crate::ir::{BoundExpr, CoercionForm, ExprKind, SqlValueOp};
 use crate::source::SourceMap;
 
 /// Bind an expression (dispatch table in the module docs).
-pub fn bind_expr(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+pub fn bind_expr(b: &mut Binder, mut e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
+    // Redundant parentheses are not nesting: they do not count against the depth limit.
+    while let Expr::Nested(inner) = e {
+        e = inner;
+    }
     let frame = frame_bytes(e);
     b.enter(frame)?;
     let result = dispatch(b, e, ec);
@@ -177,9 +181,6 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
         Expr::IsUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", false, ec),
         Expr::IsNotUnknown(x) => expr_ops::bind_is_test(b, x, "unknown", true, ec),
         Expr::IsDistinctFrom(l, r) => {
-            if let Some(e) = super::expr_sqljson::bind_is_json(b, l, r, ec)? {
-                return Ok(e);
-            }
             let op_pos = binary_op_pos(b.src, l);
             expr_ops::bind_distinct_from(b, l, r, false, op_pos, ec)
         }
@@ -188,6 +189,9 @@ fn dispatch(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundExpr> {
             expr_ops::bind_distinct_from(b, l, r, true, op_pos, ec)
         }
         Expr::InList { expr, list, negated } => {
+            if let Some(e) = super::expr_sqljson::bind_is_json(b, expr, list, ec)? {
+                return Ok(e);
+            }
             if let Some(e) = super::expr_xml::bind_is_document(b, expr, list, ec)? {
                 return Ok(e);
             }
