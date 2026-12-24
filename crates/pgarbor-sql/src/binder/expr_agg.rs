@@ -760,6 +760,11 @@ fn scan_select(s: &BoundSelect, depth: u32, sc: &mut LevelScan) {
                     scan_expr(e, depth, &mut *sc);
                 }
             }
+            RangeKind::Computed { exprs, .. } => {
+                for (_, e) in exprs {
+                    scan_expr(e, depth, &mut *sc);
+                }
+            }
             RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
         }
     }

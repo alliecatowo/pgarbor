@@ -754,6 +754,11 @@ impl<'a> Checker<'a> {
                         self.expr(e, d)?;
                     }
                 }
+                RangeKind::Computed { exprs, .. } => {
+                    for (_, e) in exprs {
+                        self.expr(e, d)?;
+                    }
+                }
                 RangeKind::Cte { .. } | RangeKind::Transition { .. } => {}
             }
         }

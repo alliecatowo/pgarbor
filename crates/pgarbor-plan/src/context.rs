@@ -217,6 +217,12 @@ pub struct PlannerState<'a> {
     pub range_names: Vec<Vec<(String, Vec<String>)>>,
     /// The table behind a range entry, by `(level, rt_index)`: EXPLAIN reads the collation of its columns.
     pub(crate) range_tables: std::collections::HashMap<(u32, u32), Oid>,
+    /// What the columns of merged sub-queries stand for, by `(level, rt_index)` ([`crate::placeholder`]).
+    pub(crate) computed: std::collections::HashMap<(u32, u32), std::rc::Rc<crate::placeholder::Computed>>,
+    /// Which `LATERAL` entries read which values of merged sub-queries that are computed at one entry: `(level, value, reader)`.
+    pub(crate) value_readers: Vec<(u32, u32, u32)>,
+    /// Some `FROM` clause has the row of a sub-query without one ([`crate::one_row`]).
+    pub(crate) has_one_rows: bool,
     /// Parent query level for resolving correlated references across derived-table boundaries.
     pub level_parents: Vec<Option<u32>>,
     /// Levels of set operations. The binder opens no scope for them: an arm's `levels_up` count skips
@@ -228,6 +234,8 @@ pub struct PlannerState<'a> {
     /// Keys of grouping sets that read no row, such as `now()` (`agg::name_fixed_keys`); a reference to the
     /// key as the groups have it is `Column{rt_index: FIXED_KEY_RT + index}`.
     pub fixed_keys: Vec<pgarbor_sql::ir::BoundExpr>,
+    /// Aggregates that stand for such a key as the rows of a group have it, with the key.
+    pub(crate) fixed_values: Vec<(pgarbor_sql::ir::BoundExpr, pgarbor_sql::ir::BoundExpr)>,
     /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
     pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
     /// Level ids of the query blocks currently being built (innermost last).
@@ -304,10 +312,14 @@ impl<'a> PlannerState<'a> {
             dep_functions: Vec::new(),
             range_names: Vec::new(),
             range_tables: Default::default(),
+            computed: Default::default(),
+            value_readers: Vec::new(),
+            has_one_rows: false,
             level_parents: Vec::new(),
             setop_levels: Vec::new(),
             outer_aggs: Vec::new(),
             fixed_keys: Vec::new(),
+            fixed_values: Vec::new(),
             group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,

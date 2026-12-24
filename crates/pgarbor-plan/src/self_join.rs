@@ -34,7 +34,7 @@ fn gather(item: &FromItem, group: usize, groups: &mut Vec<Group>) {
                     here.quals.extend(j.quals.clone().map(split_conjuncts).unwrap_or_default());
                     (Some(group), Some(group))
                 }
-                JoinKind::Left => (Some(group), None),
+                JoinKind::Left | JoinKind::Semi | JoinKind::Anti => (Some(group), None),
                 JoinKind::Right => (None, Some(group)),
                 // A condition has nowhere to go from below a FULL JOIN.
                 JoinKind::Full => return,
@@ -308,6 +308,11 @@ fn replace(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp], a:
         Ok(false)
     };
     walk_select(sel, 0, &mut rename)?;
+    for entry in &mut sel.range_table {
+        if let RangeKind::Computed { members, .. } = &mut entry.kind {
+            members.iter_mut().filter(|m| **m == a).for_each(|m| *m = b);
+        }
+    }
     rename_pulled(pulled, &mut rename)?;
     // What the statement needs the right to read of `a`, it needs of the table still.
     let Some(removed) = sel.range_table.get(a as usize - 1).map(|e| e.access.clone()) else { return Ok(()) };

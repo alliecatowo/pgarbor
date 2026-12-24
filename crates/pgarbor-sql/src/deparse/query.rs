@@ -1691,6 +1691,7 @@ impl<'e> Printer<'e> {
                     self.push_col_list(shown)?;
                 }
             }
+            RangeKind::Computed { .. } => return Err(PgError::internal("a stored query with a planned range entry")),
             RangeKind::Transition { name, .. } => {
                 self.buf.push_str(&quote_identifier(name)?);
                 if refname != *name {
@@ -1725,6 +1726,7 @@ impl<'e> Printer<'e> {
             (JoinKind::Left, _) => " LEFT JOIN ",
             (JoinKind::Right, _) => " RIGHT JOIN ",
             (JoinKind::Full, _) => " FULL JOIN ",
+            (JoinKind::Semi | JoinKind::Anti, _) => return Err(PgError::internal("a stored query with a planned join")),
         };
         self.keyword(
             keyword,
@@ -2639,6 +2641,7 @@ fn collect_range_entry<'q>(entry: &'q RangeEntry, stack: &mut Vec<&'q [RangeEntr
             d.add(ObjAddr::relation(table.relation));
             Ok(())
         }
+        RangeKind::Computed { .. } => Err(PgError::internal("a stored query with a planned range entry")),
         // PG `find_expr_references_walker`: a stored object cannot depend on rows that go away.
         RangeKind::Transition { name, .. } => Err(PgError::new(
             pgarbor_common::SqlState(*b"42P10"),

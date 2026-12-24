@@ -188,7 +188,7 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     // The source cannot see the target; the PG duplicate-name check below replaces checkNameSpaceConflicts.
     set_visibility(b, target_rt, false, false)?;
     let before_source = b.scope_mut()?.namespace.len();
-    virtual_wrap::allow_merge_source(b, Some(&m.to_string()))?;
+    virtual_wrap::allow_merge_source(b, Some(&m.source))?;
     let source_items = bind_from_clause(b, &[TableWithJoins { relation: m.source.clone(), joins: Vec::new() }])?;
     virtual_wrap::allow_merge_source(b, None)?;
     let source = match source_items.into_iter().next() {
@@ -257,10 +257,8 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
     set_visibility(b, target_rt, true, true)?;
     set_source_visibility(b, source_from, &source_names, true)?;
 
-    // Every marked table becomes a sub-select, so there are no expressions to put in place.
-    virtual_wrap::wrap_marked(b)?;
-
-    Ok(BoundMerge {
+    let expansions = virtual_wrap::wrap_marked(b)?;
+    let mut merge = BoundMerge {
         target,
         target_rt,
         range_table: Vec::new(),
@@ -273,7 +271,12 @@ fn bind_merge_in_scope(b: &mut Binder, m: &Merge) -> Result<BoundMerge> {
         action_rt,
         old_rt: returning.old_rt,
         new_rt: returning.new_rt,
-    })
+    };
+    let mut range_table = std::mem::take(&mut b.scope_mut()?.range_table);
+    let expanded = virtual_wrap::expand_merge(&mut merge, &mut range_table, &expansions);
+    b.scope_mut()?.range_table = range_table;
+    expanded?;
+    Ok(merge)
 }
 
 /// Privileges on what a MERGE reads of its target, and the target's row-level security (PG
