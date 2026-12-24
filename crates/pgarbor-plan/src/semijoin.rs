@@ -8,7 +8,8 @@ use std::sync::Arc;
 use pgarbor_common::Result;
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_query, walk_range};
 use pgarbor_sql::ir::{
-    BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, OpExpr, QueryBody, RangeEntry, RangeKind, SubLink,
+    BoolOp, BoundExpr, BoundQuery, BoundSelect, DistinctSpec, ExprKind, FromItem, JoinItem, JoinKind, OpExpr, OutputColumn, QueryBody, RangeColumn, RangeEntry,
+    RangeKind, SubLink,
     SubLinkKind,
 };
 
@@ -137,6 +138,58 @@ fn pull_in_joins(st: &mut PlannerState, item: FromItem, sel: &mut BoundSelect, c
     })
 }
 
+/// `x IN (SELECT ..)` as a join with the sub-query as it is (PG `convert_ANY_sublink_to_join`).
+fn pull_whole(link: &SubLink, rels: &[u32], sel: &mut BoundSelect) -> Result<Option<PulledUp>> {
+    let query = &link.subquery;
+    if !query.locking.is_empty() {
+        return Ok(None);
+    }
+    let rt = sel.range_table.len() as u32 + 1;
+    let collations: Vec<u32> = match &query.body {
+        QueryBody::Select(sub) => sub.target_list.iter().filter(|t| !t.junk).map(|t| t.expr.collation).collect(),
+        _ => Vec::new(),
+    };
+    let column = |(i, c): (usize, &OutputColumn)| BoundExpr::column(0, rt, i as i16 + 1, c.ty).collated(collations.get(i).copied().unwrap_or(0));
+    let targets: Vec<BoundExpr> = query.output.iter().enumerate().map(column).collect();
+    let Some(tests) = equalities(link, &targets.iter().collect::<Vec<_>>()) else { return Ok(None) };
+    if any_volatile(link.test.as_deref().into_iter())? {
+        return Ok(None);
+    }
+    let (mut tested, mut known) = (false, true);
+    if let Some(test) = &link.test {
+        walk_expr(&mut test.clone(), 0, &mut |e, depth| {
+            if let ExprKind::Column(c) = &e.kind
+                && c.levels_up == depth
+            {
+                tested = true;
+                known &= rels.contains(&c.rt_index);
+            }
+            Ok(false)
+        })?;
+    }
+    let mut refs = Outside::default();
+    walk_query(&mut (**query).clone(), 0, &mut |e, depth| refs.note(e, depth))?;
+    if !tested || !known || refs.stuck || refs.rels.iter().any(|r| !rels.contains(r)) {
+        return Ok(None);
+    }
+    let columns = query.output.iter().map(|c| RangeColumn { name: c.name.clone(), ty: c.ty, dropped: false, mark: Default::default() }).collect();
+    sel.range_table.push(RangeEntry {
+        kind: RangeKind::Subquery { query: Box::new((**query).clone()) },
+        alias: "ANY_subquery".into(),
+        written_alias: true,
+        columns,
+        lateral: refs.any,
+        visible: false,
+        access: Default::default(),
+    });
+    Ok(Some(PulledUp { anti: false, from: vec![FromItem::Range(rt)], quals: tests, below: Vec::new() }))
+}
+
+/// The values that a sub-query gives.
+fn targets_of(sub: &BoundSelect) -> Vec<&BoundExpr> {
+    sub.target_list.iter().filter(|t| !t.junk).map(|t| &t.expr).collect()
+}
+
 /// `item` joined with each of `pulled`.
 fn joined(item: FromItem, pulled: Vec<PulledUp>) -> FromItem {
     let join = |kind, left, right, quals| FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using: Vec::new(), using_alias: None, alias: None }));
@@ -190,7 +243,9 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
         _ => return Ok(None),
     }
     let exists = link.kind == SubLinkKind::Exists;
-    let Some(sub) = simple(&link.subquery, exists) else { return Ok(None) };
+    let Some(sub) = simple(&link.subquery, exists) else {
+        return if exists { Ok(None) } else { pull_whole(link, rels, sel) };
+    };
     // `IN` keeps the sort of its sub-query, which runs what is volatile in it. A hashed sub-plan runs it once, as the
     // join of PostgreSQL does. A sub-plan that cannot be hashed would run it once per outer row, so that one is pulled up.
     if !exists && any_volatile(sub.target_list.iter().filter(|t| t.junk).map(|t| &t.expr))? && hashed(st.ctx.env, link, sub)? {
@@ -198,7 +253,7 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
     }
     let mut tests = Vec::new();
     if !exists {
-        let Some(found) = equalities(link, sub) else { return Ok(None) };
+        let Some(found) = equalities(link, &targets_of(sub)) else { return Ok(None) };
         tests = found;
     }
     let mut inner = sub.clone();
@@ -258,7 +313,7 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
     let merged = crate::pull_up::pull_up_subqueries(st, sub)?.filter(|merged| !merged.from.is_empty());
     let sub = merged.as_ref().unwrap_or(sub);
     let conditions: Vec<BoundExpr> = sub.where_.clone().map(split_conjuncts).unwrap_or_default();
-    let tests = if exists { Vec::new() } else { equalities(link, sub).unwrap_or_default() };
+    let tests = if exists { Vec::new() } else { equalities(link, &targets_of(sub)).unwrap_or_default() };
     let mut inner = sub.clone();
     let mut from = Vec::with_capacity(inner.from.len());
     for item in std::mem::take(&mut inner.from) {
@@ -390,14 +445,13 @@ fn keeps_a_row(limit: &BoundExpr) -> bool {
 }
 
 /// The comparisons of `(a, b) op ANY (SELECT x, y ..)`: the first argument is a term of the query around the sub-query,
-/// the second one of `sub`.
-fn equalities(link: &SubLink, sub: &BoundSelect) -> Option<Vec<BoundExpr>> {
+/// the second one of `targets`, what that gives.
+fn equalities(link: &SubLink, targets: &[&BoundExpr]) -> Option<Vec<BoundExpr>> {
     let test = link.test.as_deref()?;
     let left: Vec<&BoundExpr> = match &test.kind {
         ExprKind::Row(r) if link.ops.len() > 1 => r.args.iter().collect(),
         _ => vec![test],
     };
-    let targets: Vec<&BoundExpr> = sub.target_list.iter().filter(|t| !t.junk).map(|t| &t.expr).collect();
     if left.len() != link.ops.len() || targets.len() != left.len() {
         return None;
     }
@@ -406,7 +460,7 @@ fn equalities(link: &SubLink, sub: &BoundSelect) -> Option<Vec<BoundExpr>> {
         return None;
     }
     let mut out = Vec::with_capacity(left.len());
-    for ((a, b), op) in left.into_iter().zip(targets).zip(&link.ops) {
+    for ((a, b), op) in left.into_iter().zip(targets.iter().copied()).zip(&link.ops) {
         let args = vec![a.clone(), b.clone()];
         out.push(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: op.clone(), args })), pgarbor_types::TypeId::BOOL));
     }

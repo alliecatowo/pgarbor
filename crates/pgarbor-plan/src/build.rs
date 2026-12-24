@@ -247,7 +247,8 @@ pub(crate) fn join_pulled(
         (right, joining) = with_own_quals(st, right, quals)?;
         right = join_pulled(st, right, sel, &p.below, extras)?;
         let join_type = if p.anti { JoinType::Anti } else { JoinType::Semi };
-        plan = make_join(st, plan, right, join_type, joining, false);
+        let lateral = p.from.iter().any(|item| item_is_lateral(&sel.range_table, item));
+        plan = make_join(st, plan, right, join_type, joining, lateral);
     }
     Ok(plan)
 }

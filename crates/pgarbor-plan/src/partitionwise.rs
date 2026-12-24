@@ -11,6 +11,7 @@ use pgarbor_catalog::partition::{keeps_byte_order, key_items, key_orders};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
+use pgarbor_types::TypeId;
 
 use crate::context::PlannerState;
 use crate::inherit::{self, Member, Translation};
@@ -18,7 +19,8 @@ use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::partition_agg::PartNode;
 use crate::partprune::{PartitionBounds, Side};
 use crate::paths::Goal;
-use crate::plan::{JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::placeholder::Computed;
+use crate::plan::{OutCol, JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
 
 /// The access methods (btree, hash) whose operators say two keys are equal, with the strategy that does.
 const EQUALITIES: [(u32, i16); 2] = [(403, 3), (405, 1)];
@@ -280,11 +282,19 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
     for rt in &mut lp.rels {
         if let Some((_, m)) = parts.iter().find(|(t, _)| t.scan.rt_index == *rt) {
             *rt = m.rt;
+        } else if let Some((_, columns)) = to.iter().find(|(from, _)| from == rt) {
+            *rt = columns.entry();
         }
     }
     lp.rels.sort_unstable();
     Ok(match &mut lp.node {
         LogicalNode::Join(j) => {
+            for column in j.above.iter_mut().flatten() {
+                let moved = translate(&BoundExpr::column(0, column.0, column.1, TypeId::of(0)), to)?;
+                if let Some(BoundExpr { kind: ExprKind::Column(c), .. }) = moved {
+                    *column = (c.rt_index, c.attnum);
+                }
+            }
             translate_all(&mut j.quals, to)? && restate(st, &mut j.left, parts, to)? && restate(st, &mut j.right, parts, to)?
         }
         LogicalNode::Filter(f) => translate_all(&mut f.quals, to)? && restate(st, &mut f.input, parts, to)?,
@@ -299,15 +309,37 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
     })
 }
 
+/// A range entry of its own for each of the values `named` in one part of the join.
+fn named_in_part(st: &mut PlannerState, level: u32, named: &[(u32, Rc<Computed>)]) -> Result<Vec<(u32, u32, Translation)>> {
+    let Some(names) = st.range_names.get_mut(level as usize) else { return Err(PgError::internal("a query level without names")) };
+    let mut out = Vec::with_capacity(named.len());
+    for (rt, computed) in named {
+        let name = (*rt as usize).checked_sub(1).and_then(|i| names.get(i)).cloned().unwrap_or_default();
+        names.push(name);
+        let last = computed.exprs.iter().map(|(attnum, _)| *attnum).max().unwrap_or(0);
+        let own = names.len() as u32;
+        out.push((*rt, own, Translation::renamed(*rt, own, last)));
+    }
+    Ok(out)
+}
+
 /// The plan of `lp` partition by partition, if that can be done.
 pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Result<Option<PlanNode>> {
     if !st.ctx.options.enable_partitionwise_join || !matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
         return Ok(None);
     }
     pgarbor_common::stack::check()?;
-    // The values of merged sub-queries are not told apart by partition.
-    if lp.rels.iter().any(|rt| st.computed.contains_key(&(lp.level, *rt))) {
+    // The values of merged sub-queries that these rows have. A whole row is not told apart by partition.
+    let named: Vec<(u32, Rc<Computed>)> = lp.rels.iter().filter_map(|rt| Some((*rt, st.computed.get(&(lp.level, *rt))?.clone()))).collect();
+    if named.iter().any(|(_, c)| c.exprs.iter().any(|(attnum, _)| *attnum <= 0)) {
         return Ok(None);
+    }
+    let (mut vars, mut out) = (lp.vars.clone(), lp.out.clone());
+    for (rt, c) in &named {
+        for (attnum, e) in &c.exprs {
+            vars.push(BoundExpr::column(0, *rt, *attnum, e.ty).collated(e.collation));
+            out.push(OutCol { name: "?column?".into(), ty: e.ty });
+        }
     }
     let mut scans = Vec::new();
     if !tables(lp, lp.level, false, &mut scans) || scans.len() < 2 {
@@ -381,8 +413,23 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
     // partition no longer share a child and no grouping by its key is done part by part.
     let mut flattened = false;
     for parts in joins {
-        let to: Vec<(u32, &Translation)> = parts.iter().map(|(t, m)| (t.scan.rt_index, &m.columns)).collect();
+        let mut to: Vec<(u32, &Translation)> = parts.iter().map(|(t, m)| (t.scan.rt_index, &m.columns)).collect();
+        let own = named_in_part(st, lp.level, &named)?;
+        to.extend(own.iter().map(|(rt, _, columns)| (*rt, columns)));
+        for ((_, computed), (_, rt, _)) in named.iter().zip(&own) {
+            let mut exprs = computed.exprs.clone();
+            for (_, e) in &mut exprs {
+                match translate(e, &to)? {
+                    Some(new) => *e = new,
+                    None => return Ok(None),
+                }
+            }
+            let member = |m: &u32| parts.iter().find(|(t, _)| t.scan.rt_index == *m).map_or(*m, |(_, of)| of.rt);
+            let members = computed.members.iter().map(member).collect();
+            st.computed.insert((lp.level, *rt), Rc::new(Computed { exprs, members }));
+        }
         let mut one = lp.clone();
+        one.vars.clone_from(&vars);
         if !restate(st, &mut one, &parts, &to)? {
             return Ok(None);
         }
@@ -398,7 +445,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         if let NodeKind::Append(inner) = &mut node.kind {
             if inner.prune.is_none() && !inner.rels.is_empty() && inner.rels.iter().all(|rt| one.rels.contains(rt)) {
                 for mut part in inner.children.drain(..) {
-                    part.vars.clone_from(&lp.vars);
+                    part.vars.clone_from(&vars);
                     children.push(part);
                 }
                 flattened = true;
@@ -407,8 +454,8 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         }
         // A join has its columns in the order it pleases; the parts of an Append have the same order.
         let est = node.est;
-        let mut part = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, one.vars))), lp.out.clone());
-        part.vars.clone_from(&lp.vars);
+        let mut part = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, one.vars))), out.clone());
+        part.vars.clone_from(&vars);
         part.est = est;
         children.push(part);
     }
@@ -424,5 +471,5 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
-    Ok(Some(inherit::append(st, children, rels, lp.vars.clone(), lp.out.clone())?))
+    Ok(Some(inherit::append(st, children, rels, vars, out)?))
 }

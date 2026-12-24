@@ -88,6 +88,15 @@ pub(crate) struct Translation {
 }
 
 impl Translation {
+    /// The first `columns` columns of the entry `from` as those of the entry `to`.
+    pub(crate) fn renamed(from: u32, to: u32, columns: i16) -> Translation {
+        Translation { from, to, map: (1..=columns).map(Some).collect() }
+    }
+
+    pub(crate) fn entry(&self) -> u32 {
+        self.to
+    }
+
     pub(crate) fn apply(&self, e: BoundExpr) -> Result<BoundExpr> {
         e.transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
             let ExprKind::Column(c) = &x.kind else { return Ok(x) };

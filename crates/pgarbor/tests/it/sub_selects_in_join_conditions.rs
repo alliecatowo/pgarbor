@@ -69,3 +69,29 @@ fn conditions_inside_them_are_joined_below() {
         ),
     ]);
 }
+
+#[test]
+fn grouped_and_combined_sub_queries_are_joined_as_they_are() {
+    check(&[
+        (
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT max(b) FROM u GROUP BY a)",
+            "Hash Join   Hash Cond: (t.a = \"ANY_subquery\".max)   ->  Seq Scan on t   ->  Hash         ->  HashAggregate               Group Key: \"ANY_subquery\".max               ->  Subquery Scan on \"ANY_subquery\"                     ->  HashAggregate                           Group Key: u.a                           ->  Seq Scan on u",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT max(b) FROM u GROUP BY a) ORDER BY 1) r",
+            "",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT b FROM u WHERE u.a > t.b UNION ALL SELECT a FROM v WHERE v.a > t.b) ORDER BY 1) r",
+            "(1) (4)",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE (a, b) IN (SELECT a, count(*) FROM u GROUP BY a) ORDER BY 1) r",
+            "(1)",
+        ),
+        (
+            "SELECT r::text FROM (SELECT t.a, u.b FROM t LEFT JOIN u ON t.a = u.a AND u.b IN (SELECT count(*) FROM v WHERE v.a > t.a) ORDER BY 1, 2) r",
+            "(1,) (2,) (3,1) (4,)",
+        ),
+    ]);
+}
