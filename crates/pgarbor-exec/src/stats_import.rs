@@ -361,20 +361,32 @@ fn number_array(ex: &mut Executor, args: &Args, name: &str, ok: &mut bool) -> Op
 }
 
 /// The text of an array of `element` values, as `array_in` reads it; `None` (with a WARNING) if unusable.
-fn values_array(ex: &mut Executor, args: &Args, name: &str, element: TypeId, ok: &mut bool) -> Option<Vec<Datum>> {
-    let Datum::Text(text) = args.name(name) else { return None };
-    let problem = match pgarbor_types::array::io::input_of(&ex.cx.se.io_ctx(), element, text) {
+/// The domain constraints of the elements run here, so this calls user code.
+fn values_array(ex: &mut Executor, args: &Args, name: &str, element: TypeId, ok: &mut bool) -> Result<Option<Vec<Datum>>> {
+    let Datum::Text(text) = args.name(name) else { return Ok(None) };
+    let mut input = pgarbor_types::array::io::input_of(&ex.cx.se.io_ctx(), element, text);
+    if let Ok(Datum::Array(a)) = &input {
+        // A violated constraint is a soft error like any other bad value; an error that the
+        // constraint's expression raises is not.
+        let violation = a.items.iter().find_map(|item| crate::eval_cast::check_domain_input(ex, element, item).err());
+        match violation {
+            Some(crate::eval_cast::DomainCheckError::Soft(e)) => input = Err(e),
+            Some(crate::eval_cast::DomainCheckError::Hard(e)) => return Err(e),
+            None => {}
+        }
+    }
+    let problem = match input {
         Ok(Datum::Array(a)) if a.dims.len() != 1 => invalid(format!("\"{name}\" must be a one-dimensional array")),
         Ok(Datum::Array(a)) if a.items.iter().any(Datum::is_null) => {
             invalid(format!("\"{name}\" array must not contain null values"))
         }
-        Ok(Datum::Array(a)) => return Some(a.items),
+        Ok(Datum::Array(a)) => return Ok(Some(a.items)),
         Ok(_) => PgError::internal("array input did not return an array"),
         Err(e) => e,
     };
     warn(ex, problem);
     *ok = false;
-    None
+    Ok(None)
 }
 
 /// Both or neither of two arguments must be given.
@@ -474,7 +486,7 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     };
     let mut slots = Vec::new();
     if let (true, Some(freqs)) = (do_mcv, mcv_freqs) {
-        if let Some(values) = values_array(ex, args, "most_common_vals", att.ty, &mut ok) {
+        if let Some(values) = values_array(ex, args, "most_common_vals", att.ty, &mut ok)? {
             if values.len() == freqs.len() {
                 slots.push(slot(stats::KIND_MCV, eq, collation, freqs, att.ty.oid, values));
             } else {
@@ -484,7 +496,7 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
         }
     }
     if do_histogram {
-        if let Some(values) = values_array(ex, args, "histogram_bounds", att.ty, &mut ok) {
+        if let Some(values) = values_array(ex, args, "histogram_bounds", att.ty, &mut ok)? {
             slots.push(slot(stats::KIND_HISTOGRAM, lt.unwrap_or(0), collation, Vec::new(), att.ty.oid, values));
         }
     }
@@ -492,7 +504,7 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
         slots.push(slot(stats::KIND_CORRELATION, lt.unwrap_or(0), collation, vec![c], 0, Vec::new()));
     }
     if let (true, Some(freqs), Some((ty, elem_eq))) = (do_elems, elem_freqs, element) {
-        if let Some(values) = values_array(ex, args, "most_common_elems", TypeId::new(ty, att.ty.typmod), &mut ok) {
+        if let Some(values) = values_array(ex, args, "most_common_elems", TypeId::new(ty, att.ty.typmod), &mut ok)? {
             slots.push(slot(stats::KIND_MCELEM, elem_eq, collation, freqs, ty, values));
         }
     }
@@ -502,14 +514,23 @@ fn attribute_stats(ex: &mut Executor, args: &Args) -> Result<bool> {
     if do_bounds {
         // A multirange has the bounds of ranges.
         let ty = pgarbor_types::range::range_of_multirange(&env, base).unwrap_or(base);
-        if let Some(values) = values_array(ex, args, "range_bounds_histogram", TypeId::of(ty), &mut ok) {
+        if let Some(values) = values_array(ex, args, "range_bounds_histogram", TypeId::of(ty), &mut ok)? {
             slots.push(slot(stats::KIND_BOUNDS_HISTOGRAM, 0, 0, Vec::new(), ty, values));
         }
     }
     if let (true, Some(empty)) = (do_lengths, args.float4("range_empty_frac")) {
-        if let Some(values) = values_array(ex, args, "range_length_histogram", TypeId::of(oids::FLOAT8), &mut ok) {
+        if let Some(values) = values_array(ex, args, "range_length_histogram", TypeId::of(oids::FLOAT8), &mut ok)? {
             slots.push(slot(stats::KIND_RANGE_LENGTH_HISTOGRAM, FLOAT8_LT, 0, vec![empty], oids::FLOAT8, values));
         }
+    }
+
+    // User code ran since the column was looked up, and may have dropped it (PG
+    // `attribute_statistics_update`).
+    if attribute(ex, &target, None, Some(att.attnum)).is_err() {
+        return Err(PgError::new(
+            SqlState::UNDEFINED_COLUMN,
+            format!("could not restore statistics for column \"{}\": it was dropped during the import", att.name),
+        ));
     }
 
     let (null_frac, width, distinct) = (args.float4("null_frac"), args.int4("avg_width"), args.float4("n_distinct"));

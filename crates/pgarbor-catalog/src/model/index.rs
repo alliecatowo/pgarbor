@@ -193,6 +193,11 @@ pub struct Index {
     /// `catalog-citext-key-fold`). False in indexes of older builds, which folded as `C.UTF-8` does.
     #[serde(default)]
     pub citext_by_ctype: bool,
+    /// For a copy made by REINDEX CONCURRENTLY, and for the index such a copy has replaced: the index
+    /// whose deferred constraint rechecks this one follows (amendment `catalog-index-checked-with`). 0 in
+    /// any other index, and in all indexes of older builds.
+    #[serde(default, skip_serializing_if = "super::relation::no_tablespace")]
+    pub checked_with: Oid,
     /// Text keys are encoded as the operator class compares them: `bpchar_ops` ignores trailing spaces
     /// also over a text column (amendment `catalog-opclass-key-encoding`). False in indexes of older
     /// builds, which encoded by the type of the column.

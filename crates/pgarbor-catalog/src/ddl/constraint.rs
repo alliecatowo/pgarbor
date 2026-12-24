@@ -2255,7 +2255,7 @@ mod tests {
             opclass_options: Vec::new(),
             entry_collation: 0,
         };
-        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { filenode: 0,
+        let mk = |oid: Oid, cols: &[i16], primary: bool, unique: bool| Index { checked_with: 0, filenode: 0,
             tablespace: 0,
             oid,
             name: format!("i{oid}"),

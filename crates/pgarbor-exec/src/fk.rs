@@ -40,6 +40,7 @@
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
+use crate::fk_probe::{self, Probe};
 use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
@@ -47,7 +48,7 @@ use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, Rel
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
-use pgarbor_types::cast::CastContext;
+use pgarbor_types::cast::{find_cast, CastContext};
 use pgarbor_types::compare::{not_distinct, sql_eq};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
@@ -318,8 +319,8 @@ fn fire_action_on(
         FkAction::Restrict => {
             let fk_types = col_types(fk_td, &fk.cols)?;
             let ref_types = referenced_types(ex, fk)?;
-            let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-            if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
+            let Some(probe) = referencing_probe(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+            if find_referencing(ex, fk_td, fk, &probe, 1, LockMode::RowShare)?.is_empty() {
                 Ok(())
             } else {
                 Err(parent_reference_error(ex, fk, old_key, &ref_types, action)?)
@@ -564,11 +565,37 @@ fn key_matches(env: &dyn TypeEnv, td: &TableDesc, row: &[Datum], attnums: &[i16]
     for ((a, t), k) in attnums.iter().zip(types.iter()).zip(key.iter()) {
         let v = col_val(row, *a)?;
         let collation = td.cols.iter().find(|c| c.attnum == *a).map_or(0, |c| c.collation);
-        if with_collation(env, collation, |env| sql_eq(env, *t, &v, k))? != Some(true) {
+        if !eq_under(env, collation, *t, &v, k)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn eq_under(env: &dyn TypeEnv, collation: u32, ty: TypeId, a: &Datum, b: &Datum) -> Result<bool> {
+    Ok(with_collation(env, collation, |env| sql_eq(env, ty, a, b))? == Some(true))
+}
+
+/// Whether this referencing row still refers to the probed key.
+fn row_references(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], probe: &Probe) -> Result<bool> {
+    let fk_types = col_types(fk_td, &fk.cols)?;
+    let Some(cast_to) = &probe.cast_to else {
+        return key_matches(&ex.cx.se.env, fk_td, row, &fk.cols, &fk_types, &probe.key);
+    };
+    let mut values = Vec::with_capacity(fk.cols.len());
+    for a in &fk.cols {
+        let collation = fk_td.cols.iter().find(|c| c.attnum == *a).map_or(0, |c| c.collation);
+        values.push((col_val(row, *a)?, collation));
+    }
+    fk_probe::cast_column_matches(ex, &values, &fk_types, cast_to, &probe.key)
+}
+
+/// The probe for the rows that refer to `old_key`, or None when none can.
+fn referencing_probe(ex: &mut Executor, fk: &FkDesc, old_key: &[Datum], ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<Option<Probe>> {
+    if fk_probe::needs_column_cast(&ex.cx.se.env, ref_types, fk_types) {
+        return Ok(Some(Probe { key: old_key.to_vec(), cast_to: Some(ref_types.to_vec()) }));
+    }
+    Ok(referencing_key(ex, fk, old_key, ref_types, fk_types)?.map(|key| Probe { key, cast_to: None }))
 }
 
 /// Does a referencing row with this key take part in the constraint (module docs, MATCH rules)?
@@ -600,11 +627,15 @@ fn referencing_key(
     ref_types: &[TypeId],
     fk_types: &[TypeId],
 ) -> Result<Option<Vec<Datum>>> {
-    // The query over the referencing table runs as the owner of the table that declares the key, so does
-    // a cast it calls (18.7 CVE-2026-116303). The owner of a partition of that table has no say.
-    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
-    let declared = declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    let declared = declaring_table(ex, fk)?;
     as_owner(ex, declared, |ex| referencing_key_as_owner(ex, old_key, ref_types, fk_types))
+}
+
+/// The table that declares the foreign key. The query over the referencing table runs as its owner, so
+/// does a cast it calls (18.7 CVE-2026-116303). The owner of a partition of that table has no say.
+fn declaring_table(ex: &Executor, fk: &FkDesc) -> Result<Oid> {
+    let declared = ex.cx.se.env.snapshot().constraint(fk.oid).map(|c| c.table);
+    declared.ok_or_else(|| PgError::internal("foreign key constraint is missing"))
 }
 
 fn referencing_key_as_owner(ex: &mut Executor, old_key: &[Datum], ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<Option<Vec<Datum>>> {
@@ -752,6 +783,13 @@ fn check_child_key(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, key: &[Dat
     let ref_types = col_types(&ref_td, &fk.ref_cols)?;
     // The query over the referenced table runs as its owner, so does a cast it calls (18.7 CVE-2026-116303).
     let probe_ref = match as_owner(ex, fk.ref_table, |ex| cast_all(ex, key, &fk_types, &ref_types)) {
+        // PG compares across the integer types: a value the referenced type cannot hold equals no key.
+        Err(e)
+            if e.sqlstate == SqlState::NUMERIC_VALUE_OUT_OF_RANGE
+                && !fk_probe::needs_column_cast(&ex.cx.se.env, &ref_types, &fk_types) =>
+        {
+            return Err(missing_parent_error(ex, fk_td, fk, key)?)
+        }
         Ok(probe) => probe,
         Err(e) => return Err(e.with_context_line(check_query_sql(ex, &ref_td, fk, &ref_types, &fk_types)?)),
     };
@@ -884,16 +922,19 @@ fn find_referenced(ex: &mut Executor, fk: &FkDesc, ref_td: &TableDesc, ref_types
     })
 }
 
+/// An operand that is not of the operator's type is cast to it (PG `ri_GenerateQual`).
+fn operand_cast(ex: &Executor, have: TypeId, want: Option<Oid>) -> Result<String> {
+    let snapshot = ex.cx.se.env.snapshot();
+    let Some(name) = want.filter(|t| *t != have.oid).and_then(|t| snapshot.type_name(t)) else { return Ok(String::new()) };
+    Ok(format!("::pg_catalog.{}", pgarbor_types::text::format::quote_identifier(&name)?))
+}
+
 /// The CONTEXT of an error of the query PG `RI_FKey_check` looks for the referenced row with.
 fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[TypeId], fk_types: &[TypeId]) -> Result<String> {
     let q = |s: &str| format!("\"{}\"", s.replace('"', "\"\""));
     let snapshot = ex.cx.se.env.snapshot();
     let operators = snapshot.constraint(fk.oid).and_then(|c| c.fk.as_ref()).map(|f| &f.pf_eq_ops);
-    // An operand that is not of the operator's type is cast to it (`ri_GenerateQual`).
-    let cast = |have: TypeId, want: Option<Oid>| -> Result<String> {
-        let Some(name) = want.filter(|t| *t != have.oid).and_then(|t| snapshot.type_name(t)) else { return Ok(String::new()) };
-        Ok(format!("::pg_catalog.{}", pgarbor_types::text::format::quote_identifier(&name)?))
-    };
+    let cast = |have: TypeId, want: Option<Oid>| operand_cast(ex, have, want);
     let mut quals = Vec::new();
     for (i, attnum) in fk.ref_cols.iter().enumerate() {
         let column = ref_td.cols.iter().find(|c| c.attnum == *attnum);
@@ -1044,8 +1085,8 @@ fn check_parent_gone(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, old_key:
     }
     ex.txn().next_command()?;
     let fk_types = col_types(fk_td, &fk.cols)?;
-    let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
-    if find_referencing(ex, fk_td, fk, &fk_key, 1, LockMode::RowShare)?.is_empty() {
+    let Some(probe) = referencing_probe(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    if find_referencing(ex, fk_td, fk, &probe, 1, LockMode::RowShare)?.is_empty() {
         return Ok(());
     }
     Err(still_referenced_error(ex, fk, old_key, &ref_types)?)
@@ -1102,19 +1143,21 @@ fn find_referencing(
     ex: &mut Executor,
     fk_td: &TableDesc,
     fk: &FkDesc,
-    fk_key: &[Datum],
+    probe: &Probe,
     limit: usize,
     mode: LockMode,
 ) -> Result<Vec<u64>> {
     lock_checked_table(ex, fk_td.oid, mode)?;
-    with_latest_read(ex, |ex| scan_referencing(ex, fk_td, fk, fk_key, limit))
+    // The scan runs as the owner of the declaring table too, so a cast the probe calls does (see `referencing_key`).
+    let declared = declaring_table(ex, fk)?;
+    as_owner(ex, declared, |ex| with_latest_read(ex, |ex| scan_referencing(ex, fk_td, fk, probe, limit)))
 }
 
-fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &[Datum], limit: usize) -> Result<Vec<u64>> {
-    let fk_types = col_types(fk_td, &fk.cols)?;
+fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, probe: &Probe, limit: usize) -> Result<Vec<u64>> {
     let mut found: Vec<u64> = Vec::new();
-    if let Some(idx) = fk_td.indexes.iter().find(|i| index_leads_with(i, &fk.cols)) {
-        let rowids = referencing_rowids(ex, idx, fk.cols.len(), fk_key)?;
+    // A cast on the column keeps its index from being used.
+    if let Some(idx) = fk_td.indexes.iter().find(|i| probe.cast_to.is_none() && index_leads_with(i, &fk.cols)) {
+        let rowids = referencing_rowids(ex, idx, fk.cols.len(), &probe.key)?;
         let counter = crate::stat_counts::reads(ex, idx.oid);
         crate::stat_counts::add(&counter, |c| &c.scans);
         for rowid in rowids {
@@ -1124,7 +1167,7 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
             crate::stat_counts::add(&counter, |c| &c.returned);
             if let Some(row) = rowstore::get_row(ex, fk_td, rowid)? {
                 crate::stat_counts::add(&counter, |c| &c.fetched);
-                if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
+                if row_references(ex, fk_td, fk, &row, probe)? {
                     found.push(rowid);
                 }
             }
@@ -1138,7 +1181,7 @@ fn scan_referencing(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, fk_key: &
                 break;
             };
             crate::stat_counts::add(&counter, |c| &c.returned);
-            if key_matches(&ex.cx.se.env, fk_td, &row, &fk.cols, &fk_types, fk_key)? {
+            if row_references(ex, fk_td, fk, &row, probe)? {
                 found.push(rowid);
             }
         }
@@ -1153,15 +1196,16 @@ fn lock_matching(
     fk: &FkDesc,
     rowid: u64,
     mode: LockMode,
-    fk_key: &[Datum],
+    probe: &Probe,
 ) -> Result<Option<Vec<Datum>>> {
-    let fk_types = col_types(fk_td, &fk.cols)?;
     let img = match rowstore::lock_row(ex, fk_td, rowid, mode, WaitPolicy::Block)? {
         RowLock::Gone => return rowstore::check_not_moved(ex, fk_td.oid, rowid).map(|()| None),
         RowLock::NotAvailable => return Err(row_lock_not_available(&fk_td.name)),
+        // The scan has matched this version: a cast function is not run for it again.
+        RowLock::Current(img) if probe.cast_to.is_some() => return Ok(Some(img)),
         RowLock::Current(img) | RowLock::Changed(img) => img,
     };
-    if key_matches(&ex.cx.se.env, fk_td, &img, &fk.cols, &fk_types, fk_key)? {
+    if row_references(ex, fk_td, fk, &img, probe)? {
         Ok(Some(img))
     } else {
         Ok(None)
@@ -1233,9 +1277,17 @@ fn change_referencing_rows(
 ) -> Result<()> {
     let fk_types = col_types(fk_td, &fk.cols)?;
     let ref_types = referenced_types(ex, fk)?;
-    let Some(fk_key) = referencing_key(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
+    let Some(probe) = referencing_probe(ex, fk, old_key, &ref_types, &fk_types)? else { return Ok(()) };
     let new_fk_vals: Option<Vec<Datum>> = match new_key {
-        Some(nk) => Some(cast_all(ex, nk, &ref_types, &fk_types)?),
+        Some(nk) => {
+            // ON UPDATE CASCADE assigns the new key: PG's UPDATE is refused when it is planned.
+            if action == FkAction::Cascade {
+                if let Some(err) = unassignable_key(ex, declared, fk_td, fk, &ref_types, &fk_types)? {
+                    return Err(err);
+                }
+            }
+            Some(cast_all(ex, nk, &ref_types, &fk_types)?)
+        }
         None => None,
     };
     let set_cols: Vec<i16> = if new_key.is_none() && !fk.delete_set_columns.is_empty() {
@@ -1250,19 +1302,49 @@ fn change_referencing_rows(
         _ => RowChange::Update,
     };
     if let Err(e) = check_replica_identity(ex.cx.se.env.snapshot(), fk_td.oid, change) {
-        return Err(e.with_context_line(referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
+        return Err(e.with_context_line(referencing_action_sql(ex, declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
     }
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
-    for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
+    for rowid in find_referencing(ex, fk_td, fk, &probe, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();
-        if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &fk_key, new_vals, &set_cols) {
+        if let Err(e) = change_referencing_row(ex, declared, fk_td, fk, action, rowid, mode, &probe, new_vals, &set_cols) {
             // PG runs these actions as SPI statements, so an error of the referencing row's constraints
             // or triggers is reported with the statement as its CONTEXT (`ri_triggers.c`).
-            let sql = referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_vals.is_some())?;
+            let sql = referencing_action_sql(ex, declared, fk_td, fk, action, &set_cols, new_vals.is_some())?;
             return Err(e.with_context_line(sql));
         }
     }
     Ok(())
+}
+
+/// PG's error for an action statement that assigns a key to a column with no cast from its type.
+fn unassignable_key(
+    ex: &Executor,
+    declared: &TableDesc,
+    fk_td: &TableDesc,
+    fk: &FkDesc,
+    ref_types: &[TypeId],
+    fk_types: &[TypeId],
+) -> Result<Option<PgError>> {
+    let env = &ex.cx.se.env;
+    for ((a, from), to) in fk.cols.iter().zip(ref_types).zip(fk_types) {
+        if find_cast(env, from.oid, to.oid, CastContext::Assignment)?.is_some() {
+            continue;
+        }
+        let name = &fk_td.cols.iter().find(|c| c.attnum == *a).ok_or_else(|| missing_col(fk_td, *a))?.name;
+        let type_name = |ty: &TypeId| pgarbor_types::names::format_type(env, ty.oid, -1);
+        let sql = referencing_action_sql(ex, declared, fk_td, fk, FkAction::Cascade, &fk.cols, true)?;
+        let query = sql.strip_prefix("SQL statement \"").and_then(|q| q.strip_suffix('"')).unwrap_or(&sql);
+        let mut err = PgError::new(
+            SqlState::DATATYPE_MISMATCH,
+            format!("column \"{name}\" is of type {} but expression is of type {}", type_name(to)?, type_name(from)?),
+        )
+        .with_hint("You will need to rewrite or cast the expression.");
+        err.internal_query = Some(query.to_string());
+        err.internal_position = query.find('$').and_then(|at| u32::try_from(query[..at].chars().count() + 1).ok());
+        return Ok(Some(err));
+    }
+    Ok(None)
 }
 
 /// Apply the action to one referencing row, unless it stopped referencing the old key.
@@ -1275,14 +1357,14 @@ fn change_referencing_row(
     action: FkAction,
     rowid: u64,
     mode: LockMode,
-    fk_key: &[Datum],
+    probe: &Probe,
     new_fk_vals: Option<&[Datum]>,
     set_cols: &[i16],
 ) -> Result<()> {
     // Only the table's own BEFORE triggers, fired for an earlier row, can have written this one.
     // PostgreSQL notices while fetching the row for them and says "updated" for a DELETE as well.
     rowstore::check_not_self_modified(ex, fk_td.oid, rowid, "updated")?;
-    let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, fk_key)? else { return Ok(()) };
+    let Some(img) = lock_matching(ex, fk_td, fk, rowid, mode, probe)? else { return Ok(()) };
     let mut row = img.clone();
     let changed = match (action, new_fk_vals) {
         (FkAction::Cascade, None) => {
@@ -1325,6 +1407,7 @@ fn change_referencing_row(
 /// SET DEFAULT / ON UPDATE CASCADE (`$1..$n` bind the new key for the update form), and the
 /// quoting always double-quotes names as `ri_triggers.c` does.
 fn referencing_action_sql(
+    ex: &Executor,
     declared: &TableDesc,
     fk_td: &TableDesc,
     fk: &FkDesc,
@@ -1360,8 +1443,16 @@ fn referencing_action_sql(
         }
         _ => {}
     }
+    let snapshot = ex.cx.se.env.snapshot();
+    let operators = snapshot.constraint(fk.oid).and_then(|c| c.fk.as_ref()).map(|f| &f.pf_eq_ops);
     for (i, a) in fk.cols.iter().enumerate() {
-        wheres.push(format!("${} OPERATOR(pg_catalog.=) {}", where_base + i + 1, col_name(*a)?));
+        let operator = operators.and_then(|ops| ops.get(i)).and_then(|op| ex.cx.se.env.operator_info(*op));
+        let have = fk_td.cols.iter().find(|c| c.attnum == *a).map(|c| c.ty);
+        let cast = match have {
+            Some(have) => operand_cast(ex, have, operator.map(|op| op.right))?,
+            None => String::new(),
+        };
+        wheres.push(format!("${} OPERATOR(pg_catalog.=) {}{cast}", where_base + i + 1, col_name(*a)?));
     }
     let table = format!("{}.{}", q(&fk.fk_schema), q(&fk.fk_table_name));
     // `ri_triggers.c` leaves out ONLY for a partitioned referencing table.

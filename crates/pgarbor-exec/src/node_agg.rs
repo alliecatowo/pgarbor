@@ -276,6 +276,11 @@ impl AggInstance {
     fn transition(&mut self, ex: &mut Executor, c: &AggCallRt, args: &[Datum]) -> Result<()> {
         match &mut self.state {
             GroupState::Builtin(state) => {
+                let args = match crate::json_casts::builder(&c.call.name) {
+                    Some(layout) => crate::json_casts::convert_args(ex.cx, layout, args, &c.call.arg_types)?,
+                    None => std::borrow::Cow::Borrowed(args),
+                };
+                let args = &*args;
                 with_collated_ctx(&*ex.cx, c.collation, &c.call.arg_types, c.call.result_type, |fc| state.transition(args, fc))
             }
             GroupState::Deferred => Err(PgError::internal("aggregate with direct arguments has no sort keys")),

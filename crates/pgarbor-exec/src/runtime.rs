@@ -350,6 +350,8 @@ pub struct Runtime {
     pub(crate) checked_tables: Vec<(Oid, LockMode)>,
     /// The partitions the statement has routed rows to or through, which it has locked.
     pub(crate) routed: std::collections::HashSet<Oid>,
+    /// The leaf partitions an upsert has checked for their replica identity.
+    pub(crate) upsert_leaves: std::collections::HashSet<Oid>,
     /// Command id and row versions of the statement ([`crate::rowver`]).
     pub(crate) versions: crate::rowver::StatementVersions,
 }
