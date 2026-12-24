@@ -12,7 +12,8 @@ fn outcome(setup: &str, insert: &str) -> Option<String> {
     let db = Arc::new(Database::in_memory().expect("database"));
     let mut a = db.session("main", SessionOptions::default()).expect("session a");
     a.simple_query(setup).expect("setup");
-    a.simple_query("CREATE TABLE ioc_b(key int PRIMARY KEY, val int); BEGIN ISOLATION LEVEL SERIALIZABLE").expect("begin");
+    a.simple_query("CREATE TABLE ioc_b(key int PRIMARY KEY, val int)").expect("ioc_b");
+    a.simple_query("BEGIN ISOLATION LEVEL SERIALIZABLE").expect("begin");
     a.simple_query(insert).expect("insert");
     let (read, has_read) = channel();
     let (done, result) = channel();
@@ -43,4 +44,37 @@ fn the_conflicting_row_is_read() {
             assert_eq!(outcome(setup, &insert).as_deref(), Some("40001"), "{insert}");
         }
     }
+}
+
+/// PostgreSQL 18.7: removing temporary objects at session exit never waits for a safe snapshot, whatever the
+/// session made the default of its transactions. 18.6 waits for the serializable transaction to end.
+#[test]
+fn session_exit_drops_temporary_tables_without_waiting() {
+    let db = Arc::new(Database::in_memory().expect("database"));
+    let mut holder = db.session("main", SessionOptions::default()).expect("holder");
+    let (ready, is_ready) = channel();
+    let (go, gone) = channel::<()>();
+    let (done, ended) = channel();
+    let other = Arc::clone(&db);
+    std::thread::spawn(move || {
+        let mut s = other.session("main", SessionOptions::default()).expect("session");
+        s.simple_query(
+            "CREATE TEMP TABLE pg187_exit(a int); SET default_transaction_isolation = 'serializable'; \
+             SET default_transaction_read_only = on; SET default_transaction_deferrable = on",
+        )
+        .expect("setup");
+        ready.send(()).expect("send");
+        gone.recv().expect("go");
+        drop(s);
+        done.send(()).expect("send");
+    });
+    is_ready.recv_timeout(Duration::from_secs(30)).expect("ready");
+    holder.simple_query("BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM pg_class").expect("hold");
+    go.send(()).expect("send");
+    ended.recv_timeout(Duration::from_secs(30)).expect("the session ended while the holder was open");
+    holder.simple_query("COMMIT").expect("commit");
+    // The name is gone from the catalog, not only invisible.
+    holder
+        .simple_query("DO $$ BEGIN ASSERT NOT EXISTS (SELECT FROM pg_class WHERE relname = 'pg187_exit'); END $$")
+        .expect("dropped");
 }
