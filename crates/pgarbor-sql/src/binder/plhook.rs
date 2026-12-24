@@ -69,6 +69,10 @@ pub trait PlVarHook {
     fn transition_table(&self, _name: &str) -> Option<TransitionTable> {
         None
     }
+    /// A transition table that [`Self::transition_table`] has handed out.
+    fn used_transition_table(&self) -> Option<String> {
+        None
+    }
     /// Routine definition validation is parse analysis, not arbiter index planning.
     fn defer_arbiter_inference(&self) -> bool {
         self.storing_definition()

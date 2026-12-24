@@ -86,3 +86,20 @@ fn dump_refreshes_only_the_views_postgresql_can_refresh() {
     assert_eq!(refreshes.len(), 1, "stdout={out}");
     assert_eq!(refreshes[0], "REFRESH MATERIALIZED VIEW public.mp;", "stdout={out}");
 }
+
+#[test]
+fn dump_refreshes_a_view_that_only_has_an_unpopulated_matview_as_its_row_type() {
+    // `mb` names the row type of `ma` but reads no row of it, so PostgreSQL 18.6 refreshes `mb`
+    // while `ma` stays unpopulated. The row type orders the definitions and does not block the refresh.
+    let (_dir, db) = database_with(
+        "CREATE TABLE b (x int);\n\
+         CREATE MATERIALIZED VIEW ma AS SELECT x FROM b;\n\
+         CREATE MATERIALIZED VIEW mb AS SELECT NULL::ma AS value;\n\
+         REFRESH MATERIALIZED VIEW ma WITH NO DATA;\n",
+        "rowtype",
+    );
+    let (exit, out, err) = run(&["pgarbor", "dump", &db]);
+    assert_eq!(exit, Exit::OK, "stdout={out}\nstderr={err}");
+    let refreshes: Vec<&str> = out.lines().filter(|l| l.starts_with("REFRESH MATERIALIZED VIEW")).collect();
+    assert_eq!(refreshes, ["REFRESH MATERIALIZED VIEW public.mb;"], "stdout={out}");
+}

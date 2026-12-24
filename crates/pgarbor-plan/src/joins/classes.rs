@@ -606,6 +606,8 @@ impl Problem {
     fn reconsider_full(&mut self, st: &PlannerState, id: usize, special: &Special) -> Result<bool> {
         let clause = self.clauses[id].clone();
         let (Some(facts), Some((a, b))) = (self.operand_types(st, &clause), clause.operands()) else { return Ok(false) };
+        let ExprKind::Op(o) = &clause.expr.kind else { return Ok(false) };
+        let collation = o.op.collation;
         let own = Relids::one(special.id);
         let mut merged = Vec::new();
         for (class, c) in self.classes.each() {
@@ -619,11 +621,12 @@ impl Problem {
         }
         for (class, at, x, y) in merged {
             let (x, y) = (self.renull(x, None, Relids::EMPTY, own)?, self.renull(y, None, Relids::EMPTY, own)?);
-            if !(same(&x, a) && same(&y, b)) || self.matching_class(&clause, &|_| true).is_none() {
+            if !(same(&x, a) && same(&y, b)) {
                 continue;
             }
             let c = self.classes.get(class);
-            if !c.has_const || c.families != clause.families {
+            // The constant of another equality would not drop the same rows.
+            if !c.has_const || c.collation != collation || c.families != clause.families {
                 continue;
             }
             let left = self.equate_with_constants(st, class, a, facts.left, special.left)?;

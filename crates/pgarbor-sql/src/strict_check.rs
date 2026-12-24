@@ -352,10 +352,16 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
         if let Some(on) = (1..sig.len()).find(|&i| word(i) == "ON") {
             if let Some(open) = (on + 1..sig.len()).find(|&i| matches!(sig[i].token, Token::LParen)) {
                 let mut depth = 0usize;
+                let mut closed = false;
                 for t in &sig[open..] {
+                    let after_parenthesis = std::mem::replace(&mut closed, matches!(t.token, Token::RParen));
                     match t.token {
                         Token::LParen => depth += 1,
                         Token::RParen => { depth = depth.saturating_sub(1); if depth == 0 { break; } }
+                        // A field or element of a parenthesized expression is not an element either.
+                        Token::Period | Token::LBracket if depth == 1 && after_parenthesis => {
+                            return Err(at_token(t, src));
+                        }
                         Token::DoubleColon | Token::StringConcat | Token::Plus | Token::Minus | Token::Mul | Token::Div
                         | Token::Mod | Token::Eq | Token::Neq | Token::Lt | Token::Gt | Token::LtEq | Token::GtEq
                         | Token::CustomBinaryOperator(_) if depth == 1 => {

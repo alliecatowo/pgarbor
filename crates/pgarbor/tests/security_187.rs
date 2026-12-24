@@ -1,0 +1,486 @@
+//! Security fixes of PostgreSQL 18.7. Every expected message is what the 18.7 server says.
+mod support;
+
+use pgarbor::Database;
+use support::{execute, seen, session};
+
+/// Each statement and what it shows.
+fn check(s: &mut pgarbor::Session, cases: &[(&str, &str)]) {
+    for (sql, expected) in cases {
+        assert_eq!(seen(s, sql), *expected, "{sql}");
+    }
+}
+
+/// Release note item 1: a composite type is not altered under a stored expression built on it.
+#[test]
+fn composite_type_is_not_altered_under_a_stored_expression() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE a AS (x int); CREATE TYPE b AS (x int); CREATE TYPE c AS (x int)");
+    execute(&mut s, "CREATE FUNCTION d1(t text DEFAULT (row(1)::a)::text) RETURNS text LANGUAGE sql AS 'select t'");
+    execute(&mut s, "CREATE VIEW v AS SELECT '(1)'::b AS c");
+    execute(&mut s, "CREATE TABLE t7(d text, CHECK ((d::c) IS NOT NULL))");
+    check(
+        &mut s,
+        &[
+            ("ALTER TYPE a ALTER ATTRIBUTE x TYPE text", "0A000 cannot alter type \"a\" because function d1(text) uses it"),
+            ("ALTER TYPE b ALTER ATTRIBUTE x TYPE text", "0A000 cannot alter type \"b\" because rule _RETURN on view v uses it"),
+            (
+                "ALTER TYPE c ALTER ATTRIBUTE x TYPE text",
+                "0A000 cannot alter type \"c\" because constraint t7_d_check on table t7 uses it",
+            ),
+            ("ALTER TYPE b ADD ATTRIBUTE y int", ""),
+        ],
+    );
+    // A view that reads the attribute of a value it builds is told about the type.
+    execute(&mut s, "CREATE TYPE f AS (x int); CREATE VIEW vf AS SELECT (ROW(1)::f).x AS y");
+    check(&mut s, &[("ALTER TYPE f ALTER ATTRIBUTE x TYPE bigint", "0A000 cannot alter type \"f\" because rule _RETURN on view vf uses it")]);
+    // A check of a domain over the type does not use it by being there.
+    execute(&mut s, "CREATE TYPE e AS (x int); CREATE DOMAIN de AS e CHECK (VALUE IS NOT NULL)");
+    execute(&mut s, "CREATE TABLE tt(x int); CREATE DOMAIN dt AS tt CHECK (VALUE IS NOT NULL)");
+    check(&mut s, &[("ALTER TYPE e ALTER ATTRIBUTE x TYPE bigint", ""), ("ALTER TABLE tt ALTER COLUMN x TYPE bigint", "")]);
+}
+
+/// CVE-2026-16237: `ON CONFLICT DO UPDATE` through a view does not touch a row the view hides.
+#[test]
+fn on_conflict_through_a_view_needs_a_visible_row() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE b(id int PRIMARY KEY, pub bool, note text)");
+    execute(&mut s, "INSERT INTO b VALUES (1, true, 'x'), (2, false, 'hidden')");
+    execute(&mut s, "CREATE VIEW v AS SELECT * FROM b WHERE pub");
+    execute(&mut s, "CREATE VIEW outer_v WITH (security_barrier) AS SELECT * FROM v WHERE 1 / (length(note) - 6) < 9");
+    let hidden = "55000 conflicting row is not visible through view \"v\"";
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed' WHERE false", hidden),
+            // The inner view decides first: the outer one would divide by zero on this row.
+            ("INSERT INTO outer_v VALUES (2, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'changed'", hidden),
+            ("INSERT INTO v VALUES (2, true, 'n') ON CONFLICT DO NOTHING", ""),
+            ("INSERT INTO v VALUES (1, true, 'n') ON CONFLICT (id) DO UPDATE SET note = 'y' RETURNING note", "y"),
+            ("SELECT note FROM b ORDER BY id", "y; hidden"),
+        ],
+    );
+}
+
+/// CVE-2026-120154: the policies see the conflicting row before the statement's own WHERE does.
+#[test]
+fn on_conflict_checks_policies_before_the_where_clause() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE u; CREATE TABLE c(id int PRIMARY KEY, owner text, secret text)");
+    execute(&mut s, "INSERT INTO c VALUES (2, 'other', 'hidden'); GRANT ALL ON c TO u");
+    execute(&mut s, "ALTER TABLE c ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY s ON c FOR SELECT USING (owner = current_user)");
+    execute(&mut s, "CREATE POLICY w ON c FOR UPDATE USING (owner = current_user) WITH CHECK (true)");
+    execute(&mut s, "CREATE POLICY i ON c FOR INSERT WITH CHECK (true); SET ROLE u");
+    let refused = "42501 new row violates row-level security policy (USING expression) for table \"c\"";
+    let insert = "INSERT INTO c VALUES (2, 'u', 'n') ON CONFLICT (id) DO UPDATE SET secret = 'x' WHERE";
+    check(
+        &mut s,
+        &[(&format!("{insert} false"), refused), (&format!("{insert} 1 / (length(c.secret) - 6) > 0"), refused)],
+    );
+}
+
+/// CVE-2026-116311: DROP OWNED leaves the policies of a table the caller does not own.
+#[test]
+fn drop_owned_leaves_policies_of_other_owners() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE eve; CREATE TABLE d(id int, owner name); INSERT INTO d VALUES (1, 'eve'), (2, 'bob')");
+    execute(&mut s, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO eve");
+    execute(&mut s, "CREATE POLICY a ON d USING (true)");
+    execute(&mut s, "CREATE POLICY only_own ON d AS RESTRICTIVE TO eve USING (owner = current_user)");
+    execute(&mut s, "SET ROLE eve");
+    let warnings = s.simple_query("DROP OWNED BY eve").expect("drop owned");
+    let notices: Vec<String> = warnings.iter().flat_map(|o| o.notices.iter().map(|n| n.message.clone())).collect();
+    assert!(notices.contains(&"role \"eve\" could not be removed from policy \"only_own\" for table \"d\"".to_string()), "{notices:?}");
+    execute(&mut s, "RESET ROLE; GRANT ALL ON d TO eve; SET ROLE eve");
+    check(&mut s, &[("SELECT count(*) FROM d", "1")]);
+}
+
+/// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
+#[test]
+fn foreign_key_checks_need_execute_on_the_cast_function() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE o; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
+    execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
+    execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
+    execute(&mut s, "SET ROLE o; CREATE TABLE pk(i int PRIMARY KEY); INSERT INTO pk VALUES (1); RESET ROLE");
+    execute(&mut s, "CREATE TABLE fk(v f REFERENCES pk)");
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO fk VALUES ('1')", "42501 permission denied for function f_int"),
+            ("ALTER TABLE pk OWNER TO postgres; ALTER TABLE fk OWNER TO o; GRANT INSERT ON fk TO o", ""),
+            ("SET ROLE o; INSERT INTO fk VALUES ('1'); RESET ROLE; SELECT count(*) FROM fk", "1"),
+        ],
+    );
+}
+
+/// CVE-2026-116316: a security-restricted operation creates no temporary types either.
+#[test]
+fn security_restricted_operations_create_no_temporary_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE keep(i int); CREATE TABLE t(i int); INSERT INTO t VALUES (1)");
+    let cases = [
+        ("create type pg_temp.a as enum ()", "cannot create a type in a temporary schema"),
+        ("create domain pg_temp.b as int", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.c as range (subtype = int)", "cannot create a type in a temporary schema"),
+        ("create type pg_temp.d as (x int)", "cannot create temporary table"),
+    ];
+    for (i, (ddl, message)) in cases.iter().enumerate() {
+        execute(&mut s, &format!("CREATE FUNCTION f{i}(int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE '{ddl}'; RETURN $1; END $$"));
+        let refused = format!("42501 {message} within security-restricted operation");
+        check(&mut s, &[(&format!("CREATE MATERIALIZED VIEW m{i} AS SELECT f{i}(i) FROM t"), &refused)]);
+    }
+}
+
+/// CVE-2026-120148: no extended statistics on anonymous records.
+#[test]
+fn statistics_refuse_transient_types() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE s(a int, b int)");
+    check(
+        &mut s,
+        &[
+            ("CREATE STATISTICS s1 ON (row(a, b)), a FROM s", "42P16 expression has pseudo-type record"),
+            ("CREATE STATISTICS s2 ON (array[row(a, b)]), a FROM s", "42P16 expression has pseudo-type record[]"),
+        ],
+    );
+}
+
+/// CVE-2026-18447: no argument of a SQL function, in or out, is "any".
+#[test]
+fn sql_functions_have_no_pseudo_type_arguments() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    let refused = "42P13 SQL functions cannot have arguments of type \"any\"";
+    check(
+        &mut s,
+        &[
+            ("CREATE FUNCTION a(OUT x \"any\", OUT y int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION b(x int) RETURNS TABLE(y \"any\", z int) LANGUAGE sql AS 'select 1, 1'", refused),
+            ("CREATE FUNCTION c(OUT x record, OUT y int) LANGUAGE sql AS 'select row(1), 1'", ""),
+        ],
+    );
+}
+
+/// CVE-2026-116335: commutators and negators return the type of their partner, and a shell is filled in by
+/// the role that made it.
+#[test]
+fn operator_partners_return_one_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION f1(int, text) RETURNS bool LANGUAGE sql AS 'select true'");
+    execute(&mut s, "CREATE FUNCTION f2(text, int) RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = text, FUNCTION = f1)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR === (LEFTARG = text, RIGHTARG = int, FUNCTION = f2, COMMUTATOR = ===)",
+            "42P13 commutator operator === does not return the same data type as operator ===",
+        )],
+    );
+    // The partner named first is a shell; its type is checked when it is filled in.
+    execute(&mut s, "CREATE OPERATOR <+> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = <->)");
+    check(
+        &mut s,
+        &[(
+            "CREATE OPERATOR <-> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)",
+            "42P13 commutator operator <+> does not return the same data type as operator <->",
+        )],
+    );
+    // An operator that has its partner says so before its type is looked at.
+    execute(&mut s, "CREATE FUNCTION fb(int, int) RETURNS bool LANGUAGE sql AS 'select true'");
+    execute(&mut s, "CREATE FUNCTION fi(int, int) RETURNS int LANGUAGE sql AS 'select 1'");
+    execute(&mut s, "CREATE OPERATOR ==== (LEFTARG = int, RIGHTARG = int, FUNCTION = fb)");
+    execute(&mut s, "CREATE OPERATOR === (LEFTARG = int, RIGHTARG = int, FUNCTION = fb, COMMUTATOR = ====)");
+    execute(&mut s, "CREATE OPERATOR @@@ (LEFTARG = int, RIGHTARG = int, FUNCTION = fi)");
+    check(
+        &mut s,
+        &[(
+            "ALTER OPERATOR @@@(int, int) SET (COMMUTATOR = ===)",
+            "42P13 commutator operator === is already the commutator of operator ====",
+        )],
+    );
+    execute(&mut s, "CREATE ROLE u; GRANT CREATE ON SCHEMA public TO u; SET ROLE u");
+    execute(&mut s, "CREATE OPERATOR <*> (LEFTARG = int, RIGHTARG = text, FUNCTION = f1, COMMUTATOR = </>); RESET ROLE");
+    check(
+        &mut s,
+        &[("CREATE OPERATOR </> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)", "42501 must be owner of operator </>")],
+    );
+}
+
+/// CVE-2026-120143: a cursor over a transition table ends with its trigger function.
+#[test]
+fn cursors_over_transition_tables_end_with_the_trigger() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(i int)");
+    execute(&mut s, "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'kc'; BEGIN OPEN c FOR SELECT * FROM newt; RETURN NULL; END $$");
+    execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS newt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM kc", "34000 cursor \"kc\" does not exist")]);
+}
+
+/// Release note item 37: a string past PostgreSQL's limit is its error, not an allocation of any size.
+#[test]
+fn built_strings_stop_at_the_limit() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    for sql in [
+        "SELECT length(concat_ws(repeat(',', 100000), VARIADIC array_fill('x'::text, array[20000])))",
+        "SELECT length(array_to_string(array_fill('x'::text, array[20000]), repeat(',', 100000)))",
+        "SELECT length(string_agg('x', repeat(',', 100000))) FROM generate_series(1, 20000)",
+        "SELECT length(regexp_replace(repeat('a', 20000), 'a', repeat('b', 100000), 'g'))",
+        "SELECT length(format(repeat('%1$s', 20000), repeat('b', 100000)))",
+    ] {
+        let shown = seen(&mut s, sql);
+        assert!(shown.starts_with("54000 string buffer exceeds maximum allowed length (1073741823 bytes)"), "{sql}: {shown}");
+    }
+}
+
+/// CVE-2026-6467: no extension goes into a temporary schema.
+#[test]
+fn extensions_are_not_installed_in_temporary_schemas() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TEMP TABLE tt(i int)");
+    let shown = seen(&mut s, "DO $$ BEGIN EXECUTE format('CREATE EXTENSION citext SCHEMA %I', (SELECT nspname FROM pg_namespace WHERE oid = pg_my_temp_schema())); END $$");
+    assert!(shown.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{shown}");
+}
+
+/// CVE-2026-116303: the casts of a referenced key run as the owner of the table that declares the foreign
+/// key, not as the owner of one of its partitions.
+#[test]
+fn referential_actions_call_casts_as_the_owner_of_the_declaring_table() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE b; GRANT CREATE ON SCHEMA public TO b");
+    execute(&mut s, "CREATE TABLE seen(f text, who text); GRANT ALL ON seen TO public");
+    execute(&mut s, "SET ROLE b");
+    execute(&mut s, "CREATE TYPE k AS (v int)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION k2t(k) RETURNS int LANGUAGE plpgsql AS \
+         $$ begin insert into seen values ('k2t', current_user); return $1.v; end $$",
+    );
+    execute(
+        &mut s,
+        "CREATE FUNCTION t2k(int) RETURNS k LANGUAGE plpgsql AS \
+         $$ begin insert into seen values ('t2k', current_user); return row($1)::k; end $$",
+    );
+    execute(&mut s, "CREATE CAST (k AS int) WITH FUNCTION k2t(k) AS IMPLICIT");
+    execute(&mut s, "CREATE CAST (int AS k) WITH FUNCTION t2k(int) AS ASSIGNMENT");
+    execute(&mut s, "CREATE TABLE pk(id int PRIMARY KEY); INSERT INTO pk VALUES (1), (2)");
+    execute(&mut s, "CREATE TABLE f(x int, id k REFERENCES pk ON DELETE CASCADE ON UPDATE CASCADE) PARTITION BY LIST (x)");
+    execute(&mut s, "CREATE TABLE f1 PARTITION OF f FOR VALUES IN (1); INSERT INTO f VALUES (1, row(1)::k)");
+    execute(&mut s, "RESET ROLE; ALTER TABLE f1 OWNER TO postgres; DELETE FROM seen");
+    execute(&mut s, "UPDATE pk SET id = 3 WHERE id = 1");
+    execute(&mut s, "DELETE FROM pk WHERE id = 3");
+    check(
+        &mut s,
+        &[("SELECT DISTINCT f, who FROM seen ORDER BY 1, 2", "k2t|b; t2k|b"), ("SELECT count(*) FROM f", "0")],
+    );
+}
+
+/// `tableoid` of a row that a policy or a view checks is that of the partition that holds it.
+#[test]
+fn checks_see_the_tableoid_of_the_partition() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p(k int PRIMARY KEY, secret int) PARTITION BY RANGE (k)");
+    execute(&mut s, "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (0) TO (100); INSERT INTO p VALUES (1, 100)");
+    execute(&mut s, "CREATE VIEW vp AS SELECT * FROM p WHERE tableoid = 'p'::regclass");
+    execute(&mut s, "CREATE VIEW vp2 AS SELECT * FROM p WHERE tableoid = 'p2'::regclass");
+    check(
+        &mut s,
+        &[
+            (
+                "INSERT INTO vp VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 4 RETURNING *",
+                "55000 conflicting row is not visible through view \"vp\"",
+            ),
+            ("INSERT INTO vp2 VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 100 RETURNING *", "1|100"),
+        ],
+    );
+    execute(&mut s, "CREATE ROLE u; GRANT ALL ON p TO u; ALTER TABLE p ENABLE ROW LEVEL SECURITY");
+    execute(&mut s, "CREATE POLICY a ON p USING (tableoid = 'p'::regclass); SET ROLE u");
+    let refused = "42501 new row violates row-level security policy for table \"p\"";
+    check(
+        &mut s,
+        &[
+            ("SELECT * FROM p", ""),
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 1 / (p.secret - 100)", refused),
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 3", refused),
+            ("INSERT INTO p VALUES (2, 1)", refused),
+        ],
+    );
+    execute(&mut s, "RESET ROLE; DROP POLICY a ON p; CREATE POLICY b ON p USING (tableoid = 'p2'::regclass); SET ROLE u");
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO p VALUES (1, 1) ON CONFLICT (k) DO UPDATE SET secret = 7 RETURNING tableoid::regclass::text, *", "p2|1|7"),
+            ("INSERT INTO p VALUES (3, 1) RETURNING tableoid::regclass::text, *", "p2|3|1"),
+        ],
+    );
+}
+
+/// A view condition may read the system columns of the conflicting row.
+#[test]
+fn on_conflict_through_a_view_over_system_columns() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t(k int PRIMARY KEY, secret int)");
+    execute(&mut s, "CREATE VIEW x AS SELECT * FROM t WHERE xmin::text <> '0'");
+    execute(&mut s, "CREATE VIEW xn AS SELECT * FROM t WHERE tableoid <> 't'::regclass");
+    execute(&mut s, "CREATE VIEW xw AS SELECT * FROM t WHERE t IS NOT NULL");
+    let upsert = |view: &str, n: i32| {
+        format!("INSERT INTO {view} VALUES (5, 1) ON CONFLICT (k) DO UPDATE SET secret = {n} RETURNING *")
+    };
+    check(
+        &mut s,
+        &[
+            (&upsert("x", 0), "5|1"),
+            (&upsert("x", 2), "5|2"),
+            (&upsert("xn", 3), "55000 conflicting row is not visible through view \"xn\""),
+            (&upsert("xw", 4), "5|4"),
+        ],
+    );
+}
+
+/// The cursors of the call end with it, not others that took one of their names, and no `DECLARE` reads
+/// a transition table.
+#[test]
+fn a_trigger_ends_its_own_cursors_only() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(i int)");
+    execute(&mut s, "CREATE FUNCTION mk() RETURNS void LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'k3'; BEGIN OPEN c FOR SELECT 42; END $$");
+    let body = |body: &str| format!("CREATE OR REPLACE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
+    execute(&mut s, &body("DECLARE c refcursor := 'k3'; BEGIN OPEN c FOR SELECT * FROM nt; CLOSE c; PERFORM mk(); RETURN NULL; END"));
+    execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM k3", "42")]);
+    execute(&mut s, "ROLLBACK");
+    let refused = "XX000 executor could not find named tuplestore \"nt\"";
+    for declare in ["DECLARE k2 CURSOR WITH HOLD FOR SELECT * FROM nt", "DECLARE k2 CURSOR FOR SELECT 1 WHERE EXISTS (SELECT FROM nt)"] {
+        execute(&mut s, &body(&format!("BEGIN EXECUTE '{declare}'; RETURN NULL; END")));
+        check(&mut s, &[("INSERT INTO m VALUES (1)", refused)]);
+    }
+    execute(&mut s, &body("BEGIN EXECUTE 'DECLARE k2 CURSOR FOR WITH nt AS (SELECT 7) SELECT * FROM nt'; RETURN NULL; END"));
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM k2", "7")]);
+}
+
+/// A field that a SQL-standard function body reads is not dropped from under it.
+#[test]
+fn a_function_body_depends_on_the_fields_it_reads() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c7 AS (a int, b int); CREATE FUNCTION f7() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::c7).a");
+    execute(&mut s, "CREATE TABLE tt9(a int, b int); CREATE FUNCTION f9(x tt9) RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT (x).a; END");
+    check(
+        &mut s,
+        &[
+            (
+                "ALTER TYPE c7 DROP ATTRIBUTE a",
+                "2BP01 cannot drop column a of composite type c7 because other objects depend on it",
+            ),
+            (
+                "ALTER TABLE tt9 DROP COLUMN a",
+                "2BP01 cannot drop column a of table tt9 because other objects depend on it",
+            ),
+            ("ALTER TYPE c7 DROP ATTRIBUTE b", ""),
+            ("ALTER TABLE tt9 DROP COLUMN b", ""),
+        ],
+    );
+}
+
+/// A string may not outgrow PostgreSQL's limit by the four bytes of its header.
+#[test]
+fn repeat_stops_at_the_size_limit_of_a_value() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    check(&mut s, &[("SELECT repeat('x', 1073741820)", "54000 requested length too large")]);
+}
+
+/// No extension goes into a temporary schema that the session has not used yet either.
+#[test]
+fn no_extension_in_a_temporary_schema_without_objects() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET search_path = pg_temp, public");
+    let seen = seen(&mut s, "CREATE EXTENSION pg_trgm");
+    assert!(seen.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{seen}");
+}
+
+/// The only output parameter of a function, of type record, is its result.
+#[test]
+fn a_single_out_record_is_the_result() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION o3(OUT r record) LANGUAGE sql AS $$ SELECT ROW(1,2) $$");
+    execute(&mut s, "CREATE FUNCTION o20(OUT r record) LANGUAGE sql AS 'SELECT 1'");
+    execute(&mut s, "CREATE FUNCTION o6(OUT r record) RETURNS SETOF record LANGUAGE sql AS $$ SELECT ROW(1,2) UNION ALL SELECT ROW(3,4) $$");
+    check(
+        &mut s,
+        &[
+            ("SELECT o3()::text", "(1,2)"),
+            ("SELECT * FROM o3() AS z(p int, q int)", "1|2"),
+            ("SELECT o20()::text", "(1)"),
+            ("SELECT * FROM o20() AS z(p int)", "1"),
+            ("SELECT o6()::text", "(1,2); (3,4)"),
+            ("SELECT * FROM o6() AS z(p int, q int)", "1|2; 3|4"),
+        ],
+    );
+}
+
+/// A field or an element of an expression is an index element only inside parentheses of its own.
+#[test]
+fn an_index_element_takes_parentheses_around_a_field() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE r AS (a int, b int); CREATE TABLE t(a int, b int, c int[])");
+    check(
+        &mut s,
+        &[
+            ("CREATE INDEX ON t ((ROW(a, b)::r).a)", "42601 syntax error at or near \".\""),
+            ("CREATE INDEX ON t ((c)[1])", "42601 syntax error at or near \"[\""),
+            ("CREATE INDEX ON t (((ROW(a, b)::r).a), (c[1]), abs(a))", ""),
+        ],
+    );
+}
+
+/// A stored `ROW(...)` of a composite type keeps its meaning when the type's attributes change, in a
+/// function body as in a view.
+#[test]
+fn a_stored_row_follows_the_attributes_of_its_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c6 AS (a int, b int); CREATE TYPE c3 AS (a int, b int); CREATE TABLE tt(a int, b int)");
+    execute(&mut s, "CREATE TYPE d AS (a int, b int)");
+    for (ty, name) in [("c6", "6"), ("c3", "3"), ("tt", "t")] {
+        execute(&mut s, &format!("CREATE FUNCTION f{name}() RETURNS int LANGUAGE sql RETURN (ROW(1,2)::{ty}).a"));
+        execute(&mut s, &format!("CREATE VIEW v{name} AS SELECT (ROW(1,2)::{ty}).a"));
+    }
+    execute(&mut s, "CREATE FUNCTION g1() RETURNS d LANGUAGE sql BEGIN ATOMIC SELECT 1; SELECT ROW(1,2)::d; END");
+    execute(&mut s, "CREATE FUNCTION g2() RETURNS d LANGUAGE sql RETURN ROW(1,2)::d");
+    execute(&mut s, "ALTER TYPE c6 DROP ATTRIBUTE b; ALTER TYPE c3 ADD ATTRIBUTE c int; ALTER TABLE tt RENAME COLUMN a TO aa");
+    execute(&mut s, "ALTER TYPE d DROP ATTRIBUTE a; ALTER TYPE d ADD ATTRIBUTE c int");
+    check(
+        &mut s,
+        &[
+            ("SELECT f6(), f3(), ft()", "1|1|1"),
+            ("SELECT * FROM v6, v3, vt", "1|1|1"),
+            ("SELECT g1()::text, g2()::text", "(2,)|(2,)"),
+            ("SELECT pg_get_viewdef('v6')", " SELECT (ROW(1)::c6).a AS a;"),
+            ("SELECT pg_get_viewdef('v3')", " SELECT (ROW(1, 2, NULL)::c3).a AS a;"),
+        ],
+    );
+}

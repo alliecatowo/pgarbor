@@ -118,3 +118,27 @@ fn a_rule_computes_new_values_again_for_each_reference() {
     ok(&mut s, "UPDATE t SET x = nextval('s')");
     assert_eq!(ok(&mut s, "SELECT x::text, y::text FROM log"), ["1|3"]);
 }
+
+#[test]
+fn hash_partitions_of_large_and_mixed_moduli_are_pruned() {
+    let db = Database::in_memory().expect("database");
+    let mut s = session(&db);
+    ok(&mut s, "CREATE TABLE hp (a int) PARTITION BY HASH (a)");
+    for (name, modulus, remainder) in [("hp0", 2, 0), ("hp1", 100_000_000, 1), ("hp3", 100_000_000, 3)] {
+        ok(&mut s, &format!("CREATE TABLE {name} PARTITION OF hp FOR VALUES WITH (MODULUS {modulus}, REMAINDER {remainder})"));
+    }
+    ok(&mut s, "INSERT INTO hp SELECT g FROM generate_series(1, 20) g WHERE satisfies_hash_partition('hp'::regclass, 2, 0, g)");
+    let plan = |s: &mut Session, filter: &str| ok(s, &format!("EXPLAIN (COSTS OFF) SELECT * FROM hp {filter}"));
+    assert_eq!(plan(&mut s, ""), ["Append", "  ->  Seq Scan on hp0 hp_1", "  ->  Seq Scan on hp1 hp_2", "  ->  Seq Scan on hp3 hp_3"]);
+    for (filter, shown) in [
+        ("a = 2", "(a = 2)"),
+        ("a = 2 OR a = 4", "((a = 2) OR (a = 4))"),
+        ("a IS NULL", "(a IS NULL)"),
+        ("a = ANY (ARRAY[1, 2, 3, 4, 5])", "(a = ANY ('{1,2,3,4,5}'::integer[]))"),
+        ("a = 2 AND a > 0", "((a > 0) AND (a = 2))"),
+    ] {
+        assert_eq!(plan(&mut s, &format!("WHERE {filter}")), ["Seq Scan on hp0 hp".to_string(), format!("  Filter: {shown}")]);
+    }
+    assert_eq!(plan(&mut s, "WHERE a = 1 AND a = 2"), ["Result", "  One-Time Filter: false"]);
+    assert_eq!(ok(&mut s, "SELECT (count(*) || ' ' || sum(a))::text FROM hp"), ["8 93"]);
+}

@@ -487,13 +487,22 @@ fn collect_range_leaves(item: &FromItem, out: &mut Vec<u32>) {
 /// Plain set operation without ORDER BY / LIMIT / OFFSET / locking / WITH: PG `SetOperationStmt`.
 /// Output column names a query body produces before any alias list (PG `targetList` resnames).
 fn merged_columns(from: &[FromItem], rt: &[RangeEntry], cols: &[Vec<String>]) -> Vec<(BoundExpr, String)> {
-    let mut out = Vec::new();
-    let mut items: Vec<&FromItem> = from.iter().collect();
-    while let Some(item) = items.pop() {
-        if let FromItem::Join(j) = item {
-            out.extend(j.using.iter().map(|(name, value)| (value.clone(), using_name(j, name, rt, cols))));
-            items.extend([&j.left, &j.right]);
-        }
+    from.iter().flat_map(|item| visible_merges(item, rt, cols)).collect()
+}
+
+/// The merged columns a FROM item outputs. A join's `USING` column hides the same-named column of its
+/// inputs, so an inner merged column that an outer join merges again is not an output of the level
+/// (PG: only the outer join's merged column is visible, and a bare name binds to it).
+fn visible_merges(item: &FromItem, rt: &[RangeEntry], cols: &[Vec<String>]) -> Vec<(BoundExpr, String)> {
+    let FromItem::Join(j) = item else { return Vec::new() };
+    let mut out: Vec<(BoundExpr, String)> =
+        j.using.iter().map(|(name, value)| (value.clone(), using_name(j, name, rt, cols))).collect();
+    for input in [&j.left, &j.right] {
+        out.extend(
+            visible_merges(input, rt, cols)
+                .into_iter()
+                .filter(|(_, name)| !j.using.iter().any(|(using, _)| using == name)),
+        );
     }
     out
 }
@@ -2585,6 +2594,12 @@ fn collect_expr<'q>(
             d.add_operator(op);
         }
         match &node.kind {
+            // Reading a field of a composite value uses that column (18.6 `find_expr_references_walker`).
+            ExprKind::FieldSelect(f) => {
+                if let Some(dep) = crate::binder::expr_misc::field_dependency(d.env, f.arg.ty.oid, f.field) {
+                    d.add(dep);
+                }
+            }
             ExprKind::Column(c) => {
                 if let Err(err) = add_column_dep(c, stack, d) {
                     failure = Some(err);

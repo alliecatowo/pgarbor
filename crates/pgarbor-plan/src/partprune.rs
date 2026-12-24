@@ -5,7 +5,7 @@ mod merge;
 pub(crate) use merge::Side;
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pgarbor_catalog::model::Relation;
 use pgarbor_catalog::partition::{self, PartitionBound, RangeDatum, ResolvedBound};
@@ -209,8 +209,7 @@ enum Bounds {
     /// Every different bound in order; `owners[i]` takes the keys below `bounds[i]`, down to the bound before it. The last
     /// owner is that of the keys above all bounds: none.
     Range { bounds: Vec<Vec<RangeDatum>>, owners: Vec<Option<usize>> },
-    /// The partition of each remainder of the greatest modulus.
-    Hash(Vec<Option<usize>>),
+    Hash(HashBounds),
 }
 
 /// The bounds of all partitions of a table (PG `PartitionBoundInfo`).
@@ -226,10 +225,35 @@ pub struct PartitionBounds {
     bounds: Bounds,
 }
 
+/// Which partition has each remainder. PostgreSQL keeps an entry per remainder of the greatest modulus and refuses a
+/// modulus that makes that array too large; this holds one per partition, whatever the moduli.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct HashBounds {
+    greatest: usize,
+    /// The place in `parts` of the partition of (modulus, remainder).
+    parts: BTreeMap<(usize, usize), usize>,
+    moduli: BTreeSet<usize>,
+}
+
+impl HashBounds {
+    fn add(&mut self, modulus: usize, remainder: usize, part: usize) {
+        self.greatest = self.greatest.max(modulus);
+        self.moduli.insert(modulus);
+        self.parts.insert((modulus, remainder), part);
+    }
+
+    /// The partition of a remainder of the greatest modulus.
+    fn owner(&self, remainder: usize) -> Option<usize> {
+        self.moduli.iter().find_map(|m| self.parts.get(&(*m, remainder % m)).copied())
+    }
+}
+
 /// Where the keys looked for may be: positions in the arrays of [`Bounds`], and the partitions for the other keys.
 #[derive(Clone, Debug, Default)]
 struct Found {
     at: BTreeSet<usize>,
+    /// Every hash partition, whose remainders are too many to put in `at`.
+    every: bool,
     null: bool,
     default: bool,
 }
@@ -286,13 +310,12 @@ impl PartitionBounds {
                     }
                     _ => None,
                 };
-                let greatest = resolved.iter().filter_map(modulus).map(|(m, _)| m).max().unwrap_or(0);
-                let mut owners = vec![None; greatest];
+                let mut hash = HashBounds::default();
                 for (i, bound) in resolved.iter().enumerate() {
                     let Some((modulus, remainder)) = modulus(bound) else { continue };
-                    owners.iter_mut().skip(remainder).step_by(modulus).for_each(|owner| *owner = Some(i));
+                    hash.add(modulus, remainder, i);
                 }
-                Bounds::Hash(owners)
+                Bounds::Hash(hash)
             }
             _ => {
                 let mut ends: Vec<(Vec<RangeDatum>, Option<usize>)> = Vec::new();
@@ -353,7 +376,12 @@ impl PartitionBounds {
             let found = match step {
                 PruneStep::Compare { strategy, values, nulls } => self.compare(env, *strategy, values, nulls, calls)?,
                 PruneStep::Combine { of, .. } if of.is_empty() => {
-                    Found { at: (0..self.len()).collect(), null: self.null.is_some(), default: self.default.is_some() }
+                    Found {
+                        at: (0..self.len()).collect(),
+                        every: matches!(self.bounds, Bounds::Hash(_)),
+                        null: self.null.is_some(),
+                        default: self.default.is_some(),
+                    }
                 }
                 PruneStep::Combine { any, of } => {
                     let mut found = of.iter().map(|i| results.get(*i).ok_or_else(|| PgError::internal("invalid pruning step reference")));
@@ -362,10 +390,15 @@ impl PartitionBounds {
                         let one = one?;
                         if *any {
                             all.at.extend(&one.at);
+                            all.every |= one.every;
                             all.null |= one.null;
                             all.default |= one.default;
                         } else {
-                            all.at.retain(|i| one.at.contains(i));
+                            if all.every {
+                                (all.at, all.every) = (one.at.clone(), one.every);
+                            } else if !one.every {
+                                all.at.retain(|i| one.at.contains(i));
+                            }
                             all.null &= one.null;
                             all.default &= one.default;
                         }
@@ -378,6 +411,9 @@ impl PartitionBounds {
         let Some(found) = results.pop() else { return Ok((0..self.parts.len()).collect()) };
         let mut out = BTreeSet::new();
         let mut default = found.default;
+        if let (Bounds::Hash(hash), true) = (&self.bounds, found.every) {
+            out.extend(hash.parts.values().copied());
+        }
         for i in found.at {
             let owner = match &self.bounds {
                 Bounds::List(values) => values.get(i).map(|v| v.1),
@@ -387,7 +423,7 @@ impl PartitionBounds {
                     default |= owner.is_none();
                     owner
                 }
-                Bounds::Hash(owners) => owners.get(i).copied().flatten(),
+                Bounds::Hash(hash) => hash.owner(i),
             };
             out.extend(owner);
         }
@@ -400,7 +436,7 @@ impl PartitionBounds {
         match &self.bounds {
             Bounds::List(values) => values.len(),
             Bounds::Range { owners, .. } => owners.len(),
-            Bounds::Hash(owners) => owners.len(),
+            Bounds::Hash(_) => 0,
         }
     }
 
@@ -419,15 +455,15 @@ impl PartitionBounds {
         }
         let lookup = Lookup { strategy, values: &known };
         match &self.bounds {
-            Bounds::Hash(owners) => self.with_hash(owners, &lookup, nulls, calls),
+            Bounds::Hash(hash) => self.with_hash(hash, &lookup, nulls, calls),
             Bounds::List(list) => self.in_list(env, list, &lookup, !nulls.is_empty(), calls),
             Bounds::Range { bounds, owners } => self.in_ranges(env, bounds, owners, &lookup, !nulls.is_empty(), calls),
         }
     }
 
-    fn with_hash(&self, owners: &[Option<usize>], lookup: &Lookup<'_>, nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
-        if lookup.values.len() + nulls.len() != self.keys.len() || owners.is_empty() {
-            return Ok(Found { at: (0..owners.len()).collect(), ..Found::default() });
+    fn with_hash(&self, bounds: &HashBounds, lookup: &Lookup<'_>, nulls: &[usize], calls: &mut dyn PruneCalls) -> Result<Found> {
+        if lookup.values.len() + nulls.len() != self.keys.len() || bounds.parts.is_empty() {
+            return Ok(Found { every: true, ..Found::default() });
         }
         let mut hash = 0u64;
         let columns = self.keys.iter().enumerate().filter(|(i, _)| !nulls.contains(i));
@@ -438,7 +474,7 @@ impl PartitionBounds {
             };
             hash = partition::hash_combine64(hash, h as u64);
         }
-        Ok(Found { at: BTreeSet::from([(hash % owners.len() as u64) as usize]), ..Found::default() })
+        Ok(Found { at: BTreeSet::from([(hash % bounds.greatest as u64) as usize]), ..Found::default() })
     }
 
     /// `bound`, a value of key column `i`, against the value to look for.
@@ -463,7 +499,7 @@ impl PartitionBounds {
             return Ok(Found { default, ..Found::default() });
         }
         let Some(value) = lookup.values.first() else {
-            return Ok(Found { at: (0..list.len()).collect(), default, null: false });
+            return Ok(Found { at: (0..list.len()).collect(), default, ..Found::default() });
         };
         let (last, same) = last_not_above(list.len(), |i| self.against(env, 0, &list[i].0, value, calls))?;
         let at: BTreeSet<usize> = match lookup.strategy {
@@ -476,7 +512,7 @@ impl PartitionBounds {
             }
             Some(EQUAL) => {
                 let at: BTreeSet<usize> = last.filter(|_| same).into_iter().collect();
-                return Ok(Found { default: at.is_empty() && default, at, null: false });
+                return Ok(Found { default: at.is_empty() && default, at, ..Found::default() });
             }
             Some(strategy @ (GREATER | GREATER_EQUAL)) => {
                 let first = last.map_or(0, |i| if same && strategy == GREATER_EQUAL { i } else { i + 1 });
@@ -488,7 +524,7 @@ impl PartitionBounds {
             }
         };
         // Between the values of a list there may always be others.
-        Ok(Found { at, default, null: false })
+        Ok(Found { at, default, ..Found::default() })
     }
 
     fn in_ranges(
@@ -510,7 +546,7 @@ impl PartitionBounds {
         // Every key that is not NULL: the gaps are part of the result, so that an intersection with other steps
         // keeps the ranges that only the default partition has.
         if values.is_empty() {
-            return Ok(Found { at: (first..=last).collect(), default, null: false });
+            return Ok(Found { at: (first..=last).collect(), default, ..Found::default() });
         }
         let partial = values.len() < self.keys.len();
         let mut cmp = |i: usize| -> Result<Ordering> {
@@ -546,10 +582,10 @@ impl PartitionBounds {
                 // The keys below the first of these bounds do not begin with the values if it is the least such key.
                 let least = matches!(bounds[low].get(values.len()), Some(RangeDatum::MinValue));
                 let at = (low + usize::from(least)..=high + 1).collect();
-                return Ok(Found { at, default, null: false });
+                return Ok(Found { at, default, ..Found::default() });
             }
             (Some(EQUAL), at) => {
-                return Ok(Found { at: BTreeSet::from([at.map_or(0, |i| i + 1)]), default: partial && default, null: false });
+                return Ok(Found { at: BTreeSet::from([at.map_or(0, |i| i + 1)]), default: partial && default, ..Found::default() });
             }
             (Some(GREATER_EQUAL), Some(i)) if same && partial => first = walk(i, false, true)?,
             (Some(GREATER), Some(i)) if same && partial => first = walk(i, true, true)? + 1,
@@ -568,7 +604,7 @@ impl PartitionBounds {
         if last >= 1 && owners[last].is_none() && matches!(bounds[last - 1].get(column), Some(RangeDatum::MaxValue)) {
             last -= 1;
         }
-        Ok(Found { at: (first..=last).collect(), default: partial && default, null: false })
+        Ok(Found { at: (first..=last).collect(), default: partial && default, ..Found::default() })
     }
 }
 
@@ -605,7 +641,7 @@ mod prune_tree_tests {
     use super::*;
 
     fn bounds() -> std::sync::Arc<PartitionBounds> {
-        std::sync::Arc::new(PartitionBounds { parts: Vec::new(), default: None, null: None, keys: Vec::new(), bounds: Bounds::Hash(Vec::new()) })
+        std::sync::Arc::new(PartitionBounds { parts: Vec::new(), default: None, null: None, keys: Vec::new(), bounds: Bounds::Hash(HashBounds::default()) })
     }
 
     /// PostgreSQL's `Subplans Removed`: the children that stay are numbered anew, at every level.
@@ -617,5 +653,15 @@ mod prune_tree_tests {
         top.keep(&BTreeSet::from([2, 3]));
         let below = tree(vec![(1, PruneMember::Child(0))]);
         assert_eq!(top, tree(vec![(1, PruneMember::Below(Box::new(below))), (2, PruneMember::Child(1))]));
+    }
+
+    /// The bounds of a hash partitioned table take room for its partitions, not for their moduli.
+    #[test]
+    fn hash_bounds_hold_one_entry_per_partition() {
+        let mut hash = HashBounds::default();
+        hash.add(2, 1, 0);
+        hash.add(1 << 30, 4, 1);
+        assert_eq!((hash.greatest, hash.parts.len()), (1 << 30, 2));
+        assert_eq!([3, 4, 6, (1 << 30) - 1].map(|r| hash.owner(r)), [Some(0), Some(1), None, Some(0)]);
     }
 }

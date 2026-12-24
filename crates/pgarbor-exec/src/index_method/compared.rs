@@ -488,7 +488,7 @@ pub(crate) fn find_equal_that(
     let mut ticks = 0u32;
     loop {
         ex.tick(&mut ticks)?;
-        match find_equal_once(ex, idx, own, row, counts)? {
+        match find_equal_once(ex, idx, own, row, None, counts)? {
             Look::Clear => return Ok(None),
             Look::Conflict(entry, keys) => return Ok(Some((entry, keys))),
             Look::Wait(writer) => {
@@ -499,19 +499,21 @@ pub(crate) fn find_equal_that(
 }
 
 /// One look of [`find_equal_that`], which does not wait: [`Look::Wait`] is returned with the index lock
-/// given up, so that the caller may wait after it has let go of what it holds.
+/// given up, so that the caller may wait after it has let go of what it holds. `adds` is the entry of row
+/// `own` that the caller has yet to store, if the index does not have it.
 pub(crate) fn find_equal_once(
     ex: &mut Executor,
     idx: &IndexDesc,
     own: Option<u64>,
     row: &[Datum],
+    adds: Option<&[u8]>,
     counts: &mut dyn FnMut(&mut Executor, &[u8], &[u8], u64) -> Result<Count>,
 ) -> Result<Look> {
     let found = look_that(ex, idx, own, row, counts)?;
     if let Look::Clear = found {
         // Before the lock goes: the next check must see these keys.
         if let Some(rowid) = own {
-            publish(ex, idx, rowid)?;
+            publish(ex, idx, rowid, adds)?;
         }
     }
     ex.txn().release_key(&index_prefix(idx.oid))?;
@@ -519,8 +521,14 @@ pub(crate) fn find_equal_once(
 }
 
 /// Let other transactions' checks see the entry of row `rowid`, whose keys have just passed this one's.
-fn publish(ex: &mut Executor, idx: &IndexDesc, rowid: u64) -> Result<()> {
-    let Some(value) = ex.txn().get(&entry_key(idx, rowid))? else { return Ok(()) };
+fn publish(ex: &mut Executor, idx: &IndexDesc, rowid: u64, adds: Option<&[u8]>) -> Result<()> {
+    let value = match adds {
+        Some(value) => value.to_vec(),
+        None => {
+            let Some(value) = ex.txn().get(&entry_key(idx, rowid))? else { return Ok(()) };
+            value
+        }
+    };
     if !can_conflict(idx, &decode(&value)?.keys) {
         return Ok(());
     }

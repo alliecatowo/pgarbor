@@ -82,6 +82,34 @@ fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
 }
 
 #[test]
+fn a_reload_keeps_a_dropped_default_of_a_column_that_inherits_one() {
+    // PostgreSQL 18.6: a child column that declares no default takes its parent's when the child is created,
+    // so a default dropped from the child stays dropped only if the dump drops it again.
+    reloads_alike(
+        "CREATE TABLE par(x int DEFAULT 1); CREATE TABLE ch(x int) INHERITS (par); ALTER TABLE ch ALTER x DROP DEFAULT; \
+         INSERT INTO ch DEFAULT VALUES; INSERT INTO par DEFAULT VALUES",
+        &[
+            "SELECT tableoid::regclass::text, x FROM par ORDER BY 1, 2",
+            "SELECT attrelid::regclass::text, attname, atthasdef FROM pg_attribute WHERE attrelid IN ('ch'::regclass, 'par'::regclass) AND attnum > 0 ORDER BY 1, 2",
+        ],
+    );
+}
+
+#[test]
+fn a_reload_loads_a_child_whose_parents_have_conflicting_defaults_now() {
+    // PostgreSQL 18.6: a child of parents that now have different defaults for a column can only be created
+    // if it declares the column, so the dump declares it with the default the child has.
+    reloads_alike(
+        "CREATE TABLE p1(x int DEFAULT 1); CREATE TABLE p2(x int DEFAULT 1); CREATE TABLE kid() INHERITS (p1, p2); \
+         ALTER TABLE ONLY p1 ALTER x SET DEFAULT 2; INSERT INTO kid DEFAULT VALUES",
+        &[
+            "SELECT tableoid::regclass::text, x FROM p1 ORDER BY 1",
+            "SELECT column_name, column_default FROM information_schema.columns WHERE table_name = 'kid' ORDER BY 1",
+        ],
+    );
+}
+
+#[test]
 fn a_reload_keeps_the_privileges_of_an_aggregate() {
     // PostgreSQL 18.6: the revoked EXECUTE leaves proacl as {postgres=X/postgres}, and an aggregate's ACL is
     // read like a function's.
@@ -125,6 +153,44 @@ fn a_schema_only_dump_creates_the_large_object_its_comment_names() {
         json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
     };
     assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}
+
+#[test]
+fn a_schema_dump_and_a_data_dump_load_one_large_object_into_one_target() {
+    // PostgreSQL 18.6: the data section creates a large object only when the schema has not, so the schema
+    // and the data of one database load one after the other, and the object keeps its contents and comment.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_from_bytea(43, '\\x0102'); COMMENT ON LARGE OBJECT 43 IS 'kept'"));
+    let schema = c.dir.path().join("schema.sql");
+    let data = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--schema-only", "--output", path(&schema)]));
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&data)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&schema), "--db", path(&copy)]));
+    ok(c.run(&["import", path(&data), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT m.oid, encode(lo_get(m.oid), 'hex'), d.description FROM pg_largeobject_metadata m LEFT JOIN pg_description d ON d.objoid = m.oid AND d.classoid = 'pg_largeobject'::regclass";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&data).unwrap());
+}
+
+#[test]
+fn a_data_only_dump_loads_into_an_empty_target_with_its_large_object() {
+    // PostgreSQL 18.6 writes the large object's lo_create in the data section, so the data alone creates it.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "SELECT lo_from_bytea(43, '\\x0102')"));
+    let data = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&data)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["import", path(&data), "--db", path(&copy)]));
+    let question = "SELECT m.oid, encode(lo_get(m.oid), 'hex') FROM pg_largeobject_metadata m";
+    let ask = |db: &std::path::Path| json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone();
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&data).unwrap());
 }
 
 #[test]
@@ -240,3 +306,23 @@ fn dump_writes_column_grants_default_privileges_and_function_comments_as_pg_dump
     }
 }
 
+#[test]
+fn a_check_that_calls_a_definer_routine_sees_the_routine_owner_the_source_had() {
+    // PostgreSQL 18.6: the owner of a routine is set when the routine is created, so a CHECK that adds it
+    // checks the rows as the saved owner would, and the dump's CHECK sees the same owner as the source.
+    // Roles are not in a dump, so the copy has the role before the dump is loaded, as a server would.
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE ROLE rt_owner; CREATE FUNCTION who() RETURNS name STABLE SECURITY DEFINER LANGUAGE sql AS 'SELECT current_user::name'; ALTER FUNCTION who() OWNER TO rt_owner; CREATE TABLE ck(v name, CONSTRAINT ck_who CHECK (who() = v)); INSERT INTO ck VALUES ('rt_owner')"));
+    let dump = c.dir.path().join("dump.sql");
+    ok(c.run(&["dump", path(&c.db), "--output", path(&dump)]));
+    let copy = c.dir.path().join("copy.pgarbor");
+    ok(c.run(&["init", path(&copy)]));
+    ok(c.run(&["--json", "exec", path(&copy), "--branch", "main", "-c", "CREATE ROLE rt_owner"]));
+    ok(c.run(&["import", path(&dump), "--db", path(&copy)]));
+    let ask = |db: &std::path::Path| {
+        let question = "SELECT p.proname, pg_get_userbyid(p.proowner), (SELECT string_agg(v, ',') FROM ck) FROM pg_proc p WHERE p.proname = 'who'";
+        json_ok(c.run(&["--json", "exec", path(db), "--branch", "main", "-c", question]))["statements"][0]["rows"].clone()
+    };
+    assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
+}

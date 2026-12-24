@@ -535,7 +535,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     relation_privileges.extend(super::dump_extras::conversions(s)?);
     relation_privileges.extend(super::dump_extras::routine_privileges(s,&mut blockers)?);
     relation_privileges.extend(super::dump_extras::language_privileges(s,&mut blockers)?);
-    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers)?;
+    let (large_creates,large_contents,large_definitions)=super::dump_extras::large_objects(s,&mut blockers,args.data_only)?;
     // A sequence outside the inventory is not created, so nothing that names it can be reloaded.
     if !args.data_only {
         let listed=|oid:&str|relations.iter().find(|r|r.first().and_then(|v|v.as_deref())==Some(oid));
@@ -578,7 +578,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         if !tablespaces.is_empty() {text.push_str(&format!("SET allow_in_place_tablespaces = on;\n{tablespaces}RESET allow_in_place_tablespaces;\n"));}
         text.push_str(&collations);text.push_str(&types);text.push_str(&foreign_servers);
 }
-    let text_search=super::dump_extras::text_search(s,&mut blockers)?;
+    // A data-only dump writes none of these objects, so they must not block it either.
+    let text_search=if args.data_only {String::new()} else {super::dump_extras::text_search(s,&mut blockers)?};
     if !args.data_only {text.push_str(&text_search);}
     // A string body may name what a later statement creates, so it is not checked on reload.
     if !args.data_only && !routines.is_empty() {text.push_str("SET check_function_bodies = false;\n");}
@@ -656,6 +657,9 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // The columns that have a default, by table OID and column name.
     let defaulted:std::collections::HashSet<(String,String)>=text_rows(s,"SELECT d.adrelid, a.attname FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum")?
         .iter().map(|r|Ok((required(r,0)?.to_owned(),required(r,1)?.to_owned()))).collect::<CliResult<_>>()?;
+    // The default that each column of a table has, by table OID and column name.
+    let default_exprs:std::collections::HashMap<(String,String),String>=text_rows(s,"SELECT d.adrelid, a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid=d.adrelid AND a.attnum=d.adnum")?
+        .iter().map(|r|Ok(((required(r,0)?.to_owned(),required(r,1)?.to_owned()),required(r,2)?.to_owned()))).collect::<CliResult<_>>()?;
     let mut delayed_defaults=Vec::new();let mut index_defaults=Vec::new();
     let mut table_ddl=Vec::new();let mut owned=Vec::new();let mut tables=Vec::new();let mut constraints=Vec::new();let mut foreign_keys=Vec::new();let mut indexes=Vec::new();
     for r in &relations {
@@ -698,7 +702,14 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             let name=required(&col,0)?.to_owned();
             // An inherited column is declared by its parent; only the local ones are in CREATE TABLE.
             let attislocal=required(&col,9)?=="t";
-            let local=(attislocal || reordered) && typed.is_none();
+            // Parents with different defaults for a column make CREATE TABLE refuse to inherit it, so a
+            // column that the child does not declare is declared with a default of its own.
+            let conflicting=typed.is_none() && !reordered && {
+                let defaults:std::collections::HashSet<&String>=inherits.get(&oid.to_string()).into_iter().flatten()
+                    .filter_map(|(parent,_)|default_exprs.get(&(parent.clone(),name.clone()))).collect();
+                defaults.len()>1
+            };
+            let local=(attislocal || reordered || conflicting) && typed.is_none();
             let identity=match required(&col,4)? {_ if !attislocal=>None,"a"=>Some("ALWAYS"),"d"=>Some("BY DEFAULT"),_=>None};
             let generated=match required(&col,5)? {"s"=>Some("STORED"),"v"=>Some("VIRTUAL"),_=>None};
             let mut def=format!("{} {}",quote_ident(&name)?,required(&col,1)?);
@@ -714,17 +725,20 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                     let delayed=if default_oid.is_some_and(|oid|index_needs.contains(oid)) {&mut index_defaults} else {&mut delayed_defaults};
                     delayed.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?));
                 } else {def.push_str(" DEFAULT ");def.push_str(default);}
+            } else if conflicting {
+                def.push_str(" DEFAULT NULL");
             }
             // An inherited column takes its default from its parents when the child is created, which
             // misses a parent default set later and a child default that differs. So each one is stated.
-            if !local && generated.is_none() {
+            // A local column that declares no default still takes its parents' default when the child is created.
+            if generated.is_none() {
                 let parents=inherits.get(&oid.to_string()).into_iter().flatten().map(|(parent,_)|parent.as_str())
                     .chain(partition_of.get(&oid.to_string()).map(|(parent,_)|parent.as_str()));
                 let parent_has_default=parents.into_iter().any(|parent|defaulted.contains(&(parent.to_owned(),name.clone())));
                 match expression {
-                    Some(default)=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?)),
+                    Some(default) if !local=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} SET DEFAULT {default};\n",quote_ident(&name)?)),
                     None if parent_has_default=>delayed_defaults.push(format!("ALTER TABLE {qualified} ALTER COLUMN {} DROP DEFAULT;\n",quote_ident(&name)?)),
-                    None=>{}
+                    _=>{}
                 }
             }
             let mut identity_ddl=None;
@@ -766,7 +780,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
             }
             if local {ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});}
         }
-        delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);
+        // Column statistics, storage and privileges are written only by a full dump.
+        if !args.data_only {delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);}
         let zero_columns=ddl_columns.is_empty();
         let parents=inherits.get(&oid.to_string()).cloned().unwrap_or_default();
         let mut clauses=String::new();
@@ -854,7 +869,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         };
         indexes.push(format!("ALTER INDEX {} ATTACH PARTITION {};\n",name(required(&row,0)?)?,name(required(&row,1)?)?));
     }
-    let statistics=super::dump_extras::extended_statistics(s,&mut blockers)?;
+    let statistics=if args.data_only {Vec::new()} else {super::dump_extras::extended_statistics(s,&mut blockers)?};
     let index_settings=super::dump_extras::index_settings(s)?;
     if args.data_only {routines.clear();}
     let views=super::dump_objects::views(s,&relations,&mut blockers)?;
@@ -877,6 +892,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         blockers.push(format!("{} (table): an expression uses the user-defined operator {}",qualified_name(required(&r,0)?,required(&r,1)?)?,required(&r,2)?));
     }}
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
+    // The owners of the routines come before any constraint that may call one of them.
+    if !args.data_only {text.push_str(&super::dump_extras::routine_owners(s)?.concat());}
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
     if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);}
