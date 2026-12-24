@@ -118,3 +118,22 @@ fn room_at_the_end_of_the_table_is_used_once_across_restarts() {
         assert_eq!(added(&mut session(&db), id), [ctid]);
     }
 }
+
+/// The size of a table, the pages its `ctid`s name and what VACUUM truncates are one layout.
+#[test]
+fn sizes_follow_the_ctids_through_updates_and_vacuum() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db);
+    let size = "select pg_relation_size('s') / 8192, max(ctid)::text from s";
+    query(&mut s, "create table s (i int, t text) with (autovacuum_enabled = off)");
+    query(&mut s, "insert into s select g, repeat('x', g % 90) from generate_series(1, 5000) g");
+    assert_eq!(query(&mut s, "select pg_relation_size('s') / 8192"), ["50"]);
+    query(&mut s, "update s set i = i where i % 2 = 0");
+    assert!(query(&mut s, size)[0].starts_with("75 (74,"));
+    query(&mut s, "vacuum s");
+    query(&mut s, "delete from s where ctid >= '(20,0)'");
+    query(&mut s, "vacuum s");
+    assert!(query(&mut s, size)[0].starts_with("20 (19,"));
+    query(&mut s, "insert into s select g, 'z' from generate_series(1, 3000) g");
+    assert!(query(&mut s, size)[0].starts_with("24 (23,"));
+}
