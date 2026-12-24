@@ -505,7 +505,9 @@ impl Instrumented {
 impl RowSource for Instrumented {
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
         let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
         let groups = self.inner.take_partial(ex)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(a) = self.stats.borrow_mut().get_mut(self.index) {
             // A Gather's participants have added their own runs; a participant counts itself here.
@@ -515,6 +517,7 @@ impl RowSource for Instrumented {
                 a.startup_ms += ms;
             }
             a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
             a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
             a.scan = self.inner.scan_counters();
             if gathered {
@@ -537,7 +540,9 @@ impl RowSource for Instrumented {
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let t0 = pgarbor_common::time::Instant::now();
+        let before = pgarbor_common::iocounts::current();
         let r = self.inner.next(ex)?;
+        let used = pgarbor_common::iocounts::current().minus(before);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let mut s = self.stats.borrow_mut();
         if let Some(a) = s.get_mut(self.index) {
@@ -547,6 +552,7 @@ impl RowSource for Instrumented {
                 a.startup_ms += ms;
             }
             a.total_ms += ms;
+            a.buffers = a.buffers.plus(used);
             if r.is_some() {
                 a.rows += 1.0;
             }

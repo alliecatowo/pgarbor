@@ -298,7 +298,17 @@ impl SessionShared {
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
         let active = {
             let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+            let (before, since) = (activity.state, activity.state_change_ms);
             f(&mut activity);
+            // What `pg_stat_database` sums: the time in the state the session leaves.
+            if before != activity.state {
+                let us = activity.state_change_ms.saturating_sub(since).saturating_mul(1000);
+                pgarbor_common::iocounts::note(|c| match before {
+                    BackendState::Active => c.active_us += us,
+                    BackendState::IdleInTransaction | BackendState::IdleInTransactionAborted => c.idle_in_xact_us += us,
+                    BackendState::Idle => {}
+                });
+            }
             activity.state == BackendState::Active
         };
         // A statement's snapshot ends with the statement, unless a cursor still reads under it.

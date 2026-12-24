@@ -137,14 +137,13 @@ fn have_stats(ctx: &CatalogCallCtx, args: &[Datum]) -> Result<Datum> {
     let object = Oid::try_from(*object).ok();
     let found = match kind.to_ascii_lowercase().as_str() {
         "archiver" | "bgwriter" | "checkpointer" | "io" | "slru" | "wal" => true,
-        "database" => here && *database != 0,
+        "database" => here && *database != 0 && object == Some(0),
+        // PostgreSQL makes the entry of an object together with the object.
         "relation" => object.is_some_and(|o| {
             let snap = ctx.env.snapshot();
-            here && stats.exists(false, o) && (snap.relation(o).is_some() || snap.index(o).is_some())
+            here && (snap.relation(o).is_some() || snap.index(o).is_some())
         }),
-        "function" => object.is_some_and(|o| {
-            here && stats.exists(true, o) && ctx.env.snapshot().function(o).is_some()
-        }),
+        "function" => object.is_some_and(|o| here && ctx.env.snapshot().function(o).is_some()),
         "replslot" | "subscription" => false,
         "backend" => return Err(PgError::unimplemented("CAT-39", "statistics of a backend")),
         _ => {
@@ -165,10 +164,25 @@ pub(super) fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> 
     let stats = collected(ctx)?;
     match proc.name {
         "pg_stat_clear_snapshot" => stats.clear_snapshot(),
-        "pg_stat_reset" => stats.reset(),
-        "pg_stat_reset_single_table_counters" => stats.reset_one(false, oid_arg(args)?),
-        "pg_stat_reset_single_function_counters" => stats.reset_one(true, oid_arg(args)?),
-        "pg_stat_get_snapshot_timestamp" => return Ok(time(stats.snapshot_time())),
+        "pg_stat_reset" => {
+            stats.reset();
+            stats.server().reset_database(stats.scope(), true);
+        }
+        "pg_stat_reset_single_table_counters" | "pg_stat_reset_single_function_counters" => {
+            let function = proc.name == "pg_stat_reset_single_function_counters";
+            let oid = oid_arg(args)?;
+            stats.reset_one(function, oid);
+            // A shared catalog belongs to no database, which is database 0.
+            let mut scope = stats.scope();
+            if !function && crate::builtin::is_shared_relation(oid) {
+                scope.1 = 0;
+            }
+            stats.server().reset_database(scope, false);
+        }
+        "pg_stat_get_snapshot_timestamp" => {
+            let taken = stats.snapshot_time().filter(|_| matches!(consistency(ctx), Ok(Consistency::Snapshot)));
+            return Ok(time(taken));
+        }
         name => {
             let oid = oid_arg(args)?;
             let name = name.trim_start_matches("pg_stat_get_");
