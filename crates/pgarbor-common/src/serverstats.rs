@@ -156,7 +156,12 @@ impl ServerStats {
         db.idle_in_xact_us += io.idle_in_xact_us as i64;
     }
 
-    /// The file work of one backend, `None` if it never was one.
+    /// The counts of a backend go with its session.
+    pub fn session_ended(&self, pid: i32) {
+        self.lock().backends.remove(&pid);
+    }
+
+    /// The file work of one live backend, `None` otherwise.
     pub fn backend(&self, pid: i32) -> Option<IoCounts> {
         self.lock().backends.get(&pid).map(|(counts, _)| *counts)
     }

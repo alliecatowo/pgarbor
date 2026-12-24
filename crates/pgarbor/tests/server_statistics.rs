@@ -77,3 +77,26 @@ fn an_slru_name_in_another_case_resets_other() {
     assert_eq!(reset(s, "transaction"), transaction);
     assert_ne!(reset(s, "other"), other);
 }
+
+/// The single integer of a query.
+fn int(s: &mut pgarbor::Session, query: &str) -> i64 {
+    match rows(s, query).first().and_then(|row| row.first()) {
+        Some(pgarbor::Datum::Int4(v)) => i64::from(*v),
+        Some(pgarbor::Datum::Int8(v)) => *v,
+        other => panic!("{query}: {other:?}"),
+    }
+}
+
+/// PostgreSQL shows nothing for the process ID of a session that has ended.
+#[test]
+fn an_ended_session_has_no_backend_statistics() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    let pid = int(&mut b, "SELECT pg_backend_pid()");
+    let io = format!("SELECT count(*) FROM pg_stat_get_backend_io({pid})");
+    let wal = format!("SELECT count(*) FROM pg_stat_get_backend_wal({pid}) w WHERE w.wal_records IS NOT NULL");
+    assert!(int(&mut a, &io) > 0);
+    drop(b);
+    assert_eq!((int(&mut a, &io), int(&mut a, &wal)), (0, 0));
+}

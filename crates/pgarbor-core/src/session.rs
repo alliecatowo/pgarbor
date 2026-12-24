@@ -728,5 +728,6 @@ impl Drop for SessionHandle {
     fn drop(&mut self) {
         let _ = self.engine.locks().release_session(self.shared.id);
         let _ = self.engine.sessions().unregister(self.shared.id);
+        self.engine.stats.server().session_ended(self.shared.id.0);
     }
 }

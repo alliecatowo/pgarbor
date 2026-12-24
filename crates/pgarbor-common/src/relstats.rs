@@ -65,6 +65,12 @@ pub struct StatsStore {
     prepared: Mutex<HashMap<(StatScope, String), Prepared>>,
 }
 
+impl StatsStore {
+    pub fn server(&self) -> &ServerStats {
+        &self.server
+    }
+}
+
 #[derive(Debug, Default)]
 struct Prepared {
     changes: HashMap<Oid, RelPending>,
