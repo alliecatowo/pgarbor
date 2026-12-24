@@ -129,6 +129,30 @@ fn rows_written_after_an_enum_rename_keep_their_labels() {
 }
 
 #[test]
+fn a_concurrent_refresh_after_a_plain_one_adds_nothing_to_older_snapshots() {
+    let db = Database::in_memory().expect("create");
+    let mut old = session(&db, "main");
+    let mut other = session(&db, "main");
+    execute(&mut other, "CREATE TABLE src (i int)");
+    execute(&mut other, "INSERT INTO src VALUES (1)");
+    execute(&mut other, "CREATE MATERIALIZED VIEW m AS SELECT i FROM src");
+    execute(&mut other, "CREATE UNIQUE INDEX m_i ON m (i)");
+    execute(&mut old, RR);
+    execute(&mut old, "SELECT 1");
+    execute(&mut other, "BEGIN");
+    execute(&mut other, "REFRESH MATERIALIZED VIEW m");
+    execute(&mut other, "INSERT INTO src VALUES (2)");
+    execute(&mut other, "DELETE FROM src WHERE i = 1");
+    execute(&mut other, "SAVEPOINT s");
+    execute(&mut other, "REFRESH MATERIALIZED VIEW CONCURRENTLY m");
+    execute(&mut other, "COMMIT");
+    assert_eq!(rows(&mut old, "SELECT i FROM m"), [[Datum::Int4(1)]]);
+    assert_eq!(rows(&mut old, "SELECT i FROM m WHERE i > 0"), [[Datum::Int4(1)]]);
+    execute(&mut old, "COMMIT");
+    assert_eq!(rows(&mut old, "SELECT i FROM m"), [[Datum::Int4(2)]]);
+}
+
+#[test]
 fn a_deferred_key_freed_before_the_check_is_no_duplicate() {
     let db = Database::in_memory().expect("create");
     let mut old = session(&db, "main");

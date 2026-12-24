@@ -209,7 +209,7 @@ fn a_kept_snapshot_reads_the_catalog_as_of_the_statement() {
             t.kv("INSERT").put(key, value).unwrap();
         }
         for (relation, change) in changes {
-            t.note_storage_change(*relation, *change);
+            t.note_storage_change(*relation, change.clone());
         }
         t.commit().unwrap();
     };

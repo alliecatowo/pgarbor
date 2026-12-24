@@ -30,6 +30,7 @@ use crate::types::{TxnKind, TxnState};
 use crate::versions::Storages;
 use pgarbor_common::{RelId, Result};
 use std::collections::HashMap;
+use std::ops::Bound;
 
 /// Name of the savepoint entries of internal subtransactions (cannot be written in SQL).
 const INTERNAL_SUBXACT: &str = "\u{0}internal subtransaction";
@@ -94,6 +95,22 @@ impl Txn {
     /// Whether [`Txn::note_temp_drop`] was called.
     pub fn has_dropped_temp(&self) -> bool {
         self.dropped_temp
+    }
+
+    /// Call before a change of `relation` that older snapshots see as any other: if this transaction froze
+    /// its contents, they are what those snapshots go on to read.
+    pub fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        let last = self.storage_changes.iter().rev().find(|c| c.1 == relation);
+        if !matches!(last, Some((_, _, StorageChange::Frozen))) {
+            return Ok(());
+        }
+        let mut entries = std::collections::BTreeMap::new();
+        for (low, high) in crate::later::relation_ranges(relation) {
+            let range = (Bound::Included(low.as_slice()), Bound::Excluded(high.as_slice()));
+            entries.extend(self.scan_latest(range.0, range.1, usize::MAX)?);
+        }
+        self.note_storage_change(relation, StorageChange::Kept(std::sync::Arc::new(entries)));
+        Ok(())
     }
 
     /// What the relation holds for older snapshots changes when the current subtransaction commits.

@@ -250,6 +250,11 @@ pub trait ExecTxn: KvWrite {
     }
 
     /// Whether `key` holds what only this transaction reads and no commit applies.
+    /// `Txn::keep_frozen_contents`.
+    fn keep_frozen_contents(&mut self, _relation: RelId) -> Result<()> {
+        Ok(())
+    }
+
     fn is_private(&self, _key: &[u8]) -> bool {
         false
     }
@@ -708,6 +713,9 @@ impl ExecTxn for TxnKv<'_> {
         TxnKv::scan_frozen(self, at, lower, upper)
     }
 
+    fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        self.txn_mut().keep_frozen_contents(relation)
+    }
     fn is_private(&self, key: &[u8]) -> bool {
         self.txn().is_private(key)
     }
