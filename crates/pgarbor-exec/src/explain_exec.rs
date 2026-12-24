@@ -14,8 +14,8 @@
 //!    discarding result rows (DML inside EXPLAIN ANALYZE REALLY modifies data; the session wraps it in
 //!    the caller's transaction), take `PlanStream::actuals()` (pre-order per `build.rs` numbering: main
 //!    tree, then sub-plans in id order, then CTEs), measure `execution_ms` for the run and
-//!    `planning_ms` for step 2, and render with `explain_fmt::render_analyze(&plan, &opts,
-//!    &ActualStats{nodes, planning_ms, execution_ms})`. Restore `collect_stats = false` afterwards.
+//!    what planning took for step 2, and render with `explain_fmt::render_analyze(&plan, &opts,
+//!    &ActualStats{nodes, execution_ms})`. Restore `collect_stats = false` afterwards.
 //! 4. Result: `ExecResult::Rows` with column `QUERY PLAN` (`ColumnDesc` name `QUERY PLAN`, text, no
 //!    table); TEXT: one row per output line; YAML: ONE text row holding the whole document (lines joined
 //!    with `\n`, PG `do_text_output_oneline`); JSON: ONE row whose value is
@@ -167,11 +167,11 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     let session = ExplainSession {
         planner,
         settings,
-        planning: PlanningUsage { buffers: planning_buffers, memory },
+        planning: PlanningUsage { ms: planning_ms, buffers: planning_buffers, memory },
         io_timing: cx.se.guc.get_bool("track_io_timing"),
     };
     if opts.analyze {
-        analyze_lines(cx, stmt, &plan, opts, &session, planning_ms)
+        analyze_lines(cx, stmt, &plan, opts, &session)
     } else {
         cx.se.options.explain_only = true;
         let checked = check_privileges_only(cx, &plan).and_then(|()| crate::runtime::lock_plan_tables(cx, &plan));
@@ -224,7 +224,6 @@ fn analyze_lines(
     plan: &Plan,
     opts: &ExplainOptions,
     session: &ExplainSession,
-    planning_ms: f64,
 ) -> Result<Vec<String>> {
     cx.se.options.collect_stats = true;
     let run = run_instrumented(cx, stmt, plan, opts.serialize);
@@ -233,7 +232,7 @@ fn analyze_lines(
         Some(done) => done,
         None => return Ok(Vec::new()),
     };
-    let actual = ActualStats { nodes, triggers, planning_ms, execution_ms, serialization: opts.serialize.map(|_| serialization) };
+    let actual = ActualStats { nodes, triggers, execution_ms, serialization: opts.serialize.map(|_| serialization) };
     render_analyze(plan, opts, session, &actual)
 }
 

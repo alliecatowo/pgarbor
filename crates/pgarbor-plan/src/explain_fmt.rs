@@ -97,7 +97,6 @@ fn first_nodes(plan: &Plan) -> Vec<usize> {
 pub struct ActualStats {
     pub nodes: Vec<NodeActual>,
     pub triggers: TriggerReport,
-    pub planning_ms: f64,
     /// The pages planning used.
     pub execution_ms: f64,
     /// What `SERIALIZE` measured; `None` when the option is off.
@@ -464,6 +463,8 @@ pub struct ExplainSession {
 /// What planning a statement took.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PlanningUsage {
+    /// Shown with `SUMMARY`, with and without `ANALYZE`.
+    pub ms: f64,
     pub buffers: IoCounts,
     /// Set with `MEMORY`.
     pub memory: Option<MemoryUse>,
@@ -577,10 +578,10 @@ fn build_and_emit(
                 lines.push("Planning:".to_string());
                 lines.extend(planning.into_iter().map(|line| format!("  {line}")));
             }
+            if options.summary {
+                lines.push(format!("Planning Time: {:.3} ms", session.planning.ms));
+            }
             if let Some(a) = actual {
-                if options.summary {
-                    lines.push(format!("Planning Time: {:.3} ms", a.planning_ms));
-                }
                 lines.extend(a.triggers.triggers.iter().map(|t| t.line(options, a.triggers.name_tables)));
                 if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
                     let time = if options.timing { format!("time={:.3} ms  ", s.time_ms) } else { String::new() };
@@ -646,10 +647,10 @@ fn top_entries(
     if !planning.is_empty() {
         top.push(("Planning".to_string(), Val::Obj(planning)));
     }
+    if options.summary {
+        top.push(("Planning Time".to_string(), vnum(session.planning.ms, 3)));
+    }
     if let Some(a) = actual {
-        if options.summary {
-            top.push(("Planning Time".to_string(), vnum(a.planning_ms, 3)));
-        }
         let triggers: Vec<Val> = a.triggers.triggers.iter().map(|t| t.entries(options)).collect();
         top.push(("Triggers".to_string(), if triggers.is_empty() { Val::EmptyGroup } else { Val::Arr(triggers) }));
         if let (Some(format), Some(s)) = (options.serialize, a.serialization) {
@@ -1913,7 +1914,6 @@ mod tests {
         let actual = ActualStats {
             nodes: Vec::new(),
             triggers: TriggerReport::default(),
-            planning_ms: 0.0,
             execution_ms: 0.0,
             serialization: Some(Serialization { bytes: 1025, time_ms: 0.0 }),
         };
@@ -2034,7 +2034,6 @@ mod tests {
             serialization: None,
             triggers: TriggerReport::default(),
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() }],
-            planning_ms: 0.1,
             execution_ms: 0.2,
         };
         let off = ExplainOptions { analyze: true, summary: false, timing: false, ..opts(false) };
