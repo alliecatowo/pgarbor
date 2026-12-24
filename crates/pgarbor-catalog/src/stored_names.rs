@@ -372,15 +372,10 @@ impl CatalogEnv {
                 ObjClass::Proc => snapshot.function(dep.oid).and_then(|f| row_type(f.ret)),
                 _ => None,
             };
-            let Some(rel) = relid.and_then(|oid| snapshot.relation(oid)) else { continue };
-            if out.iter().any(|s| s.rel == rel.oid) {
-                continue;
+            match relid {
+                Some(rel) if !out.iter().any(|s| s.rel == rel) => out.extend(self.shape_now(rel)),
+                _ => {}
             }
-            out.push(RelShape {
-                rel: rel.oid,
-                natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
-                dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
-            });
         }
         out
     }
@@ -391,18 +386,24 @@ impl CatalogEnv {
     pub fn shapes_of_reprinted(&self, recorded: &[RelShape]) -> Vec<RelShape> {
         recorded
             .iter()
-            .map(|old| match self.snapshot().relation(old.rel) {
-                Some(rel) => RelShape {
-                    rel: old.rel,
-                    natts: match rel.kind {
-                        RelKind::CompositeType => old.natts,
-                        _ => rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
-                    },
-                    dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
-                },
-                None => old.clone(),
+            .map(|old| {
+                let composite = self.snapshot().relation(old.rel).is_some_and(|r| r.kind == RelKind::CompositeType);
+                match self.shape_now(old.rel) {
+                    Some(now) if composite => RelShape { natts: old.natts, ..now },
+                    Some(now) => now,
+                    None => old.clone(),
+                }
             })
             .collect()
+    }
+
+    fn shape_now(&self, rel: Oid) -> Option<RelShape> {
+        let rel = self.snapshot().relation(rel)?;
+        Some(RelShape {
+            rel: rel.oid,
+            natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
+            dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+        })
     }
 
     /// `StoredExpr::xml_names` of the innermost stored expression being re-bound.
@@ -456,6 +457,13 @@ impl CatalogEnv {
     /// User type named `name` among the recorded dependencies (or the element of a recorded array).
     pub(crate) fn stored_type(&self, name: &str) -> Result<Option<Oid>> {
         let Some(mut deps) = self.stored_deps(ObjClass::Type) else { return Ok(None) };
+        // A whole row prints its relation's row type, or the composite a function it calls returns.
+        for relid in self.stored_deps(ObjClass::Relation).unwrap_or_default() {
+            deps.extend(self.snapshot().relation(relid).map(|r| r.rowtype).filter(|t| *t != 0));
+        }
+        for proc in self.stored_deps(ObjClass::Proc).unwrap_or_default() {
+            deps.extend(self.snapshot().function(proc).map(|f| f.ret));
+        }
         let elements: Vec<Oid> = deps
             .iter()
             .filter_map(|oid| pgarbor_types::registry::element_type_of(self, *oid))

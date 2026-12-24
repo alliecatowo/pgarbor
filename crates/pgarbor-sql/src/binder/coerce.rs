@@ -114,6 +114,11 @@ pub fn try_coerce(
                                 None => source.next(),
                             };
                             let value = value.ok_or_else(|| PgError::internal("record arity changed after validation"))?;
+                            // Printed again since the type gained this attribute: still a bare NULL.
+                            if stored.is_some() && value.ty == TypeId::UNKNOWN && matches!(value.kind, ExprKind::Const(Datum::Null)) {
+                                args.push(value.clone());
+                                continue;
+                            }
                             let field_arg = BoundArg::new(value.clone(), arg.pos);
                             args.push(coerce_strict(b, &field_arg, field.type_id, cctx, form)?);
                         }
@@ -470,11 +475,16 @@ fn stored_row_fields(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<Vec<O
     let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
     let relid = env.type_info(composite.oid).filter(|t| t.typtype == b'c')?.relid;
     let shape = b.env.stored_shape(relid)?;
-    let written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
-    if written.len() != row.args.len() {
-        return None;
-    }
+    let mut written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
     let fields = env.composite_fields(composite.oid)?;
+    if written.len() != row.args.len() {
+        // Printed again since the type gained attributes: the row has one field for each there is now,
+        // although a composite type's recorded width stays.
+        written = (1i16..).zip(fields.iter()).filter(|(_, field)| !field.dropped).map(|(attnum, _)| attnum).collect();
+        if written.len() != row.args.len() {
+            return None;
+        }
+    }
     Some((1..=fields.len()).map(|attnum| written.iter().position(|a| usize::try_from(*a) == Ok(attnum))).collect())
 }
 

@@ -1630,6 +1630,7 @@ fn take_arg(v: &mut [Option<BoundExpr>], i: usize) -> Result<BoundExpr> {
 fn bind_default(b: &mut Binder, stored: &StoredExpr) -> Result<BoundExpr> {
     let expr = crate::parser::parse_expr_text(&stored.sql)?;
     let _names = b.env.enter_stored(&stored.sql, &stored.depends_on);
+    let _casts = b.env.enter_stored_casts(stored);
     b.in_stored_text(|b| bind_expr(b, &expr, ExprCtx::column_default()))
 }
 

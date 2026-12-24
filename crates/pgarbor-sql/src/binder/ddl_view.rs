@@ -265,14 +265,6 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
             deps.push(dep);
         }
     }
-    for out in &bq.output {
-        if out.ty.oid >= FIRST_NORMAL_OID {
-            let dep = ObjectAddress::new(ObjClass::Type, out.ty.oid);
-            if !deps.contains(&dep) {
-                deps.push(dep);
-            }
-        }
-    }
 
     // A view over a temporary relation is itself temporary (PG `DefineView`, `isQueryUsingTempRelation`).
     let uses_temp = deps.iter().any(|d| {
