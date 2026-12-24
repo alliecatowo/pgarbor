@@ -287,6 +287,17 @@ pub struct IoConfig {
     pub client_encoding: i32,
     /// `max_stack_depth` in kB (the limit a recursive input names in its 54001 hint).
     pub max_stack_depth_kb: u32,
+    /// `composite_type_mismatch`.
+    pub composite_mismatch: CompositeMismatch,
+}
+
+/// What reading a composite value altered after its creation does.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompositeMismatch {
+    #[default]
+    Error,
+    Warn,
+    Disabled,
 }
 
 impl Default for IoConfig {
@@ -302,6 +313,7 @@ impl Default for IoConfig {
             xml_binary_hex: false,
             client_encoding: crate::text::encoding::UTF8,
             max_stack_depth_kb: 2048,
+            composite_mismatch: CompositeMismatch::Error,
         }
     }
 }

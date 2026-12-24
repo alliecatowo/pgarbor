@@ -176,6 +176,7 @@ pub fn output(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<String> {
         return Ok(format_record(&parts));
     }
     let stored = record_values(d)?;
+    crate::record_version::check_fields(ctx.env, ctx.config.composite_mismatch, ty.oid, stored)?;
     let mut expanded;
     let fields = ctx.env.composite_fields(ty.oid);
     // A metadata-only ADD ATTRIBUTE leaves older stored tuples physically shorter. PostgreSQL
@@ -314,6 +315,7 @@ pub fn send(ctx: &IoCtx, ty: TypeId, d: &Datum) -> Result<Vec<u8>> {
         let pairs: Vec<(usize, TypeId)> = fields.iter().copied().enumerate().collect();
         return send_fields(ctx, &pairs, &vals);
     }
+    crate::record_version::check_fields(ctx.env, ctx.config.composite_mismatch, ty.oid, vals)?;
     let pairs = named_fields(ctx.env, ty.oid, vals.len())?;
     send_fields(ctx, &pairs, &vals)
 }

@@ -369,6 +369,8 @@ pub fn eval_field_select(ex: &mut Executor, f: &FieldSelect, row: &[Datum]) -> R
     match value {
         Datum::Null => Ok(Datum::Null),
         Datum::Record(fields) => {
+            let io = ex.cx.se.io_ctx();
+            pgarbor_types::record_version::check_fields(io.env, io.config.composite_mismatch, f.arg.ty.oid, &fields)?;
             let idx = i64::from(f.field) - 1;
             let index = usize::try_from(idx).map_err(|_| PgError::internal("invalid composite field number"))?;
             if let Some(value) = fields.get(index) {
