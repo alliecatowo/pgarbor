@@ -332,6 +332,14 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
     Ok([l, r])
 }
 
+/// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
+fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
+    match scan_of(input, rt).map(|scan| &scan.source) {
+        Some(ScanSource::Table { table, is_virtual: false } | ScanSource::Sample { table, .. }) => RelEstimate::of(st, table.oid),
+        _ => Ok(None),
+    }
+}
+
 /// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
 pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
     let rows = clamp_rows(rows);
@@ -342,6 +350,11 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
     let mut guess = false;
     let input = from_part(input);
     let mut columns: Vec<ColumnRef> = Vec::new();
+    let add = |columns: &mut Vec<ColumnRef>, c: ColumnRef| {
+        if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
+            columns.push(c);
+        }
+    };
     for e in exprs {
         if e.ty == TypeId::BOOL {
             total *= 2.0;
@@ -352,34 +365,50 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         if found.is_empty() && is_volatile(e) {
             return Ok((rows, guess));
         }
-        for c in found {
-            if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
-                columns.push(c);
+        // An expression that statistics were made over is one value of its own.
+        if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
+            if let Some(id) = stored_of(st, input, rt)?.and_then(|rel| rel.expression_id(e)) {
+                add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
+                continue;
             }
         }
+        found.into_iter().for_each(|c| add(&mut columns, c));
     }
     let mut rels: Vec<u32> = columns.iter().map(|c| c.rt_index).collect();
     rels.sort_unstable();
     rels.dedup();
     for rt in rels {
-        let of_rel: Vec<&ColumnRef> = columns.iter().filter(|c| c.rt_index == rt).collect();
-        let (mut distinct, mut largest) = (1.0, 1.0f64);
+        let of_rel: Vec<i16> = columns.iter().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
         let (mut tuples, mut left) = (rows, rows);
-        for c in &of_rel {
-            let (n, guessed) = match scan_of(input, rt) {
-                Some(scan) => {
-                    let v = values_of_scan(st, scan, c.attnum)?;
+        let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
+            (Some(scan), Some(rel)) => {
+                for attnum in &of_rel {
+                    let v = values_of_scan(st, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
-                    v.distinct()
+                    guess |= v.distinct().1;
                 }
-                None => (DEFAULT_DISTINCT.min(rows), true),
-            };
-            guess |= guessed;
-            distinct *= n;
-            largest = largest.max(n);
-        }
+                rel.distinct_factors(&of_rel)
+            }
+            (Some(scan), None) => {
+                let mut factors = Vec::new();
+                for attnum in &of_rel {
+                    let v = values_of_scan(st, scan, *attnum)?;
+                    (tuples, left) = (v.tuples, v.rows);
+                    let (n, guessed) = v.distinct();
+                    guess |= guessed;
+                    factors.push(n);
+                }
+                factors
+            }
+            (None, _) => {
+                guess = true;
+                vec![DEFAULT_DISTINCT.min(rows); of_rel.len()]
+            }
+        };
+        let mut distinct: f64 = factors.iter().product();
+        let largest = factors.iter().copied().fold(1.0, f64::max);
         if tuples > 0.0 {
-            let most = if of_rel.len() > 1 { (tuples * 0.1).max(largest).min(tuples) } else { tuples };
+            let most = if factors.len() > 1 { (tuples * 0.1).max(largest).min(tuples) } else { tuples };
             distinct = distinct.min(most);
             if distinct > 0.0 && left < tuples {
                 distinct *= 1.0 - ((tuples - left) / tuples).powf(tuples / distinct);

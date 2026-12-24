@@ -370,7 +370,10 @@ fn take(node: &mut PlanNode) -> PlanNode {
     placeholder
 }
 
-fn gather(input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool) -> PlanNode {
+fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool) -> PlanNode {
+    if !single_copy {
+        dearest_first(&mut input);
+    }
     let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     node.props = input.props.iter().filter(|p| p.key == "Output").cloned().collect();
     node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
@@ -379,6 +382,23 @@ fn gather(input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySp
     }
     node.kind = NodeKind::Gather(Box::new(GatherNode { input, workers, single_copy, merge, hidden }));
     node
+}
+
+/// The participants of a parallel Append take its dearest members first (PG `create_append_path`).
+fn dearest_first(node: &mut PlanNode) {
+    match &mut node.kind {
+        NodeKind::Append(n) if n.prune.is_none() && n.merge.is_empty() => {
+            n.children.sort_by(|a, b| b.est.startup_cost.total_cmp(&a.est.startup_cost).then(b.est.total_cost.total_cmp(&a.est.total_cost)));
+        }
+        NodeKind::HashJoin(n) => dearest_first(&mut n.outer),
+        NodeKind::NestedLoop(n) => dearest_first(&mut n.outer),
+        NodeKind::MergeJoin(n) => dearest_first(&mut n.left),
+        NodeKind::Project(n) => dearest_first(&mut n.input),
+        NodeKind::Filter(n) => dearest_first(&mut n.input),
+        NodeKind::Sort(n) => dearest_first(&mut n.input),
+        NodeKind::Aggregate(n) => dearest_first(&mut n.input),
+        _ => {}
+    }
 }
 
 /// Whether the rows of the subtree come in an order that a plain `Gather` would lose.
