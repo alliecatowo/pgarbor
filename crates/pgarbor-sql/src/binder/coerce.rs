@@ -475,15 +475,19 @@ fn stored_row_fields(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<Vec<O
     let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
     let relid = env.type_info(composite.oid).filter(|t| t.typtype == b'c')?.relid;
     let shape = b.env.stored_shape(relid)?;
-    let mut written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
+    let written: Vec<i16> = (1..=shape.natts).filter(|a| !shape.dropped.contains(a)).collect();
     let fields = env.composite_fields(composite.oid)?;
+    // A text printed again writes a field for each attribute there was then, although a composite type's
+    // recorded width stays: those past it are bare NULLs.
+    let extra = row.args.get(written.len()..)?;
+    let bare_null = |e: &BoundExpr| e.ty == TypeId::UNKNOWN && matches!(e.kind, ExprKind::Const(Datum::Null));
+    if !extra.iter().all(bare_null) {
+        return None;
+    }
+    let later = (1i16..).zip(fields.iter()).map(|(attnum, _)| attnum).filter(|a| *a > shape.natts && !shape.dropped.contains(a));
+    let written: Vec<i16> = written.into_iter().chain(later.take(extra.len())).collect();
     if written.len() != row.args.len() {
-        // Printed again since the type gained attributes: the row has one field for each there is now,
-        // although a composite type's recorded width stays.
-        written = (1i16..).zip(fields.iter()).filter(|(_, field)| !field.dropped).map(|(attnum, _)| attnum).collect();
-        if written.len() != row.args.len() {
-            return None;
-        }
+        return None;
     }
     Some((1..=fields.len()).map(|attnum| written.iter().position(|a| usize::try_from(*a) == Ok(attnum))).collect())
 }
