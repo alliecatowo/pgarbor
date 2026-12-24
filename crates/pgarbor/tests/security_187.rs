@@ -416,3 +416,24 @@ fn no_extension_in_a_temporary_schema_without_objects() {
     let seen = seen(&mut s, "CREATE EXTENSION pg_trgm");
     assert!(seen.starts_with("42939 unacceptable extension schema name \"pg_temp_"), "{seen}");
 }
+
+/// The only output parameter of a function, of type record, is its result.
+#[test]
+fn a_single_out_record_is_the_result() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE FUNCTION o3(OUT r record) LANGUAGE sql AS $$ SELECT ROW(1,2) $$");
+    execute(&mut s, "CREATE FUNCTION o20(OUT r record) LANGUAGE sql AS 'SELECT 1'");
+    execute(&mut s, "CREATE FUNCTION o6(OUT r record) RETURNS SETOF record LANGUAGE sql AS $$ SELECT ROW(1,2) UNION ALL SELECT ROW(3,4) $$");
+    check(
+        &mut s,
+        &[
+            ("SELECT o3()::text", "(1,2)"),
+            ("SELECT * FROM o3() AS z(p int, q int)", "1|2"),
+            ("SELECT o20()::text", "(1)"),
+            ("SELECT * FROM o20() AS z(p int)", "1"),
+            ("SELECT o6()::text", "(1,2); (3,4)"),
+            ("SELECT * FROM o6() AS z(p int, q int)", "1|2; 3|4"),
+        ],
+    );
+}

@@ -1325,7 +1325,9 @@ fn declared_fields(b: &Binder<'_>, f: &Function) -> Option<Vec<Oid>> {
             .filter(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table))
             .map(|a| a.type_oid)
             .collect();
-        return (!outs.is_empty()).then_some(outs);
+        // A function's only output parameter of type record says no more than `RETURNS record`.
+        let bare = f.kind != FuncKind::Procedure && outs == [oids::RECORD];
+        return (!bare && !outs.is_empty()).then_some(outs);
     }
     let base = pgarbor_types::registry::base_type(b.env, f.ret);
     let fields = b.env.composite_fields(base)?;
