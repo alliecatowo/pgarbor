@@ -211,3 +211,25 @@ fn a_command_that_waited_for_an_analyze_changes_what_it_committed() {
         same(&mut a, BOTH, expected);
     }
 }
+
+/// PostgreSQL 18.7: a transaction that analyzed one table sees what others commit about another.
+#[test]
+fn a_transaction_that_wrote_statistics_sees_those_others_commit() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    let (a, b) = (&mut a, &mut b);
+    execute(a, "CREATE TABLE u(a int)");
+    execute(a, "CREATE TABLE y(a int)");
+    execute(a, "INSERT INTO y SELECT generate_series(1, 500)");
+    execute(a, "BEGIN");
+    execute(a, "ANALYZE u");
+    same(a, SIZE, "SELECT -1::int8");
+    execute(b, "ANALYZE y");
+    same(a, SIZE, "SELECT 500::int8");
+    same(a, COLUMNS, "SELECT 1::int8");
+    execute(a, "CREATE INDEX ON y(a)");
+    execute(a, "COMMIT");
+    same(b, SIZE, "SELECT 500::int8");
+    same(b, COLUMNS, "SELECT 1::int8");
+}

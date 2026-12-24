@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CatalogData {
     /// Another value after every change of `stats` (`persist::stats`); 0 before the first.
-    pub stats_stamp: u64,
+    pub stats_stamp: (u64, u64),
     pub namespaces: BTreeMap<Oid, Namespace>,
     pub relations: BTreeMap<Oid, Relation>,
     pub indexes: BTreeMap<Oid, Index>,

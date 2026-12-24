@@ -586,9 +586,9 @@ impl<'a> CatalogTxn<'a> {
         self.record_new_storage_horizon()?;
         let CatalogTxn { store, mut data, outcome, changed, stats_changed, changed_shared, base_version, .. } = self;
         if stats_changed {
-            // A commit replaces it with its own number, so two writers never leave the same one.
-            store.put(&persist::stats::stats_stamp_key(), &stamp.to_be_bytes())?;
-            data.stats_stamp = stamp;
+            // Random, so two writers never leave the same one; a commit stamps its number instead.
+            store.put(&persist::stats::own_stats_stamp_key(), &stamp.to_be_bytes())?;
+            data.stats_stamp.1 = stamp;
         }
         if changed_shared {
             persist::bump_shared_version(&mut *store, stamp)?;

@@ -44,7 +44,7 @@ fn write(cx: &mut ExecContext, table: Oid, create: bool, f: impl FnOnce(&mut Rel
     let bytes = codec::encode_object(&CatalogObject::Stats(Arc::new(new.clone())))?;
     let stamp = crate::ddl_driver::next_stamp(cx.txn.txn_id());
     cx.txn.put_fresh(&stats::stats_key(table), &bytes)?;
-    cx.txn.put_fresh(&stats::stats_stamp_key(), &stamp.to_be_bytes())?;
+    cx.txn.put_fresh(&stats::own_stats_stamp_key(), &stamp.to_be_bytes())?;
     let snapshot = cx.se.env.snapshot().with_statistics(new, stamp);
     cx.set_catalog_snapshot(snapshot);
     Ok(())

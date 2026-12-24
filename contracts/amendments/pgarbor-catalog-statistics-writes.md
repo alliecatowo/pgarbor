@@ -3,9 +3,10 @@
 Planner statistics are written without the schema-change lock and are no change of the catalog.
 
 - **Where.** The same rows as before (space 1, kind `s`, one per relation) in the branch's tree. New: space-3 key
-  `cat:stats`, a `u64` stamp. A commit that writes a statistics row stores its commit number there (before the
-  commit, the writing transaction has a random value). `CatalogData::stats_stamp`; `CatalogCache` keys on the
-  catalog version and the stamp; `cat:version` does not change.
+  `cat:stats`, a `u64` stamp. A commit that writes a statistics row stores its commit number there. Before the
+  commit, the writing transaction has a random value under `cat:stats:own`, which no commit keeps, and goes on
+  reading `cat:stats` as others commit it. `CatalogData::stats_stamp` holds both; `CatalogCache` keys on the
+  catalog version and the two stamps; `cat:version` does not change.
 - **Who writes.** ANALYZE, VACUUM, TRUNCATE, index builds and the `pg_restore_*_stats` functions, holding the lock
   of the table (`pgarbor-exec/src/analyze/store.rs`): they read the committed row, change it and write it with
   `put_fresh` (no key lock, no 40001). DDL does the same through `CatalogTxn`.

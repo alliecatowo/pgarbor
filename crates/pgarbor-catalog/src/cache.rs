@@ -30,8 +30,8 @@ pub const DEFAULT_CAPACITY: usize = 16;
 /// is the most recently used cached snapshot, which went through the same function.
 pub type Upgrade = fn(CatalogSnapshot, Option<&CatalogSnapshot>) -> Result<CatalogSnapshot>;
 
-/// The version of the schema and the stamp of the statistics.
-type Key = (CatalogVersion, u64);
+/// The version of the schema and the stamps of the statistics.
+type Key = (CatalogVersion, (u64, u64));
 
 fn key_of(snap: &CatalogSnapshot) -> Key {
     (snap.version(), snap.data().stats_stamp)

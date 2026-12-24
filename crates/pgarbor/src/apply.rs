@@ -793,7 +793,7 @@ fn other_changes(base: &CatalogSnapshot, side: &CatalogSnapshot) -> Result<BTree
 fn same_schema(a: &CatalogData, b: &CatalogData) -> bool {
     let definitions = |data: &CatalogData| CatalogData {
         stats: BTreeMap::new(),
-        stats_stamp: 0,
+        stats_stamp: (0, 0),
         versions: Default::default(),
         ..data.clone()
     };
