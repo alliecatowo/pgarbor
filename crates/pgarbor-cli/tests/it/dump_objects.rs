@@ -82,6 +82,20 @@ fn a_reload_keeps_settings_of_tables_rules_and_indexes() {
 }
 
 #[test]
+fn a_reload_keeps_a_dropped_default_of_a_column_that_inherits_one() {
+    // PostgreSQL 18.6: a child column that declares no default takes its parent's when the child is created,
+    // so a default dropped from the child stays dropped only if the dump drops it again.
+    reloads_alike(
+        "CREATE TABLE par(x int DEFAULT 1); CREATE TABLE ch(x int) INHERITS (par); ALTER TABLE ch ALTER x DROP DEFAULT; \
+         INSERT INTO ch DEFAULT VALUES; INSERT INTO par DEFAULT VALUES",
+        &[
+            "SELECT tableoid::regclass::text, x FROM par ORDER BY 1, 2",
+            "SELECT attrelid::regclass::text, attname, atthasdef FROM pg_attribute WHERE attrelid IN ('ch'::regclass, 'par'::regclass) AND attnum > 0 ORDER BY 1, 2",
+        ],
+    );
+}
+
+#[test]
 fn a_reload_keeps_the_privileges_of_an_aggregate() {
     // PostgreSQL 18.6: the revoked EXECUTE leaves proacl as {postgres=X/postgres}, and an aggregate's ACL is
     // read like a function's.
