@@ -1,5 +1,5 @@
 //! Two-session behavior of ON CONFLICT DO NOTHING and of concurrent CREATE.
-use crate::support::{execute, session, while_waiting};
+use crate::support::{execute, session, while_waiting, while_waiting_at_most};
 use pgarbor::Database;
 use std::time::Duration;
 
@@ -61,4 +61,14 @@ fn on_conflict_waits_for_the_writer_of_the_row_when_an_exclusion_constraint_arbi
     let insert = ["INSERT INTO t VALUES (1, '[5,6)', 'z') ON CONFLICT DO NOTHING", "SELECT a, note FROM t"];
     let seen = while_waiting(&db, &insert, || execute(&mut a, "COMMIT"));
     assert_eq!(seen, ["", "1|y"]);
+}
+
+#[test]
+#[should_panic(expected = "then fails")]
+fn a_failing_step_beside_a_waiting_session_is_reported() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t(a int)");
+    execute(&mut a, "BEGIN; LOCK TABLE t");
+    while_waiting_at_most(&db, "1s", &["SELECT * FROM t"], || panic!("then fails"));
 }
