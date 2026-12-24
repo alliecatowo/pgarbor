@@ -3,6 +3,7 @@
 use std::cmp::Ordering;
 
 use pgarbor_catalog::{index_am, CatalogEnv};
+use pgarbor_sql::predicate::implied_by;
 use pgarbor_sql::ir::{BoolOp, BoolTestKind, BoundExpr, ExprKind, OpExpr, OpRef};
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::compare::cmp_datums;
@@ -75,6 +76,12 @@ fn refutes(env: &CatalogEnv, clause: &BoundExpr, predicate: &BoundExpr, weak: bo
             }
         }
     }
+}
+
+/// Whether every row passing all of `quals` also passes `clause` (PG `predicate_implied_by`), as used for partial
+/// indexes. Comparisons with constants are proven through the btree operator families, whatever the type.
+pub(crate) fn implied(env: &CatalogEnv, quals: &[BoundExpr], clause: &BoundExpr) -> bool {
+    implied_by(quals, clause) || (!quals.is_empty() && implies(env, &BoundExpr::and_all(quals.to_vec()), clause, false))
 }
 
 /// Whether `predicate` is true where `clause` is true, or if `weak`, not false where `clause` is not false.
