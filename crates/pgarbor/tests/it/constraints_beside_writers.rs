@@ -222,3 +222,38 @@ fn schema_changes_hold_the_locks_of_postgresql() {
         assert_eq!(held, expected, "{statement}");
     }
 }
+
+/// A partition gets something while a row routed to it waits for its lock: the row obeys it (PG
+/// `ExecInitPartitionInfo` opens the partition as it is defined by then).
+#[test]
+fn a_routed_row_obeys_what_its_partition_got_meanwhile() {
+    let cases = [
+        ("ALTER TABLE part ADD CHECK (v > 0)", "(1, -5)", Some("violates check constraint"), ""),
+        ("ALTER TABLE part ALTER v SET NOT NULL", "(1, NULL)", Some("violates not-null constraint"), ""),
+        ("ALTER TABLE part ADD FOREIGN KEY (v) REFERENCES ref", "(1, 3)", Some("violates foreign key"), ""),
+        ("CREATE UNIQUE INDEX ON part (v)", "(1, 3), (2, 3)", Some("duplicate key value"), ""),
+        ("CREATE TRIGGER t BEFORE INSERT ON part FOR EACH ROW EXECUTE FUNCTION neg()", "(1, 3)", None, "-3"),
+    ];
+    for (change, row, message, stored) in cases {
+        for level in ["READ COMMITTED", "REPEATABLE READ"] {
+            let (db, mut s) = database(&[
+                "CREATE TABLE parts (k int, v int) PARTITION BY RANGE (k)",
+                "CREATE TABLE part PARTITION OF parts FOR VALUES FROM (0) TO (10)",
+                "CREATE TABLE ref (x int PRIMARY KEY)",
+                "CREATE FUNCTION neg() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN new.v := -new.v; RETURN new; END'",
+            ]);
+            execute(&mut s, &format!("SET default_transaction_isolation = '{level}'"));
+            let (waited, error) = beside(&db, &mut s, &[change], &[], &format!("INSERT INTO parts VALUES {row}"));
+            assert!(waited, "{change}");
+            match message {
+                Some(message) => {
+                    assert!(error.as_deref().is_some_and(|m| m.contains(message)), "{level} {change}: {error:?}");
+                }
+                None => {
+                    assert_eq!(error, None, "{level} {change}");
+                    assert_eq!(seen(&mut s, "SELECT v FROM parts"), stored, "{level} {change}");
+                }
+            }
+        }
+    }
+}
