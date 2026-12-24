@@ -337,8 +337,9 @@ mod tests {
         let room = |block, free, next, holes: &[Range<u16>]| PageRoom { block, free, next, holes: holes.to_vec() };
         let mut space = PageSpace::of_vacuum(&[room(0, 30, 200, &[3..4]), room(2, 80, 100, &[7..8]), room(5, 8000, 1, &[])]);
         assert_eq!(space.take(32, 32), Some(slot_at(2, 7)));
-        assert_eq!(space.take(32, 32), Some(slot_at(2, 100)));
+        // The next search starts behind the page found last.
         assert_eq!(space.take(32, 32), Some(slot_at(5, 1)));
+        assert_eq!(space.take(32, 32), Some(slot_at(2, 100)));
     }
 
     #[test]
