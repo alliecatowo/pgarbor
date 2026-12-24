@@ -52,7 +52,8 @@ use super::from;
 use super::scope::{self, AccessKind, NsColumn, NsItem};
 use crate::parser::USING_ALIAS_MARKER;
 use crate::diag;
-use crate::ir::{BoundExpr, ExprKind, FromItem, JoinItem, JoinKind};
+use crate::deparse::join_alias::first_column;
+use crate::ir::{BoundExpr, ExprKind, FromItem, JoinAlias, JoinItem, JoinKind};
 
 /// A USING column name (already case-folded) with the position of its identifier.
 type UsingName = (String, Option<u32>);
@@ -177,12 +178,12 @@ pub fn bind_join(b: &mut Binder, left: FromItem, join: &Join) -> Result<FromItem
         view: None,
         using_alias: false,
     });
-    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name })))
+    Ok(FromItem::Join(Box::new(JoinItem { kind, left, right, quals, using, using_alias: using_alias_name, alias: None })))
 }
 
 /// `(a JOIN b ...) AS alias [(cols)]` (PG transformFromClauseItem): the alias names the join's output
 /// columns and hides every name inside the parentheses, which are the namespace items from `base` on.
-pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) -> Result<()> {
+pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) -> Result<JoinAlias> {
     let name = b.ident(&alias.name);
     let columns: Vec<String> = alias.columns.iter().map(|c| b.ident(&c.name)).collect();
     if let Some(dt) = alias.columns.iter().find_map(|c| c.data_type.as_ref()) {
@@ -213,12 +214,14 @@ pub(super) fn apply_join_alias(b: &mut Binder, base: usize, alias: &TableAlias) 
             ),
         ));
     }
+    let mut renamed = Vec::with_capacity(columns.len());
     for (column, new_name) in top.columns.iter_mut().zip(columns) {
+        renamed.extend(first_column(&column.expr).map(|id| (id, new_name.clone())));
         column.name = new_name;
     }
-    top.alias = Some(name);
+    top.alias = Some(name.clone());
     top.rel_visible = true;
-    Ok(())
+    Ok(JoinAlias { name, columns: renamed })
 }
 
 /// Map the sqlparser operator to a join kind and its constraint (module docs, step 2). Syntax

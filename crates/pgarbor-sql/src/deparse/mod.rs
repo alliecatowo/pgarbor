@@ -21,6 +21,7 @@ use pgarbor_types::{IoConfig, TypeEnv};
 use crate::ir::{ColumnRef, OuterRef};
 
 pub mod expr;
+pub(crate) mod join_alias;
 mod json;
 mod xml;
 pub mod query;
