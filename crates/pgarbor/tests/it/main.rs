@@ -2,6 +2,7 @@
 
 #[path = "../support/mod.rs"]
 mod support;
+mod rescanned_functions;
 
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;

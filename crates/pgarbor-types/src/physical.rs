@@ -348,6 +348,10 @@ fn measure(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &
         Datum::Null => Ok(None),
         d => {
             let StoredColumn { ty, storage, compression, compressed: arrives_compressed, pinned, .. } = (*column).into();
+            // A dropped attribute of a composite value has no type left and reads as null.
+            if ty.oid == 0 {
+                return Ok(None);
+            }
             let mut shape = shape(env, ty.oid)?;
             let size = stored_size(env, ty.oid, d)?;
             // The header follows the type: a query forms the row before it knows the column.

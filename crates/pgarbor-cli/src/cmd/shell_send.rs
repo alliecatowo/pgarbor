@@ -137,7 +137,7 @@ fn gset(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, item
         1 => {
             for (column, value) in columns.iter().zip(&rows[0]) {
                 let name = format!("{prefix}{}", column.name);
-                let encoded = session.encode_value(TypeId { oid: column.type_oid, typmod: column.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+                let encoded = session.encode_value(column.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
                 match encoded {
                     Some(bytes) => {
                         if !valid_variable_name(&name) {
@@ -192,7 +192,7 @@ fn gexec(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, ite
     let mut cells = Vec::new();
     for row in rows {
         for (column, value) in columns.iter().zip(row) {
-            let encoded = session.encode_value(TypeId { oid: column.type_oid, typmod: column.type_mod }, value, FormatCode::Text).map_err(CliError::from)?;
+            let encoded = session.encode_value(column.value_type(), value, FormatCode::Text).map_err(CliError::from)?;
             if let Some(bytes) = encoded { cells.push(String::from_utf8_lossy(&bytes).into_owned()); }
         }
     }

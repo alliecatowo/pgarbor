@@ -167,7 +167,17 @@ impl RowSource for BitmapSource {
         let out = match &mut self.out {
             Some(out) => out,
             None => {
+                let index = match &self.kind {
+                    Producer::Index { td, index, .. } => crate::stat_counts::reads(ex, td.indexes[*index].oid),
+                    _ => None,
+                };
+                let pages = crate::stat_counts::mark_pages();
                 let spans = self.kind.compute(ex)?.spans().to_vec();
+                let td = match &self.kind {
+                    Producer::Index { td, .. } => Some(&**td),
+                    _ => None,
+                };
+                pages.count(&index, td);
                 match &self.kind {
                     Producer::Range(source) => self.searches = source.searches(),
                     Producer::Index { .. } => self.searches += 1,
@@ -300,7 +310,10 @@ impl BitmapHeapSource {
             ex.tick(&mut self.counter)?;
             if let Some(placed) = &mut self.placed {
                 let Some((rowid, recheck)) = placed.next() else { return Ok(None) };
-                let Some((version, row)) = get_row_for_query(ex, &self.td, rowid)? else { continue };
+                let pages = crate::stat_counts::mark_pages();
+                let found = get_row_for_query(ex, &self.td, rowid)?;
+                pages.count(&self.reads, Some(&self.td));
+                let Some((version, row)) = found else { continue };
                 crate::stat_counts::add(&self.reads, |c| &c.fetched);
                 return Ok(Some((rowid, version, row, recheck)));
             }
@@ -311,7 +324,10 @@ impl BitmapHeapSource {
                     *self.current.insert(recheck)
                 }
             };
-            match self.cursor.next_version(ex, &self.td, self.needed.as_deref())? {
+            let pages = crate::stat_counts::mark_pages();
+            let next = self.cursor.next_version(ex, &self.td, self.needed.as_deref())?;
+            pages.count(&self.reads, Some(&self.td));
+            match next {
                 Some((rowid, version, row)) => {
                     crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     return Ok(Some((rowid, version, row, recheck)));

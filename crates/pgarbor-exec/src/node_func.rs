@@ -48,6 +48,10 @@ struct FunctionScanOp {
     ticks: u32,
     /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
     store: Option<SharedStore>,
+    /// The functions whose results outlive a rescan: PG calls a function again only if a parameter it
+    /// reads changed, so a call without outer references runs once even beside lateral ones.
+    keep_results: Vec<bool>,
+    results: Vec<Option<std::rc::Rc<Vec<Datum>>>>,
     /// The rows read so far, when the scan also goes backwards.
     trail: Option<Trail<Row>>,
 }
@@ -109,9 +113,13 @@ impl FunctionScanOp {
     }
 
     /// Evaluate every function over the empty row (module docs).
-    fn start(&self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
+    fn start(&mut self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
-        for item in &self.funcs {
+        for (i, item) in self.funcs.iter().enumerate() {
+            if let Some(Some(kept)) = self.results.get(i) {
+                iters.push(Some(replay(kept.clone())));
+                continue;
+            }
             let it: SrfIter = match &item.expr.kind {
                 ExprKind::FuncCall(call) => {
                     let desc: Option<Vec<(String, pgarbor_types::TypeId)>> = (item.expr.ty.oid == pgarbor_types::oids::RECORD)
@@ -134,6 +142,14 @@ impl FunctionScanOp {
                     let once: SrfIter = Box::new(std::iter::once(Ok(v)));
                     once
                 }
+            };
+            let it = match self.results.get_mut(i) {
+                Some(slot) if self.keep_results.get(i) == Some(&true) => {
+                    let all = std::rc::Rc::new(it.collect::<Result<Vec<Datum>>>()?);
+                    *slot = Some(all.clone());
+                    replay(all)
+                }
+                _ => it,
             };
             iters.push(Some(it));
         }
@@ -206,6 +222,15 @@ impl FunctionScanOp {
         self.iters = Some(iters);
         Ok(Some(row))
     }
+}
+
+fn replay(values: std::rc::Rc<Vec<Datum>>) -> SrfIter {
+    let mut next = 0;
+    Box::new(std::iter::from_fn(move || {
+        let value = values.get(next).cloned()?;
+        next += 1;
+        Some(Ok(value))
+    }))
 }
 
 impl RowSource for FunctionScanOp {
@@ -471,23 +496,28 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
     });
     let store = if table { b.store(node.out_types()) } else { None };
     // PG keeps the rows the functions returned and replays them on rescan unless a parameter the
-    // functions read changed, so volatile functions do not run again. The filter is evaluated above
-    // the kept rows, on every pass. Other functions give the same rows when re-run.
+    // functions read changed, so no function runs again. The filter is evaluated above the kept rows,
+    // on every pass. A scan that runs once streams, unless a volatile function asks for the store.
     let volatile = n.funcs.iter().any(|f| pgarbor_plan::pushdown::is_volatile(&f.expr));
-    let param_free =
-        !n.funcs.iter().any(|f| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_))));
+    let kept_whole = volatile || b.again;
+    let reads_params = |f: &FunctionItem| f.expr.any(&mut |x| matches!(x.kind, ExprKind::OuterRef(_) | ExprKind::SubPlan(_)));
+    let param_free = !n.funcs.iter().any(reads_params);
+    // A scan without parameters keeps whole rows below; otherwise each such function keeps its own.
+    let keep_results: Vec<bool> = n.funcs.iter().map(|f| kept_whole && !param_free && !reads_params(f)).collect();
     let scan: Box<dyn RowSource> = Box::new(FunctionScanOp {
         funcs: n.funcs.clone(),
         with_ordinality: n.with_ordinality,
-        filter: if volatile { None } else { n.filter.clone() },
+        filter: if kept_whole { None } else { n.filter.clone() },
         iters: None,
         done: false,
         ordinal: 0,
         ticks: 0,
         store,
+        results: vec![None; keep_results.len()],
+        keep_results,
         trail: None,
     });
-    if !volatile {
+    if !kept_whole {
         return Ok(scan);
     }
     let kept = crate::node_basic::materialize(scan, param_free, None);
@@ -605,7 +635,11 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            store: None, ticks: 0, trail: None,
+            store: None,
+            keep_results: Vec::new(),
+            results: Vec::new(),
+            ticks: 0,
+            trail: None,
         }
     }
 

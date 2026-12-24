@@ -124,6 +124,8 @@ pub enum PropValue {
     Text(String),
     List(Vec<String>),
     Int(i64),
+    /// A number already written with its digits, such as a time in milliseconds.
+    Number(String),
     Bool(bool),
     /// Properties under a name of their own, in the formats that nest.
     Group(Vec<Prop>),
