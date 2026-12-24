@@ -223,7 +223,7 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
                 parts
                     .into_iter()
                     .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes))
-                    .and_then(|()| escaped_text(bytes, encoding))
+                    .and_then(|()| escaped_text(&bytes, encoding))
                     // PostgreSQL gives no position for bytes that are not text in the encoding.
                     .map_err(|e| {
                         let at = pos.filter(|_| e.sqlstate != SqlState::CHARACTER_NOT_IN_REPERTOIRE);
@@ -451,7 +451,7 @@ fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
     // Bytes of the database encoding: `\x` and octal escapes may only form valid text together.
     let mut out: Vec<u8> = Vec::with_capacity(body.len());
     decode_escape_bytes(body, encoding, &mut out)?;
-    escaped_text(out, encoding)
+    escaped_text(&out, encoding)
 }
 
 /// The bytes of one quoted fragment of an escape string, appended to `out`. A continued literal is
@@ -570,8 +570,8 @@ pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) 
 }
 
 /// The string the decoded bytes of a whole literal spell.
-pub(crate) fn escaped_text(out: Vec<u8>, encoding: i32) -> Result<String> {
-    server_text(encoding, &out).map(Cow::into_owned)
+pub(crate) fn escaped_text(out: &[u8], encoding: i32) -> Result<String> {
+    server_text(encoding, out).map(Cow::into_owned)
 }
 
 // ---------------------------------------------------------------------------------------------

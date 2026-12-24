@@ -624,6 +624,8 @@ impl<'a> CatalogTxn<'a> {
             concurrently: false,
             only: false,
         };
+        // The trigger of a deferrable key follows its constraint, also in OID.
+        let triggers = if spec.deferrable { vec![self.new_oid()?] } else { Vec::new() };
         let index = match existing {
             None => self.create_index_internal(&ispec, Some(coid), primary, !spec.deferrable)?,
             Some(index) => {
@@ -665,6 +667,7 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: None,
             parent: 0,
+            triggers,
         };
         self.put(CatalogObject::Constraint(con))?;
         if existing.is_none() {
@@ -752,7 +755,7 @@ impl<'a> CatalogTxn<'a> {
         let columns = idx.key_columns().iter().map(|k| k.column.unwrap_or(0)).collect();
         self.put(CatalogObject::Index(idx))?;
 
-        let con = Constraint {
+        let mut con = Constraint {
             oid: coid,
             name,
             namespace: rel.namespace,
@@ -773,7 +776,9 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: None,
             parent: 0,
+            triggers: Vec::new(),
         };
+        con.triggers = self.trigger_oids(&con)?;
         self.put(CatalogObject::Constraint(con))?;
         self.con_record_index_created(index);
         self.record_created(ObjectAddress::constraint(coid));
@@ -856,6 +861,7 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: Some(Self::bind_self_deps(expr, table)),
             parent: 0,
+            triggers: Vec::new(),
         };
         self.put(CatalogObject::Constraint(con))?;
         self.record_created(ObjectAddress::constraint(oid));
@@ -1087,7 +1093,7 @@ impl<'a> CatalogTxn<'a> {
 
         let validated = spec.enforced && (creating || !spec.not_valid);
         let oid = self.new_oid()?;
-        let con = Constraint {
+        let mut con = Constraint {
             oid,
             name,
             namespace: rel.namespace,
@@ -1123,7 +1129,9 @@ impl<'a> CatalogTxn<'a> {
             }),
             check: None,
             parent: 0,
+            triggers: Vec::new(),
         };
+        con.triggers = self.trigger_oids(&con)?;
         self.put(CatalogObject::Constraint(con))?;
         self.record_created(ObjectAddress::constraint(oid));
         if !creating && validated {
@@ -1285,6 +1293,7 @@ impl<'a> CatalogTxn<'a> {
             fk: None,
             check: None,
             parent: 0,
+            triggers: Vec::new(),
         };
         self.put(CatalogObject::Constraint(con))?;
         self.update_relation(table, |r| {
@@ -1546,19 +1555,19 @@ impl<'a> CatalogTxn<'a> {
         if !changed {
             return Ok(());
         }
-        self.update_constraint(con.oid, |c| {
-            c.deferrable = new_deferrable;
-            c.initially_deferred = new_deferred;
-            c.enforced = new_enforced;
-            c.validated = new_validated;
-            Ok(())
-        })?;
-        for below in self.derived_foreign_keys(con.oid) {
-            self.update_constraint(below, |c| {
+        let below = self.derived_foreign_keys(con.oid);
+        for oid in std::iter::once(con.oid).chain(below) {
+            // PG makes the triggers of a key that is enforced from now on, and drops those of one that no longer is.
+            let as_enforced = Constraint { enforced: new_enforced, ..con.clone() };
+            let triggers = if new_enforced == con.enforced { None } else { Some(self.trigger_oids(&as_enforced)?) };
+            self.update_constraint(oid, |c| {
                 c.deferrable = new_deferrable;
                 c.initially_deferred = new_deferred;
                 c.enforced = new_enforced;
                 c.validated = new_validated;
+                if let Some(triggers) = triggers {
+                    c.triggers = triggers;
+                }
                 Ok(())
             })?;
         }
@@ -1566,6 +1575,11 @@ impl<'a> CatalogTxn<'a> {
             self.follow_up(FollowUp::ValidateForeignKey { table, constraint: con.oid });
         }
         Ok(())
+    }
+
+    /// OIDs for the triggers of the new constraint `con`.
+    pub(crate) fn trigger_oids(&mut self, con: &Constraint) -> Result<Vec<Oid>> {
+        (0..con.trigger_count()).map(|_| self.new_oid()).collect()
     }
 
     /// Find the UNIQUE/PRIMARY index of `ref_table` whose key column set equals `ref_attnums` (any

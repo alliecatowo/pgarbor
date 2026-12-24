@@ -300,7 +300,9 @@ pub fn build_result(_node: &PlanNode, n: &ResultNode, b: &mut BuildCtx) -> Resul
 struct SeqScanSource {
     /// Which rows to look up by ctid instead of reading all.
     tid: Option<Rc<TidSearch>>,
-    /// Row ids still to return, once the look-up is made.
+    /// The look-up is made, or the start of the range found.
+    started: bool,
+    /// Row ids still to return, if a look-up found them.
     found: Option<VecDeque<u64>>,
     /// Row id of the row returned last.
     last: Option<u64>,
@@ -339,9 +341,21 @@ impl RowSource for SeqScanSource {
         }
         self.last = None;
         let tid = self.tid.clone();
-        let look_up = tid.as_ref().filter(|t| !t.is_range());
-        if let (Some(search), None) = (look_up, &self.found) {
-            self.found = Some(rows_with_ctid(ex, &self.td, search)?);
+        if let Some(search) = tid.as_ref().filter(|_| !self.started) {
+            self.started = true;
+            if !search.is_range() {
+                self.found = Some(rows_with_ctid(ex, &self.td, search)?);
+            } else if let Some((lo, hi)) = ctid_range(ex, search)? {
+                // Rows without a version of their own yet are stored in the order of their ctids.
+                if ex.txn().rows_moved(self.td.oid)? {
+                    self.found = Some(rows_by_slot(ex, &self.td, &|slot| (lo..=hi).contains(&slot))?.into_values().collect());
+                } else {
+                    self.cursor.seek(lo, hi);
+                }
+            } else {
+                self.done = true;
+                return Ok(None);
+            }
         }
         loop {
             ex.tick(&mut self.counter)?;
@@ -372,11 +386,6 @@ impl RowSource for SeqScanSource {
             }
             ex.push_system_columns(&mut row, self.td.oid, &version, &self.system)?;
             crate::toast::add_stored_forms(ex, &mut row, &self.td, rowid, &self.system)?;
-            if let Some(range) = tid.as_ref().filter(|t| t.is_range()) {
-                if !passes(ex, &range.conds, &row)? {
-                    continue;
-                }
-            }
             if eval_opt_qual(ex, &self.filter, &row)? {
                 self.last = Some(rowid);
                 return Ok(Some(row));
@@ -399,6 +408,7 @@ impl RowSource for SeqScanSource {
         self.locked = false;
         self.done = false;
         self.last = None;
+        self.started = false;
         self.found = None;
         Ok(())
     }
@@ -411,6 +421,41 @@ fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool>
         }
     }
     Ok(true)
+}
+
+/// The ctids between the ends of `search`, as row ids. `None` when there are none.
+fn ctid_range(ex: &mut Executor, search: &TidSearch) -> Result<Option<(u64, u64)>> {
+    let (mut lo, mut hi) = (1, u64::MAX);
+    for test in &search.tests {
+        let TidTest::End { upper, inclusive, value } = test else {
+            return Err(PgError::internal("a condition of a tid range scan is no end of a range"));
+        };
+        let end = eval(ex, value, &[])?;
+        if end.is_null() {
+            return Ok(None);
+        }
+        if *upper {
+            hi = hi.min(tid::rows_up_to(&end, *inclusive)?);
+        } else {
+            lo = lo.max(tid::rows_up_to(&end, !*inclusive)? + 1);
+        }
+    }
+    Ok((lo <= hi).then_some((lo, hi)))
+}
+
+/// Row ids of the rows with a ctid that `wanted` accepts, in the order of their ctids. Reads the whole table.
+fn rows_by_slot(ex: &mut Executor, td: &TableDesc, wanted: &dyn Fn(u64) -> bool) -> Result<BTreeMap<u64, u64>> {
+    let mut at = BTreeMap::new();
+    let mut cursor = HeapCursor::for_query(td.oid);
+    let none = vec![false; td.ncols()];
+    let mut ticks = 0;
+    while let Some((rowid, version, _)) = cursor.next_version(ex, td, Some(&none))? {
+        ex.tick(&mut ticks)?;
+        if wanted(version.slot) {
+            at.insert(version.slot, rowid);
+        }
+    }
+    Ok(at)
 }
 
 /// Row ids of the rows whose ctid `search` names, in the order of their ctids.
@@ -441,15 +486,7 @@ fn rows_with_ctid(ex: &mut Executor, td: &TableDesc, search: &TidSearch) -> Resu
         }
     }
     if at.len() < slots.len() {
-        let mut cursor = HeapCursor::for_query(td.oid);
-        let none = vec![false; td.ncols()];
-        let mut ticks = 0;
-        while let Some((rowid, version, _)) = cursor.next_version(ex, td, Some(&none))? {
-            ex.tick(&mut ticks)?;
-            if slots.contains(&version.slot) {
-                at.insert(version.slot, rowid);
-            }
-        }
+        at = rows_by_slot(ex, td, &|slot| slots.contains(&slot))?;
     }
     rowids.extend(at.into_values());
     Ok(rowids)
@@ -474,6 +511,7 @@ pub fn build_seq_scan(_node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result
         table_name: n.table.name.clone(),
         td,
         tid: n.tid.as_deref().map(|t| Rc::new(t.clone())),
+        started: false,
         found: None,
         last: None,
         filter: n.filter.clone(),
@@ -683,6 +721,7 @@ impl IndexScanSource {
                     }
                 }
                 self.cur_done = true;
+                ascending_postings(self.buf.make_contiguous());
             } else {
                 let batch = self.fetch_batch(ex)?;
                 self.cur_done = batch.len() < SCAN_BATCH;
@@ -692,6 +731,17 @@ impl IndexScanSource {
                 self.buf.extend(batch);
             }
         }
+    }
+}
+
+/// The entries of an interval are read from the end. Those of one posting list still come in row order.
+fn ascending_postings(entries: &mut [Entry]) {
+    let same = |a: &Entry, b: &Entry| {
+        let list = index_key::posting(&a.0, &a.1);
+        list.is_some() && list == index_key::posting(&b.0, &b.1)
+    };
+    for run in entries.chunk_by_mut(same) {
+        run.reverse();
     }
 }
 

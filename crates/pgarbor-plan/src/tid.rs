@@ -12,18 +12,25 @@ fn is_ctid(e: &BoundExpr, rt: u32) -> bool {
     matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt && c.attnum == CTID_ATTNUM)
 }
 
-/// The operator and value of `ctid OP value`, or of the same condition written the other way round.
+/// The operator and value of `ctid OP value`, also of the same condition written the other way round.
 fn comparison(e: &BoundExpr, rt: u32) -> Option<(&str, &BoundExpr)> {
     let ExprKind::Op(o) = &e.kind else { return None };
     let [l, r] = o.args.as_slice() else { return None };
-    let value = if is_ctid(l, rt) {
-        r
+    let (value, name) = if is_ctid(l, rt) {
+        (r, o.op.name.as_str())
     } else if is_ctid(r, rt) {
-        l
+        let turned = match o.op.name.as_str() {
+            "<" => ">",
+            "<=" => ">=",
+            ">" => "<",
+            ">=" => "<=",
+            same => same,
+        };
+        (l, turned)
     } else {
         return None;
     };
-    (o.op.op < FIRST_NORMAL_OID && value.ty.oid == oids::TID && value_ok(value, rt, false)).then_some((o.op.name.as_str(), value))
+    (o.op.op < FIRST_NORMAL_OID && value.ty.oid == oids::TID && value_ok(value, rt, false)).then_some((name, value))
 }
 
 /// Conditions one of which holds for every row that passes `q`, each naming single rows.
@@ -60,8 +67,18 @@ pub(crate) fn searches(quals: &[BoundExpr], rt: u32) -> Vec<TidSearch> {
         // The scan can only be this one.
         return vec![search(found.swap_remove(i))];
     }
-    let ends = quals.iter().filter(|q| matches!(comparison(q, rt), Some(("<" | "<=" | ">" | ">=", _))));
-    let ends: Vec<_> = ends.map(|q| (q.clone(), TidTest::End)).collect();
+    let end = |q: &BoundExpr| {
+        let (op, value) = comparison(q, rt)?;
+        let (upper, inclusive) = match op {
+            "<" => (true, false),
+            "<=" => (true, true),
+            ">" => (false, false),
+            ">=" => (false, true),
+            _ => return None,
+        };
+        Some((q.clone(), TidTest::End { upper, inclusive, value: value.clone() }))
+    };
+    let ends: Vec<_> = quals.iter().filter_map(end).collect();
     let range = (!ends.is_empty()).then(|| search(ends));
     found.into_iter().next().map(search).into_iter().chain(range).collect()
 }

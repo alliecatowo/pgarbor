@@ -1,0 +1,154 @@
+//! `MIN` and `MAX` without grouping as the first row of an index in the right order (PG `planagg.c`).
+use pgarbor_common::{Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{Aggref, BoundExpr, ExprKind, NullTest, SubLinkKind, SubPlanRef};
+use pgarbor_types::catalog_data::{AggKind, Volatility};
+use pgarbor_types::{oids, Datum, TypeId};
+
+use crate::context::PlannerState;
+use crate::index;
+use crate::logical::{LogicalAggregate, LogicalNode, LogicalScan, ScanReads, ScanSource};
+use crate::plan::{Estimate, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
+use crate::scan_cost::{Cost, FUZZ};
+use crate::sort_limit::columns_of;
+use crate::wanted::{RowCount, Share};
+
+/// One aggregate and the way to its row.
+struct First<'a> {
+    call: &'a Aggref,
+    scan: PlanNode,
+}
+
+/// The aggregate `call` if the first row in some order answers it, and whether that order descends
+/// (`can_minmax_aggs`).
+fn as_first(e: &BoundExpr) -> Option<(&Aggref, bool)> {
+    let ExprKind::Aggref(call) = &e.kind else { return None };
+    let descending = match call.name.as_str() {
+        "min" => false,
+        "max" => true,
+        _ => return None,
+    };
+    let [arg] = call.args.as_slice() else { return None };
+    let plain = call.agg < FIRST_NORMAL_OID && call.kind == AggKind::Normal && call.levels_up == 0;
+    let whole = call.order_by.is_empty() && call.filter.is_none();
+    // `IS NOT NULL` looks into a composite value.
+    let usable = arg.volatility() == Volatility::Immutable && arg.ty.oid != oids::RECORD && !arg.contains_sublink();
+    (plain && whole && usable).then_some((call, descending))
+}
+
+/// The plan of `a`, whose input is `child` when it reads all rows, by one index lookup per aggregate. `None` when an
+/// index is missing or dearer. `having` is the condition on the result.
+pub(crate) fn by_index(
+    st: &mut PlannerState,
+    a: &LogicalAggregate,
+    child: &PlanNode,
+    transitions: f64,
+    having: Option<&BoundExpr>,
+) -> Result<Option<PlanNode>> {
+    if !a.group_exprs.is_empty() || a.grouping_sets.is_some() || a.aggrefs.is_empty() {
+        return Ok(None);
+    }
+    let LogicalNode::Scan(scan) = &a.input.node else { return Ok(None) };
+    let ScanSource::Table { is_virtual: false, .. } = &scan.source else { return Ok(None) };
+    let foreign = |q: &BoundExpr| {
+        q.contains_sublink() || q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0))
+    };
+    if scan.with_rowid || !scan.system.is_empty() || st.is_inherit_scan(a.input.level, scan.rt_index) || scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(foreign) {
+        return Ok(None);
+    }
+    let Some(calls) = a.aggrefs.iter().map(as_first).collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let mut found: Vec<First> = Vec::with_capacity(calls.len());
+    for (call, descending) in calls {
+        if found.iter().any(|f| f.call.agg == call.agg && f.call.args == call.args) {
+            // `MIN(DISTINCT x)` next to `MIN(x)`.
+            continue;
+        }
+        let Some(arg) = call.args.first() else { return Ok(None) };
+        let Some(plan) = first_row(st, scan, arg, descending)? else { return Ok(None) };
+        found.push(First { call, scan: plan });
+    }
+    let one = Share { limit: Some(RowCount::Known(1.0)), ..Share::default() };
+    let cost_of = |n: &PlanNode| one.limited(Cost { startup: n.est.startup_cost, total: n.est.total_cost }, n.est.rows).0;
+    let lookups: f64 = found.iter().map(|f| cost_of(&f.scan).total).sum();
+    let per_row = crate::cost::CPU_OPERATOR_COST * transitions;
+    let whole = child.est.total_cost + per_row * child.est.rows;
+    // The other plan was found first and wins when both cost the same.
+    let (indexed, all) = (lookups + crate::cost::CPU_TUPLE_COST, whole + crate::cost::CPU_TUPLE_COST);
+    if indexed > all || (all <= indexed * FUZZ && whole <= lookups * FUZZ) {
+        return Ok(None);
+    }
+
+    let mut results = Vec::with_capacity(found.len());
+    for First { call, scan: plan } in &found {
+        let names = st.range_names.get(a.input.level as usize).cloned().unwrap_or_default();
+        let level = st.enter_level(names);
+        st.leave_level();
+        let mut plan = plan.clone();
+        plan.level = level;
+        let Some(arg) = call.args.first() else { return Ok(None) };
+        let cost = cost_of(&plan);
+        let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: 1.0, width: plan.est.width };
+        let out = vec![OutCol { name: call.name.clone(), ty: arg.ty }];
+        let mut value = PlanNode::new(NodeKind::Project(Box::new(ProjectNode { input: plan, exprs: vec![arg.clone()] })), out.clone());
+        value.vars = vec![arg.clone()];
+        value.est = value_est(&value);
+        value.level = level;
+        let count = Some(BoundExpr::constant(Datum::Int8(1), TypeId::INT8));
+        let limit = LimitNode { input: value, count, offset: None, with_ties: false, ties_keys: Vec::new() };
+        let mut limit = PlanNode::new(NodeKind::Limit(Box::new(limit)), out);
+        limit.vars = vec![arg.clone()];
+        limit.est = est;
+        limit.level = level;
+        let plan_id = st.subplans.len() as u32;
+        let volatility = Volatility::Stable;
+        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params: 0, is_initplan: true, volatility });
+        results.push((*call, plan_id));
+    }
+    let value_of = |call: &Aggref, ty: TypeId, collation| {
+        let (_, plan_id) = results.iter().find(|(c, _)| c.agg == call.agg && c.args == call.args)?;
+        let sub = SubPlanRef { plan_id: *plan_id, kind: SubLinkKind::Scalar, test: None, ops: Vec::new(), eq_ops: Vec::new(), args: Vec::new(), use_hash: false };
+        Some(BoundExpr { collation, ..BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty) })
+    };
+    let replaced = |e: BoundExpr| {
+        e.transform(&mut |n: BoundExpr| {
+            let value = match &n.kind {
+                ExprKind::Aggref(call) => value_of(call, n.ty, n.collation),
+                _ => None,
+            };
+            Ok(value.unwrap_or(n))
+        })
+    };
+    let exprs = a.aggrefs.iter().cloned().map(&replaced).collect::<Result<Vec<_>>>()?;
+    let one_time_filter = having.cloned().map(&replaced).transpose()?;
+    let out = child_out(a);
+    let mut node = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter, unscanned: Vec::new() }), out);
+    node.vars = a.aggrefs.clone();
+    node.est = Estimate { startup_cost: lookups, total_cost: indexed, rows: 1.0, width: crate::cost::output_width(&node.out) };
+    Ok(Some(node))
+}
+
+/// The scan that starts with the row of the least value of `arg`, or of the greatest one.
+fn first_row(st: &mut PlannerState, scan: &LogicalScan, arg: &BoundExpr, descending: bool) -> Result<Option<PlanNode>> {
+    let test = NullTest { arg: arg.clone(), is_null: false, row_semantics: false };
+    let mut quals = vec![BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL)];
+    quals.extend(scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).filter(|q| **q != quals[0]).cloned().collect::<Vec<_>>());
+    crate::planner::drop_null_tests(st, scan, &mut quals);
+    let reads = scan.reads.as_ref().map(|_| ScanReads { columns: columns_of(std::slice::from_ref(arg)), ..ScanReads::default() });
+    let scan = LogicalScan { quals, reads, ..scan.clone() };
+    let expr = arg.clone();
+    for nulls_first in [descending, !descending] {
+        let key = SortKeySpec { expr: expr.clone(), descending, nulls_first, collation: 0, using_op: None };
+        if let Some(plan) = index::first_in_order(st, &scan, vec![key])? {
+            return Ok(Some(plan));
+        }
+    }
+    Ok(None)
+}
+
+fn value_est(node: &PlanNode) -> Estimate {
+    node.children().first().map_or_else(Estimate::default, |c| c.est)
+}
+
+fn child_out(a: &LogicalAggregate) -> Vec<OutCol> {
+    let name = |e: &BoundExpr| if let ExprKind::Aggref(c) = &e.kind { c.name.clone() } else { "?column?".to_string() };
+    a.aggrefs.iter().map(|e| OutCol { name: name(e), ty: e.ty }).collect()
+}

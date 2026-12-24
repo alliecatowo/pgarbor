@@ -25,6 +25,7 @@
 pub mod coerce;
 mod collation;
 pub mod inline;
+pub mod inline_builtin;
 mod inline_volatility;
 pub mod context;
 pub mod copy;

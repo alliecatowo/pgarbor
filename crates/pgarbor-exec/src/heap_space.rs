@@ -501,7 +501,7 @@ struct Found {
     dead_entries: u64,
     live_chunks: u64,
     chunks: u64,
-    /// Toast pages up to and including the last one with a dead chunk.
+    /// Pages of the TOAST table up to the last dead chunk.
     dead_toast_end: u32,
 }
 
@@ -630,6 +630,7 @@ impl Survey {
                 self.found.dead_rows += dead.left;
                 self.found.dead_entries += dead.left;
                 flag(&mut self.referenced, page);
+                flag(&mut self.changed, page);
             }
         }
         if dead.versions + dead.stubs + dead.hole == 0 {

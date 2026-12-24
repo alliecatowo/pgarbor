@@ -209,6 +209,20 @@ fn with_check_options(
     Ok(())
 }
 
+/// The WHERE clause of the wrapper [`wrap_select`] builds: an AND with one argument for each security level.
+fn by_level(quals: Vec<BoundExpr>) -> Option<BoundExpr> {
+    let and = BoolExpr { op: BoolOp::And, args: quals };
+    (!and.args.is_empty()).then(|| BoundExpr::new(ExprKind::Bool(Box::new(and)), TypeId::BOOL))
+}
+
+/// The conditions of a [`wrap_select`] wrapper, one for each security level.
+pub fn security_levels(where_: BoundExpr) -> Vec<BoundExpr> {
+    match where_.kind {
+        ExprKind::Bool(b) if b.op == BoolOp::And => b.args,
+        kind => vec![BoundExpr { kind, ..where_ }],
+    }
+}
+
 /// Security quals for a DML target (UPDATE/DELETE; module docs): the command's USING quals, then the
 /// SELECT ones when `reads` (the statement references the table's columns). Over rt 1.
 pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> Result<Vec<BoundExpr>> {
@@ -221,15 +235,6 @@ pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) ->
         security_quals(b, rel, RlsCmd::Select, &mut out)?;
     }
     Ok(out)
-}
-
-/// The `AND` of `quals`, `None` if there are none.
-fn conjunction(mut quals: Vec<BoundExpr>) -> Option<BoundExpr> {
-    match quals.len() {
-        0 => None,
-        1 => quals.pop(),
-        _ => Some(BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: quals })), TypeId::BOOL)),
-    }
 }
 
 /// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that requires
@@ -265,7 +270,7 @@ pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
         }
     }
     sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
-    sel.where_ = conjunction(quals);
+    sel.where_ = by_level(quals);
     Ok(())
 }
 
@@ -323,7 +328,7 @@ pub fn wrap_select(b: &mut Binder, rel: &Relation, entry: RangeEntry) -> Result<
         target_list.push(TargetEntry { expr: BoundExpr::column(0, 1, attnum, ty), name: name.clone(), junk: false, origin });
         output.push(OutputColumn { name, ty, origin });
     }
-    let where_ = conjunction(quals);
+    let where_ = by_level(quals);
     let has_sublinks = where_.as_ref().is_some_and(|w| w.contains_sublink());
     let sel = BoundSelect {
         range_table: vec![inner],

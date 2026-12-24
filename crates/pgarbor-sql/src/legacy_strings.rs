@@ -168,19 +168,13 @@ fn literal(
             tokens.push(token);
             escaped |= body.contains('\\');
             let at = body.find('\\').map(|slash| src.pos_of_byte(quote + 1 + slash));
-            decode_escape_bytes(body, src.encoding(), &mut bytes).map_err(|mut e| {
-                if e.sqlstate == SqlState::CHARACTER_NOT_IN_REPERTOIRE {
-                    e.position = None;
-                    return e;
-                }
-                diag::with_position(e, at)
-            })?;
+            decode_escape_bytes(body, src.encoding(), &mut bytes).map_err(|e| diag::with_position(e, at))?;
         }
         match continuation(b, end) {
             Some(next) if closed => (quote, token) = (next, next),
             _ => {
                 if escaped {
-                    let mut value = escaped_text(std::mem::take(&mut bytes), src.encoding())?;
+                    let mut value = escaped_text(&std::mem::take(&mut bytes), src.encoding())?;
                     for token in tokens {
                         values.insert(token, std::mem::take(&mut value));
                     }

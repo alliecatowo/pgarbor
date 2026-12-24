@@ -850,6 +850,7 @@ mod tests {
             fk: None,
             check: if kind == ConstraintKind::Check { Some(StoredExpr::new("true")) } else { None },
             parent: 0,
+            triggers: Vec::new(),
         }
     }
 

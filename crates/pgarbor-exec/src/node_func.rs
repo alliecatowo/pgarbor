@@ -31,6 +31,7 @@ use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
 use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
 use crate::runtime::{Executor, Row, RowSource};
+use crate::store_space::SharedStore;
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
 struct FunctionScanOp {
@@ -45,9 +46,22 @@ struct FunctionScanOp {
     /// Rows produced before the filter (the ordinality counter).
     ordinal: i64,
     ticks: u32,
+    /// With statistics: what `JSON_TABLE` or `XMLTABLE` keeps (PG `TableFuncScan`).
+    store: Option<SharedStore>,
 }
 
 impl FunctionScanOp {
+    /// The rows of `JSON_TABLE` or `XMLTABLE`, which PG puts into a store before it returns the first one.
+    fn keep(&self, ex: &Executor, rows: &[Row]) {
+        if let Some(store) = &self.store {
+            let mut store = store.borrow_mut();
+            store.open();
+            for row in rows {
+                store.add(ex.cx, row);
+            }
+        }
+    }
+
     /// Evaluate every function over the empty row (module docs).
     fn start(&self, ex: &mut Executor) -> Result<Vec<Option<SrfIter>>> {
         let mut iters: Vec<Option<SrfIter>> = Vec::with_capacity(self.funcs.len());
@@ -60,10 +74,12 @@ impl FunctionScanOp {
                 }
                 ExprKind::JsonTable(table) => {
                     let rows = crate::eval_json::json_table_rows(ex, table, &[])?;
+                    self.keep(ex, &rows);
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
                 }
                 ExprKind::Xml(table) if matches!(table.op, XmlOp::Table { .. }) => {
                     let rows = crate::eval_xml::table_rows(ex, table, &[])?;
+                    self.keep(ex, &rows);
                     Box::new(rows.into_iter().map(|r| Ok(Datum::Record(r))))
                 }
                 _ => {
@@ -157,6 +173,9 @@ impl RowSource for FunctionScanOp {
         self.iters = None;
         self.done = false;
         self.ordinal = 0;
+        if let Some(store) = &self.store {
+            store.borrow_mut().renew();
+        }
         Ok(())
     }
 }
@@ -341,8 +360,12 @@ impl RowSource for ProjectSetOp {
 
 pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     // A leaf: no children to build (and no node numbering beyond this node's own).
-    let _ = node;
-    let _ = b;
+    let table = matches!(n.funcs.as_slice(), [f] if match &f.expr.kind {
+        ExprKind::JsonTable(_) => true,
+        ExprKind::Xml(xml) => matches!(xml.op, XmlOp::Table { .. }),
+        _ => false,
+    });
+    let store = if table { b.store(node.out_types()) } else { None };
     // PG keeps the rows the functions returned and replays them on rescan unless a parameter the
     // functions read changed, so volatile functions do not run again. The filter is evaluated above
     // the kept rows, on every pass. Other functions give the same rows when re-run.
@@ -357,11 +380,12 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
         done: false,
         ordinal: 0,
         ticks: 0,
+        store,
     });
     if !volatile {
         return Ok(scan);
     }
-    let kept = crate::node_basic::materialize(scan, param_free);
+    let kept = crate::node_basic::materialize(scan, param_free, None);
     Ok(match &n.filter {
         Some(predicate) => crate::node_basic::filter(kept, predicate.clone()),
         None => kept,
@@ -473,7 +497,7 @@ mod tests {
             iters: None,
             done: false,
             ordinal: 0,
-            ticks: 0,
+            store: None, ticks: 0,
         }
     }
 

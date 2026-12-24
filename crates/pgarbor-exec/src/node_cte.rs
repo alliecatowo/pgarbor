@@ -36,6 +36,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use pgarbor_common::time::Instant;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::plan::{CteBodyPlan, CteDef, CteScan, OutCol, Plan, PlanNode, WorkTableScan};
 use pgarbor_sql::ir::BoundExpr;
@@ -43,7 +44,7 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::eval_opt_qual;
-use crate::runtime::{CteBodyRt, CteRt, CteState, Executor, RecStream, Row, RowSource};
+use crate::runtime::{CteBodyRt, CteRt, CteState, Executor, RecStream, Row, RowSource, UnionStats};
 use crate::sortutil::row_key_bytes;
 
 /// `CteScan` operator (module docs).
@@ -57,6 +58,9 @@ struct CteScanOp {
 impl RowSource for CteScanOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         let idx = cte_index(ex, self.cte_id)?;
+        if let Some(store) = ex.rt.ctes[idx].store.as_ref().filter(|_| self.pos == 0 && !ex.rt.ctes[idx].rows.is_empty()) {
+            store.borrow_mut().rewind();
+        }
         loop {
             let row = loop {
                 if let Some(r) = ex.rt.ctes[idx].rows.get(self.pos) {
@@ -64,7 +68,8 @@ impl RowSource for CteScanOp {
                 }
                 match ex.rt.ctes[idx].state {
                     CteState::Done => return Ok(None),
-                    _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Modify(_)) => advance_modify(ex, idx)?,
+                    // The rows are made as they are read: a `LIMIT` above can leave the rest.
+                    _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Modify(_) | CteBodyRt::Query(_)) => advance_rows(ex, idx)?,
                     CteState::Streaming => advance_recursive(ex, idx)?,
                     _ if matches!(ex.rt.ctes[idx].body, CteBodyRt::Recursive { .. }) => advance_recursive(ex, idx)?,
                     _ => ensure_cte(ex, self.cte_id)?,
@@ -164,6 +169,9 @@ fn check_width(node: &PlanNode, def: &CteDef) -> Result<()> {
 pub fn build_cte_scan(node: &PlanNode, n: &CteScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let def = def_for(b.plan, n.cte_id)?;
     check_width(node, def)?;
+    if let Some(store) = b.cte_store(def) {
+        b.stores.push((b.node(), vec![store]));
+    }
     Ok(Box::new(CteScanOp { cte_id: n.cte_id, filter: n.filter.clone(), pos: 0, skipped: 0 }))
 }
 
@@ -181,9 +189,17 @@ pub fn build_worktable_scan(node: &PlanNode, n: &WorkTableScan, b: &mut BuildCtx
 
 /// Runtime form of one CTE definition (module docs).
 pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
+    let mut union = None;
     let body = match &def.body {
         CteBodyPlan::Query(node) => CteBodyRt::Query(b.child(node)?),
         CteBodyPlan::Recursive { non_recursive, recursive, union_all, collations } => {
+            let node = b.add_node();
+            let types: Vec<TypeId> = def.columns.iter().map(|c| c.ty).collect();
+            // PostgreSQL has made both tables before it runs.
+            if let (Some(working), Some(next)) = (b.open_store(types.clone()), b.open_store(types)) {
+                b.stores.push((node, vec![Rc::clone(&working), Rc::clone(&next)]));
+                union = Some(UnionStats { node, working, next });
+            }
             let nr = b.child(non_recursive)?;
             let rec = b.child(recursive)?;
             CteBodyRt::Recursive { non_recursive: nr, recursive: rec, union_all: *union_all, collations: collations.clone() }
@@ -204,18 +220,10 @@ pub fn build_cte_rt(def: &CteDef, b: &mut BuildCtx) -> Result<CteRt> {
         rows: Rc::new(Vec::new()),
         worktable: Rc::new(RefCell::new(Vec::new())),
         stream: RecStream::default(),
+        epoch: 0,
+        store: b.cte_store(def),
+        union,
     })
-}
-
-/// Drain an operator to exhaustion, polling interrupts every 1024 rows.
-fn drain_rows(ex: &mut Executor, op: &mut dyn RowSource) -> Result<Vec<Row>> {
-    let mut out: Vec<Row> = Vec::new();
-    let mut ticks: u32 = 0;
-    while let Some(row) = op.next(ex)? {
-        out.push(row);
-        ex.tick(&mut ticks)?;
-    }
-    Ok(out)
 }
 
 /// `true` when `row` is new for the CTE (and remembers it). Always `true` for `UNION ALL`.
@@ -229,18 +237,30 @@ fn admit(ex: &Executor, stream: &mut RecStream, columns: &[OutCol], collations: 
     Ok(stream.seen.insert(key))
 }
 
-/// Pull one RETURNING row of a data-modifying CTE into `rows`; the CTE is `Done` when none is left.
-fn advance_modify(ex: &mut Executor, idx: usize) -> Result<()> {
+/// Add a row to those of CTE `idx`.
+fn keep_row(ex: &mut Executor, idx: usize, row: Row) {
+    if let Some(store) = &ex.rt.ctes[idx].store {
+        store.borrow_mut().add(ex.cx, &row);
+    }
+    Rc::make_mut(&mut ex.rt.ctes[idx].rows).push(row);
+}
+
+/// Pull one row of a query, or one RETURNING row of a data-modifying CTE, into `rows`; the CTE is `Done` when none is
+/// left.
+fn advance_rows(ex: &mut Executor, idx: usize) -> Result<()> {
     let mut body = std::mem::replace(&mut ex.rt.ctes[idx].body, CteBodyRt::Taken);
     ex.rt.ctes[idx].state = CteState::Running;
+    // What the readers do between two rows does not outdate what the operators of the body have buffered.
+    let readers = std::mem::replace(&mut ex.rt.epoch, ex.rt.ctes[idx].epoch);
     let result = match &mut body {
-        CteBodyRt::Modify(op) => op.next(ex),
+        CteBodyRt::Modify(op) | CteBodyRt::Query(op) => op.next(ex),
         _ => Err(PgError::internal("CTE body is already being evaluated")),
     };
+    ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
     ex.rt.ctes[idx].body = body;
     ex.rt.ctes[idx].state = CteState::Streaming;
     match result? {
-        Some(row) => Rc::make_mut(&mut ex.rt.ctes[idx].rows).push(row),
+        Some(row) => keep_row(ex, idx, row),
         None => ex.rt.ctes[idx].state = CteState::Done,
     }
     Ok(())
@@ -254,6 +274,9 @@ fn advance_recursive(ex: &mut Executor, idx: usize) -> Result<()> {
     let mut body = std::mem::replace(&mut ex.rt.ctes[idx].body, CteBodyRt::Taken);
     let prev = ex.rt.ctes[idx].state;
     ex.rt.ctes[idx].state = CteState::Running;
+    let node = ex.rt.ctes[idx].union.as_ref().map(|u| u.node);
+    let began = node.map(|_| Instant::now());
+    let readers = std::mem::replace(&mut ex.rt.epoch, ex.rt.ctes[idx].epoch);
     let result = match &mut body {
         CteBodyRt::Recursive { non_recursive, recursive, union_all, collations } => {
             step_recursive(ex, idx, &mut **non_recursive, &mut **recursive, *union_all, collations)
@@ -261,6 +284,19 @@ fn advance_recursive(ex: &mut Executor, idx: usize) -> Result<()> {
         _ => Err(PgError::internal("advance of a CTE that is not recursive")),
     };
     ex.rt.ctes[idx].body = body;
+    ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
+    if let (Some(began), Some(node)) = (began, node) {
+        let ms = began.elapsed().as_secs_f64() * 1000.0;
+        if let Some(stats) = &ex.rt.stats {
+            if let Some(actual) = stats.borrow_mut().get_mut(node) {
+                if actual.loops == 0 {
+                    (actual.loops, actual.startup_ms) = (1, ms);
+                }
+                actual.total_ms += ms;
+                actual.rows += if matches!(result, Ok(false)) { 1.0 } else { 0.0 };
+            }
+        }
+    }
     match result {
         Ok(true) => {
             ex.rt.ctes[idx].state = CteState::Done;
@@ -301,8 +337,12 @@ fn step_recursive(
             };
             if let Some(row) = row {
                 if admit(ex, &mut stream, &columns, collations, union_all, &row)? {
+                    if let Some(union) = &ex.rt.ctes[idx].union {
+                        let table = if stream.started { &union.next } else { &union.working };
+                        table.borrow_mut().add(ex.cx, &row);
+                    }
                     stream.working.push(row.clone());
-                    Rc::make_mut(&mut ex.rt.ctes[idx].rows).push(row);
+                    keep_row(ex, idx, row);
                     return Ok(false);
                 }
                 continue;
@@ -311,23 +351,20 @@ fn step_recursive(
             *ex.rt.ctes[idx].worktable.borrow_mut() = std::mem::take(&mut stream.working);
             // A new working table invalidates cached hash/materialize/sort inputs, just like
             // changing a nested-loop parameter. Reusing the old hash table can recurse forever.
-            ex.rt.epoch = ex.rt.epoch.wrapping_add(1);
+            ex.rt.epoch = ex.new_epoch();
+            if let Some(union) = ex.rt.ctes[idx].union.as_mut().filter(|_| stream.started) {
+                union.working.borrow_mut().clear();
+                std::mem::swap(&mut union.working, &mut union.next);
+            }
+            if let Some(union) = &ex.rt.ctes[idx].union {
+                union.working.borrow_mut().rewind();
+            }
             recursive.rescan(ex, &[])?;
             stream.started = true;
         }
     })();
     ex.rt.ctes[idx].stream = stream;
     result
-}
-
-/// Run one CTE body to completion (the body is owned by the caller while it runs).
-fn run_body(ex: &mut Executor, _idx: usize, body: &mut CteBodyRt) -> Result<Vec<Row>> {
-    match body {
-        CteBodyRt::Query(op) => drain_rows(ex, &mut **op),
-        CteBodyRt::Modify(_) => Err(PgError::internal("data-modifying CTE bodies are advanced row by row")),
-        CteBodyRt::Recursive { .. } => Err(PgError::internal("recursive CTE bodies are advanced step by step")),
-        CteBodyRt::Taken => Err(PgError::internal("CTE body is already being evaluated")),
-    }
 }
 
 /// Execute CTE `id` if still pending (module docs).
@@ -341,31 +378,20 @@ pub fn ensure_cte(ex: &mut Executor, id: u32) -> Result<()> {
     }
     match ex.rt.ctes[idx].state {
         CteState::Done => return Ok(()),
-        CteState::Streaming => return Err(PgError::internal("CTE is streaming")),
         CteState::Running => {
             return Err(PgError::internal(format!(
                 "CTE \"{}\" is referenced while it is being evaluated",
                 ex.rt.ctes[idx].name
             )))
         }
-        CteState::Pending => {}
+        CteState::Pending | CteState::Streaming => {}
     }
-    // Take the body out so the operators can run while the CTE runtime is borrowed by `ex`.
-    let mut body = std::mem::replace(&mut ex.rt.ctes[idx].body, CteBodyRt::Taken);
-    ex.rt.ctes[idx].state = CteState::Running;
-    let result = run_body(ex, idx, &mut body);
-    ex.rt.ctes[idx].body = body;
-    match result {
-        Ok(rows) => {
-            ex.rt.ctes[idx].rows = Rc::new(rows);
-            ex.rt.ctes[idx].state = CteState::Done;
-            Ok(())
-        }
-        Err(e) => {
-            ex.rt.ctes[idx].state = CteState::Pending;
-            Err(e)
-        }
+    let mut ticks: u32 = 0;
+    while ex.rt.ctes[idx].state != CteState::Done {
+        advance_rows(ex, idx)?;
+        ex.tick(&mut ticks)?;
     }
+    Ok(())
 }
 
 /// Run the data-modifying CTEs nothing has read (module docs).
@@ -382,7 +408,7 @@ pub fn run_modify_ctes(ex: &mut Executor) -> Result<()> {
         let idx = cte_index(ex, id)?;
         let mut ticks = 0;
         while ex.rt.ctes[idx].state != CteState::Done {
-            advance_modify(ex, idx)?;
+            advance_rows(ex, idx)?;
             ex.tick(&mut ticks)?;
         }
     }
@@ -462,6 +488,9 @@ mod tests {
             rows: Rc::new(Vec::new()),
             worktable: wt,
             stream: RecStream::default(),
+            epoch: 0,
+            store: None,
+            union: None,
         }
     }
 
@@ -480,6 +509,14 @@ mod tests {
         steps(&mut ex)?;
         drop(ex);
         Ok(rt.ctes)
+    }
+
+    fn drain_rows(ex: &mut Executor, op: &mut dyn RowSource) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        while let Some(row) = op.next(ex)? {
+            out.push(row);
+        }
+        Ok(out)
     }
 
     fn int_rows(rows: &Rc<Vec<Row>>) -> Vec<i32> {

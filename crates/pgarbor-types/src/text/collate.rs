@@ -215,30 +215,6 @@ impl TextCollation {
     }
 }
 
-/// The I's of `s` mapped to lower case the Turkic way (`SpecialCasing.txt`, `Before_Dot` and `After_I`): a dot
-/// above that follows `I` makes it `i` and disappears, unless a starter or another mark above comes between them.
-fn turkic_i(s: &str) -> String {
-    let blocks = |c: char| matches!(canonical_combining_class(c), 0 | 230);
-    let mut out = String::with_capacity(s.len());
-    let mut after_i = false;
-    for (at, c) in s.char_indices() {
-        if after_i && c == '\u{307}' {
-            after_i = false;
-            continue;
-        }
-        after_i &= !blocks(c);
-        match c {
-            'I' => {
-                after_i = s[at + 1..].chars().find(|&next| blocks(next)) == Some('\u{307}');
-                out.push(if after_i { 'i' } else { '\u{131}' });
-            }
-            '\u{130}' => out.push('i'),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Whether ICU titlecasing of a word starts at `c`: a letter, number, symbol or private use character, but no
 /// modifier letter without case.
 fn takes_title(c: char) -> bool {
@@ -260,6 +236,30 @@ pub(super) fn full_fold(s: &str, simple: fn(char) -> char) -> String {
             // A character that folds to several is one whose uppercase has several.
             _ if c.to_uppercase().len() > 1 => out.extend(c.to_uppercase().flat_map(char::to_lowercase)),
             _ => out.push(simple(c)),
+        }
+    }
+    out
+}
+
+/// The I's of `s` mapped to lower case the Turkic way (`SpecialCasing.txt`, `Before_Dot` and `After_I`): a dot
+/// above that follows `I` makes it `i` and disappears, unless a starter or another mark above comes between them.
+fn turkic_i(s: &str) -> String {
+    let blocks = |c: char| matches!(canonical_combining_class(c), 0 | 230);
+    let mut out = String::with_capacity(s.len());
+    let mut after_i = false;
+    for (at, c) in s.char_indices() {
+        if after_i && c == '\u{307}' {
+            after_i = false;
+            continue;
+        }
+        after_i &= !blocks(c);
+        match c {
+            'I' => {
+                after_i = s[at + 1..].chars().find(|&next| blocks(next)) == Some('\u{307}');
+                out.push(if after_i { 'i' } else { '\u{131}' });
+            }
+            '\u{130}' => out.push('i'),
+            _ => out.push(c),
         }
     }
     out

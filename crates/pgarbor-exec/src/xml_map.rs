@@ -77,8 +77,7 @@ fn name_value(d: Option<&Datum>) -> Result<String> {
 
 /// PG's error for a statement that writes, run by a read-only SPI call.
 fn read_only_error(statement: &BoundStatement, sql: &str) -> PgError {
-    let command = statement.tag();
-    not_in_read_only(&command, sql)
+    not_in_read_only(&statement.tag(), sql)
 }
 
 fn not_in_read_only(command: &str, sql: &str) -> PgError {

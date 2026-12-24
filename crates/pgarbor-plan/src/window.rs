@@ -474,7 +474,7 @@ mod tests {
             rt_index: 1,
             source: ScanSource::Table { table, is_virtual: false },
             quals: Vec::new(),
-            with_rowid: false, system: Vec::new(), reads: None,
+            with_rowid: false, system: Vec::new(), policies: Vec::new(), reads: None,
         };
         LogicalPlan {
             node: LogicalNode::Scan(Box::new(scan)),

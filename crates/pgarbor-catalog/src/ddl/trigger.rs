@@ -150,6 +150,7 @@ impl<'a> CatalogTxn<'a> {
             check: None,
             exclusion_ops: Vec::new(),
             parent: 0,
+            triggers: Vec::new(),
         }))?;
         self.record_created(ObjectAddress::constraint(oid));
         Ok(oid)
@@ -290,14 +291,22 @@ impl<'a> CatalogTxn<'a> {
         let mut touched: Vec<Oid> = checks.chain(actions).map(|c| c.oid).collect();
         touched.dedup();
         let user = self.current_user();
-        if let (Some(first), false) = (touched.first(), self.is_superuser(user)?) {
-            let own = snap.constraint(*first).is_some_and(|c| tables.contains(&c.table));
+        // PG goes through the triggers of the table by name.
+        let internal = touched
+            .iter()
+            .filter_map(|oid| snap.constraint(*oid))
+            .filter(|c| c.trigger_count() > 0)
+            .flat_map(|c| {
+                let checks = tables.contains(&c.table).then_some(2);
+                let actions = c.fk.as_ref().filter(|fk| tables.contains(&fk.ref_table)).map(|_| 0);
+                checks.into_iter().chain(actions).map(|nth| c.trigger_name(nth)).collect::<Vec<_>>()
+            })
+            .chain(snap.constraints_of(relation).into_iter().filter(|c| c.trigger_count() == 1).map(|c| c.trigger_name(0)))
+            .min();
+        if let (Some(first), false) = (internal, self.is_superuser(user)?) {
             return Err(PgError::new(
                 SqlState::INSUFFICIENT_PRIVILEGE,
-                format!(
-                    "permission denied: \"RI_ConstraintTrigger_{}_{first}\" is a system trigger",
-                    if own { 'c' } else { 'a' }
-                ),
+                format!("permission denied: \"{first}\" is a system trigger"),
             ));
         }
         for oid in touched {

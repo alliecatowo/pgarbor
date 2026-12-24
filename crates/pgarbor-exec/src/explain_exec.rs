@@ -206,7 +206,7 @@ fn run_instrumented(
             let nodes = stream.actuals().ok_or_else(|| {
                 PgError::internal("EXPLAIN ANALYZE: operator statistics were not collected for the plan")
             })?;
-            (nodes, stream.fired_triggers(cx.se.env.snapshot(), plan))
+            (nodes, stream.fired_triggers(cx.se.env.snapshot()))
         }
     };
     let execution_ms = elapsed_ms(t_exec);

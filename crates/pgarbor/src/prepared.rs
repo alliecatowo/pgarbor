@@ -75,6 +75,9 @@ fn plan_role(env: &CatalogEnv, depends_on_role: bool) -> Option<PlanRole> {
 pub struct GenericPlan {
     pub plan: Rc<Plan>,
     pub sizes: Rc<PlannedSizes>,
+    /// The role the plan is made for, if it is good for no other (PG `CachedPlan.planRoleId`, which leaves
+    /// `row_security` out).
+    pub(crate) role: Option<Oid>,
 }
 
 #[derive(Clone, Debug)]
@@ -501,6 +504,8 @@ impl Session {
             ps.bound_role = r.role;
             ps.generic_plan = None;
         }
+        let user = env.current_user();
+        ps.generic_plan = ps.generic_plan.take().filter(|kept| kept.role.is_none_or(|role| role == user));
         let current = ps.clone();
         self.prepared.invalidated = false;
         Ok(current)
@@ -584,7 +589,8 @@ impl Session {
         let notices = pc.notices.take();
         drop(pc);
         self.pending_notices.extend(notices);
-        Ok(GenericPlan { plan: Rc::new(plan), sizes })
+        let role = plan.depends_on_role.then(|| env.current_user());
+        Ok(GenericPlan { plan: Rc::new(plan), sizes, role })
     }
 
     /// `ColumnInfo`s of a bound statement's result (`None` = NoData).

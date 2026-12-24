@@ -60,6 +60,7 @@ use crate::eval::{eval, eval_exprs, eval_opt_qual};
 use crate::eval_call::{call_operator, with_collated_ctx};
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{eval_keys, SortKeyRt};
+use crate::store_space::{SharedStore, WindowReads};
 use crate::window_funcs::{eval_window_func, is_pure_window_function, WinFrame, WinPartition};
 
 /// PG `ERRCODE_INVALID_PRECEDING_OR_FOLLOWING_SIZE` (22013), raised by `nodeWindowAgg.c` for NULL and
@@ -614,7 +615,12 @@ fn agg_inner(ctx: &FuncCtx, spec: &AggSpec, vals: &[Option<Vec<Datum>>], frames:
 }
 
 /// Compute all window results of one partition and return the rows with the results appended.
-fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Result<Vec<Row>> {
+fn process_partition(
+    ex: &mut Executor,
+    spec: &WinSpec,
+    rows: Vec<Row>,
+    store: Option<&(SharedStore, WindowReads)>,
+) -> Result<Vec<Row>> {
     let n = rows.len();
     let mut key_vals: Vec<Vec<Datum>> = Vec::with_capacity(n);
     for row in &rows {
@@ -639,6 +645,11 @@ fn process_partition(ex: &mut Executor, spec: &WinSpec, rows: Vec<Row>) -> Resul
     for i in 0..n {
         ex.tick(&mut counter)?;
         frames.push(compute_frame(ex, spec, &part, &key_vals, &peers, &mut ops, i)?);
+    }
+
+    if let Some((store, reads)) = store {
+        store.borrow_mut().open();
+        store.borrow_mut().window_partition(ex.cx, reads, &part.rows, &frames, &part.peer_end);
     }
 
     let mut cols: Vec<Vec<Datum>> = Vec::with_capacity(spec.funcs.len());
@@ -691,6 +702,8 @@ struct WindowAggOp {
     input_done: bool,
     done: bool,
     out: VecDeque<Row>,
+    /// With statistics: what it takes for the rows of a partition.
+    store: Option<(SharedStore, WindowReads)>,
 }
 
 impl WindowAggOp {
@@ -731,7 +744,7 @@ impl WindowAggOp {
             self.done = true;
             return Ok(());
         }
-        let produced = process_partition(ex, &self.spec, rows)?;
+        let produced = process_partition(ex, &self.spec, rows, self.store.as_ref())?;
         self.out.extend(produced);
         Ok(())
     }
@@ -765,6 +778,7 @@ pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) ->
     for call in &n.funcs {
         crate::perm::require_builtin_privilege(&b.cx.se, call.func)?;
     }
+    let store = b.store(n.input.out_types()).map(|s| (s, WindowReads::new(&n.frame, &n.funcs, !n.order_by.is_empty())));
     let input = b.child(&n.input)?;
     let spec = WinSpec {
         partition_by: n.partition_by.clone(),
@@ -773,7 +787,7 @@ pub fn build_window_agg(node: &PlanNode, n: &WindowAggNode, b: &mut BuildCtx) ->
         frame: n.frame.clone(),
         funcs: n.funcs.clone(),
     };
-    Ok(Box::new(WindowAggOp { spec, input, pending: None, input_done: false, done: false, out: VecDeque::new() }))
+    Ok(Box::new(WindowAggOp { spec, input, pending: None, input_done: false, done: false, out: VecDeque::new(), store }))
 }
 
 #[cfg(test)]

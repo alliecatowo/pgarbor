@@ -4,6 +4,7 @@ use pgarbor_common::{Oid, PgError, Result, RowHeader};
 use pgarbor_types::{tid, Datum};
 
 use crate::runtime::{Executor, Row};
+use crate::txn::ExecTxn;
 
 /// `pg_attribute.attnum` of the system columns (PG `sysattr.h`).
 pub const CTID: i16 = -1;
@@ -41,6 +42,11 @@ impl StatementVersions {
     pub(crate) fn ended(&mut self, relid: Oid, version: RowHeader) {
         self.latest = None;
         self.old = Some((relid, version));
+    }
+
+    /// Whether this transaction wrote the version of a row of `relid` that the last change ended.
+    pub(crate) fn ended_ours(&self, relid: Oid, txn: &dyn ExecTxn) -> bool {
+        self.old.is_some_and(|(table, version)| table == relid && txn.is_own_xid(version.xmin))
     }
 
     pub(crate) fn forget(&mut self) {

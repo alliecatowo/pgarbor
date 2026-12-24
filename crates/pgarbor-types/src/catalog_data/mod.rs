@@ -18,7 +18,8 @@ pub mod aggregates;
 pub mod casts;
 pub mod operators;
 mod pgarbor_procs;
-pub mod procs;
+pub mod proc_costs;
+mod procs;
 pub mod types;
 
 pub use aggregates::AGGREGATES;
@@ -357,6 +358,8 @@ impl BuiltinAggregate {
         }
     }
 }
+
+pub use proc_costs::{builtin_cost, builtin_leakproof};
 
 /// Binary search a builtin type row by OID.
 pub fn builtin_type(oid: Oid) -> Option<&'static BuiltinType> {

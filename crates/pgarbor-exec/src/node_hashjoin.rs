@@ -27,13 +27,16 @@
 use std::collections::{HashMap, VecDeque};
 
 use pgarbor_common::{PgError, Result};
+use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
-use crate::eval::{eval, eval_opt_qual};
+use crate::eval::{eval, eval_exprs, eval_opt_qual};
+use crate::hash_join_space::{self, Size};
+use crate::memory_model::minimal_tuple;
 use crate::runtime::{Executor, Row, RowSource};
 
 /// One inner (build side) row.
@@ -92,6 +95,15 @@ struct HashJoinOp {
     tail_pos: usize,
     /// Loop counter for interrupt polling (`Executor::tick`).
     ticks: u32,
+    /// Pairs the qualification rejected.
+    removed: u64,
+    /// Whether to look for an outer row before the table is built (PG `ExecHashJoinImpl`, `HJ_BUILD_HASHTABLE`).
+    outer_first: bool,
+    /// The outer row found so.
+    first_outer: Option<Row>,
+    /// With statistics: the types of an inner row and the table planned for them.
+    measured: Option<(Vec<TypeId>, Size)>,
+    report: Option<HashTableReport>,
 }
 
 impl HashJoinOp {
@@ -139,7 +151,49 @@ impl HashJoinOp {
             pending: VecDeque::new(),
             tail_pos: 0,
             ticks: 0,
+            removed: 0,
+            outer_first: false,
+            first_outer: None,
+            measured: None,
+            report: None,
         })
+    }
+
+    /// Whether the join has no rows, known without one of its inputs. PostgreSQL does not read that input then.
+    fn start(&mut self, ex: &mut Executor) -> Result<bool> {
+        let pads_outer = matches!(self.join_type, JoinType::Left | JoinType::Full | JoinType::Anti);
+        if !self.need_tail && (pads_outer || self.outer_first) {
+            self.first_outer = self.outer.next(ex)?;
+            if self.first_outer.is_none() {
+                return Ok(true);
+            }
+        }
+        self.build(ex)?;
+        Ok(self.entries.is_empty() && !pads_outer)
+    }
+
+    /// The table PostgreSQL has for the rows in this one.
+    fn measure(&mut self, ex: &mut Executor) -> Result<()> {
+        let Some((types, size)) = &self.measured else { return Ok(()) };
+        let rows: Option<Vec<usize>> = self
+            .entries
+            .iter()
+            .map(|e| minimal_tuple(ex.cx, types, &e.row).map(|tuple| tuple + hash_join_space::TUPLE_OVERHEAD))
+            .collect();
+        let Some(rows) = rows else {
+            self.report = None;
+            return Ok(());
+        };
+        let key_types: Vec<TypeId> = self.inner_keys.iter().map(|k| k.ty).collect();
+        let built = hash_join_space::report(*size, &rows, || {
+            let hash = |e: &InnerEntry| {
+                let keys = eval_exprs(ex, &self.inner_keys, &e.row)?;
+                hash_join_space::hash_keys(ex, &key_types, &keys)
+            };
+            self.entries.iter().map(hash).collect()
+        })?;
+        self.report = Some(self.report.map_or(built, |before| before.and(built)));
+        Ok(())
     }
 
     /// Drain the inner child into the hash table (module docs, "Build").
@@ -163,14 +217,14 @@ impl HashJoinOp {
         }
         self.built = true;
         self.built_epoch = ex.epoch();
-        Ok(())
+        self.measure(ex)
     }
 }
 
 impl RowSource for HashJoinOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
-        if !self.built {
-            self.build(ex)?;
+        if !self.built && self.phase != Phase::Done && self.start(ex)? {
+            self.phase = Phase::Done;
         }
         loop {
             if let Some(row) = self.pending.pop_front() {
@@ -198,7 +252,7 @@ impl RowSource for HashJoinOp {
             ex.tick(&mut self.ticks)?;
             let mut probe = match self.probe.take() {
                 Some(p) => p,
-                None => match self.outer.next(ex)? {
+                None => match self.first_outer.take().map_or_else(|| self.outer.next(ex), |row| Ok(Some(row)))? {
                     Some(row) => {
                         let key = eval_key(ex, &self.outer_keys, &self.key_cols, &row)?;
                         Probe { row, key, next_cand: 0, matched: false }
@@ -230,6 +284,7 @@ impl RowSource for HashJoinOp {
                         }
                     };
                     let mut keep = true;
+                    self.removed += u64::from(!is_match);
                     if is_match {
                         self.entries[idx].matched = true;
                         probe.matched = true;
@@ -286,10 +341,19 @@ impl RowSource for HashJoinOp {
             self.inner.rescan(ex, params)?;
         }
         self.phase = Phase::Probe;
+        self.first_outer = None;
         self.probe = None;
         self.pending.clear();
         self.tail_pos = 0;
         Ok(())
+    }
+
+    fn scan_counters(&self) -> ScanCounters {
+        ScanCounters {
+            hash_table: self.report,
+            removed_by_join_filter: self.qual.as_ref().map(|_| self.removed),
+            ..ScanCounters::default()
+        }
     }
 }
 
@@ -332,6 +396,8 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
         n.outer.width(),
         n.inner.width(),
     )?;
+    op.outer_first = n.outer.est.startup_cost < n.inner.est.total_cost;
+    op.measured = b.stats.is_some().then(|| (n.inner.out_types(), Size::new(b.cx, n)));
     // Keys are equal under the collation of their operator, whatever that of the operands.
     for (key, eq) in op.key_cols.iter_mut().zip(&n.eq_ops) {
         key.collation = eq.collation;

@@ -815,7 +815,7 @@ fn dotted_name(cx: &mut Cx<'_>) -> Result<String> {
 pub(crate) fn column_option_list(tokens: Vec<TokenWithSpan>, src: &SourceMap, reset: bool) -> Result<Vec<String>> {
     let dialect = PostgreSqlDialect {};
     let mut cx = Cx {
-        p: nesting::parser(&dialect, tokens.clone())?,
+        p: crate::nesting::parser(&dialect, tokens.clone())?,
         tokens,
         src,
     };
