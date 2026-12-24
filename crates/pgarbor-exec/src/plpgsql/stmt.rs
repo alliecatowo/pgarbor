@@ -16,6 +16,7 @@ use pgarbor_types::{anon_record, oids, Datum, TypeId};
 
 use super::state::{CursorDecl, ErrSite, Flow, Interp, VarRef};
 use crate::context::ExecContext;
+use crate::error::is_catalog_retry;
 use crate::plfunc::{self, CallOutput};
 use crate::spi::SpiResult;
 
@@ -124,6 +125,10 @@ impl Interp {
                 cx.se.env = saved_env;
                 cx.stmt.tables.borrow_mut().clear();
                 cx.stmt.deferred.rollback_level(level);
+                // Not an error of the block: the calling statement starts again with the catalog as it is now.
+                if is_catalog_retry(&err) && cx.txn.isolation().uses_statement_snapshot() && !cx.stmt.ended_transaction {
+                    return Err(err);
+                }
                 let Some(h) = handlers.iter().find(|h| h.conditions.iter().any(|c| condition_matches(c, &err))) else {
                     return Err(err);
                 };
