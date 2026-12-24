@@ -727,11 +727,13 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
                 }
             }
             let mut identity_ddl=None;
+            // A partition inherits its identity from the parent and has no DDL for it, but its rows still
+            // need OVERRIDING SYSTEM VALUE to be loaded with the saved values.
+            if required(&col,4)?=="a" {identity_always.push(name.clone());}
             if let Some(kind)=identity {
                 let sequence=sequences.iter().find(|q|q.owner.as_ref().is_some_and(|o|o.identity && o.table_oid==oid.to_string() && o.column==name))
                     .ok_or_else(||CliError::internal("identity column without a sequence"))?;
                 identity_ddl=Some((sequence.oid.clone(),format!("ALTER TABLE {qualified} ALTER COLUMN {} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {} {});\n",quote_ident(&name)?,sequence.qualified,sequence.options)));
-                if kind=="ALWAYS" {identity_always.push(name.clone());}
             }
             if local && required(&col,2)?=="t" {declared_not_null.insert(format!("NOT NULL {}",quote_ident(&name)?));}
             if required(&col,2)?=="t" {

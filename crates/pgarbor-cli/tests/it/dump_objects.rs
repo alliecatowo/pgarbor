@@ -126,3 +126,15 @@ fn a_schema_only_dump_creates_the_large_object_its_comment_names() {
     };
     assert_eq!(ask(&c.db), ask(&copy), "{}", std::fs::read_to_string(&dump).unwrap());
 }
+
+#[test]
+fn a_reload_loads_the_identity_values_of_a_partition_that_inherits_always() {
+    // PostgreSQL 18.6: the partition's id is GENERATED ALWAYS (inherited, not local), so a row with a saved
+    // value needs OVERRIDING SYSTEM VALUE.
+    reloads_alike(
+        "CREATE TABLE ip(id int GENERATED ALWAYS AS IDENTITY, v text) PARTITION BY LIST (v); \
+         CREATE TABLE ip1 PARTITION OF ip FOR VALUES IN ('x'); \
+         INSERT INTO ip1 (id, v) OVERRIDING SYSTEM VALUE VALUES (7, 'x')",
+        &["SELECT tableoid::regclass::text, id, v FROM ip ORDER BY 1, 2"],
+    );
+}
