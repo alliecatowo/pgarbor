@@ -11,5 +11,6 @@ Behavior:
 * The binder analyzes the body first. If the body fails, that error is returned as before.
 * If the body binds, a bad option list is kept in `option_error` and returned by `exec_explain` before anything
   is planned or run. A `GENERIC_PLAN` list still binds the body with unbound parameters.
-* `EXPLAIN EXECUTE` copies `option_error` when it rebuilds the statement.
+* `EXPLAIN EXECUTE` with a bad list fails at once, before the prepared statement or its arguments are looked at.
+* A bad `GENERIC_PLAN` value fails in the binder, as PG reads that option during analysis.
 * The Parse/Describe of a bad option list no longer fails; only the execution does (as in PG).

@@ -108,3 +108,25 @@ fn verbose_explain_names_the_session_temp_schema_as_pg_temp() {
     assert!(text.contains("Filter: (pg_temp.mysin(t1.f1) < '0.5'::double precision)"), "{text}");
     assert!(!text.contains("pg_temp_"), "{text}");
 }
+
+#[test]
+fn a_bad_explain_option_list_evaluates_nothing() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: the option list is refused before EXECUTE arguments are evaluated or the name is looked
+    // up, and a bad GENERIC_PLAN value wins over the missing parameter.
+    let fail = |sql: &str| {
+        let out = c.run(&["exec", path(&c.db), "-c", sql]);
+        code(&out, 1);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    code(&c.run(&["exec", path(&c.db), "-c", "CREATE SEQUENCE s"]), 0);
+    let err = fail("PREPARE p AS SELECT $1; EXPLAIN (FOO) EXECUTE p(nextval('s'))");
+    assert!(err.contains("unrecognized EXPLAIN option"), "{err}");
+    let err = fail("EXPLAIN (FOO) EXECUTE nosuch");
+    assert!(err.contains("unrecognized EXPLAIN option"), "{err}");
+    let err = fail("EXPLAIN (GENERIC_PLAN 'maybe', ANALYZE) SELECT $1");
+    assert!(err.contains("generic_plan requires a Boolean value"), "{err}");
+    let out = c.run(&["exec", path(&c.db), "-c", "SELECT 'called=' || is_called FROM s"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("called=f"));
+}

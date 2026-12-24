@@ -669,10 +669,15 @@ pub fn bind_explain(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> 
         Some(list) => match parse_explain_options(b, list) {
             Ok(o) => (o, None),
             Err(e) => {
-                // The body still binds as GENERIC_PLAN says (its `$n` stay unbound).
+                // EXECUTE has no body to analyze: its name and arguments must not be looked at.
+                if matches!(inner, Statement::Execute { .. }) {
+                    return Err(e);
+                }
+                // The body still binds as GENERIC_PLAN says (its `$n` stay unbound). A bad value of that one
+                // option is an error of the analysis itself (`transformExplainStmt`), so it is raised here.
                 let generic = list.iter().rev().find(|o| o.name.value.eq_ignore_ascii_case("generic_plan"));
-                let generic = generic.is_some_and(|o| matches!(option_bool("generic_plan", o.arg.as_ref()), Ok(true)));
-                let o = ExplainOptions { unbound_param: generic.then_some((0, None)), ..ExplainOptions::default() };
+                let generic = generic.map(|o| option_bool("generic_plan", o.arg.as_ref())).transpose()?;
+                let o = ExplainOptions { unbound_param: (generic == Some(true)).then_some((0, None)), ..ExplainOptions::default() };
                 (o, Some(e))
             }
         },
