@@ -36,16 +36,10 @@ fn only_the_contradiction(st: &PlannerState, plan: &mut LogicalPlan) {
     let Some(never) = filter.quals.iter().find(|q| q.is_false_const()).cloned() else { return };
     let level = filter.input.level;
     let LogicalNode::Scan(scan) = &mut filter.input.node else { return };
+    // The conditions of a table with partitions or children stay, so that pruning leaves those out unplanned.
     if !st.is_inherit_scan(level, scan.rt_index) {
         scan.quals.clear();
         filter.quals = vec![never];
-        return;
-    }
-    // The conditions of a table with partitions or children stay, so that pruning leaves those out unplanned.
-    scan.quals.push(never);
-    filter.quals.retain(|q| !q.is_false_const());
-    if filter.quals.is_empty() {
-        *plan = filter.input.clone();
     }
 }
 

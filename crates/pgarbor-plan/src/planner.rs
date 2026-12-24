@@ -1101,6 +1101,12 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     };
     // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
     let mut child = child;
+    // A plan that has no rows stays as it is: PG asks its dummy relation nothing else.
+    if let NodeKind::Result(r) = &child.kind {
+        if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const) && is_const_false(std::slice::from_ref(&predicate)) {
+            return Ok(child);
+        }
+    }
     if let NodeKind::Result(r) = &mut child.kind {
         if gate && r.one_time_filter.is_none() {
             r.one_time_filter = Some(predicate);

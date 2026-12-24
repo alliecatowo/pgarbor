@@ -107,9 +107,7 @@ pub fn push_down_quals(
         let ids = expr_relids(&q);
         // A volatile condition that reads no column belongs to the only table there is (PG
         // `distribute_qual_to_rels`), where it takes its turn among the other conditions of the scan.
-        // So does a contradiction over a table with partitions or children, which then have no row of their own.
-        let of_the_table = ids.is_empty()
-            && matches!(&plan.node, LogicalNode::Scan(s) if is_volatile(&q) || q.is_false_const() && st.is_inherit_scan(plan.level, s.rt_index));
+        let of_the_table = ids.is_empty() && matches!(plan.node, LogicalNode::Scan(_)) && is_volatile(&q);
         if !of_the_table && (ids.is_empty() || !subset(&ids, &plan.rels)) {
             top.push(q);
         } else {
