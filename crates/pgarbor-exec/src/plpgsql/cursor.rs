@@ -164,8 +164,8 @@ impl Interp {
         if cursors::exists(session(cx), cx.txn.txn_id(), name) {
             return Err(cursors::already_in_use(name));
         }
-        cursors::open(session(cx), portal)?;
-        self.opened_cursors.push(name.to_string());
+        let serial = cursors::open(session(cx), portal)?;
+        self.opened_cursors.push((name.to_string(), serial));
         Ok(())
     }
 

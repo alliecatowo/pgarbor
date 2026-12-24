@@ -333,3 +333,17 @@ fn on_conflict_through_a_view_over_system_columns() {
         ],
     );
 }
+
+/// The cursors of the call end with it, not others that took one of their names.
+#[test]
+fn a_trigger_ends_its_own_cursors_only() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(i int)");
+    execute(&mut s, "CREATE FUNCTION mk() RETURNS void LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'k3'; BEGIN OPEN c FOR SELECT 42; END $$");
+    let body = |body: &str| format!("CREATE OR REPLACE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ {body} $$");
+    execute(&mut s, &body("DECLARE c refcursor := 'k3'; BEGIN OPEN c FOR SELECT * FROM nt; CLOSE c; PERFORM mk(); RETURN NULL; END"));
+    execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM k3", "42")]);
+}
