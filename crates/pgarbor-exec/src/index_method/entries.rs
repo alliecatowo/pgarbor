@@ -29,8 +29,11 @@ use std::ops::Bound;
 
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::index_am::KeyCheck;
+use pgarbor_catalog::index_am::{bool_option, int_option};
+use pgarbor_catalog::model::IndexMethod;
+use crate::memory_model::bytes;
 use pgarbor_common::kv::prefix_upper_bound;
-use pgarbor_common::KvRead;
+use pgarbor_common::Oid;
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::compare::pg_hash_bytes_extended;
 use pgarbor_types::context::TypeEnv;
@@ -305,7 +308,9 @@ pub(super) fn row_entries(ex: &mut Executor, idx: &IndexDesc, rowid: u64, (keys,
 }
 
 pub(super) fn insert(ex: &mut Executor, idx: &IndexDesc, rowid: u64, (keys, row): Indexed) -> Result<()> {
-    for (key, value) in entries_of(ex, idx, rowid, keys, row)? {
+    let entries = entries_of(ex, idx, rowid, keys, row)?;
+    add_pending(ex, idx, entries.keys());
+    for (key, value) in entries {
         ex.txn().put_fresh(&key, &value)?;
     }
     Ok(())
@@ -330,6 +335,11 @@ pub(super) fn update(
         None => Ok(BTreeMap::new()),
     };
     let (old, new) = (entries(old)?, entries(new)?);
+    // PG's new row version adds all its entries, unless it is a heap-only one. Whether it is depends on the room on
+    // its page when no indexed column changed; such an update adds nothing here.
+    if old != new {
+        add_pending(ex, idx, new.keys());
+    }
     for key in old.keys().filter(|key| !new.contains_key(*key)) {
         ex.txn().delete(key)?;
     }
@@ -339,29 +349,26 @@ pub(super) fn update(
     Ok(())
 }
 
-/// Usable bytes of a page of the pending list: a page less its header and its opaque space.
-const PENDING_PAGE_BYTES: u64 = 8192 - 24 - 8;
-
-/// Pages the pending list of GIN index `idx` takes: the entries of the rows from `from` on, laid out as
-/// `ginHeapTupleFastInsert` writes them (an index tuple of the item and the row's TID, and its line
-/// pointer), packed into pages with no gaps. Entries of a row that is later than `from` are counted here
-/// whatever `fastupdate` said when they were written; no list is kept between calls.
-pub(super) fn pending_pages(ex: &mut Executor, idx: &IndexDesc, from: u64) -> Result<u64> {
-    let prefix = index_prefix(idx.oid);
-    let mut bytes = 0u64;
-    for item in ex.cx.txn.scan_prefix(&prefix)? {
-        let (key, _) = item?;
-        // [index oid] [key column] [item] [rowid u64 BE]: the item is at least one byte, the column one.
-        let corrupt = || PgError::corruption(format!("index \"{}\" has a malformed entry", idx.name));
-        let at = key.len().checked_sub(8).filter(|at| *at > prefix.len()).ok_or_else(corrupt)?;
-        let rowid = u64::from_be_bytes(key[at..].try_into().map_err(|_| corrupt())?);
-        if rowid < from {
-            continue;
-        }
-        let item_len = at - prefix.len() - 1;
-        bytes += (8 + item_len as u64).next_multiple_of(8) + 4;
+/// The index tuples of `keys` go on the pending list of GIN index `idx` while `fastupdate` is on.
+fn add_pending<'k>(ex: &mut Executor, idx: &IndexDesc, keys: impl Iterator<Item = &'k Vec<u8>>) {
+    if idx.method != IndexMethod::Gin || !bool_option(&idx.options, "fastupdate", true) {
+        return;
     }
-    Ok(bytes.div_ceil(PENDING_PAGE_BYTES))
+    // A key is [index oid] [key column] [item] [rowid]; the tuple is a header of 8 bytes and the item.
+    let around = index_prefix(idx.oid).len() + 1 + 8;
+    let sizes: Vec<u64> = keys.map(|key| (8 + key.len().saturating_sub(around) as u64).next_multiple_of(8)).collect();
+    let limit = match int_option(&idx.options, "gin_pending_list_limit", -1) {
+        -1 => ex.cx.se.guc.get("gin_pending_list_limit").and_then(|v| bytes(&v)).map_or(4 << 20, |b| b as u64),
+        kb => u64::try_from(kb).unwrap_or(0).saturating_mul(1024),
+    };
+    ex.txn().pending_list(idx.oid, &mut |list| list.add(&sizes, limit));
+}
+
+/// Merge the pending list of `idx` and return the pages it had.
+pub(super) fn clean_pending(ex: &mut Executor, idx: Oid) -> u64 {
+    let mut pages = 0;
+    ex.txn().pending_list(idx, &mut |list| pages = std::mem::take(list).pages);
+    pages
 }
 
 pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<u64> {
@@ -374,6 +381,8 @@ pub(super) fn build(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Resul
             rows += 1;
         }
     }
+    // The rows the build put in the index are not on the pending list.
+    clean_pending(ex, idx.oid);
     Ok(rows)
 }
 

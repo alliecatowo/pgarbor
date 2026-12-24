@@ -57,6 +57,9 @@ use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
 
+/// PG `AT_REWRITE_ACCESS_METHOD`.
+const REWRITE_ACCESS_METHOD: i32 = 8;
+
 /// How a column of a rewritten table obtains its new value (module docs).
 // CONTRACT
 #[derive(Clone, Debug)]
@@ -125,15 +128,24 @@ pub(crate) fn run_followups_by_table(
     for fu in follow_ups.iter().filter(creates) {
         with_executor(&mut *cx, |ex| run_one(ex, fu))?;
     }
-    for fu in follow_ups.iter().filter(|f| !creates(f)) {
+    // PG `ATRewriteTables` passes over a relation without storage: a foreign child or partition is neither
+    // rewritten nor scanned.
+    let foreign = |f: &&FollowUp| {
+        scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
+    };
+    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
             FollowUp::PopulateMatView { relation } => {
                 ctas::populate_matview(&mut *cx, *relation)?;
             }
-            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are.
+            // PG `AT_REWRITE_ACCESS_METHOD`: the event fires, the rows stay where they are. A table that is
+            // rewritten as well gets one event, with the reasons together.
             FollowUp::RewriteAccessMethod { table } => {
-                crate::event_trigger::table_rewrite(&mut *cx, *table, 8)?;
+                if !follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table)) {
+                    crate::event_trigger::table_rewrite(&mut *cx, *table, REWRITE_ACCESS_METHOD)?;
+                }
             }
             FollowUp::RewriteTable { table } => {
                 if rewritten.contains(table) {
@@ -142,7 +154,11 @@ pub(crate) fn run_followups_by_table(
                 rewritten.push(*table);
                 let rw: Vec<ColumnRewrite> =
                     rewrites.iter().filter(|(t, _)| t == table).map(|(_, r)| r.clone()).collect();
-                crate::event_trigger::table_rewrite(&mut *cx, *table, rewrite_reason(&rw))?;
+                let mut reason = rewrite_reason(&rw);
+                if follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteAccessMethod { table: t } if t == table)) {
+                    reason |= REWRITE_ACCESS_METHOD;
+                }
+                crate::event_trigger::table_rewrite(&mut *cx, *table, reason)?;
                 let built = rewrite_table(&mut *cx, *table, &rw)?;
                 forget_missing_values(&mut *cx, *table)?;
                 crate::utility::rewritten(&mut *cx, *table)?;

@@ -564,7 +564,7 @@ fn partition_bound_datum(snap: &CatalogSnapshot, env: &CatalogEnv, io: &IoConfig
     let Some((parent, text)) = &rel.partition_of else { return Ok(Datum::Null) };
     let Some(parent) = snap.relation(*parent) else { return Ok(Datum::Null) };
     let bound = crate::partition::PartitionBound::parse(text)?;
-    Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)?))
+    Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)))
 }
 
 fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, schema: &'static SystemRel) -> Result<Row> {

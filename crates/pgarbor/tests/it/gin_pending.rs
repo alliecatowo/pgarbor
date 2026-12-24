@@ -33,3 +33,19 @@ fn the_pending_list_is_merged_by_clean_and_vacuum() {
     execute(&mut s, "VACUUM gin_pending");
     assert_eq!(count(rows(&mut s, "SELECT gin_clean_pending_list('gin_pending_idx')")), 0);
 }
+
+#[test]
+fn the_pending_list_follows_fastupdate_the_limit_and_updates() {
+    let db = pgarbor::Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE g (a int4[])");
+    execute(&mut s, "CREATE INDEX gi ON g USING gin (a) WITH (fastupdate = off)");
+    execute(&mut s, "INSERT INTO g SELECT array[i] FROM generate_series(1, 1000) i");
+    assert_eq!(count(rows(&mut s, "SELECT gin_clean_pending_list('gi')")), 0);
+    execute(&mut s, "CREATE TABLE h (k int, a int4[]) WITH (autovacuum_enabled = off)");
+    execute(&mut s, "CREATE INDEX hi ON h USING gin (a) WITH (gin_pending_list_limit = 64)");
+    execute(&mut s, "INSERT INTO h SELECT i, array[i] FROM generate_series(1, 20000) i");
+    assert_eq!(count(rows(&mut s, "SELECT gin_clean_pending_list('hi')")), 2);
+    execute(&mut s, "UPDATE h SET a = array[k + 1] WHERE k <= 999");
+    assert_eq!(count(rows(&mut s, "SELECT gin_clean_pending_list('hi')")), 3);
+}

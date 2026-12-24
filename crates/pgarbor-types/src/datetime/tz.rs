@@ -968,9 +968,12 @@ mod dyn_abbrev_tests {
     #[test]
     fn session_zone_knows_its_lmt_as_a_fixed_offset() {
         // America/Los_Angeles LMT is -07:52:58 and was used once, so the abbreviation is fixed (PG isfixed).
-        let pst = TimeZoneSetting::Named("PST8PDT".to_string());
-        assert_eq!(session_abbrev(&pst, "lmt").unwrap(), SessionAbbrev::Fixed(-28_378));
-        assert_eq!(session_abbrev(&pst, "zzz").unwrap(), SessionAbbrev::Unknown);
+        let pacific = TimeZoneSetting::Named("America/Los_Angeles".to_string());
+        assert_eq!(session_abbrev(&pacific, "lmt").unwrap(), SessionAbbrev::Fixed(-28_378));
+        assert_eq!(session_abbrev(&pacific, "zzz").unwrap(), SessionAbbrev::Unknown);
+        // PST8PDT is a POSIX string to PostgreSQL 18.6, which knows no LMT for it.
+        let posix = TimeZoneSetting::Named("PST8PDT".to_string());
+        assert_eq!(session_abbrev(&posix, "lmt").unwrap(), SessionAbbrev::Unknown);
     }
 
     #[test]

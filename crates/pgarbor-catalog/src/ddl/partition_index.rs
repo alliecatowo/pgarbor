@@ -201,6 +201,11 @@ impl<'a> CatalogTxn<'a> {
         let pidx = snap.index(parent_index).cloned().ok_or_else(|| errors::cache_lookup_failed("index", parent_index))?;
         let prel = snap.relation(pidx.table).ok_or_else(|| errors::cache_lookup_failed("relation", pidx.table))?;
         let crel = snap.relation(child).cloned().ok_or_else(|| errors::cache_lookup_failed("relation", child))?;
+        // PG `DefineIndex` and `AttachPartitionEnsureIndexes` pass over a foreign partition: it gets no index.
+        // A tree with a unique index refuses one before this.
+        if crel.kind == RelKind::ForeignTable {
+            return Ok(true);
+        }
         let pcon = pidx.constraint.and_then(|c| self.data().constraints.get(&c).cloned());
 
         let attnum_of = |attnum: i16| attnum_by_name(prel, &crel, attnum);

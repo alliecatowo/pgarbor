@@ -53,6 +53,7 @@ use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec;
 use pgarbor_types::range::period;
 use pgarbor_types::text::collate::with_collation;
+use pgarbor_types::record::values_image_eq;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::after::AfterEvent;
@@ -113,7 +114,7 @@ fn queue_referenced(ex: &mut Executor, td: &TableDesc, old: &[Datum], new: Optio
             continue;
         }
         let new_key = match new {
-            Some(new) if !pk_cols_changed(&ex.cx.se.env, td, &fk.ref_cols, old, new)? => continue,
+            Some(new) if !pk_cols_changed(&fk.ref_cols, old, new)? => continue,
             Some(new) => Some(key_vals(new, &fk.ref_cols)?),
             None => None,
         };
@@ -518,24 +519,11 @@ fn cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum
     Ok(false)
 }
 
-/// The referenced key changed (PG `ri_KeysEqual` on the PK side): a bytewise comparison, so a value
-/// that only compares equal (`-0` and `0` floats) still counts as changed and propagates.
-fn pk_cols_changed(env: &dyn TypeEnv, td: &TableDesc, attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
-    if cols_changed(env, td, attnums, old, new)? {
-        return Ok(true);
-    }
-    for a in attnums {
-        let (o, n) = (col_val(old, *a)?, col_val(new, *a)?);
-        let same_bits = match (&o, &n) {
-            (Datum::Float8(x), Datum::Float8(y)) => x.to_bits() == y.to_bits(),
-            (Datum::Float4(x), Datum::Float4(y)) => x.to_bits() == y.to_bits(),
-            _ => true,
-        };
-        if !same_bits {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// The referenced key changed (PG `ri_KeysEqual` on the PK side, `datum_image_eq`): a value that only
+/// compares equal (`1.0` and `1.00`, `1 day` and `24 hours`) still counts as changed and propagates.
+fn pk_cols_changed(attnums: &[i16], old: &[Datum], new: &[Datum]) -> Result<bool> {
+    let key = |row: &[Datum]| attnums.iter().map(|a| col_val(row, *a)).collect::<Result<Vec<_>>>();
+    Ok(!values_image_eq(&key(old)?, &key(new)?)?)
 }
 
 /// The new key of a referencing row is not implied by its old one (PG `ri_KeysEqual`): a period that only

@@ -1128,20 +1128,34 @@ fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<()> {
 }
 
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
-/// every index again from the rows, so index expressions run once per row.
+/// every live index again from the rows, so index expressions run once per row, and an invalid index
+/// becomes valid. An invalid unique or exclusion index is filled but stays invalid: the rewrite does not
+/// check its constraint.
 pub(crate) fn rebuild_after_rewrite(cx: &mut ExecContext, table: Oid) -> Result<()> {
-    // An index that a failed CREATE INDEX CONCURRENTLY left invalid stays invalid: the rewrite does not
-    // rebuild it (PG leaves `INVALID` in `\d` after VACUUM FULL; REINDEX is what repairs it).
-    let indexes: Vec<Oid> = cx
-        .se
-        .env
-        .snapshot()
+    let snapshot = cx.se.env.snapshot().clone();
+    let (unchecked, built): (Vec<&pgarbor_catalog::model::Index>, Vec<_>) = snapshot
         .indexes_of(table)
         .iter()
-        .filter(|i| i.is_ready() && i.valid)
-        .map(|i| i.oid)
-        .collect();
-    build_indexes(cx, table, &indexes).map(|_| ())
+        .filter(|i| i.is_live())
+        .partition(|i| !i.valid && (i.unique || i.exclusion));
+    // Marked first, so that the build sees them; an error takes the marks back with it.
+    for oid in built.iter().filter(|i| !i.valid).map(|i| i.oid) {
+        run_ddl(cx, |ddl| ddl.set_index_valid(oid, true))?;
+    }
+    let oids: Vec<Oid> = built.iter().map(|i| i.oid).collect();
+    build_indexes(cx, table, &oids)?;
+    if unchecked.is_empty() {
+        return Ok(());
+    }
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    for index in unchecked {
+        let idx = tabledesc::any_index(ex.se(), index.oid)?;
+        rowstore::delete_relation_data(&mut ex, index.oid)?;
+        index_maint::refill_index(&mut ex, &td, &idx)?;
+    }
+    Ok(())
 }
 
 /// The new file nodes of a rewritten `table` and its indexes (CLUSTER, VACUUM FULL).

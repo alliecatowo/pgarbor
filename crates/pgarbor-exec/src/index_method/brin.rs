@@ -1,8 +1,8 @@
 //! BRIN: one summary (of the key values and whether NULLs were seen) per range of heap rows.
 //!
-//! PostgreSQL counts ranges in heap pages. Rows here have rowids, so an index fixes when it is built how many
-//! rows a page holds ([`rows_per_page`]); block `b` stands for rowids
-//! `b * rows_per_page + 1 ..= (b + 1) * rows_per_page`.
+//! PostgreSQL counts ranges in heap pages. Rows here have no pages, only rowids, so an index fixes when
+//! it is built how many rows a page of the table would hold ([`rows_per_page`]); block `b` stands for
+//! rowids `b * rows_per_page + 1 ..= (b + 1) * rows_per_page`.
 //!
 //! ## Layout (ON-DISK FORMAT)
 //! ```text
@@ -32,7 +32,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
-use pgarbor_types::{registry, tid, Datum, TypeId};
+use pgarbor_types::{registry, Datum, TypeId};
 
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Span};
 use crate::ddl_driver::run_ddl;
@@ -196,10 +196,8 @@ fn parse_key(key: &[u8]) -> Result<(u64, Option<u64>)> {
     }
 }
 
-/// Rows a heap block of the table holds, fixed when the index is built. It is the block of the rows' `ctid`s
-/// (`tid::from_rowid`). `ctid` numbering does not follow a lowered `fillfactor`, which is there to spread a
-/// table over more pages: such a table's pages are counted as the heap would fill them, from the rows it has
-/// now or, when it is empty, from the usual width of its column types.
+/// Rows a heap page of the table holds, from the rows it has now or, when it is empty, from the usual
+/// width of its column types.
 fn rows_per_page(ex: &mut Executor, td: &TableDesc) -> Result<u32> {
     const PAGE: usize = 8192;
     const PAGE_HEADER: usize = 24;
@@ -209,11 +207,6 @@ fn rows_per_page(ex: &mut Executor, td: &TableDesc) -> Result<u32> {
     const MAX_TUPLE: usize = 2032;
     const SAMPLE: usize = 256;
 
-    let options = ex.cx.se.env.snapshot().relation(td.oid).map(|r| r.options.as_slice()).unwrap_or_default();
-    let fillfactor = usize::try_from(int_option(options, "fillfactor", 100)).unwrap_or(100).clamp(10, 100);
-    if fillfactor == 100 {
-        return Ok(u32::try_from(tid::OFFSETS_PER_BLOCK).unwrap_or(u32::MAX));
-    }
     let types: Vec<TypeId> = td.col_types();
     let mut cursor = HeapCursor::new(td.oid);
     let (mut total, mut n) = (0usize, 0usize);
@@ -231,6 +224,8 @@ fn rows_per_page(ex: &mut Executor, td: &TableDesc) -> Result<u32> {
             .sum()
     };
     let tuple = ((TUPLE_HEADER + data).next_multiple_of(8)).min(MAX_TUPLE) + LINE_POINTER;
+    let options = env.snapshot().relation(td.oid).map(|r| r.options.as_slice()).unwrap_or_default();
+    let fillfactor = usize::try_from(int_option(options, "fillfactor", 100)).unwrap_or(100).clamp(10, 100);
     let usable = (PAGE - PAGE_HEADER).saturating_sub(PAGE * (100 - fillfactor) / 100);
     Ok(u32::try_from(usable / tuple).unwrap_or(1).max(1))
 }

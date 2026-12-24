@@ -145,17 +145,17 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_feature_keeps_its_id_in_transcript() {
+    fn unsupported_size_keeps_the_transcript_going() {
         let t = run(json!({"id":"t","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),
-            sql("a","CREATE EXTENSION postgres_fdw"),
+            sql("a","SELECT pg_database_size('template1')"),
             sql("a","SET TIME ZONE 'UTC'"),
             sql("a","SELECT timestamptz '2001-07-01 12:00:00+00' AS utc")]}))
-            .unwrap_or_else(|e| panic!("CAT-EXT-05 escaped as bridge_error: {e:?}"));
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         let errs=errors(&t);
         assert_eq!(errs.len(),1,"{t}");
         assert_eq!(errs[0]["error"]["sqlstate"],"0A000","{t}");
-        assert_eq!(errs[0]["error"]["detail"],"pgarbor-unimplemented: CAT-EXT-05","{t}");
+        assert_eq!(errs[0]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
         assert_eq!(t["steps"][3]["results"][0]["rows"],json!([["2001-07-01 12:00:00+00"]]),"{t}");
     }
 
@@ -168,23 +168,23 @@ mod tests {
     #[test]
     fn unsupported_error_ends_simple_query_results() {
         let t=run(json!({"id":"t","steps":[sql("a",
-            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; CREATE EXTENSION postgres_fdw; SELECT 2 AS two")]}))
-            .unwrap_or_else(|e| panic!("CAT-EXT-05 escaped as bridge_error: {e:?}"));
+            "SET TIME ZONE 'Europe/London'; SELECT 1 AS one; SELECT pg_database_size('template1'); SELECT 2 AS two")]}))
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         let results=t["steps"][0]["results"].as_array().cloned().unwrap_or_default();
         let kinds:Vec<_>=results.iter().map(|r|r["kind"].clone()).collect();
         assert_eq!(kinds,vec![json!("command"),json!("rows"),json!("error")],"{t}");
-        assert_eq!(results[2]["error"]["detail"],"pgarbor-unimplemented: CAT-EXT-05","{t}");
+        assert_eq!(results[2]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
     }
 
     #[test]
     fn unsupported_error_skips_following_statement_and_prevents_commit() {
         let t=run(json!({"id":"t","setup":"CREATE TABLE marker(id int)","steps":[
             sql("a","SET TIME ZONE 'Europe/London'"),sql("a","BEGIN"),
-            sql("a","CREATE EXTENSION postgres_fdw; INSERT INTO marker VALUES (1)"),
+            sql("a","SELECT pg_database_size('template1'); INSERT INTO marker VALUES (1)"),
             sql("a","COMMIT"),sql("a","SELECT count(*) AS n FROM marker")]}))
-            .unwrap_or_else(|e| panic!("CAT-EXT-05 escaped as bridge_error: {e:?}"));
+            .unwrap_or_else(|e| panic!("CAT-49 escaped as bridge_error: {e:?}"));
         assert_eq!(t["steps"][2]["txn_status"],"E","{t}");
-        assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: CAT-EXT-05","{t}");
+        assert_eq!(t["steps"][2]["results"][0]["error"]["detail"],"pgarbor-unimplemented: CAT-49","{t}");
         assert_eq!(t["steps"][3]["results"][0]["command_tag"],"ROLLBACK","{t}");
         assert_eq!(t["steps"][4]["results"][0]["rows"],json!([["0"]]),"{t}");
     }

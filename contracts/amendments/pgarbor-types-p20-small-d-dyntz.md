@@ -1,4 +1,4 @@
-# pgarbor-types: dynamic time zone abbreviations in to_timestamp, US DST zone links
+# pgarbor-types: dynamic time zone abbreviations in to_timestamp
 
 Status: implemented with p20-small-d (PostgreSQL's horology regression file).
 
@@ -10,8 +10,6 @@ Status: implemented with p20-small-d (PostgreSQL's horology regression file).
    abbreviation tables. A dynamic abbreviation (`MSK`, which follows Europe/Moscow) takes its offset at the
    local time of the fields (`tz::dyn_abbrev_offset_at_local`, PG `DetermineTimeZoneAbbrevOffset`).
    Previously a history-dependent abbreviation was 0A000 (TYP-25); that case is now supported.
-2. `zone::LINKS` gains `EST5EDT`, `CST6CDT`, `MST7MDT`, `PST8PDT` as links to their city zones, as
-   tzdata 2024b made them, so a session on `PST8PDT` has the history of Los Angeles.
 
 ## Known gap
 

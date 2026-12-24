@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::ops::Bound;
 use std::path::{Component, Path, PathBuf};
 
-use pgarbor_catalog::acl::{effective_acl, has_privilege, AclObject, RoleGraph};
+use pgarbor_catalog::acl::{effective_acl, privilege_mask_of, AclObject, RoleGraph};
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::sysfuncs::privs;
 use pgarbor_catalog::large_object::{self as lo, MAX_SIZE, Meta, PAGE_SIZE};
@@ -275,7 +275,10 @@ fn require_access(ex: &mut Executor, oid: Oid, mode: u32) -> Result<Meta> {
     let env = &ex.cx.se.env;
     let graph = RoleGraph::build(env.snapshot(), env.database())?;
     let user = env.current_user();
-    let held = |bit: u32| mode & bit == 0 || has_privilege(&graph, user, meta.owner, &acl, bit).unwrap_or(false);
+    // The predefined data roles hold nothing on a large object.
+    let held = |bit: u32| {
+        mode & bit == 0 || privilege_mask_of(AclObject::LargeObject, &graph, user, meta.owner, &acl, bit, false).is_ok_and(|mask| mask == bit)
+    };
     // PG inv_open: `lo_compat_privileges` skips the open-time SELECT and UPDATE checks.
     if graph.is_superuser(user) || ex.cx.se.guc.get_bool("lo_compat_privileges") || (held(acl_mode::SELECT) && held(acl_mode::UPDATE)) {
         return Ok(meta);

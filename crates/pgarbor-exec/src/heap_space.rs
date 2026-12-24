@@ -256,27 +256,19 @@ struct IndexSpace {
     pages: u32,
     /// Dead entries of the table when the index was built, which it never had.
     missing: u64,
-    /// GIN: the entries of rows with a row id from here on are on the pending list (see
-    /// [`pending_from`]). Zero for an index that is not GIN, and for one that was never built.
-    pending_from: u64,
 }
 
 impl IndexSpace {
     fn read(cx: &ExecContext, index: Oid) -> Result<IndexSpace> {
         let Some(value) = cx.txn.get(&relation_key(index))? else { return Ok(IndexSpace::default()) };
         let mut n = Numbers(&value);
-        let pages = n.next_u32()?;
-        let missing = n.next()?;
-        // Records written before the pending list have no third number.
-        let pending_from = if n.0.is_empty() { 0 } else { n.next()? };
-        let space = IndexSpace { pages, missing, pending_from };
+        let space = IndexSpace { pages: n.next_u32()?, missing: n.next()? };
         n.end()?;
         Ok(space)
     }
 
     fn write(self, cx: &mut ExecContext, index: Oid) -> Result<()> {
-        let value = encode([self.pages.into(), self.missing, self.pending_from]);
-        put_or_delete(cx, &relation_key(index), (self != IndexSpace::default()).then_some(value))
+        put_or_delete(cx, &relation_key(index), (self != IndexSpace::default()).then(|| encode([self.pages.into(), self.missing])))
     }
 }
 
@@ -1115,11 +1107,11 @@ impl Vacuumed {
         }
         put_or_delete(cx, &relation_key(self.table), self.map.as_ref().map(SpaceMap::encode))?;
         if self.main {
-            let horizon = if indexes.is_empty() { 0 } else { flush_horizon(cx, self.table)? };
             for &(index, pages, needed) in indexes {
+                // VACUUM merges a GIN index's pending list.
+                cx.txn.pending_list(index, &mut |list| *list = Default::default());
                 let missing = if self.keep_entries { IndexSpace::read(cx, index)?.missing } else { 0 };
-                let pages = if pages > needed { pages } else { 0 };
-                IndexSpace { pages, missing, pending_from: horizon }.write(cx, index)?;
+                IndexSpace { pages: if pages > needed { pages } else { 0 }, missing }.write(cx, index)?;
             }
         }
         Ok(())
@@ -1195,27 +1187,8 @@ pub(crate) fn dead_entries(cx: &mut ExecContext, table: Oid) -> Result<u64> {
 }
 
 /// `index` was just built from the live rows, in `pages` pages, when the table had `missing` dead entries.
-pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, table: Oid, pages: u32, missing: u64) -> Result<()> {
-    // The rows the build put in the index are in its tree, not on the pending list.
-    let pending_from = flush_horizon(cx, table)?;
-    IndexSpace { pages, missing, pending_from }.write(cx, index)
-}
-
-/// The row id a row gets after every row the table holds now: the rows from there on are not yet
-/// merged into a GIN index.
-pub(crate) fn flush_horizon(cx: &ExecContext, table: Oid) -> Result<u64> {
-    Ok(pgarbor_core::alloc::max_rowid(&*cx.txn, table)?.map_or(1, |max| max.saturating_add(1)))
-}
-
-/// The row ids from which a GIN index's entries are on its pending list.
-pub(crate) fn pending_from(cx: &ExecContext, index: Oid) -> Result<u64> {
-    Ok(IndexSpace::read(cx, index)?.pending_from)
-}
-
-/// Merge the pending list of `index` up to `horizon`: rows from there on are the new pending list.
-pub(crate) fn set_pending_from(cx: &mut ExecContext, index: Oid, horizon: u64) -> Result<()> {
-    let space = IndexSpace { pending_from: horizon, ..IndexSpace::read(cx, index)? };
-    space.write(cx, index)
+pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing: u64) -> Result<()> {
+    IndexSpace { pages, missing }.write(cx, index)
 }
 
 fn fillfactor(options: &[String]) -> u32 {

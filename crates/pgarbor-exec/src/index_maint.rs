@@ -867,6 +867,18 @@ pub(crate) fn build_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) ->
     })
 }
 
+/// Fill `idx`, which is invalid and holds no data, without checking its constraint. It runs as
+/// [`build_index`] does.
+pub(crate) fn refill_index(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<()> {
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
+    let rt = &mut *ex.rt;
+    let cx = &mut *ex.cx;
+    crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        crate::index_unfinished::refill(&mut Executor::new(rt, cx), td, idx)
+    })
+}
+
 /// The index build itself, already running as the owner (see [`build_index`]).
 fn build_index_in(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc) -> Result<(u64, usize)> {
     if !idx.exclusion.is_empty() {
