@@ -344,7 +344,9 @@ pub fn watch_loop(ctx: &mut Ctx, interval: Duration, mut run_once: impl FnMut(&m
     let mut run = 0u64;
     loop {
         run += 1;
-        ctx.out_line(&format!("Watch every {}s, run {run} (Ctrl-C stops)", interval.as_secs_f64()));
+        // psql's title: the time in the C locale's `%c`, then the interval (`(every 2s)`).
+        ctx.out_line(&format!("{} (every {}s)", now_text(), interval.as_secs_f64()));
+        ctx.out_line("");
         if run_once(ctx)? {
             return Ok(true);
         }
@@ -354,7 +356,26 @@ pub fn watch_loop(ctx: &mut Ctx, interval: Duration, mut run_once: impl FnMut(&m
     }
 }
 
+/// The current local time as psql's `%c` prints it.
+fn now_text() -> String {
+    let mut buf = [0u8; 128];
+    // SAFETY: `time` and `localtime_r` write only to the values passed; `strftime` writes at most `buf.len()` bytes.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut local: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut local);
+        let n = libc::strftime(buf.as_mut_ptr().cast(), buf.len(), c"%c".as_ptr(), &local);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    }
+}
+
 fn watch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, arg: &str) -> CliResult<MetaOutcome> {
+    let sql = settings.last_sql.clone().ok_or_else(|| CliError::usage("no query to watch: run a statement first"))?;
+    watch_sql(ctx, session, settings, branch, &sql, arg)
+}
+
+/// `\watch [SECONDS]` after a statement: runs `sql` again every SECONDS until Ctrl-C, as psql does.
+pub fn watch_sql(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, branch: &str, sql: &str, arg: &str) -> CliResult<MetaOutcome> {
     let arg = arg.trim();
     let seconds = if arg.is_empty() {
         DEFAULT_WATCH_SECONDS
@@ -362,10 +383,18 @@ fn watch(ctx: &mut Ctx, session: &mut Session, settings: &mut ShellSettings, bra
         arg.parse::<f64>().map_err(|_| CliError::usage(format!("\\watch: \"{arg}\" is not a number of seconds")))?
     };
     let interval = watch_interval(seconds).map_err(CliError::usage)?;
-    let sql = settings.last_sql.clone().ok_or_else(|| CliError::usage("no query to watch: run a statement first"))?;
-    let quit = watch_loop(ctx, interval, |ctx| {
-        let items = split_script(&sql)?;
-        process_items(ctx, session, settings, branch, items)
+    if sql.trim().is_empty() {
+        return Err(CliError::usage("\\watch cannot be used with an empty query"));
+    }
+    // As in psql, a run whose query fails ends the watch; the shell goes on.
+    let mut quit = false;
+    watch_loop(ctx, interval, |ctx| {
+        // The failure of this run alone ends the watch; the flag keeps any failure from before it.
+        let before = std::mem::replace(&mut ctx.failed, false);
+        quit = process_items(ctx, session, settings, branch, split_script(sql)?)?;
+        let failed = ctx.failed;
+        ctx.failed = before || failed;
+        Ok(quit || failed)
     })?;
     Ok(if quit { MetaOutcome::Quit } else { MetaOutcome::Continue })
 }

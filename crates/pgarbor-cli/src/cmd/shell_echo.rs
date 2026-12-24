@@ -1,8 +1,10 @@
 //! psql's text and environment commands: `\echo`, `\qecho`, `\warn`, `\setenv` and `\getenv`.
 
 /// The words of a command's argument: split at white space outside quotes. Single quotes keep white
-/// space inside a word, and a doubled quote inside them is one quote; the quotes are removed. Double
-/// quotes stay in the word with their white space, as psql keeps a quoted identifier whole.
+/// space inside a word, a doubled quote inside them is one quote, and a backslash inside them is
+/// an escape (`\n`, `\t`, `\b`, `\r`, `\f`, octal `\101`, hex `\x41`, or any other character
+/// after a backslash, as psql reads them); the quotes are removed. Double quotes stay in the word with
+/// their white space, as psql keeps a quoted identifier whole.
 pub fn words(arg: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -12,6 +14,39 @@ pub fn words(arg: &str) -> Vec<String> {
     let mut chars = arg.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
+            '\\' if quoted => {
+                in_word = true;
+                match chars.next() {
+                    Some('n') => word.push('\n'),
+                    Some('t') => word.push('\t'),
+                    Some('b') => word.push('\u{8}'),
+                    Some('r') => word.push('\r'),
+                    Some('f') => word.push('\u{c}'),
+                    Some(d @ '0'..='7') => {
+                        let mut value = d.to_digit(8).unwrap_or(0);
+                        for _ in 0..2 {
+                            match chars.peek().and_then(|e| e.to_digit(8)) {
+                                Some(e) => { value = value * 8 + e; chars.next(); }
+                                None => break,
+                            }
+                        }
+                        word.push(char::from(value as u8));
+                    }
+                    Some('x') => {
+                        let mut value = 0u32;
+                        let mut digits = 0;
+                        while digits < 2 {
+                            match chars.peek().and_then(|h| h.to_digit(16)) {
+                                Some(h) => { value = value * 16 + h; chars.next(); digits += 1; }
+                                None => break,
+                            }
+                        }
+                        if digits == 0 { word.push('x'); } else { word.push(char::from(value as u8)); }
+                    }
+                    Some(other) => word.push(other),
+                    None => {}
+                }
+            }
             '"' if !quoted => {
                 dquoted = !dquoted;
                 word.push('"');
@@ -94,5 +129,6 @@ mod tests {
         assert_eq!(words("a 'p q' r \"s t\""), ["a", "p q", "r", "\"s t\""]);
         assert_eq!(words("\"My Col\""), ["\"My Col\""]);
         assert_eq!(words("\"it's\" 'x'"), ["\"it's\"", "x"]);
+        assert_eq!(words("'it''s' 'a\\nb' 'c\\101d' '\\x41' 'q\\'r' 'x\\\\y'"), ["it's", "a\nb", "cAd", "A", "q'r", "x\\y"]);
     }
 }

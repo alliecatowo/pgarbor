@@ -78,7 +78,9 @@ fn ctrl_c_in_the_pause_of_watch_stops_it_at_once() {
     pty.send("select pg_sleep(0.1) as done;\r").unwrap();
     pty.expect("(1 row)", WAIT).unwrap();
     pty.send("\\watch 1\r").unwrap();
-    pty.expect("run 2", WAIT).unwrap();
+    pty.expect("(every 1s)", WAIT).unwrap();
+    pty.expect("(1 row)", WAIT).unwrap();
+    pty.expect("(every 1s)", WAIT).unwrap();
     pty.expect("(1 row)", WAIT).unwrap();
     let pressed = Instant::now();
     pty.interrupt().unwrap();

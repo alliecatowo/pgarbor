@@ -400,10 +400,16 @@ fn unknown_command_message(command: &str) -> String {
 }
 
 pub(crate) fn write_diagnostic(ctx: &mut Ctx, message: &str) {
+    write_message(ctx, message);
+    ctx.failed = true;
+}
+
+/// An error message that does not fail the command, as psql's `ParseVariableBool` complaint about a
+/// `\if` value does not: the script goes on, and `ON_ERROR_STOP` does not end it.
+fn write_message(ctx: &mut Ctx, message: &str) {
     let label = if ctx.at.is_empty() { "" } else { "error: " };
     let _ = writeln!(ctx.err, "{}{label}{message}", ctx.at);
     let _ = ctx.err.flush();
-    ctx.failed = true;
 }
 
 fn run_query(ctx: &mut Ctx, session: &mut Session, sql: &str, settings: &ShellSettings) -> Result<MetaOutcome, CliError> {
@@ -423,17 +429,13 @@ fn run_query(ctx: &mut Ctx, session: &mut Session, sql: &str, settings: &ShellSe
 }
 
 
-/// `\if`, `\elif`, `\else` and `\endif`. A block whose condition is not a boolean is skipped to its
-/// `\endif`, after the error is printed.
+/// `\if`, `\elif`, `\else` and `\endif`. A condition that is not a boolean is a complaint and counts as false.
 fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: &str) {
+    // psql evaluates the expression as a boolean: a value that is not one is a complaint, and the block is false.
     let evaluate = |ctx: &mut Ctx, arg: &str| -> Option<bool> {
-        if arg.is_empty() {
-            write_diagnostic(ctx, &format!("\\{command}: missing required argument"));
-            return None;
-        }
         let value = parse_bool(arg);
         if value.is_none() {
-            write_diagnostic(ctx, &format!("\\{command}: invalid boolean expression \"{arg}\""));
+            write_message(ctx, &format!("unrecognized value \"{arg}\" for \"\\{command} expression\": Boolean expected"));
         }
         value
     };
@@ -443,7 +445,7 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
             let value = if running { evaluate(ctx, arg) } else { Some(false) };
             settings.conditionals.push(match value {
                 Some(value) => Conditional { active: value && running, taken: value || !running, seen_else: false },
-                None => Conditional { active: false, taken: true, seen_else: false },
+                None => Conditional { active: false, taken: false, seen_else: false },
             });
         }
         "elif" => match settings.conditionals.last().copied() {
@@ -459,7 +461,7 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
                 if let Some(top) = settings.conditionals.last_mut() {
                     *top = match value {
                         Some(value) => Conditional { active: value, taken: value, seen_else: false },
-                        None => Conditional { active: false, taken: true, seen_else: false },
+                        None => Conditional { active: false, taken: false, seen_else: false },
                     };
                 }
             }

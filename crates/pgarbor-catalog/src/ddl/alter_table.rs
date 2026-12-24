@@ -330,27 +330,30 @@ impl<'a> CatalogTxn<'a> {
     /// A change of `composite` that rewrites its rows is refused while a column stores such rows, whether or
     /// not there are any. For a table PostgreSQL finds this out when it rewrites the table.
     pub(crate) fn refuse_row_type_use(&mut self, composite: &Relation) -> Result<()> {
-        let Some(column) = self.row_type_use(composite)? else { return self.refuse_row_type_in_expression(composite) };
+        let Some(refusal) = self.row_type_refusal(composite)? else { return Ok(()) };
         if composite.kind == RelKind::CompositeType {
-            return Err(errors::cannot_alter_type_column_uses_it(&composite.name, &column));
+            return Err(refusal);
         }
-        let refusal = errors::cannot_alter_table_column_uses_row_type(&composite.name, &column);
         self.follow_up(FollowUp::Refuse(Box::new(refusal)));
         Ok(())
     }
 
-    /// A stored expression over rows of `composite` was built for its present columns, so changing them is
-    /// refused too (18.7 `check_composite_type_dependency`).
-    fn refuse_row_type_in_expression(&mut self, composite: &Relation) -> Result<()> {
-        let Some(object) = self.row_type_expression_use(composite)? else { return Ok(()) };
-        let name = &composite.name;
-        if composite.kind == RelKind::CompositeType {
-            let message = format!("cannot alter type \"{name}\" because {object} uses it");
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+    /// Why the rows of `composite` cannot change: a column stores them, or a stored expression over them was
+    /// built for the present columns (18.7 `check_composite_type_dependency`).
+    fn row_type_refusal(&mut self, composite: &Relation) -> Result<Option<PgError>> {
+        let (name, is_type) = (&composite.name, composite.kind == RelKind::CompositeType);
+        if let Some(column) = self.row_type_use(composite)? {
+            return Ok(Some(match is_type {
+                true => errors::cannot_alter_type_column_uses_it(name, &column),
+                false => errors::cannot_alter_table_column_uses_row_type(name, &column),
+            }));
         }
-        let message = format!("cannot alter table \"{name}\" because {object} uses its row type");
-        self.follow_up(FollowUp::Refuse(Box::new(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message))));
-        Ok(())
+        let Some(object) = self.row_type_expression_use(composite)? else { return Ok(None) };
+        let message = match is_type {
+            true => format!("cannot alter type \"{name}\" because {object} uses it"),
+            false => format!("cannot alter table \"{name}\" because {object} uses its row type"),
+        };
+        Ok(Some(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message)))
     }
 
     /// The description of the first object with an expression that depends on a type that holds rows of
@@ -1016,9 +1019,12 @@ impl<'a> CatalogTxn<'a> {
         let snap = self.snapshot()?;
         let env = self.env()?;
 
-        // PG looks for what holds values of a composite type before it looks at what reads the attribute.
-        if rel.kind == RelKind::CompositeType {
-            self.refuse_row_type_use(&rel)?;
+        // Where nothing is stored PG looks for users of the row type before it looks at what reads the column;
+        // a table with rows is checked when it is rewritten (PG `ATPrepAlterColumnType`).
+        if !rel.kind.has_storage() || old_col.generated == Some(GeneratedKind::Virtual) {
+            if let Some(refusal) = self.row_type_refusal(&rel)? {
+                return Err(refusal);
+            }
         }
         // Views / matviews reading the column.
         for r in snap.user_relations() {

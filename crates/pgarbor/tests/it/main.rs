@@ -2,12 +2,15 @@
 
 mod partition_whole_row_key;
 mod group_key_unique_index;
+mod pushdown_below_windows;
+mod set_operation_column_names;
 mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
 mod review_215_queries;
 
+mod dml_dummy_relation;
 mod merge_on_pushdown;
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
