@@ -4142,7 +4142,15 @@ fn domain_null_constraints(toks: &[TokenWithSpan]) -> Vec<TokenWithSpan> {
     let mut repl: Vec<(usize, usize, &'static str, usize)> = Vec::new();
     let mut inserts: Vec<(usize, &'static str, usize)> = Vec::new(); // (after token idx, marker, position)
     let mut depth = 0usize;
-    let mut k = 3;
+    // The name and the base type are no qualifiers, whatever unreserved words they are.
+    let after_name = |mut k: usize| {
+        while sig.get(k + 1).is_some_and(|&i| toks[i].token == Token::Period) {
+            k += 2;
+        }
+        k + 1
+    };
+    let name_end = after_name(2);
+    let mut k = after_name(if word(name_end).as_deref() == Some("AS") { name_end + 1 } else { name_end });
     let mut seen_default = false;
     // The first token of the last CHECK constraint, its CONSTRAINT name included.
     let mut check_start: Option<usize> = None;
@@ -6474,7 +6482,9 @@ fn strip_merge_target_star(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
 fn parenthesize_merge_join(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
     let mut i = 0;
     while i < toks.len() {
-        let merge = bare_word(&toks[i].token).as_deref() == Some("MERGE");
+        // `merge` is also a column name: only `MERGE INTO` starts the statement.
+        let merge = bare_word(&toks[i].token).as_deref() == Some("MERGE")
+            && next_significant(&toks, i + 1).is_some_and(|k| bare_word(&toks[k].token).as_deref() == Some("INTO"));
         i += 1;
         if !merge {
             continue;
@@ -6487,6 +6497,8 @@ fn parenthesize_merge_join(mut toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
                 Token::SemiColon if depth == 0 => break,
                 _ if depth == 0 => match bare_word(&t.token).as_deref() {
                     Some("USING") if using.is_none() => using = Some(k),
+                    // `SELECT merge INTO t FROM ...`: the statement's own USING comes before any FROM.
+                    Some("FROM") if using.is_none() => break,
                     Some("JOIN") if using.is_some() => joined = true,
                     Some("ON") if using.is_some() => on = Some(k),
                     // The first WHEN after the condition; one in the condition is inside a CASE.
