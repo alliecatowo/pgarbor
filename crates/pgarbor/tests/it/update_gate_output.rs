@@ -42,3 +42,24 @@ fn update_under_gate_outputs_only_what_it_reads() {
         ]
     );
 }
+
+#[test]
+fn update_subplan_is_shown_under_its_input() {
+    let db = Database::in_memory().expect("create");
+    let mut s = crate::support::session(&db, "main");
+    execute(&mut s, "CREATE TABLE ut (a int, b int, c int)");
+    let sub = plan(&mut s, "EXPLAIN (VERBOSE, COSTS OFF) UPDATE ut t SET a = (SELECT b FROM ut s WHERE s.a = t.a) WHERE t.b > 0");
+    assert_eq!(
+        sub,
+        [
+            "Update on public.ut t",
+            "  ->  Seq Scan on public.ut t",
+            "        Output: (SubPlan 1), t.ctid",
+            "        Filter: (t.b > 0)",
+            "        SubPlan 1",
+            "          ->  Seq Scan on public.ut s",
+            "                Output: s.b",
+            "                Filter: (s.a = t.a)",
+        ]
+    );
+}
