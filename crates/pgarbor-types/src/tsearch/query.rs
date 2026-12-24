@@ -662,11 +662,12 @@ impl Parser<'_> {
             PgError::new(SqlState::PROGRAM_LIMIT_EXCEEDED, "tsquery is too complex")
         }
         let mut open: Vec<Open> = Vec::new();
-        // The `!` and `(` among them.
-        let mut depth = 0;
+        // Nesting of parentheses, which is what PostgreSQL recurses on: at the default max_stack_depth it
+        // reads 8000 of them and refuses 9000. A `!` costs it no stack.
+        let mut parens = 0;
         loop {
             self.skip_space();
-            if depth >= MAX_NODES / 4 {
+            if parens >= 2 * MAX_NODES {
                 return Err(pgarbor_common::stack::depth_error());
             }
             let mut node = match self.peek() {
@@ -683,13 +684,12 @@ impl Parser<'_> {
                         return Err(too_complex());
                     }
                     open.push(Open::Not);
-                    depth += 1;
                     continue;
                 }
                 Some('(') => {
                     self.bump();
                     open.push(Open::Paren);
-                    depth += 1;
+                    parens += 1;
                     continue;
                 }
                 Some(':' | '&' | '|' | ')' | '<') => return Err(self.fail()),
@@ -702,7 +702,6 @@ impl Parser<'_> {
             loop {
                 while matches!(open.last(), Some(Open::Not)) {
                     open.pop();
-                    depth -= 1;
                     node = Node::negate(node);
                 }
                 let min = match open.last() {
@@ -730,7 +729,7 @@ impl Parser<'_> {
                         if !self.eat(')') {
                             return Err(self.fail());
                         }
-                        depth -= 1;
+                        parens -= 1;
                     }
                     _ => return Ok(node),
                 }
@@ -873,7 +872,11 @@ mod parse_limit_tests {
     #[test]
     fn nested_groups_report_the_stack_depth_limit() {
         // Each group starts a fresh operator stack, so only the depth of nesting is refused.
-        let err = TsQuery::parse(&format!("{}a{}", "(".repeat(5000), ")".repeat(5000))).unwrap_err();
+        // PostgreSQL 18.7 reads 8000 groups and refuses 9000; negations of groups cost it no stack.
+        let groups = |open: &str, n: usize| TsQuery::parse(&format!("{}a{}", open.repeat(n), ")".repeat(n)));
+        assert!(groups("(", 8000).is_ok());
+        assert!(groups("!(", 1023).is_ok());
+        let err = groups("(", 9000).unwrap_err();
         assert_eq!(err.message, "stack depth limit exceeded");
         assert_eq!(err.sqlstate, SqlState::STATEMENT_TOO_COMPLEX);
     }
