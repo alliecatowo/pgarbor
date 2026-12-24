@@ -151,3 +151,33 @@ fn short_chunks_share_pages() {
     execute(&mut s, "VACUUM big");
     assert_eq!(text(&mut s, &format!("SELECT relpages || ' ' || reltuples FROM pg_class WHERE oid = {toast}")), ["34 100"]);
 }
+
+/// Updating only the smaller of two external values keeps the larger one external, with its chunks, also
+/// after a ROLLBACK. PostgreSQL 18.6 keeps `a` external: its pointer is unchanged and its one chunk stays.
+#[test]
+fn an_unchanged_external_value_stays_external_when_the_row_shrinks() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE ext (id int PRIMARY KEY, a text STORAGE EXTERNAL, b text STORAGE EXTERNAL)");
+    execute(&mut s, "INSERT INTO ext VALUES (1, repeat('a', 1500), repeat('b', 1300))");
+    let toast = toast(&mut s, "ext");
+    let chunks = format!("SELECT count(*)::text FROM {toast}");
+    let external = "SELECT (pg_column_toast_chunk_id(a) IS NOT NULL)::text FROM ext";
+    assert_eq!(text(&mut s, external), ["true"]);
+    assert_eq!(text(&mut s, &chunks), ["1"]);
+    execute(&mut s, "UPDATE ext SET b = 'short' WHERE id = 1");
+    assert_eq!(text(&mut s, "SELECT length(a) || ' ' || length(b) FROM ext"), ["1500 5"]);
+    assert_eq!(text(&mut s, "SELECT pg_column_size(a)::text FROM ext"), ["1500"]);
+    assert_eq!(text(&mut s, external), ["true"]);
+    assert_eq!(text(&mut s, &chunks), ["1"], "the chunks of the unchanged value are still in the TOAST table");
+    execute(&mut s, "BEGIN");
+    execute(&mut s, "UPDATE ext SET b = 'tiny' WHERE id = 1");
+    execute(&mut s, "ROLLBACK");
+    assert_eq!(text(&mut s, "SELECT length(a) || ' ' || length(b) FROM ext"), ["1500 5"]);
+    assert_eq!(text(&mut s, external), ["true"]);
+    assert_eq!(text(&mut s, &chunks), ["1"]);
+    // A rewrite stores the row that now fits inline: PostgreSQL 18.6 reports 1504 and no chunk id.
+    execute(&mut s, "VACUUM FULL ext");
+    assert_eq!(text(&mut s, external), ["false"]);
+    assert_eq!(text(&mut s, "SELECT pg_column_size(a)::text FROM ext"), ["1504"]);
+}

@@ -289,3 +289,21 @@ fn void_and_record_results_are_not_refused_as_pseudo_types() {
     assert_eq!(rows(&mut s, "SELECT v2(1)").len(), 1);
     assert_eq!(rows(&mut s, "SELECT r1()::text"), vec![vec![Datum::Text("(1,2)".into())]]);
 }
+
+#[test]
+fn a_composite_result_takes_the_type_modifiers_of_its_fields() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE ct AS (a numeric(4,2), b varchar(2))");
+    for (name, rest) in [
+        ("s", "STABLE AS $$ SELECT 1.234::numeric, 'ab'::varchar $$"),
+        ("v", "VOLATILE AS $$ SELECT 1.234::numeric, 'ab'::varchar $$"),
+        ("c", "STABLE AS $$ SELECT 1.234::numeric(10,3), 'ab'::varchar(9) $$"),
+        ("o", "STABLE AS $$ SELECT 1.234::numeric, 'ab'::varchar ORDER BY 1 $$"),
+    ] {
+        execute(&mut s, &format!("CREATE FUNCTION {name}() RETURNS SETOF ct LANGUAGE sql {rest}"));
+        assert_eq!(seen(&mut s, &format!("SELECT a::text, b FROM {name}()")), "1.23|ab", "{name}");
+    }
+    execute(&mut s, "CREATE FUNCTION long() RETURNS SETOF ct LANGUAGE sql STABLE AS $$ SELECT 1.0, 'abcd'::varchar $$");
+    assert_eq!(seen(&mut s, "SELECT * FROM long()"), "22001 value too long for type character varying(2)");
+}

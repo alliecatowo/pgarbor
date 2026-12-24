@@ -680,12 +680,16 @@ fn subquery_node(st: &mut PlannerState, child: PlanNode, shown: &SubqueryShown) 
     let ordering = map_ordering(&child.ordering, &child_exprs, &shown.outs);
     let mut est = child.est;
     est.width = cost::output_width(&shown.out);
+    // The projection passes the child's outputs through by position. Its expressions name those outputs, not the
+    // child's terms again: two equal volatile outputs (`nextval` twice) must not collapse into one slot.
+    let passed: Vec<BoundExpr> =
+        child_exprs.iter().enumerate().map(|(i, e)| BoundExpr::input_ref(i as u32, e.ty)).collect();
     let width = match &child.kind {
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
         _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
     let boundary = SubqueryScan { level, rt_index: shown.rt_index, width, merged: shown.merged, whole: false };
-    let mut projection = ProjectNode::new(child, child_exprs);
+    let mut projection = ProjectNode::new(child, passed);
     projection.scan = Some(Box::new(boundary));
     let kind = NodeKind::Project(Box::new(projection));
     let mut node = st.new_node(kind, shown.out.clone());

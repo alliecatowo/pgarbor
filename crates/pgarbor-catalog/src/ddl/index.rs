@@ -131,7 +131,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(errors::too_many_index_columns());
         }
         let tablespace = self.place_index(&rel, spec.tablespace.as_deref())?;
-        self.require_create_for_indexes(&rel, spec.only)?;
+        self.require_create_for_indexes(&rel)?;
         let options = index_am::validate_options(spec.method, &spec.options)?;
         let (keys, n_key) = resolve_index_keys(&env, &rel, spec)?;
         let snap = env.snapshot();
@@ -163,17 +163,11 @@ impl<'a> CatalogTxn<'a> {
         Ok(Some(oid))
     }
 
-    /// The owner of `rel` also needs CREATE on its schema to give it an index, and on those of its
-    /// partitions unless ONLY it gets one (PG `DefineIndex`, `check_rights`).
-    pub(crate) fn require_create_for_indexes(&mut self, rel: &Relation, only: bool) -> Result<()> {
-        let mut schemas = vec![rel.namespace];
-        if rel.kind == RelKind::PartitionedTable && !only {
-            let snap = self.snapshot()?;
-            schemas.extend(snap.inheritance_tree(rel.oid).into_iter().filter_map(|r| snap.relation(r)).map(|r| r.namespace));
-        }
-        schemas.sort_unstable();
-        schemas.dedup();
-        schemas.into_iter().try_for_each(|schema| self.require_schema_create(schema))
+    /// The owner of `rel` also needs CREATE on its schema to give it an index (PG `DefineIndex`,
+    /// `check_rights`). A partition needs it only where it gets a new index, which
+    /// `clone_index_to_partition` checks: a partition that already has a matching index is adopted.
+    pub(crate) fn require_create_for_indexes(&mut self, rel: &Relation) -> Result<()> {
+        self.require_schema_create(rel.namespace)
     }
 
     /// `indisvalid` of `index`: an invalid index is catalogued but neither used nor maintained.

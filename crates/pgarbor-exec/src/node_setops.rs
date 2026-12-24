@@ -157,7 +157,7 @@ impl RowSource for DistinctOp {
     }
 
     fn scan_counters(&self) -> ScanCounters {
-        ScanCounters { hash_kilobytes: self.memory.as_ref().map(HashMemory::kilobytes), ..ScanCounters::default() }
+        ScanCounters { hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes), ..ScanCounters::default() }
     }
 }
 

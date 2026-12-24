@@ -515,6 +515,11 @@ pub(crate) fn append(st: &PlannerState, mut children: Vec<PlanNode>, rels: Vec<u
 /// The tables that a statement with the range entry `target` as its target changes, with their range entries, as `input`
 /// reads them.
 pub(crate) fn changed_members(st: &PlannerState, input: &PlanNode, target: u32, out: &mut Vec<ChangedMember>) {
+    members_at(st, input, (input.level, target), out);
+}
+
+/// Range entries are numbered for each query level: a sub-query's entry can have the number of the target.
+fn members_at(st: &PlannerState, input: &PlanNode, (level, target): (u32, u32), out: &mut Vec<ChangedMember>) {
     if let Some((table, rt)) = crate::explain_names::scanned_table(input) {
         let below = |mut rt: u32| loop {
             match st.append_rels.get(&(input.level, rt)) {
@@ -523,11 +528,11 @@ pub(crate) fn changed_members(st: &PlannerState, input: &PlanNode, target: u32, 
                 None => break false,
             }
         };
-        if below(rt) && !out.iter().any(|m| m.rt == rt) {
+        if input.level == level && below(rt) && !out.iter().any(|m| m.rt == rt) {
             out.push(ChangedMember { rt, table: table.clone() });
         }
     }
-    input.children().into_iter().for_each(|child| changed_members(st, child, target, out));
+    input.children().into_iter().for_each(|child| members_at(st, child, (level, target), out));
 }
 
 /// What a query that reads `reads` of the parent reads of a member.

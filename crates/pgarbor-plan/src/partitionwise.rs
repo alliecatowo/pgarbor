@@ -5,8 +5,9 @@
 //! so are joins of tables where a partition of one can have the keys of two partitions of another.
 use std::rc::Rc;
 
+use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
-use pgarbor_catalog::partition::key_items;
+use pgarbor_catalog::partition::{keeps_byte_order, key_items};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
@@ -116,10 +117,18 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
-            // Rows the comparison calls equal have to be rows the partitioning keeps together.
+            // Rows the comparison calls equal have to be rows the partitioning keeps together. PG
+            // `have_partkey_equi_join` also needs the clause's operator to belong to the key's operator family.
+            let families: Vec<Oid> = EQUALITIES.iter().flat_map(|(am, s)| st.ctx.env.families_of(o.op.op, *am, *s)).collect();
             let agrees = |t: usize| {
                 let by = tables.get(t).and_then(|table| table.collations.get(i)).copied().unwrap_or(0);
-                by == o.op.collation || !(merging(st.ctx.env, by) || merging(st.ctx.env, o.op.collation))
+                let same_family = tables
+                    .get(t)
+                    .and_then(|table| st.ctx.env.snapshot().relation(table.table.oid))
+                    .and_then(|rel| key_items(st.ctx.env, rel).get(i).copied())
+                    .and_then(|item| index_am::opclass_family(st.ctx.env, item.opclass))
+                    .is_some_and(|f| families.contains(&f));
+                same_family && (by == o.op.collation || !(merging(st.ctx.env, by) || merging(st.ctx.env, o.op.collation)))
             };
             if i == j && a != b && agrees(a) && agrees(b) {
                 out.push((i, a, b));
@@ -136,7 +145,8 @@ pub(crate) fn merging(env: &CatalogEnv, collation: Oid) -> bool {
 /// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
 /// where the key partitions by another collation than the one a column merges values with.
 pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
-    key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
+    !keeps_byte_order(env, rel)
+        && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
 }
 
 fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
@@ -248,6 +258,9 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         }
         let Some(rel) = snap.relation(table.oid) else { return Ok(None) };
         let Some(key) = &rel.partition_key else { return Ok(None) };
+        if keeps_byte_order(st.ctx.env, rel) {
+            return Ok(None);
+        }
         let bounds = st.partition_bounds(rel)?;
         let mut exprs = key.exprs.iter();
         let mut keys = Vec::with_capacity(key.columns.len());
@@ -302,6 +315,9 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
         return Ok(None);
     }
     let mut children = Vec::with_capacity(joins.len());
+    // Set when a nested join was split again: its parts became children of this one, so the rows of a top-level
+    // partition no longer share a child and no grouping by its key is done part by part.
+    let mut flattened = false;
     for parts in joins {
         let to: Vec<(u32, &Translation)> = parts.iter().map(|(t, m)| (t.scan.rt_index, &m.columns)).collect();
         let mut one = lp.clone();
@@ -323,6 +339,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
                     part.vars.clone_from(&lp.vars);
                     children.push(part);
                 }
+                flattened = true;
                 continue;
             }
         }
@@ -337,7 +354,7 @@ pub(crate) fn plan(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Resu
     for t in found.iter().filter(|t| !t.nullable) {
         let Some(key) = snap.relation(t.table.oid).and_then(|r| r.partition_key.as_ref()) else { continue };
         let relation = snap.relation(t.table.oid);
-        if key.columns.iter().all(|a| *a > 0) && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel)) {
+        if key.columns.iter().all(|a| *a > 0) && !flattened && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel)) {
             st.partitioned_scans.insert((lp.level, t.scan.rt_index), key.columns.clone());
         }
     }

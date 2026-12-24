@@ -547,3 +547,20 @@ fn a_drop_that_waited_for_a_writer_leaves_no_rows_behind() {
         (2, "SELECT count(*) FROM t", "1"),
     ]);
 }
+
+#[test]
+fn a_concurrent_index_drop_removes_the_index_it_found_when_a_same_name_index_appears_earlier_in_the_path() {
+    // PostgreSQL 18.6: the index is found by name once, then dropped by its OID, so an index of the same name in
+    // a schema earlier on the search path, made while the drop waits, is left alone.
+    let setup = "CREATE SCHEMA s1212; CREATE TABLE public.t212 (id int); INSERT INTO public.t212 VALUES (1); \
+                 CREATE INDEX ix212 ON public.t212 (id); CREATE TABLE s1212.t212b (id int)";
+    run(setup, &[
+        (2, "BEGIN; SELECT count(*) FROM public.t212", "1"),
+        (1, "SET search_path = s1212, public", ""),
+        (1, "DROP INDEX CONCURRENTLY ix212", WAITS),
+        (3, "CREATE INDEX ix212 ON s1212.t212b (id)", ""),
+        (2, "COMMIT", ""),
+        (1, "", ""),
+        (3, "SELECT schemaname || '|' || indexname FROM pg_indexes WHERE indexname = 'ix212'", "s1212|ix212"),
+    ]);
+}

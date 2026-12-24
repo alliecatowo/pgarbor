@@ -353,6 +353,9 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             let mut rt = Runtime::default();
             let mut ex = Executor::new(&mut rt, &mut *cx);
             for relid in std::iter::once(relation).chain(td.indexes.iter().chain(&td.unfinished).map(|i| i.oid)) {
+                if concurrently {
+                    ex.txn().keep_frozen_contents(relid)?;
+                }
                 rowstore::delete_relation_data(&mut ex, relid)?;
                 // CONCURRENTLY deletes and inserts rows of the view that is there.
                 if !concurrently {
