@@ -772,6 +772,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
     };
     let mut tables: Vec<Oid> = Vec::with_capacity(lock.tables.len());
     let mut recursive: Vec<Oid> = Vec::new();
+    let mut names = Vec::with_capacity(lock.tables.len());
     for target in &lock.tables {
         // LockTableCommand uses RangeVarGetRelidExtended(missing_ok = false): errors carry no
         // parse position, and a missing explicit schema is 3F000.
@@ -805,6 +806,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
         match rel.kind {
             RelKind::Table | RelKind::PartitionedTable | RelKind::View => {
                 tables.push(rel.oid);
+                names.push((qn.schema.clone(), qn.name.clone()));
                 if rel.kind == RelKind::View {
                     // Expanding the query records which relations it reads with their children.
                     b.inherited.clear();
@@ -821,7 +823,7 @@ pub fn bind_lock(b: &mut Binder, stmt: &Statement) -> Result<BoundStatement> {
             kind => return Err(not_lockable(&rel.name, kind_plural(kind))),
         }
     }
-    Ok(BoundStatement::Lock(BoundLock { tables, recursive, mode, nowait: lock.nowait }))
+    Ok(BoundStatement::Lock(BoundLock { tables, names, recursive, mode, nowait: lock.nowait }))
 }
 
 // ---------------------------------------------------------------------------------------------
