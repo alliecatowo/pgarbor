@@ -175,6 +175,17 @@ pub(crate) fn latest_catalog(cx: &ExecContext) -> Result<CatalogSnapshot> {
     CatalogSnapshot::load(&LatestKv(&*cx.txn))
 }
 
+/// For a lock taken in the middle of a statement: from here on read definitions as committed now, as PG does
+/// when it accepts invalidation messages with a new lock. Without this the statement would search and maintain
+/// the indexes that existed before the holder of the lock committed.
+pub(crate) fn follow_definitions(cx: &mut ExecContext) -> Result<()> {
+    if pgarbor_catalog::persist::read_version(&LatestKv(&*cx.txn))? != cx.se.env.snapshot().version() {
+        let latest = latest_catalog(cx)?;
+        cx.read_newer_catalog(latest);
+    }
+    Ok(())
+}
+
 /// The latest committed data merged with the transaction's writes, whatever its snapshot is.
 struct LatestKv<'a>(&'a dyn ExecTxn);
 
