@@ -34,3 +34,22 @@ fn grouping_a_tree_uses_the_statistics_of_the_whole_tree() {
     drop(db);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn only_on_a_partitioned_table_reads_no_row() {
+    let dir = std::env::temp_dir().join(format!("pgarbor-only-partitioned-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = Database::create(&dir.join("db.pga"), OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE q(i int, a int) PARTITION BY RANGE (i)");
+    execute(&mut s, "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (1) TO (10)");
+    execute(&mut s, "INSERT INTO q VALUES (1, 1)");
+    let plan = format!("{:?}", rows(&mut s, "EXPLAIN SELECT a FROM ONLY q GROUP BY 1"));
+    assert!(plan.contains("One-Time Filter: false"), "{plan}");
+    assert_eq!(estimate(&mut s, "SELECT a FROM ONLY q GROUP BY 1"), "1");
+    assert!(rows(&mut s, "SELECT * FROM ONLY q").is_empty());
+    drop(s);
+    db.close().unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
