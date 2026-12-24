@@ -113,9 +113,18 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
         if !EQUALITIES.iter().any(|(am, strategy)| !st.ctx.env.families_of(o.op.op, *am, *strategy).is_empty()) {
             continue;
         }
-        let of = |e: &BoundExpr| {
+        let column = |e: &BoundExpr| {
             let e = bare(e);
             tables.iter().enumerate().find_map(|(t, table)| Some((table.keys.iter().position(|k| same(bare(k), e))?, t)))
+        };
+        // The column that `FULL JOIN ... USING` makes of the keys of both sides is a key as well.
+        let of = |e: &BoundExpr| match &bare(e).kind {
+            ExprKind::Coalesce(args) => {
+                let mut found = args.iter().map(column);
+                let first = found.next().flatten()?;
+                found.all(|other| other.is_some_and(|(i, _)| i == first.0)).then_some(first)
+            }
+            _ => column(e),
         };
         if let (Some((i, a)), Some((j, b))) = (of(a), of(b)) {
             // Rows the comparison calls equal have to be rows the partitioning keeps together. PG
