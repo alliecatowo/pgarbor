@@ -288,3 +288,34 @@ fn equal_keys_written_during_the_build_are_found_in_one_batch() {
         assert_eq!(indexes(&mut writer, "w"), ["w_a true false"]);
     }
 }
+
+#[test]
+fn a_key_the_validation_adds_is_taken_before_it_commits() {
+    let db = Database::in_memory().expect("create");
+    let (mut gate, mut writer) = (session(&db, "main"), session(&db, "main"));
+    execute(&mut writer, ABS_CLASS);
+    // The build stops at the row it has, the validation at the last row it adds.
+    execute(
+        &mut writer,
+        "CREATE FUNCTION gate_at(int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS \
+         'BEGIN IF $1 > 0 THEN PERFORM pg_advisory_xact_lock_shared($1); END IF; RETURN 0; END'",
+    );
+    execute(&mut writer, "CREATE TABLE c (a int, g int)");
+    execute(&mut writer, "INSERT INTO c VALUES (1000, 7)");
+    execute(&mut gate, "SELECT pg_advisory_lock(7), pg_advisory_lock(8)");
+    let built = beside(&db, "CREATE UNIQUE INDEX CONCURRENTLY c_a ON c (a abs_ops, gate_at(g))", || {
+        until_one(&mut gate, AT_THE_GATE);
+        execute(&mut writer, "INSERT INTO c VALUES (5, 0), (6, 8)");
+        execute(&mut gate, "SELECT pg_advisory_unlock(7)");
+        until_one(&mut gate, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = 8");
+        execute(&mut writer, "SET statement_timeout = '1s'");
+        // The equal key waits for the validation, which is about to commit its entry.
+        let waited = writer.simple_query("INSERT INTO c VALUES (-5, 0)").map(|_| ()).map_err(|e| e.sqlstate.code().to_string());
+        execute(&mut gate, "SELECT pg_advisory_unlock(8)");
+        assert_eq!(waited, Err("57014".into()));
+    });
+    built.expect("build");
+    execute(&mut writer, "RESET statement_timeout");
+    let taken = writer.simple_query("INSERT INTO c VALUES (-5, 0)").map(|_| ()).expect_err("duplicate");
+    assert_eq!(taken.sqlstate.code(), "23505");
+}

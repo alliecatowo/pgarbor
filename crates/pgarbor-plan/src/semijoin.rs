@@ -37,7 +37,7 @@ impl PulledUp {
 
 /// `sel` without the conditions that can be joins, but with their range entries, and what to join. `None` if there are
 /// no such conditions.
-pub(crate) fn pull_up(sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<PulledUp>)>> {
+pub(crate) fn pull_up(env: &pgarbor_catalog::CatalogEnv, sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<PulledUp>)>> {
     let Some(where_) = sel.where_.as_ref().filter(|w| sel.has_sublinks && w.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_)))) else {
         return Ok(None);
     };
@@ -49,7 +49,7 @@ pub(crate) fn pull_up(sel: &BoundSelect) -> Result<Option<(BoundSelect, Vec<Pull
     let mut rels = Vec::new();
     sel.from.iter().for_each(|item| ranges_of(item, &mut rels));
     for q in split_conjuncts(where_.clone()) {
-        match pull(&q, &rels, &mut out, &mut pulled)? {
+        match pull(env, &q, &rels, &mut out, &mut pulled)? {
             Some(p) => pulled.push(p),
             None => rest.push(q),
         }
@@ -89,7 +89,7 @@ pub(crate) fn ranges_of(item: &FromItem, out: &mut Vec<u32>) {
 
 /// The join `q` stands for, with the range entries it needs added to `sel`. `rels` are the entries its other side has.
 /// A condition inside an `EXISTS` or `IN` that reads only those entries is a join of that side, which goes to `beside`.
-fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<PulledUp>) -> Result<Option<PulledUp>> {
+fn pull(env: &pgarbor_catalog::CatalogEnv, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<PulledUp>) -> Result<Option<PulledUp>> {
     pgarbor_common::stack::check()?;
     let (anti, link) = match &q.kind {
         ExprKind::SubLink(link) => (false, link),
@@ -106,6 +106,11 @@ fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<Pul
     }
     let exists = link.kind == SubLinkKind::Exists;
     let Some(sub) = simple(&link.subquery, exists) else { return Ok(None) };
+    // `IN` keeps the sort of its sub-query, which runs what is volatile in it. A hashed sub-plan runs it once, as the
+    // join of PostgreSQL does. A sub-plan that cannot be hashed would run it once per outer row, so that one is pulled up.
+    if !exists && any_volatile(sub.target_list.iter().filter(|t| t.junk).map(|t| &t.expr))? && hashed(env, link, sub)? {
+        return Ok(None);
+    }
     let mut tests = Vec::new();
     if !exists {
         let Some(found) = equalities(link, sub) else { return Ok(None) };
@@ -196,12 +201,12 @@ fn pull(q: &BoundExpr, rels: &[u32], sel: &mut BoundSelect, beside: &mut Vec<Pul
     from.iter().for_each(|item| ranges_of(item, &mut own));
     let (mut below, mut rest) = (Vec::new(), Vec::new());
     for q in quals {
-        if let Some(p) = pull(&q, &own, sel, &mut below)? {
+        if let Some(p) = pull(env, &q, &own, sel, &mut below)? {
             below.push(p);
             continue;
         }
         // `EXISTS (.. AND c)` with `c` about the outer rows only is `c AND EXISTS (..)`; `NOT EXISTS` is not.
-        match if anti { None } else { pull(&q, rels, sel, beside)? } {
+        match if anti { None } else { pull(env, &q, rels, sel, beside)? } {
             Some(p) => beside.push(p),
             None => rest.push(q),
         }
@@ -300,6 +305,15 @@ fn equalities(link: &SubLink, sub: &BoundSelect) -> Option<Vec<BoundExpr>> {
         out.push(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: op.clone(), args })), pgarbor_types::TypeId::BOOL));
     }
     Some(out)
+}
+
+/// Whether the sub-plan of `link` is one that looks its test value up in a hash table.
+fn hashed(env: &pgarbor_catalog::CatalogEnv, link: &SubLink, sub: &BoundSelect) -> Result<bool> {
+    let mut columns = sub.target_list.iter().filter(|t| !t.junk);
+    let (Some(test), [op], Some(column), None) = (link.test.as_deref(), link.ops.as_slice(), columns.next(), columns.next()) else {
+        return Ok(false);
+    };
+    Ok(op.name == "=" && crate::subplan::hashes(env, test.ty, column.expr.ty)?)
 }
 
 /// Whether a WITH query is read in `q` or below. Its scope is found by the nesting of the query that reads it.

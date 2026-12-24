@@ -40,6 +40,8 @@
 //!    NestedLoop keeps the outer ordering; MergeJoin: its key order; HashJoin has none.
 use std::borrow::Cow;
 
+use pgarbor_catalog::index_am::opclass_family;
+use pgarbor_catalog::model::IndexMethod;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::{BoundExpr, CollateExpr, ColumnRef, ExprKind, OpExpr, OpRef, OuterRef};
 use pgarbor_types::compare::{has_equality_key, is_hashable, is_orderable};
@@ -250,11 +252,9 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
     let join_type = if mirrored { JoinType::Left } else { j.join_type };
     let lkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.left, k.op.collation)).collect();
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.right, k.op.collation)).collect();
-    let (a, b) = if mirrored {
-        (JoinSide { plan: &right_side, node: &right, keys: &rkeys }, JoinSide { plan: &left_side, node: &left, keys: &lkeys })
-    } else {
-        (JoinSide { plan: &left_side, node: &left, keys: &lkeys }, JoinSide { plan: &right_side, node: &right, keys: &rkeys })
-    };
+    let ops: Vec<pgarbor_common::Oid> = keys.iter().map(|k| k.op.op).collect();
+    let (l, r) = (JoinSide { plan: &left_side, node: &left, keys: &lkeys, ops: &ops }, JoinSide { plan: &right_side, node: &right, keys: &rkeys, ops: &ops });
+    let (a, b) = if mirrored { (r, l) } else { (l, r) };
     let rows = join_size::join_rows(st, join_type, &quals, (a.plan, b.plan), (Input::of(a.node).rows, Input::of(b.node).rows))?;
     let mut best: Option<JoinWay> = None;
     let mut offer = |way: JoinWay| {
@@ -329,6 +329,8 @@ struct JoinSide<'a> {
     node: &'a PlanNode,
     /// Its side of the equalities.
     keys: &'a [BoundExpr],
+    /// The equality operator of each key.
+    ops: &'a [pgarbor_common::Oid],
 }
 
 /// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
@@ -352,7 +354,8 @@ fn join_ways(
     let (o, i) = (Input::of(outer.node), Input::of(inner.node));
     let rows = (o.rows, i.rows);
     let equalities: Vec<BoundExpr> = quals.iter().filter(|q| !residual.contains(q)).cloned().collect();
-    let unique = !is_semi(join) && is_unique_by(st, inner.plan, inner.keys);
+    let compared: Vec<_> = inner.keys.iter().zip(inner.ops).map(|(k, op)| (k.clone(), equality_families(st, *op))).collect();
+    let unique = !is_semi(join) && is_unique_by(st, inner.plan, &compared);
     let first_only = if unique || is_semi(join) {
         // PostgreSQL takes the share of all pairs for that of the outer rows when the inner rows are only unique
         // (`compute_semi_anti_join_factors`).
@@ -486,9 +489,15 @@ pub(crate) fn collations_agree(st: &PlannerState, unique: pgarbor_common::Oid, c
     unique == compared || deterministic(unique) && deterministic(compared)
 }
 
-/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). The
-/// collation of a key is the one its value is compared under.
-pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+/// The btree families in which `operator` is the equality.
+pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid) -> Vec<pgarbor_common::Oid> {
+    st.ctx.env.families_of(operator, IndexMethod::Btree.am_oid(), 3)
+}
+
+/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). Each key
+/// comes with the families of the operator that compares it: an index that tells values apart by another equality
+/// says nothing about this one (`relation_has_unique_index_for`).
+pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
     let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
     // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
@@ -503,18 +512,24 @@ pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[BoundE
         };
         matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum == attnum)
     };
-    let constant = |attnum: i16, unique| scan.quals.iter().any(|q| match &q.kind {
+    let constant = |attnum: i16, unique, family| scan.quals.iter().any(|q| match &q.kind {
         ExprKind::Op(o) if o.op.name == "=" && o.op.op < pgarbor_common::FIRST_NORMAL_OID => match o.args.as_slice() {
-            [a, BoundExpr { kind: ExprKind::Const(_) | ExprKind::Param(_), .. }] => column(a, attnum) && collations_agree(st, unique, o.op.collation),
+            [a, BoundExpr { kind: ExprKind::Const(_) | ExprKind::Param(_), .. }] => {
+                column(a, attnum) && collations_agree(st, unique, o.op.collation) && equality_families(st, o.op.op).contains(&family)
+            }
             _ => false,
         },
         _ => false,
     });
-    let equated = |attnum: i16, unique| {
-        constant(attnum, unique) || keys.iter().any(|k| column(k, attnum) && collations_agree(st, unique, k.collation))
+    let equated = |attnum: i16, unique, family| {
+        constant(attnum, unique, family)
+            || keys.iter().any(|(k, families)| column(k, attnum) && collations_agree(st, unique, k.collation) && families.contains(&family))
     };
     st.ctx.env.snapshot().indexes_of(table.oid).iter().any(|i| {
-        i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| k.column.is_some_and(|n| equated(n, k.collation)))
+        i.unique && i.valid && i.immediate && i.predicate.is_none() && !i.key_columns().is_empty() && i.key_columns().iter().all(|k| {
+            let family = opclass_family(st.ctx.env, k.opclass);
+            k.column.zip(family).is_some_and(|(n, family)| equated(n, k.collation, family))
+        })
     })
 }
 

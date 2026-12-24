@@ -992,8 +992,9 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
                 let rest = q.clone().transform(&mut |e: BoundExpr| {
                     Ok(if aggregate.group_exprs.contains(&e) { BoundExpr::null(e.ty) } else { e })
                 })?;
+                // GROUPING() is evaluated by the aggregate too: its arguments are indexes, so it is not a column.
                 let keys_only = !aggregate.group_exprs.is_empty()
-                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_)))
+                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_) | ExprKind::Grouping(_)))
                     && !tells_groups_apart(st, &q, &aggregate.group_exprs)?;
                 if keys_only { down.push(q) } else { having.push(q) }
             }
