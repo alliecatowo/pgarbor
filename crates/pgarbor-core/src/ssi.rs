@@ -1157,3 +1157,39 @@ mod tests {
         assert!(!hit(&i, key(20, 8)) && !hit(&i, key(25, 0)));
     }
 }
+
+#[cfg(test)]
+mod siread_holder_tests {
+    use super::*;
+
+    const SC: Scope = (BranchId([1; 16]), 5);
+
+    fn row_key(relid: u32, rowid: u64) -> Vec<u8> {
+        let mut key = relid.to_be_bytes().to_vec();
+        key.extend_from_slice(&rowid.to_be_bytes());
+        key
+    }
+
+    #[test]
+    fn holders_carry_the_backend_and_go_with_the_transaction() {
+        let t = SsiTracker::new();
+        let point = row_key(16384, 7);
+        {
+            let mut g = t.lock();
+            g.register(TxnId(1), SC, 0, false, SessionId(42));
+            g.register(TxnId(2), SC, 0, false, SessionId(43));
+            g.read(TxnId(1), KeyRange { lo: Bound::Included(point.clone()), hi: Bound::Included(point) }, 0).unwrap();
+            let scan = KeyRange { lo: Bound::Included(16384u32.to_be_bytes().to_vec()), hi: Bound::Excluded(16385u32.to_be_bytes().to_vec()) };
+            g.read(TxnId(2), scan, 0).unwrap();
+        }
+        let holders = t.siread_holders();
+        assert_eq!(holders.len(), 2);
+        assert_eq!((holders[0].txn, holders[0].session, holders[0].scope), (TxnId(1), SessionId(42), SC));
+        assert_eq!((holders[1].txn, holders[1].session), (TxnId(2), SessionId(43)));
+        assert_eq!(holders[1].reads.len(), 1);
+        // A rolled back transaction releases its SIREAD ranges at once.
+        t.lock().finish(TxnId(1), false, 0);
+        let left = t.siread_holders();
+        assert_eq!(left.iter().map(|h| h.txn).collect::<Vec<_>>(), vec![TxnId(2)]);
+    }
+}
