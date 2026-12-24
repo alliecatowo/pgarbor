@@ -97,6 +97,11 @@ pub(crate) fn probed(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, probes:
             if !index_method::gist_geo::applies(idx, &conds) {
                 return Ok(found);
             }
+            // Only a filter: it must not count as a read of the rows the index merely proposes, which a
+            // scan tells apart from those it finds (`serializable::reads_every_entry`).
+            if index_method::serializable::reads_every_entry(idx) {
+                return ex.untracked(|ex| reached(ex, td, idx, &conds, &found));
+            }
             reached(ex, td, idx, &conds, &found)
         }
         None => Ok(Bitmap::default()),
