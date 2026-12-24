@@ -16,6 +16,7 @@ use super::classes::{Classes, Operators};
 use super::computed::Computed;
 use super::relids::{NullSets, Relids, ABOVE};
 use crate::context::PlannerState;
+use crate::join::sort_key;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
 use crate::plan::JoinType;
 use crate::pushdown::{is_strict_for_rels, is_volatile};
@@ -176,6 +177,15 @@ impl Clause {
                 _ => None,
             },
             _ => None,
+        }
+    }
+
+    /// `operand` under the collation that the condition compares it by, which an explicit `COLLATE` on the other side
+    /// may make another than its own.
+    pub fn compared(&self, operand: &BoundExpr) -> BoundExpr {
+        match &self.expr.kind {
+            ExprKind::Op(o) => sort_key(operand, o.op.collation),
+            _ => operand.clone(),
         }
     }
 
@@ -784,7 +794,9 @@ impl Problem {
                 return Ok(None);
             }
             out.ops.push(op);
-            out.exprs.push(e.clone());
+            // Rows are made unique as the condition tells them apart.
+            let agree = crate::join::collations_agree(st, e.collation, o.op.collation);
+            out.exprs.push(if agree { e.clone() } else { sort_key(e, o.op.collation) });
         }
         Ok((!out.exprs.is_empty()).then_some(out))
     }

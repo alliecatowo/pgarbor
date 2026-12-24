@@ -281,7 +281,7 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
     let join_type = if mirrored { JoinType::Left } else { j.join_type };
     let lkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.left, k.op.collation)).collect();
     let rkeys: Vec<BoundExpr> = keys.iter().map(|k| sort_key(&k.right, k.op.collation)).collect();
-    let ops: Vec<pgarbor_common::Oid> = keys.iter().map(|k| k.op.op).collect();
+    let ops: Vec<OpRef> = keys.iter().map(|k| k.op.clone()).collect();
     let (l, r) = (JoinSide { plan: &left_side, node: &left, keys: &lkeys, ops: &ops }, JoinSide { plan: &right_side, node: &right, keys: &rkeys, ops: &ops });
     let (a, b) = if mirrored { (r, l) } else { (l, r) };
     let rows = join_size::join_rows(st, join_type, &quals, (a.plan, b.plan), (Input::of(a.node).rows, Input::of(b.node).rows))?;
@@ -359,7 +359,7 @@ struct JoinSide<'a> {
     /// Its side of the equalities.
     keys: &'a [BoundExpr],
     /// The equality operator of each key.
-    ops: &'a [pgarbor_common::Oid],
+    ops: &'a [OpRef],
 }
 
 /// Offer every way to join with `outer` as the outer side (PG `add_paths_to_joinrel`).
@@ -383,7 +383,7 @@ fn join_ways(
     let (o, i) = (Input::of(outer.node), Input::of(inner.node));
     let rows = (o.rows, i.rows);
     let equalities: Vec<BoundExpr> = quals.iter().filter(|q| !residual.contains(q)).cloned().collect();
-    let compared: Vec<_> = inner.keys.iter().zip(inner.ops).map(|(k, op)| (k.clone(), equality_families(st, *op))).collect();
+    let compared: Vec<_> = inner.keys.iter().zip(inner.ops).map(|(k, op)| (sort_key(k, op.collation), equality_families(st, op.op))).collect();
     let unique = !is_semi(join) && is_unique_by(st, inner.plan, &compared);
     let first_only = if unique || is_semi(join) {
         // PostgreSQL takes the share of all pairs for that of the outer rows when the inner rows are only unique
@@ -526,7 +526,7 @@ pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid
 
 /// Whether a unique index, or how a sub-query is made, lets at most one row of `side` have given values of `keys`
 /// (`innerrel_is_unique`). Each key
-/// comes with the families of the operator that compares it: an index that tells values apart by another equality
+/// is under the collation of the comparison, whatever its own is (`sort_key`), and comes with the families of the operator that compares it: an index that tells values apart by another equality
 /// says nothing about this one (`relation_has_unique_index_for`).
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };

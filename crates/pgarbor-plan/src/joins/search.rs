@@ -531,7 +531,7 @@ impl Search {
                 continue;
             }
             let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
-            keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
+            keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
         }
         let unique = !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys);
         self.unique_by.insert((y, x), unique);
@@ -564,7 +564,7 @@ impl Search {
                     continue;
                 }
                 let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
-                keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
+                keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
             }
             match self.p.entry(id) {
                 Some(entry) if !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys) => {
