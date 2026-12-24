@@ -98,3 +98,23 @@ fn a_file_with_a_slot_list_of_an_older_build_opens_and_reuses_it() {
     assert_eq!(added(&mut s, 1002), ["(0,4)"]);
     assert_eq!(query(&mut s, "select count(*), sum(id) from t"), ["302 92003"]);
 }
+
+/// Rows deleted at the end of the last page: their line pointers are used again, each only once, across
+/// restarts.
+#[test]
+fn room_at_the_end_of_the_table_is_used_once_across_restarts() {
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("end.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).expect("create");
+        let mut s = session(&db);
+        query(&mut s, "create table t (id int) with (autovacuum_enabled = off)");
+        query(&mut s, "insert into t select g from generate_series(1, 600) g");
+        query(&mut s, "delete from t where id > 500");
+        query(&mut s, "vacuum t");
+    }
+    for (id, ctid) in [(1001, "(2,49)"), (1002, "(2,50)"), (1003, "(2,51)")] {
+        let db = Database::open(&path, OpenOptions::default()).expect("open");
+        assert_eq!(added(&mut session(&db), id), [ctid]);
+    }
+}

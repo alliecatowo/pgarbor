@@ -297,12 +297,14 @@ impl UsedSlots {
         }
         let runs = gaps(self.runs, self.end);
         let pages = page_room(&runs, self.end, &self.bytes);
-        Room { runs, pages }
+        Room { end: self.end, runs, pages }
     }
 }
 
 /// What VACUUM found: the empty slots, and the pages with room.
 pub(crate) struct Room {
+    /// The first slot no version had when VACUUM looked.
+    pub(crate) end: u64,
     pub(crate) runs: Vec<Range<u64>>,
     pub(crate) pages: Vec<PageRoom>,
 }
@@ -366,7 +368,7 @@ pub(crate) fn reuse(cx: &mut ExecContext, relid: Oid, room: &Room) -> Result<()>
     }
     let pages = page_room_key(relid);
     if !free.is_empty() || !room.pages.is_empty() {
-        cx.txn.put(&pages, &encode_page_room(&room.pages))?;
+        cx.txn.put(&pages, &encode_page_room(room.end, &room.pages))?;
     } else if cx.txn.get(&pages)?.is_some() {
         cx.txn.delete(&pages)?;
     }

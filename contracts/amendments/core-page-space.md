@@ -2,7 +2,7 @@
 
 Replaces the free slot list of `exec-row-order` as the source of new slots; extends `core-page-layout`.
 
-- VACUUM writes, per table, `page_room_key(relid)` = `"pos:" relid [0x00]`: for each page with room
+- VACUUM writes, per table, `page_room_key(relid)` = `"pos:" relid [0x00]`: the slot counter of the time, and for each page with room
   `block, free bytes, next line pointer, unused line pointers` (`rowver::PageRoom`, varints). The list of
   empty slots under `positions_key` stays; scans in physical order read it.
 - `ExecTxn::free_slots(relid, runs, rooms)`.

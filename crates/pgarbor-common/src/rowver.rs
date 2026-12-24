@@ -280,8 +280,10 @@ pub fn page_room_key(relid: u32) -> Vec<u8> {
     key
 }
 
-pub fn encode_page_room(rooms: &[PageRoom]) -> Vec<u8> {
+/// Value of [`page_room_key`]: the first slot no version had when VACUUM looked, then the pages.
+pub fn encode_page_room(end: u64, rooms: &[PageRoom]) -> Vec<u8> {
     let mut out = Vec::new();
+    put_varint(&mut out, end);
     for room in rooms {
         let holes: Vec<Range<u64>> = room.holes.iter().map(|r| u64::from(r.start)..u64::from(r.end)).collect();
         let holes = encode_free_slots(&holes);
@@ -293,7 +295,8 @@ pub fn encode_page_room(rooms: &[PageRoom]) -> Vec<u8> {
     out
 }
 
-pub fn decode_page_room(mut value: &[u8]) -> Result<Vec<PageRoom>> {
+pub fn decode_page_room(mut value: &[u8]) -> Result<(u64, Vec<PageRoom>)> {
+    let end = take_varint(&mut value)?;
     let mut rooms = Vec::new();
     while !value.is_empty() {
         let block = take_varint(&mut value)?;
@@ -306,7 +309,7 @@ pub fn decode_page_room(mut value: &[u8]) -> Result<Vec<PageRoom>> {
         let holes = decode_free_slots(runs)?.into_iter().map(|r| Ok(narrow(r.start)?..narrow(r.end)?)).collect::<Result<_>>()?;
         rooms.push(PageRoom { block, free, next, holes });
     }
-    Ok(rooms)
+    Ok((end, rooms))
 }
 
 fn bad_position() -> PgError {

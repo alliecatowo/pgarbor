@@ -254,7 +254,7 @@ impl RowCounters {
 
     /// A slot the counter has not handed out, as PG `RelationGetBufferForTuple` picks its page: the one the
     /// last row went to while it has room, then a page listed with room, then the end of the table.
-    fn place(&mut self, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
+    fn place(&mut self, relid: RelId, size: u32, reserve: u32) -> Result<(u64, bool)> {
         let (len, wanted) = (size.next_multiple_of(8), page::wanted(size, reserve));
         let fits_at_end = |c: &RowCounters| c.fill.free().is_none_or(|free| wanted + page::LINE_POINTER <= free);
         let slot = match self.target {
@@ -278,7 +278,7 @@ impl RowCounters {
         if let Some(slot) = slot {
             self.target = Target::Page(page::block_of(slot));
             self.took(slot);
-            return Ok(slot);
+            return Ok((slot, true));
         }
         self.target = Target::End;
         let (next, free, last) = (self.slot, self.fill.free(), self.last_page());
@@ -288,7 +288,7 @@ impl RowCounters {
         }
         self.space.appended(page::block_of(slot), page::offset_of(slot));
         self.slot = slot.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
-        Ok(slot)
+        Ok((slot, false))
     }
 
     /// A slot on page `block` for an update of one of its rows, pruning it with `horizon` if given. Also
@@ -336,9 +336,11 @@ pub(crate) fn place_rows(
                 }
                 None => {
                     let end = c.slot;
-                    let slot = c.place(relid, *size, reserve)?;
-                    // A slot VACUUM freed places the row before rows with lower row ids.
-                    if slot < end { (slot, c.rowid, true) } else { (slot, c.rowid.max(slot), false) }
+                    let (slot, listed) = c.place(relid, *size, reserve)?;
+                    // A slot VACUUM freed places the row before rows with lower row ids. Every slot of a
+                    // listed page is recorded: a restart learns from the records what has been filled.
+                    let rowid = if slot < end { c.rowid } else { c.rowid.max(slot) };
+                    (slot, rowid, listed || slot < end)
                 }
             };
             c.rowid = rowid.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?;
@@ -349,7 +351,7 @@ pub(crate) fn place_rows(
 }
 
 pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Result<u64> {
-    with_counters(txn, relid, |c| c.place(relid, size, reserve))
+    with_counters(txn, relid, |c| Ok(c.place(relid, size, reserve)?.0))
 }
 
 /// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
@@ -383,7 +385,7 @@ fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters)
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
             let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            let free = PageSpace::load(&head.tree, relid)?;
+            let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
             e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), fill: PageFill::default() })
         }
     };

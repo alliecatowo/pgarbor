@@ -113,9 +113,30 @@ impl PageSpace {
     }
 
     /// What is left of the room stored for `relid` in `tree`.
-    pub(crate) fn load(tree: &dyn KvRead, relid: RelId) -> Result<PageSpace> {
+    pub(crate) fn load(tree: &dyn KvRead, relid: RelId, counter: u64) -> Result<PageSpace> {
         let mut space = match tree.get(&page_room_key(relid))? {
-            Some(value) => PageSpace::of_vacuum(&decode_page_room(&value)?),
+            Some(value) => {
+                let (end, rooms) = decode_page_room(&value)?;
+                let mut space = PageSpace::of_vacuum(&rooms);
+                // Rows appended at the end since have no record: from the page that was last then, only
+                // offsets the counter has not passed are still unused.
+                if counter > end {
+                    let from = block_of(end.saturating_sub(1));
+                    let blocks: Vec<u64> = space.pages.range(from..).map(|p| *p.0).collect();
+                    for block in blocks {
+                        space.change(block, |page| {
+                            page.next = if counter >= slot_at(block + 1, 1) || page.next == 0 {
+                                0
+                            } else if counter > slot_at(block, 1) {
+                                page.next.max(offset_of(counter))
+                            } else {
+                                page.next
+                            };
+                        });
+                    }
+                }
+                space
+            }
             // A file of an older build lists empty slots, and tells nothing about their pages.
             None => match tree.get(&positions_key(relid))? {
                 Some(value) => PageSpace::of_slots(&decode_free_slots(&value)?),
@@ -340,8 +361,8 @@ mod tests {
         kv.put(&position_key(16384, 3), &position_value(70))?;
         kv.put(&position_key(16384, 12), &position_value(5))?;
         kv.put(&position_key(16385, 2), &position_value(1))?;
-        assert_eq!(PageSpace::load(&kv, 16384)?.empty_slots().first(), Some(&(2..3)));
-        assert!(PageSpace::load(&kv, 16385)?.pages.is_empty());
+        assert_eq!(PageSpace::load(&kv, 16384, 20)?.empty_slots().first(), Some(&(2..3)));
+        assert!(PageSpace::load(&kv, 16385, 20)?.pages.is_empty());
         Ok(())
     }
 }

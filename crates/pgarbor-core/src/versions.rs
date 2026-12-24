@@ -154,7 +154,7 @@ impl Txn {
         if let (Some((next, fill)), Some(storage)) = (new, self.versions.storages.get_mut(&relid)) {
             (storage.next, storage.fill) = (next, fill);
         }
-        if saved || own_storage || rows.iter().any(|(rowid, slot, _)| rowid != slot) {
+        if saved || own_storage || rows.iter().any(|(rowid, slot, moved)| *moved || rowid != slot) {
             self.versions.moved.insert(relid);
         }
         Ok(NewRows { rows })
