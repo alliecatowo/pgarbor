@@ -80,7 +80,7 @@ pub fn check_database_size_access(snap: &CatalogSnapshot, database: Oid, role: O
 
 /// The CONNECT privilege on `database` for `role` (PG `InitPostgres`:
 /// `object_aclcheck(DatabaseRelationId, MyDatabaseId, GetUserId(), ACL_CONNECT)`, skipped for
-/// superusers). Failure: 42501 `permission denied for database <name>` + DETAIL
+/// superusers). Failure: 42501 `permission denied for database "<name>"` + DETAIL
 /// `User does not have CONNECT privilege.`
 pub fn check_database_connect(snap: &CatalogSnapshot, database: Oid, role: Oid) -> Result<()> {
     let graph = RoleGraph::build(snap, database)?;
@@ -89,8 +89,9 @@ pub fn check_database_connect(snap: &CatalogSnapshot, database: Oid, role: Oid) 
     if has_privilege(&graph, role, db.owner, &acl, acl_mode::CONNECT)? {
         Ok(())
     } else {
-        Err(crate::errors::permission_denied_for("database", &db.name)
-            .with_detail("User does not have CONNECT privilege."))
+        // Unlike the other checks (`aclcheck_error`), this one quotes the name.
+        let message = format!("permission denied for database \"{}\"", db.name);
+        Err(PgError::new(SqlState::INSUFFICIENT_PRIVILEGE, message).with_detail("User does not have CONNECT privilege."))
     }
 }
 
