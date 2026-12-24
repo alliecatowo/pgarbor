@@ -72,6 +72,7 @@ mod role_in_other_database;
 mod delete_scan_output;
 mod update_gate_output;
 mod insert_defaults_output;
+mod partition_key_coercible_class;
 mod update_scan_output;
 mod returning_plan_output;
 mod routine_hooks;

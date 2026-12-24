@@ -45,7 +45,7 @@ pub struct PartInfo {
     pub strategy: u8,
     pub key_types: Vec<TypeId>,
     /// `key_types` with the collation of each item.
-    pub key_orders: Vec<(TypeId, Oid)>,
+    pub key_orders: Vec<partition::KeyOrder>,
     pub key_names: Vec<String>,
     /// Non-default partitions with their bounds, in descriptor order.
     pub children: Vec<(Oid, ResolvedBound)>,
@@ -198,7 +198,7 @@ fn row_hash(ex: &mut Executor, info: &PartInfo, key: &[Datum]) -> Result<u64> {
             .get(i)
             .copied()
             .ok_or_else(|| PgError::internal("no extended hash function for partition key"))?;
-        let (ty, collation) = info.key_orders.get(i).copied().unwrap_or((TypeId::TEXT, 0));
+        let (ty, collation) = info.key_orders.get(i).map_or((TypeId::TEXT, 0), |k| (k.ty, k.collation));
         let args = [v.clone(), Datum::Int8(partition::HASH_PARTITION_SEED as i64)];
         let r = call_support_proc(ex, proc, &args, &[ty, TypeId::INT8], TypeId::INT8, collation)?;
         let hv = match r {
