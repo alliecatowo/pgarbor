@@ -6,7 +6,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::context::PlannerState;
 use crate::index;
-use crate::logical::{LogicalAggregate, LogicalNode, LogicalScan, ScanReads, ScanSource};
+use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, LogicalScan, ScanReads, ScanSource};
 use crate::plan::{Estimate, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
 use crate::scan_cost::{Cost, FUZZ};
 use crate::sort_limit::columns_of;
@@ -52,7 +52,7 @@ pub(crate) fn by_index(
     let foreign = |q: &BoundExpr| {
         q.contains_sublink() || q.any(&mut |e| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0))
     };
-    if scan.with_rowid || !scan.system.is_empty() || st.is_inherit_scan(a.input.level, scan.rt_index) || scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(foreign) {
+    if scan.with_rowid || !scan.system.is_empty() || scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).any(foreign) {
         return Ok(None);
     }
     let Some(calls) = a.aggrefs.iter().map(as_first).collect::<Option<Vec<_>>>() else { return Ok(None) };
@@ -63,7 +63,7 @@ pub(crate) fn by_index(
             continue;
         }
         let Some(arg) = call.args.first() else { return Ok(None) };
-        let Some(plan) = first_row(st, scan, arg, descending)? else { return Ok(None) };
+        let Some(plan) = first_row(st, &a.input, scan, arg, descending)? else { return Ok(None) };
         found.push(First { call, scan: plan });
     }
     let one = Share { limit: Some(RowCount::Known(1.0)), ..Share::default() };
@@ -83,7 +83,8 @@ pub(crate) fn by_index(
         let level = st.enter_level(names);
         st.leave_level();
         let mut plan = plan.clone();
-        plan.level = level;
+        // The members of a tree are read once for each aggregate, and each time under names of their own.
+        at_level(&mut plan, a.input.level, level);
         let Some(arg) = call.args.first() else { return Ok(None) };
         let cost = cost_of(&plan);
         let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: 1.0, width: plan.est.width };
@@ -127,7 +128,7 @@ pub(crate) fn by_index(
 }
 
 /// The scan that starts with the row of the least value of `arg`, or of the greatest one.
-fn first_row(st: &mut PlannerState, scan: &LogicalScan, arg: &BoundExpr, descending: bool) -> Result<Option<PlanNode>> {
+fn first_row(st: &mut PlannerState, input: &LogicalPlan, scan: &LogicalScan, arg: &BoundExpr, descending: bool) -> Result<Option<PlanNode>> {
     let test = NullTest { arg: arg.clone(), is_null: false, row_semantics: false };
     let mut quals = vec![BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL)];
     quals.extend(scan.policies.iter().map(|p| &p.qual).chain(&scan.quals).filter(|q| **q != quals[0]).cloned().collect::<Vec<_>>());
@@ -137,11 +138,27 @@ fn first_row(st: &mut PlannerState, scan: &LogicalScan, arg: &BoundExpr, descend
     let expr = arg.clone();
     for nulls_first in [descending, !descending] {
         let key = SortKeySpec { expr: expr.clone(), descending, nulls_first, collation: 0, using_op: None };
-        if let Some(plan) = index::first_in_order(st, &scan, vec![key])? {
-            return Ok(Some(plan));
+        let plan = match &scan.source {
+            ScanSource::Table { table, .. } if st.is_inherit_scan(input.level, scan.rt_index) => {
+                crate::inherit::first_in_order(st, input, &scan, table, key)?
+            }
+            _ => index::first_in_order(st, &scan, vec![key])?,
+        };
+        if plan.is_some() {
+            return Ok(plan);
         }
     }
     Ok(None)
+}
+
+/// Move the nodes of the query level `from` in `node` to the level `to`.
+fn at_level(node: &mut PlanNode, from: u32, to: u32) {
+    if node.level == from {
+        node.level = to;
+    }
+    for child in node.children_mut() {
+        at_level(child, from, to);
+    }
 }
 
 fn value_est(node: &PlanNode) -> Estimate {

@@ -269,14 +269,16 @@ impl RowSource for FunctionScanOp {
 
 /// One output slot of a `ProjectSet` for the current input row.
 enum Slot {
-    /// Non-set expression: value computed once for the input row.
-    Fixed(Datum),
+    /// Non-set expression (its place in the target list), computed anew for every output row. As in PG it is
+    /// computed once more by the call that finds every set exhausted, so a volatile call in it runs then too.
+    /// Where an expression reads a set's result, PG computes these above the sets, and that call is not made.
+    Plain(usize),
     /// Set expression: its iterator (`None` once exhausted).
     Srf(Option<SrfIter>),
     /// Expression with set-returning calls nested inside it (`prepare_items`): the calls advance in
     /// lock step with the other slots, and the expression is evaluated over the input row extended
     /// with their current values (NULL once a call is exhausted).
-    Nested { expr: BoundExpr, srfs: Vec<Option<SrfIter>>, values: Vec<Datum>, row: Row },
+    Nested { expr: BoundExpr, srfs: Vec<Option<SrfIter>>, values: Vec<Datum> },
 }
 
 /// A target-list item of `ProjectSet`, prepared once at build time.
@@ -319,17 +321,14 @@ fn prepare_items(exprs: &[BoundExpr], width: usize) -> Result<Vec<ProjItem>> {
 /// Open the slots of one input row.
 fn open_slots(ex: &mut Executor, items: &[ProjItem], row: &[Datum]) -> Result<Vec<Slot>> {
     let mut slots: Vec<Slot> = Vec::with_capacity(items.len());
-    for item in items {
+    for (at, item) in items.iter().enumerate() {
         match item {
             ProjItem::Plain(e) => match &e.kind {
                 ExprKind::FuncCall(call) if call.retset => {
                     let it = open_srf(ex, call, e.ty, row)?;
                     slots.push(Slot::Srf(Some(it)));
                 }
-                _ => {
-                    let v = eval(ex, e, row)?;
-                    slots.push(Slot::Fixed(v));
-                }
+                _ => slots.push(Slot::Plain(at)),
             },
             ProjItem::Nested { expr, calls, .. } => {
                 let mut srfs: Vec<Option<SrfIter>> = Vec::with_capacity(calls.len());
@@ -340,7 +339,7 @@ fn open_slots(ex: &mut Executor, items: &[ProjItem], row: &[Datum]) -> Result<Ve
                     }
                 }
                 let values = vec![Datum::Null; calls.len()];
-                slots.push(Slot::Nested { expr: expr.clone(), srfs, values, row: row.to_vec() });
+                slots.push(Slot::Nested { expr: expr.clone(), srfs, values });
             }
         }
     }
@@ -367,7 +366,7 @@ struct ProjectSetOp {
     input: Box<dyn RowSource>,
     exprs: Vec<ProjItem>,
     /// Slots of the current input row; `None` when the next input row must be fetched.
-    slots: Option<Vec<Slot>>,
+    slots: Option<(Row, Vec<Slot>)>,
     done: bool,
     ticks: u32,
 }
@@ -379,24 +378,34 @@ impl RowSource for ProjectSetOp {
                 return Ok(None);
             }
             ex.tick(&mut self.ticks)?;
-            let mut slots = match self.slots.take() {
-                Some(s) => s,
+            let (input_row, mut slots) = match self.slots.take() {
+                Some(open) => open,
                 None => match self.input.next(ex)? {
-                    Some(input_row) => open_slots(ex, &self.exprs, &input_row)?,
+                    Some(input_row) => {
+                        let slots = open_slots(ex, &self.exprs, &input_row)?;
+                        (input_row, slots)
+                    }
                     None => {
                         self.done = true;
                         return Ok(None);
                     }
                 },
             };
-            let any_srf = slots.iter().any(|s| !matches!(s, Slot::Fixed(_)));
+            let any_srf = slots.iter().any(|s| !matches!(s, Slot::Plain(_)));
+            let above = slots.iter().any(|s| matches!(s, Slot::Nested { .. }));
             let mut out: Row = Vec::with_capacity(slots.len());
             // Output positions of nested items, evaluated once every set has been advanced.
             let mut pending: Vec<(usize, usize)> = Vec::new();
             let mut live = false;
             for (si, slot) in slots.iter_mut().enumerate() {
                 match slot {
-                    Slot::Fixed(v) => out.push(v.clone()),
+                    Slot::Plain(at) => {
+                        pending.push((si, out.len()));
+                        out.push(match &self.exprs[*at] {
+                            ProjItem::Plain(e) if !above => eval(ex, e, &input_row)?,
+                            _ => Datum::Null,
+                        });
+                    }
                     Slot::Srf(it) => match advance(it)? {
                         Some(v) => {
                             out.push(v);
@@ -423,14 +432,22 @@ impl RowSource for ProjectSetOp {
             // row is finished once every one of them is exhausted (the loop then fetches the next).
             if live || !any_srf {
                 for (si, oi) in pending {
-                    if let Slot::Nested { expr, values, row, .. } = &slots[si] {
-                        let mut extended: Row = row.clone();
-                        extended.extend(values.iter().cloned());
-                        out[oi] = eval(ex, expr, &extended)?;
+                    match &slots[si] {
+                        Slot::Nested { expr, values, .. } => {
+                            let mut extended: Row = input_row.clone();
+                            extended.extend(values.iter().cloned());
+                            out[oi] = eval(ex, expr, &extended)?;
+                        }
+                        Slot::Plain(at) if above => {
+                            if let ProjItem::Plain(e) = &self.exprs[*at] {
+                                out[oi] = eval(ex, e, &input_row)?;
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 if any_srf {
-                    self.slots = Some(slots);
+                    self.slots = Some((input_row, slots));
                 }
                 return Ok(Some(out));
             }

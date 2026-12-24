@@ -317,7 +317,8 @@ fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: 
             return None;
         }
         let (_, key_ty) = key_of(l)?;
-        if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR) {
+        // A `name` key is compared with the text bounds by the operators of the two types.
+        if !matches!(key_ty.oid, oids::TEXT | oids::VARCHAR | oids::NAME) {
             return None;
         }
         let ExprKind::Const(Datum::Text(pattern)) = &strip_relabel(strip_collate(strip_relabel(r))).kind else { return None };
@@ -399,7 +400,13 @@ fn or_equal(env: &CatalogEnv, op: &OpRef, cmp: Cmp, key: &IndexKey) -> Option<Op
 /// `key OP 'value'`, the derived condition as EXPLAIN shows it in `Index Cond`.
 fn prefix_cond(key: &BoundExpr, name: &str, value: &BoundExpr) -> Option<BoundExpr> {
     let args = vec![key.clone(), value.clone()];
-    Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: builtin_op(name, oids::TEXT)?, args })), TypeId::BOOL))
+    let op = if key.ty.oid == oids::NAME {
+        let op = operators_named(name).find(|o| o.left == oids::NAME && o.right == oids::TEXT)?;
+        OpRef { op: op.oid, proc: op.proc, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 }
+    } else {
+        builtin_op(name, oids::TEXT)?
+    };
+    Some(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args })), TypeId::BOOL))
 }
 
 /// Interesting type families for cross-type comparisons (same family, implicit cast of the value).

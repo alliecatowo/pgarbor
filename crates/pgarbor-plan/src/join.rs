@@ -362,7 +362,7 @@ fn join_ways(
     } else {
         None
     };
-    let on_keys = clamp_rows(o.rows * i.rows * join_size::selectivity(st, &equalities, sides, rows, false)?);
+    let on_keys = clamp_rows(join_size::selectivity(st, &equalities, sides, rows, false)? * o.rows * i.rows);
     let pairs = Pairs { join, on_keys, first_only };
     let filter = operators(st, residual);
     let sides_off = disabled(st, outer.node) + disabled(st, inner.node);

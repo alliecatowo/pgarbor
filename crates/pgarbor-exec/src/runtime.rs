@@ -510,8 +510,7 @@ impl RowSource for Instrumented {
         let used = pgarbor_common::iocounts::current().minus(before);
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         if let Some(a) = self.stats.borrow_mut().get_mut(self.index) {
-            // A Gather's participants have added their own runs; a participant counts itself here.
-            let gathered = self.inner.scan_counters().workers_launched.is_some_and(|n| n > 0);
+            // The states of every participant, or of every partition below an Append.
             if !std::mem::replace(&mut self.started, true) {
                 a.loops += 1;
                 a.startup_ms += ms;
@@ -520,11 +519,7 @@ impl RowSource for Instrumented {
             a.buffers = a.buffers.plus(used);
             a.removed_by_filter = self.inner.removed_by_filter().map(|n| n as f64);
             a.scan = self.inner.scan_counters();
-            if gathered {
-                a.rows += groups.iter().flatten().map(crate::node_agg::PartialGroups::len).sum::<usize>() as f64;
-            } else if let Some([only]) = groups.as_deref() {
-                a.rows += only.len() as f64;
-            }
+            a.rows += groups.iter().flatten().map(crate::node_agg::PartialGroups::len).sum::<usize>() as f64;
         }
         Ok(groups)
     }

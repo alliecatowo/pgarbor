@@ -4,6 +4,7 @@
 mod support;
 
 mod after_trigger_role;
+mod epq_sublinks;
 mod with_statement_rules;
 mod brin_opclasses;
 mod planner_review_repairs;
@@ -14,6 +15,7 @@ mod lock_view;
 mod multirange_types;
 mod network_index;
 mod predefined_data_roles;
+mod plan_costs;
 mod range_support;
 mod locking_clauses;
 mod locking_clause_errors;
@@ -90,6 +92,7 @@ mod index_only_scan;
 mod index_paths;
 mod join_methods;
 mod partition_pruning;
+mod plan_ordered_append;
 mod plan_paths;
 mod partition_review_fixes;
 mod unread_outputs;
@@ -269,3 +272,4 @@ mod review_catalog;
 mod review_parity_repairs;
 mod publication_rights;
 mod sql_form_reading;
+mod volatile_beside_sets;
