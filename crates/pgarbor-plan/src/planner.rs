@@ -624,13 +624,17 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let ordering = map_ordering(&child_ordering, &child_exprs, &outs);
     let mut est = cost::cost_node("project", child_est.rows, width_of(lp), &[child_est])?;
     est.total_cost += cost::projection_cost(st, &child_exprs, child_est.rows);
+    // The projection passes the child's outputs through by position. Its expressions name those outputs, not the
+    // child's terms again: two equal volatile outputs (`nextval` twice) must not collapse into one slot.
+    let passed: Vec<BoundExpr> =
+        child_exprs.iter().enumerate().map(|(i, e)| BoundExpr::input_ref(i as u32, e.ty)).collect();
     let width = match &child.kind {
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
         _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
     let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
     let boundary = SubqueryScan { level: lp.level, rt_index: scan.rt_index, width, merged, whole: false };
-    let mut projection = ProjectNode::new(child, child_exprs);
+    let mut projection = ProjectNode::new(child, passed);
     projection.scan = Some(Box::new(boundary));
     let kind = NodeKind::Project(Box::new(projection));
     let mut node = st.new_node(kind, lp.out.clone());

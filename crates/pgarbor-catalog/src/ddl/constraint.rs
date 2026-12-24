@@ -203,9 +203,9 @@ fn implicit_ok(env: &dyn TypeEnv, from: Oid, to: Oid) -> bool {
 }
 
 /// PG `transformFkeyCheckAttrs` index search: the UNIQUE/PRIMARY btree index of `ref_table` whose
-/// key column set equals `attnums` (non-partial, no expression keys, valid, immediate). Prefers the
-/// primary key, then the lowest OID. With `period`, any index of an exclusion constraint whose last key
-/// is the last column.
+/// key column set equals `attnums` (non-partial, no expression keys, valid, immediate). PG walks the
+/// index list in OID order and takes the first match, primary or not. With `period`, any index of an
+/// exclusion constraint whose last key is the last column.
 fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], require_immediate: bool, period: bool) -> Option<Oid> {
     let mut want: Vec<i16> = attnums.to_vec();
     want.sort_unstable();
@@ -213,7 +213,7 @@ fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], requir
     if want.len() != attnums.len() || want.is_empty() {
         return None;
     }
-    let mut best: Option<(bool, Oid)> = None;
+    let mut best: Option<Oid> = None;
     for idx in data.indexes.values() {
         let enforces = if period { idx.exclusion } else { idx.unique };
         if idx.table != ref_table || !enforces || !idx.valid || (require_immediate && !idx.immediate) || idx.predicate.is_some() {
@@ -241,13 +241,11 @@ fn find_unique_index(data: &CatalogData, ref_table: Oid, attnums: &[i16], requir
         if cols != want {
             continue;
         }
-        match best {
-            None => best = Some((idx.primary, idx.oid)),
-            Some((false, _)) if idx.primary => best = Some((true, idx.oid)),
-            Some(_) => {}
+        if best.is_none_or(|b| idx.oid < b) {
+            best = Some(idx.oid);
         }
     }
-    best.map(|(_, o)| o)
+    best
 }
 
 /// Does `acl` (None = owner-only default) grant `bit` to `user` or PUBLIC directly?
@@ -2269,7 +2267,8 @@ mod tests {
         data.indexes.insert(20010, mk(20010, &[1, 2], false, true));
         data.indexes.insert(20011, mk(20011, &[2, 1], true, true));
         data.indexes.insert(20012, mk(20012, &[1], false, false));
-        assert_eq!(find_unique_index(&data, 20000, &[2, 1], true, false), Some(20011));
+        // PG 18.6 takes the first match in OID order, primary or not (oracle: the older unique index wins).
+        assert_eq!(find_unique_index(&data, 20000, &[2, 1], true, false), Some(20010));
         assert_eq!(find_unique_index(&data, 20000, &[1], true, false), None);
         assert_eq!(find_unique_index(&data, 20000, &[1, 1], true, false), None);
         assert_eq!(find_unique_index(&data, 20001, &[1, 2], true, false), None);

@@ -113,3 +113,20 @@ fn dump_refuses_a_column_grant_on_a_view_rather_than_losing_it() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("column privileges of a view"));
 }
+
+#[test]
+fn an_if_that_an_included_file_leaves_open_does_not_skip_its_caller() {
+    // psql 18.6 keeps a conditional stack per input: the included file reports its own open \if at its end,
+    // and the including file goes on.
+    let c = Cli::new();
+    c.init();
+    let inner = c.dir.path().join("inner.sql");
+    std::fs::write(&inner, "\\if false\nselect 'skipped';\n").unwrap();
+    let outer = c.dir.path().join("outer.sql");
+    std::fs::write(&outer, format!("\\i {}\nselect 2;\n", path(&inner))).unwrap();
+    let out = c.run(&["shell", path(&c.db), "-f", path(&outer)]);
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), " ?column? \n----------\n        2\n(1 row)\n\n");
+    let expected = format!("psql:{}:2: error: reached EOF without finding closing \\endif(s)\n", path(&inner));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), expected);
+}

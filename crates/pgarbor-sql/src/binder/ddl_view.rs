@@ -108,7 +108,8 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
 fn cycle_values_as_constants(sql: String) -> String {
     let mut out = String::with_capacity(sql.len());
     let mut rest = sql.as_str();
-    while let Some((before, clause)) = rest.split_once(" CYCLE ") {
+    while let Some(at) = find_unquoted(rest, " CYCLE ") {
+        let (before, clause) = (&rest[..at], &rest[at + " CYCLE ".len()..]);
         out.push_str(before);
         out.push_str(" CYCLE ");
         rest = clause;
@@ -120,6 +121,23 @@ fn cycle_values_as_constants(sql: String) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Where `needle` first stands outside string constants and quoted identifiers.
+fn find_unquoted(sql: &str, needle: &str) -> Option<usize> {
+    let mut quote = None;
+    sql.char_indices().find_map(|(i, c)| match quote {
+        Some(q) => {
+            // A doubled quote closes and opens again.
+            quote = (c != q).then_some(q);
+            None
+        }
+        None if c == '\'' || c == '"' => {
+            quote = Some(c);
+            None
+        }
+        None => sql[i..].starts_with(needle).then_some(i),
+    })
 }
 
 /// `..'::type` followed by `next`, the opening quote gone: `type '..'` and what follows `next`.

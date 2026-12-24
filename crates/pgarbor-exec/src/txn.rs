@@ -273,6 +273,16 @@ pub trait ExecTxn: KvWrite {
         self.scan(lower, upper)?.collect()
     }
 
+    /// Whether `key` holds what only this transaction reads and no commit applies.
+    /// `Txn::keep_frozen_contents`.
+    fn keep_frozen_contents(&mut self, _relation: RelId) -> Result<()> {
+        Ok(())
+    }
+
+    fn is_private(&self, _key: &[u8]) -> bool {
+        false
+    }
+
     /// Entries as of the latest commit, merged with this transaction's writes. For constraint checks
     /// that hold a lock excluding concurrent writers of what they read.
     fn latest_scan_vec(
@@ -758,6 +768,10 @@ macro_rules! read_methods {
         upper: std::ops::Bound<&[u8]>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         self.inner().scan_frozen(at, lower, upper)
+    }
+
+    fn is_private(&self, key: &[u8]) -> bool {
+        self.txn().is_private(key)
     }
 
     fn latest_scan_vec(
@@ -1275,6 +1289,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn note_temp_drop(&mut self) {
         self.txn_mut().note_temp_drop();
+    }
+    fn keep_frozen_contents(&mut self, relation: RelId) -> Result<()> {
+        self.txn_mut().keep_frozen_contents(relation)
     }
     fn note_storage_change(&mut self, relation: RelId, change: StorageChange) {
         self.txn_mut().note_storage_change(relation, change);

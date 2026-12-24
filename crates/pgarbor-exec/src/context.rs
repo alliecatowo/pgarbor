@@ -28,7 +28,6 @@ use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
 use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRow, BranchRows, BranchTable, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow, SettingRow};
 use pgarbor_catalog::acl::{has_parameter_privilege, RoleGraph};
-use pgarbor_catalog::builtin::BOOTSTRAP_SUPERUSER;
 use pgarbor_catalog::model::acl_mode;
 use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{Oid, PgError, Result, Severity};
@@ -154,7 +153,9 @@ impl ParameterRights {
 
     /// The rights of `user`, connected to `database`.
     pub fn of_role(snap: &CatalogSnapshot, database: Oid, user: Oid) -> Result<ParameterRights> {
-        if user == BOOTSTRAP_SUPERUSER || snap.role(user).is_some_and(|r| r.superuser) {
+        // PG `superuser_arg` reads the role's own `rolsuper`: a demoted bootstrap superuser has none. The snapshot
+        // supplies the builtin row when the data holds none.
+        if snap.role(user).is_some_and(|r| r.superuser) {
             return Ok(ParameterRights { superuser: true, granted: Vec::new() });
         }
         let mut granted = Vec::new();
@@ -648,6 +649,24 @@ impl<'a> ExecContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demoted_bootstrap_superuser_gets_no_superuser_parameter_rights() {
+        // PG `superuser_arg` reads the role's `rolsuper` from pg_authid. A stored row that clears it for role 10
+        // must leave that role without the superuser-only parameter rights, as PG does for any other role.
+        use pgarbor_catalog::data::CatalogData;
+        use pgarbor_catalog::CatalogVersion;
+        let builtin = CatalogSnapshot::build(CatalogVersion::ZERO, CatalogData::default()).unwrap();
+        let mut role = builtin.role(10).expect("the bootstrap superuser").clone();
+        assert!(role.superuser);
+        role.superuser = false;
+        let mut data = CatalogData::default();
+        data.roles.insert(10, role);
+        let snap = CatalogSnapshot::build(CatalogVersion::ZERO, data).unwrap();
+        let rights = ParameterRights::of_role(&snap, 1, 10).unwrap();
+        assert!(!rights.superuser);
+        assert!(!rights.may_set("log_min_messages"));
+    }
 
     #[test]
     fn rng_is_deterministic_and_in_range() {

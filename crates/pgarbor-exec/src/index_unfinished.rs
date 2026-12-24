@@ -234,15 +234,33 @@ pub(crate) fn check_compared(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc,
     }
 }
 
+/// Whether row `other` has the entry `(key, value)`, for a probe of a unique index with a user comparison
+/// function. Undecided while the transaction that may have changed row `other` is unfinished.
+fn entry_count(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, key: &[u8], value: &[u8], other: u64) -> Result<compared::Count> {
+    Ok(match row_has_entry(ex, td, idx, other, key, value)? {
+        Some(true) => compared::Count::Yes,
+        Some(false) => compared::Count::No,
+        None => compared::Count::Undecided(row_key(td.oid, other).to_vec()),
+    })
+}
+
 /// The row other than `own` with the key of `row` in such an index, and the key values.
 fn equal_row(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, own: Option<u64>, row: &[Datum]) -> Result<Option<(u64, Vec<Datum>)>> {
-    let found = compared::find_equal_that(ex, idx, own, row, &mut |ex, key, value, other| loop {
-        match row_has_entry(ex, td, idx, other, key, value)? {
-            Some(yes) => return Ok(yes),
-            None => ex.txn().wait_for_key(&row_key(td.oid, other), WaitPolicy::Block)?,
-        };
-    })?;
+    let found = compared::find_equal_that(ex, idx, own, row, &mut |ex, key, value, other| entry_count(ex, td, idx, key, value, other))?;
     Ok(found.map(|(entry, values)| (entry.rowid, values)))
+}
+
+/// [`check_compared`] without waiting, for a row whose correction is queued in a batch: `Some(key)` if
+/// the transaction that writes `key` decides, so that the caller must commit and wait for it first.
+pub(crate) fn compared_undecided(ex: &mut Executor, td: &TableDesc, idx: &IndexDesc, rowid: u64, row: &[Datum]) -> Result<Option<Vec<u8>>> {
+    if !idx.unique {
+        return Ok(None);
+    }
+    match compared::find_equal_once(ex, idx, Some(rowid), row, &mut |ex, key, value, other| entry_count(ex, td, idx, key, value, other))? {
+        compared::Look::Clear => Ok(None),
+        compared::Look::Conflict(_, values) => Err(taken_key(ex, td, idx, &values)?),
+        compared::Look::Wait(key) => Ok(Some(key)),
+    }
 }
 
 /// What the unfinished unique indexes say about a row that INSERT ... ON CONFLICT DO NOTHING proposes.
