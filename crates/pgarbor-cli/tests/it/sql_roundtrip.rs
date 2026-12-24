@@ -57,7 +57,7 @@ fn copy_import_stream_preserves_rows() {
 #[test]
 fn unsupported_dump_inventory_never_publishes_partial_file() {
     let c=Cli::new();c.init();
-    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int); GRANT SELECT (a) ON unsupported TO PUBLIC; CREATE TABLE also_unsupported(a int); GRANT SELECT (a) ON also_unsupported TO PUBLIC"));
+    json_ok(c.sql("main","CREATE TABLE supported(id int); CREATE TABLE unsupported(a int GENERATED ALWAYS AS (1) STORED); CREATE TABLE also_unsupported(a int GENERATED ALWAYS AS (2) STORED)"));
     let dump=c.dir.path().join("must-not-exist.sql");
     let output=c.run(&["dump",path(&c.db),"--output",path(&dump)]);
     code(&output,8);
@@ -236,9 +236,7 @@ fn dump_import_replays_multi_schema_forward_and_self_fks_indexes_and_special_lit
 #[test]
 fn dump_safely_refuses_what_it_cannot_write_without_publishing() {
     let cases = [
-        ("column_grant", "CREATE TABLE t(a int); GRANT SELECT (a) ON t TO PUBLIC;"),
-        ("default_privileges", "ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC;"),
-        ("function_comment", "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; COMMENT ON FUNCTION f() IS 'one';"),
+        ("access_method", "CREATE ACCESS METHOD heap2 TYPE TABLE HANDLER heap_tableam_handler;"),
     ];
     for (label, sql) in cases {
         let c = Cli::new();

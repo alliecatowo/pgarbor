@@ -115,3 +115,21 @@ fn dump_writes_a_non_default_final_modify_for_ordered_set_aggregates() {
     let block = text.split("CREATE AGGREGATE public.s2os").nth(1).expect("s2os written");
     assert!(block.contains("FINALFUNC_MODIFY = READ_ONLY"), "{block}");
 }
+
+/// A column grant, a default privilege and a function comment are written as PostgreSQL 18.6
+/// `pg_dump` writes them (oracle, same statements).
+#[test]
+fn dump_writes_column_grants_default_privileges_and_function_comments_as_pg_dump_does() {
+    let c=Cli::new(); c.init();
+    json_ok(c.sql("main","CREATE TABLE t(a int); GRANT SELECT (a) ON t TO PUBLIC; ALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO PUBLIC; CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1; COMMENT ON FUNCTION f() IS 'one'"));
+    let dump=c.dir.path().join("dump.sql");
+    ok(c.run(&["dump",path(&c.db),"--output",path(&dump)]));
+    let text=std::fs::read_to_string(&dump).unwrap();
+    for line in [
+        "GRANT SELECT(a) ON TABLE public.t TO PUBLIC;",
+        "ALTER DEFAULT PRIVILEGES FOR ROLE postgres GRANT SELECT ON TABLES TO PUBLIC;",
+        "COMMENT ON FUNCTION public.f() IS 'one';",
+    ] {
+        assert!(text.contains(line), "missing `{line}` in:\n{text}");
+    }
+}
