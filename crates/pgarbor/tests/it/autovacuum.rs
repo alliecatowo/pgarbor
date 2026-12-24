@@ -260,3 +260,21 @@ fn vacuum_freezes_at_half_of_a_low_freeze_max_age() {
     // The first row is frozen and the second, 40000 ids old, is not.
     assert!((40_000..=40_020).contains(&after), "{after}");
 }
+
+/// PostgreSQL's launcher makes its schedule anew when the settings are reloaded.
+#[test]
+fn a_reload_starts_the_nap_again() {
+    let mut options = OpenOptions::in_memory();
+    options.settings.push(("autovacuum_naptime".into(), "4s".into()));
+    let db = Database::create("reload.pga", options).unwrap();
+    let start = Instant::now();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (a int)");
+    execute(&mut s, "INSERT INTO t SELECT generate_series(1, 2000)");
+    std::thread::sleep(Duration::from_secs(3).saturating_sub(start.elapsed()));
+    execute(&mut s, "SELECT pg_reload_conf()");
+    // The nap that began with the database would have ended by now.
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(count(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'"), 0);
+    wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'");
+}

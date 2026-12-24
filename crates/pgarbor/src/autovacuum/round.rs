@@ -76,7 +76,7 @@ pub(crate) fn launcher_row(db: &Database) -> Result<Option<ActivityRow>> {
 
 /// Wait out `autovacuum_naptime`; false when the database closes.
 fn nap(shared: &Shared, db: &Weak<DbInner>) -> bool {
-    let start = Instant::now();
+    let mut start = Instant::now();
     loop {
         // The handle is not kept while asleep.
         let naptime = match db.upgrade() {
@@ -90,6 +90,7 @@ fn nap(shared: &Shared, db: &Weak<DbInner>) -> bool {
                 return false;
             }
             if state.reloaded {
+                start = Instant::now();
                 break;
             }
             let Some(left) = naptime.checked_sub(start.elapsed()).filter(|d| !d.is_zero()) else { return true };
