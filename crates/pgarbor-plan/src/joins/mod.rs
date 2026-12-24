@@ -28,7 +28,7 @@ use crate::logical::{LogicalNode, LogicalPlan, ScanSource};
 use crate::paths::{Goal, Rel};
 use crate::plan::SortKeySpec;
 use crate::wanted::Equal;
-use problem::is_known;
+pub(crate) use problem::is_known;
 use search::Search;
 
 /// The paths for `lp`, joins and conditions over scans. `None` if it has parts that this planner does not know, or is one
@@ -66,6 +66,8 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
         s.keys = keys;
     }
     s.read_entries(st)?;
+    s.reduce_unique_semijoins(st)?;
+    s.p.shares = Some(Default::default());
     let top = s.join_all(st, &groups)?;
     let (rows, width) = (s.rels[top].rows, s.rels[top].width);
     let found: Vec<Rc<paths::Path>> = s.rels[top].paths.iter().filter(|p| p.needs.is_empty()).cloned().collect();

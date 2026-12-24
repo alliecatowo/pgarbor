@@ -99,3 +99,18 @@ fn partitions_of_a_filtered_union_all_input_keep_their_own_append() {
     }).collect();
     assert_eq!(shape, want);
 }
+
+/// The partitions an UPDATE does not read when its plan starts are no result relations of it in EXPLAIN. The plan is
+/// PostgreSQL 18.7's.
+#[test]
+fn an_update_lists_the_partitions_left_after_start_pruning() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE p (a int, b text) PARTITION BY LIST (a);
+        CREATE TABLE p1 PARTITION OF p FOR VALUES IN (1);
+        CREATE TABLE p2 PARTITION OF p FOR VALUES IN (2);
+        SET plan_cache_mode = force_generic_plan;
+        PREPARE q(int) AS UPDATE p SET b = 'z' WHERE a = $1");
+    let plan: Vec<Datum> = rows(&mut s, "EXPLAIN (COSTS OFF) EXECUTE q(3)").into_iter().flatten().collect();
+    assert_eq!(plan, ["Update on p", "  ->  Append", "        Subplans Removed: 2"].map(Datum::text));
+}

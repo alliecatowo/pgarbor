@@ -12,6 +12,7 @@ use super::problem::{Group, Kind, Problem, Special};
 use super::relids::Relids;
 use super::sizes::Partners;
 use crate::context::PlannerState;
+use crate::join_cost::Span;
 use crate::join_cost::{hash_table, hashed, merged, nested, remembered, Input, InnerRows, Pairs};
 use crate::join_size;
 use crate::logical::LogicalPlan;
@@ -19,10 +20,6 @@ use crate::plan::JoinType;
 use crate::pushdown::is_volatile;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::{Cost, SortSize};
-
-/// From this many members on, not every order is looked at.
-const TOO_MANY: usize = 12;
-
 pub(crate) struct Search {
     pub p: Problem,
     pub from: Rc<LogicalPlan>,
@@ -32,9 +29,15 @@ pub(crate) struct Search {
     pub keys: Vec<Key>,
     pub any_order: bool,
     pub first_rows: bool,
+    /// The relations that the search in progress combines (PG `initial_rels`).
+    initial: Vec<usize>,
     /// Rows of joined members for one set of outer rows.
     rows_by_needs: HashMap<(Relids, Relids), f64>,
     unique_by: HashMap<(Relids, Relids), bool>,
+    /// How far a merge join by a first key reads each input, and how full a hash bucket of a key gets: estimated once
+    /// for each condition, way round and size (PG keeps both in the `RestrictInfo`).
+    spans: HashMap<(usize, bool, u8), [Span; 2]>,
+    buckets: HashMap<(usize, bool, u64, u64), f64>,
 }
 
 /// What all ways to join two sets of members have in common (PG `JoinPathExtraData`).
@@ -61,8 +64,11 @@ impl Search {
             keys: Vec::new(),
             any_order: false,
             first_rows,
+            initial: Vec::new(),
             rows_by_needs: HashMap::new(),
             unique_by: HashMap::new(),
+            spans: HashMap::new(),
+            buckets: HashMap::new(),
         }
     }
 
@@ -76,10 +82,12 @@ impl Search {
                 Group::Of(inner) => self.join_all(st, inner)?,
             });
         }
+        self.initial.clone_from(&initial);
         match initial.as_slice() {
             [] => Err(PgError::internal("nothing to join")),
             [one] => Ok(*one),
-            _ if initial.len() >= TOO_MANY => self.join_greedily(st, initial),
+            // PostgreSQL's genetic search (`geqo`) picks an order by chance; here the cheapest next join is taken.
+            _ if initial.len() >= st.ctx.options.geqo_threshold.max(2) => self.join_greedily(st, initial),
             _ => self.join_levels(st, initial),
         }
     }
@@ -302,6 +310,8 @@ impl Search {
             let mut all = both;
             loop {
                 let more = self.p.specials.iter().filter(|s| s.kind != Kind::Full && s.min_left.meets(all)).fold(all, |all, s| all.or(s.min_right));
+                // What reads one of these from outside cannot give the join a value, and is joined as a whole.
+                let more = self.initial.iter().map(|r| &self.rels[*r]).filter(|r| r.reads.meets(more)).fold(more, |all, r| all.or(r.relids));
                 if more == all {
                     break;
                 }
@@ -521,11 +531,49 @@ impl Search {
                 continue;
             }
             let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
-            keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
+            keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
         }
         let unique = !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys);
         self.unique_by.insert((y, x), unique);
         Ok(unique)
+    }
+
+    /// A semijoin whose right side is one relation with at most one row for each row of the left side is an inner
+    /// join (PG `reduce_unique_semijoins`).
+    pub fn reduce_unique_semijoins(&mut self, st: &PlannerState) -> Result<()> {
+        // The rows of an UPDATE, DELETE or a locking clause are read again when another transaction changed them, and
+        // that recheck only knows how to ask a semijoin for a partner.
+        if self.p.entries.iter().flatten().any(|e| e.scan().is_some_and(|s| s.with_rowid)) {
+            return Ok(());
+        }
+        let mut at = 0;
+        while let Some(special) = self.p.specials.get(at) {
+            let (kind, x, y) = (special.kind, special.min_left, special.min_right);
+            let entry = y.single().filter(|_| kind == Kind::Semi);
+            let Some((rel, id)) = entry.and_then(|id| Some((*self.at.get(&y)?, id))) else {
+                at += 1;
+                continue;
+            };
+            let both = x.or(y);
+            let mut clauses: Vec<usize> = self.rels[rel].joins.clone();
+            clauses.retain(|c| self.p.clauses[*c].required.within(both));
+            clauses.extend(self.p.join_equalities(st, both, x, y, false));
+            let mut keys = Vec::new();
+            for c in clauses.iter().map(|c| &self.p.clauses[*c]) {
+                if !c.joins || c.families.is_empty() {
+                    continue;
+                }
+                let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
+                keys.push((self.p.plain(&c.compared(if outer_is_left { b } else { a }))?, c.families.to_vec()));
+            }
+            match self.p.entry(id) {
+                Some(entry) if !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys) => {
+                    self.p.specials.remove(at);
+                }
+                _ => at += 1,
+            }
+        }
+        Ok(())
     }
 
     fn add_paths(
@@ -1061,11 +1109,20 @@ impl Search {
             Some(first) => {
                 let c = &self.p.clauses[*first];
                 let Some((a, b)) = c.operands() else { return Ok(()) };
-                let (a, b) = if c.sides(o.relids, i.relids) == Some(false) { (b, a) } else { (a, b) };
-                let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
-                join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?
+                let reversed = c.sides(o.relids, i.relids) == Some(false);
+                let (a, b) = if reversed { (b, a) } else { (a, b) };
+                let key = (*first, reversed, join as u8);
+                match self.spans.get(&key) {
+                    Some(known) => *known,
+                    None => {
+                        let (left, right) = (self.p.values(st, a, o.rows)?, self.p.values(st, b, i.rows)?);
+                        let spans = join_size::spans_of(join, (&left, &right), (a.ty, b.ty))?;
+                        self.spans.insert(key, spans);
+                        spans
+                    }
+                }
             }
-            None => [crate::join_cost::Span { start: 0.0, end: 1.0 }; 2],
+            None => [Span { start: 0.0, end: 1.0 }; 2],
         };
         let sorted = |p: &Path, sort: &Option<Vec<Key>>| if sort.is_some() { p.input().sorted(memory) } else { p.input() };
         let (left, right) = (sorted(o, &sort_outer), sorted(i, &sort_inner));
@@ -1095,13 +1152,22 @@ impl Search {
             .collect();
         let of_entry = |rt| self.p.entry(crate::joins::relids::NullSets::entry(rt)).and_then(|e| e.scan());
         let (mut bucket, joint) = join_size::joint_bucket(st, self.p.level, &hashed_keys, of_entry)?;
-        for (key, _) in hashed_keys.iter().zip(joint).filter(|(_, joint)| !joint) {
+        for ((key, _), clause) in hashed_keys.iter().zip(joint).zip(keys).filter(|((_, joint), _)| !joint) {
             let Some(key) = *key else { continue };
             // Rows made unique come once each.
             let share = if matches!(i.what, What::Unique { .. }) {
                 1.0 / (buckets * batches)
             } else {
-                join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches)
+                let reversed = self.p.clauses[*clause].sides(o.relids, i.relids) == Some(false);
+                let of = (*clause, reversed, (buckets * batches).to_bits(), i.rows.to_bits());
+                match self.buckets.get(&of) {
+                    Some(known) => *known,
+                    None => {
+                        let found = join_size::share_of_bucket(&self.p.values(st, key, i.rows)?, buckets * batches);
+                        self.buckets.insert(of, found);
+                        found
+                    }
+                }
             };
             bucket = bucket.min(share);
         }

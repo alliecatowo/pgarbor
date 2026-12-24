@@ -204,6 +204,8 @@ pub struct HashedRows {
     pub full: std::collections::HashSet<EncodedRow>,
     /// Rows holding a NULL: they can only make the test NULL.
     pub partial: std::collections::HashSet<EncodedRow>,
+    /// The epochs of the parameter frames that the rows were read with.
+    pub frames: Vec<u64>,
 }
 
 /// Runtime form of one `SubPlanDef`.
@@ -314,6 +316,8 @@ pub struct Runtime {
     pub(crate) carried: Vec<crate::carried::Carried>,
     /// Parameter frames for `OuterRef` (module docs), innermost last.
     pub outer: Vec<Rc<Vec<Datum>>>,
+    /// The epoch of each frame of `outer`.
+    pub(crate) outer_epochs: Vec<u64>,
     /// Tells the parameter frames apart: every `with_outer` has a new one, and the one before is back after it. Buffering
     /// operators compare it to decide whether a cached input is still valid.
     pub epoch: u64,
@@ -418,12 +422,14 @@ impl<'r, 'c, 'a> Executor<'r, 'c, 'a> {
         f: impl FnOnce(&mut Executor<'r, 'c, 'a>) -> Result<T>,
     ) -> Result<T> {
         self.rt.outer.push(params);
+        self.rt.outer_epochs.push(epoch);
         let outside = std::mem::replace(&mut self.rt.epoch, epoch);
         let further_out = std::mem::replace(&mut self.rt.outside_epoch, outside);
         let r = f(self);
         self.rt.epoch = outside;
         self.rt.outside_epoch = further_out;
         self.rt.outer.pop();
+        self.rt.outer_epochs.pop();
         r
     }
 

@@ -262,11 +262,13 @@ fn in_body<T>(ex: &mut Executor, idx: usize, f: impl FnOnce(&mut Executor) -> Re
     let params = ex.rt.ctes[idx].params.clone();
     let framed = params.is_some();
     ex.rt.outer.extend(params);
+    ex.rt.outer_epochs.extend(framed.then_some(ex.rt.ctes[idx].epoch));
     ex.rt.running_ctes.push(idx);
     let result = f(ex);
     ex.rt.running_ctes.pop();
     if framed {
         ex.rt.outer.pop();
+        ex.rt.outer_epochs.pop();
     }
     ex.rt.ctes[idx].epoch = std::mem::replace(&mut ex.rt.epoch, readers);
     result

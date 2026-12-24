@@ -308,7 +308,8 @@ fn simp_case(ctx: &PlanContext, c: CaseExpr, ty: TypeId, case_val: Option<&Datum
 }
 
 /// PG `eval_const_expressions` COALESCE handling: NULL constants are dropped, the first non-NULL
-/// constant ends the list (later arguments are not simplified at all).
+/// constant ends the list (later arguments are not simplified at all). A list with one argument left stays a
+/// COALESCE.
 fn simp_coalesce(ctx: &PlanContext, args: Vec<BoundExpr>, ty: TypeId, case_val: Option<&Datum>) -> Result<BoundExpr> {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for a in args {
@@ -333,9 +334,6 @@ fn simp_coalesce(ctx: &PlanContext, args: Vec<BoundExpr>, ty: TypeId, case_val: 
     }
     if out.is_empty() {
         return Ok(BoundExpr::null(ty));
-    }
-    if out.len() == 1 {
-        return Ok(out.remove(0));
     }
     Ok(BoundExpr { kind: ExprKind::Coalesce(out), ty, collation: 0 })
 }
@@ -1215,7 +1213,7 @@ mod tests {
             ExprKind::Coalesce(vec![BoundExpr::null(TypeId::INT4), x.clone()]),
             TypeId::INT4,
         );
-        assert_eq!(simplify(c)?, x);
+        assert_eq!(simplify(c)?, BoundExpr::new(ExprKind::Coalesce(vec![x]), TypeId::INT4));
         Ok(())
     }
 
