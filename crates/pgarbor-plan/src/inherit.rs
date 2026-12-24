@@ -220,7 +220,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             run: prune::RunTimeSteps::default(),
         };
         crate::planner::decide_null_tests(st, &[(member.rt, table)], &mut member.quals);
-        if member.quals.iter().any(|q| q.is_false_const() || q.is_null_const()) || excluded_by_constraints(st, child, member.rt, &member.quals)? {
+        if member.quals.iter().any(|q| q.is_false_const() || q.is_null_const()) || contradicts_constraints(st, child, &member)? {
             continue;
         }
         if snap.is_partitioned(table) {
@@ -252,10 +252,19 @@ fn note_tree(st: &mut PlannerState, snap: &CatalogSnapshot, table: Oid) -> Resul
     Ok(())
 }
 
-/// Whether the conditions of a table and its CHECK and NOT NULL constraints say that it has no row for the query (PG
-/// `relation_excluded_by_constraints`). The caller decides which tables `constraint_exclusion` covers.
-pub(crate) fn excluded_by_constraints(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr]) -> Result<bool> {
-    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off || quals.is_empty() {
+/// Whether the CHECK and NOT NULL constraints of a member say that it has no row for the query (PG
+/// `relation_excluded_by_constraints`).
+fn contradicts_constraints(st: &mut PlannerState, rel: &Relation, member: &Member) -> Result<bool> {
+    if st.ctx.options.constraint_exclusion == ConstraintExclusion::Off {
+        return Ok(false);
+    }
+    excluded(st, rel, member.rt, &member.quals, false)
+}
+
+/// Whether `quals` on `rel` as range entry `rt` contradict each other or its constraints. With `bound`, the bound of a
+/// partition is one of them: PG looks at it for a partition the query names, not for one it reaches through its parent.
+pub(crate) fn excluded(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], bound: bool) -> Result<bool> {
+    if quals.is_empty() {
         return Ok(false);
     }
     // A condition that may have another result when it is evaluated proves nothing.
@@ -278,6 +287,9 @@ pub(crate) fn excluded_by_constraints(st: &mut PlannerState, rel: &Relation, rt:
     let mut known = Vec::new();
     for check in checks.filter_map(|c| c.check.as_ref()) {
         known.extend(key_expr(st, check, rel.oid, rt)?.map(split_conjuncts).unwrap_or_default());
+    }
+    if bound && rel.partition_of.is_some() {
+        known.extend(prune::partition_qual(st, rel, rt)?);
     }
     // A constraint names a VIRTUAL column, where the conditions of the query have its expression.
     let mut generated = Vec::new();
@@ -307,7 +319,7 @@ pub(crate) fn excluded_by_constraints(st: &mut PlannerState, rel: &Relation, rt:
         known.push(BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL));
     }
     known.retain(|q| fixed(&q));
-    Ok(proof::refuted(env, quals, &known, false))
+    Ok(proof::refuted(env, &known, quals, false))
 }
 
 /// The scan of one member for `scan` of the table the query names.
