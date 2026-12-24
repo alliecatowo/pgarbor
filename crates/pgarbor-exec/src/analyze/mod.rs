@@ -2,6 +2,7 @@
 //! record the statistics in the catalog.
 mod column;
 mod extended;
+mod heap_count;
 pub(crate) mod sizes;
 
 use std::collections::HashSet;

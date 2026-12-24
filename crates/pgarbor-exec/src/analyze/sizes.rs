@@ -130,9 +130,14 @@ fn change(cx: &mut ExecContext, table: Oid, f: impl FnOnce(&mut RelationStats)) 
     crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(table, |s| *s = new)).map(|_| ())
 }
 
-/// Indexes of `table` were built; its own estimates stay (PG leaves them alone with autovacuum off).
+/// Indexes of `table` were built. The table's own estimates are written too, unless autovacuum leaves
+/// it alone ([`super::heap_count`]).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
-    change(cx, table, |s| built.iter().for_each(|b| put_built(s, b, origin)))?;
+    let heap = super::heap_count::count(cx, table)?;
+    change(cx, table, |s| {
+        built.iter().for_each(|b| put_built(s, b, origin));
+        super::heap_count::put(s, heap);
+    })?;
     let missing = heap_space::dead_entries(cx, table)?;
     built.iter().try_for_each(|b| {
         // A btree keeps the pages of its build until it is built again.
@@ -147,9 +152,12 @@ pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltInde
 
 /// ALTER TABLE gave `table` new storage, whose rows were not counted, and rebuilt its indexes.
 pub(crate) fn record_rewrite(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex]) -> Result<()> {
+    // Rebuilding the indexes counts the new storage again; without one, nothing does.
+    let heap = if built.is_empty() { None } else { super::heap_count::count(cx, table)? };
     change(cx, table, |s| {
         forget_table_size(s);
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
+        super::heap_count::put(s, heap);
     })?;
     heap_space::forget(cx, table, false)
 }
@@ -172,10 +180,13 @@ pub(crate) fn record_refresh(cx: &mut ExecContext, relation: Oid, built: &[Built
         as_rebuilt(&td, own.pages, &mut indexes);
         Ok(indexes)
     })?;
+    let indexed = !indexes.is_empty() || !built.is_empty();
+    let heap = if indexed { super::heap_count::count(cx, relation)? } else { None };
     change(cx, relation, |s| {
         forget_table_size(s);
         indexes.iter().for_each(|i| put_index(s, i.index, i.pages, i.tuples));
         built.iter().for_each(|b| put_built(s, b, Origin::Rebuilt));
+        super::heap_count::put(s, heap);
     })
 }
 
