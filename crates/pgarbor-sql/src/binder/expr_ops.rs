@@ -921,13 +921,26 @@ fn bind_in_items(
         }
     }
     for item in separate {
-        parts.push(compare(b, name, x.clone(), item, pos)?);
+        let (l, r) = match (in_row_fields(&x), in_row_fields(&item)) {
+            (Some(l), Some(r)) => (CmpOperand::Row(l, pos), CmpOperand::Row(r, pos)),
+            _ => (x.clone(), item),
+        };
+        parts.push(compare(b, name, l, r, pos)?);
     }
     Ok(if negated {
         BoundExpr::and_all(parts)
     } else {
         BoundExpr::or_all(parts)
     })
+}
+
+/// The fields of a row operand as PG's `transformAExprIn` sees it: that code tests the transformed
+/// operands for `RowExpr`, so a composite cast of a row constructor (`ROW(1,NULL)::ct1`, bound as a
+/// row with coerced fields) compares field by field, unlike the `=` operator, which tests raw syntax.
+fn in_row_fields(op: &CmpOperand) -> Option<Vec<BoundArg>> {
+    let CmpOperand::Scalar(arg) = op else { return None };
+    let ExprKind::Row(row) = &arg.expr.kind else { return None };
+    Some(row.args.iter().map(|e| BoundArg::new(e.clone(), arg.pos)).collect())
 }
 
 /// Does the expression use a column of the query being bound (PG `contain_vars_of_level(.., 0)`)?
