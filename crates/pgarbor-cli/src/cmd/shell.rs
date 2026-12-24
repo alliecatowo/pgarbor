@@ -370,7 +370,9 @@ pub(crate) fn run_lines(ctx: &mut Ctx, session: &mut Session, settings: &mut She
 /// Runs piped input. `settings` carries the flags the run was started with.
 fn run_script(ctx: &mut Ctx, session: &mut Session, settings: ShellSettings, text: &str, branch: &str, script: Option<std::path::PathBuf>, name: Option<&str>) -> Exit {
     let mut settings = settings;
-    run_script_in(ctx, session, &mut settings, text, branch, script, name)
+    let status = run_script_in(ctx, session, &mut settings, text, branch, script, name);
+    shell_meta::close_output(ctx, &mut settings);
+    status
 }
 
 /// Runs one script with `settings`. As in psql the status is 0 after SQL errors, and 3 when
