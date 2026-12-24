@@ -279,6 +279,9 @@ impl<B: std::ops::Deref<Target = Txn>> KvRead for TxnKv<'_, B> {
     fn committed_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.txn.committed_value(key)
     }
+    fn has_uncommitted(&self, key: &[u8]) -> bool {
+        self.txn.has_written_key(key)
+    }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, lower, upper)?;

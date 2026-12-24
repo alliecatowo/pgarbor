@@ -109,7 +109,8 @@ pub fn read_version(kv: &dyn KvRead) -> Result<CatalogVersion> {
 fn read_version_at(kv: &dyn KvRead, key: &[u8]) -> Result<(CatalogVersion, u64)> {
     let decode = |b: Option<Vec<u8>>| b.map_or(Ok(CatalogVersion::ZERO), |b| CatalogVersion::decode(&b));
     let seen = decode(kv.get(key)?)?;
-    let committed = decode(kv.committed_get(key)?)?;
+    // Every statement reads this: a second descent of the tree only where the two can differ.
+    let committed = if kv.has_uncommitted(key) { decode(kv.committed_get(key)?)? } else { seen };
     Ok((seen, if committed == seen { 0 } else { committed.stamp }))
 }
 
