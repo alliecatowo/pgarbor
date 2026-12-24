@@ -1156,7 +1156,7 @@ impl CatalogEnv {
 
     /// All operator families (builtin then user).
     pub fn all_opfamilies(&self) -> Vec<OpFamilyInfo> {
-        let mut v: Vec<OpFamilyInfo> = builtin_opfamilies().into_iter().map(|f| self.current_opfamily(f)).collect();
+        let mut v: Vec<OpFamilyInfo> = builtin_opfamilies().into_iter().filter(|f| self.snapshot().user_opfamily(f.oid).is_none()).map(|f| self.current_opfamily(f)).collect();
         v.extend(self.snapshot().user_opfamilies().map(|f| OpFamilyInfo {
             oid: f.oid,
             method: f.method,
@@ -1220,7 +1220,7 @@ impl CatalogEnv {
     /// The families of access method `method` that have `operator` with this strategy number, oldest first.
     pub fn families_of(&self, operator: Oid, method: Oid, strategy: i16) -> Vec<Oid> {
         let search = |purpose: u8| purpose == b's';
-        let builtin = builtin::ext_rows::AMOPS.iter().filter(|r| r.6 == operator && r.7 == method && r.4 == strategy && search(r.5)).map(|r| r.1);
+        let builtin = builtin::ext_rows::AMOPS.iter().filter(|r| r.6 == operator && r.7 == method && r.4 == strategy && search(r.5) && self.snapshot().user_opfamily(r.1).is_none()).map(|r| r.1);
         let own = |f: &&OpFamily| f.method == method && f.operators.iter().any(|o| o.operator == operator && o.strategy == strategy && search(o.purpose));
         builtin.chain(self.snapshot().user_opfamilies().filter(own).map(|f| f.oid)).collect()
     }
