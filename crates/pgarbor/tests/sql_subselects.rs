@@ -138,8 +138,9 @@ fn a_rollup_sorts_by_a_repeated_grouping_expression_once() {
 fn init_plans_of_a_sub_select_are_shown_inside_its_scan() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
-    let sql = "EXPLAIN (COSTS OFF) SELECT 1 FROM (SELECT ntile(s1.x) OVER () AS c FROM (SELECT (SELECT 1) AS x) AS s1) s \
-               WHERE s.c = 1";
+    execute(&mut s, "CREATE TABLE e (n int)");
+    let sql = "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT n, count((SELECT 1)) OVER (ORDER BY n DESC) c FROM e) s \
+               WHERE c = 1";
     let plan = text(rows(&mut s, sql));
     // PostgreSQL 18.7.
     assert_eq!(
@@ -148,11 +149,12 @@ fn init_plans_of_a_sub_select_are_shown_inside_its_scan() {
             "Subquery Scan on s",
             "Filter: (s.c = 1)",
             "->  WindowAgg",
-            "Window: w1 AS (ROWS UNBOUNDED PRECEDING)",
-            "Run Condition: (ntile((InitPlan 1).col1) OVER w1 <= 1)",
+            "Window: w1 AS (ORDER BY e.n)",
             "InitPlan 1",
             "->  Result",
-            "->  Result",
+            "->  Sort",
+            "Sort Key: e.n DESC",
+            "->  Seq Scan on e",
         ]
     );
 }

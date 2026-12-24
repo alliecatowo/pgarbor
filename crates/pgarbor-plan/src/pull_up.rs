@@ -103,15 +103,7 @@ fn simple_part(st: &mut PlannerState, entry: &RangeEntry) -> Result<Option<Part>
                 Some(pulled) => pulled,
                 None => sub.clone(),
             };
-            let outputs: Vec<BoundExpr> = std::mem::take(&mut sub.target_list).into_iter().filter(|t| !t.junk).map(|t| t.expr).collect();
-            for output in &outputs {
-                output.any(&mut |e| {
-                    if matches!(e.kind, ExprKind::SubLink(_)) {
-                        st.pulled_sublinks.push(e.clone());
-                    }
-                    false
-                });
-            }
+            let outputs = std::mem::take(&mut sub.target_list).into_iter().filter(|t| !t.junk).map(|t| t.expr).collect();
             Part { sel: sub, outputs, same_level: false }
         }
         // PG `pull_up_constant_function`: a scalar function that folds to a constant is that constant.

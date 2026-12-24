@@ -410,7 +410,6 @@ pub(crate) fn run_condition(
     exprs: &[BoundExpr],
     rt_index: u32,
     q: &BoundExpr,
-    pulled: &[BoundExpr],
 ) -> Option<(BoundExpr, bool)> {
     const LESS: i16 = 1;
     const LESS_EQUAL: i16 = 2;
@@ -432,9 +431,7 @@ pub(crate) fn run_condition(
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;
         let ExprKind::WindowFunc(f) = &value.kind else { return None };
         // PG `check_output_expressions` and `find_window_run_conditions`.
-        // PostgreSQL looks before it pulls sub-queries up: a sub-select that replaced a column there does not count.
-        let written = value.any(&mut |e| matches!(e.kind, ExprKind::SubLink(_)) && !pulled.contains(e));
-        if crate::cte::expr_volatile(value) || written || correlated_sublink(other) {
+        if crate::cte::expr_volatile(value) || value.contains_sublink() || correlated_sublink(other) {
             return None;
         }
         let mut node = input;
