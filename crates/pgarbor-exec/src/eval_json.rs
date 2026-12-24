@@ -2,7 +2,7 @@
 //! `ExecEvalJsonConstructor`, `nodeTableFuncscan.c` / `JsonTable*`).
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_sql::ir::{
-    BoundExpr, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
+    BoundExpr, ExprKind, IsJsonExpr, IsJsonKind, JsonBehavior, JsonCtorExpr, JsonCtorKind, JsonTableColumn, JsonTableExpr, JsonTableLevel,
     JsonWrapper, SqlJsonExpr, SqlJsonOp,
 };
 use pgarbor_types::text::encoding::{TextCodec, UTF8};
@@ -53,14 +53,17 @@ fn passing(ex: &mut Executor, list: &[(String, BoundExpr)], row: &[Datum]) -> Re
                         Datum::Float8(v) => Some(v.to_string()),
                         _ => None,
                     };
-                    let Some(number) = number else {
-                        let name = pgarbor_types::registry::type_info(&ex.cx.se.env, e.ty.oid)?.name.into_owned();
-                        return Err(PgError::new(
-                            SqlState::INVALID_PARAMETER_VALUE,
-                            format!("could not convert value of type {name} to jsonpath"),
-                        ));
-                    };
-                    Item::owned(Jsonb::Number(pgarbor_types::numeric::io::parse_numeric(&number)?))
+                    match number {
+                        Some(number) => Item::owned(Jsonb::Number(pgarbor_types::numeric::io::parse_numeric(&number)?)),
+                        // Any other type passes as its `to_jsonb` value (PG `transformJsonPassingArgs` gives
+                        // such an argument FORMAT JSON), so an array or a point is a JSON value too.
+                        None => {
+                            let json = with_func_ctx(&*ex.cx, &[], e.ty, |f| {
+                                pgarbor_types::json::build::datum_to_jsonb(other, e.ty, f)
+                            })?;
+                            Item::owned(json)
+                        }
+                    }
                 }
             },
         };
@@ -128,23 +131,30 @@ fn apply(
     row: &[Datum],
 ) -> Result<Datum> {
     let raise = matches!(e.on_error, Some(JsonBehavior::Error));
+    let mut warnings = Vec::new();
     let selected = {
         let vars = Vars { named: vars.clone() };
         let ctype = ex.se().io_ctx().env.database_text().ctype;
         let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
         let evaluate = if e.op == SqlJsonOp::Exists { execute_exists } else { execute };
         let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
-        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|found| select(e, path.strict, found))
+        evaluate(path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise).and_then(|mut found| {
+            warnings.append(&mut found.warnings);
+            select(e, path.strict, found)
+        })
     };
+    for warning in warnings {
+        ex.cx.notice(warning);
+    }
     let result = match selected {
         Ok(Selected::Value(item)) => coerce_item(ex, e, item, row),
         Ok(Selected::Exists(found)) => coerce_bool(ex, e, found, row),
         Ok(Selected::Empty) => return on_empty(ex, e, row),
-        Ok(Selected::Suppressed) => return on_behavior(ex, e, &e.on_error, None, row),
+        Ok(Selected::Suppressed) => return on_behavior(ex, e, false, &e.on_error, None, row),
         Err(err) => Err(err),
     };
     match result {
-        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, &e.on_error, Some(err), row),
+        Err(err) if !raise && catchable(&err) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
         other => other,
     }
 }
@@ -256,7 +266,9 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
                 let populated = env.composite_fields(target).is_some()
                     || pgarbor_types::registry::is_array_type(env, target);
                 let text = pgarbor_types::json::io::format_jsonb(other)?;
-                if structured && populated && !matches!(other, Jsonb::String(_)) {
+                // `JSON_QUERY` builds a composite or array from the item, whatever the item is.
+                let query = e.op == SqlJsonOp::Query && !e.omit_quotes;
+                if structured && populated && (query || !matches!(other, Jsonb::String(_))) {
                     let value = with_func_ctx(&*ex.cx, &[], e.coerce_from, |f| {
                         pgarbor_types::json::srf::populate_value(f, e.coerce_from, &text)
                     })?;
@@ -285,8 +297,8 @@ fn no_item(e: &SqlJsonExpr) -> PgError {
 fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, row: &[Datum]) -> Result<Datum> {
     match &e.on_empty {
         Some(JsonBehavior::Error) => Err(no_item(e)),
-        Some(behavior) => on_behavior(ex, e, &Some(behavior.clone()), None, row),
-        None => on_behavior(ex, e, &Some(JsonBehavior::Null), None, row),
+        Some(behavior) => on_behavior(ex, e, true, &Some(behavior.clone()), None, row),
+        None => on_behavior(ex, e, true, &Some(JsonBehavior::Null), None, row),
     }
 }
 
@@ -294,13 +306,14 @@ fn on_empty(ex: &mut Executor, e: &SqlJsonExpr, row: &[Datum]) -> Result<Datum> 
 fn on_behavior(
     ex: &mut Executor,
     e: &SqlJsonExpr,
+    empty: bool,
     behavior: &Option<JsonBehavior>,
     cause: Option<PgError>,
     row: &[Datum],
 ) -> Result<Datum> {
     // An empty container becomes the returning type the same way a matched one does.
     let container = |ex: &mut Executor, j: Jsonb| coerce_item(ex, e, Some(Item::Json(Cow::Owned(j))), row);
-    match behavior {
+    let value = match behavior {
         None if e.op == SqlJsonOp::Exists => coerce_bool(ex, e, false, row),
         None | Some(JsonBehavior::Null) => finish(ex, e, Datum::Null, row),
         Some(JsonBehavior::Error) => Err(cause.unwrap_or_else(|| no_item(e))),
@@ -309,8 +322,52 @@ fn on_behavior(
         Some(JsonBehavior::Unknown) => finish(ex, e, Datum::Null, row),
         Some(JsonBehavior::EmptyArray) => container(ex, Jsonb::Array(Vec::new())),
         Some(JsonBehavior::EmptyObject) => container(ex, Jsonb::Object(Vec::new())),
-        Some(JsonBehavior::Default(d)) => eval(ex, d, row),
+        Some(JsonBehavior::Default(d)) => return default_value(ex, e, empty, d, row),
+    };
+    // A constant behavior value the returning type cannot hold names the clause.
+    let written = match behavior {
+        Some(JsonBehavior::Null) | None => "NULL",
+        Some(JsonBehavior::True) => "TRUE",
+        Some(JsonBehavior::False) => "FALSE",
+        Some(JsonBehavior::Unknown) => "UNKNOWN",
+        Some(JsonBehavior::EmptyArray) => "EMPTY ARRAY",
+        Some(JsonBehavior::EmptyObject) => "EMPTY OBJECT",
+        _ => return value,
+    };
+    value.map_err(|err| coercion_error(err, empty, written))
+}
+
+/// A DEFAULT behavior value is evaluated, then coerced to the returning type (its coercion node is the top
+/// of the bound expression). A coercion failure there names the clause, as PG `ExecEvalJsonCoercionFinish` does.
+fn default_value(ex: &mut Executor, e: &SqlJsonExpr, empty: bool, d: &BoundExpr, row: &[Datum]) -> Result<Datum> {
+    // A JSON default reaches a scalar returning type as a matched item does (PG coerces the JSON value),
+    // not as the text of a cast.
+    if let ExprKind::Cast(c) = &d.kind
+        && matches!(c.arg.ty.oid, oids::JSON | oids::JSONB)
+        && !matches!(d.ty.oid, oids::JSON | oids::JSONB)
+    {
+        let json = match eval(ex, &c.arg, row)? {
+            Datum::Jsonb(j) => j,
+            Datum::Json(s) => parse::parse_jsonb(&s)?,
+            _ => return finish(ex, e, Datum::Null, row),
+        };
+        return coerce_item(ex, e, Some(Item::Json(Cow::Owned(json))), row).map_err(|err| coercion_error(err, empty, "DEFAULT"));
     }
+    let value = eval(ex, d, row);
+    if !matches!(d.kind, ExprKind::Cast(_) | ExprKind::CoerceToDomain(_)) {
+        return value;
+    }
+    value.map_err(|err| coercion_error(err, empty, "DEFAULT"))
+}
+
+/// The error of a behavior value that does not coerce to the returning type.
+fn coercion_error(err: PgError, empty: bool, written: &str) -> PgError {
+    if !catchable(&err) {
+        return err;
+    }
+    let clause = if empty { "ON EMPTY" } else { "ON ERROR" };
+    PgError::new(SqlState(*b"42804"), format!("could not coerce {clause} expression ({written}) to the RETURNING type"))
+        .with_detail(err.message)
 }
 
 const MAX_TABLE_ROWS: usize = 10_000_000;
@@ -338,7 +395,10 @@ fn path_items(ex: &mut Executor, level: &JsonTableLevel, context: &Jsonb, vars: 
     let ctype = ex.se().io_ctx().env.database_text().ctype;
     let encoding = ex.cx.se.io_ctx().env.database_text().encoding;
     let zone = Zone { io: &ex.cx.se.io, use_tz: false, ctype };
-    let found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
+    let mut found = execute(&path, Item::Json(Cow::Borrowed(context)), &vars, zone, encoding, !raise)?;
+    for warning in found.warnings.drain(..) {
+        ex.cx.notice(warning);
+    }
     if found.suppressed {
         return Ok(Vec::new());
     }
@@ -456,46 +516,56 @@ pub fn eval_json_ctor(ex: &mut Executor, e: &JsonCtorExpr, ty: TypeId, row: &[Da
     }
     match e.kind {
         JsonCtorKind::Object | JsonCtorKind::Array => {}
-        JsonCtorKind::ArrayQuery => {
-            let Some(Datum::Array(array)) = args.pop() else { return Ok(Datum::Null) };
-            if array.items.is_empty() {
-                return Ok(Datum::Null);
-            }
-            if array.dims.len() > 1 {
-                return Err(PgError::unimplemented("SQL-10", "JSON_ARRAY over a query returning arrays"));
-            }
-            types = vec![TypeId::of(array.elem); array.items.len()];
-            args = array.items;
-        }
-        JsonCtorKind::UniqueKeys => {
-            return match args.pop() {
-                Some(Datum::Json(s)) => {
-                    if parse::has_duplicate_keys(&parse::parse_json_value(&s)?) {
-                        return Err(PgError::new(SqlState(*b"22030"), "duplicate JSON object key value"));
-                    }
-                    Ok(Datum::Json(s))
+        JsonCtorKind::Output => return Ok(args.pop().unwrap_or(Datum::Null)),
+        JsonCtorKind::Format { .. } => {
+            let text = match args.pop() {
+                Some(Datum::Bytea(bytes)) => utf8(ex, &bytes)?,
+                Some(Datum::Text(text)) => text,
+                None | Some(Datum::Null) => return Ok(Datum::Null),
+                Some(json @ (Datum::Json(_) | Datum::Jsonb(_))) => return Ok(json),
+                Some(other) => {
+                    return with_func_ctx(&*ex.cx, &types, ty, |f| {
+                        Ok(Datum::Json(pgarbor_types::json::build::datum_to_json_text(&other, types[0], f)?))
+                    });
                 }
-                _ => Ok(Datum::Null),
+            };
+            parse::validate_json(&text)?;
+            return Ok(Datum::Json(text));
+        }
+        JsonCtorKind::Parse => {
+            let text = match args.pop() {
+                Some(Datum::Json(s)) => s,
+                Some(Datum::Text(s)) => {
+                    parse::validate_json(&s)?;
+                    s
+                }
+                Some(Datum::Jsonb(j)) => pgarbor_types::json::io::format_jsonb(&j)?,
+                _ => return Ok(Datum::Null),
+            };
+            if e.unique_keys && parse::has_duplicate_keys(&parse::parse_json_value(&text)?) {
+                return Err(PgError::new(SqlState(*b"22030"), "duplicate JSON object key value"));
+            }
+            return Ok(Datum::Json(text));
+        }
+        JsonCtorKind::Scalar => {
+            return match args.pop() {
+                None | Some(Datum::Null) => Ok(Datum::Null),
+                Some(d) => with_func_ctx(&*ex.cx, &types, ty, |f| {
+                    Ok(Datum::Json(pgarbor_types::json::build::datum_to_json_text(&d, types[0], f)?))
+                }),
             };
         }
-        JsonCtorKind::Encode => {
+        JsonCtorKind::Serialize | JsonCtorKind::Encode => {
+            let bytes = ty.oid == oids::BYTEA;
             return match args.pop() {
-                Some(Datum::Json(s)) => Ok(Datum::Bytea(s.into_bytes())),
+                Some(Datum::Json(s)) if bytes => Ok(Datum::Bytea(s.into_bytes())),
+                Some(Datum::Json(s)) => Ok(Datum::Text(s)),
                 // PG 18 returns the leading bytes of its binary `jsonb` here, which has no
                 // counterpart in this representation.
-                Some(Datum::Jsonb(_)) => {
+                Some(Datum::Jsonb(_)) if bytes => {
                     Err(PgError::unimplemented("SQL-10", "JSON_SERIALIZE of jsonb returning bytea"))
                 }
-                _ => Ok(Datum::Null),
-            };
-        }
-        JsonCtorKind::Decode => {
-            return match args.pop() {
-                Some(Datum::Bytea(bytes)) => {
-                    let text = utf8(ex, &bytes)?;
-                    parse::validate_json(&text)?;
-                    Ok(Datum::Json(text))
-                }
+                Some(Datum::Jsonb(j)) => Ok(Datum::Text(pgarbor_types::json::io::format_jsonb(&j)?)),
                 _ => Ok(Datum::Null),
             };
         }

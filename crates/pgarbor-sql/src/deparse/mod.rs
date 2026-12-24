@@ -16,7 +16,7 @@
 //! ## Options
 //! `DeparseOptions` mirror the ruleutils flags the tests exercise.
 use pgarbor_common::Result;
-use pgarbor_types::TypeEnv;
+use pgarbor_types::{IoConfig, TypeEnv};
 
 use crate::ir::{ColumnRef, OuterRef};
 
@@ -110,6 +110,8 @@ pub struct DeparseCtx<'a> {
     pub catalog: &'a pgarbor_catalog::CatalogEnv,
     pub namer: &'a dyn ColumnNamer,
     pub opts: DeparseOptions,
+    /// Session output settings (DateStyle, IntervalStyle, TimeZone, ...) that constants are printed with.
+    pub io: &'a IoConfig,
 }
 
 /// PG `get_variable`: system columns print by their names.

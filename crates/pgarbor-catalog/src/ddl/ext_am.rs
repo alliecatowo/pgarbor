@@ -16,6 +16,10 @@ use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::oids;
 
+/// `relam` of a partitioned table that names `heap` (`pg_am` OID 2). A partitioned table has 0 when it names no
+/// method, and a table has it for `heap`.
+pub(crate) const HEAP_OF_PARTITIONED: Oid = 2;
+
 impl<'a> CatalogTxn<'a> {
     /// CREATE ACCESS METHOD name TYPE TABLE|INDEX HANDLER handler.
     pub fn create_access_method(&mut self, name: &str, index: bool, handler: &QName) -> Result<Oid> {
@@ -40,6 +44,18 @@ impl<'a> CatalogTxn<'a> {
         self.put_ext(ExtObject::AccessMethod(AccessMethod { oid, name: name.to_string(), index, handler: handler_oid }))?;
         self.record_created(ObjectAddress::new(ObjClass::AccessMethod, oid));
         Ok(oid)
+    }
+
+    /// The access method of a new table (PG `DefineRelation`): the one it names, else that of the partitioned table
+    /// `parent` it is a partition of, if that has one.
+    pub(crate) fn new_table_access_method(&mut self, name: Option<&str>, parent: Option<Oid>, partitioned: bool) -> Result<Oid> {
+        let method = match (name, parent) {
+            (Some("heap"), _) if partitioned => HEAP_OF_PARTITIONED,
+            (Some(name), _) => self.table_access_method(name)?,
+            (None, Some(parent)) => self.snapshot()?.relation(parent).map_or(0, |p| p.access_method),
+            (None, None) => 0,
+        };
+        Ok(if method == HEAP_OF_PARTITIONED && !partitioned { 0 } else { method })
     }
 
     /// The `relam` value for a table that names access method `name` (PG `get_table_am_oid`);

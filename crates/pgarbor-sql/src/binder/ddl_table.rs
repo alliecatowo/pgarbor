@@ -74,6 +74,7 @@ use super::context::{Binder, ExprCtx};
 use super::ddl_constraint::{self, ConstraintTableCtx};
 use super::ddl_like::{self, LikeSource};
 use super::ddl_objects::bind_sequence_options;
+use super::order;
 use super::ddl_partition;
 use super::select::{self, QueryCtx};
 use super::stored;
@@ -84,7 +85,13 @@ use crate::names::{fold_ident, QualName};
 use crate::table_layout::{Clause, LikeClause, TableElement, TableLayout};
 
 /// heap.c `CheckAttributeType` with `CHKATYPE_IS_VIRTUAL`: 0A000 for a user-defined column type.
-pub(super) fn check_virtual_generated_type(col_name: &str, type_oid: Oid) -> Result<()> {
+pub(super) fn check_virtual_generated_type(env: &pgarbor_catalog::CatalogEnv, col_name: &str, type_oid: Oid) -> Result<()> {
+    if has_domain(env, type_oid) {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("virtual generated column \"{col_name}\" cannot have a domain type"),
+        ));
+    }
     if type_oid >= pgarbor_common::FIRST_NORMAL_OID {
         return Err(PgError::new(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -93,6 +100,16 @@ pub(super) fn check_virtual_generated_type(col_name: &str, type_oid: Oid) -> Res
         .with_detail("Virtual generated columns that make use of user-defined types are not yet supported."));
     }
     Ok(())
+}
+
+/// Whether `type_oid` is a domain, or an array or range made of one.
+fn has_domain(env: &dyn TypeEnv, type_oid: Oid) -> bool {
+    if pgarbor_types::registry::base_type(env, type_oid) != type_oid {
+        return true;
+    }
+    pgarbor_types::registry::element_type_of(env, type_oid)
+        .or_else(|| pgarbor_types::range::range_subtype_of(env, type_oid))
+        .is_some_and(|part| part != type_oid && has_domain(env, part))
 }
 
 /// heap.c `check_virtual_generated_security`: a virtual generation expression may only use built-in
@@ -315,6 +332,14 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
     }
     spec.extra.comments = comments;
     spec.columns = columns;
+    if ct.partition_by.is_some()
+        && constraints.iter().any(|c| matches!(c.kind, ConstraintSpecKind::NotNull { no_inherit: true, .. }))
+    {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "not-null constraints on partitioned tables cannot be NO INHERIT",
+        ));
+    }
     spec.constraints = constraints;
     spec.inherits = hierarchy.parent_oids();
     if let Some(schema) = qn.schema.as_deref() {
@@ -497,6 +522,13 @@ fn transform_column(
     let (mut saw_null, mut need_not_null, mut saw_default) = (false, serial, false);
     let (mut saw_identity, mut saw_generated) = (false, false);
     let conflicting = "conflicting NULL/NOT NULL declarations";
+    // A sequence or key that needs the not-null constraint needs one children inherit.
+    let inherited_only = serial
+        || def.options.iter().any(|o| {
+            matches!(o.option, ColumnOption::PrimaryKey(_) | ColumnOption::Generated { generation_expr: None, .. })
+        });
+    // The name and NO INHERIT of the first NOT NULL clause, which later ones must agree with.
+    let mut first: Option<(Option<String>, bool)> = None;
     for (i, opt) in def.options.iter().enumerate() {
         let pos = positions.as_ref().and_then(|p| p.get(i)).copied();
         let error = |msg: &str| Err(diag::with_position(column_error(msg, &name, table), pos));
@@ -514,7 +546,36 @@ fn transform_column(
                 if saw_null {
                     return error(conflicting);
                 }
-                column.not_null = Some(opt.name.as_ref().map(|n| b.ident(n)));
+                let (name, no_inherit) = not_null_clause(b, opt.name.as_ref());
+                if no_inherit && ct.partition_by.is_some() {
+                    return Err(PgError::new(
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        "not-null constraints on partitioned tables cannot be NO INHERIT",
+                    ));
+                }
+                if no_inherit && inherited_only {
+                    return Err(no_inherit_conflict(&column.name));
+                }
+                match &mut first {
+                    None => first = Some((name, no_inherit)),
+                    Some((kept, kept_no_inherit)) => {
+                        if let (Some(kept), Some(name)) = (kept.as_ref(), name.as_ref()) {
+                            if kept != name {
+                                return Err(PgError::internal(format!(
+                                    "conflicting not-null constraint names \"{kept}\" and \"{name}\""
+                                )));
+                            }
+                        }
+                        if *kept_no_inherit != no_inherit {
+                            return Err(no_inherit_conflict(&column.name));
+                        }
+                        if kept.is_none() {
+                            *kept = name;
+                        }
+                    }
+                }
+                column.not_null = first.as_ref().map(|(name, _)| name.clone());
+                column.not_null_no_inherit = no_inherit;
             }
             ColumnOption::Default(_) => {
                 if saw_default {
@@ -857,7 +918,7 @@ fn bind_generated(
     generated: &[String],
 ) -> Result<()> {
     if !is_stored {
-        check_virtual_generated_type(&column.name, column.type_id.oid)?;
+        check_virtual_generated_type(b.env, &column.name, column.type_id.oid)?;
     }
     let mut refs: Vec<i16> = Vec::new();
     let names = |a: i16| scope_name(scope, a);
@@ -988,6 +1049,7 @@ fn bind_create_table_as_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundS
         &QueryCtx { column_aliases: Vec::new(), top_level: false, keep_unknown_outputs: false },
     )?;
     let columns = ctas_columns(&bq, &aliases)?;
+    order::check_ctas_collations(b, &bq, &columns)?;
     // PG checks the target name after analysis and before the query runs. A relation that exists is
     // either skipped (IF NOT EXISTS) or refused (42P07) here, so the planner never folds the query
     // (e.g. `1 / 0`) for a statement that creates nothing.
@@ -1087,6 +1149,7 @@ pub fn bind_select_into(b: &mut Binder, q: &Query, into: &SelectInto) -> Result<
         return Err(pgarbor_catalog::errors::relation_already_exists(&qn.name));
     }
     let columns = ctas_columns(&bq, &[])?;
+    order::check_ctas_collations(b, &bq, &columns)?;
     let table = CreateTableSpec {
         namespace,
         name: qn.name,
@@ -1174,17 +1237,26 @@ fn bind_table_options(opts: &CreateTableOptions) -> Result<Vec<String>> {
         CreateTableOptions::With(list) => {
             let mut out = Vec::with_capacity(list.len());
             for opt in list {
-                out.extend(storage_option(opt)?);
+                out.extend(storage_option_text(opt)?);
             }
-            Ok(out)
+            pgarbor_catalog::ddl::alter_column::check_heap_options(&out)?;
+            Ok(out.into_iter().map(|(name, text)| format!("{name}={text}")).collect())
         }
         _ => Err(diag::unsupported_construct("table options other than WITH (...)", None)),
     }
 }
 
-/// A heap storage parameter (reloptions.c). Bare names supply `true`, and the same validation
-/// applies to both explicit and implicit values.
+/// A heap storage parameter (reloptions.c) as `name=value`, checked.
 pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
+    let Some((name, text)) = storage_option_text(opt)? else { return Ok(None) };
+    // Names, types and ranges are checked by the catalog; the text is stored as written.
+    pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
+    Ok(Some(format!("{name}={text}")))
+}
+
+/// Name and value text of a heap storage parameter. Bare names supply `true`, and the same validation applies to
+/// both explicit and implicit values. `None` for `oids = false`, which stores nothing.
+fn storage_option_text(opt: &SqlOption) -> Result<Option<(String, String)>> {
     let (key, raw) = match opt {
         SqlOption::KeyValue { key, value } => (key, value.to_string()),
         SqlOption::Ident(key) => (key, "true".to_string()),
@@ -1223,9 +1295,7 @@ pub(super) fn storage_option(opt: &SqlOption) -> Result<Option<String>> {
         SqlOption::KeyValue { value: Expr::UnaryOp { op: UnaryOperator::Plus, expr }, .. } => expr.to_string(),
         _ => raw,
     };
-    // Names, types and ranges are checked by the catalog; the text is stored as written.
-    pgarbor_catalog::ddl::alter_column::check_heap_option(&name, &text)?;
-    Ok(Some(format!("{name}={text}")))
+    Ok(Some((name, text)))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1287,6 +1357,28 @@ fn into_name(b: &mut Binder, target: &Expr, pos: Option<u32>) -> Result<QualName
     let schema = if n >= 2 { parts.pop() } else { None };
     let catalog = if n == 3 { parts.pop() } else { None };
     Ok(QualName { catalog, schema, name, pos })
+}
+
+fn no_inherit_conflict(column: &str) -> PgError {
+    PgError::new(
+        SqlState::SYNTAX_ERROR,
+        format!("conflicting NO INHERIT declarations for not-null constraints on column \"{column}\""),
+    )
+}
+
+/// The constraint name and NO INHERIT of a column `NOT NULL` clause (the parser folds the latter into the
+/// name, see [`crate::parser::NOT_NULL_NO_INHERIT_MARKER`]).
+pub(super) fn not_null_clause(b: &mut Binder, name: Option<&Ident>) -> (Option<String>, bool) {
+    let Some(name) = name else { return (None, false) };
+    let Some(rest) = name.value.strip_prefix(crate::parser::NOT_NULL_NO_INHERIT_MARKER) else {
+        return (Some(b.ident(name)), false);
+    };
+    let mut written = name.clone();
+    let mut chars = rest.chars();
+    let flag = chars.next();
+    written.value = chars.as_str().to_string();
+    written.quote_style = (flag == Some('q')).then_some('"');
+    ((flag != Some('-')).then(|| b.ident(&written)), true)
 }
 
 fn set_implied_not_null(col: &mut ColumnSpec) {

@@ -409,7 +409,8 @@ impl<'a> CatalogTxn<'a> {
                                 "cannot change NO INHERIT status of NOT NULL constraint \"{}\" on relation \"{}\"",
                                 con.name, rel.name
                             ),
-                        ));
+                        )
+                        .with_hint("You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT."));
                     }
                     if !con.validated && !not_valid {
                         return Err(PgError::new(
@@ -494,13 +495,21 @@ impl<'a> CatalogTxn<'a> {
         }
         let snap = self.snapshot()?;
         let env = self.env()?;
-        let Some(idx) = self.data.indexes.values().find(|i| i.namespace == rel.namespace && i.name == index_name) else {
-            return Err(PgError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{index_name}\" does not exist")));
+        // PG `transformIndexConstraint` reports every check on the index at the constraint's location.
+        let at = spec.position;
+        let located = |e: PgError| match at {
+            Some(p) => e.with_position(p),
+            None => e,
         };
-        let state_error = |message: String| PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message);
+        let Some(idx) = self.data.indexes.values().find(|i| i.namespace == rel.namespace && i.name == index_name) else {
+            return Err(located(PgError::new(SqlState::UNDEFINED_OBJECT, format!("index \"{index_name}\" does not exist"))));
+        };
+        let state_error = |message: String| located(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, message));
         let unusable = |message: String| {
-            PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
-                .with_detail("Cannot create a primary key or unique constraint using such an index.")
+            located(
+                PgError::new(SqlState::WRONG_OBJECT_TYPE, message)
+                    .with_detail("Cannot create a primary key or unique constraint using such an index."),
+            )
         };
         if idx.constraint.is_some() {
             return Err(state_error(format!("index \"{index_name}\" is already associated with a constraint")));
@@ -524,7 +533,7 @@ impl<'a> CatalogTxn<'a> {
             return Err(unusable(format!("\"{index_name}\" is a deferrable index")));
         }
         if idx.am_oid() != IndexMethod::Btree.am_oid() {
-            return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("index \"{index_name}\" is not a btree")));
+            return Err(located(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("index \"{index_name}\" is not a btree"))));
         }
         let n_key = usize::from(idx.n_key_columns);
         let mut columns = Vec::with_capacity(n_key);
@@ -626,21 +635,13 @@ impl<'a> CatalogTxn<'a> {
         // PRIMARY KEY columns become NOT NULL (constraint `t_id_not_null`).
         if primary {
             for a in &attnums {
-                if let Some(con) = self.data.constraints.values().find(|c| {
-                    c.table == table && c.kind == ConstraintKind::NotNull && c.columns.first() == Some(a) && !c.validated
-                }) {
+                let not_null = self.data.constraints.values().find(|c| {
+                    c.table == table && c.kind == ConstraintKind::NotNull && c.columns.first() == Some(a)
+                });
+                if let Some(con) = not_null {
                     let rel = self.data.relations.get(&table);
                     let column = rel.and_then(|r| r.column(*a)).map_or("", |c| c.name.as_str());
-                    let rel = rel.map_or("", |r| r.name.as_str());
-                    return Err(PgError::new(
-                        SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                        format!("cannot create primary key on column \"{column}\""),
-                    )
-                    .with_detail(format!(
-                        "The constraint \"{}\" on column \"{column}\" of table \"{rel}\", marked NOT VALID, is incompatible with a primary key.",
-                        con.name
-                    ))
-                    .with_hint("You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT."));
+                    verify_not_null_for_key(con, column, rel.map_or("", |r| r.name.as_str()))?;
                 }
                 let (oid, new) = self.ensure_not_null(table, *a, None, !creating)?;
                 if new {
@@ -897,7 +898,7 @@ impl<'a> CatalogTxn<'a> {
             None => {
                 let snap = self.snapshot()?;
                 let column_name = match attnums.as_slice() {
-                    [attnum] => rel.column(*attnum).map(|col| col.name.as_str()),
+                    [attnum] if !spec.check_system_vars => rel.column(*attnum).map(|col| col.name.as_str()),
                     _ => None,
                 };
                 naming::choose_constraint_name(
@@ -948,6 +949,10 @@ impl<'a> CatalogTxn<'a> {
     fn con_fk_attnums(rel: &Relation, names: &[String]) -> Result<Vec<i16>> {
         let mut out: Vec<i16> = Vec::with_capacity(names.len());
         for (i, n) in names.iter().enumerate() {
+            // PG looks the name up with system columns included, then refuses one of them.
+            if super::common::is_system_column_name(n) {
+                return Err(errors::fk_system_column());
+            }
             let col = rel.column_by_name(n).ok_or_else(|| fk_column_missing(n))?;
             if i >= INDEX_MAX_KEYS {
                 return Err(too_many_fk_keys());
@@ -1731,6 +1736,26 @@ impl<'a> CatalogTxn<'a> {
     }
 }
 
+/// PG `verifyNotNullPKCompatible`: a primary key needs a validated NOT NULL that children inherit.
+pub(super) fn verify_not_null_for_key(con: &Constraint, column: &str, table: &str) -> Result<()> {
+    let (marked, hint) = if con.no_inherit {
+        (
+            "NO INHERIT",
+            "You might need to make the existing constraint inheritable using ALTER TABLE ... ALTER CONSTRAINT ... INHERIT.",
+        )
+    } else if !con.validated {
+        ("NOT VALID", "You might need to validate it using ALTER TABLE ... VALIDATE CONSTRAINT.")
+    } else {
+        return Ok(());
+    };
+    Err(PgError::new(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE, format!("cannot create primary key on column \"{column}\""))
+        .with_detail(format!(
+            "The constraint \"{}\" on column \"{column}\" of table \"{table}\", marked {marked}, is incompatible with a primary key.",
+            con.name
+        ))
+        .with_hint(hint))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1954,10 +1979,14 @@ mod tests {
             })
         };
         let multi = check("((x + z) = 0)", &["x", "z"]);
+        // PG counts `tableoid` as a second Var, so this one is named after the table alone.
+        let mut with_system = check("((x > 0) AND (tableoid <> 0))", &["x"]);
+        with_system.check_system_vars = true;
         spec.constraints = vec![
             multi.clone(),
             check("NULL::boolean", &[]),
             check("((x + x) >= 0)", &["x", "x"]),
+            with_system,
         ];
         let (_, env) = testing::run(&mut kv, &env, |tx| tx.create_table(&spec).map(|_| ()))?;
         let table = rel_oid(&env, "c");
@@ -1966,6 +1995,7 @@ mod tests {
             ("c_check", &[1, 2][..]),
             ("c_check1", &[][..]),
             ("c_x_check", &[1][..]),
+            ("c_check2", &[1][..]),
         ] {
             let constraint = constraints.iter().find(|c| c.name == name).expect(name);
             assert_eq!(constraint.columns.as_slice(), columns);
@@ -1974,7 +2004,7 @@ mod tests {
 
         let (result, env) = testing::run(&mut kv, &env, |tx| tx.add_constraint(table, &multi).map(|_| ()))?;
         let added = env.snapshot().constraints_of(table).into_iter()
-            .find(|c| c.name == "c_check2").expect("third table-level check");
+            .find(|c| c.name == "c_check3").expect("fourth table-level check");
         assert!(matches!(
             result.outcome.follow_ups.as_slice(),
             [FollowUp::ValidateCheck { table: target, constraint }]

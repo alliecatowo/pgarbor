@@ -259,7 +259,7 @@ fn matview_kind_check(rel: &Relation) -> Result<()> {
 }
 
 /// PG `is_usable_unique_index`: unique, immediate, valid, no predicate, every key a plain column.
-fn is_usable_unique_index(ix: &Index) -> bool {
+pub fn is_usable_unique_index(ix: &Index) -> bool {
     ix.unique
         && ix.immediate
         && ix.valid

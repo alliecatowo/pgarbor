@@ -334,7 +334,7 @@ impl Interp {
                 let writes = Cell::new(false);
                 let (text, args) = self.query_text(cx, query)?;
                 let portal = self.open_loop_portal(cx, text.clone())?;
-                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt))).and_then(|rows| {
+                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt)), false).and_then(|rows| {
                     self.flush_notices(cx);
                     self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
                 });
@@ -706,7 +706,7 @@ impl Interp {
         let opening = std::mem::take(&mut self.opening_cursor);
         let (text, args) = self.query_text(cx, q)?;
         self.opening_cursor = opening;
-        Ok((self.run_query(cx, q, &text, &args, &|_| {})?, text))
+        Ok((self.run_query(cx, q, &text, &args, &|_| {}, opening)?, text))
     }
 
     /// The text of the query, and the arguments of EXECUTE.
@@ -726,12 +726,13 @@ impl Interp {
         text: &str,
         args: &[(Datum, TypeId)],
         observe: &dyn Fn(&BoundStatement),
+        cursor: bool,
     ) -> Result<SpiResult> {
         match q {
             PlQuery::Static(sql) => self.run_sql(cx, &sql.text, sql.offset, &|stmt| {
                 observe(stmt);
                 if !matches!(stmt, BoundStatement::Query(_)) && !stmt_returns_rows(stmt) {
-                    return Err(PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor"));
+                    return Err(not_a_query_error(stmt, cursor));
                 }
                 Ok(())
             }),
@@ -1397,6 +1398,20 @@ enum LoopCtl {
 
 fn stmt_returns_rows(stmt: &BoundStatement) -> bool {
     stmt.result_columns().is_some_and(|c| !c.is_empty())
+}
+
+/// A query that returns no rows, where the PL/pgSQL statement needs some: OPEN of a cursor says it cannot
+/// be opened; RETURN QUERY and FOR say the command does not return tuples (PG `_SPI_cursor_open` and
+/// `SPI_execute_plan`'s `must_return_tuples` check, `SELECT INTO` for a SELECT that makes a table).
+fn not_a_query_error(stmt: &BoundStatement, cursor: bool) -> PgError {
+    if cursor {
+        return PgError::new(SqlState::SYNTAX_ERROR, "cannot open a non-SELECT query as cursor");
+    }
+    let tag = match stmt {
+        BoundStatement::CreateTableAs(ctas) if ctas.select_into => "SELECT INTO".to_string(),
+        other => other.tag(),
+    };
+    PgError::new(SqlState::SYNTAX_ERROR, format!("{tag} query does not return tuples"))
 }
 
 /// Resolve a SQL type name through the binder (`integer`, `varchar(10)`, `t%rowtype` handled elsewhere).

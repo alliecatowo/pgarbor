@@ -362,7 +362,7 @@ fn group_member(b: &mut Binder, tl: &mut Vec<TargetEntry>, exprs: &mut Vec<usize
     let pos = b.pos(e);
     let target = if let Some((n, span)) = int_literal(e) {
         let span_pos = b.pos_span(span);
-        ordinal_target(tl.as_slice(), n, span_pos)?
+        ordinal_target(b, tl.as_slice(), n, span_pos)?
     } else if let Some(i) = output_name_target(b, tl.as_slice(), e, pos)? {
         i
     } else {
@@ -405,7 +405,7 @@ fn int_literal(e: &Expr) -> Option<(i32, Span)> {
 }
 
 /// Target entry of the `n`-th select-list item (1-based, junk entries skipped).
-fn ordinal_target(tl: &[TargetEntry], n: i32, pos: Option<u32>) -> Result<usize> {
+fn ordinal_target(b: &mut Binder, tl: &[TargetEntry], n: i32, pos: Option<u32>) -> Result<usize> {
     let found = if n >= 1 {
         tl.iter().enumerate().filter(|(_, t)| !t.junk).nth((n - 1) as usize).map(|(i, _)| i)
     } else {
@@ -413,7 +413,7 @@ fn ordinal_target(tl: &[TargetEntry], n: i32, pos: Option<u32>) -> Result<usize>
     };
     match found {
         Some(i) => {
-            check_group_target(&tl[i].expr, pos)?;
+            check_group_target(b, tl, i, pos)?;
             Ok(i)
         }
         None => Err(diag::position_not_in_select_list("GROUP BY", i64::from(n), pos)),
@@ -446,19 +446,22 @@ fn output_name_target(b: &mut Binder, tl: &[TargetEntry], e: &Expr, pos: Option<
         }
     }
     if let Some(i) = found {
-        check_group_target(&tl[i].expr, pos)?;
+        check_group_target(b, tl, i, pos)?;
     }
     Ok(found)
 }
 
 /// A select-list item used by ordinal / output-name grouping must not contain aggregates or windows
-/// (the expression form gets the same errors from `bind_expr` with `ExprCtx::group_by()`).
-fn check_group_target(e: &BoundExpr, pos: Option<u32>) -> Result<()> {
+/// (the expression form gets the same errors from `bind_expr` with `ExprCtx::group_by()`). The error points at
+/// the call.
+fn check_group_target(b: &mut Binder, tl: &[TargetEntry], i: usize, pos: Option<u32>) -> Result<()> {
+    let e = &tl[i].expr;
+    let [agg_pos, window_pos] = b.scope_mut()?.target_calls.get(i).copied().unwrap_or_default();
     if e.contains_local_agg() {
-        return Err(diag::agg_not_allowed(ExprClause::GroupBy, pos));
+        return Err(diag::agg_not_allowed(ExprClause::GroupBy, agg_pos.or(pos)));
     }
     if e.contains_window() {
-        return Err(diag::window_not_allowed(ExprClause::GroupBy, pos));
+        return Err(diag::window_not_allowed(ExprClause::GroupBy, window_pos.or(pos)));
     }
     Ok(())
 }

@@ -39,6 +39,7 @@ use std::cmp::Ordering;
 
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{
+    JsonCtorKind,
     BoolExpr, BoolOp, BoolTestKind, BooleanTest, BoundExpr, CaseArm, CaseExpr, CastExpr, DistinctFrom,
     CollateExpr, ExprKind, NullTest, OpExpr, OpRef, ScalarArrayOp,
 };
@@ -356,6 +357,18 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(if matches!(eq, Datum::Bool(true)) { Datum::Null } else { l.clone() }))
         }
         ExprKind::ScalarArrayOp(s) => fold_saop(ctx, s),
+        // A text read as json is a cast through input and output functions (PG folds it the same
+        // way); a `bytea` one goes through `convert_from`, which is stable.
+        ExprKind::JsonCtor(j) if matches!(j.kind, JsonCtorKind::Format { .. }) => {
+            match j.args.first().and_then(|a| a.as_const()) {
+                Some(Datum::Text(text)) => {
+                    pgarbor_types::json::parse::validate_json(text)?;
+                    Ok(Some(Datum::Json(text.clone())))
+                }
+                Some(Datum::Null) => Ok(Some(Datum::Null)),
+                _ => Ok(None),
+            }
+        }
         ExprKind::Cast(c) => {
             let v = match c.arg.as_const() {
                 Some(v) => v,
@@ -1009,6 +1022,8 @@ mod tests {
                 is_cast_call: false,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
                 input_collation: 0,
                 packed_arg: false,
             })),

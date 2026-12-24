@@ -250,7 +250,9 @@ impl Session {
             .with_icu_validation_level(crate::guc_derive::icu_validation_level(&self.guc)?)
             .with_printer(std::sync::Arc::new(pgarbor_sql::printer::SqlPrinter))
             .with_branch_catalogs(crate::table_at::catalogs(&self.db, &path, current, self.database_oid))
-            .with_record_shapes(self.record_shapes.clone());
+            .with_record_shapes(self.record_shapes.clone())
+            // Within a transaction this tells what it has added itself (`check_safe_enum_use`).
+            .with_committed(base.committed().cloned());
         self.env = Some(env);
         Ok(())
     }
@@ -317,7 +319,7 @@ impl Session {
         let env = if self.txn.is_some() {
             self.refresh_env()?
         } else {
-            let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+            let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
             CatalogEnv::new(snapshot, &path, current)?
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?

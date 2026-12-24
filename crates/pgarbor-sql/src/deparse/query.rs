@@ -139,7 +139,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::cast::CastPlan;
 use pgarbor_types::text::format::quote_identifier;
 
-use pgarbor_types::{TypeEnv, TypeId};
+use pgarbor_types::{IoConfig, TypeEnv, TypeId};
 
 use super::expr::{deparse_expr, sort_key, type_display_name};
 use super::{ColumnNamer, DeparseCtx, DeparseOptions, RangeColumns};
@@ -554,6 +554,8 @@ impl CaseLayout {
 struct Printer<'e> {
     env: &'e pgarbor_catalog::CatalogEnv,
     opts: DeparseOptions,
+    /// Session output settings for the constants the text prints.
+    io: &'e IoConfig,
     /// `PRETTYFLAG_INDENT`: newlines and indentation (view definitions) instead of single-line output.
     pretty: bool,
     /// PG `indentLevel`.
@@ -572,11 +574,13 @@ struct Printer<'e> {
 impl<'e> Printer<'e> {
     fn new(
         env: &'e pgarbor_catalog::CatalogEnv,
+        io: &'e IoConfig,
         opts: DeparseOptions,
         pretty: bool,
     ) -> Printer<'e> {
         Printer {
             env,
+            io,
             opts,
             pretty,
             level: 0,
@@ -632,6 +636,7 @@ impl<'e> Printer<'e> {
             catalog: self.env,
             namer: scope,
             opts: self.opts,
+            io: &pgarbor_types::IoConfig::default(),
         };
         f(&ctx)
     }
@@ -832,7 +837,7 @@ impl<'e> Printer<'e> {
                 (None, CteBody::Query(bq)) => Some(bq.as_ref()),
                 _ => None,
             };
-            let needs_list = match body {
+            let needs_list = cte.aliases > 0 || match body {
                 Some(bq) => {
                     // The binder renames `bq.output` with the alias list, so compare against the
                     // names the body itself produces.
@@ -845,7 +850,7 @@ impl<'e> Printer<'e> {
             };
             if needs_list {
                 let added = written.as_ref().map_or(0, |w| w.added);
-                let own = cte.columns.len().saturating_sub(added);
+                let own = if cte.aliases > 0 { cte.aliases } else { cte.columns.len().saturating_sub(added) };
                 let names: Vec<String> = cte.columns.iter().take(own).map(|c| c.name.clone()).collect();
                 self.push_col_list(&names)?;
             }
@@ -912,6 +917,7 @@ impl<'e> Printer<'e> {
                         catalog: self.env,
                         namer: outer.unwrap_or(&namer),
                         opts: self.opts,
+                        io: &pgarbor_types::IoConfig::default(),
                     };
                     let (to, default) = (deparse_expr(&ctx, to)?, deparse_expr(&ctx, default)?);
                     self.buf.push_str(&format!(" TO {to} DEFAULT {default}"));
@@ -1209,6 +1215,13 @@ impl<'e> Printer<'e> {
                 self.query_def(query, Some(outer_dyn), enc, true, None, true)?;
                 self.buf.push(')');
                 self.push_alias(&refname)?;
+                // A column alias list is what renames the sub-query's own columns.
+                let renamed = entry.columns.len() == query.output.len()
+                    && entry.columns.iter().zip(&query.output).any(|(c, o)| c.name != o.name);
+                if renamed {
+                    let names = entry.columns.iter().map(|c| quote_identifier(&c.name)).collect::<Result<Vec<_>>>()?;
+                    self.buf.push_str(&format!("({})", names.join(", ")));
+                }
             }
             RangeKind::Function {
                 funcs,
@@ -1278,28 +1291,18 @@ impl<'e> Printer<'e> {
                 if funcs.len() == 1 && !wrap_single && coldefs.contains(&true) {
                     return self.push_coldefs(&entry.columns);
                 }
-                let fname = match funcs.first().map(|f| &f.expr.kind) {
-                    Some(ExprKind::FuncCall(fc)) => fc.name.clone(),
-                    _ => String::new(),
-                };
+                // The names are always listed: the function may change how it calls its columns.
                 let mut col_names: Vec<String> = funcs
                     .iter()
                     .flat_map(|f| f.columns.iter().map(|c| c.name.clone()))
                     .collect();
-                // The ordinality column can be renamed by the list too.
-                let mut ordinality_renamed = false;
                 if *with_ordinality {
-                    if let Some(c) = entry.columns.last() {
-                        ordinality_renamed = c.name != "ordinality";
-                        col_names.push(c.name.clone());
-                    }
+                    col_names.extend(entry.columns.last().map(|c| c.name.clone()));
                 }
-                let need_list = ordinality_renamed
-                    || match col_names.len() {
-                        0 => false,
-                        1 => col_names[0] != refname && col_names[0] != fname,
-                        _ => col_names[0] != fname,
-                    };
+                // PG `set_relation_column_names`: a function RTE always gets its complete
+                // column alias list ("to protect against possible instability of the default column
+                // names"), so `generate_series(1,3) i(i)` even when the column is named like the alias.
+                let need_list = !col_names.is_empty();
                 if need_list {
                     self.push_col_list(&col_names)?;
                 }
@@ -1797,8 +1800,9 @@ pub fn deparse_viewdef(
     q: &BoundQuery,
     view_columns: &[String],
     opts: DeparseOptions,
+    io: &IoConfig,
 ) -> Result<String> {
-    let mut p = Printer::new(env, opts, true);
+    let mut p = Printer::new(env, io, opts, true);
     let names = if view_columns.is_empty() {
         None
     } else {
@@ -1817,12 +1821,13 @@ pub fn deparse_rule_action(
     stmt: &BoundStatement,
     rule_rows: &[String],
     opts: DeparseOptions,
+    io: &IoConfig,
 ) -> Result<String> {
     let outer = RangeColumns {
         scopes: vec![vec![("old".to_string(), rule_rows.to_vec()), ("new".to_string(), rule_rows.to_vec())]],
         qualify: true,
     };
-    let mut p = Printer::new(env, opts, true);
+    let mut p = Printer::new(env, io, opts, true);
     match stmt {
         BoundStatement::Query(q) => p.query_def(q, Some(&outer), &outer.refnames(), true, None, true)?,
         _ => p.statement(stmt, Some(&outer), &outer.refnames())?,
@@ -1837,14 +1842,14 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
     let frame = INLINE_FRAMES.with(|f| f.borrow().last().cloned());
     match frame {
         Some(f) => {
-            let mut p = Printer::new(ctx.catalog, ctx.opts, f.pretty);
+            let mut p = Printer::new(ctx.catalog, ctx.io, ctx.opts, f.pretty);
             p.level = f.level;
             p.cte_stack = f.cte_stack;
             p.query_def(q, Some(ctx.namer), &f.enclosing, true, None, false)?;
             Ok(p.buf)
         }
         None => {
-            let mut p = Printer::new(ctx.catalog, ctx.opts, false);
+            let mut p = Printer::new(ctx.catalog, ctx.io, ctx.opts, false);
             p.query_def(q, Some(ctx.namer), &ctx.namer.refnames(), true, None, true)?;
             Ok(p.buf)
         }
@@ -2557,6 +2562,7 @@ mod tests {
             &q,
             &["relname".to_string()],
             DeparseOptions::default(),
+            &pgarbor_types::IoConfig::default(),
         )?;
         assert_eq!(text, " SELECT relname\n   FROM pg_class;");
         Ok(())
@@ -2578,6 +2584,7 @@ mod tests {
             catalog: &env,
             namer: &namer,
             opts: DeparseOptions::default(),
+            io: &pgarbor_types::IoConfig::default(),
         };
         assert_eq!(
             deparse_query_inline(&ctx, &q)?,
@@ -2604,6 +2611,8 @@ mod tests {
                 is_cast_call: false,
                 sql_extract: false,
                 sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
                 input_collation: 0,
                 packed_arg: false,
             })),
@@ -2685,6 +2694,7 @@ mod tests {
             &q,
             &["relname".to_string()],
             DeparseOptions::default(),
+            &pgarbor_types::IoConfig::default(),
         )?;
         assert_eq!(
             text,
@@ -2716,6 +2726,7 @@ mod tests {
             &q,
             &["relname".to_string()],
             DeparseOptions::default(),
+            &pgarbor_types::IoConfig::default(),
         )?;
         assert_eq!(text, " SELECT relname\n   FROM pg_class\n  ORDER BY relname DESC NULLS LAST\n OFFSET 1\n LIMIT 3;");
         Ok(())
@@ -2739,6 +2750,7 @@ mod tests {
             }],
             body: CteBody::Query(std::sync::Arc::new(cte_query)),
             search_cycle: None,
+            aliases: 0,
             recursive: false,
             materialized: None,
             ref_count: 1,
@@ -2766,7 +2778,7 @@ mod tests {
             .push(target(BoundExpr::column(0, 1, 1, TypeId::INT4), "a"));
         let mut q = query_of(sel, &["a"]);
         q.ctes.push(cte);
-        let text = deparse_viewdef(&env, &q, &["a".to_string()], DeparseOptions::default())?;
+        let text = deparse_viewdef(&env, &q, &["a".to_string()], DeparseOptions::default(), &pgarbor_types::IoConfig::default())?;
         assert_eq!(
             text,
             " WITH q AS (\n         SELECT 1 AS a\n        )\n SELECT a\n   FROM q;"

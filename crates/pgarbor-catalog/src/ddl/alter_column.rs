@@ -104,6 +104,7 @@
 //!   `cannot move an owned sequence into another schema` / `cannot change owner of sequence "s"` and
 //!   DETAIL `Sequence "s" is linked to table "t".`
 use super::common::is_system_column_name;
+use super::ext_am::HEAP_OF_PARTITIONED;
 use super::spec::*;
 use crate::acl;
 use crate::errors;
@@ -359,24 +360,61 @@ pub fn check_heap_option(full_name: &str, value: &str) -> Result<()> {
     validate_option(HEAP_OPTIONS, full_name, value)
 }
 
-/// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`.
+/// Validate the storage parameters `(name, value)` of `CREATE TABLE .. WITH (..)`: those of the table, then those
+/// of its TOAST table (`toast.name`), each in the order written.
+pub fn check_heap_options(options: &[(String, String)]) -> Result<()> {
+    check_options(HEAP_OPTIONS, options)
+}
+
+fn check_options(defs: &[OptDef], options: &[(String, String)]) -> Result<()> {
+    for (name, _) in options {
+        check_namespace(name)?;
+    }
+    for of_toast in [false, true] {
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, value) in options.iter().filter(|(name, _)| name.contains('.') == of_toast) {
+            if seen.contains(&name.as_str()) {
+                let base = name.split_once('.').map_or(name.as_str(), |(_, base)| base);
+                return Err(PgError::new(
+                    SqlState::INVALID_PARAMETER_VALUE,
+                    format!("parameter \"{base}\" specified more than once"),
+                ));
+            }
+            validate_option(defs, name, value)?;
+            seen.push(name);
+        }
+    }
+    Ok(())
+}
+
+/// The namespace of a storage parameter `namespace.name` can only be `toast`.
+fn check_namespace(full_name: &str) -> Result<()> {
+    match full_name.split_once('.') {
+        Some((n, _)) if n != "toast" => Err(errors::unrecognized_parameter_namespace(n)),
+        _ => Ok(()),
+    }
+}
+
+/// `RESET (name = value)` gets through the grammar and is refused here (PG `transformRelOptions`).
+pub(super) fn refuse_reset_values(reset: &[String]) -> Result<()> {
+    if reset.iter().any(|name| name.contains('=')) {
+        return Err(PgError::new(SqlState::SYNTAX_ERROR, "RESET must not include values for parameters"));
+    }
+    Ok(())
+}
+
+/// Look `full_name` (`fillfactor`, `toast.autovacuum_enabled`) up in `defs` and validate `value`. Errors name the
+/// parameter without its namespace.
 fn validate_option(defs: &[OptDef], full_name: &str, value: &str) -> Result<()> {
+    check_namespace(full_name)?;
     let (ns, base) = match full_name.split_once('.') {
         Some((n, b)) => (Some(n), b),
         None => (None, full_name),
     };
-    if let Some(n) = ns {
-        if n != "toast" {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("unrecognized parameter namespace \"{n}\""),
-            ));
-        }
-    }
     let def = defs.iter().find(|d| d.name == base && (ns.is_none() || d.toast));
     match def {
-        Some(d) => check_option_value(full_name, value, &d.ty),
-        None => Err(errors::unrecognized_parameter(full_name)),
+        Some(d) => check_option_value(base, value, &d.ty),
+        None => Err(errors::unrecognized_parameter(base)),
     }
 }
 
@@ -390,8 +428,7 @@ pub(super) fn merge_tablespace_options(existing: &[String], set: &[String], rese
     // No parameter of a tablespace is in a namespace, not even in `toast`.
     let namespace = |o: &String| split_option(o).0.split_once('.').map(|(namespace, _)| namespace.to_string());
     if let Some(namespace) = set.iter().chain(reset).find_map(namespace) {
-        let e = format!("unrecognized parameter namespace \"{namespace}\"");
-        return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, e));
+        return Err(errors::unrecognized_parameter_namespace(&namespace));
     }
     merge_options(TABLESPACE_OPTIONS, existing, set, reset)
 }
@@ -399,18 +436,9 @@ pub(super) fn merge_tablespace_options(existing: &[String], set: &[String], rese
 /// Apply `set` (validated, deduplicated) and `reset` to a stored `name=value` list, PG
 /// `transformRelOptions`: replaced options move to the end, reset names disappear.
 fn merge_options(defs: &[OptDef], existing: &[String], set: &[String], reset: &[String]) -> Result<Vec<String>> {
-    let mut parsed: Vec<(String, String)> = Vec::with_capacity(set.len());
-    for s in set {
-        let (name, value) = split_option(s);
-        validate_option(defs, &name, &value)?;
-        if parsed.iter().any(|(n, _)| *n == name) {
-            return Err(PgError::new(
-                SqlState::INVALID_PARAMETER_VALUE,
-                format!("parameter \"{name}\" specified more than once"),
-            ));
-        }
-        parsed.push((name, value));
-    }
+    refuse_reset_values(reset)?;
+    let parsed: Vec<(String, String)> = set.iter().map(|s| split_option(s)).collect();
+    check_options(defs, &parsed)?;
     let mut out: Vec<String> = Vec::with_capacity(existing.len() + parsed.len());
     for e in existing {
         let (n, _) = split_option(e);
@@ -865,7 +893,7 @@ impl<'a> CatalogTxn<'a> {
                 s.owned_by = None;
                 Ok(())
             })?;
-            self.drop_objects(&[ObjectAddress::relation(seq)], DropBehavior::Restrict)?;
+            self.drop_internally(&[ObjectAddress::relation(seq)], DropBehavior::Restrict)?;
         }
         Ok(())
     }
@@ -1515,6 +1543,7 @@ impl<'a> CatalogTxn<'a> {
             Some((_, _, k)) => k,
             None => return Err(errors::cache_lookup_failed("relation", rel)),
         };
+        refuse_reset_values(reset)?;
         match kind {
             RelKind::View => return self.set_view_options(rel, set, reset),
             RelKind::Index | RelKind::PartitionedIndex => return self.alter_index_options(rel, set, reset),
@@ -1668,8 +1697,7 @@ impl<'a> CatalogTxn<'a> {
         )?;
         let partitioned = rel.kind == RelKind::PartitionedTable;
         rel.access_method = match (method, default) {
-            // `heap` (pg_am OID 2) is recorded explicitly on a partitioned table.
-            (Some("heap"), _) if partitioned => 2,
+            (Some("heap"), _) if partitioned => HEAP_OF_PARTITIONED,
             (Some(name), _) => self.table_access_method(name)?,
             (None, Some(name)) if !partitioned => self.table_access_method(name)?,
             (None, _) => 0,
@@ -1884,7 +1912,7 @@ mod tests {
         assert_eq!(e.message, "unrecognized parameter \"nosuch\"");
         assert!(validate_option(HEAP_OPTIONS, "toast.autovacuum_enabled", "false").is_ok());
         let e = validate_option(HEAP_OPTIONS, "toast.fillfactor", "50").unwrap_err();
-        assert_eq!(e.message, "unrecognized parameter \"toast.fillfactor\"");
+        assert_eq!(e.message, "unrecognized parameter \"fillfactor\"");
         let e = validate_option(HEAP_OPTIONS, "foo.fillfactor", "50").unwrap_err();
         assert_eq!(e.message, "unrecognized parameter namespace \"foo\"");
     }

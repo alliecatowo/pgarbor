@@ -2,7 +2,7 @@
 
 use pgarbor::{Database, Session};
 
-use crate::support::{execute, rows, session};
+use crate::support::{execute, rows, seen, session};
 
 const SETUP: &[&str] = &[
     "CREATE TABLE src (a int CONSTRAINT nn NOT NULL, b int DEFAULT 1, CONSTRAINT chk CHECK (b > 0))",
@@ -204,4 +204,66 @@ fn a_table_rewrite_sees_the_commands_completed_before_it() {
         logged(&mut s, "log"),
         texts(&["CREATE SEQUENCE public.t_k_seq", "ALTER TABLE public.t", "CREATE SEQUENCE public.t_l_seq"])
     );
+}
+
+#[test]
+fn what_a_command_drops_as_a_side_effect_is_not_listed() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE log(n serial, line text)");
+    execute(&mut s, "CREATE TABLE t(i int GENERATED ALWAYS AS IDENTITY, j int, k serial)");
+    execute(
+        &mut s,
+        "CREATE FUNCTION lg() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log(line) \
+         SELECT object_type || ' ' || object_identity FROM pg_event_trigger_dropped_objects(); END $$",
+    );
+    execute(&mut s, "CREATE EVENT TRIGGER ev ON sql_drop EXECUTE FUNCTION lg()");
+    execute(&mut s, "ALTER TABLE t ALTER i DROP IDENTITY");
+    assert_eq!(logged(&mut s, "log"), texts(&[]));
+    execute(&mut s, "ALTER TABLE t DROP j");
+    assert_eq!(logged(&mut s, "log"), texts(&["table column public.t.j"]));
+}
+
+#[test]
+fn a_change_between_the_timestamps_rewrites_unless_the_zone_is_utc() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE log(n serial, line text)");
+    execute(&mut s, "CREATE TABLE t(at timestamptz)");
+    execute(&mut s, "INSERT INTO t VALUES ('2020-07-01 12:00:00+00')");
+    execute(
+        &mut s,
+        "CREATE FUNCTION lg() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log(line) \
+         VALUES (current_setting('timezone')); END $$",
+    );
+    execute(&mut s, "CREATE EVENT TRIGGER ev ON table_rewrite EXECUTE FUNCTION lg()");
+    for (zone, ty, rewrites) in [
+        ("UTC", "timestamp", false),
+        ("0", "timestamptz", false),
+        ("Europe/London", "timestamp", true),
+        ("Europe/London", "timestamptz", true),
+    ] {
+        s.simple_query(&format!("SET timezone TO '{zone}'")).expect("setting");
+        execute(&mut s, &format!("ALTER TABLE t ALTER at TYPE {ty}"));
+        let expected: &[&str] = if rewrites { &[zone] } else { &[] };
+        assert_eq!(logged(&mut s, "log"), texts(expected), "{zone} {ty}");
+    }
+    s.simple_query("SET timezone TO 'UTC'").expect("setting");
+    assert_eq!(seen(&mut s, "SELECT at::text FROM t"), "2020-07-01 12:00:00+00");
+}
+
+#[test]
+fn login_event_triggers_run_for_each_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path().join("t.db"), Default::default()).unwrap();
+    let mut s = session(&db, "main");
+    for sql in [
+        "CREATE TABLE logins (who text)",
+        "CREATE FUNCTION f() RETURNS event_trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO logins VALUES (tg_event || ' ' || tg_tag); END $$",
+        "CREATE EVENT TRIGGER t ON login EXECUTE FUNCTION f()",
+    ] {
+        execute(&mut s, sql);
+    }
+    let mut other = session(&db, "main");
+    assert_eq!(seen(&mut other, "SELECT who FROM logins"), "login LOGIN");
 }

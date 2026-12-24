@@ -223,7 +223,13 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
         }
         TableFactor::NestedJoin { table_with_joins, alias } => {
             let base = b.scope()?.namespace.len();
-            let item = bind_joined(b, table_with_joins, lateral_ok)?;
+            let outer = b.scope()?.alias_floor;
+            if alias.is_some() {
+                b.scope_mut()?.alias_floor = base;
+            }
+            let item = bind_joined(b, table_with_joins, lateral_ok);
+            b.scope_mut()?.alias_floor = outer;
+            let item = item?;
             if let Some(alias) = alias {
                 join::apply_join_alias(b, base, alias)?;
             }
@@ -624,6 +630,10 @@ fn bind_derived(b: &mut Binder, subquery: &Query, lateral: bool, alias: Option<&
     }
     let bq = select::bind_subselect(b, subquery, &[])?;
     let columns = range_columns(&bq.output);
+    let one_column = alias.is_some_and(|a| a.name.quote_style == Some(crate::parser_sqljson::ONE_COLUMN_ALIAS));
+    if one_column && columns.len() != 1 {
+        return Err(diag::subquery_one_column(None));
+    }
     let alias_name = match alias {
         Some(a) => b.ident(&a.name),
         None => "unnamed_subquery".to_string(),
@@ -881,6 +891,11 @@ fn register_table(
         access: AccessNeeded::default(),
     };
     if let Some(a) = alias {
+        // PG names the table function, not the alias, when the list is too long (`parse_relation.c`).
+        let available = entry.columns.iter().filter(|c| !c.dropped).count();
+        if a.columns.len() > available {
+            return Err(diag::table_function_column_aliases(&default_name.to_ascii_uppercase(), available, a.columns.len()));
+        }
         apply_column_aliases(b, &mut entry, a)?;
     }
     let own = entry.columns[..count].to_vec();

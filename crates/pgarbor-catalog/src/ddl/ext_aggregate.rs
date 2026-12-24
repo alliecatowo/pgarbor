@@ -108,8 +108,17 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
             format!("function {} must accept VARIADIC ANY to be used in this aggregate", sig()),
         ));
     }
-    let declared = &cand.arg_types;
-    // enforce_generic_type_consistency(..., allow_poly = true).
+    let mut declared = cand.arg_types.clone();
+    // enforce_generic_type_consistency(..., allow_poly = true): with concrete inputs the parameters
+    // become the types they resolve to, which the inputs must reach without conversion.
+    let concrete = !input.iter().any(|t| is_polymorphic(*t));
+    if concrete && declared.iter().any(|t| is_polymorphic(*t)) {
+        let resolved = pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(env, input, &declared, cand.ret);
+        // A result type that nothing determines is the business of the code below.
+        if let Ok((types, _)) = resolved {
+            declared = types;
+        }
+    }
     let ret = if is_polymorphic(cand.ret) {
         if input.iter().any(|t| is_polymorphic(*t)) {
             // Polymorphic inputs keep a polymorphic result (resolved per call).
@@ -119,7 +128,7 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
                 None => cand.ret,
             }
         } else {
-            pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(env, input, declared, cand.ret)?.1
+            pgarbor_types::resolve::polymorphic::enforce_generic_type_consistency(env, input, &cand.arg_types, cand.ret)?.1
         }
     } else {
         cand.ret
@@ -129,7 +138,7 @@ fn lookup_agg_function(env: &CatalogEnv, name: &QName, input: &[Oid], variadic: 
         if !is_binary_coercible(env, *t, d)? {
             return Err(PgError::new(
                 SqlState::DATATYPE_MISMATCH,
-                format!("function {} requires run-time type coercion", func_signature(env, name, declared)),
+                format!("function {} requires run-time type coercion", func_signature(env, name, &declared)),
             ));
         }
     }
@@ -300,6 +309,10 @@ impl<'a> CatalogTxn<'a> {
                         }
                         variadic = if t == oids::ANY {
                             oids::ANY
+                        } else if t == oids::ANYARRAY {
+                            oids::ANYELEMENT
+                        } else if t == oids::ANYCOMPATIBLEARRAY {
+                            oids::ANYCOMPATIBLE
                         } else {
                             match pgarbor_types::registry::element_type_of(&env, t) {
                                 Some(el) => el,

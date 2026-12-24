@@ -310,6 +310,10 @@ fn create(ex: &mut Executor, requested: Oid, command: &str) -> Result<Oid> {
     }
     let owner = ex.cx.se.env.current_user();
     lo::put(ex.txn(), oid, Meta { owner, size: 0 })?;
+    if lo::get_acl(&*ex.cx.txn, oid)?.is_some() {
+        // Left by an object of this OID that an earlier version removed without its ACL.
+        lo::put_acl(ex.txn(), oid, None)?;
+    }
     if ex.cx.se.env.snapshot().default_acls().any(|d| d.objtype == b'L') {
         run_ddl(ex.cx, |d| d.apply_large_object_default_acl(oid, owner))?;
     }
@@ -796,11 +800,7 @@ fn unlink(ex: &mut Executor, oid: Oid) -> Result<()> {
         run_ddl(ex.cx, |d| d.unlink_large_object(oid))?;
         return Ok(());
     }
-    for key in lo::page_keys(&*ex.cx.txn, oid, 0)? {
-        ex.txn().delete(&key)?;
-    }
-    ex.txn().delete(&lo::meta_key(oid))?;
-    Ok(())
+    lo::delete(ex.txn(), oid)
 }
 
 /// `ALTER LARGE OBJECT` / `COMMENT ON LARGE OBJECT`.

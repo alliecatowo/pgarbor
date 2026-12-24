@@ -33,10 +33,6 @@ files![
     "ispell_sample.dict",
     "ispell_sample.affix",
     "hunspell_sample.affix",
-];
-
-/// Files PostgreSQL ships that use affix formats this module does not read.
-const UNREAD: &[&str] = &[
     "hunspell_sample_long.affix",
     "hunspell_sample_long.dict",
     "hunspell_sample_num.affix",
@@ -52,9 +48,6 @@ pub(super) fn read(base: &str, extension: &str, kind: &str) -> Result<&'static s
         ));
     }
     let name = format!("{base}.{extension}");
-    if UNREAD.contains(&name.as_str()) {
-        return Err(PgError::unimplemented("CAT-EXT-TS", format!("affix file format of \"{name}\"")));
-    }
     FILES.iter().find(|(file, _)| *file == name).map(|(_, text)| *text).ok_or_else(|| {
         PgError::new(
             SqlState::from_code("F0000").unwrap_or(SqlState::INTERNAL_ERROR),

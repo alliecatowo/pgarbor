@@ -84,7 +84,7 @@ fn def_items(b: &mut Binder, defs: &[DefElem]) -> Result<Vec<DefItem>> {
             Some(DefArg::String(s)) => Some(DefVal::Str(s.clone())),
             Some(DefArg::Keyword(k)) => Some(DefVal::Str(k.clone())),
         };
-        out.push(DefItem { name: d.name.clone(), value, pos: d.pos });
+        out.push(DefItem { name: d.name.clone(), value, pos: d.pos, arg_pos: d.arg_pos });
     }
     Ok(out)
 }
@@ -383,6 +383,7 @@ fn ext_obj_ref(b: &mut Binder, o: &ObjectRef) -> Result<Option<ExtObjRef>> {
         ObjectRef::Cast { source, target } => ExtObjRef::Cast { source: tn(b, source)?, target: tn(b, target)? },
         ObjectRef::Conversion(n) => ExtObjRef::Conversion(qname(b, n)?),
         ObjectRef::EventTrigger(n) => ExtObjRef::EventTrigger(b.ident(n)),
+        ObjectRef::Publication(n) => ExtObjRef::Publication(b.ident(n)),
         ObjectRef::Collation(n) => ExtObjRef::Collation(qname(b, n)?),
         ObjectRef::Extension(n) => ExtObjRef::Extension(b.ident(n)),
         ObjectRef::Statistics(n) => ExtObjRef::Statistic(qname(b, n)?),
@@ -732,6 +733,31 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 None => None,
             };
             Ok(ext(ExtDdl::AlterEventTrigger { name: b.ident(name), enabled: *enabled, action }))
+        }
+        ExtStmt::CreatePublication { name, members, options } => match members {
+            PublicationMembers::Listed => Err(PgError::unimplemented(
+                "SQL-PUBLICATION-TABLES",
+                "CREATE PUBLICATION with FOR TABLE or FOR TABLES IN SCHEMA",
+            )),
+            PublicationMembers::None | PublicationMembers::AllTables => Ok(ext(ExtDdl::CreatePublication {
+                name: b.ident(name),
+                all_tables: *members == PublicationMembers::AllTables,
+                defs: def_items(b, options)?,
+            })),
+        },
+        ExtStmt::AlterPublicationOptions { name, options } => {
+            Ok(ext(ExtDdl::AlterPublicationOptions { name: b.ident(name), defs: def_items(b, options)? }))
+        }
+        ExtStmt::AlterPublication { name, action } => {
+            Ok(ext(ExtDdl::AlterPublication { name: b.ident(name), action: alter_ext(b, action)? }))
+        }
+        ExtStmt::AlterPublicationMembers => Err(PgError::unimplemented(
+            "SQL-PUBLICATION-TABLES",
+            "ALTER PUBLICATION with ADD, DROP or SET of tables or schemas",
+        )),
+        ExtStmt::DropPublication { if_exists, names, cascade } => {
+            let names = names.iter().map(|n| b.ident(n)).collect();
+            Ok(ext(ExtDdl::DropPublications { if_exists: *if_exists, names, cascade: *cascade }))
         }
         ExtStmt::DropEventTrigger { if_exists, names, cascade } => {
             let names = names.iter().map(|n| b.ident(n)).collect();

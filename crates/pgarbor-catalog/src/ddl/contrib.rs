@@ -544,7 +544,7 @@ fn family_items(x: &Installing, operators: &[&ClassOperator], functions: &[&Clas
 }
 
 fn def(name: &str, value: DefVal) -> DefItem {
-    DefItem { name: name.to_string(), value: Some(value), pos: None }
+    DefItem { name: name.to_string(), value: Some(value), pos: None, arg_pos: None }
 }
 
 impl<'a> CatalogTxn<'a> {

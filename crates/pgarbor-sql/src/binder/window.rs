@@ -453,9 +453,9 @@ fn resolve_spec(b: &mut Binder, spec: &WindowSpec, name: Option<String>, site: S
         Some(f) => {
             let units = frame_units(&f.units);
             let order_ty = order_by.first().map(|s| s.expr.ty);
-            let start = bind_frame_bound(b, &f.start_bound, units, order_ty, true)?;
+            let start = bind_frame_bound(b, &f.start_bound, units, order_ty)?;
             let end = match &f.end_bound {
-                Some(e) => bind_frame_bound(b, e, units, order_ty, false)?,
+                Some(e) => bind_frame_bound(b, e, units, order_ty)?,
                 None => FrameBound::CurrentRow,
             };
             (units, start, end, false)
@@ -530,17 +530,16 @@ fn bind_frame_bound(
     bound: &WindowFrameBound,
     units: FrameUnits,
     order_ty: Option<TypeId>,
-    is_start: bool,
 ) -> Result<FrameBound> {
     Ok(match bound {
         WindowFrameBound::CurrentRow => FrameBound::CurrentRow,
         WindowFrameBound::Preceding(None) => FrameBound::UnboundedPreceding,
         WindowFrameBound::Following(None) => FrameBound::UnboundedFollowing,
         WindowFrameBound::Preceding(Some(e)) => {
-            FrameBound::Preceding(bind_frame_offset(b, e, units, order_ty, is_start)?)
+            FrameBound::Preceding(bind_frame_offset(b, e, units, order_ty)?)
         }
         WindowFrameBound::Following(Some(e)) => {
-            FrameBound::Following(bind_frame_offset(b, e, units, order_ty, is_start)?)
+            FrameBound::Following(bind_frame_offset(b, e, units, order_ty)?)
         }
     })
 }
@@ -552,7 +551,6 @@ fn bind_frame_offset(
     e: &Expr,
     units: FrameUnits,
     order_ty: Option<TypeId>,
-    is_start: bool,
 ) -> Result<BoundExpr> {
     let (clause, what) = match units {
         FrameUnits::Rows => (ExprClause::WindowFrameRows, "ROWS"),
@@ -565,31 +563,27 @@ fn bind_frame_offset(
     let arg = bind_expr(b, e, ec)?;
     match units {
         FrameUnits::Rows | FrameUnits::Groups => {
-            let arg = coerce_to_specific(b, &BoundArg::new(arg, pos), TypeId::INT8, what)?;
-            check_const_offset(&arg, is_start)?;
-            Ok(arg)
+            variable_free(coerce_to_specific(b, &BoundArg::new(arg, pos), TypeId::INT8, what)?, what)
         }
         FrameUnits::Range => {
             let col = order_ty.ok_or_else(|| PgError::internal("window RANGE offset without ORDER BY"))?;
             let target = select_range_offset_type(b, col, &arg, pos)?;
-            coerce_to_specific(b, &BoundArg::new(arg, pos), target, what)
+            variable_free(coerce_to_specific(b, &BoundArg::new(arg, pos), target, what)?, what)
         }
     }
 }
 
-/// Constant ROWS/GROUPS offsets that PG rejects at run time (`nodeWindowAgg.c`), checked now.
-fn check_const_offset(expr: &BoundExpr, is_start: bool) -> Result<()> {
-    let which = if is_start { "starting" } else { "ending" };
-    match expr.as_const() {
-        Some(Datum::Null) => Err(PgError::new(
-            SqlState::NULL_VALUE_NOT_ALLOWED,
-            format!("frame {which} offset must not be null"),
+/// 42P10 where a frame offset reads a column of its query (PG `checkExprIsVarFree`).
+fn variable_free(offset: BoundExpr, what: &str) -> Result<BoundExpr> {
+    let mut columns = Vec::new();
+    offset.collect_columns(0, &mut columns);
+    match columns.first() {
+        Some(c) => Err(werr(
+            SqlState::INVALID_COLUMN_REFERENCE,
+            format!("argument of {what} must not contain variables"),
+            (c.pos != 0).then_some(c.pos),
         )),
-        Some(Datum::Int8(v)) if *v < 0 => Err(PgError::new(
-            SqlState(*b"22013"),
-            format!("frame {which} offset must not be negative"),
-        )),
-        _ => Ok(()),
+        None => Ok(offset),
     }
 }
 
@@ -791,19 +785,5 @@ mod tests {
             select_offset_type(oids::INT4, oids::INT8, cands, &[true, false, false], "integer", "bigint", None).ok(),
             Some(oids::INT8)
         );
-    }
-
-    #[test]
-    fn const_offset_checks() {
-        let neg = BoundExpr::constant(Datum::Int8(-1), TypeId::INT8);
-        match check_const_offset(&neg, true) {
-            Err(e) => {
-                assert_eq!(e.sqlstate, SqlState(*b"22013"));
-                assert_eq!(e.message, "frame starting offset must not be negative");
-            }
-            Ok(()) => panic!("negative ROWS offset must be rejected"),
-        }
-        let ok = BoundExpr::constant(Datum::Int8(0), TypeId::INT8);
-        assert!(check_const_offset(&ok, false).is_ok());
     }
 }

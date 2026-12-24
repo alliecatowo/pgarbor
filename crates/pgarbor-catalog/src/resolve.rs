@@ -341,7 +341,8 @@ impl CatalogEnv {
                 if let Some(t) = self.stored_type(typname)? {
                     return Ok(Some(t));
                 }
-                for ns in &self.path().effective {
+                // Types, unlike functions and operators, are found in the temporary schema too.
+                for ns in &self.path().effective_for_relations {
                     if let Some(t) = self.type_in_ns(*ns, typname) {
                         return Ok(Some(t));
                     }

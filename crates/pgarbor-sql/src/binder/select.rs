@@ -724,7 +724,7 @@ fn bind_select_in_scope(
         .map(|t| OutputColumn { name: t.name.clone(), ty: t.expr.ty, origin: t.origin })
         .collect();
     let sc = b.scope_mut()?;
-    let joins = sc.namespace.iter().filter(|item| item.rt_index.is_none() && item.view.is_none());
+    let joins = sc.namespace.iter().filter(|item| item.rel_visible && item.rt_index.is_none() && item.view.is_none());
     let join_aliases = joins.filter_map(|item| item.alias.clone()).collect();
     let range_table = std::mem::take(&mut sc.range_table);
     let select = BoundSelect {

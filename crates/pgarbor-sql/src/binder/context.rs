@@ -148,6 +148,11 @@ impl ExprCtx {
     pub const fn values() -> ExprCtx {
         ExprCtx { srf_ok: false, ..ExprCtx::base(ExprClause::Values) }
     }
+    /// The only row of a single-row INSERT ... VALUES: PG `EXPR_KIND_VALUES_SINGLE` plans it as a
+    /// target list, so set-returning functions are allowed (the multi-row form stays `values()`).
+    pub const fn values_single() -> ExprCtx {
+        ExprCtx { srf_ok: true, ..ExprCtx::base(ExprClause::Values) }
+    }
     /// Column `DEFAULT` expression (no columns, no sublinks, no aggregates).
     pub const fn column_default() -> ExprCtx {
         ExprCtx { columns_ok: false, sublinks_ok: false, ..ExprCtx::base(ExprClause::ColumnDefault) }

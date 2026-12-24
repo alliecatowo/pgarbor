@@ -61,7 +61,7 @@ use pgarbor_types::{tuple, Datum, TypeId};
 
 use crate::eval;
 use crate::runtime::Executor;
-use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::tabledesc::{IdxKeyDesc, IndexDesc, TableDesc};
 
 /// A computed index entry for one row.
 // CONTRACT
@@ -105,6 +105,48 @@ fn entry_value_of(env: &dyn TypeEnv, idx: &IndexDesc, rowid: u64, keys: &[Datum]
     stored.extend(includes);
     value.extend(tuple::encode_row(&stored)?);
     Ok(value)
+}
+
+/// The value of the entry of row `rowid` in an index whose key bytes say nothing about the value (GiST, SP-GiST): the
+/// keys the method can return (`IndexDesc::returned`; NULL for the others), then the INCLUDE columns. Like PostgreSQL,
+/// an index-only scan does not work on what does not fit an index tuple: such an entry has the row id alone.
+pub(crate) fn method_entry_value(idx: &IndexDesc, rowid: u64, keys: &[Datum], row: &[Datum]) -> Result<Vec<u8>> {
+    let mut value = entry_value(rowid).to_vec();
+    if idx.include.is_empty() && !idx.returned.contains(&true) {
+        return Ok(value);
+    }
+    let kept = |(i, k): (usize, &IdxKeyDesc)| k.column.is_some() && idx.returned.get(i) == Some(&true);
+    let mut held: Vec<Datum> = idx
+        .keys
+        .iter()
+        .enumerate()
+        .zip(keys)
+        .map(|(k, v)| if kept(k) { v.clone() } else { Datum::Null })
+        .collect();
+    held.extend(include_values(idx, row)?);
+    let bytes = tuple::encode_row(&held)?;
+    if bytes.len() <= MAX_INDEX_TUPLE_SIZE {
+        value.extend(bytes);
+    }
+    Ok(value)
+}
+
+/// The columns of a table row of `width` values that an entry made by [`method_entry_value`] holds, with NULL for the
+/// others. `None` when the entry has the row id alone.
+pub(crate) fn method_entry_row(idx: &IndexDesc, value: &[u8], width: usize) -> Result<Option<Vec<Datum>>> {
+    let Some(bytes) = value.get(8..).filter(|b| !b.is_empty()) else { return Ok(None) };
+    let values = tuple::decode_row(bytes)?;
+    if values.len() != idx.keys.len() + idx.include.len() {
+        return Err(PgError::corruption(format!("an entry of index \"{}\" does not have its stored columns", idx.name)));
+    }
+    let mut row = vec![Datum::Null; width];
+    let returned = idx.returned.iter().copied().chain(std::iter::repeat(true));
+    for ((k, v), _) in idx.keys.iter().chain(&idx.include).zip(values).zip(returned).filter(|(_, returned)| *returned) {
+        let Some(attnum) = k.column else { continue };
+        let slot = usize::try_from(attnum - 1).ok().and_then(|i| row.get_mut(i));
+        *slot.ok_or_else(|| PgError::internal(format!("index column {attnum} is outside a table row of {width} values")))? = v;
+    }
+    Ok(Some(row))
 }
 
 /// The columns of a table row of `width` values that the entry `(key, value)` of `idx` holds, with NULL for
@@ -760,6 +802,7 @@ mod tests {
             without_overlaps: false,
             checks: Vec::new(),
             rules: vec![pgarbor_catalog::index_am::KeyRule::Ordered],
+            returned: Vec::new(),
             support: vec![None],
             options: Vec::new(),
         }

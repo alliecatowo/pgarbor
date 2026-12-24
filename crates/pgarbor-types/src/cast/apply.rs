@@ -55,11 +55,17 @@ pub fn cast_datum(value: Datum, from: TypeId, to: TypeId, context: CastContext, 
 }
 
 /// Binary-coercible (relabel) casts keep the bits but may change the Datum variant: `int4 -> oid`,
-/// `oid -> int4` and the `reg*` family (pg_cast castmethod 'b'). Every other relabel keeps its variant.
+/// `oid -> int4`, the `reg*` family (pg_cast castmethod 'b'), and the float and integer pairs of
+/// the same width, which a `CREATE CAST ... WITHOUT FUNCTION` can join (PG reads the same Datum
+/// bits as either type). Every other relabel keeps its variant.
 fn relabel_variant(target: Oid, value: Datum) -> Datum {
     match value {
         Datum::Int4(v) if OID_DATUM_TYPES.contains(&target) => Datum::Oid(v as u32),
+        Datum::Int4(v) if target == oids::FLOAT4 => Datum::Float4(f32::from_bits(v as u32)),
         Datum::Oid(v) if target == oids::INT4 => Datum::Int4(v as i32),
+        Datum::Float4(v) if target == oids::INT4 => Datum::Int4(v.to_bits() as i32),
+        Datum::Int8(v) if target == oids::FLOAT8 => Datum::Float8(f64::from_bits(v as u64)),
+        Datum::Float8(v) if target == oids::INT8 => Datum::Int8(v.to_bits() as i64),
         other => other,
     }
 }
@@ -410,5 +416,16 @@ mod tests {
             let oids_array = Datum::array(Array::from_vec(oids::OID, vec![Datum::Oid(2)]));
             assert_eq!(cast(ints, oids::INT4_ARRAY, oids::OID_ARRAY), oids_array);
         });
+    }
+
+    /// `bits::integer::xfloat4::float4` (PostgreSQL float4test): a WITHOUT FUNCTION cast keeps the
+    /// bits, so the int4 pattern of a subnormal is the float4 with that bit pattern.
+    #[test]
+    fn same_width_float_and_int_relabel_reads_the_bits() {
+        assert_eq!(relabel_variant(oids::FLOAT4, Datum::Int4(0x0000_0001)), Datum::Float4(f32::from_bits(1)));
+        assert_eq!(relabel_variant(oids::FLOAT4, Datum::Int4(0x3f80_0000)), Datum::Float4(1.0));
+        assert_eq!(relabel_variant(oids::INT4, Datum::Float4(1.0)), Datum::Int4(0x3f80_0000));
+        assert_eq!(relabel_variant(oids::FLOAT8, Datum::Int8(0x3ff0_0000_0000_0000)), Datum::Float8(1.0));
+        assert_eq!(relabel_variant(oids::INT8, Datum::Float8(1.0)), Datum::Int8(0x3ff0_0000_0000_0000));
     }
 }

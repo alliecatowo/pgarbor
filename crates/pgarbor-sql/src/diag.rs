@@ -180,8 +180,16 @@ pub fn agg_not_allowed(clause: ExprClause, pos: Option<u32>) -> PgError {
 
 /// 42P20 `window functions are not allowed in WHERE`.
 pub fn window_not_allowed(clause: ExprClause, pos: Option<u32>) -> PgError {
+    let place = match clause {
+        ExprClause::PartitionBy
+        | ExprClause::WindowOrderBy
+        | ExprClause::WindowFrameRows
+        | ExprClause::WindowFrameRange
+        | ExprClause::WindowFrameGroups => "window definitions",
+        other => other.name(),
+    };
     at(
-        PgError::new(SqlState::WINDOWING_ERROR, format!("window functions are not allowed in {}", clause.name())),
+        PgError::new(SqlState::WINDOWING_ERROR, format!("window functions are not allowed in {place}")),
         pos,
     )
 }
@@ -434,6 +442,14 @@ pub fn too_many_column_aliases(table: &str, available: usize, specified: usize, 
             format!("table \"{table}\" has {available} columns available but {specified} columns specified"),
         ),
         pos,
+    )
+}
+
+/// 42P10 `JSON_TABLE function has 1 columns available but 2 columns specified` (`XMLTABLE` alike).
+pub fn table_function_column_aliases(function: &str, available: usize, specified: usize) -> PgError {
+    PgError::new(
+        SqlState::INVALID_COLUMN_REFERENCE,
+        format!("{function} function has {available} columns available but {specified} columns specified"),
     )
 }
 

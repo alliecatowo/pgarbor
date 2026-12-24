@@ -248,7 +248,8 @@ impl VirtualRelation for PgDatabase {
                 .set("datlocprovider", d::char_(db.locale_provider))
                 .set("datistemplate", d::bool_(db.is_template))
                 .set("datallowconn", d::bool_(db.allow_conn))
-                .set("dathasloginevt", d::bool_(false))
+                // PGArbor: known for the connected database only, the one whose catalog this is.
+                .set("dathasloginevt", d::bool_(db.oid == ctx.env.database() && snap.event_triggers().any(|t| t.event == "login")))
                 .set("datconnlimit", d::int4(db.conn_limit))
                 .set("datfrozenxid", d::oid(frozen_xid))
                 .set("datminmxid", d::oid(min_mxid))

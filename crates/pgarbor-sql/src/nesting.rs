@@ -15,7 +15,7 @@ use sqlparser::ast::{BinaryOperator, Expr, ObjectNamePart, Query, Select, SetExp
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
-use sqlparser::tokenizer::{Token, TokenWithSpan};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Word};
 
 /// Levels of recursion `sqlparser` may use. PG's grammar stops at 10000 open symbols
 /// (`YYMAXDEPTH`), and a deparsed definition has a pair of parentheses per operator.
@@ -34,8 +34,177 @@ const SHORT_CHAIN: usize = 64;
 
 /// A parser over `tokens`. 54001 when they could nest too deeply for it.
 pub(crate) fn parser<'a>(dialect: &'a PostgreSqlDialect, tokens: Vec<TokenWithSpan>) -> Result<Parser<'a>> {
+    let tokens = spell_table_queries(tokens);
     check_tokens(&tokens)?;
     Ok(Parser::new(dialect).with_recursion_limit(scaled(MAX_RECURSION)).with_tokens_with_locations(tokens))
+}
+
+/// Spells `TABLE name` as `SELECT * FROM name` where it is a query inside parentheses or the operand of
+/// `UNION`, `INTERSECT` or `EXCEPT`. sqlparser 0.63 reads `TABLE name` by taking three tokens without
+/// looking at what follows, so `(TABLE t) AS s` fails. PostgreSQL's grammar makes `TABLE name` a plain
+/// select, so with `ORDER BY`, `LIMIT`, set operators or a closing parenthesis after the name it is the
+/// same query. Anything else after the name is a syntax error there.
+fn spell_table_queries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let mut i = 0;
+    while i < tokens.len() {
+        if !is_keyword(&tokens[i].token, Keyword::TABLE) || !table_query_position(&tokens, i) {
+            i += 1;
+            continue;
+        }
+        let Some(name) = next_significant(&tokens, i + 1) else {
+            i += 1;
+            continue;
+        };
+        let mut end = name;
+        if matches!(tokens[name].token, Token::Word(_)) {
+            if let Some(dot) = next_significant(&tokens, name + 1) {
+                if matches!(tokens[dot].token, Token::Period) {
+                    match next_significant(&tokens, dot + 1) {
+                        Some(part) if matches!(tokens[part].token, Token::Word(_)) => end = part,
+                        _ => {
+                            i += 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else {
+            i += 1;
+            continue;
+        }
+        let ends_query = match next_significant(&tokens, end + 1) {
+            None => true,
+            Some(after) => match &tokens[after].token {
+                Token::EOF | Token::RParen | Token::SemiColon => true,
+                Token::Word(w) => {
+                    w.quote_style.is_none()
+                        && matches!(
+                            w.keyword,
+                            Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT | Keyword::ORDER | Keyword::LIMIT | Keyword::OFFSET | Keyword::FETCH | Keyword::FOR
+                        )
+                }
+                _ => false,
+            },
+        };
+        if !ends_query {
+            // PostgreSQL's grammar stops at whatever else follows the name, and sqlparser would skip over it.
+            // A token no query takes, at that place, makes it fail there.
+            if let Some(after) = next_significant(&tokens, end + 1) {
+                let span = tokens[after].span;
+                tokens.insert(after, TokenWithSpan { token: Token::RBracket, span });
+            }
+            i += 1;
+            continue;
+        }
+        let span = tokens[i].span;
+        let word = |value: &str, keyword: Keyword| {
+            Token::Word(Word { value: value.to_string(), quote_style: None, keyword })
+        };
+        tokens[i] = TokenWithSpan { token: word("SELECT", Keyword::SELECT), span };
+        tokens.splice(i + 1..i + 1, [
+            TokenWithSpan { token: Token::Mul, span },
+            TokenWithSpan { token: word("FROM", Keyword::FROM), span },
+        ]);
+        i += 3;
+    }
+    tokens
+}
+
+/// `name 'string'` (also `schema.name 'string'`, `"name" 'string'`, `E'string'`, `$$string$$`) is a typed
+/// literal in PostgreSQL's grammar (`func_name Sconst`): the string cast to the type. sqlparser 0.63 takes
+/// `type 'string'` only for its built-in type names, so `xid8 '7616'` is a syntax error there. Returns the
+/// tokens with each such pair spelled `CAST('string' AS name)`, or `None` when there is no such pair. The
+/// caller uses it only when the statement did not parse as written.
+pub(crate) fn spell_typed_literals(tokens: &[TokenWithSpan]) -> Option<Vec<TokenWithSpan>> {
+    let mut out = Vec::with_capacity(tokens.len() + 8);
+    let mut changed = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let after_period = previous_significant(tokens, i).is_some_and(|p| matches!(tokens[p].token, Token::Period));
+        if let Some(end) = typed_literal_name_end(tokens, i).filter(|_| !after_period) {
+            if let Some(s) = next_significant(tokens, end + 1).filter(|&s| is_string_constant(&tokens[s].token)) {
+                let span = tokens[i].span;
+                let word = |value: &str, keyword: Keyword| {
+                    Token::Word(Word { value: value.to_string(), quote_style: None, keyword })
+                };
+                out.push(TokenWithSpan { token: word("CAST", Keyword::CAST), span });
+                out.push(TokenWithSpan { token: Token::LParen, span });
+                out.push(tokens[s].clone());
+                out.push(TokenWithSpan { token: word("AS", Keyword::AS), span });
+                out.extend(tokens[i..=end].iter().cloned());
+                out.push(TokenWithSpan { token: Token::RParen, span });
+                changed = true;
+                i = s + 1;
+                continue;
+            }
+        }
+        out.push(tokens[i].clone());
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+/// Where the type name that starts at `at` ends (the last part of `a.b.c`), when a name can start there.
+fn typed_literal_name_end(tokens: &[TokenWithSpan], at: usize) -> Option<usize> {
+    let is_name = |t: &Token| match t {
+        Token::Word(w) => w.quote_style.is_some() || w.keyword == Keyword::NoKeyword,
+        _ => false,
+    };
+    if !is_name(&tokens[at].token) {
+        return None;
+    }
+    let mut end = at;
+    while let Some(dot) = next_significant(tokens, end + 1).filter(|&d| matches!(tokens[d].token, Token::Period)) {
+        let part = next_significant(tokens, dot + 1)?;
+        if !is_name(&tokens[part].token) {
+            return None;
+        }
+        end = part;
+    }
+    Some(end)
+}
+
+fn is_string_constant(token: &Token) -> bool {
+    matches!(token, Token::SingleQuotedString(_) | Token::EscapedStringLiteral(_) | Token::DollarQuotedString(_))
+}
+
+/// Whether the `TABLE` at `at` starts a query: it follows `(`, `UNION`, `INTERSECT` or `EXCEPT`, or the
+/// `ALL` or `DISTINCT` of one of those set operators. A `(` must not follow a function name.
+fn table_query_position(tokens: &[TokenWithSpan], at: usize) -> bool {
+    let Some(prev) = previous_significant(tokens, at) else {
+        return false;
+    };
+    match &tokens[prev].token {
+        Token::LParen => match previous_significant(tokens, prev) {
+            None => true,
+            Some(before) => match &tokens[before].token {
+                Token::Comma | Token::LParen => true,
+                Token::Word(w) => w.quote_style.is_none() && w.keyword != Keyword::NoKeyword && w.keyword != Keyword::ROW,
+                _ => false,
+            },
+        },
+        Token::Word(w) if w.quote_style.is_none() => match w.keyword {
+            Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT => true,
+            Keyword::ALL | Keyword::DISTINCT => previous_significant(tokens, prev).is_some_and(|op| {
+                matches!(&tokens[op].token, Token::Word(o) if o.quote_style.is_none()
+                    && matches!(o.keyword, Keyword::UNION | Keyword::INTERSECT | Keyword::EXCEPT))
+            }),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn is_keyword(token: &Token, keyword: Keyword) -> bool {
+    matches!(token, Token::Word(w) if w.quote_style.is_none() && w.keyword == keyword)
+}
+
+fn next_significant(tokens: &[TokenWithSpan], from: usize) -> Option<usize> {
+    (from..tokens.len()).find(|&k| !matches!(tokens[k].token, Token::Whitespace(_)))
+}
+
+fn previous_significant(tokens: &[TokenWithSpan], before: usize) -> Option<usize> {
+    (0..before).rev().find(|&k| !matches!(tokens[k].token, Token::Whitespace(_)))
 }
 
 /// 54001 when `tokens` cannot become a tree of an allowed depth.
@@ -308,6 +477,32 @@ mod tests {
     fn allowed(sql: &str) -> bool {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokens");
         deep(|| check_tokens(&tokens).is_ok())
+    }
+
+    fn parses(sql: &str) -> bool {
+        let tokens = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize_with_location().expect("tokens");
+        let dialect = PostgreSqlDialect {};
+        match parser(&dialect, tokens) {
+            Ok(mut p) => p.parse_statement().is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    #[test]
+    fn table_in_parentheses_and_set_operands_is_a_select() {
+        assert!(parses("SELECT * FROM (TABLE int2_tbl) AS s (a, b)"));
+        assert!(parses("SELECT * FROM ((TABLE t ORDER BY 1 LIMIT 2)) AS s"));
+        assert!(parses("SELECT 1 UNION ALL TABLE t ORDER BY 1"));
+        assert!(parses("SELECT * FROM (TABLE s.t UNION TABLE u) x"));
+        // PostgreSQL rejects a WHERE after TABLE name: the spelling is not applied.
+        assert!(!parses("SELECT * FROM (TABLE t WHERE a) x"));
+    }
+
+    #[test]
+    fn typed_literal_of_a_name_sqlparser_does_not_know_is_a_cast() {
+        assert!(crate::parser::parse("SELECT xid8 '7616'").is_ok());
+        assert!(crate::parser::parse("SELECT 1 IS NOT DISTINCT FROM xid8 '7616'").is_ok());
+        assert!(crate::parser::parse("SELECT pg_lsn E'0/10', s.t $$x$$").is_ok());
     }
 
     #[test]

@@ -175,12 +175,17 @@ pub fn allowed_in_failed_block(stmt: &BoundStatement) -> bool {
 impl Session {
     /// `Idle` -> `Started` (module docs).
     pub(crate) fn ensure_txn(&mut self) -> Result<()> {
+        self.ensure_txn_with(|defaults| defaults)
+    }
+
+    /// [`Self::ensure_txn`] with what `options` makes of the session's defaults.
+    fn ensure_txn_with(&mut self, options: impl FnOnce(TxnOptions) -> TxnOptions) -> Result<()> {
         if self.block != BlockState::Idle {
             return Ok(());
         }
         // Session defaults (GUC-derived) for an implicit transaction (xact.c StartTransactionCommand).
         let defaults = guc_derive::txn_defaults(&self.guc)?;
-        let opts = TxnOptions { kind: TxnKind::Implicit, ..defaults };
+        let opts = TxnOptions { kind: TxnKind::Implicit, ..options(defaults) };
         let txn = self.db.engine().begin(&self.handle, &opts)?;
         // If this fails the new transaction is dropped (its locks are released by `Drop`).
         self.guc.at_txn_start()?;
@@ -260,19 +265,49 @@ impl Session {
         Ok(())
     }
 
+    /// Fire the `login` event triggers in a transaction of their own, before the client's first
+    /// statement. An error ends the connection.
+    pub(crate) fn run_login_triggers(&mut self) -> Result<()> {
+        let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
+        if !snapshot.event_triggers().any(|t| t.event == "login") {
+            return Ok(());
+        }
+        self.ensure_txn_with(|defaults| defaults)?;
+        let ran = self.run_login_action();
+        match ran {
+            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+            Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+        }
+    }
+
+    fn run_login_action(&mut self) -> Result<()> {
+        self.current_txn_mut()?.begin_statement()?;
+        let env = self.refresh_env()?;
+        let ((), side) = self.with_exec("LOGIN", &env, Vec::new(), Vec::new(), pgarbor_exec::fire_login)?;
+        self.pending_notices.extend(side.notices);
+        Ok(())
+    }
+
     /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
     /// for this backend: at session end, and at session start for one a dead process left behind.
     pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
-        let (_, snapshot) = crate::bootstrap::read_catalog(&self.db, &self.branch_name())?;
+        let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
             return Ok(());
         }
-        self.ensure_txn()?;
-        match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
-            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
-            Err(e) => {
-                self.end_core_transaction(false, &[])?;
-                Err(e)
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            // What the session chose for its own transactions must not keep its objects alive.
+            self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
+            let removed = match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
+                Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+                Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+            };
+            match removed {
+                // Another session changed the catalog in the meantime.
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
+                other => return other,
             }
         }
     }

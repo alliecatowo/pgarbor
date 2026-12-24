@@ -139,11 +139,17 @@ pub struct QueryScope {
     pub kind: ScopeKind,
     pub range_table: Vec<RangeEntry>,
     pub namespace: Vec<NsItem>,
+    /// Where in `namespace` the items of the innermost aliased join that is being bound begin.
+    pub alias_floor: usize,
     pub grouping: GroupingInfo,
     /// Argument expressions of `GROUPING(..)` calls seen so far (see `expr_agg`, `group`).
     pub pending_grouping: Vec<BoundExpr>,
     /// Source position of each `pending_grouping` entry (first occurrence), for the 42803 error.
     pub pending_grouping_pos: Vec<Option<u32>>,
+    /// Positions of the first aggregate and the first window function of this level in the select-list item
+    /// being bound, and in each target entry bound before.
+    pub item_calls: [Option<u32>; 2],
+    pub target_calls: Vec<[Option<u32>; 2]>,
     /// Named windows from the `WINDOW` clause (merged definitions), by index.
     pub windows: Vec<WindowDef>,
     pub has_aggs: bool,
@@ -178,9 +184,12 @@ impl QueryScope {
             kind,
             range_table: Vec::new(),
             namespace: Vec::new(),
+            alias_floor: 0,
             grouping: GroupingInfo::default(),
             pending_grouping: Vec::new(),
             pending_grouping_pos: Vec::new(),
+            item_calls: [None; 2],
+            target_calls: Vec::new(),
             windows: Vec::new(),
             has_aggs: false,
             has_windows: false,
@@ -247,10 +256,12 @@ pub fn add_namespace_for_range(b: &mut Binder, rt_index: u32, rel_visible: bool,
     if rel_visible {
         if let Some(alias) = item.alias.as_deref() {
             // PG checkNameSpaceConflicts: two visible relation items with the same name in one FROM list.
-            let clash = b
-                .scope()?
+            // Names outside an aliased join are hidden by its alias, so they do not clash with names inside it.
+            let scope = b.scope()?;
+            let clash = scope
                 .namespace
                 .iter()
+                .skip(scope.alias_floor)
                 .any(|ns| ns.rel_visible && (ns.cols_visible || ns.using_alias) && ns.alias.as_deref() == Some(alias));
             if clash {
                 return Err(diag::duplicate_alias(alias, None));
@@ -857,17 +868,18 @@ pub(super) fn whole_row_qualified(b: &mut Binder, schema: Option<&str>, name: &s
     let (refs, alias, expr, origin) = {
         let scope = scope_at(b, level)?;
         let item = scope.namespace.get(ii).ok_or_else(|| PgError::internal("binder: namespace index out of range"))?;
-        let rt = match item.rt_index {
-            Some(rt) => rt,
-            None => {
-                return Err(at(
-                    PgError::new(
-                        SqlState::FEATURE_NOT_SUPPORTED,
-                        format!("whole-row reference to join \"{name}\" is not supported by PGArbor yet"),
-                    ),
-                    pos,
-                ));
-            }
+        let Some(rt) = item.rt_index else {
+            // The whole row of a join alias is a row of the columns it shows (PG `expandRecordVariable`).
+            let shown: Vec<_> = item.columns.iter().filter(|c| !c.dropped && !c.hidden_from_star).collect();
+            let columns = shown.iter().map(|c| (c.name.clone(), c.expr.ty));
+            let ty = pgarbor_types::TypeEnv::record_shapes(b.env).named_record_type(columns)?;
+            let args = shown.iter().map(|c| c.expr.clone()).collect();
+            let names = shown.iter().map(|c| c.name.clone()).collect();
+            let row = crate::ir::RowExpr { args, names, explicit_cast: false };
+            let expr = BoundExpr::new(ExprKind::Row(Box::new(row)), ty);
+            let refs = whole_row_refs(item)?;
+            let found = Found { level, expr, refs, display: (name.to_string(), name.to_string()) };
+            return finalize(b, found, pos).map(Some);
         };
         let entry = entry_at(scope, rt).ok_or_else(|| PgError::internal("binder: range table index out of range"))?;
         let ty = match item.view {

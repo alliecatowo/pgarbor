@@ -377,7 +377,9 @@ impl<'a> CatalogTxn<'a> {
                 }
             };
             if slot.is_some() {
-                return Err(PgError::new(SqlState::SYNTAX_ERROR, "conflicting or redundant options"));
+                let mut e = PgError::new(SqlState::SYNTAX_ERROR, "conflicting or redundant options");
+                e.position = d.pos;
+                return Err(e);
             }
             *slot = Some(d);
         }
@@ -609,6 +611,40 @@ impl<'a> CatalogTxn<'a> {
                 }
             }
         }
+    }
+
+    /// A table or materialized view whose `pg_class` row a superuser's `UPDATE` changes; `None` when it is gone.
+    fn updated_class(&mut self, oid: Oid) -> Result<Option<Relation>> {
+        let snap = self.snapshot()?;
+        if let Some(rel) = snap.relation(oid).filter(|r| matches!(r.kind, RelKind::Table | RelKind::MatView)) {
+            return Ok(Some(rel.clone()));
+        }
+        match snap.class_identity(oid) {
+            None => Ok(None),
+            Some(_) => Err(PgError::unimplemented("CAT-35", "updating the pg_class row of a system catalog, or of anything but a table")),
+        }
+    }
+
+    /// A superuser's `UPDATE pg_class SET reloptions`, which checks nothing. `false` when the relation is gone.
+    pub fn replace_relation_options(&mut self, oid: Oid, options: Vec<String>) -> Result<bool> {
+        let Some(rel) = self.updated_class(oid)? else { return Ok(false) };
+        // Those of the TOAST table are in its own row.
+        let of_toast = rel.options.into_iter().filter(|o| o.starts_with("toast."));
+        let all: Vec<String> = options.into_iter().chain(of_toast).collect();
+        self.update_relation(oid, |r| {
+            r.options = all;
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// A superuser's `UPDATE pg_class` of the size of a table. `false` when it is gone.
+    pub fn replace_relation_size(&mut self, oid: Oid, set: impl FnOnce(&mut RelationStats)) -> Result<bool> {
+        if self.updated_class(oid)?.is_none() {
+            return Ok(false);
+        }
+        self.update_stats(oid, set)?;
+        Ok(true)
     }
 
     /// A superuser's `UPDATE pg_collation SET collversion`. `false` when the collation is gone.

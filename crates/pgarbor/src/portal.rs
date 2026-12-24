@@ -1117,6 +1117,7 @@ impl Session {
                 }
                 self.cursor_positions = Some(Vec::new());
                 self.cursor_backward = false;
+                self.cursor_lazy = !*hold;
                 let run = self.run_statement(query, params);
                 let positions = self.cursor_positions.take().unwrap_or_default();
                 let unfetched = self.cursor_unfetched.take();

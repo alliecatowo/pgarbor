@@ -103,6 +103,50 @@ pub fn check_alter_view_check_option(b: &mut Binder, view: pgarbor_common::Oid, 
     }
 }
 
+/// The values of a CYCLE mark print as `'Y'::text`, which the grammar does not take there (nor does PostgreSQL's,
+/// which keeps the tree). The stored text spells them `text 'Y'`, which prints back the same.
+fn cycle_values_as_constants(sql: String) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut rest = sql.as_str();
+    while let Some(at) = find_unquoted(rest, " CYCLE ") {
+        let (before, clause) = (&rest[..at], &rest[at + " CYCLE ".len()..]);
+        out.push_str(before);
+        out.push_str(" CYCLE ");
+        rest = clause;
+        let Some((names, values)) = clause.split_once(" TO '") else { continue };
+        let Some((to, values)) = constant_first(values, " DEFAULT '") else { continue };
+        let Some((default, after)) = constant_first(values, " USING ") else { continue };
+        out.push_str(&format!("{names} TO {to} DEFAULT {default} USING "));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Where `needle` first stands outside string constants and quoted identifiers.
+fn find_unquoted(sql: &str, needle: &str) -> Option<usize> {
+    let mut quote = None;
+    sql.char_indices().find_map(|(i, c)| match quote {
+        Some(q) => {
+            // A doubled quote closes and opens again.
+            quote = (c != q).then_some(q);
+            None
+        }
+        None if c == '\'' || c == '"' => {
+            quote = Some(c);
+            None
+        }
+        None => sql[i..].starts_with(needle).then_some(i),
+    })
+}
+
+/// `..'::type` followed by `next`, the opening quote gone: `type '..'` and what follows `next`.
+fn constant_first<'a>(text: &'a str, next: &str) -> Option<(String, &'a str)> {
+    let (constant, after) = text.split_once(next)?;
+    let (literal, ty) = constant.rsplit_once("'::")?;
+    Some((format!("{ty} '{literal}'"), after))
+}
+
 fn has_param(q: &mut BoundQuery) -> Result<bool> {
     let mut found = false;
     super::rule_walk::walk_query(q, 0, &mut |e, _| {
@@ -211,7 +255,8 @@ pub fn bind_create_view(b: &mut Binder, stmt: &Statement) -> Result<BoundStateme
     }
 
     let names: Vec<String> = bq.output.iter().map(|c| c.name.clone()).collect();
-    let sql = nesting::readable(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default())?, parse)?;
+    let sql = cycle_values_as_constants(deparse_viewdef(b.env, &bq, &names, DeparseOptions::default(), &b.ctx.io_config)?);
+    let sql = nesting::readable(sql, parse)?;
 
     let mut deps = view_dependencies(b.env, &bq, &b.views)?;
     for dep in b.deps.split_off(dep_mark) {

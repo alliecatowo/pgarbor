@@ -133,7 +133,11 @@ pub fn is_hex_integer(src: &SourceMap, v: &ValueWithSpan) -> bool {
 /// `invalid hexadecimal digit`? (see `addunicode`, `check_escape_warning`), all 22P05 /
 /// 22025 / 42601 as in the grammar; position = start of the string token.
 pub fn decode_escape_string(body: &str, encoding: i32, pos: Option<u32>) -> Result<String> {
-    decode_e_body(body, encoding).map_err(|e| diag::with_position(e, pos))
+    decode_e_body(body, encoding).map_err(|(e, at)| {
+        // `pos` is that of the `E`; scan.l points at the offending escape, past `E'`.
+        let before = body.get(..at).map_or(0, |head| head.chars().count());
+        diag::with_position(e, pos.map(|pos| pos + 2 + u32::try_from(before).unwrap_or(0)))
+    })
 }
 
 /// The `unknown`-typed constant for a string value (shared constructor, fully implemented).
@@ -222,7 +226,7 @@ fn string_value(b: &Binder, v: &ValueWithSpan) -> Result<String> {
                 let mut bytes = Vec::new();
                 parts
                     .into_iter()
-                    .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes))
+                    .try_for_each(|body| decode_escape_bytes(body, encoding, &mut bytes).map_err(|(e, _)| e))
                     .and_then(|()| escaped_text(&bytes, encoding))
                     // PostgreSQL gives no position for bytes that are not text in the encoding.
                     .map_err(|e| {
@@ -412,6 +416,12 @@ fn invalid_unicode_escape() -> PgError {
         .with_hint("Unicode escapes must be \\uXXXX or \\UXXXXXXXX.")
 }
 
+/// The character at byte `i` of `text`.
+fn char_at(text: &str, i: usize) -> &str {
+    let rest = text.get(i..).unwrap_or_default();
+    &rest[..rest.chars().next().map_or(0, char::len_utf8)]
+}
+
 fn surrogate_error_near(near: &str) -> PgError {
     PgError::syntax(format!("invalid Unicode surrogate pair at or near \"{near}\""), None)
 }
@@ -447,29 +457,29 @@ fn push_character(ch: char, encoding: i32, out: &mut Vec<u8>) {
     out.extend_from_slice(&server_bytes(encoding, ch.encode_utf8(&mut [0; 4])));
 }
 
-fn decode_e_body(body: &str, encoding: i32) -> Result<String> {
+fn decode_e_body(body: &str, encoding: i32) -> std::result::Result<String, (PgError, usize)> {
     // Bytes of the database encoding: `\x` and octal escapes may only form valid text together.
     let mut out: Vec<u8> = Vec::with_capacity(body.len());
     decode_escape_bytes(body, encoding, &mut out)?;
-    escaped_text(&out, encoding)
+    escaped_text(&out, encoding).map_err(|e| (e, 0))
 }
 
 /// The bytes of one quoted fragment of an escape string, appended to `out`. A continued literal is
 /// checked as text only once all its fragments are decoded ([`escaped_text`]).
-pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) -> std::result::Result<(), (PgError, usize)> {
     let bytes = body.as_bytes();
     let mut pending: Option<u32> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let c = bytes[i];
         if c == b'\\' {
-            let near = &body[i..];
+            let near = char_at(body, i);
             let next = match bytes.get(i + 1) {
                 Some(n) => *n,
-                None => return Err(PgError::syntax("unterminated quoted string", None)),
+                None => return Err((PgError::syntax("unterminated quoted string", None), i)),
             };
             if next != b'u' && next != b'U' && pending.is_some() {
-                return Err(surrogate_error_near(near));
+                return Err((surrogate_error_near(near), i));
             }
             match next {
                 b'b' => {
@@ -533,16 +543,19 @@ pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) 
                     let ndig = if next == b'u' { 4 } else { 8 };
                     let val = match read_hex(bytes, i + 2, ndig) {
                         Some(v) => v,
-                        None => return Err(invalid_unicode_escape()),
+                        // Between the halves of a pair only a whole escape is read.
+                        None if pending.is_some() => return Err((surrogate_error_near(near), i)),
+                        None => return Err((invalid_unicode_escape(), i)),
                     };
+                    let escape = body.get(i..i + 2 + ndig).unwrap_or(near);
+                    push_e_codepoint(val, encoding, out, &mut pending, escape).map_err(|e| (e, i))?;
                     i += 2 + ndig;
-                    push_e_codepoint(val, encoding, out, &mut pending, near)?;
                 }
                 _ => {
                     // Any other character stands for itself (`\\`, `\'`, `\"`, unknown escapes).
                     let ch = match body.get(i + 1..).and_then(|s| s.chars().next()) {
                         Some(ch) => ch,
-                        None => return Err(PgError::syntax("unterminated quoted string", None)),
+                        None => return Err((PgError::syntax("unterminated quoted string", None), i)),
                     };
                     push_character(ch, encoding, out);
                     i += 1 + ch.len_utf8();
@@ -550,13 +563,13 @@ pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) 
             }
         } else if c == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
             if pending.is_some() {
-                return Err(surrogate_error_near(&body[i..]));
+                return Err((surrogate_error_near(char_at(body, i)), i));
             }
             out.push(b'\'');
             i += 2;
         } else {
             if pending.is_some() {
-                return Err(surrogate_error_near(&body[i..]));
+                return Err((surrogate_error_near(char_at(body, i)), i));
             }
             let ch = body.get(i..).and_then(|s| s.chars().next()).unwrap_or(char::from(c));
             push_character(ch, encoding, out);
@@ -564,7 +577,8 @@ pub(crate) fn decode_escape_bytes(body: &str, encoding: i32, out: &mut Vec<u8>) 
         }
     }
     if pending.is_some() {
-        return Err(PgError::syntax("invalid Unicode surrogate pair at end of input", None));
+        // The closing quote is what stands where the second half should.
+        return Err((surrogate_error_near("'"), body.len()));
     }
     Ok(())
 }
@@ -663,6 +677,17 @@ mod tests {
     use super::*;
     use pgarbor_types::oids;
     use pgarbor_types::text::encoding::UTF8;
+
+    #[test]
+    fn escape_errors_point_at_the_offending_escape() {
+        // `SELECT E'wrong: \udb99xy';`: PostgreSQL's caret is under the `x`.
+        let e = decode_escape_string(r"wrong: \udb99xy", UTF8, Some(8)).expect_err("lone surrogate");
+        assert_eq!((e.message.as_str(), e.position), ("invalid Unicode surrogate pair at or near \"x\"", Some(23)));
+        let e = decode_escape_string(r"wrong: \udb99", UTF8, Some(8)).expect_err("lone surrogate");
+        assert_eq!(e.message, "invalid Unicode surrogate pair at or near \"'\"");
+        let e = decode_escape_string(r"wrong: \u061", UTF8, Some(8)).expect_err("short escape");
+        assert_eq!((e.message.as_str(), e.position), ("invalid Unicode escape", Some(17)));
+    }
 
     fn number(text: &str, negate: bool) -> (Datum, TypeId) {
         number_to_const(text, negate).expect("numeric literal must classify")

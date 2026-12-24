@@ -268,3 +268,25 @@ fn a_statement_starts_again_after_waiting_for_a_catalog_change() {
         (1, "", "23514 new row for relation \"t\" violates check constraint \"t_v_check\""),
     ]);
 }
+
+#[test]
+fn a_procedure_goes_on_after_a_catalog_change_between_its_transactions() {
+    let block = "DO $$ DECLARE r record; BEGIN \
+                   INSERT INTO t VALUES (5, 5); \
+                   FOR r IN SELECT id FROM t ORDER BY id LOOP \
+                     COMMIT; \
+                     PERFORM pg_advisory_lock(1); \
+                     UPDATE t SET v = v + 10 WHERE id = r.id; \
+                     EXECUTE 'INSERT INTO t VALUES ($1 + 100, 0)' USING r.id; \
+                     PERFORM pg_advisory_unlock(1); \
+                   END LOOP; \
+                 END $$";
+    run(T, &[
+        (2, "SELECT pg_advisory_lock(1)", ""),
+        (1, block, WAITS),
+        (2, "CREATE TABLE other(a int); ALTER TABLE t ADD COLUMN b int DEFAULT 7", ""),
+        (2, "SELECT pg_advisory_unlock(1)", "t"),
+        (1, "", ""),
+        (1, T_ROWS, "1|11|7; 4|14|7; 5|15|7; 101|0|7; 104|0|7; 105|0|7"),
+    ]);
+}

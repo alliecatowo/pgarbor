@@ -63,6 +63,7 @@ pub mod dml_update;
 pub mod error;
 mod event_commands;
 mod event_trigger;
+pub use event_trigger::fire_login;
 pub mod eval;
 pub(crate) mod exclusion;
 pub mod eval_call;

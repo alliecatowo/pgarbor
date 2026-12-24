@@ -328,6 +328,18 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
             let mut rt = Runtime::default();
             built.push(crate::index_maint::build_index(&mut Executor::new(&mut rt, &mut *cx), &td, idx)?);
         }
+        // The rows are matched by a unique index that is still there once the query has run, which may have dropped it.
+        if concurrently {
+            let snapshot = cx.se.env.snapshot();
+            let matched = snapshot.indexes_of(relation).iter().any(|ix| pgarbor_catalog::ddl::view::is_usable_unique_index(ix));
+            if !matched {
+                let name = snapshot.relation(relation).map_or_else(String::new, |r| r.name.clone());
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    format!("could not find suitable unique index on materialized view \"{name}\""),
+                ));
+            }
+        }
         Ok((n, built))
     })
 }

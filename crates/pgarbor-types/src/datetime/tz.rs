@@ -238,6 +238,15 @@ pub fn region_fixed_offset(word: &str) -> Result<Option<i32>> {
     })
 }
 
+/// [`region_fixed_offset`] of the session zone.
+pub fn fixed_offset(setting: &TimeZoneSetting) -> Result<Option<i32>> {
+    match setting {
+        TimeZoneSetting::Utc => Ok(Some(0)),
+        TimeZoneSetting::Fixed { secs_east, .. } => Ok(Some(*secs_east)),
+        TimeZoneSetting::Named(name) => Ok(session_zone(name)?.fixed_east()),
+    }
+}
+
 /// UTC offset (seconds EAST) of the session zone at UTC instant `utc_ts` (timestamptz output).
 // CONTRACT
 pub fn offset_at_utc(setting: &TimeZoneSetting, utc_ts: i64) -> Result<i32> {
@@ -368,6 +377,19 @@ fn fold_cmp(a: &str, b: &str) -> Ordering {
 
 fn find_abbrev(name: &str) -> Option<AbbrevDef> {
     DEFAULT_ABBREVS.binary_search_by(|e| fold_cmp(e.0, name)).ok().map(|i| DEFAULT_ABBREVS[i])
+}
+
+/// Seconds east for a time zone abbreviation (not a zone name). One tied to a zone's history
+/// needs the local timestamp it applies to.
+pub(crate) fn abbrev_offset(word: &str, local_ts: Option<i64>) -> Option<i32> {
+    let (_, secs_east, _, zone) = find_abbrev(word)?;
+    if zone.is_empty() {
+        return Some(secs_east);
+    }
+    match lookup_zone(word).ok()?.ok()? {
+        ZoneSpec::Fixed { secs_east, .. } => Some(secs_east),
+        ZoneSpec::Region(region) => region_offset_at_local(&region, local_ts?).ok(),
+    }
 }
 
 /// `Etc/GMT+3` is UTC-3, so the sign is inverted. Returns seconds east for the `Etc/GMT±n` zones.
@@ -854,6 +876,14 @@ mod tests {
         );
         assert_eq!(lookup_zone("art").expect("lookup"), Ok(ZoneSpec::Region("art".to_string())));
         assert_eq!(lookup_zone("mars/base").expect("lookup"), Err(DtErr::BadTimezone("mars/base".to_string())));
+    }
+
+    #[test]
+    fn posix_rule_strings_read_their_capitals() {
+        // `M3.2.0` is the second-Sunday-in-March rule only as written: PG's `tzparse` reads the capital M.
+        let written = "PST8PDT,M3.2.0,M11.1.0";
+        assert_eq!(lookup_zone(written).expect("lookup"), Ok(ZoneSpec::Region(written.to_string())));
+        assert!(lookup_zone(&written.to_ascii_lowercase()).expect("lookup").is_err());
     }
 
     #[test]

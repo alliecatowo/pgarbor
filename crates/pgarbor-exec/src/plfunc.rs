@@ -361,6 +361,9 @@ impl PlVarHook for SqlFnHook {
     fn conflict(&self) -> PlConflict {
         PlConflict::UseColumn
     }
+    fn composite_params(&self) -> bool {
+        true
+    }
 }
 
 /// Input parameters (IN, INOUT, VARIADIC) of `f` in order with their names.
@@ -731,6 +734,14 @@ fn shape_result_row(
             let mut vals = Vec::with_capacity(fields.len());
             for ((v, (_, ft)), ct) in row.into_iter().zip(fields.iter()).zip(col_types.iter()) {
                 vals.push(coerce_value(cx, v, *ct, *ft)?);
+            }
+            // A value of a named row type has a place for each attribute, the dropped ones too.
+            if let Some(desc) = cx.se.env.composite_fields(result_type.oid) {
+                let mut live = vals.into_iter();
+                vals = desc
+                    .iter()
+                    .map(|a| if a.dropped { Datum::Null } else { live.next().unwrap_or(Datum::Null) })
+                    .collect();
             }
             Ok(Datum::Record(vals))
         }

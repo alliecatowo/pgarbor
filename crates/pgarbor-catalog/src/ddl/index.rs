@@ -208,6 +208,8 @@ impl<'a> CatalogTxn<'a> {
             replident: false,
             constraint: None,
             parent: 0,
+            // It has storage of its own.
+            filenode: 0,
             ..source
         }))?;
         Ok(oid)
@@ -236,7 +238,9 @@ impl<'a> CatalogTxn<'a> {
             parent: 0,
             ..source.clone()
         }))?;
-        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, ..source }))?;
+        // The copy brings its own storage, not that of a rewrite of the old index.
+        let filenode = self.data().indexes.get(&copy).map_or(0, |i| i.filenode);
+        self.put(CatalogObject::Index(Index { oid: copy, valid: true, state: IndexState::Unready, tablespace, filenode, ..source }))?;
         // The constraint of the index, and the foreign keys that use it.
         let users: Vec<Oid> = self.data().constraints.values().filter(|c| c.index == index).map(|c| c.oid).collect();
         for constraint in users {
@@ -745,6 +749,9 @@ fn resolve_index_keys(env: &CatalogEnv, rel: &Relation, spec: &IndexSpec) -> Res
     let names = naming::choose_index_column_names(&sources)?;
     if names.len() != pre.len() {
         return Err(PgError::internal("index attribute name count mismatch"));
+    }
+    for (p, name) in pre.iter().zip(&names).filter(|(p, _)| p.expr.is_some()) {
+        super::common::check_not_pseudo(env, name, p.type_id.oid)?;
     }
     let n_key = spec.keys.len() as u16;
     let keys = pre

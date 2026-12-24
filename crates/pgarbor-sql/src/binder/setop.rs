@@ -375,6 +375,9 @@ pub fn bind_set_operation(
     let mut r = wrap_set_operation(r)?;
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
     for i in 0..width {
+        if !(all && kind == SetOpKind::Union) {
+            order::check_setop_column_collation(b, &l, &r, i, rpos.get(i).copied().flatten())?;
+        }
         let lrep = column_rep(&mut l, i)?;
         let rrep = column_rep(&mut r, i)?;
         let args = vec![
@@ -424,7 +427,7 @@ pub fn bind_recursive_union(
     cte_name: &str,
     non_recursive: BoundQuery,
     recursive: BoundQuery,
-    recursive_ast: &SetExpr,
+    (non_recursive_ast, recursive_ast): (&SetExpr, &SetExpr),
     all: bool,
 ) -> Result<BoundQuery> {
     let width = non_recursive.width();
@@ -432,6 +435,7 @@ pub fn bind_recursive_union(
         return Err(diag::setop_column_count("UNION", first_column_pos(b, recursive_ast)));
     }
     let positions = column_positions(b, recursive_ast, width);
+    let type_positions = column_positions(b, non_recursive_ast, width);
     let nonrec = non_recursive;
     let mut rec = wrap_set_operation(recursive)?;
     let mut types: Vec<TypeId> = Vec::with_capacity(width);
@@ -441,6 +445,8 @@ pub fn bind_recursive_union(
             .get(i)
             .map(|col| col.ty)
             .ok_or_else(|| PgError::internal("recursive union: missing non-recursive column"))?;
+        let npos = column_positions(b, non_recursive_ast, width).get(i).copied().flatten();
+        order::check_recursive_column_collation(b, cte_name, &nonrec, &rec, i, npos)?;
         let rrep = column_rep(&mut rec, i)?;
         // PG `select_common_typmod`: a typmod holds only if both terms have this type and typmod.
         // An anonymous record's typmod only numbers its row shape.
@@ -448,7 +454,7 @@ pub fn bind_recursive_union(
         let args = vec![BoundArg::new(BoundExpr::null(ntype), None), BoundArg::new(rrep, positions.get(i).copied().flatten())];
         let (mut exprs, common) = coerce::coerce_to_common(b, args, "UNION")?;
         if common.oid != ntype.oid || (ntype.typmod >= 0 && !same_typmod) {
-            return Err(PgError::new(
+            let mut error = PgError::new(
                 SqlState::DATATYPE_MISMATCH,
                 format!(
                     "recursive query \"{cte_name}\" column {} has type {} in non-recursive term but type {} overall",
@@ -457,7 +463,9 @@ pub fn bind_recursive_union(
                     b.type_name(if same_typmod { common } else { TypeId::of(common.oid) })
                 ),
             )
-            .with_hint("Cast the output of the non-recursive term to the correct type."));
+            .with_hint("Cast the output of the non-recursive term to the correct type.");
+            error.position = type_positions.get(i).copied().flatten();
+            return Err(error);
         }
         let rexpr = exprs.pop().ok_or_else(|| PgError::internal("recursive union: missing coerced column"))?;
         write_column(b, &mut rec, i, rexpr, ntype, "UNION")?;

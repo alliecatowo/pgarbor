@@ -334,16 +334,41 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
     let fk_td = table_desc(&*ex.cx, table)?;
     if fk_td.kind == RelKind::PartitionedTable {
         for leaf in leaf_partitions(ex.cx.se.env.snapshot(), table)? {
-            validate_foreign_key(ex, leaf, constraint)?;
+            // Each partition validates its own constraint, the one whose `conparentid` is this constraint.
+            let own = ex
+                .cx
+                .se
+                .env
+                .snapshot()
+                .constraints_of(leaf)
+                .into_iter()
+                .find(|c| c.parent == constraint)
+                .map(|c| c.oid)
+                .ok_or_else(|| PgError::internal(format!("foreign key {constraint} has no constraint in partition {leaf}")))?;
+            validate_foreign_key(ex, leaf, own)?;
         }
         return Ok(());
     }
-    let fk = fk_td
+    // A table lists a key derived from a partitioned table's one under the oid of the key that
+    // declares it; a violation still names the constraint being validated.
+    let (declaring, name) = {
+        let snap = ex.cx.se.env.snapshot();
+        let mut found = snap.constraint(constraint);
+        let name = found.map(|c| c.name.clone());
+        while let Some(parent) = found.map(|c| c.parent).filter(|p| *p != 0) {
+            found = snap.constraint(parent);
+        }
+        (found.map_or(constraint, |c| c.oid), name)
+    };
+    let mut fk = fk_td
         .fks_out
         .iter()
-        .find(|f| f.oid == constraint)
+        .find(|f| f.oid == declaring)
         .cloned()
         .ok_or_else(|| PgError::internal(format!("foreign key {constraint} does not belong to relation {table}")))?;
+    if let Some(name) = name {
+        fk.name = name;
+    }
     let mut cursor = HeapCursor::new(fk_td.oid);
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
         check_row(ex, &fk_td, &fk, &row)?;
@@ -1348,6 +1373,7 @@ mod tests {
             method: IndexMethod::Btree,
             checks: Vec::new(),
             rules: Vec::new(),
+            returned: Vec::new(),
             support: Vec::new(),
             options: Vec::new(),
         };
