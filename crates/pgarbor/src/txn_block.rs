@@ -312,27 +312,37 @@ impl Session {
 
     /// Drop the temporary objects in a transaction of their own, when the branch has any namespace
     /// for this backend: at session end, and at session start for one a dead process left behind.
-    pub(crate) fn remove_temp_objects(&mut self) -> Result<()> {
+    /// Without `wait` nothing is waited for, and false says that they are still there.
+    pub(crate) fn remove_temp_objects(&mut self, wait: bool) -> Result<bool> {
         let snapshot = self.committed_catalog()?;
         if snapshot.namespace(self.temp_namespace_oid()).is_none() {
-            return Ok(());
+            return Ok(true);
         }
+        let action = match wait {
+            true => pgarbor_exec::temp::drop_temp_objects,
+            false => pgarbor_exec::temp::drop_temp_objects_if_free,
+        };
+        // What the session chose for its own transactions must not keep its objects alive.
+        self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
         let mut attempt = 0;
         let queued = self.pending_notices.len();
-        loop {
+        let removed = loop {
             attempt += 1;
             self.pending_notices.truncate(queued);
-            // What the session chose for its own transactions must not keep its objects alive.
-            self.ensure_txn_with(|defaults| TxnOptions { isolation: IsolationLevel::ReadCommitted, read_only: false, ..defaults })?;
-            let removed = match self.run_temp_action("DISCARD TEMP", pgarbor_exec::temp::drop_temp_objects) {
-                Ok(()) => self.end_core_transaction(true, &[]).map(drop),
-                Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
-            };
-            match removed {
-                // Another session changed the catalog in the meantime.
+            match self.run_temp_action("DISCARD TEMP", action) {
+                // Another session changed the catalog in the meantime. The transaction keeps the
+                // lock it waited for, so no further change gets in front of the next attempt.
                 Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
-                other => return other,
+                other => break other,
             }
+        };
+        let removed = match removed {
+            Ok(()) => self.end_core_transaction(true, &[]).map(drop),
+            Err(e) => self.end_core_transaction(false, &[]).and(Err(e)),
+        };
+        match removed {
+            Err(e) if !wait && e.sqlstate == SqlState::LOCK_NOT_AVAILABLE => Ok(false),
+            other => other.map(|()| true),
         }
     }
 
