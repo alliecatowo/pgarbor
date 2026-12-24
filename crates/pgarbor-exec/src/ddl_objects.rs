@@ -487,6 +487,8 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     }
     if let Some(validator) = f.validator {
         crate::plfunc::validate_function(cx, validator, made)?;
+    } else if function.language == pgarbor_catalog::builtin::LANG_PLPGSQL && cx.se.env.check_function_bodies() {
+        crate::plfunc::note_compiled_name(cx, made)?;
     }
     Ok(result)
 }
