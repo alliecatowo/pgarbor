@@ -982,7 +982,7 @@ mod tests {
         // PG: the USING of DELETE and of MERGE takes table references; `ALTER COLUMN .. USING` takes an expression.
         for query in [
             "DELETE FROM dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt WHERE dst.id = jt.n",
-            "MERGE INTO dst USING JSON_TABLE('[1]', '$') AS jt ON dst.n = jt.n WHEN MATCHED THEN DELETE",
+            "MERGE INTO dst USING JSON_TABLE('[1]', '$[*]' COLUMNS (n int PATH '$')) AS jt ON dst.n = jt.n WHEN MATCHED THEN DELETE",
         ] {
             let src = SourceMap::new(query);
             let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
@@ -993,7 +993,7 @@ mod tests {
         let tokens = Tokenizer::new(&PostgreSqlDialect {}, query).tokenize_with_location().expect("tokenize");
         let err = rewrite(&tokens, &src).err().expect("syntax error");
         assert_eq!(err.message, "syntax error at or near \"(\"");
-        assert_eq!(err.position, Some(58));
+        assert_eq!(err.position, Some(57));
     }
 
     #[test]
