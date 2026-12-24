@@ -439,7 +439,13 @@ fn compose_view(
             });
         }
         if let Some(q) = levels[idx].qual.take() {
-            levels[idx].qual = Some(subst(q, from_rt, inner_cols.as_deref())?);
+            levels[idx].qual = match subst(q, from_rt, inner_cols.as_deref()) {
+                Ok(q) => Some(q),
+                // A view underneath that is not updatable has no column to give. The statement is
+                // refused for that view (`check_updatable`), so this condition is never read.
+                Err(_) if levels.iter().any(|l| l.stmt_detail.is_some()) => None,
+                Err(e) => return Err(e),
+            };
         }
         inner_cols = Some(composed);
     }
