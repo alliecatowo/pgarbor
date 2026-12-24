@@ -75,28 +75,46 @@ fn type_repr(env: &dyn TypeEnv, mut oid: Oid) -> Option<Repr> {
 /// Takes the fields of a value of composite type `type_oid` as its current definition reads them.
 /// `None`: as they are. A value that no longer fits is refused, or under `warn` reported and read
 /// again (`Some`). Other types (anonymous `record` included) are not checked.
+///
+/// A value holds its attributes by position, dropped ones included, possibly fewer than there are
+/// now, or the live attributes only (a PL/pgSQL row variable, a trigger's row). The field types tell
+/// which, and a value that is not of the full length can be given back filled up to it (`Some`), so
+/// that no reader takes it for the other layout. Where both layouts fit, as many fields as there are
+/// live attributes are taken for the live ones.
 pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, values: &[Datum]) -> Result<Option<Vec<Datum>>> {
-    if type_oid == oids::RECORD || mode == CompositeMismatch::Disabled {
+    if type_oid == oids::RECORD {
         return Ok(None);
     }
     let Some(fields) = env.composite_fields(type_oid) else {
         return Ok(None);
     };
-    let live = fields.iter().filter(|f| !f.dropped).count();
-    // A value holds either every attribute (dropped ones included, possibly fewer than now after
-    // ADD ATTRIBUTE) or only the live ones.
-    let live_only = values.len() == live && live != fields.len();
-    let expected: Vec<Option<Repr>> = fields
-        .iter()
-        .filter(|f| !(live_only && f.dropped))
-        .map(|f| if f.dropped { None } else { type_repr(env, f.type_id.oid) })
-        .collect();
-    let stale = expected
-        .iter()
-        .zip(values)
-        .any(|(expected, value)| matches!((expected, value_repr(value)), (Some(e), Some(held)) if *e != held));
-    if !stale {
-        return Ok(None);
+    let reprs: Vec<Option<Repr>> = fields.iter().map(|f| if f.dropped { None } else { type_repr(env, f.type_id.oid) }).collect();
+    let live: Vec<Option<Repr>> = fields.iter().zip(&reprs).filter(|(f, _)| !f.dropped).map(|(_, r)| *r).collect();
+    let fits = |expected: &[Option<Repr>]| {
+        !expected
+            .iter()
+            .zip(values)
+            .any(|(expected, value)| matches!((expected, value_repr(value)), (Some(e), Some(held)) if *e != held))
+    };
+    let dropped = live.len() != fields.len();
+    let live_only = dropped && values.len() <= live.len() && fits(&live) && (values.len() == live.len() || !fits(&reprs));
+    let expected = if live_only { &live } else { &reprs };
+    // Whether the value has to be rewritten to the full length.
+    let refill = live_only || (dropped && values.len() == live.len());
+    let filled = |read: Vec<Datum>| {
+        if !refill {
+            return read;
+        }
+        let mut read = read.into_iter();
+        let mut full: Vec<Datum> = fields
+            .iter()
+            .map(|f| if live_only && f.dropped { Datum::Null } else { read.next().unwrap_or(Datum::Null) })
+            .collect();
+        full.extend(read);
+        full
+    };
+    if mode == CompositeMismatch::Disabled || fits(expected) {
+        return Ok(refill.then(|| filled(values.to_vec())));
     }
     let error = PgError::new(SqlState(*b"22P07"), "row type of datum tuple was altered after the datum's creation")
         .with_hint("See server log for additional details.");
@@ -104,8 +122,8 @@ pub fn check_fields(env: &dyn TypeEnv, mode: CompositeMismatch, type_oid: Oid, v
         return Err(error);
     }
     env.record_shapes().warn(error.with_severity(Severity::Warning));
-    match reread(&expected, values) {
-        Some(read) => Ok(Some(read)),
+    match reread(expected, values) {
+        Some(read) => Ok(Some(filled(read))),
         None => Err(PgError::unimplemented(
             "TYP-40",
             "this reading of an altered composite value with composite_type_mismatch = warn",

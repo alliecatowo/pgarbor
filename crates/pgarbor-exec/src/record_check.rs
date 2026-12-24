@@ -17,6 +17,18 @@ pub(crate) fn readable(cx: &ExecContext, type_oid: Oid, value: Datum) -> Result<
     Ok(Datum::Record(reread.unwrap_or(fields)))
 }
 
+/// `value`, of composite type `type_oid`, without the places of dropped attributes. A value with as
+/// many fields as there are live attributes has none.
+pub(crate) fn live_values(cx: &ExecContext, type_oid: Oid, value: Datum) -> Datum {
+    match (value, cx.se.env.composite_fields(type_oid)) {
+        (Datum::Record(values), Some(fields)) if values.len() != fields.iter().filter(|f| !f.dropped).count() => {
+            let dropped = fields.iter().map(|f| f.dropped).chain(std::iter::repeat(false));
+            Datum::Record(values.into_iter().zip(dropped).filter(|(_, dropped)| !dropped).map(|(v, _)| v).collect())
+        }
+        (value, _) => value,
+    }
+}
+
 /// A field selection was planned with the attribute's type of then (PG `ExecEvalFieldSelect`).
 pub(crate) fn check_field_type(cx: &ExecContext, type_oid: Oid, field: usize, expected: TypeId) -> Result<()> {
     let env = &cx.se.env;

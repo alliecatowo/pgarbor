@@ -73,3 +73,32 @@ fn a_stale_value_is_read_as_the_new_types_under_warn() {
         assert_eq!(seen(&mut s, &format!("SELECT f{n}()")), expected);
     }
 }
+
+#[test]
+fn as_many_fields_as_live_attributes_are_not_taken_for_the_live_ones() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE c2 AS (a int, b int)");
+    execute(&mut s, "CREATE TABLE u (w c2[])");
+    execute(&mut s, "INSERT INTO u VALUES (ARRAY[ROW(3, 4)]::c2[])");
+    execute(&mut s, "ALTER TYPE c2 DROP ATTRIBUTE a");
+    execute(&mut s, "ALTER TYPE c2 ADD ATTRIBUTE z text");
+    execute(&mut s, "CREATE FUNCTION g() RETURNS text LANGUAGE plpgsql AS $$ DECLARE x c2[]; y c2; BEGIN SELECT w INTO x FROM u; y := x[1]; RETURN y::text || ' ' || y.b; END $$");
+    assert_eq!(seen(&mut s, "SELECT g()"), "(4,) 4");
+
+    execute(&mut s, "CREATE TYPE c AS (a text, b text, n int)");
+    execute(&mut s, "ALTER TYPE c DROP ATTRIBUTE a");
+    execute(&mut s, "CREATE FUNCTION h() RETURNS text LANGUAGE plpgsql AS $$ DECLARE r c; BEGIN r := ROW('x', 1); ALTER TYPE c ADD ATTRIBUTE d int; RETURN r::text; END $$");
+    assert_eq!(seen(&mut s, "SELECT h()"), "(x,1,)");
+}
+
+/// A row variable holds the live attributes, a value the places of the dropped ones too.
+#[test]
+fn a_row_variable_takes_the_live_attributes_of_a_value() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE e AS (a int, b int, n int)");
+    execute(&mut s, "ALTER TYPE e DROP ATTRIBUTE a");
+    execute(&mut s, "CREATE FUNCTION f(p e) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r e; BEGIN r := p; RETURN concat_ws(' ', p, p.b, r, r.b); END $$");
+    assert_eq!(seen(&mut s, "SELECT f(ROW(1, 2))"), "(1,2) 1 (1,2) 1");
+}
