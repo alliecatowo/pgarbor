@@ -558,3 +558,17 @@ fn a_stored_row_printed_again_still_follows_its_type() {
         &[("SELECT x::text, f()::text FROM v", "(2,,,)|(2,,,)"), ("SELECT pg_get_viewdef('v')", " SELECT ROW(2, NULL, NULL, NULL)::c3 AS x;")],
     );
 }
+
+/// The same for a default of an argument, a domain or a column.
+#[test]
+fn a_stored_row_default_follows_the_attributes_of_the_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TYPE ct AS (a int, b text)");
+    execute(&mut s, "CREATE FUNCTION g(x ct DEFAULT ROW(3,'z')::ct) RETURNS text LANGUAGE sql RETURN x::text");
+    execute(&mut s, "CREATE DOMAIN dm AS ct DEFAULT ROW(5,'m')::ct; CREATE TABLE td(i int, c dm, j text DEFAULT (ROW(6,'n')::ct)::text)");
+    execute(&mut s, "ALTER TYPE ct ADD ATTRIBUTE z int");
+    check(&mut s, &[("SELECT g()", "(3,z,)"), ("INSERT INTO td(i) VALUES (1)", ""), ("SELECT c::text, j FROM td", "(5,m,)|(6,n,)")]);
+    execute(&mut s, "ALTER TYPE ct DROP ATTRIBUTE b; ALTER TYPE ct RENAME TO ct2");
+    check(&mut s, &[("SELECT g()", "(3,)"), ("INSERT INTO td(i) VALUES (2)", ""), ("SELECT c::text, j FROM td WHERE i = 2", "(5,)|(6,)")]);
+}
