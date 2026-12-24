@@ -334,7 +334,8 @@ fn on_conflict_through_a_view_over_system_columns() {
     );
 }
 
-/// The cursors of the call end with it, not others that took one of their names.
+/// The cursors of the call end with it, not others that took one of their names, and no `DECLARE` reads
+/// a transition table.
 #[test]
 fn a_trigger_ends_its_own_cursors_only() {
     let db = Database::in_memory().expect("create");
@@ -346,4 +347,13 @@ fn a_trigger_ends_its_own_cursors_only() {
     execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS nt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
     execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
     check(&mut s, &[("FETCH ALL FROM k3", "42")]);
+    execute(&mut s, "ROLLBACK");
+    let refused = "XX000 executor could not find named tuplestore \"nt\"";
+    for declare in ["DECLARE k2 CURSOR WITH HOLD FOR SELECT * FROM nt", "DECLARE k2 CURSOR FOR SELECT 1 WHERE EXISTS (SELECT FROM nt)"] {
+        execute(&mut s, &body(&format!("BEGIN EXECUTE '{declare}'; RETURN NULL; END")));
+        check(&mut s, &[("INSERT INTO m VALUES (1)", refused)]);
+    }
+    execute(&mut s, &body("BEGIN EXECUTE 'DECLARE k2 CURSOR FOR WITH nt AS (SELECT 7) SELECT * FROM nt'; RETURN NULL; END"));
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM k2", "7")]);
 }

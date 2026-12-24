@@ -64,7 +64,11 @@ pub(crate) fn run(
                 ));
             }
             let declared: Vec<TypeId> = using.iter().map(|(_, t)| *t).collect();
-            let bound = spi::bind(cx, query, &declared, Some(hook))?;
+            let bound = spi::bind(cx, query, &declared, Some(Rc::clone(&hook)))?;
+            // PG starts the cursor without the environment that holds a trigger's transition tables (18.7).
+            if let Some(table) = hook.used_transition_table() {
+                return Err(PgError::internal(format!("executor could not find named tuplestore \"{table}\"")));
+            }
             if !matches!(bound.statement, BoundStatement::Query(_)) {
                 return Err(PgError::internal("a cursor was declared for something else than a query"));
             }
