@@ -386,7 +386,10 @@ fn entry_cols(env: &pgarbor_catalog::CatalogEnv, entry: &RangeEntry) -> Vec<Stri
             } else if c.mark == ColumnMark::Aliased {
                 c.name.clone()
             } else {
-                relation.and_then(|r| r.columns.get(i)).map_or_else(|| c.name.clone(), |now| now.name.clone())
+                relation.and_then(|r| r.columns.get(i)).map_or_else(
+                    || c.name.clone(),
+                    |now| if now.dropped { String::new() } else { now.name.clone() },
+                )
             }
         })
         .collect();

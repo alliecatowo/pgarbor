@@ -3,7 +3,7 @@
 //! column of a relation under an aliased join is printed as a column of the outermost such join.
 
 use super::query::{collect_range_leaves, unique_name, using_name};
-use crate::ir::{BoundExpr, ColumnMark, ExprKind, FromItem, JoinItem, RangeEntry};
+use crate::ir::{BoundExpr, ColumnMark, ExprKind, FromItem, JoinItem, RangeColumn, RangeEntry};
 
 /// A column of a range-table entry: `(rt_index, attnum)`.
 pub(crate) type ColumnId = (u32, u32);
@@ -25,6 +25,22 @@ pub(crate) fn first_column(value: &BoundExpr) -> Option<ColumnId> {
         found.is_none()
     });
     found
+}
+
+/// The columns a column alias list of the join `item` counts over, in order, each with the input
+/// columns it reads. A column added after the stored text was written has no place in the list, and
+/// one dropped since keeps its place.
+pub(crate) fn alias_slots(item: &FromItem, rt: &[RangeEntry]) -> Vec<Vec<ColumnId>> {
+    let listed = |c: &RangeColumn| match c.mark {
+        ColumnMark::DroppedSince => true,
+        ColumnMark::Newer => false,
+        _ => !c.dropped,
+    };
+    let cols: Vec<Vec<String>> = rt
+        .iter()
+        .map(|e| e.columns.iter().map(|c| if listed(c) { "?".to_string() } else { String::new() }).collect())
+        .collect();
+    columns_of(item, rt, &cols, &mut Vec::new()).into_iter().map(|(ids, _)| ids).collect()
 }
 
 /// One aliased join of a query level.
