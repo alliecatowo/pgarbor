@@ -108,6 +108,7 @@ pub struct Engine {
     pub(crate) path: PathBuf,
     pub(crate) locks: LockManager,
     pub(crate) announcements: crate::announce::Announcements,
+    pub(crate) speculative: crate::speculative::Speculations,
     pub(crate) storage_changes: crate::later::StorageChanges,
     pub(crate) stats: Arc<pgarbor_common::relstats::StatsStore>,
     /// See [`crate::txn::Txn::mark_dead_entries`].
@@ -145,6 +146,7 @@ impl Engine {
             path,
             locks: LockManager::new(),
             announcements: Default::default(),
+            speculative: Default::default(),
             storage_changes: Default::default(),
             stats: Default::default(),
             dead_entry_marks: Default::default(),

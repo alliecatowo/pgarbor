@@ -1050,7 +1050,7 @@ impl Session {
             SimpleStatement::Ordinary(_) => return Err(PgError::internal("expected cursor command")),
         };
         Ok(StatementOutput {
-            earlier: Vec::new(), result, notices: self.take_notices(), param_status: self.guc.take_reported_changes(), result_formats,
+            earlier: Vec::new(), result, notices: self.take_notices(), param_status: self.take_reported_changes(), result_formats,
         })
     }
 }

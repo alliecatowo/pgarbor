@@ -215,7 +215,7 @@ fn release(ex: &mut Executor, idx: &IndexDesc) -> Result<()> {
     ex.txn().release_key(&index_key::index_prefix(idx.oid))
 }
 
-fn latest_image(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<Vec<u8>>> {
+pub(crate) fn latest_image(ex: &mut Executor, td: &TableDesc, rowid: u64) -> Result<Option<Vec<u8>>> {
     let key = rowstore::row_key(td.oid, rowid);
     let range = (Bound::Included(key.as_slice()), Bound::Included(key.as_slice()));
     Ok(ex.txn().latest_scan_vec(range.0, range.1, 1)?.pop().map(|(_, image)| image))

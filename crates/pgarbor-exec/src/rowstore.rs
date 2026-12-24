@@ -89,8 +89,8 @@ pub fn decode_row(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Resu
     decode_tuple(td, RowHeader::content(bytes)?, needed)
 }
 
-/// [`decode_row`] of the bytes after the version header.
-fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
+/// [`decode_row`] of the bytes after the version header, which are also what [`encode_row`] makes.
+pub(crate) fn decode_tuple(td: &TableDesc, bytes: &[u8], needed: Option<&[bool]>) -> Result<Vec<Datum>> {
     let mut row = stored_values(td, bytes, needed)?;
     if let Some(renamed) = &td.renamed_labels {
         renamed.apply(td, &mut row)?;

@@ -202,7 +202,7 @@ impl Session {
                     earlier: Vec::new(),
                     result: StatementResult::Empty,
                     notices: self.take_notices(),
-                    param_status: self.guc.take_reported_changes(),
+                    param_status: self.take_reported_changes(),
                     result_formats: Vec::new(),
                 };
                 if let Err(error) = check_output(self, &output) {
@@ -301,7 +301,7 @@ impl Session {
         if committed.is_ok() {
             output.notices.extend(self.take_client_notices());
         }
-        output.param_status.extend(self.guc.take_reported_changes());
+        output.param_status.extend(self.take_reported_changes());
         if let Err(error) = committed {
             let notices = std::mem::take(&mut output.notices);
             return Err(StepFailure { error, notices });
@@ -316,7 +316,7 @@ impl Session {
         self.abort_for_error(&error);
         notices.extend(self.take_notices());
         self.filter_client_notices(&mut notices);
-        out.error_param_status = self.guc.take_reported_changes();
+        out.error_param_status = self.take_reported_changes();
         out.error_notices = notices;
         out.error = Some(error);
     }
@@ -339,6 +339,16 @@ impl Session {
     }
 
     /// Update the `pg_stat_activity` row of this session (state, and the query text when given).
+    /// The changed settings to report to the client. `pg_stat_activity` shows `application_name`
+    /// to other sessions from here on.
+    pub(crate) fn take_reported_changes(&self) -> Vec<(String, String)> {
+        let changes = self.guc.take_reported_changes();
+        if let Some((_, name)) = changes.iter().find(|(setting, _)| setting == "application_name") {
+            *self.handle.shared().application_name.lock().unwrap_or_else(|e| e.into_inner()) = name.clone();
+        }
+        changes
+    }
+
     fn set_activity(&self, state: BackendState, query: Option<&str>) -> u64 {
         let now = now_unix_us();
         self.handle.shared().update_activity(|a| {

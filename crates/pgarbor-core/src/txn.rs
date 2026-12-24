@@ -303,6 +303,9 @@ pub struct Txn {
     pub(crate) held_keys: HashMap<Vec<u8>, HeldKey>,
     /// Keys this transaction has [announced](Txn::announce) items under.
     pub(crate) announced_keys: std::collections::HashSet<LockTag>,
+    /// Unconfirmed insertions, innermost last ([`crate::speculative`]).
+    pub(crate) speculative: Vec<crate::speculative::Speculation>,
+    pub(crate) speculative_count: u32,
     pub(crate) limits: WaitLimits,
     pub(crate) wrote: bool,
     /// Set by `txid_current()`-style calls that assign the transaction id without a write (PG GetTopTransactionId).
@@ -427,6 +430,8 @@ impl Txn {
             last_subxact: 0,
             held_keys: HashMap::new(),
             announced_keys: Default::default(),
+            speculative: Vec::new(),
+            speculative_count: 0,
             limits: WaitLimits::default(),
             wrote: false,
             xid: None,
@@ -1215,7 +1220,12 @@ impl Txn {
             if res == AcquireResult::NotAvailable {
                 return Ok(LockOutcome::NotAvailable);
             }
-            self.held_keys.insert(key.to_vec(), HeldKey { mode, subxact });
+            let new = self.held_keys.insert(key.to_vec(), HeldKey { mode, subxact }).is_none();
+            if let Some(spec) = self.speculative.last_mut().filter(|_| new) {
+                spec.keys.push(key.to_vec());
+                let token = spec.token.clone();
+                self.engine.speculative.key_taken(tag, self.id, token);
+            }
         }
         if self.snapshot.is_none() {
             return Ok(LockOutcome::Unchanged);
@@ -1287,7 +1297,7 @@ impl Txn {
         }
     }
 
-    fn key_tag(&self, key: &[u8]) -> LockTag {
+    pub(crate) fn key_tag(&self, key: &[u8]) -> LockTag {
         // A shared row is one object for every database: lock it under one tag.
         let database = if shared_keys::is_shared_key(key) { shared_keys::SHARED_DATABASE_OID } else { self.database };
         LockTag::Key { branch: self.branch, database, key: key.to_vec() }
@@ -1363,6 +1373,12 @@ impl Txn {
         self.overlay.clear();
         self.guarded.clear();
         self.savepoints.clear();
+        for spec in std::mem::take(&mut self.speculative) {
+            for key in &spec.keys {
+                let tag = self.key_tag(key);
+                self.engine.speculative.forget_key(&tag, self.id);
+            }
+        }
         self.held_keys.clear();
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);

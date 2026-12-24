@@ -241,7 +241,8 @@ pub fn lock_rows(engine: &Engine, branch_filter: Option<pgarbor_common::BranchId
         }
         let relation = info.tag.locktype == "relation";
         rows.push(LockRow {
-            database: info.tag.transaction.is_none().then_some(info.tag.database),
+            database: (info.tag.transaction.is_none() && info.tag.xid.is_none()).then_some(info.tag.database),
+            transactionid: info.tag.xid,
             relation: info.tag.relation,
             virtualxid: info.tag.transaction.map(|(session, txn)| vxid_of(session, Some(txn))),
             classid: info.tag.classid,
