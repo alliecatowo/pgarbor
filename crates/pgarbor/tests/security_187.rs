@@ -111,3 +111,23 @@ fn reassign_owned_needs_set_role_on_the_new_owner() {
         ],
     );
 }
+
+/// CVE-2026-116303: a foreign key check calls a cast function only if the owner of the table it reads may.
+#[test]
+fn foreign_key_checks_need_execute_on_the_cast_function() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE ROLE o; GRANT CREATE ON SCHEMA public TO PUBLIC; CREATE TYPE f AS ENUM ('1')");
+    execute(&mut s, "CREATE FUNCTION f_int(f) RETURNS int LANGUAGE sql AS 'select $1::text::int'");
+    execute(&mut s, "CREATE CAST (f AS int) WITH FUNCTION f_int(f) AS IMPLICIT; REVOKE EXECUTE ON FUNCTION f_int(f) FROM PUBLIC");
+    execute(&mut s, "SET ROLE o; CREATE TABLE pk(i int PRIMARY KEY); INSERT INTO pk VALUES (1); RESET ROLE");
+    execute(&mut s, "CREATE TABLE fk(v f REFERENCES pk)");
+    check(
+        &mut s,
+        &[
+            ("INSERT INTO fk VALUES ('1')", "42501 permission denied for function f_int"),
+            ("ALTER TABLE pk OWNER TO postgres; ALTER TABLE fk OWNER TO o; GRANT INSERT ON fk TO o", ""),
+            ("SET ROLE o; INSERT INTO fk VALUES ('1'); RESET ROLE; SELECT count(*) FROM fk", "1"),
+        ],
+    );
+}
