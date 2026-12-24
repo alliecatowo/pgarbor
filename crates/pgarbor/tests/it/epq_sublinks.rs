@@ -37,3 +37,20 @@ fn a_new_version_is_tested_against_the_partner_the_row_had() {
         assert_eq!(rows(&mut a, "SELECT id, k, v FROM t ORDER BY id"), expected, "{statement}");
     }
 }
+
+#[test]
+fn a_nested_semijoin_is_joined_by_columns_its_rows_have() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t (id int PRIMARY KEY, k int)");
+    execute(&mut s, "CREATE TABLE s (k int)");
+    execute(&mut s, "CREATE TABLE u (k int)");
+    execute(&mut s, "CREATE INDEX ON t (k)");
+    execute(&mut s, "CREATE INDEX ON s (k)");
+    execute(&mut s, "INSERT INTO t SELECT g, g FROM generate_series(1, 3000) g");
+    execute(&mut s, "INSERT INTO s SELECT g % 7 FROM generate_series(1, 40) g");
+    execute(&mut s, "INSERT INTO u VALUES (1), (2)");
+    execute(&mut s, "ANALYZE");
+    let query = "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM s WHERE s.k = t.k AND EXISTS (SELECT 1 FROM u WHERE u.k = s.k)) ORDER BY id";
+    assert_eq!(rows(&mut s, query), vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
+}
