@@ -1356,6 +1356,8 @@ pub enum BoundStatement {
     Unlisten(Option<String>),
     Notify { channel: String, payload: Option<String> },
     Discard(DiscardKind),
+    /// `LOAD 'filename'`.
+    Load(String),
     Lock(BoundLock),
     SetConstraints(ConstraintsSet),
     Do(BoundDo),
@@ -1474,6 +1476,7 @@ impl BoundStatement {
             BoundStatement::Listen(_) => "LISTEN".into(),
             BoundStatement::Unlisten(_) => "UNLISTEN".into(),
             BoundStatement::Notify { .. } => "NOTIFY".into(),
+            BoundStatement::Load(_) => "LOAD".into(),
             BoundStatement::Discard(d) => match d {
                 DiscardKind::All => "DISCARD ALL".into(),
                 DiscardKind::Plans => "DISCARD PLANS".into(),

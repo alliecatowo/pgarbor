@@ -21,6 +21,25 @@ pub(crate) fn check_temp_creation(cx: &ExecContext, persistence: Persistence) ->
     Ok(())
 }
 
+/// Create the session's temporary namespace when `pg_temp` is where unqualified names are created and it
+/// does not exist yet: asking for the current schema initializes it (PG `fetch_search_path`,
+/// `activeTempCreationPending`).
+pub(crate) fn init_pending_namespace(cx: &mut ExecContext) -> Result<()> {
+    let path = cx.se.env.path();
+    let Some(temp) = path.temp_namespace else { return Ok(()) };
+    if path.creation_namespace != Some(temp) || cx.se.env.existing_temp_namespace().is_some() {
+        return Ok(());
+    }
+    if cx.txn.is_read_only() {
+        return Err(PgError::new(
+            SqlState::READ_ONLY_SQL_TRANSACTION,
+            "cannot create temporary tables during a read-only transaction",
+        ));
+    }
+    run_ddl(cx, |ddl| ddl.check_creatable_namespace(temp, ""))?;
+    Ok(())
+}
+
 /// Run the `ON COMMIT DELETE ROWS` and `ON COMMIT DROP` actions of this session's temporary tables.
 pub fn on_commit(cx: &mut ExecContext) -> Result<()> {
     let env = cx.se.env.clone();
