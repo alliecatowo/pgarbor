@@ -591,8 +591,14 @@ pub fn build_call(
         }
         let bound = bind_default(b, &info.arg_defaults[p - first_default])?;
         // A polymorphic parameter keeps its default as it is, but an untyped one gets the type the
-        // call resolved for the parameter.
-        if registry::is_polymorphic(declared[p]) && bound.ty.oid != oids::UNKNOWN {
+        // call resolved for the parameter, and so does one of the `anycompatible` family, whose
+        // arguments are all converted to the common type.
+        let compatible = matches!(
+            declared[p],
+            oids::ANYCOMPATIBLE | oids::ANYCOMPATIBLEARRAY | oids::ANYCOMPATIBLENONARRAY
+        );
+        let keeps = !compatible || bound.ty.oid == default_targets[p];
+        if registry::is_polymorphic(declared[p]) && bound.ty.oid != oids::UNKNOWN && keeps {
             slots[p] = Some(bound);
             continue;
         }
