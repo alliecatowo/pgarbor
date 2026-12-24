@@ -35,6 +35,7 @@ use crate::proof;
 use crate::prune;
 use crate::simplify::split_conjuncts;
 use crate::append::{Input, Shape};
+use crate::ordered_append::{column_of, PartitionOrder};
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::{ScanDirection, SortKeySpec};
 use crate::wanted::{Equal, Wanted};
@@ -343,8 +344,34 @@ pub(crate) fn scan_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Logical
         crate::partition_agg::note_scan(st, lp.level, scan.rt_index, parent.oid, &tree)?;
     }
     let prune = if inputs.len() > 1 { prune_tree_of(st, scan.rt_index, parent, &quals, &tree)? } else { None };
-    let rel = crate::append::paths(st, &inputs, goal, Shape { vars, out, rels: vec![scan.rt_index], prune })?;
+    let partition_order = partition_order_of(st, scan.rt_index, parent, &tree, &vars, &quals, goal, &equal)?;
+    let (inputs, partition_order) = match partition_order {
+        Some(order) => {
+            let shape = Shape { vars: vars.clone(), out: out.clone(), rels: vec![scan.rt_index], ..Shape::default() };
+            match by_partition(st, &tree, inputs, goal, &equal, &shape, prune.is_some())? {
+                Grouped::Yes(inputs) => (inputs, Some(order)),
+                Grouped::No(inputs) => (inputs, None),
+            }
+        }
+        None => (inputs, None),
+    };
+    let rel = crate::append::paths(st, &inputs, goal, Shape { vars, out, rels: vec![scan.rt_index], prune, partition_order })?;
     Ok(rel.with_equal(equal))
+}
+
+/// The rows of the tree of `parent` from the first one in the order `key`, if its members have indexes for that (PG
+/// `build_minmax_path` over an append relation).
+pub(crate) fn first_in_order(
+    st: &mut PlannerState,
+    lp: &LogicalPlan,
+    scan: &LogicalScan,
+    parent: &TableRef,
+    key: SortKeySpec,
+) -> Result<Option<PlanNode>> {
+    let goal = Goal { order: vec![key.clone()], fraction: 1.0, ..Goal::default() };
+    let rel = scan_paths(st, lp, scan, parent, &goal, Rc::new(Equal::of(&scan.quals)))?;
+    let Some(path) = rel.sorted(std::slice::from_ref(&key), true).cloned() else { return Ok(None) };
+    Ok(Some(path.build(st)?))
 }
 
 /// The ways to scan one member that are of use for `goal`. The rows have the columns of the parent, and so their orders are
@@ -388,6 +415,92 @@ fn member_paths(
         rel.add(Path { disabled: choice.disabled, order, ..path });
     }
     Ok(Input { rel, keys: goal.order[..keys.len()].to_vec() })
+}
+
+enum Grouped {
+    /// One input for each partition of the table.
+    Yes(Vec<Input>),
+    No(Vec<Input>),
+}
+
+/// Make one input of the leaves of each partition that is partitioned itself, which the order of the table above does not
+/// reach into. The steps of run-time pruning count the leaves, so with them a partition of several stays as it is.
+fn by_partition(
+    st: &mut PlannerState,
+    tree: &[Member],
+    inputs: Vec<Input>,
+    goal: &Goal,
+    equal: &Rc<Equal>,
+    shape: &Shape,
+    pruned_at_run: bool,
+) -> Result<Grouped> {
+    let snap = st.ctx.env.snapshot().clone();
+    let counts: Vec<usize> = tree
+        .iter()
+        .map(|m| {
+            let mut leaves = Vec::new();
+            Member::leaves(std::slice::from_ref(m), &mut leaves, &snap);
+            leaves.len()
+        })
+        .collect();
+    if counts.iter().all(|c| *c <= 1) {
+        return Ok(Grouped::Yes(inputs));
+    }
+    if pruned_at_run || counts.iter().sum::<usize>() != inputs.len() {
+        return Ok(Grouped::No(inputs));
+    }
+    let mut rest = inputs.into_iter();
+    let mut out = Vec::with_capacity(tree.len());
+    for (member, count) in tree.iter().zip(counts) {
+        let mut own: Vec<Input> = rest.by_ref().take(count).collect();
+        if own.len() < 2 {
+            out.append(&mut own);
+            continue;
+        }
+        let keys = own.iter().map(|i| i.keys.len()).min().unwrap_or(0);
+        let keys = goal.order[..keys].to_vec();
+        let inner = Shape { vars: shape.vars.clone(), out: shape.out.clone(), rels: vec![member.rt], ..Shape::default() };
+        let rel = crate::append::paths(st, &own, goal, inner)?.with_equal(Rc::clone(equal));
+        out.push(Input { rel, keys });
+    }
+    Ok(Grouped::Yes(out))
+}
+
+/// The order in which the partitions `tree` follow each other, if their bounds do not interleave.
+#[allow(clippy::too_many_arguments)]
+fn partition_order_of(
+    st: &mut PlannerState,
+    rt: u32,
+    parent: &TableRef,
+    tree: &[Member],
+    vars: &[BoundExpr],
+    quals: &[BoundExpr],
+    goal: &Goal,
+    equal: &Rc<Equal>,
+) -> Result<Option<PartitionOrder>> {
+    let snap = st.ctx.env.snapshot().clone();
+    if goal.order.is_empty() {
+        return Ok(None);
+    }
+    let Some(rel) = snap.relation(parent.oid) else { return Ok(None) };
+    let Some(key) = &rel.partition_key else { return Ok(None) };
+    let bounds = st.partition_bounds(rel)?;
+    if !bounds.in_order(&tree.iter().map(|m| m.place).collect::<Vec<_>>()) {
+        return Ok(None);
+    }
+    let mut exprs = key.exprs.iter();
+    let mut keys = Vec::with_capacity(key.columns.len());
+    for (attnum, collation) in key.columns.iter().zip(bounds.collations()) {
+        let expr = match *attnum {
+            0 => match exprs.next() {
+                Some(stored) => crate::bitmap::key_expr(st, stored, parent.oid, rt)?,
+                None => None,
+            },
+            attnum => column_of(vars.iter().chain(goal.order.iter().map(|k| &k.expr)).chain(quals), rt, attnum),
+        };
+        keys.push((expr, collation));
+    }
+    Ok(Some(PartitionOrder { keys, equal: Rc::clone(equal) }))
 }
 
 /// The run-time pruning of the `Append` over the members `tree` of a partitioned table, if there is something to do.
