@@ -113,6 +113,7 @@ impl<'a> CatalogTxn<'a> {
                 expr_collations,
                 collations: key.items.iter().map(|i| i.collation.unwrap_or(0)).collect(),
                 opclasses: key.items.iter().map(|i| i.opclass.unwrap_or(0)).collect(),
+                placed_by_collation: true,
             };
             self.update_relation(table, |r| {
                 r.partition_key = Some(pk);

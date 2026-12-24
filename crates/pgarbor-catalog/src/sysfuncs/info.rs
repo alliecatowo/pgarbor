@@ -1274,6 +1274,7 @@ mod tests {
                         expr_collations: Vec::new(),
                         collations: vec![c],
                         opclasses: Vec::new(),
+                        placed_by_collation: true,
                     });
                     Ok(())
                 })
