@@ -349,12 +349,26 @@ pub fn validate_foreign_key(ex: &mut Executor, table: Oid, constraint: Oid) -> R
         }
         return Ok(());
     }
-    let fk = fk_td
+    // A table lists a key derived from a partitioned table's one under the oid of the key that
+    // declares it; a violation still names the constraint being validated.
+    let (declaring, name) = {
+        let snap = ex.cx.se.env.snapshot();
+        let mut found = snap.constraint(constraint);
+        let name = found.map(|c| c.name.clone());
+        while let Some(parent) = found.map(|c| c.parent).filter(|p| *p != 0) {
+            found = snap.constraint(parent);
+        }
+        (found.map_or(constraint, |c| c.oid), name)
+    };
+    let mut fk = fk_td
         .fks_out
         .iter()
-        .find(|f| f.oid == constraint)
+        .find(|f| f.oid == declaring)
         .cloned()
         .ok_or_else(|| PgError::internal(format!("foreign key {constraint} does not belong to relation {table}")))?;
+    if let Some(name) = name {
+        fk.name = name;
+    }
     let mut cursor = HeapCursor::new(fk_td.oid);
     while let Some((_rowid, row)) = cursor.next(ex, &fk_td, None)? {
         check_row(ex, &fk_td, &fk, &row)?;
