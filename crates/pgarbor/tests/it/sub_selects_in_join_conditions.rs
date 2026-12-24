@@ -74,12 +74,32 @@ fn conditions_inside_them_are_joined_below() {
 fn grouped_and_combined_sub_queries_are_joined_as_they_are() {
     check(&[
         (
-            "SET enable_hashjoin = off; SET enable_mergejoin = off; EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT b FROM u UNION SELECT a FROM v)",
-            "Nested Loop   Join Filter: (t.a = u.b)   ->  Seq Scan on t   ->  Materialize         ->  HashAggregate               Group Key: u.b               ->  Append                     ->  Seq Scan on u                     ->  Seq Scan on v",
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT b FROM u LIMIT 3)",
+            "Hash Semi Join   Hash Cond: (t.a = u.b)   ->  Seq Scan on t   ->  Hash         ->  Limit               ->  Seq Scan on u",
+        ),
+        (
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE a IN (SELECT b FROM u EXCEPT ALL SELECT a FROM v)",
+            "Hash Join   Hash Cond: (t.a = u.b)   ->  Seq Scan on t   ->  Hash         ->  HashAggregate               Group Key: u.b               ->  HashSetOp Except All                     ->  Seq Scan on u                     ->  Seq Scan on v",
+        ),
+        (
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE (a, b) IN (SELECT a, max(b) FROM u GROUP BY a)",
+            "Hash Join   Hash Cond: ((t.a = u.a) AND (t.b = (max(u.b))))   ->  Seq Scan on t   ->  Hash         ->  HashAggregate               Group Key: u.a               ->  Seq Scan on u",
         ),
         (
             "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT max(b) FROM u GROUP BY a) ORDER BY 1) r",
             "",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT b FROM u UNION SELECT a FROM v) ORDER BY 1) r",
+            "(1) (3) (4)",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT a FROM u GROUP BY a, b) ORDER BY 1) r",
+            "(1) (3)",
+        ),
+        (
+            "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT b FROM u GROUP BY GROUPING SETS ((b), (b))) ORDER BY 1) r",
+            "(1)",
         ),
         (
             "SELECT r::text FROM (SELECT a FROM t WHERE a IN (SELECT b FROM u WHERE u.a > t.b UNION ALL SELECT a FROM v WHERE v.a > t.b) ORDER BY 1) r",

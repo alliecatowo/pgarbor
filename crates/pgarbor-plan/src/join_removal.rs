@@ -2,7 +2,8 @@
 //!
 //! A left join gives the rows of its left side, each once, when a unique index lets at most one row of the other table
 //! match and nothing above the join reads a column of that table.
-use pgarbor_catalog::model::acl_mode;
+use pgarbor_catalog::index_am::{default_opclass, opclass_family};
+use pgarbor_catalog::model::{acl_mode, IndexMethod};
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, RulePrivilege};
 
@@ -66,21 +67,7 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
             let mut tables = Vec::new();
             match &scan.source {
                 ScanSource::Table { table, is_virtual: false } if is_unique_by(st, other, &keys) => tables.push(table.clone()),
-                ScanSource::Subquery(query) => {
-                    let slot = |(k, _): &(BoundExpr, Vec<pgarbor_common::Oid>)| {
-                        let column = match &k.kind {
-                            ExprKind::Collate(c) => &c.arg,
-                            _ => k,
-                        };
-                        let ExprKind::Column(c) = &column.kind else { return None };
-                        let slot = usize::try_from(c.attnum - 1).ok()?;
-                        slot_collations(query, slot)?.into_iter().all(|u| collations_agree(st, u, k.collation)).then_some(slot)
-                    };
-                    let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
-                    if !is_distinct_for(query, &slots) || !plain_reads(query, &mut tables) {
-                        return Ok(false);
-                    }
-                }
+                ScanSource::Subquery(query) if is_unique_by(st, other, &keys) && plain_reads(query, &mut tables) => {}
                 _ => return Ok(false),
             }
             for table in tables {
@@ -100,6 +87,26 @@ fn remove_one(st: &mut PlannerState, plan: &mut LogicalPlan) -> Result<bool> {
     removed.rels.sort_unstable();
     *plan = removed;
     Ok(true)
+}
+
+/// Whether at most one row of `query`, range entry `rt`, has given values of `keys`. Each key comes with the families
+/// of the operator that compares it, one of which has to be the family that the sub-query tells rows apart by.
+pub(crate) fn query_unique_by(st: &PlannerState, query: &LogicalPlan, rt: u32, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
+    let slot = |(k, families): &(BoundExpr, Vec<pgarbor_common::Oid>)| {
+        let column = match &k.kind {
+            ExprKind::Collate(c) => &c.arg,
+            _ => k,
+        };
+        let ExprKind::Column(c) = &column.kind else { return None };
+        let own = default_opclass(st.ctx.env, column.ty.oid, IndexMethod::Btree).and_then(|o| opclass_family(st.ctx.env, o));
+        if c.levels_up != 0 || c.rt_index != rt || !own.is_some_and(|f| families.contains(&f)) {
+            return None;
+        }
+        let slot = usize::try_from(c.attnum - 1).ok()?;
+        slot_collations(query, slot)?.into_iter().all(|u| collations_agree(st, u, k.collation)).then_some(slot)
+    };
+    let slots: Vec<usize> = keys.iter().filter_map(slot).collect();
+    is_distinct_for(query, &slots)
 }
 
 /// The collations that the column at `slot` of the sub-query may be told apart by, `None` if they are not known.

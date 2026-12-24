@@ -495,12 +495,17 @@ pub(crate) fn equality_families(st: &PlannerState, operator: pgarbor_common::Oid
     st.ctx.env.families_of(operator, IndexMethod::Btree.am_oid(), 3)
 }
 
-/// Whether a unique index lets at most one row of `side` have given values of `keys` (`innerrel_is_unique`). Each key
+/// Whether a unique index, or how a sub-query is made, lets at most one row of `side` have given values of `keys`
+/// (`innerrel_is_unique`). Each key
 /// comes with the families of the operator that compares it: an index that tells values apart by another equality
 /// says nothing about this one (`relation_has_unique_index_for`).
 pub(crate) fn is_unique_by(st: &PlannerState, side: &LogicalPlan, keys: &[(BoundExpr, Vec<pgarbor_common::Oid>)]) -> bool {
     let LogicalNode::Scan(scan) = &side.node else { return false };
-    let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
+    let table = match &scan.source {
+        ScanSource::Table { table, is_virtual: false } => table,
+        ScanSource::Subquery(query) => return crate::join_removal::query_unique_by(st, query, scan.rt_index, keys),
+        _ => return false,
+    };
     // The unique index of a partitioned table holds over its partitions; the one of an inheritance parent does not.
     let partitioned = || st.ctx.env.snapshot().relation(table.oid).is_some_and(|r| r.kind == pgarbor_catalog::model::RelKind::PartitionedTable);
     if st.is_inherit_scan(side.level, scan.rt_index) && !partitioned() {

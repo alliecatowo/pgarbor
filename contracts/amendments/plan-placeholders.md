@@ -41,6 +41,8 @@ PostgreSQL.
   the first pair of inputs that it tried.
 - In `MERGE`, a whole row of a table inside a source that is a join is NULL without a partner; PostgreSQL gives a row of
   NULLs with the VIRTUAL columns computed from them.
+- A semijoin whose inner side is provably unique is not made a plain join before the search (`reduce_unique_semijoins`), so
+  it shows as `Semi Join` where PostgreSQL may show a plain join, also with the sides exchanged.
 - UPDATE, DELETE and MERGE do not merge the sub-queries of their `FROM` clause.
 - A `UNION ALL` in `FROM` keeps its inputs as sub-queries where they compute something.
 
