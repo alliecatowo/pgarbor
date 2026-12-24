@@ -108,6 +108,8 @@ pub trait ExecTxn: KvWrite {
     /// Rows with long values were written: builds that do not know their header must refuse the file.
     /// Nothing to do for a view that is not backed by a database file.
     fn note_long_values(&mut self) {}
+    /// A built-in operator family got a stored copy: builds that do not know such copies must refuse the file.
+    fn note_builtin_family_members(&mut self) {}
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -976,6 +978,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn note_long_values(&mut self) {
         self.txn_mut().require_feature(pgarbor_core::FEATURE_LONG_VALUES);
+    }
+    fn note_builtin_family_members(&mut self) {
+        self.txn_mut().require_feature(pgarbor_core::FEATURE_BUILTIN_FAMILY_MEMBERS);
     }
     fn end_and_restart(
         &mut self,

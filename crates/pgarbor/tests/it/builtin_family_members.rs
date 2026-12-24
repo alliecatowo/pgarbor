@@ -140,3 +140,26 @@ fn an_added_operator_that_differs_from_the_comparison_decides() {
     );
     assert_eq!(rows(&mut s, "SELECT x FROM a WHERE x =!= 5::oid"), Vec::<Vec<Datum>>::new());
 }
+
+#[test]
+fn a_file_with_a_changed_builtin_family_is_refused_by_builds_that_do_not_know_the_change() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("families.pga");
+    // The feature flags of the newest superblock slot (offsets as in `long_value_file_format`).
+    let flags = || {
+        let bytes = std::fs::read(&path).expect("read");
+        let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().expect("word"));
+        let newest = if word(4096 + 48) > word(48) { 4096 } else { 0 };
+        word(newest + 16)
+    };
+    let run = |sql: &str| {
+        let db = Database::open(&path, Default::default()).expect("open");
+        execute(&mut crate::support::session(&db, "main"), sql);
+    };
+    Database::create(&path, Default::default()).expect("create");
+    run("CREATE TABLE t (a int)");
+    assert_eq!(flags() & pgarbor_storage::FEATURE_BUILTIN_FAMILY_MEMBERS, 0);
+    run("CREATE FUNCTION c(int4, oid) RETURNS int4 LANGUAGE internal IMMUTABLE STRICT AS 'btint4cmp';
+         ALTER OPERATOR FAMILY integer_ops USING btree ADD FUNCTION 1 (int4, oid) c(int4, oid)");
+    assert_ne!(flags() & pgarbor_storage::FEATURE_BUILTIN_FAMILY_MEMBERS, 0);
+}
