@@ -84,6 +84,8 @@ pub(crate) struct Special {
     pub id: u32,
     /// What has to be joined on either side before.
     pub min_left: Relids,
+    /// The entries of the left side that the condition reads. `min_left` is the whole side where it reads none.
+    pub read_left: Relids,
     pub min_right: Relids,
     /// What the statement has on either side.
     pub left: Relids,
@@ -618,6 +620,7 @@ impl Problem {
             kind,
             id,
             min_left: left,
+            read_left: Relids::EMPTY,
             min_right: right,
             left,
             right,
@@ -638,6 +641,7 @@ impl Problem {
         let strict = self.not_all_null(quals)?;
         out.strict = strict.meets(left);
         let mut min_left = named.and(left);
+        out.read_left = min_left;
         let mut min_right = named.or(inner).and(right);
         let (mut below_left, mut below_right) = (Relids::EMPTY, Relids::EMPTY);
         let half = matches!(kind, Kind::Semi | Kind::Anti);
