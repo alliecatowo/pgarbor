@@ -237,12 +237,21 @@ fn check_row(ex: &mut Executor, fk_td: &TableDesc, fk: &FkDesc, row: &[Datum], p
     if key.iter().any(Datum::is_null) {
         return Err(mixed_nulls_error(fk));
     }
-    check_child_key(ex, fk_td, fk, &key, per_row)
+    let before = ex.cx.se.env.snapshot().clone();
+    lock_checked_tree(ex, fk.ref_table, LockMode::RowShare)?;
+    if before.ptr_eq(ex.cx.se.env.snapshot()) {
+        return check_child_key(ex, fk_td, fk, &key, per_row);
+    }
+    // The index that holds the key may have been replaced while the lock was waited for.
+    let (fk_td, mut current) = find_fk(ex, fk_td.oid, fk.oid)?;
+    current.name.clone_from(&fk.name);
+    check_child_key(ex, &fk_td, &current, &key, per_row)
 }
 
 /// Fire an [`AfterEvent::FkAction`]: run the referential action of `fk` for a referenced key that was
 /// deleted (`new_key` None) or updated to `new_key` (module docs).
 pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], new_key: Option<&[Datum]>) -> Result<()> {
+    lock_referencing(ex, fk, new_key.is_some())?;
     let ref_td = table_desc(&*ex.cx, table)?;
     let referencing: Vec<FkDesc> = ref_td.fks_in.iter().filter(|f| f.oid == fk).cloned().collect();
     // A referential action is not checked against the running statement's WITH CHECK OPTIONs.
@@ -269,6 +278,17 @@ pub fn fire_action(ex: &mut Executor, table: Oid, fk: Oid, old_key: &[Datum], ne
     ex.cx.stmt.wco = outer_wco;
     ex.cx.stmt.written = outer_written;
     result
+}
+
+/// The table lock of the query that the action of `fk` runs on the referencing table.
+fn lock_referencing(ex: &mut Executor, fk: Oid, update: bool) -> Result<()> {
+    let found = ex.cx.se.env.snapshot().constraint(fk).and_then(|c| c.fk.as_ref().map(|f| (c.table, f)));
+    let (table, f) = found.ok_or_else(|| PgError::internal("foreign key constraint is missing"))?;
+    let mode = match if update { f.on_update } else { f.on_delete } {
+        FkAction::NoAction | FkAction::Restrict => LockMode::RowShare,
+        FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault => LockMode::RowExclusive,
+    };
+    lock_checked_tree(ex, table, mode)
 }
 
 /// Run `body` as the owner of `table`, as PG runs referential actions.
@@ -924,8 +944,25 @@ fn check_query_sql(ex: &Executor, ref_td: &TableDesc, fk: &FkDesc, ref_types: &[
     ))
 }
 
+/// Lock `relid` and the partitions it has by then, before anything of them is described for the query.
+fn lock_checked_tree(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
+    if ex.rt.checked_tables.contains(&(relid, mode)) {
+        return Ok(());
+    }
+    lock_checked_table(ex, relid, mode)?;
+    let env = ex.cx.se.env.clone();
+    let snapshot = env.snapshot();
+    if snapshot.is_partitioned(relid) {
+        for member in snapshot.inheritance_tree(relid).into_iter().skip(1) {
+            lock_checked_table(ex, member, mode)?;
+        }
+    }
+    Ok(())
+}
+
 /// The table lock of a check's query, once for each statement: ROW SHARE for `SELECT ... FOR KEY SHARE`, ROW
-/// EXCLUSIVE for an action that writes.
+/// EXCLUSIVE for an action that writes. What holders of conflicting locks committed counts from here on, so a
+/// caller describes the table only after this.
 fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<()> {
     if ex.rt.checked_tables.contains(&(relid, mode)) {
         return Ok(());
@@ -936,6 +973,7 @@ fn lock_checked_table(ex: &mut Executor, relid: Oid, mode: LockMode) -> Result<(
     for index in env.snapshot().indexes_of(relid) {
         ex.txn().lock_more(index.oid, mode)?;
     }
+    crate::utility::follow_definitions(ex.cx)?;
     ex.rt.checked_tables.push((relid, mode));
     Ok(())
 }
