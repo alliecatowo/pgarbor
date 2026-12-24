@@ -642,6 +642,13 @@ mod tests {
     }
 
     #[test]
+    fn variadic_array_passed_as_array_matches_no_function() {
+        // PG 18.6: `function int4multirange(int4range[]) does not exist`; only VARIADIC passes the array.
+        let e = resolve("int4multirange", &[oids::INT4RANGE_ARRAY]).unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::UNDEFINED_FUNCTION);
+    }
+
+    #[test]
     fn concat_variadic_any() {
         let r = resolve("concat", &[oids::INT4, oids::UNKNOWN]).unwrap();
         assert_eq!(r.ret.oid, oids::TEXT);

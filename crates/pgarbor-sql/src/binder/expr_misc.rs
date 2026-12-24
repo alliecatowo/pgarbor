@@ -448,7 +448,7 @@ pub fn bind_field_access(b: &mut Binder, e: &Expr, ec: ExprCtx) -> Result<BoundE
             cur = bind_subscripts(b, cur, &rest[start..idx], ec)?;
         } else {
             if let AccessExpr::Dot(field_expr) = &rest[idx] {
-                cur = bind_dot(b, cur, field_expr)?;
+                cur = bind_dot(b, cur, field_expr, ec)?;
             }
             idx += 1;
         }
@@ -889,12 +889,28 @@ fn field_number(i: usize) -> Result<i16> {
 }
 
 /// `.name` / `.*` / `.1` after a value (one step of a field chain).
-fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr) -> Result<BoundArg> {
+fn bind_dot(b: &mut Binder, cur: BoundArg, field_expr: &Expr, ec: ExprCtx) -> Result<BoundArg> {
     match field_expr {
         Expr::Identifier(id) => {
             let pos = b.pos_span(id.span);
             // PG points an unknown field at the value it was taken from.
-            let expr = select_field(b, cur.expr, id, cur.pos.or(pos))?;
+            let found = select_field(b, cur.expr.clone(), id, cur.pos.or(pos));
+            let expr = match found {
+                Ok(expr) => expr,
+                Err(missing) if missing.sqlstate == SqlState::UNDEFINED_COLUMN => {
+                    // PG `ParseComplexProjection`: a name that is no field of the composite is a function
+                    // of that composite (`(p.hobbies).equipment` is `equipment(p.hobbies)`). Without such a
+                    // function the column error stands.
+                    let name = b.ident(id);
+                    let args = vec![BoundArg::new(cur.expr, cur.pos)];
+                    match super::expr_func::resolve_and_build_call(b, None, &name, args, vec![None], false, pos, ec) {
+                        Ok(call) => call,
+                        Err(e) if e.sqlstate == SqlState::UNDEFINED_FUNCTION => return Err(missing),
+                        Err(e) => return Err(e),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
             Ok(BoundArg::new(expr, pos))
         }
         Expr::Wildcard(_) => Err(PgError::new(

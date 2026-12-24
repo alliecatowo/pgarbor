@@ -50,7 +50,8 @@ use pgarbor_branches::{
     PurgeFilter, ResetOptions, ResetReport, ResetTarget,
 };
 use crate::rowmarks::RowMarks;
-use pgarbor_common::{BranchId, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
+use pgarbor_common::{BranchId, KvIter, KvRead, KvWrite, Oid, PgError, Result, Severity, SqlState, TxnId};
+use std::ops::Bound;
 use pgarbor_storage::format::superblock::now_unix_ms;
 #[cfg(not(target_arch = "wasm32"))]
 use pgarbor_storage::OsVfs;

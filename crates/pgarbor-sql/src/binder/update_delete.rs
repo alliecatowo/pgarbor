@@ -49,6 +49,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_types::{oids, TypeId};
 use sqlparser::ast::helpers::attached_token::AttachedToken;
 use sqlparser::ast::{
+    TableWithJoins,
     Assignment, AssignmentTarget, Delete, Expr, FromTable, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     Ident, ObjectName, ObjectNamePart, Query, Spanned, TableFactor, Update, UpdateTableFromKind,
 };
@@ -63,6 +64,7 @@ use super::scope::{mark_access, AccessKind, QueryScope, ScopeKind};
 use super::target_table::{open_target_table, DmlKind};
 use crate::diag;
 use crate::ir::{
+    FromItem,
     AssignTarget, Assignment as BoundAssignment, BoundDelete, BoundExpr, BoundStatement, BoundUpdate, DistinctSpec, ExprKind, QueryBody,
     RangeEntry, RowExpr, SubLink, SubLinkKind, TargetColumn, TargetTable,
 };
@@ -216,11 +218,27 @@ fn current_of_cursor(e: &Expr) -> Option<&Ident> {
     }
 }
 
+/// The FROM or USING items of an UPDATE or DELETE, which cannot read the target table (PG `transformUpdateStmt`).
+fn bind_beside_target(b: &mut Binder, items: &[TableWithJoins]) -> Result<Vec<FromItem>> {
+    let target = b.scope()?.namespace.len();
+    let hide = |b: &mut Binder, hidden: bool| -> Result<()> {
+        for item in b.scope_mut()?.namespace.iter_mut().take(target) {
+            item.lateral_only = hidden;
+            item.lateral_ok = !hidden;
+        }
+        Ok(())
+    };
+    hide(b, true)?;
+    let from = bind_from_clause(b, items)?;
+    hide(b, false)?;
+    Ok(from)
+}
+
 fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
     let (mut target, target_rt) = open_target_table(b, name, alias, DmlKind::Update, false)?;
     // `open_target_table` already put the target in the namespace (SET, WHERE, RETURNING); FROM items follow.
     let from = match &u.from {
-        Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_from_clause(b, items)?,
+        Some(UpdateTableFromKind::BeforeSet(items)) | Some(UpdateTableFromKind::AfterSet(items)) => bind_beside_target(b, items)?,
         None => Vec::new(),
     };
     let assignments = bind_assignments(b, &u.assignments, &target, target_rt)?;
@@ -252,7 +270,7 @@ fn bind_update_in_scope(b: &mut Binder, u: &Update, name: &ObjectName, alias: Op
 fn bind_delete_in_scope(b: &mut Binder, d: &Delete, name: &ObjectName, alias: Option<&Ident>) -> Result<BoundStatement> {
     let (target, target_rt) = open_target_table(b, name, alias, DmlKind::Delete, false)?;
     let using = match &d.using {
-        Some(items) => bind_from_clause(b, items)?,
+        Some(items) => bind_beside_target(b, items)?,
         None => Vec::new(),
     };
     let where_ = match &d.selection {

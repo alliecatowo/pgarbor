@@ -349,7 +349,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("proisstrict", d::bool_(p.strict))
         .set("proretset", d::bool_(p.retset))
         .set("provolatile", d::char_(p.volatility.as_char() as u8))
-        .set("proparallel", d::char_(catalog_data::builtin_parallel(p.oid)))
+        .set("proparallel", d::char_(pgarbor_types::catalog_data::builtin_parallel(p.oid)))
         .set("pronargs", d::int2(p.nargs as i16))
         .set("pronargdefaults", d::int2(p.ndefaults as i16))
         .set("prorettype", d::oid(p.ret))
@@ -365,7 +365,7 @@ fn builtin_proc_row(schema: &'static SystemRel, p: &BuiltinProc, snap: &CatalogS
         .set("prosrc", d::text(prosrc))
         .set(
             "probin",
-            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { Datum::Null },
+            if builtin::PLPGSQL_HANDLERS.contains(&p.oid) { d::text("$libdir/plpgsql") } else { builtin_probin(p.oid).map_or(Datum::Null, |s| d::text(&s)) },
         )
         .set("prosqlbody", Datum::Null)
         .set("proconfig", Datum::Null)
@@ -653,4 +653,12 @@ mod tests {
         let env = env_with(Vec::new());
         assert_eq!(scan(&PgLanguage, &env, Vec::new()).len(), 4);
     }
+}
+
+/// `probin` of a built-in C function (PostgreSQL's catalog data), None for other procs.
+fn builtin_probin(oid: Oid) -> Option<String> {
+    pgarbor_types::catalog_data::BUILTIN_PROBIN
+        .iter()
+        .find(|(o, _)| *o == oid)
+        .map(|(_, probin)| (*probin).to_string())
 }

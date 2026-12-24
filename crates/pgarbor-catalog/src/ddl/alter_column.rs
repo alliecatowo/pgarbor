@@ -937,6 +937,16 @@ impl<'a> CatalogTxn<'a> {
                     column, rel.name
                 )));
             }
+            if snap.publication_rels().iter().any(|m| m.relid == table) {
+                return Err(PgError::new(
+                    SqlState::FEATURE_NOT_SUPPORTED,
+                    "ALTER TABLE / SET EXPRESSION is not supported for virtual generated columns in tables that are part of a publication",
+                )
+                .with_detail(format!(
+                    "Column \"{}\" of relation \"{}\" is a virtual generated column.",
+                    column, rel.name
+                )));
+            }
         }
         if gk == GeneratedKind::Stored {
             self.refuse_row_type_use(&rel)?;
@@ -1632,6 +1642,13 @@ impl<'a> CatalogTxn<'a> {
             return Ok(());
         }
         let snap = self.snapshot()?;
+        if persistence == Persistence::Unlogged && snap.publication_rels().iter().any(|m| m.relid == table) {
+            return Err(PgError::new(
+                SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("cannot change table \"{}\" to unlogged because it is part of a publication", rel.name),
+            )
+            .with_detail("Unlogged relations cannot be replicated."));
+        }
         if persistence == Persistence::Permanent {
             // A permanent table must not reference an unlogged one.
             for c in snap.constraints_of(table) {

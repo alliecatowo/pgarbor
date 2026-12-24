@@ -48,8 +48,8 @@ use pgarbor_plan::inherit::{attribute_map, map_columns};
 use pgarbor_sql::binder::context::ExprCtx;
 use pgarbor_sql::binder::ddl_ext::rebind_statistics_expression;
 use pgarbor_sql::binder::stored::{bind_stored_default, bind_stored_expr_collation};
-use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use std::borrow::Cow;
+use pgarbor_sql::binder::{BindContext, BindSession, Binder};
 use pgarbor_sql::SourceMap;
 use pgarbor_sql::ir::{AlterRelKeyword, AlterTableCmd, BoundAlterTable, BoundExpr, DetachMode};
 

@@ -632,12 +632,12 @@ mod tests {
     fn grouping_reads_mask_slot() {
         // GROUPING(k0, k1) with k1 not grouped (mask bit 1 set): 0*2 + 1 = 1.
         let g = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0, 1], mask_slot: Some(0) })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0, 1], mask_slot: Some(0), levels_up: 0 })),
             TypeId::INT4,
         );
         assert_eq!(run_with(&g, &[Datum::Int8(0b10)], Vec::new()).unwrap(), Datum::Int4(1));
         let unresolved = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         assert_eq!(run(&unresolved).unwrap_err().sqlstate.code(), "XX000");

@@ -18,7 +18,7 @@
 //! | `pg_current_wal_lsn()`, `pg_current_wal_insert_lsn()`, `pg_current_wal_flush_lsn()` | `ExecTxn::commit_position`: the durable end of the commit log. |
 //! | `pg_last_committed_xact()` | 0A000 (`track_commit_timestamp` is off in PG by default: `could not get commit timestamp data`, 55000, HINT `Make sure the configuration parameter "track_commit_timestamp" is set.`). |
 //! | `pg_notify(channel, payload)` | `services.notify`; returns void. NULL channel -> 22004 `channel name cannot be empty`... (PG: empty string error `channel name cannot be empty`). |
-//! | `pg_notification_queue_usage()` | 0: there is no bounded queue to fill. |
+//! | `pg_notification_queue_usage()` | `services.notification_queue_usage()`: what listeners have yet to read. |
 //! | `pg_listening_channels()` (set-returning) | `services.listening_channels()` one text row each. |
 //! | `pg_cancel_backend(pid)`, `pg_terminate_backend(pid[, timeout])` | the rights of the current user over `services.backend_role(pid)`, then `services.cancel_backend(pid, terminate)`. |
 //! | `pg_reload_conf()` | `services.reload_config()`, then true. |
@@ -116,6 +116,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
     EXEC_OWNED.contains(&proc.name)
         || pgarbor_types::func::TRIGGER_PROCS.contains(&proc.name)
         || crate::large_object::handles(proc.name)
+        || crate::stats_import::NAMES.contains(&proc.name)
         || crate::xml_map::handles(proc.name)
         || crate::relsize::NAMES.contains(&proc.name)
         || index_method::functions::NAMES.contains(&proc.name)
@@ -126,7 +127,9 @@ pub fn handles(proc: &BuiltinProc) -> bool {
 
 /// Evaluate an exec-owned scalar function (module docs).
 pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[TypeId]) -> Result<Datum> {
-    let _ = arg_types;
+    if crate::stats_import::NAMES.contains(&proc.name) {
+        return crate::stats_import::call(ex, proc.name, args, arg_types);
+    }
     if matches!(proc.prosrc, "xid_age" | "mxid_age") {
         let xid = args.first().and_then(Datum::as_oid).ok_or_else(|| bad_arg(0))?;
         return Ok(Datum::Int4(if proc.prosrc == "xid_age" {
@@ -539,9 +542,7 @@ fn call_named(ex: &mut Executor, name: &str, args: &[Datum]) -> Result<Datum> {
             ex.se().services.notify(channel, payload)?;
             Ok(void_result())
         }
-        // Notifications are handed to their listeners at commit and never accumulate in a bounded
-        // shared queue, so the occupied fraction is zero, as PostgreSQL reports for an empty queue.
-        "pg_notification_queue_usage" => Ok(Datum::Float8(0.0)),
+        "pg_notification_queue_usage" => Ok(Datum::Float8(ex.se().services.notification_queue_usage())),
         "pg_listening_channels" => Err(PgError::internal(
             "set-returning function pg_listening_channels called in a scalar position",
         )),
@@ -610,7 +611,10 @@ fn signal_backend(ex: &Executor, pid: i32, terminate: bool) -> Result<bool> {
     let target = se.env.snapshot().role_by_name(&target).map_or(0, |r| r.oid);
     let graph = RoleGraph::build(se.env.snapshot(), se.env.database())?;
     check_may_signal(&graph, se.env.current_user(), &[target], terminate)?;
-    se.services.cancel_backend(pid, terminate)
+    let signalled = se.services.cancel_backend(pid, terminate)?;
+    // A backend that signalled itself acts on the signal at once.
+    ex.check_interrupts()?;
+    Ok(signalled)
 }
 
 /// Whether `me` may signal the backends that the roles `targets` logged in to: those of a superuser are for superusers

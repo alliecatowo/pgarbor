@@ -51,6 +51,11 @@ use crate::txn::kv_scan_vec;
 const PREFIX: &[u8; 8] = b"\0\0\0\x03spc:";
 /// Bytes of a page for tuples and their line pointers.
 const CAPACITY: usize = PAGE_SIZE - PAGE_HEADER;
+/// PG `MaxHeapTupleSize`: a page minus its header and one line pointer.
+const MAX_HEAP_TUPLE: usize = PAGE_SIZE - 32;
+/// PG `nearlyEmptyFreeSpace` (hio.c): a page this empty counts as empty for a large tuple, so a
+/// low-fillfactor table does not extend the relation for every such tuple.
+const NEARLY_EMPTY: usize = MAX_HEAP_TUPLE - (291 / 8) * 4;
 /// Records read at a time.
 const BATCH: usize = 256;
 /// `REL_TRUNCATE_MINIMUM` and `REL_TRUNCATE_FRACTION`: the empty pages worth returning.
@@ -137,11 +142,11 @@ struct DeadRow {
     entries: u64,
     /// TOAST chunks of dead versions, and the bytes they and their line pointers take.
     chunks: u64,
+    chunk_bytes: u64,
     /// Index entries of versions that VACUUM left behind on a page the row has since moved off, and
     /// that page. Their line pointers are all that is left there.
     left: u64,
     left_page: u64,
-    chunk_bytes: u64,
 }
 
 /// Bytes a row of a TOAST table takes on its page.
@@ -165,9 +170,9 @@ impl DeadRow {
             stubs: n.next()?,
             entries: n.next()?,
             chunks: n.next()?,
+            chunk_bytes: 0,
             left: 0,
             left_page: 0,
-            chunk_bytes: 0,
         };
         // Records of older files end here or after one of the two later additions.
         let rest = n.0.iter().filter(|&&byte| byte & 0x80 == 0).count();
@@ -436,7 +441,10 @@ impl Pages {
     /// Store on the first page with room, else on a new one, which takes any tuple.
     fn insert(&mut self, need: usize) -> u32 {
         while let Some(used) = self.used.get_mut(self.cursor) {
-            if *used == 0 || *used + need + self.reserve <= CAPACITY {
+            // PG `RelationGetBufferForTuple`: the room wanted is the tuple plus the fillfactor
+            // reserve, but never less than a nearly empty page once that exceeds it.
+            let wanted = if need + self.reserve > NEARLY_EMPTY { need.max(NEARLY_EMPTY) } else { need + self.reserve };
+            if *used == 0 || *used + wanted <= CAPACITY {
                 *used += need;
                 return Pages::page(self.cursor);
             }
@@ -478,9 +486,6 @@ pub(crate) struct Survey {
     later: Vec<Later>,
     /// Pages with a dead tuple or line pointer an index references.
     referenced: Vec<bool>,
-    /// Rows whose dead version needs an index entry only because the row moved off its page, and
-    /// that page, in row id order.
-    moved: Vec<(u64, u32)>,
     /// Rows with a lower id were on all-visible pages after the last VACUUM
     /// (`RelationStats::visible_below`), and the pages that changed since.
     visible_below: u64,
@@ -491,6 +496,9 @@ pub(crate) struct Survey {
     recent: Vec<bool>,
     /// The first row one of those transactions inserted: VACUUM marks no page all-visible that has it or a later one.
     fresh_from: Option<u64>,
+    /// Rows whose dead version needs an index entry only because the row moved off its page, and
+    /// that page, in row id order.
+    moved: Vec<(u64, u32)>,
     /// Pages of the live rows ([`SpaceMap::runs`]). A run also starts after each row in `later`.
     runs: Vec<(u64, u32)>,
     after_gap: bool,
@@ -546,12 +554,12 @@ impl Survey {
             },
             later: Vec::new(),
             referenced: Vec::new(),
-            moved: Vec::new(),
             visible_below,
             changed: Vec::new(),
             recent_from,
             recent: Vec::new(),
             fresh_from: None,
+            moved: Vec::new(),
             runs: Vec::new(),
             after_gap: false,
             last_live: None,
@@ -743,12 +751,12 @@ impl Survey {
             last_live: self.last_live,
             runs,
             referenced: self.referenced,
-            moved: self.moved,
             visible_below: self.visible_below,
             changed: self.changed,
             recent_from: self.recent_from,
             recent: self.recent,
             fresh_from: self.fresh_from,
+            moved: self.moved,
             compact: self.is_compact.then(|| self.compact.pages()),
             compact_pages: self.compact.pages(),
             horizon: self.last_rowid.saturating_add(1),
@@ -877,12 +885,12 @@ pub(crate) struct HeapSpace {
     last_live: Option<u32>,
     runs: Vec<(u64, u32)>,
     referenced: Vec<bool>,
-    moved: Vec<(u64, u32)>,
     visible_below: u64,
     changed: Vec<bool>,
     recent_from: u64,
     recent: Vec<bool>,
     fresh_from: Option<u64>,
+    moved: Vec<(u64, u32)>,
     /// First row id no row of the table has had.
     pub horizon: u64,
     toast: ToastSpace,
@@ -1183,4 +1191,20 @@ pub(crate) fn index_built(cx: &mut ExecContext, index: Oid, pages: u32, missing:
 
 fn fillfactor(options: &[String]) -> u32 {
     options.iter().find_map(|o| o.strip_prefix("fillfactor=")).and_then(|v| v.parse().ok()).unwrap_or(100)
+}
+
+#[cfg(test)]
+mod pages_tests {
+    use super::*;
+
+    /// PG `large_tuple_test` (insert.sql): with fillfactor 10 a 1000-byte tuple still goes on the page
+    /// that holds a small tuple, because a page with room for a nearly empty page counts as empty.
+    #[test]
+    fn a_large_tuple_fits_the_low_fillfactor_page_it_is_put_on() {
+        let reserve = PAGE_SIZE * (100 - 10) / 100;
+        let mut pages = Pages { reserve, used: Vec::new(), cursor: 0 };
+        assert_eq!(pages.insert(32), 0);
+        assert_eq!(pages.insert(1030), 0);
+        assert_eq!(pages.used.len(), 1);
+    }
 }

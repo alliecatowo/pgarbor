@@ -59,6 +59,8 @@ pub struct ShellSettings {
 pub struct Conditional {
     pub active: bool,
     pub taken: bool,
+    /// `\else` was read, so no other branch may follow.
+    pub seen_else: bool,
 }
 
 impl ShellSettings {
@@ -345,12 +347,13 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
             let running = !settings.skipping();
             let value = if running { evaluate(ctx, arg) } else { Some(false) };
             settings.conditionals.push(match value {
-                Some(value) => Conditional { active: value && running, taken: value || !running },
-                None => Conditional { active: false, taken: true },
+                Some(value) => Conditional { active: value && running, taken: value || !running, seen_else: false },
+                None => Conditional { active: false, taken: true, seen_else: false },
             });
         }
         "elif" => match settings.conditionals.last().copied() {
             None => write_diagnostic(ctx, "\\elif: no matching \\if"),
+            Some(block) if block.seen_else => write_diagnostic(ctx, "\\elif: cannot occur after \\else"),
             Some(block) if block.taken => {
                 if let Some(top) = settings.conditionals.last_mut() {
                     top.active = false;
@@ -360,16 +363,16 @@ fn conditional(ctx: &mut Ctx, settings: &mut ShellSettings, command: &str, arg: 
                 let value = evaluate(ctx, arg);
                 if let Some(top) = settings.conditionals.last_mut() {
                     *top = match value {
-                        Some(value) => Conditional { active: value, taken: value },
-                        None => Conditional { active: false, taken: true },
+                        Some(value) => Conditional { active: value, taken: value, seen_else: false },
+                        None => Conditional { active: false, taken: true, seen_else: false },
                     };
                 }
             }
         },
         "else" => match settings.conditionals.last_mut() {
             None => write_diagnostic(ctx, "\\else: no matching \\if"),
-            Some(top) if top.taken => top.active = false,
-            Some(top) => *top = Conditional { active: true, taken: true },
+            Some(top) if top.seen_else => write_diagnostic(ctx, "\\else: cannot occur after \\else"),
+            Some(top) => *top = Conditional { active: !top.taken, taken: true, seen_else: true },
         },
         _ => {
             if settings.conditionals.pop().is_none() {

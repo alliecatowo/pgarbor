@@ -105,7 +105,7 @@ impl CatalogData {
             ObjKind::RoleMembership => self.memberships.remove(&oid).is_some(),
             ObjKind::Database => self.databases.remove(&oid).is_some(),
             ObjKind::Trigger => self.triggers.remove(&oid).is_some(),
-            ObjKind::Ext => self.ext.remove(&oid).is_some(),
+            ObjKind::Ext | ObjKind::Subscription => self.ext.remove(&oid).is_some(),
             ObjKind::Stats => self.stats.remove(&oid).is_some(),
             ObjKind::Tablespace => self.tablespaces.remove(&oid).is_some(),
             ObjKind::ParameterAcl => self.parameter_acls.remove(&oid).is_some(),
@@ -127,7 +127,7 @@ impl CatalogData {
             ObjKind::RoleMembership => CatalogObject::RoleMembership(self.memberships.get(&oid)?.clone()),
             ObjKind::Database => CatalogObject::Database(self.databases.get(&oid)?.clone()),
             ObjKind::Trigger => CatalogObject::Trigger(self.triggers.get(&oid)?.clone()),
-            ObjKind::Ext => CatalogObject::Ext(self.ext.get(&oid)?.clone()),
+            ObjKind::Ext | ObjKind::Subscription => CatalogObject::Ext(self.ext.get(&oid)?.clone()),
             ObjKind::Stats => CatalogObject::Stats(self.stats.get(&oid)?.clone()),
             ObjKind::Tablespace => CatalogObject::Tablespace(self.tablespaces.get(&oid)?.clone()),
             ObjKind::ParameterAcl => CatalogObject::ParameterAcl(self.parameter_acls.get(&oid)?.clone()),
@@ -160,8 +160,8 @@ impl CatalogData {
             Some(ObjKind::Database)
         } else if self.triggers.contains_key(&oid) {
             Some(ObjKind::Trigger)
-        } else if self.ext.contains_key(&oid) {
-            Some(ObjKind::Ext)
+        } else if let Some(object) = self.ext.get(&oid) {
+            Some(if matches!(object, ExtObject::Subscription(_)) { ObjKind::Subscription } else { ObjKind::Ext })
         } else if self.tablespaces.contains_key(&oid) {
             Some(ObjKind::Tablespace)
         } else if self.parameter_acls.contains_key(&oid) {

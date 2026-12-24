@@ -48,7 +48,6 @@ impl RlsCmd {
 /// checked as). With `row_security = off` a relation that would be affected raises 42501.
 pub fn rls_active(b: &Binder, rel: &Relation) -> Result<bool> {
     let env = b.env;
-    // Set whoever the role is: another one may be subject to the policies.
     if row_security::secured(rel) {
         b.depends_on_role.set(true);
     }
@@ -94,7 +93,9 @@ fn policies_for<'r>(b: &Binder, rel: &'r Relation, cmd: RlsCmd) -> Result<(Vec<&
             restr.push(p);
         }
     }
-    perm.sort_by(|a, b| a.name.cmp(&b.name));
+    // PG keeps the policies of a relation by descending name (`RelationBuildRowSecurity` prepends each one it reads in
+    // name order); only the restrictive ones are sorted by name again.
+    perm.sort_by(|a, b| b.name.cmp(&a.name));
     restr.sort_by(|a, b| a.name.cmp(&b.name));
     Ok((perm, restr))
 }
@@ -277,6 +278,43 @@ pub fn security_levels(where_: BoundExpr) -> Vec<BoundExpr> {
     }
 }
 
+/// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that
+/// requires ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects,
+/// where each table with row security sits in the wrapper built by [`wrap_select`].
+pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
+    let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
+    if let [inner] = sel.range_table.as_slice() {
+        if let RangeKind::Relation { oid, .. } = &inner.kind {
+            let env = b.env;
+            let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
+            // Below a view the policies are those of the view's owner.
+            let quals = b.with_check_as(inner.access.check_as, |b| {
+                let mut quals = Vec::new();
+                let active = rls_active(b, rel)?;
+                if active {
+                    security_quals(b, rel, RlsCmd::Update, &mut quals)?;
+                }
+                Ok(active.then_some(quals))
+            })?;
+            let Some(mut quals) = quals else { return Ok(()) };
+            // PostgreSQL adds a condition that is already there only once (`list_append_unique`).
+            for qual in sel.where_.take().map(security_levels).unwrap_or_default() {
+                if !quals.contains(&qual) {
+                    quals.push(qual);
+                }
+            }
+            sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
+            sel.where_ = by_level(quals);
+            return Ok(());
+        }
+    }
+    for inner in &mut sel.range_table {
+        add_locking_quals(b, inner)?;
+    }
+    Ok(())
+}
+
 /// Security quals for a DML target (UPDATE/DELETE; module docs): the command's USING quals, then the
 /// SELECT ones when `reads` (the statement references the table's columns). Over rt 1.
 pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) -> Result<Vec<BoundExpr>> {
@@ -289,43 +327,6 @@ pub fn target_quals(b: &mut Binder, rel: &Relation, cmd: RlsCmd, reads: bool) ->
         security_quals(b, rel, RlsCmd::Select, &mut out)?;
     }
     Ok(out)
-}
-
-/// A row lock also needs the UPDATE policies (PG `get_row_security_policies` for a SELECT that requires
-/// ACL_UPDATE). `entry` is a locked range-table entry; the lock reaches into sub-selects and views, where
-/// each table with row security sits in the wrapper built by [`wrap_select`]. Call it before the entry is
-/// marked: an entry that is marked already, by a clause further in, has its conditions.
-pub fn add_locking_quals(b: &mut Binder, entry: &mut RangeEntry) -> Result<()> {
-    if entry.access.lock {
-        return Ok(());
-    }
-    let RangeKind::Subquery { query } = &mut entry.kind else { return Ok(()) };
-    let QueryBody::Select(sel) = &mut query.body else { return Ok(()) };
-    if !entry.access.rls_wrapper {
-        return sel.range_table.iter_mut().try_for_each(|inner| add_locking_quals(b, inner));
-    }
-    let Some(inner) = sel.range_table.first() else { return Ok(()) };
-    let RangeKind::Relation { oid, .. } = &inner.kind else { return Ok(()) };
-    let env = b.env;
-    let Some(rel) = env.snapshot().relation(*oid) else { return Ok(()) };
-    // Below a view the policies are those of the view's owner.
-    let all = b.with_check_as(inner.access.check_as, |b| {
-        let mut all = Vec::new();
-        security_quals(b, rel, RlsCmd::Update, &mut all)?;
-        security_quals(b, rel, RlsCmd::Select, &mut all)?;
-        Ok(all)
-    })?;
-    // PostgreSQL adds a condition that is already there only once (`list_append_unique`), so a volatile
-    // one that both commands share runs once per row. It compares whole conditions, never their parts.
-    let mut quals: Vec<BoundExpr> = Vec::with_capacity(all.len());
-    for qual in all {
-        if !quals.contains(&qual) {
-            quals.push(qual);
-        }
-    }
-    sel.has_sublinks |= quals.iter().any(BoundExpr::contains_sublink);
-    sel.where_ = by_level(quals);
-    Ok(())
 }
 
 /// WITH CHECK options for an INSERT/UPDATE target (module docs). Over rt 1.

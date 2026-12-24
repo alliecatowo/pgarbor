@@ -16,6 +16,24 @@ fn refresh_reports_duplicates_from_the_index_build() {
 }
 
 #[test]
+fn explain_materialized_view_if_not_exists_skips_planning() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE MATERIALIZED VIEW m AS SELECT 1 AS n");
+    execute(&mut s, "EXPLAIN ANALYZE CREATE MATERIALIZED VIEW IF NOT EXISTS m AS SELECT 1 / 0");
+    let e = s.simple_query("EXPLAIN CREATE MATERIALIZED VIEW m AS SELECT 1 / 0").unwrap_err();
+    assert_eq!(e.sqlstate.code(), "42P07");
+}
+
+#[test]
+fn explain_analyze_materialized_view_with_data_creates_and_fills_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "EXPLAIN (ANALYZE, COSTS OFF, SUMMARY OFF, TIMING OFF, BUFFERS OFF) CREATE MATERIALIZED VIEW m (a) AS SELECT generate_series(1, 10) WITH DATA");
+    execute(&mut s, "REFRESH MATERIALIZED VIEW m");
+}
+
+#[test]
 fn a_rule_action_finds_temporary_tables() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");

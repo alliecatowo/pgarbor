@@ -9,6 +9,7 @@ use super::relids::Relids;
 use super::search::{join_type, Search};
 use pgarbor_types::compare::{has_equality_key, is_orderable};
 
+use crate::pushdown::is_volatile;
 use crate::context::PlannerState;
 use crate::plan::{
     AggStrategy, AggregateNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, HashJoinNode, MaterializeNode, MemoizeNode, MergeJoinNode, MergeKey,
@@ -219,7 +220,7 @@ impl Search<'_> {
                 continue;
             }
             let to = if join.how.is_outer() && c.filters_in(join.relids) { &mut above } else { &mut own };
-            if !to.contains(&e) {
+            if is_volatile(&e) || !to.contains(&e) {
                 to.push(e);
             }
         }

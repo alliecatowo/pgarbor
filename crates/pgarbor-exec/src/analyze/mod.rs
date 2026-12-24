@@ -25,7 +25,7 @@ use pgarbor_types::{Datum, TypeEnv, TypeId};
 use self::column::{column_stats, ColumnSpec};
 use self::extended::Dimension;
 use crate::context::ExecContext;
-use crate::heap_space::{self, Cleanup, HeapSpace, Vacuumed};
+use crate::heap_space::{self, stored_columns, Cleanup, HeapSpace, Survey, Vacuumed};
 use crate::row_order::{self, UsedSlots};
 use crate::index_method::{self, brin, compared};
 use crate::rowstore::HeapCursor;
@@ -463,10 +463,10 @@ fn matching_rows(cx: &mut ExecContext, td: &TableDesc, predicate: &BoundExpr) ->
     let mut sampler = Sampler::new(SAMPLE_ROWS, u64::from(td.oid));
     let mut cursor = HeapCursor::new(td.oid);
     let mut ticks = 0u32;
-    while let Some((_, row)) = cursor.next(&mut ex, td, None)? {
+    while let Some((slot, row)) = cursor.next(&mut ex, td, None)? {
         ex.tick(&mut ticks)?;
         if eval::eval(&mut ex, predicate, &row)? == Datum::Bool(true) {
-            sampler.push(sampler.total as u64, row, None);
+            sampler.push(slot, row, None);
         }
     }
     Ok(sampler.finish())
@@ -636,9 +636,36 @@ fn stored_index_stats(cx: &ExecContext, table: Oid, own: &Rows, idx: &IndexDesc)
     Ok((IndexStats { index: idx.oid, pages, tuples, columns: Vec::new() }, size))
 }
 
+thread_local! {
+    /// PG `vacuum()`'s `in_vacuum`: a session's statements run on one thread.
+    static IN_VACUUM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks that a VACUUM or ANALYZE runs, until dropped.
+struct Running;
+
+impl Running {
+    /// A function of an index expression may not start another one.
+    fn enter(v: &BoundVacuum) -> Result<Running> {
+        if IN_VACUUM.replace(true) {
+            let kind = if v.vacuum { "VACUUM" } else { "ANALYZE" };
+            let message = format!("{kind} cannot be executed from VACUUM or ANALYZE");
+            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, message));
+        }
+        Ok(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        IN_VACUUM.set(false);
+    }
+}
+
 /// Process one item of [`vacuum_work_list`]. Its locks last as long as the transaction: outside a
 /// transaction block the session gives every item its own (PG `vacuum`, `use_own_xacts`).
 pub fn vacuum_relation(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<()> {
+    let _running = Running::enter(v)?;
     match work.toast {
         Some(toast) => vacuum_toast(cx, v, work, toast),
         None => process(cx, v, work),
@@ -736,6 +763,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
         crate::ddl_driver::run_ddl(cx, move |d| d.update_stats(toast.relation, |s| *s = toast))?;
     }
     if v.vacuum && v.full && v.process_main && !partitioned {
+        crate::utility::rebuild_after_rewrite(cx, oid)?;
         crate::utility::rewritten(cx, oid)?;
     }
     // After the catalog: taking its lock may restart the statement, which must not have written yet.

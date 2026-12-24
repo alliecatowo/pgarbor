@@ -488,7 +488,11 @@ fn extensibility(
         E::CreateAggregate { .. } => made(ObjClass::Proc),
         E::CreateOpFamily { .. } => made(ObjClass::OpFamily),
         E::CreatePublication { .. } => made(ObjClass::Publication),
-        E::AlterPublicationOptions { name, .. } | E::AlterPublication { name, .. } => {
+        E::CreateSubscription { .. } => made(ObjClass::Subscription),
+        E::AlterSubscription { name, .. } => list(named(&ExtObjRef::Subscription(name.clone()))?),
+        E::AlterPublicationOptions { name, .. }
+        | E::AlterPublication { name, .. }
+        | E::AlterPublicationMembers { name, .. } => {
             list(named(&ExtObjRef::Publication(name.clone()))?)
         }
         E::CreateOpClass { .. } => {
@@ -550,6 +554,7 @@ fn extensibility(
         E::AlterTypeSet { ty, .. } => list(Some(ObjectAddress::type_(*ty))),
         E::DropStatistics { .. }
         | E::DropPublications { .. }
+        | E::DropSubscription { .. }
         | E::DropTsConfig { .. }
         | E::DropTsDictionaries { .. }
         | E::DropTsParsers { .. }

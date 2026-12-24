@@ -112,10 +112,8 @@ fn merge_not_nulls(spec: &CreateTableSpec, columns: &[(usize, Option<String>)]) 
     written.extend(spec.constraints.iter().filter(|c| matches!(c.kind, ConstraintSpecKind::NotNull { .. })).cloned());
     let mut out: Vec<ConstraintSpec> = Vec::with_capacity(written.len());
     for c in written {
+        // A NO INHERIT not-null on a partitioned table is refused when it is added, after the CHECKs (PG order).
         let ConstraintSpecKind::NotNull { column, no_inherit } = &c.kind else { continue };
-        if *no_inherit && spec.kind == RelKind::PartitionedTable {
-            return Err(errors::partitioned_not_null_no_inherit());
-        }
         let same = |o: &&mut ConstraintSpec| matches!(&o.kind, ConstraintSpecKind::NotNull { column: k, .. } if k == column);
         let Some(prior) = out.iter_mut().find(same) else {
             out.push(c);
@@ -536,8 +534,16 @@ impl<'a> CatalogTxn<'a> {
             own.extend(foreign_keys.iter().cloned());
         }
         // The objects of LIKE clauses come between the table's own indexes and its foreign keys.
+        // PG adds the CHECKs of LIKE clauses before the NOT NULLs, so a NO INHERIT not-null on a partitioned
+        // table is refused only after the LIKE objects (a NO INHERIT CHECK there is refused first).
+        let (refused_not_nulls, specs): (Vec<ConstraintSpec>, Vec<ConstraintSpec>) = specs.into_iter().partition(|c| {
+            spec.kind == RelKind::PartitionedTable && matches!(c.kind, ConstraintSpecKind::NotNull { no_inherit: true, .. })
+        });
         let mut constraints = self.add_constraints_to_new_table(table_oid, &specs)?;
         constraints.extend(self.create_like_objects(table_oid, &spec.extra.like_objects)?);
+        if !refused_not_nulls.is_empty() {
+            return Err(errors::partitioned_not_null_no_inherit());
+        }
         if spec.extra.partition_of.is_none() {
             // Indexes that do not cover the partition key are refused before any foreign key is looked at.
             if spec.extra.partition_key.is_some() {

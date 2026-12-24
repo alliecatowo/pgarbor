@@ -12,7 +12,7 @@
 //! primary key): the proc row is a normal `Function` with `kind = Aggregate`.
 //!
 //! Plain data. New fields must be `#[serde(default)]`.
-use super::common::{Acl, ObjectAddress};
+use super::common::{Acl, ObjectAddress, StoredExpr};
 use super::relation::Relation;
 use pgarbor_common::Oid;
 use serde::{Deserialize, Serialize};
@@ -449,9 +449,13 @@ pub enum ExtObject {
     BuiltinObjectAcl(BuiltinObjectAcl),
     // Appended last (persisted encoding).
     Publication(Publication),
+    PublicationRel(PublicationRel),
+    PublicationSchema(PublicationSchema),
+    Subscription(Subscription),
 }
 
-/// One `pg_publication` row (CREATE PUBLICATION). Table and schema membership is not modelled yet.
+/// One `pg_publication` row (CREATE PUBLICATION). Membership is in [`PublicationRel`] and
+/// [`PublicationSchema`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Publication {
     pub oid: Oid,
@@ -466,6 +470,50 @@ pub struct Publication {
     pub via_partition_root: bool,
     /// `publish_generated_columns`: true for `stored`, false for `none`.
     pub generated_stored: bool,
+}
+
+/// One `pg_publication_rel` row: a table named by `FOR TABLE`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationRel {
+    pub oid: Oid,
+    pub publication: Oid,
+    pub relid: Oid,
+    /// `prattrs` in attribute number order; `None` publishes every column.
+    pub columns: Option<Vec<i16>>,
+    /// `prqual`, the row filter over the table's columns.
+    pub qual: Option<StoredExpr>,
+}
+
+/// One `pg_publication_namespace` row: a schema named by `FOR TABLES IN SCHEMA`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicationSchema {
+    pub oid: Oid,
+    pub publication: Oid,
+    pub schema: Oid,
+}
+
+/// One `pg_subscription` row (CREATE SUBSCRIPTION).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscription {
+    pub oid: Oid,
+    pub name: String,
+    pub database: Oid,
+    pub owner: Oid,
+    pub enabled: bool,
+    pub binary: bool,
+    /// `substream`: `f`, `t` or `p` (parallel).
+    pub streaming: u8,
+    pub two_phase: bool,
+    pub disable_on_error: bool,
+    pub password_required: bool,
+    pub run_as_owner: bool,
+    pub failover: bool,
+    pub conninfo: String,
+    pub slot_name: Option<String>,
+    pub synchronous_commit: String,
+    pub publications: Vec<String>,
+    pub origin: String,
+    pub skip_lsn: u64,
 }
 
 /// The `pg_db_role_setting` rows that neither a role nor a database holds: all roles in all
@@ -496,6 +544,9 @@ impl ExtObject {
             ExtObject::TsConfig(c) => c.oid,
             ExtObject::EventTrigger(t) => t.oid,
             ExtObject::Publication(p) => p.oid,
+            ExtObject::PublicationRel(p) => p.oid,
+            ExtObject::PublicationSchema(p) => p.oid,
+            ExtObject::Subscription(s) => s.oid,
             ExtObject::Statistic(s) => s.oid,
             ExtObject::TsDict(d) => d.oid,
             ExtObject::Language(l) => l.oid,
@@ -542,6 +593,9 @@ impl ExtObject {
             ExtObject::Transform(_) => ObjClass::Transform,
             ExtObject::EventTrigger(_) => ObjClass::EventTrigger,
             ExtObject::Publication(_) => ObjClass::Publication,
+            ExtObject::PublicationRel(_) => ObjClass::PublicationRel,
+            ExtObject::PublicationSchema(_) => ObjClass::PublicationNamespace,
+            ExtObject::Subscription(_) => ObjClass::Subscription,
             ExtObject::AccessMethod(_) => ObjClass::AccessMethod,
             ExtObject::ForeignDataWrapper(_) => ObjClass::ForeignDataWrapper,
             ExtObject::ForeignServer(_) => ObjClass::ForeignServer,

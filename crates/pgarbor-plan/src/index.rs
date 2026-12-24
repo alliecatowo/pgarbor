@@ -1006,7 +1006,9 @@ fn row_range(
             ExprKind::RowCompare(Box::new(RowCompare { kind, left, right, ops, eq_ops }))
         }
     };
-    let end = RangeEnd { value: range_value(env, &first)?, inclusive: true };
+    // A NULL first value is kept: the bound is NULL at run time, so no entry matches (PG keeps the row
+    // comparison as an index condition too).
+    let end = RangeEnd { value: coerce_value(env, &first.value, first.key_ty)?, inclusive: true };
     let test = if matches!(cmp, Cmp::Lt | Cmp::Le) { Test::Upper(end) } else { Test::Lower(end) };
     Some(RowRange { pos, exact, cond: BoundExpr::new(cond, TypeId::BOOL), test })
 }
@@ -1757,7 +1759,10 @@ pub(crate) fn choices(st: &mut PlannerState, scan: &LogicalScan, table: &TableRe
 }
 
 fn tids(st: &PlannerState, scan: &LogicalScan, repeated: bool) -> Vec<TidSearch> {
-    let mut tids = tid::searches(&allowed(st.ctx.env, scan), scan.rt_index);
+    // PG takes `CURRENT OF` as a TID condition whatever row security says.
+    let current_of = |q: &&BoundExpr| matches!(q.kind, ExprKind::CurrentOf(_)) || may_go_first(st.ctx.env, &scan.policies, q);
+    let usable: Vec<BoundExpr> = scan.quals.iter().filter(current_of).cloned().collect();
+    let mut tids = tid::searches(&usable, scan.rt_index);
     if repeated {
         // PostgreSQL takes nothing but `ctid = value` from another table.
         tids.retain(|t| matches!(t.tests[..], [TidTest::Equal(_)]));

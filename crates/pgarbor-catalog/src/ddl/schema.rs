@@ -94,7 +94,7 @@ pub fn check_database_connect(snap: &CatalogSnapshot, database: Oid, role: Oid) 
     }
 }
 
-pub(super) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
+pub(crate) fn check_database_create(snap: &CatalogSnapshot, graph: &RoleGraph, database: Oid, role: Oid) -> Result<()> {
     let db = snap.database(database).ok_or_else(|| crate::errors::cache_lookup_failed("database", database))?;
     let acl = effective_acl(AclObject::Database, db.owner, db.acl.as_ref())?;
     if has_privilege(graph, role, db.owner, &acl, acl_mode::CREATE)? {
@@ -683,6 +683,19 @@ impl<'a> CatalogTxn<'a> {
         }
         if oid == 5 {
             return Err(PgError::unimplemented("BS-6", "DROP DATABASE of the branch's primary database"));
+        }
+        let subscriptions = snap.subscriptions().into_iter().filter(|s| s.database == oid).count();
+        if subscriptions > 0 {
+            let detail = if subscriptions == 1 {
+                "There is 1 subscription.".to_string()
+            } else {
+                format!("There are {subscriptions} subscriptions.")
+            };
+            return Err(PgError::new(
+                SqlState(*b"55006"),
+                format!("database \"{name}\" is being used by logical replication subscription"),
+            )
+            .with_detail(detail));
         }
         let comments: Vec<DescriptionKey> =
             self.data.descriptions.keys().filter(|k| k.classoid == 1262 && k.objoid == oid).copied().collect();

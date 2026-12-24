@@ -97,6 +97,58 @@ pub fn check(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
             _ => String::new(),
         }
     };
+    // `ORDER` is reserved: after a comma it cannot start another item of the list, such as one of `PARTITION BY`.
+    for i in 0..sig.len() {
+        if matches!(sig[i].token, Token::Comma) && word(i + 1) == "ORDER" && word(i + 2) == "BY" {
+            return Err(at_token(sig[i + 1], src));
+        }
+    }
+    // A function in `FROM` takes no `OVER` clause (`func_expr_windowless`): the word is its alias and a parenthesis
+    // after it a list of column names.
+    for i in 1..sig.len() {
+        if word(i) != "OVER" || !matches!(sig[i - 1].token, Token::RParen) {
+            continue;
+        }
+        if !matches!(sig.get(i + 1).map(|t| &t.token), Some(Token::LParen)) || !is_reserved(&word(i + 2).to_ascii_lowercase()) {
+            continue;
+        }
+        let mut depth = 0usize;
+        let open = (0..i).rev().find(|&j| {
+            match sig[j].token {
+                Token::RParen => depth += 1,
+                Token::LParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            depth == 0
+        });
+        // A FROM or JOIN keyword inside the argument list of a call (`extract(epoch FROM max(x) OVER (..))`) is not
+        // a clause of the query: the innermost open parenthesis around it must open a subquery.
+        let in_query_level = |k: usize| {
+            let mut depth = 0usize;
+            let outer = (0..k).rev().find(|&j| match sig[j].token {
+                Token::RParen => {
+                    depth += 1;
+                    false
+                }
+                Token::LParen if depth == 0 => true,
+                Token::LParen => {
+                    depth -= 1;
+                    false
+                }
+                _ => false,
+            });
+            outer.is_none_or(|j| matches!(word(j + 1).as_str(), "SELECT" | "WITH" | "VALUES" | "TABLE"))
+        };
+        // `IS DISTINCT FROM f() OVER (..)` compares with a window function.
+        if let Some(open) = open
+            && open >= 2
+            && matches!(word(open - 2).as_str(), "FROM" | "JOIN")
+            && (open < 3 || word(open - 3) != "DISTINCT")
+            && in_query_level(open - 2)
+        {
+            return Err(at_token(sig[i + 2], src));
+        }
+    }
     // gram.y `PREPARE name [(types)] AS PreparableStmt`: any other statement keyword is a syntax error at it.
     if word(0) == "PREPARE" && word(1) != "TRANSACTION" {
         let mut depth = 0usize;

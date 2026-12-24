@@ -22,7 +22,7 @@
 //! | `pg_lock_status()` (SRF) | `LockRow` records |
 //! | `pg_cursor()` (SRF), `pg_prepared_statement()` (SRF) | `CursorRow` / `PreparedStatementRow` records |
 //! | `pg_available_extensions()`, `pg_available_extension_versions()` (SRF) | the bundled extensions, as in `vrel::pg_builtin` |
-//! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_publication_tables()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
+//! | `pg_get_wal_replay_pause_state()`, `pg_get_loaded_modules()`, `pg_get_aios()`, `pg_get_backend_memory_contexts()`, `pg_get_shmem_allocations*()`, `pg_get_wait_events()`, `pg_timezone_abbrevs_*`, `pg_timezone_names()`, `pg_get_replication_slots()`, `pg_get_multixact_members()`, `pg_get_wal_resource_managers()`, `pg_get_wal_summarizer_state()`, `pg_prepared_xact`-family | `Err(PgError::unimplemented("CAT-48", "<function name>"))` for functions backing UNSUPPORTED relations; functions whose relations are correctly empty return an empty set |
 //! Records are `Datum::Record(Vec<Datum>)` in the proc's OUT column order (`BuiltinProc::out_columns`).
 use std::net::IpAddr;
 
@@ -65,6 +65,7 @@ pub const NAMES: &[&str] = &[
     "pg_is_wal_replay_paused",
     "pg_promote",
     "pg_jit_available",
+    "pg_numa_available",
     "pg_postmaster_start_time",
     "pg_conf_load_time",
     "pg_show_all_settings",
@@ -85,7 +86,6 @@ pub const NAMES: &[&str] = &[
     "pg_timezone_abbrevs_zone",
     "pg_timezone_names",
     "pg_get_replication_slots",
-    "pg_get_publication_tables",
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
     "pg_get_wal_summarizer_state",
@@ -120,7 +120,6 @@ pub const SET_NAMES: &[&str] = &[
     "pg_timezone_abbrevs_zone",
     "pg_timezone_names",
     "pg_get_replication_slots",
-    "pg_get_publication_tables",
     "pg_get_multixact_members",
     "pg_get_wal_resource_managers",
     "pgarbor_branches",
@@ -201,7 +200,8 @@ pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<
             let listed = |b: &i32| interesting.items.iter().any(|d| matches!(d, Datum::Int4(p) if p == b));
             Ok(Datum::Bool(blockers.iter().any(listed) || !ctx.session.safe_snapshot_blocking_pids(pid).is_empty()))
         }
-        "pg_is_in_recovery" | "pg_jit_available" => Ok(Datum::Bool(false)),
+        // PG pg_numa_available: false in a build without libnuma, as the pinned oracle is.
+        "pg_is_in_recovery" | "pg_jit_available" | "pg_numa_available" => Ok(Datum::Bool(false)),
         "pg_postmaster_start_time" => Ok(Datum::TimestampTz(ctx.session.server_start_time())),
         "pg_conf_load_time" => Ok(Datum::TimestampTz(ctx.session.config_load_time())),
         // PGArbor is never a standby, so recovery control is refused. Opening a database replays no log
@@ -295,7 +295,6 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         | "pg_get_shmem_allocations_numa"
         | "pg_get_wait_events"
         | "pg_get_replication_slots"
-        | "pg_get_publication_tables"
         | "pg_get_multixact_members"
         | "pg_get_wal_resource_managers" => Err(PgError::unimplemented("CAT-48", proc.name)),
         other => Err(PgError::internal(format!("function {other} is not a set-returning session function"))),
@@ -608,6 +607,17 @@ mod tests {
         assert!(matches!(&user, Datum::Text(s) if s.as_str() == expected.as_str()));
         let db = call(&c, proc_named("current_database"), &[])?;
         assert!(matches!(&db, Datum::Text(s) if s.as_str() == "postgres"));
+        Ok(())
+    }
+
+    #[test]
+    fn numa_is_not_available_without_libnuma() -> Result<()> {
+        // PG pg_numa_available() is false on a build without libnuma (the pinned oracle answers `f`).
+        let (_kv, env) = testing::bootstrapped()?;
+        let io = IoConfig::default();
+        let session = TestSession::default();
+        let c = ctx(&env, &session, &io);
+        assert!(matches!(call(&c, proc_named("pg_numa_available"), &[])?, Datum::Bool(false)));
         Ok(())
     }
 

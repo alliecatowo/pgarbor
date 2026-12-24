@@ -224,6 +224,17 @@ fn accepts_relation(kind: DropKind, actual: RelKind) -> bool {
     }
 }
 
+/// Refuse a DROP of the relation `oid`, written as `name`, that the current role may not make (PG
+/// `RangeVarCallbackForDropRelation`). A concurrent drop asks before it changes anything.
+pub fn require_drop_relation(env: &CatalogEnv, oid: Oid, name: &str) -> Result<()> {
+    crate::ownership::require_drop(env, &ObjectAddress::relation(oid), Written::as_named(name))?;
+    let (namespace, _, _) = env.snapshot().class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
+    if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
+        return Err(errors::system_catalog_permission("pg_class"));
+    }
+    Ok(())
+}
+
 /// Whether a routine named without an argument list can be the target of a DROP of `kind`: DROP FUNCTION
 /// does not see procedures and DROP PROCEDURE sees only procedures; aggregates stay visible to DROP FUNCTION
 /// (which then reports them as aggregates).
@@ -359,12 +370,9 @@ impl<'a> CatalogTxn<'a> {
         let snap = env.snapshot();
         let oid = check_drop_relation_kind(snap, kind, class, &t.name)?;
         let addr = ObjectAddress::relation(oid);
-        self.require_drop(&addr, Written::as_named(&t.name))?;
+        require_drop_relation(env, oid, &t.name)?;
         let (namespace, _, _) =
             snap.class_identity(oid).ok_or_else(|| errors::cache_lookup_failed("relation", oid))?;
-        if namespace == PG_CATALOG_NAMESPACE || namespace == INFORMATION_SCHEMA_NAMESPACE {
-            return Err(errors::system_catalog_permission("pg_class"));
-        }
         if namespace == crate::builtin::PG_TOAST_NAMESPACE {
             return Err(errors::system_catalog_permission(&t.name));
         }

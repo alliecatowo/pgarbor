@@ -113,6 +113,9 @@ struct AggCallRt {
     /// Input collation.
     collation: Oid,
     distinct_cols: Vec<KeyColumn>,
+    /// Earlier call of the same node whose transition state this call shares (PG `find_compatible_aggref`):
+    /// this call is not fed, and at finalization it takes that call's transition value.
+    share_from: Option<usize>,
 }
 
 /// One grouping set: the group-key positions it groups by, their encodings and its mask.
@@ -120,6 +123,8 @@ struct SetDef {
     members: Vec<usize>,
     key_cols: Vec<KeyColumn>,
     mask: i64,
+    /// Input columns that are keys outside this set: they are NULL where a direct argument reads them.
+    nulled: Vec<usize>,
 }
 
 /// State of one aggregate call within one group.
@@ -508,6 +513,10 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         }
         calls.push(rt);
     }
+    for i in 1..calls.len() {
+        let share = (0..i).find(|&j| shares_transition(b.cx, &calls[j], &calls[i]));
+        calls[i].share_from = share;
+    }
     let memory = if b.stats.is_some() && matches!(n.strategy, AggStrategy::Hashed) {
         let mut hashed = Vec::with_capacity(sets.len());
         for (i, set) in sets.iter().enumerate().filter(|(_, s)| !s.members.is_empty()) {
@@ -601,6 +610,45 @@ fn build_call(c: &AggCall) -> AggCallRt {
             _ => c.args.iter().chain(c.order_by.iter().map(|o| &o.expr)).map(|e| e.collation).find(|c| *c != 0).unwrap_or(0),
         },
         distinct_cols: c.args.iter().map(|a| KeyColumn::asc(a.ty).collated(a.collation)).collect(),
+        share_from: None,
+    }
+}
+
+/// PG `find_compatible_aggref`: two catalog aggregate calls over the same input, with the same filter,
+/// DISTINCT and ORDER BY, and the same transition function, state type and initial value, keep one
+/// transition state between them.
+fn shares_transition(cx: &ExecContext, a: &AggCallRt, b: &AggCallRt) -> bool {
+    let (Some(ca), Some(cb)) = (&a.catalog, &b.catalog) else {
+        return false;
+    };
+    if ca.ordered_set || cb.ordered_set || ca.inverse.is_some() || cb.inverse.is_some() {
+        return false;
+    }
+    let (x, y) = (&a.call, &b.call);
+    if !x.direct_args.is_empty() || !y.direct_args.is_empty() || a.collation != b.collation {
+        return false;
+    }
+    if x.args != y.args
+        || x.filter != y.filter
+        || x.star != y.star
+        || x.arg_types != y.arg_types
+        || x.distinct != y.distinct
+        || x.order_by != y.order_by
+    {
+        return false;
+    }
+    // A volatile input is evaluated for each aggregate that names it (PG `find_compatible_agg`).
+    let inputs = x.args.iter().chain(&x.filter).chain(x.order_by.iter().map(|k| &k.expr));
+    if inputs.into_iter().any(pgarbor_plan::pushdown::is_volatile) {
+        return false;
+    }
+    if ca.transition.oid != cb.transition.oid || ca.state_type != cb.state_type {
+        return false;
+    }
+    let snap = cx.se.env.snapshot();
+    match (snap.aggregate_def(x.agg), snap.aggregate_def(y.agg)) {
+        (Some(p), Some(q)) => p.initval == q.initval,
+        _ => false,
     }
 }
 
@@ -619,7 +667,13 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
             mask |= 1u64 << k;
         }
     }
-    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64 })
+    let column = |k: &BoundExpr| match k.kind {
+        pgarbor_sql::ir::ExprKind::InputRef(slot) => Some(slot as usize),
+        _ => None,
+    };
+    let kept: Vec<usize> = members.iter().filter_map(|&k| keys.get(k).and_then(column)).collect();
+    let nulled = keys.iter().filter_map(column).filter(|slot| !kept.contains(slot)).collect();
+    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64, nulled })
 }
 
 /// Fresh states for every aggregate call of a new group. Direct arguments are evaluated only at
@@ -701,6 +755,9 @@ fn feed_row(
     mut memory: Option<(&mut HashMemory, usize, usize)>,
 ) -> Result<()> {
     for (i, (c, inst)) in calls.iter().zip(insts.iter_mut()).enumerate() {
+        if c.share_from.is_some() {
+            continue;
+        }
         if let Some(filter) = &c.call.filter {
             if !eval_qual(ex, filter, row)? {
                 continue;
@@ -771,8 +828,23 @@ fn emit_group(
 ) -> Result<Option<Row>> {
     let mut out: Row = Vec::with_capacity(group.keys.len() + calls.len() + 1);
     out.extend(group.keys.iter().cloned());
-    for (c, inst) in calls.iter().zip(group.insts.iter_mut()) {
-        let value = finish_instance(ex, c, inst)?;
+    for (i, c) in calls.iter().enumerate() {
+        if let Some(j) = c.share_from {
+            // The source call precedes this one, so it is already finished: copy its transition value.
+            let shared = match &group.insts[j].state {
+                GroupState::Catalog { value, no_transition_value } => {
+                    GroupState::Catalog { value: value.clone(), no_transition_value: *no_transition_value }
+                }
+                _ => return Err(PgError::internal("a shared aggregate transition state is not a catalog state")),
+            };
+            group.insts[i].state = shared;
+        }
+        for &slot in &set.nulled {
+            if let Some(value) = group.insts[i].direct_row.get_mut(slot) {
+                *value = Datum::Null;
+            }
+        }
+        let value = finish_instance(ex, c, &mut group.insts[i])?;
         out.push(value);
     }
     if grouping {

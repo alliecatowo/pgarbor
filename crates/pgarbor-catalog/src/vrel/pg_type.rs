@@ -15,8 +15,8 @@
 //! `typsubscript` = `regproc_oid("array_subscript_handler")` for every type of
 //! `typcategory` 'A' (true arrays AND `int2vector`/`oidvector`), `regproc_oid("raw_array_subscript_handler")`
 //! for `name`, `point`, `box`, `line`, `lseg`, `regproc_oid("jsonb_subscript_handler")` for `jsonb`, else 0
-//! (oracle `select typname, typsubscript from pg_type`); `typmodin`/`typmodout` 0 (not recorded in
-//! `BuiltinType`, amendment 03), `typanalyze` = `regproc_oid("array_typanalyze")` for true arrays (category
+//! (oracle `select typname, typsubscript from pg_type`); `typmodin`/`typmodout` from `BUILTIN_TYPMOD`
+//! (amendment pgarbor-catalog-builtin-typmod-probin; 0 when the type has none), `typanalyze` = `regproc_oid("array_typanalyze")` for true arrays (category
 //! 'A' types that are some type's `typarray`), `range_typanalyze` for range types, `multirange_typanalyze`
 //! for multirange types, `ts_typanalyze` for `tsvector`, else 0. (Never hard-code these OIDs: look the
 //! names up with `regproc_oid`.)
@@ -212,6 +212,8 @@ struct TypeRow<'a> {
     receive: Oid,
     send: Oid,
     analyze: Oid,
+    modin: Oid,
+    modout: Oid,
     align: u8,
     storage: u8,
     notnull: bool,
@@ -248,8 +250,8 @@ impl TypeRow<'_> {
             .set("typoutput", d::oid(self.output))
             .set("typreceive", d::oid(self.receive))
             .set("typsend", d::oid(self.send))
-            .set("typmodin", d::oid(0))
-            .set("typmodout", d::oid(0))
+            .set("typmodin", d::oid(self.modin))
+            .set("typmodout", d::oid(self.modout))
             .set("typanalyze", d::oid(self.analyze))
             .set("typalign", d::char_(self.align))
             .set("typstorage", d::char_(self.storage))
@@ -287,6 +289,8 @@ fn builtin_row(schema: &'static SystemRel, snapshot: &CatalogSnapshot, t: &Built
         receive: regproc_oid(t.receive),
         send: regproc_oid(t.send),
         analyze: builtin_typanalyze(t),
+        modin: builtin_typmod(t.oid).0,
+        modout: builtin_typmod(t.oid).1,
         align: t.align,
         storage: t.storage,
         notnull: false,
@@ -380,6 +384,8 @@ fn user_row(
         receive,
         send,
         analyze,
+        modin: 0,
+        modout: 0,
         align: info.align,
         storage: info.storage,
         notnull,
@@ -438,6 +444,13 @@ fn builtin_subscript(t: &BuiltinType) -> Oid {
 }
 
 /// `typanalyze` of a builtin type (module docs).
+/// `typmodin` and `typmodout` of a built-in type: the procedures named in PostgreSQL's catalog data (0 = none).
+fn builtin_typmod(oid: Oid) -> (Oid, Oid) {
+    let names = pgarbor_types::catalog_data::BUILTIN_TYPMOD.iter().find(|(o, _, _)| *o == oid);
+    let proc_of = |name: &str| if name == "-" { 0 } else { regproc_oid(name) };
+    names.map_or((0, 0), |(_, modin, modout)| (proc_of(modin), proc_of(modout)))
+}
+
 fn builtin_typanalyze(t: &BuiltinType) -> Oid {
     if is_array_like(t) && is_typarray_target(t.oid) {
         return regproc_oid("array_typanalyze");

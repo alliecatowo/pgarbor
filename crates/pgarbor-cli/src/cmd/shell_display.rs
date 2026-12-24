@@ -4,7 +4,6 @@
 //! Messages follow psql: a setting prints what it is now (`Border style is 2.`), `\x`, `\a`, `\t`
 //! and `\timing` print their state, and `\pset NAME` without a value prints the current state.
 //! Options psql has that PGArbor does not implement yet are refused by name, not ignored.
-use std::io::Write;
 
 use crate::cli::FormatArg;
 use crate::cmd::shell_meta::{parse_bool, ShellSettings};

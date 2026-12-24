@@ -194,8 +194,10 @@ impl Interp {
 
     pub fn exec_open(&mut self, cx: &mut ExecContext, cursor: &str, scroll: Option<bool>, query: Option<&PlQuery>, args: Option<&PlSql>) -> Result<Flow> {
         let idx = self.cursor_var(cursor)?;
-        // PG `exec_stmt_open` checks that the cursor variable is assignable: a CONSTANT one cannot take a portal.
-        if let Some(var) = self.vars.borrow().get(idx).filter(|var| var.constant) {
+        // PG `exec_stmt_open`: a CONSTANT cursor variable that already names a portal is only read; one
+        // that is NULL must be assigned the new portal's name, which a CONSTANT variable refuses.
+        let unnamed = matches!(self.var_value(idx), Datum::Null);
+        if let Some(var) = self.vars.borrow().get(idx).filter(|var| var.constant && unnamed) {
             return Err(PgError::new(
                 SqlState::from_code("22005").unwrap_or(SqlState::SYNTAX_ERROR),
                 format!("variable \"{}\" is declared CONSTANT", var.name),

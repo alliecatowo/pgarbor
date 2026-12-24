@@ -225,9 +225,10 @@ pub(crate) fn open_set(
     args: &[Datum],
     arg_types: &[TypeId],
     result_type: TypeId,
+    collation: Oid,
 ) -> Result<crate::eval_srf::SrfIter> {
     let handle = resolve(cx, f)?;
-    with_func_ctx(cx, arg_types, result_type, |ctx| handle.call_set(args, ctx))
+    with_collated_ctx(cx, collation, arg_types, result_type, |ctx| handle.call_set(args, ctx))
 }
 
 /// Run the internal function `f`. Strictness of the declaration is applied by the caller; the

@@ -717,7 +717,10 @@ fn index_key_desc(se: &SessionEnv, table: Oid, k: &IndexKey) -> Result<IdxKeyDes
     let (expr, label) = match &k.expr {
         Some(stored) => {
             // Errors name the functions of a key as the current search path needs them (PG `pg_get_indexdef_columns`).
-            let shown = se.env.list_stored(pgarbor_catalog::printer::TextOwner::Relation(table), stored);
+            // The detail prints the key in pretty mode (PG `pg_get_indexdef_columns(oid, true)`): `c2::circle`, not `(c2)::circle`.
+            let pretty = pgarbor_catalog::printer::PrintStyle::new(true);
+            let owner = pgarbor_catalog::printer::TextOwner::Relation(table);
+            let shown = se.env.print_stored(owner, stored, pretty).unwrap_or(std::borrow::Cow::Borrowed(&stored.sql));
             (Some(bound_row_expr(se, stored, table)?), pgarbor_catalog::deparse::index_expr_detail_text(&shown))
         }
         None => (None, pgarbor_types::text::format::quote_identifier(&k.name)?),

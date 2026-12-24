@@ -19,16 +19,24 @@ use crate::tabledesc::{table_desc, TableDesc};
 pub const NAMES: [&str; 4] =
     ["brin_summarize_new_values", "brin_summarize_range", "brin_desummarize_range", "gin_clean_pending_list"];
 
-/// `BRIN_ALL_BLOCKRANGES`, also `InvalidBlockNumber`.
+/// `BRIN_ALL_BLOCKRANGES`, also `InvalidBlockNumber`: every range without a summary.
 const ALL_RANGES: u32 = u32::MAX;
+/// `MaxBlockNumber`: the largest heap block that `brin_desummarize_range` takes.
+const MAX_BLOCK: u32 = u32::MAX - 1;
 
 /// Evaluate one of [`NAMES`]; `index` and `block` are its arguments.
 pub fn call(ex: &mut Executor, name: &str, index: Oid, block: Option<i64>) -> Result<Datum> {
     match name {
-        "brin_summarize_new_values" => summarize(ex, index, i64::from(ALL_RANGES)),
-        "brin_summarize_range" => summarize(ex, index, block.ok_or_else(missing)?),
+        "brin_summarize_new_values" => summarize(ex, index, Ranges::New),
+        "brin_summarize_range" => {
+            let what = match block_number(block.ok_or_else(missing)?, ALL_RANGES)? {
+                ALL_RANGES => Ranges::New,
+                b => Ranges::Block(b),
+            };
+            summarize(ex, index, what)
+        }
         "brin_desummarize_range" => {
-            let block = block_number(block.ok_or_else(missing)?, ALL_RANGES - 1)?;
+            let block = block_number(block.ok_or_else(missing)?, MAX_BLOCK)?;
             if let Some((td, i)) = open(ex, index, IndexMethod::Brin)? {
                 brin::desummarize(ex, &td.indexes[i], block)?;
             }
@@ -52,11 +60,7 @@ fn block_number(block: i64, max: u32) -> Result<u32> {
     })
 }
 
-fn summarize(ex: &mut Executor, index: Oid, block: i64) -> Result<Datum> {
-    let what = match block_number(block, ALL_RANGES)? {
-        ALL_RANGES => Ranges::New,
-        b => Ranges::Block(b),
-    };
+fn summarize(ex: &mut Executor, index: Oid, what: Ranges) -> Result<Datum> {
     let made = match open(ex, index, IndexMethod::Brin)? {
         Some((td, i)) => brin::summarize(ex, &td, &td.indexes[i], what)?,
         None => 0,

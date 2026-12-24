@@ -103,9 +103,33 @@ fn cast_evaluated(ex: &mut Executor, c: &CastExpr, result_type: TypeId, value: D
     Ok(out)
 }
 
+/// PG `ExecInitFunc` checks EXECUTE on every function an expression calls, and an array coercion keeps
+/// its element function as a call (eval_const_expressions never folds it). So the caller needs EXECUTE on
+/// each function the element steps of an array cast call.
+fn require_element_functions(cx: &ExecContext, plan: &CastPlan) -> Result<()> {
+    if !plan.steps.iter().any(|s| matches!(s, CastStep::ArrayCoerce { .. })) {
+        return Ok(());
+    }
+    let mut procs = Vec::new();
+    plan.for_each_step(&mut |_, step| {
+        if let CastStep::Func { proc, .. } = step {
+            procs.push(*proc);
+        }
+    });
+    for proc in procs {
+        if proc < FIRST_NORMAL_OID {
+            crate::perm::require_builtin_privilege(&cx.se, proc)?;
+        } else if let Some(f) = cx.se.env.snapshot().function(proc) {
+            crate::perm::require_function_privilege(&cx.se, f)?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply a planned cast, calling the user functions behind CREATE CAST. `arg_type` and `result_type`
 /// are the static types of the operand and the result.
 fn run_cast(cx: &mut ExecContext, plan: &CastPlan, value: Datum, arg_type: TypeId, result_type: TypeId) -> Result<Datum> {
+    require_element_functions(cx, plan)?;
     // Field casts of a row are only known once its types are looked up.
     let mut builtin_only = true;
     plan.for_each_step(&mut |_, step| match step {

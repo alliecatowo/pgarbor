@@ -205,3 +205,36 @@ fn a_with_item_inside_a_recursive_term_follows_each_step() {
                SELECT count(*) FROM x";
     assert!(format!("{:?}", rows(&mut s, sql)).contains("22"));
 }
+
+#[test]
+fn a_table_joined_to_itself_on_a_unique_key_is_read_once() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE sj (a int UNIQUE, b int, c int UNIQUE)").unwrap();
+    s.simple_query("SET enable_indexscan = off").unwrap();
+    s.simple_query("SET enable_bitmapscan = off").unwrap();
+    for (sql, filter) in [
+        ("SELECT p.* FROM sj p, sj q WHERE q.a = p.a AND q.b = q.a - 1", "Filter: ((a IS NOT NULL) AND (b = (a - 1)))"),
+        ("SELECT * FROM sj p WHERE EXISTS (SELECT FROM sj q WHERE q.a = p.a AND q.b < 10)", "Filter: ((a IS NOT NULL) AND (b < 10))"),
+        ("SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 1 = j1.a AND j2.a = 1", "Filter: ((b IS NOT NULL) AND (a = 1))"),
+    ] {
+        assert_lines(&mut s, &format!("EXPLAIN (COSTS OFF) {sql}"), &["Seq Scan on sj", filter]);
+    }
+    // Two different unique columns do not name the same row, and the setting keeps both reads.
+    assert_lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM sj t1, sj t2 WHERE t1.a = t2.c", &["sj t", "sj t"]);
+    s.simple_query("SET enable_self_join_elimination = off").unwrap();
+    assert_lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM sj p, sj q WHERE q.a = p.a", &["sj ", "sj "]);
+}
+
+#[test]
+fn a_from_item_of_update_and_delete_cannot_read_the_target() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE xx1 (x1 int, x2 int)").unwrap();
+    for sql in [
+        "UPDATE xx1 SET x2 = 1 FROM (SELECT x1) ss",
+        "DELETE FROM xx1 USING (SELECT xx1.x1) ss",
+    ] {
+        assert!(s.simple_query(sql).is_err(), "{sql}");
+    }
+}

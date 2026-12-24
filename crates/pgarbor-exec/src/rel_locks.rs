@@ -2,6 +2,7 @@
 //! the end of the transaction; waiting honours lock_timeout, statement_timeout, cancel and the
 //! deadlock detector (core lock manager).
 
+use pgarbor_types::Datum;
 use pgarbor_catalog::ddl::alter_column::ColumnAttribute;
 use pgarbor_catalog::ddl::drop_stmt::{DropKind, DropTarget};
 use pgarbor_catalog::ddl::spec::{ConstraintSpecKind, CreateTableSpec};
@@ -20,6 +21,20 @@ use crate::error;
 pub(crate) fn lock_relation(cx: &mut ExecContext, oid: Oid, mode: LockMode) -> Result<()> {
     let env = cx.se.env.clone();
     wait_for(cx, env.snapshot(), oid, mode)
+}
+
+/// The rows of `pg_get_publication_tables` (relation second), each table locked as PG's
+/// `try_table_open` does: one that a concurrent DROP removed while this waited is left out.
+pub(crate) fn lock_published(cx: &mut ExecContext, rows: Vec<Datum>) -> Result<Vec<Datum>> {
+    let relation = |row: &Datum| match row {
+        Datum::Record(fields) => fields.get(1).and_then(Datum::as_oid),
+        _ => None,
+    };
+    for oid in rows.iter().filter_map(relation) {
+        lock_relation(cx, oid, LockMode::AccessShare)?;
+    }
+    let latest = crate::utility::latest_catalog(cx)?;
+    Ok(rows.into_iter().filter(|row| relation(row).is_some_and(|oid| latest.relation(oid).is_some())).collect())
 }
 
 fn wait_for(cx: &mut ExecContext, snap: &CatalogSnapshot, oid: Oid, mode: LockMode) -> Result<()> {

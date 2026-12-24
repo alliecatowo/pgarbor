@@ -999,6 +999,10 @@ pub fn check_record_hash(env: &dyn TypeEnv, ty: TypeId) -> Result<()> {
 /// Whether `ty` has equality and hashing but no ordering (`aclitem` and arrays of it), so that it
 /// can only be grouped by hashing.
 pub fn is_hash_only(env: &dyn TypeEnv, ty: TypeId) -> Result<bool> {
+    // As in `is_orderable`: these are compared as integers here, but PostgreSQL can only hash them.
+    if matches!(ty.oid, oids::XID | oids::CID) {
+        return Ok(true);
+    }
     let mut kind = kind_of(env, ty)?;
     while let Kind::Array(elem) = kind {
         kind = *elem;

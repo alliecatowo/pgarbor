@@ -319,3 +319,18 @@ fn a_reload_runs_the_code_of_an_object_as_its_owner() {
         ],
     );
 }
+
+/// An ACL with no entry is not the default one: the owner gave its own rights up, and a reload keeps it so.
+#[test]
+fn a_reload_keeps_empty_privileges() {
+    reloads_alike_into(
+        "CREATE ROLE stack12_o",
+        "GRANT CREATE ON SCHEMA public TO stack12_o; SET ROLE stack12_o; SELECT lo_create(4242); \
+         REVOKE ALL ON LARGE OBJECT 4242 FROM stack12_o; CREATE TABLE t(a int); REVOKE ALL ON t FROM stack12_o; \
+         CREATE SEQUENCE q; REVOKE ALL ON q FROM stack12_o; RESET ROLE",
+        &[
+            "SELECT lomacl::text, array_ndims(lomacl), (SELECT count(*) FROM aclexplode(lomacl)) FROM pg_largeobject_metadata",
+            "SELECT relname, relacl::text, array_ndims(relacl) FROM pg_class WHERE relname IN ('t', 'q') ORDER BY 1",
+        ],
+    );
+}

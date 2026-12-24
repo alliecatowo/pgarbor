@@ -149,6 +149,21 @@ pub(super) fn check_virtual_generated_security(bound: &crate::ir::BoundExpr, pos
     }
 }
 
+/// The name of the first user-defined function called in `bound`.
+fn user_function_name(bound: &crate::ir::BoundExpr) -> Option<String> {
+    let mut found = None;
+    bound.walk(&mut |e| {
+        match &e.kind {
+            crate::ir::ExprKind::FuncCall(f) if found.is_none() && f.func >= pgarbor_common::FIRST_NORMAL_OID => {
+                found = Some(f.name.clone());
+            }
+            _ => {}
+        }
+        found.is_none()
+    });
+    found
+}
+
 /// PostgreSQL `MaxHeapAttributeNumber`.
 const MAX_TABLE_COLUMNS: usize = 1600;
 /// 54011 `tables can have at most 1600 columns` (heap.c `MergeAttributes`).
@@ -992,7 +1007,21 @@ fn bind_generated(
         while let Expr::Nested(inner) = e {
             e = inner;
         }
-        check_virtual_generated_security(&bound, b.pos(e))?;
+        // PG points at the offending node; for a function that is where its name is written.
+        let pos = user_function_name(&bound).and_then(|name| {
+            let mut at = None;
+            let _ = sqlparser::ast::visit_expressions(e, |node| {
+                let named = matches!(node, Expr::Function(f) if f.name.0.last()
+                    .and_then(|p| p.as_ident()).is_some_and(|i| i.value.eq_ignore_ascii_case(&name)));
+                if named {
+                    at = b.pos(node);
+                    return std::ops::ControlFlow::Break(());
+                }
+                std::ops::ControlFlow::Continue(())
+            });
+            at
+        });
+        check_virtual_generated_security(&bound, pos.or_else(|| b.pos(e)))?;
     }
     let kind = if is_stored { GeneratedKind::Stored } else { GeneratedKind::Virtual };
     column.generated = Some(GeneratedSpec { kind, expr: stored_gen });

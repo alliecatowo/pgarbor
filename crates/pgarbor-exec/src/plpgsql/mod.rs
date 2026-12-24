@@ -86,6 +86,15 @@ pub fn call_function(
     let record_desc = cx.stmt.record_desc.take();
     let has_out = f.args.iter().any(|a| matches!(a.mode, ArgMode::Out | ArgMode::InOut | ArgMode::Table));
     let types = parameter_types(cx, f, &arg_types);
+    // PG do_compile: a parameter whose type is still polymorphic (an `anyarray` argument that names
+    // no element type) cannot become a variable.
+    if let Some(&t) = types.iter().find(|t| pgarbor_types::registry::is_polymorphic(**t)) {
+        return Err(PgError::new(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            format!("PL/pgSQL functions cannot accept type {}", plfunc::type_name(cx, TypeId::of(t))),
+        )
+        .with_context_line(format!("compilation of PL/pgSQL function \"{}\" near line 1", f.name)));
+    }
     let ast = compile(cx, &f.body, &Routine::called(f, &types, result_type.oid))?;
     let sig = plfunc::signature(cx, f);
     let mut interp = Interp::new(sig, f.name.clone(), f.oid, ast.options);

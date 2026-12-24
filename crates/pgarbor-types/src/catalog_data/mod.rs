@@ -27,8 +27,8 @@ pub use aggregates::AGGREGATES;
 pub use casts::CASTS;
 pub use operators::OPERATORS;
 pub use pgarbor_procs::{PGARBOR_PROCS, TABLE_AT_OID, TABLE_AT_SHAPED_OID};
-pub use procs::PROCS;
-pub use types::TYPES;
+pub use procs::{BUILTIN_PROBIN, PROCS};
+pub use types::{BUILTIN_TYPMOD, TYPES};
 
 /// One `pg_type` row. Field names follow `pg_type` columns without the `typ` prefix.
 // CONTRACT

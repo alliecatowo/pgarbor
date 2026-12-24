@@ -342,6 +342,25 @@ pub fn check_generic_type_consistency(env: &dyn TypeEnv, actual: &[Oid], declare
     Ok(analyze(env, actual, declared, false)?.is_some())
 }
 
+/// PG `enforce_generic_type_consistency` for a function call (`allow_poly` false): an actual argument
+/// of the pseudo-type `anyarray` (a column such as `pg_statistic.stavalues1`) names no element type,
+/// so it may match a family-1 `anyarray` parameter only when that is the call's only family-1 parameter
+/// and the result type does not need the element type.
+pub fn check_pseudo_anyarray_input(actual: &[Oid], declared: &[Oid], ret: Oid) -> Result<()> {
+    let family1 = |t: Oid| {
+        matches!(t, oids::ANYELEMENT | oids::ANYNONARRAY | oids::ANYENUM | oids::ANYARRAY | oids::ANYRANGE | oids::ANYMULTIRANGE)
+    };
+    let pseudo_arg = declared.iter().zip(actual).any(|(&d, &a)| d == oids::ANYARRAY && a == oids::ANYARRAY);
+    if !pseudo_arg {
+        return Ok(());
+    }
+    let n_poly = declared.iter().filter(|&&d| family1(d)).count();
+    if n_poly != 1 || (ret != oids::ANYARRAY && family1(ret)) {
+        return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot determine element type of \"anyarray\" argument"));
+    }
+    Ok(())
+}
+
 /// PG `enforce_generic_type_consistency`: returns (declared args with polymorphics replaced by actual
 /// types, resolved return type). `ret` may be non-polymorphic (returned unchanged).
 // CONTRACT
@@ -520,5 +539,30 @@ mod tests {
                 .unwrap();
         assert_eq!(ret, oids::TEXT_ARRAY);
         assert!(!check_generic_type_consistency(env, &[oids::INT4_ARRAY, oids::TEXT], &d).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod pseudo_anyarray_tests {
+    use super::*;
+
+    #[test]
+    fn anyarray_argument_without_element_type_is_refused_unless_it_is_the_only_family_one_input() {
+        // f(anyarray) returns anyelement (PG `cannot determine element type of "anyarray" argument`).
+        let e = check_pseudo_anyarray_input(&[oids::ANYARRAY], &[oids::ANYARRAY], oids::ANYELEMENT).unwrap_err();
+        assert_eq!(e.message, "cannot determine element type of \"anyarray\" argument");
+        assert_eq!(e.sqlstate, SqlState::DATATYPE_MISMATCH);
+        // f(anyarray, anyelement): two family-one parameters, so the element type is not known.
+        let e = check_pseudo_anyarray_input(
+            &[oids::ANYARRAY, oids::INT4],
+            &[oids::ANYARRAY, oids::ANYELEMENT],
+            oids::ANYARRAY,
+        )
+        .unwrap_err();
+        assert_eq!(e.sqlstate, SqlState::DATATYPE_MISMATCH);
+        // f(anyarray) returns anyarray: allowed here (the PL/pgSQL body refuses the pseudo-type later).
+        assert!(check_pseudo_anyarray_input(&[oids::ANYARRAY], &[oids::ANYARRAY], oids::ANYARRAY).is_ok());
+        // A concrete array argument is not a pseudo-type input.
+        assert!(check_pseudo_anyarray_input(&[oids::INT4_ARRAY], &[oids::ANYARRAY], oids::ANYELEMENT).is_ok());
     }
 }

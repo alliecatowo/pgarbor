@@ -329,7 +329,14 @@ fn sub_query(template: &Query, body: &SetExpr) -> Query {
 fn check_recursive_clauses(b: &Binder, q: &Query) -> Result<()> {
     if let Some(order_by) = &q.order_by {
         let pos = match &order_by.kind {
-            OrderByKind::Expressions(items) => items.first().and_then(|item| b.pos(&item.expr)),
+            OrderByKind::Expressions(items) => items.first().and_then(|item| {
+                let pos = b.pos(&item.expr);
+                // A parenthesized sub-select is located at its `(`, as PG's SubLink is.
+                match &item.expr {
+                    sqlparser::ast::Expr::Subquery(_) => super::expr_sublink::open_paren_pos(b, pos),
+                    _ => pos,
+                }
+            }),
             OrderByKind::All(_) => None,
         };
         return Err(not_impl("ORDER BY in a recursive query", pos));
@@ -369,7 +376,14 @@ pub fn bind_with(b: &mut Binder, with: &With, top_level: bool) -> Result<Vec<Bou
         let order = dependency_order(n, &reads).map_err(|stuck| {
             not_impl("mutual recursion between WITH items", b.pos_span(written.cte_tables[stuck].alias.name.span))
         })?;
-        let with = &With { cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(), ..written.clone() };
+        // Every level of nested WITH clauses is alive at once, so a copy of the clause here holds
+        // the whole tree below it once per level. Copy only a list that has to be reordered.
+        let reordered = (!order.iter().copied().eq(0..n)).then(|| With {
+            with_token: written.with_token.clone(),
+            recursive: written.recursive,
+            cte_tables: order.iter().map(|&i| written.cte_tables[i].clone()).collect(),
+        });
+        let with = reordered.as_ref().unwrap_or(written);
         let names: Vec<String> = order.iter().map(|&i| written_names[i].clone()).collect();
         let mark = take_mark(b);
         b.cte_frames.push(CteFrame { names: names.clone(), ..CteFrame::default() });

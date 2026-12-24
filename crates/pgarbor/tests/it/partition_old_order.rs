@@ -162,3 +162,27 @@ fn a_table_of_an_older_build_is_not_planned_partition_by_partition() {
     execute(&mut s, "PREPARE after(text) AS SELECT a FROM r WHERE a > $1 ORDER BY a");
     assert_eq!(texts(&mut s, "EXECUTE after('c')"), ["D", "E"]);
 }
+
+#[test]
+fn a_table_of_an_older_build_is_not_joined_partition_by_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.pga");
+    {
+        let db = Database::create(&path, OpenOptions::default()).unwrap();
+        let mut s = session(&db, "main");
+        execute(&mut s, "CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+        for table in ["o", "p"] {
+            execute(&mut s, &format!("CREATE TABLE {table} (a text COLLATE ci) PARTITION BY RANGE (a)"));
+            execute(&mut s, &format!("CREATE TABLE {table}1 PARTITION OF {table} FOR VALUES FROM ('a') TO ('c')"));
+            execute(&mut s, &format!("CREATE TABLE {table}d PARTITION OF {table} DEFAULT"));
+        }
+        assert_eq!(forget_the_mark(&db), 2);
+    }
+    let db = Database::open(&path, OpenOptions::default()).unwrap();
+    let mut s = session(&db, "main");
+    // Equal under the collation, but the older build put 'B' in od and 'b' in p1.
+    execute(&mut s, "INSERT INTO o VALUES ('B')");
+    execute(&mut s, "INSERT INTO p VALUES ('b')");
+    execute(&mut s, "SET enable_partitionwise_join = on");
+    assert_eq!(texts(&mut s, "SELECT o.a FROM o JOIN p ON o.a = p.a"), ["B"]);
+}

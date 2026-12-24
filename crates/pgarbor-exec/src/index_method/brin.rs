@@ -33,7 +33,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::keycodec::{self, KeyColumn};
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{registry, Datum, TypeId};
 
 use super::{keys_of, query_get, query_scan, rule, Bitmap, Search, SearchTest, Span};
 use crate::ddl_driver::run_ddl;
@@ -565,7 +565,12 @@ pub(super) fn search(ex: &mut Executor, idx: &IndexDesc, conds: &[Search]) -> Re
         .iter()
         .map(|c| {
             let ty = idx.key_cols[c.column].ty;
-            Ok((c.column, Test::new(&ex.cx.se.env, rule(idx, c.column)?, ty, &c.test)?))
+            let rule = rule(idx, c.column)?;
+            // A value of another type than the key is compared by a cross-type operator of the family, which a summary
+            // cannot evaluate: the range may hold a match, and the filter decides.
+            let cross_type = matches!(&c.op, Some((_, vt)) if rule == KeyRule::MinMax && registry::base_type(&ex.cx.se.env, vt.oid) != registry::base_type(&ex.cx.se.env, ty.oid));
+            let test = if cross_type && matches!(c.test, SearchTest::Op(..)) { Test::Present } else { Test::new(&ex.cx.se.env, rule, ty, &c.test)? };
+            Ok((c.column, test))
         })
         .collect::<Result<Vec<_>>>()?;
     let may_match = |s: &Summary| tests.iter().all(|(c, t)| s.0.get(*c).is_some_and(|c| t.may_match(c)));

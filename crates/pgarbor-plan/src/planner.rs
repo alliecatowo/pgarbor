@@ -44,8 +44,9 @@
 //! ## `output_columns(q)`
 //! `ColumnDesc { name, type_id, table_oid, column_attnum }` from `BoundQuery::output` (`origin`).
 use pgarbor_catalog::invalidation::PlanDeps;
-use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, TargetEntry};
+use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundQuery, BoundStatement, ExprKind, FrameBound, FrameExclusion, FrameUnits, OpExpr, OpRef, TargetEntry};
+use pgarbor_types::resolve::oper::resolve_builtin_operator;
 use pgarbor_types::TypeId;
 
 use crate::prune;
@@ -55,9 +56,10 @@ use crate::build_dml;
 use crate::context::{PlanContext, PlannerState};
 use crate::cost;
 use crate::explain;
+use crate::explain_scan;
 use crate::index;
 use crate::join;
-use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, Policy, ScanSource};
+use crate::logical::{LockedTable, LogicalFilter, LogicalLockRows, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalWindow, Policy, ScanSource};
 use crate::plan::{
     ColumnDesc, CteScan, FilterNode, FunctionItem, FunctionScan, JoinType, LockRowsNode, LockTarget, NodeKind, OutCol,
     Plan, PlanKind, PlanNode, ProjectNode, ProjectSetNode, ResultNode, SortKeySpec, SubqueryScan, TableRef, TransitionScan, UnscannedRelation, ValuesScan, WorkTableScan,
@@ -367,6 +369,9 @@ fn plan_logical_node(st: &mut PlannerState, lp: &LogicalPlan) -> Result<PlanNode
         LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Window(_) | LogicalNode::SetOp(_) => false,
     };
     if matches!(lp.node, LogicalNode::Join(_) | LogicalNode::Filter(_)) {
+        if let Some(node) = crate::partitionwise::plan(st, lp, wanted.as_ref())? {
+            return Ok(node);
+        }
         if let Some(mut node) = crate::joins::plan(st, lp, wanted.as_ref().unwrap_or(&Wanted::default()))? {
             fill_layout(&mut node, lp);
             return Ok(node);
@@ -586,7 +591,9 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let mut scan_quals = scan.quals.clone();
     let narrowed = push_below_locks(st, scan.rt_index, &mut scan_quals, child_lp)?;
     let child_lp = narrowed.as_ref().unwrap_or(child_lp);
-    let child = plan_logical(st, child_lp)?;
+    let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut scan_quals, child_lp)?;
+    let child_lp = restricted.as_ref().unwrap_or(child_lp);
+    let mut child = plan_logical(st, child_lp)?;
     if child.vars.len() != child.width() || child.vars.len() != lp.out.len() {
         return Err(PgError::internal("sub-query plan output does not match its range entry"));
     }
@@ -608,7 +615,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
         child_exprs.iter().enumerate().map(|(i, e)| BoundExpr::input_ref(i as u32, e.ty)).collect();
     let width = match &child.kind {
         NodeKind::Project(p) if explain::drops_junk(&child) => p.input.width(),
-        _ => child.width(),
+        _ => child.width() + usize::from(explain_scan::keys_left_out(&child)),
     };
     let merged = st.merged_levels.contains(&child_lp.level) && !st.barrier_scans.contains(&(lp.level, scan.rt_index));
     let boundary = SubqueryScan { level: lp.level, rt_index: scan.rt_index, width, merged, whole: false };
@@ -632,7 +639,7 @@ fn plan_subquery_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalSca
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out, level) = (node.vars.clone(), node.ordering.clone(), node.out.clone(), lp.level);
-    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate })), out);
+    let mut filtered = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: node, predicate})), out);
     filtered.level = level;
     filtered.vars = vars;
     filtered.ordering = ordering;
@@ -690,7 +697,118 @@ fn push_below_locks(
     Ok(Some(child))
 }
 
-/// Residual filter (module docs, `Filter`).
+/// Conditions on the columns of a sub-select in FROM restrict its own rows where that cannot change the others (PG
+/// `qual_is_pushdown_safe`, `subquery_push_qual`): not below a LIMIT, below a window function only on columns that every
+/// window partitions by, below `DISTINCT ON` only on its keys. Takes those that can move from `quals`; `None` when there
+/// are none.
+fn push_into_subquery(
+    st: &mut PlannerState,
+    scan: (u32, u32),
+    quals: &mut Vec<BoundExpr>,
+    child: &LogicalPlan,
+) -> Result<Option<LogicalPlan>> {
+    // The columns that a condition may read: all of them, unless a node on the way down allows only some.
+    let mut node = child;
+    let mut keys: Option<&[u32]> = None;
+    let project = loop {
+        match &node.node {
+            LogicalNode::Sort(sort) => node = &sort.input,
+            LogicalNode::Distinct(distinct) => {
+                if distinct.on {
+                    keys = Some(&distinct.key_slots);
+                }
+                node = &distinct.input;
+            }
+            LogicalNode::Project(project) => break project,
+            _ => return Ok(None),
+        }
+    };
+    let mut partitions: Vec<&[BoundExpr]> = Vec::new();
+    let mut below = &project.input;
+    while let LogicalNode::Window(window) = &below.node {
+        partitions.push(&window.partition_by);
+        below = &window.input;
+    }
+    // Grouping sets put NULLs into the columns they group by, which the condition has to see.
+    if matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some()) {
+        return Ok(None);
+    }
+    let env = st.ctx.env;
+    let barrier = st.barrier_scans.contains(&scan);
+    let movable = |q: &BoundExpr| {
+        let fixed = |e: &BoundExpr| {
+            let ExprKind::Column(c) = &e.kind else { return false };
+            let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
+            let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return true };
+            c.levels_up != 0
+                || c.rt_index != scan.1
+                || value.contains_sublink()
+                || value.contains_srf()
+                || crate::cte::expr_volatile(value)
+                || keys.is_some_and(|keys| !keys.iter().any(|k| *k as usize == slot))
+                || partitions.iter().any(|by| !by.contains(value))
+        };
+        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
+            && (!barrier || qual_order::leakproof(env, q))
+            && !q.contains_sublink()
+            && !crate::cte::expr_volatile(q)
+            && !q.any(&mut |e| fixed(e))
+    };
+    let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
+    *quals = rest;
+    if down.is_empty() {
+        return Ok(None);
+    }
+    let mut values = Vec::with_capacity(down.len());
+    for q in down {
+        values.push(q.transform(&mut |e: BoundExpr| {
+            Ok(match &e.kind {
+                ExprKind::Column(c) => usize::try_from(c.attnum - 1).ok().and_then(|i| project.exprs.get(i)).cloned().unwrap_or(e),
+                _ => e,
+            })
+        })?);
+    }
+    let mut restricted = child.clone();
+    restrict(st, &mut restricted, values)?;
+    Ok(Some(restricted))
+}
+
+/// Put the conditions below the projection and the windows of `plan`, into `HAVING` where it groups.
+fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    match &mut plan.node {
+        LogicalNode::Sort(sort) => restrict(st, &mut sort.input, quals),
+        LogicalNode::Distinct(distinct) => restrict(st, &mut distinct.input, quals),
+        LogicalNode::Project(project) => restrict(st, &mut project.input, quals),
+        LogicalNode::Window(window) => restrict(st, &mut window.input, quals),
+        LogicalNode::Aggregate(aggregate) => {
+            let mut down = Vec::new();
+            let mut having = Vec::new();
+            for q in quals {
+                // A condition on whole grouping expressions holds for every row of its group.
+                let rest = q.clone().transform(&mut |e: BoundExpr| {
+                    Ok(if aggregate.group_exprs.contains(&e) { BoundExpr::null(e.ty) } else { e })
+                })?;
+                // GROUPING() is evaluated by the aggregate too: its arguments are indexes, so it is not a column.
+                let keys_only = !aggregate.group_exprs.is_empty()
+                    && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_) | ExprKind::Grouping(_)));
+                if keys_only { down.push(q) } else { having.push(q) }
+            }
+            aggregate.having.extend(having);
+            if down.is_empty() {
+                return Ok(());
+            }
+            let input = aggregate.input.clone();
+            aggregate.input = crate::pushdown::push_down_quals(st, input, down)?;
+            Ok(())
+        }
+        _ => {
+            *plan = crate::pushdown::push_down_quals(st, plan.clone(), quals)?;
+            Ok(())
+        }
+    }
+}
+
 fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let child = plan_logical(st, &f.input)?;
     let mut quals = Vec::with_capacity(f.quals.len());
@@ -713,7 +831,7 @@ fn plan_filter(st: &mut PlannerState, f: &LogicalFilter) -> Result<PlanNode> {
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
     let out = child.out.clone();
-    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate })), out);
+    let mut node = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: child, predicate})), out);
     node.vars = vars;
     node.ordering = ordering;
     node.est = est;

@@ -97,7 +97,7 @@ pub fn decode_object(kind: ObjKind, key: &[u8], bytes: &[u8]) -> Result<CatalogO
         ObjKind::ParameterAcl => CatalogObject::ParameterAcl(decode(key, bytes)?),
         ObjKind::Database => CatalogObject::Database(decode(key, bytes)?),
         ObjKind::Trigger => CatalogObject::Trigger(decode(key, bytes)?),
-        ObjKind::Ext => CatalogObject::Ext(decode(key, bytes)?),
+        ObjKind::Ext | ObjKind::Subscription => CatalogObject::Ext(decode(key, bytes)?),
         ObjKind::Stats => CatalogObject::Stats(std::sync::Arc::new(decode(key, bytes)?)),
         ObjKind::Description => return Err(PgError::internal("description rows are not objects")),
     })

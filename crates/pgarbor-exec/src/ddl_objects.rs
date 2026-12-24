@@ -269,6 +269,9 @@ pub fn exec_create_function(cx: &mut ExecContext, f: &BoundCreateFunction) -> Re
     }
     let mut made = 0;
     let result = ddl_command(cx, function_tag(&function.kind), |ddl| {
+        if let Some(shell) = &f.new_shell_return {
+            function.ret = ddl.create_return_shell(shell)?;
+        }
         made = ddl.create_function(&function, f.or_replace)?;
         Ok(made)
     })?;

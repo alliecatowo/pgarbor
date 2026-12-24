@@ -72,6 +72,7 @@ pub mod pg_constraint;
 pub mod pg_depend;
 pub mod pg_ext;
 pub mod pg_policy;
+pub mod pg_publication;
 pub mod pg_proc;
 pub mod pg_roles;
 mod pg_statistic;
@@ -162,6 +163,7 @@ const PRODUCERS: &[&[&dyn VirtualRelation]] = &[
     foreign::RELATIONS,
     pg_ext::RELATIONS,
     pg_policy::RELATIONS,
+    pg_publication::RELATIONS,
     pg_class::RELATIONS,
     pg_attribute::RELATIONS,
     pg_type::RELATIONS,

@@ -4,7 +4,7 @@
 //! PG merges the statement's range table into every action. Here the statement becomes a derived table
 //! with one row per affected row, holding the OLD columns followed by the NEW columns; each action
 //! joins it and reads OLD and NEW from it.
-use pgarbor_catalog::model::{acl_mode, RelKind, Relation, Rule, TriggerEvent, TriggerTiming};
+use pgarbor_catalog::model::{acl_mode, IdentityKind, RelKind, Relation, Rule, TriggerEvent, TriggerTiming};
 use pgarbor_catalog::search_path::SearchPath;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 
@@ -430,6 +430,9 @@ fn rewrite_one(
     // (index in `products`, the RETURNING list of each of its levels) of the rule that answers RETURNING.
     let mut returned: Option<(usize, Vec<Vec<TargetEntry>>)> = None;
     let mut instead_of_kind: Option<usize> = None;
+    // Whether a rule action is an INSERT ... SELECT (PG's rule_action != sub_action), which cannot take a WITH
+    // list that holds a data-modifying statement.
+    let mut insert_select = false;
     for rule in &rules {
         // A temporary relation is written unqualified: the rule's dependencies say which it is.
         let _deps = bare.enter_stored("", &rule.depends_on);
@@ -449,6 +452,7 @@ fn rewrite_one(
         };
         for text in &rule.exec_actions {
             let mut action = bind_action(&ctx, rel, text, false).map_err(without_position)?.bound;
+            insert_select |= matches!(&action.stmt, BoundStatement::Insert(i) if matches!(i.source, InsertSource::Query(_)));
             let mut provides = Vec::with_capacity(action.updated.len() + 1);
             for level in std::iter::once(&mut action.stmt).chain(&mut action.updated) {
                 let mut system = Vec::new();
@@ -550,7 +554,10 @@ fn rewrite_one(
         // A single action carries the list along with the rows it reads. A data-modifying CTE must run
         // at the top level, whether or not the action reads those rows.
         let modifies = ctes_of(&stmt).iter().any(|c| matches!(c.body, CteBody::Modify(_)));
-        if (added > 0 && modifies) || (kept > 0 && !conditions.is_empty()) {
+        if added > 0 && modifies && insert_select {
+            return Err(feature("INSERT ... SELECT rule actions are not supported for queries having data-modifying statements in WITH"));
+        }
+        if kept > 0 && !conditions.is_empty() {
             return Err(unsupported("WITH on a statement that rules rewrite"));
         }
     }
@@ -1146,7 +1153,11 @@ fn as_query_source(ins: &mut BoundInsert) -> Result<()> {
             }
         }
         InsertSource::DefaultValues => {
-            for c in ins.target.columns.iter().filter(|c| !c.dropped && c.generated.is_none()) {
+            // An identity column GENERATED ALWAYS takes its value from its sequence, as PG's DEFAULT VALUES
+            // leaves it out of the column list; naming it would be a non-DEFAULT value.
+            for c in ins.target.columns.iter().filter(|c| {
+                !c.dropped && c.generated.is_none() && !matches!(c.identity, Some(IdentityKind::Always))
+            }) {
                 sel.target_list.push(output(column_default(&ins.target, c.attnum, c.ty), c.name.clone()));
                 ins.columns.push(c.attnum);
             }

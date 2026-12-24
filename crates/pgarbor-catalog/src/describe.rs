@@ -121,7 +121,10 @@ pub fn describe(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<String>
         | ObjClass::UserMapping
         | ObjClass::Statistic
         | ObjClass::EventTrigger
-        | ObjClass::Publication => {
+        | ObjClass::Publication
+        | ObjClass::PublicationRel
+        | ObjClass::PublicationNamespace
+        | ObjClass::Subscription => {
             Ok(crate::ext::describe_ext(env, addr)?.flatten())
         }
         ObjClass::Rewrite => {
@@ -195,6 +198,9 @@ pub fn type_description(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option
         | ObjClass::TsConfig
         | ObjClass::EventTrigger
         | ObjClass::Publication
+        | ObjClass::PublicationRel
+        | ObjClass::PublicationNamespace
+        | ObjClass::Subscription
         | ObjClass::Statistic
         | ObjClass::TsDictionary
         | ObjClass::OpClass

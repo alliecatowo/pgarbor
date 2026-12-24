@@ -572,6 +572,51 @@ impl CatalogSnapshot {
     }
 
     /// Event triggers, in the order they fire (by name).
+    /// Every `pg_subscription` row, ordered by name.
+    pub fn subscriptions(&self) -> Vec<&crate::model::ext::Subscription> {
+        let mut rows: Vec<_> = self
+            .data()
+            .ext
+            .values()
+            .filter_map(|o| match o {
+                ExtObject::Subscription(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        rows
+    }
+
+    /// Every `pg_publication_rel` row, in OID order.
+    pub fn publication_rels(&self) -> Vec<&crate::model::ext::PublicationRel> {
+        let mut rows: Vec<_> = self
+            .data()
+            .ext
+            .values()
+            .filter_map(|o| match o {
+                ExtObject::PublicationRel(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        rows.sort_by_key(|p| p.oid);
+        rows
+    }
+
+    /// Every `pg_publication_namespace` row, in OID order.
+    pub fn publication_schemas(&self) -> Vec<&crate::model::ext::PublicationSchema> {
+        let mut rows: Vec<_> = self
+            .data()
+            .ext
+            .values()
+            .filter_map(|o| match o {
+                ExtObject::PublicationSchema(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        rows.sort_by_key(|p| p.oid);
+        rows
+    }
+
     /// Every `pg_publication` row, ordered by name.
     pub fn publications(&self) -> Vec<&crate::model::ext::Publication> {
         let mut pubs: Vec<_> = self
@@ -1493,6 +1538,23 @@ pub fn describe_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Result<Option<Opt
         ObjClass::Publication => {
             env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|p| format!("publication {}", p.name))
         }
+        ObjClass::Subscription => {
+            env.snapshot().subscriptions().into_iter().find(|s| s.oid == oid).map(|s| format!("subscription {}", s.name))
+        }
+        ObjClass::PublicationRel => {
+            let snap = env.snapshot();
+            let Some(row) = snap.publication_rels().into_iter().find(|p| p.oid == oid) else { return Ok(Some(None)) };
+            let publication = snap.publications().into_iter().find(|p| p.oid == row.publication);
+            let relation = crate::describe::describe(env, &ObjectAddress::relation(row.relid))?;
+            publication.zip(relation).map(|(p, rel)| format!("publication of {rel} in publication {}", p.name))
+        }
+        ObjClass::PublicationNamespace => {
+            let snap = env.snapshot();
+            let Some(row) = snap.publication_schemas().into_iter().find(|p| p.oid == oid) else { return Ok(Some(None)) };
+            let publication = snap.publications().into_iter().find(|p| p.oid == row.publication);
+            let schema = snap.namespace(row.schema).map(|n| n.name.clone());
+            publication.zip(schema).map(|(p, s)| format!("publication of schema {s} in publication {}", p.name))
+        }
         ObjClass::Conversion => env.format_conversion(oid).map(|n| format!("conversion {n}")),
         ObjClass::Collation => env.format_collation(oid).map(|n| format!("collation {n}")),
         ObjClass::Cast => match env.cast_info(oid) {
@@ -1549,6 +1611,7 @@ pub fn type_description_ext(env: &CatalogEnv, addr: &ObjectAddress) -> Option<Op
         ObjClass::Conversion => env.conversion_info(oid).map(|_| "conversion"),
         ObjClass::EventTrigger => env.snapshot().event_triggers().find(|t| t.oid == oid).map(|_| "event trigger"),
         ObjClass::Publication => env.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|_| "publication"),
+        ObjClass::Subscription => env.snapshot().subscriptions().into_iter().find(|s| s.oid == oid).map(|_| "subscription"),
         ObjClass::Collation => env.collation_info(oid).map(|_| "collation"),
         ObjClass::Cast => env.cast_info(oid).map(|_| "cast"),
         ObjClass::Extension => env.extension_name(oid).map(|_| "extension"),
@@ -1589,6 +1652,9 @@ impl CatalogEnv {
             }
             ObjClass::EventTrigger => {
                 self.snapshot().event_triggers().find(|t| t.oid == oid).map(|t| (t.owner, "event trigger", t.name.clone()))
+            }
+            ObjClass::Subscription => {
+                self.snapshot().subscriptions().into_iter().find(|s| s.oid == oid).map(|s| (s.owner, "subscription", s.name.clone()))
             }
             ObjClass::Publication => {
                 self.snapshot().publications().into_iter().find(|p| p.oid == oid).map(|p| (p.owner, "publication", p.name.clone()))

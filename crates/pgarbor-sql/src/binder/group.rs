@@ -58,6 +58,7 @@ use sqlparser::ast::{
 use sqlparser::tokenizer::Span;
 
 use super::context::{Binder, ExprCtx};
+use super::rule_walk::walk_expr;
 use super::expr::bind_expr;
 use super::order::sort_group_type;
 use super::scope::resolve_column;
@@ -208,7 +209,7 @@ pub fn check_grouping(
         }
     }
 
-    let mut checker = Checker { env, rtable, group_exprs, common_cols, fd_proven: Vec::new(), pk_deps: Vec::new() };
+    let mut checker = Checker { env, rtable, group_exprs, common_cols, fd_proven: Vec::new(), pk_deps: Vec::new(), in_direct_args: false };
     for entry in target_list {
         checker.expr(&entry.expr, 0)?;
     }
@@ -537,31 +538,18 @@ fn too_many_sets() -> PgError {
 // ------------------------------------------------------------------------------------------------
 
 fn resolve_grouping_node(e: &mut BoundExpr, map: &[Option<usize>], positions: &[Option<u32>]) -> Result<()> {
-    if let ExprKind::Grouping(grouping) = &mut e.kind {
+    // A sub-select can hold a `GROUPING` of this level.
+    walk_expr(e, 0, &mut |e, depth| {
+        let ExprKind::Grouping(grouping) = &mut e.kind else { return Ok(false) };
+        if grouping.levels_up != depth {
+            return Ok(false);
+        }
         for arg in grouping.args.iter_mut() {
-            let mapped = match map.get(*arg) {
-                Some(m) => *m,
-                None => return Err(PgError::internal("GROUPING argument index out of range")),
-            };
-            match mapped {
-                Some(k) => *arg = k,
-                None => return Err(grouping_argument_error(positions.get(*arg).copied().flatten())),
-            }
+            let mapped = map.get(*arg).ok_or_else(|| PgError::internal("GROUPING argument index out of range"))?;
+            *arg = mapped.ok_or_else(|| grouping_argument_error(positions.get(*arg).copied().flatten()))?;
         }
-        return Ok(());
-    }
-    let mut failure: Option<PgError> = None;
-    e.for_each_child_mut(&mut |child| {
-        if failure.is_none() {
-            if let Err(err) = resolve_grouping_node(child, map, positions) {
-                failure = Some(err);
-            }
-        }
-    });
-    match failure {
-        Some(err) => Err(err),
-        None => Ok(()),
-    }
+        Ok(true)
+    })
 }
 
 /// PG `finalize_grouping_exprs` raises this with ERRCODE_GROUPING_ERROR (42803), see the module docs.
@@ -594,6 +582,8 @@ struct Checker<'a> {
     fd_proven: Vec<u32>,
     /// PRIMARY KEY constraints the check relied on (recorded as Normal dependencies of the view).
     pk_deps: Vec<pgarbor_catalog::ObjectAddress>,
+    /// Set while the direct arguments of an ordered-set aggregate are checked (PG `check_ungrouped_columns_walker`).
+    in_direct_args: bool,
 }
 
 impl<'a> Checker<'a> {
@@ -613,10 +603,16 @@ impl<'a> Checker<'a> {
                 if agg.levels_up == s {
                     // Aggregate of the checked block: its arguments are fine, but direct arguments of an
                     // ordered-set aggregate are checked as ordinary expressions (PG).
+                    let saved = std::mem::replace(&mut self.in_direct_args, true);
+                    let mut res = Ok(());
                     for d in &agg.direct_args {
-                        self.expr(d, s)?;
+                        res = self.expr(d, s);
+                        if res.is_err() {
+                            break;
+                        }
                     }
-                    return Ok(());
+                    self.in_direct_args = saved;
+                    return res;
                 }
                 if agg.levels_up > s {
                     return Ok(());
@@ -645,10 +641,15 @@ impl<'a> Checker<'a> {
         }
         let (rel, col) = self.label(&c)?;
         let pos = if c.pos == 0 { None } else { Some(c.pos) };
-        Err(if s == 0 {
+        let err = if s == 0 {
             diag::ungrouped_column(&rel, &col, pos)
         } else {
             diag::ungrouped_column_in_subquery(&rel, &col, pos)
+        };
+        Err(if self.in_direct_args {
+            err.with_detail("Direct arguments of an ordered-set aggregate must use only grouped columns.")
+        } else {
+            err
         })
     }
 

@@ -40,6 +40,7 @@
 //! ## Validation (`validate_foreign_key`, FollowUp::ValidateForeignKey)
 //! Scan the whole FK table; for every row with a fully non-NULL key run the Child check; first failure
 //! is returned (PG reports the same message/detail as an INSERT would).
+use pgarbor_catalog::publication_dml::{check_replica_identity, RowChange};
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{ConstraintKind, FkAction, FkMatch, IndexMethod, RelKind, StoredExpr, TriggerEvent};
@@ -919,11 +920,32 @@ fn referenced_row_exists(
     } else {
         index_maint::lookup_unique(ex, idx, &probe)?
     };
+    // A row the transaction snapshot shows is locked like any other, so that a concurrent delete of
+    // it waits, and one that committed since the snapshot is a serialization failure.
+    let found = match partitioned && !renews {
+        true => match index_maint::lookup_unique(ex, idx, &probe)? {
+            None => found,
+            visible => return lock_referenced(ex, ref_td, fk, ref_types, probe_ref, visible),
+        },
+        false => found,
+    };
     if partitioned && !renews {
         let Some(rowid) = found else { return Ok(false) };
         let Some(img) = share_row(ex, ref_td, rowid, true)? else { return Ok(false) };
         return key_matches(&ex.cx.se.env, &img, &fk.ref_cols, ref_types, probe_ref);
     }
+    lock_referenced(ex, ref_td, fk, ref_types, probe_ref, found)
+}
+
+/// `SELECT ... FOR KEY SHARE` of the referenced row found, and whether it still has the key.
+fn lock_referenced(
+    ex: &mut Executor,
+    ref_td: &TableDesc,
+    fk: &FkDesc,
+    ref_types: &[TypeId],
+    probe_ref: &[Datum],
+    found: Option<u64>,
+) -> Result<bool> {
     Ok(match found {
         None => false,
         Some(rowid) => match rowstore::lock_row_for_select(ex, ref_td, rowid, LockMode::ForKeyShare, WaitPolicy::Block)
@@ -1168,6 +1190,15 @@ fn change_referencing_rows(
     } else {
         fk.cols.clone()
     };
+    // The action is a DELETE or UPDATE of the referencing table, which a publication may refuse before it looks for
+    // a row (PG `CheckValidResultRel`).
+    let change = match (action, new_key) {
+        (FkAction::Cascade, None) => RowChange::Delete,
+        _ => RowChange::Update,
+    };
+    if let Err(e) = check_replica_identity(ex.cx.se.env.snapshot(), fk_td.oid, change) {
+        return Err(e.with_context_line(referencing_action_sql(declared, fk_td, fk, action, &set_cols, new_key.is_some())?));
+    }
     let mode = if new_key.is_some() { LockMode::ForNoKeyUpdate } else { LockMode::ForUpdate };
     for rowid in find_referencing(ex, fk_td, fk, &fk_key, usize::MAX, LockMode::RowExclusive)? {
         let new_vals = new_fk_vals.as_deref();

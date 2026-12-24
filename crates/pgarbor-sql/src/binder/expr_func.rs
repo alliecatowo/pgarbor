@@ -75,6 +75,7 @@ use pgarbor_types::catalog_data::{self, CastContext, ProcKind, Volatility};
 use pgarbor_types::oids;
 use pgarbor_types::registry;
 use pgarbor_types::resolve::func::{self, FuncCall, FuncCandidate, ResolvedFunc};
+use pgarbor_types::resolve::polymorphic;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -997,7 +998,24 @@ fn refs<'e>(exprs: &'e [Cow<'_, Expr>]) -> Vec<&'e Expr> {
 /// a relation name). An unknown `t` reports the PG missing-FROM-entry error.
 pub(super) fn whole_row_arg(b: &mut Binder, name: &ObjectName) -> Result<BoundArg> {
     let q = b.qual(name)?;
+    if q.catalog.is_none() && q.schema.is_none() {
+        // `rec.*` names a PL/pgSQL row or record variable's whole row before any FROM item (PG
+        // `plpgsql_post_column_ref`).
+        // The FROM whole-row lookup is the hook's column side, so the configured conflict policy sees both.
+        let var = super::plhook::resolve_with_hook(b.src, std::slice::from_ref(&q.name), "*", q.pos, || {
+            Ok(scope::whole_row_qualified(b, None, &q.name, q.pos)?.map(|row| row.expr))
+        })?;
+        if let Some(e) = var {
+            return Ok(BoundArg::new(e, q.pos));
+        }
+    }
     if q.catalog.is_none() {
+        // `f.p.*` names the parameter `p` of the routine `f` (PG `sql_fn_post_column_ref`): its whole value.
+        if let Some(routine) = q.schema.clone() {
+            if let Some(param) = super::plhook::resolve_with_hook(b.src, &[routine], &q.name, q.pos, || Ok(None))? {
+                return Ok(BoundArg::new(param, q.pos));
+            }
+        }
         if let Some(row) = scope::whole_row_qualified(b, q.schema_str(), &q.name, q.pos)? {
             return Ok(BoundArg::new(row.expr, q.pos));
         }
@@ -1305,7 +1323,7 @@ fn bind_call_args(b: &mut Binder, f: &Function, ec: ExprCtx, pos: Option<u32>) -
 
 /// Explicit collation of a call argument (PG `COLLATE_EXPLICIT` strength): the `COLLATE` clause
 /// itself. Explicit collations flowing out of other operators and functions are not tracked yet.
-fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
+pub(super) fn explicit_collation(e: &BoundExpr) -> Option<Oid> {
     match &e.kind {
         ExprKind::Collate(c) => Some(c.collation),
         _ => None,
@@ -1379,10 +1397,25 @@ fn resolve_with(
     pos: Option<u32>,
 ) -> Result<ResolvedFunc> {
     let call = FuncCall { name: name.to_string(), arg_types, arg_names, variadic_keyword: variadic_kw };
-    func::resolve_function(b.env, &call, cands).map_err(|e| {
+    let found = func::resolve_function(b.env, &call, cands).map_err(|e| {
         // PG `enforce_generic_type_consistency` reports no error position.
         if e.sqlstate == SqlState::DATATYPE_MISMATCH { e } else { diag::with_position(e, pos) }
-    })
+    })?;
+    // A call in a query, unlike the lookup of a support function by declared types, needs the element
+    // type of an `anyarray` value.
+    if call.arg_types.contains(&oids::ANYARRAY) && found.ndefaults_used == 0 && found.nvariadic == 0 {
+        if let Some(cand) = cands.iter().find(|c| c.oid == found.oid) {
+            // Named arguments: the declared types by call position.
+            let mut declared = cand.arg_types.clone();
+            for (param, arg) in found.arg_order.iter().enumerate() {
+                if let (Some(slot), Some(t)) = (declared.get_mut(*arg), cand.arg_types.get(param)) {
+                    *slot = *t;
+                }
+            }
+            polymorphic::check_pseudo_anyarray_input(&call.arg_types, &declared, cand.ret)?;
+        }
+    }
+    Ok(found)
 }
 
 /// `pg_catalog.<name>(args)` through [`resolve_and_build_call`].
