@@ -189,7 +189,7 @@ fn run_script(cx: &mut ExecContext, plan: &ExtensionPlan) -> Result<()> {
         let (_, outcome) = run_ddl(cx, |ddl| ddl.update_extension(plan))?;
         return run_followups(cx, &outcome.follow_ups, None, &[]);
     }
-    if plan.name() == "file_fdw" {
+    if matches!(plan.name(), "file_fdw" | "dblink") {
         crate::fdw::require_host()?;
     }
     let before = cx.se.env.snapshot().clone();

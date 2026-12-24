@@ -15,6 +15,7 @@ use crate::errors;
 use crate::model::*;
 use crate::naming;
 use crate::txn::CatalogTxn;
+use crate::vrel::pg_type::builtin_typmod;
 use pgarbor_common::{Oid, PgError, Result, Severity, SqlState};
 use pgarbor_types::context::TypeEnv;
 use pgarbor_types::{names::display_name, oids};
@@ -116,6 +117,34 @@ fn fixed_size_storage() -> PgError {
     invalid_definition("fixed-size types must have storage PLAIN")
 }
 
+/// The builtin types whose modifier functions a user type can be declared with.
+const WITH_MODIFIERS: [Oid; 5] = [oids::NUMERIC, oids::VARCHAR, oids::BPCHAR, oids::BIT, oids::VARBIT];
+
+/// The builtin type whose `typmod_in` is `function`.
+pub(crate) fn modifiers_of(function: Oid) -> Option<Oid> {
+    WITH_MODIFIERS.into_iter().find(|&ty| builtin_typmod(ty).0 == function)
+}
+
+/// A support function of a type that is not one of its I/O functions.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Support {
+    TypmodIn,
+    TypmodOut,
+    Analyze,
+    Subscript,
+}
+
+impl Support {
+    fn option(self) -> &'static str {
+        match self {
+            Support::TypmodIn => "typmod_in",
+            Support::TypmodOut => "typmod_out",
+            Support::Analyze => "analyze",
+            Support::Subscript => "subscript",
+        }
+    }
+}
+
 /// An I/O support function of a type.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -191,6 +220,60 @@ impl<'a> CatalogTxn<'a> {
         Ok(IoFunction { oid: f, symbol: symbol.to_string() })
     }
 
+    /// PG `findTypeTypmodinFunction` and its siblings. Only functions whose work PGArbor does itself are
+    /// accepted: a builtin type's modifiers, any analyze function (it only gathers statistics) and the raw
+    /// array subscripting.
+    fn type_support_function(&mut self, env: &CatalogEnv, kind: Support, name: &QName) -> Result<Oid> {
+        let (argument, returns, what, volatile) = match kind {
+            Support::TypmodIn => (oids::CSTRING_ARRAY, oids::INT4, "typmod_in function", Some("type modifier input function")),
+            Support::TypmodOut => (oids::INT4, oids::CSTRING, "typmod_out function", Some("type modifier output function")),
+            Support::Analyze => (oids::INTERNAL, oids::BOOL, "type analyze function", None),
+            Support::Subscript => (oids::INTERNAL, oids::INTERNAL, "type subscripting function", None),
+        };
+        let Some(f) = lookup_func_exact(env, name, &[argument], true)? else {
+            return Err(errors::function_does_not_exist(&func_signature(env, name, &[argument])));
+        };
+        if func_rettype(env, f) != returns {
+            return Err(invalid_definition(format!(
+                "{what} {} must return type {}",
+                name.display(),
+                display_name(env, returns)
+            )));
+        }
+        let symbol = env.internal_symbol(f);
+        if kind == Support::Subscript {
+            if symbol == Some("array_subscript_handler") {
+                return Err(invalid_definition(format!(
+                    "user-defined types cannot use subscripting function {}",
+                    name.display()
+                )));
+            }
+            if symbol != Some("raw_array_subscript_handler") {
+                return Err(PgError::unimplemented(LEASE, "this type subscripting function"));
+            }
+        }
+        if let Some(what) = volatile {
+            if env.snapshot().function(f).is_some_and(|f| f.volatility == FuncVolatility::Volatile) {
+                self.notice(
+                    invalid_definition(format!("{what} {} should not be volatile", name.display()))
+                        .with_severity(Severity::Warning),
+                );
+            }
+        }
+        // A modifier function has to be PostgreSQL's own: its type says what the modifier means.
+        let builtin = f < pgarbor_common::FIRST_NORMAL_OID;
+        let known = match kind {
+            Support::TypmodIn => builtin && modifiers_of(f).is_some(),
+            Support::TypmodOut => builtin && WITH_MODIFIERS.iter().any(|&ty| builtin_typmod(ty).1 == f),
+            Support::Analyze => symbol.is_some(),
+            Support::Subscript => true,
+        };
+        if !known {
+            return Err(PgError::unimplemented(LEASE, format!("CREATE TYPE option {}", kind.option())));
+        }
+        Ok(f)
+    }
+
     /// `CREATE TYPE name (...)`. Returns the type OID.
     pub fn create_base_type(&mut self, name: &QName, defs: &[DefItem]) -> Result<Oid> {
         self.require_superuser_for_base_type()?;
@@ -253,6 +336,8 @@ impl<'a> CatalogTxn<'a> {
             send_symbol: String::new(),
             typmod_in: 0,
             typmod_out: 0,
+            analyze: 0,
+            subscript: 0,
             len,
             byval,
             category: option("category").map(category).transpose()?.unwrap_or(b'U'),
@@ -307,24 +392,25 @@ impl<'a> CatalogTxn<'a> {
             Some(n) => self.type_io_function(&env, Role::Send, n, shell.oid)?,
             None => IoFunction::default(),
         };
-        // Of the modifier functions, numeric's pair is the one a user type can take over.
-        if let Some(name) = &typmod_in {
-            (base.typmod_in, base.typmod_out) =
-                numeric_modifier_functions(&env, name, typmod_out.as_ref()).ok_or_else(|| {
-                    PgError::unimplemented(LEASE, "CREATE TYPE option typmod_in")
-                })?;
-        }
-        for unsupported in ["analyze", "subscript"] {
-            if option(unsupported).is_some() {
-                return Err(PgError::unimplemented(LEASE, format!("CREATE TYPE option {unsupported}")));
+        let analyze = function_name("analyze")?;
+        let subscript = function_name("subscript")?;
+        for (kind, name, slot) in [
+            (Support::TypmodIn, &typmod_in, &mut base.typmod_in),
+            (Support::TypmodOut, &typmod_out, &mut base.typmod_out),
+            (Support::Subscript, &subscript, &mut base.subscript),
+            (Support::Analyze, &analyze, &mut base.analyze),
+        ] {
+            if let Some(name) = name {
+                *slot = self.type_support_function(&env, kind, name)?;
             }
         }
-        if base.elem != 0 {
+        if base.elem != 0 && base.subscript == 0 {
+            // A fixed-size type made of fixed-size elements is subscripted as raw memory.
             let fixed = env.type_info(base.elem).is_some_and(|t| t.len > 0);
-            if base.len > 0 && !base.byval && fixed {
-                return Err(PgError::unimplemented(LEASE, "CREATE TYPE option element"));
+            if !(base.len > 0 && !base.byval && fixed) {
+                return Err(invalid_definition("element type cannot be specified without a subscripting function"));
             }
-            return Err(invalid_definition("element type cannot be specified without a subscripting function"));
+            base.subscript = crate::vrel::pg_type::regproc_oid("raw_array_subscript_handler");
         }
         check_layout(base.len, base.byval, base.align, base.storage)?;
         (base.input, base.input_symbol) = (input.oid, input.symbol);
@@ -352,7 +438,7 @@ impl<'a> CatalogTxn<'a> {
         let info = env.type_info(ty).ok_or_else(|| errors::cache_lookup_failed("type", ty))?;
         let mut new_storage = None;
         let mut functions: Vec<(Role, Option<QName>)> = Vec::new();
-        let mut unsupported = None;
+        let mut support: Vec<(Support, Option<QName>)> = Vec::new();
         let mut needs_superuser = false;
         for d in defs {
             let option = canonical_option(&d.name);
@@ -377,7 +463,10 @@ impl<'a> CatalogTxn<'a> {
             match option {
                 "receive" => functions.push((Role::Receive, name)),
                 "send" => functions.push((Role::Send, name)),
-                other => unsupported = Some(other.to_string()),
+                "typmod_in" => support.push((Support::TypmodIn, name)),
+                "typmod_out" => support.push((Support::TypmodOut, name)),
+                "analyze" => support.push((Support::Analyze, name)),
+                _ => support.push((Support::Subscript, name)),
             }
         }
         if needs_superuser {
@@ -391,12 +480,9 @@ impl<'a> CatalogTxn<'a> {
         if info.typtype != b'b' || info.is_array() {
             return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("{} is not a base type", display_name(&env, ty))));
         }
-        if let Some(option) = unsupported {
-            return Err(PgError::unimplemented(LEASE, format!("ALTER TYPE option {option}")));
-        }
         if !self.data.types.contains_key(&ty) {
             // A builtin type: its row is compiled in.
-            if functions.is_empty() && new_storage.is_none_or(|s| s == info.storage) {
+            if functions.is_empty() && support.is_empty() && new_storage.is_none_or(|s| s == info.storage) {
                 return Ok(());
             }
             return Err(PgError::unimplemented(LEASE, "ALTER TYPE SET on a builtin type"));
@@ -408,6 +494,14 @@ impl<'a> CatalogTxn<'a> {
                 None => IoFunction::default(),
             };
             found.push((*role, f));
+        }
+        let mut supporting = Vec::new();
+        for (kind, name) in &support {
+            let f = match name {
+                Some(n) => self.type_support_function(&env, *kind, n)?,
+                None => 0,
+            };
+            supporting.push((*kind, f));
         }
         self.update_type(ty, |t| {
             let TypeDef::Base(base) = &mut t.def else {
@@ -423,19 +517,17 @@ impl<'a> CatalogTxn<'a> {
                     Role::Input | Role::Output => {}
                 }
             }
+            for (kind, f) in supporting {
+                match kind {
+                    Support::TypmodIn => base.typmod_in = f,
+                    Support::TypmodOut => base.typmod_out = f,
+                    Support::Analyze => base.analyze = f,
+                    Support::Subscript => base.subscript = f,
+                }
+            }
             check_physical_type(base)
         })
     }
-}
-
-/// `numerictypmodin` and `numerictypmodout`, when that is what the two names mean.
-fn numeric_modifier_functions(env: &CatalogEnv, input: &QName, output: Option<&QName>) -> Option<(Oid, Oid)> {
-    let found = |name: &QName, arg: Oid, symbol: &str| {
-        let f = lookup_func_exact(env, name, &[arg], true).ok().flatten()?;
-        (env.internal_symbol(f) == Some(symbol) && f < pgarbor_common::FIRST_NORMAL_OID).then_some(f)
-    };
-    let input = found(input, oids::CSTRING_ARRAY, "numerictypmodin")?;
-    Some((input, found(output?, oids::INT4, "numerictypmodout")?))
 }
 
 /// The I/O functions must all belong to one builtin type, whose layout the definition declares.
@@ -447,13 +539,13 @@ fn check_physical_type(base: &BaseTypeDef) -> Result<()> {
         }
         return Ok(());
     }
-    // A builtin input function would get the modifier in PostgreSQL; here it gets none.
-    if base.typmod_in != 0 {
-        return Err(PgError::unimplemented(LEASE, "CREATE TYPE option typmod_in"));
-    }
     let Some(physical) = pgarbor_types::io::builtin_with_input(&base.input_symbol) else {
         return Err(PgError::unimplemented(LEASE, format!("base type with input function \"{}\"", base.input_symbol)));
     };
+    // A builtin input function reads the modifier of its own type only.
+    if base.typmod_in != 0 && modifiers_of(base.typmod_in) != Some(physical.oid) {
+        return Err(PgError::unimplemented(LEASE, "CREATE TYPE option typmod_in"));
+    }
     let same = |symbol: &str, of_type: &str| symbol.is_empty() || symbol == of_type;
     if !same(&base.output_symbol, physical.output)
         || !same(&base.receive_symbol, physical.receive)
@@ -461,12 +553,8 @@ fn check_physical_type(base: &BaseTypeDef) -> Result<()> {
     {
         return Err(PgError::unimplemented(LEASE, "base type whose I/O functions belong to different builtin types"));
     }
-    if (base.len, base.byval) != (physical.len, physical.byval) {
-        return Err(PgError::unimplemented(
-            LEASE,
-            format!("base type whose layout differs from the values of its input function \"{}\"", base.input_symbol),
-        ));
-    }
+    // A definition whose layout differs is allowed, as PostgreSQL allows it; its values are refused
+    // (`pgarbor_types::io`), where PostgreSQL would misread memory.
     Ok(())
 }
 

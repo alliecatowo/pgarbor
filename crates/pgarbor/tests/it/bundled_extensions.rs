@@ -818,3 +818,103 @@ fn file_fdw_reads_files_and_programs() {
         &[(&table, "42501 permission denied to set the \"filename\" option of a file_fdw foreign table")],
     );
 }
+
+#[test]
+fn pgcrypto_hashes_passwords_and_ciphers() {
+    check(
+        &["CREATE EXTENSION pgcrypto", "CREATE TABLE u (pw text)", "INSERT INTO u VALUES (crypt('secret', gen_salt('bf')))"],
+        &[
+            ("SELECT (crypt('secret', pw) = pw AND crypt('Secret', pw) <> pw)::text FROM u", "true"),
+            ("SELECT crypt('foox', '$2a$06$RQiOJ.3ELirrXwxIZY8q0O')", "$2a$06$RQiOJ.3ELirrXwxIZY8q0OR3CVJrAfda1z26CCHPnB6mmVZD8p0/C"),
+            ("SELECT crypt('foox', 'CC')", "CCNqLyQrDEU/E"),
+            ("SELECT crypt('foox', '_J9..j2zz')", "_J9..j2zzAYKMvO2BYRY"),
+            ("SELECT crypt('foox', '$1$Szzz0yzz')", "$1$Szzz0yzz$IYL49cd3t9bllsA7Jmz1M1"),
+            ("SELECT encode(digest('abc', 'SHA1'), 'hex')", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            ("SELECT encrypt('a', 'key', '3des')::text", "\\xd441fa09c4872e06"),
+            ("SELECT encrypt('abc', 'key', 'aes-ecb')::text", "\\xdb5f149a7caf0cd275ca18c203a212c9"),
+            ("SELECT encrypt('abc', 'key', 'aes-cfb')::text", "\\xe2bbf5"),
+            ("SELECT convert_from(dearmor(armor('hi', ARRAY['k'], ARRAY['v'])), 'utf8')", "hi"),
+        ],
+        &[
+            ("SELECT encrypt('a', 'key', 'des')", "39000 encrypt error: Cipher cannot be initialized"),
+            ("SELECT decrypt('\\x00', 'key', 'aes')", "39000 decrypt error: Decryption failed"),
+            ("SELECT dearmor('-----BEGIN X-----\n=\n-----END X-----')", "39000 Corrupt ascii-armor"),
+            ("SELECT digest('a', 'nope')", "22023 Cannot use \"nope\": No such hash algorithm"),
+            ("SELECT gen_salt('bf', 3)", "22023 gen_salt: Incorrect number of rounds"),
+        ],
+    );
+}
+
+#[test]
+fn pgcrypto_damaged_input_is_an_error() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION pgcrypto");
+    let armored = text(&mut s, "SELECT armor('some text', ARRAY['k'], ARRAY['v'])");
+    for end in 0..armored.len() {
+        let cut = &armored[..end];
+        for sql in [format!("SELECT dearmor('{cut}')"), format!("SELECT * FROM pgp_armor_headers('{cut}')")] {
+            let _ = s.simple_query(&sql);
+        }
+    }
+    for n in 0..40 {
+        for kind in ["aes", "aes-cfb", "3des", "aes-ecb/pad:none"] {
+            let _ = s.simple_query(&format!("SELECT decrypt(substr(sha512('x'), 1, {n}), 'k', '{kind}')"));
+        }
+    }
+    for salt in ["", "_", "a", "$1$", "$2a$", "$2a$99$", "$5$", "$6$rounds=", "$2x$04$!!!!!!!!!!!!!!!!!!!!!!"] {
+        let _ = s.simple_query(&format!("SELECT crypt('x', '{salt}')"));
+    }
+    assert_eq!(text(&mut s, "SELECT 'alive'::text"), "alive");
+}
+
+#[test]
+fn only_a_superuser_sets_the_pgcrypto_switch() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE ROLE someone LOGIN");
+    let mut other = session(&db, "someone");
+    assert_eq!(
+        failure(&mut other, "SET pgcrypto.builtin_crypto_enabled = 'on'"),
+        "42501 permission denied to set parameter \"pgcrypto.builtin_crypto_enabled\""
+    );
+    execute(&mut s, "CREATE EXTENSION pgcrypto");
+    execute(&mut s, "SET pgcrypto.builtin_crypto_enabled = off");
+    assert_eq!(failure(&mut s, "SELECT gen_salt('bf')"), "XX000 use of built-in crypto functions is disabled");
+}
+
+#[test]
+fn pgcrypto_openpgp_messages() {
+    // A message of pgcrypto's own tests, written with AES, SHA-1 and a modification detection code.
+    let armored = "-----BEGIN PGP MESSAGE-----\n\njA0EBwMCci97v0Q6Z0Zg0kQBsVf5Oe3iC+FBzUmuMV9KxmAyOMyjCc/5i8f1Eest\nUTAsG35A1vYs02VARKzGz6xI2UHwFUirP+brPBg3Ee7muOx8pA==\n=XtrP\n-----END PGP MESSAGE-----\n";
+    let read = format!("SELECT pgp_sym_decrypt(dearmor('{armored}'), 'foobar')");
+    check(
+        &["CREATE EXTENSION pgcrypto"],
+        &[
+            (read.as_str(), "Secret message."),
+        ],
+        &[
+            ("SELECT pgp_sym_encrypt('a', 'k', 'cipher-algo=bf')", "39000 encrypt error: Cipher cannot be initialized"),
+            ("SELECT pgp_sym_decrypt(pgp_sym_encrypt('a', 'k'), 'wrong')", "39000 Wrong key or corrupt data"),
+            ("SELECT pgp_sym_encrypt('a', 'k', 'nope=1')", "39000 Illegal argument to function"),
+        ],
+    );
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "postgres");
+    execute(&mut s, "CREATE EXTENSION pgcrypto");
+    for options in ["", "compress-algo=1", "compress-algo=2,disable-mdc=1", "sess-key=1,cipher-algo=3des", "s2k-mode=0"] {
+        let sql = format!(
+            "SELECT (pgp_sym_decrypt(pgp_sym_encrypt(repeat('abc', 20000), 'k', '{options}'), 'k') = repeat('abc', 20000))::text"
+        );
+        assert_eq!(text(&mut s, &sql), "true", "{options}");
+    }
+    // Damaged messages are errors.
+    execute(&mut s, "CREATE TABLE m AS SELECT pgp_sym_encrypt('hello', 'k', 's2k-count=1024') AS b");
+    let length = text(&mut s, "SELECT length(b)::text FROM m").parse::<usize>().expect("length");
+    for at in 0..length {
+        let _ = s.simple_query(&format!("SELECT pgp_sym_decrypt(substr(b, 1, {at}), 'k') FROM m"));
+        let _ = s.simple_query(&format!("SELECT pgp_sym_decrypt(set_byte(b, {at}, 255), 'k') FROM m"));
+        let _ = s.simple_query(&format!("SELECT pgp_key_id(set_byte(b, {at}, 255)) FROM m"));
+    }
+    assert_eq!(text(&mut s, "SELECT pgp_key_id(b) FROM m"), "SYMKEY");
+}

@@ -281,6 +281,8 @@ pub fn lookup_type_name(env: &dyn TypeEnv, tn: &TypeName) -> Result<TypeId> {
         interval_typmod(tn.interval_range, mods)?
     } else if mods.is_empty() {
         default_typmod.unwrap_or(-1)
+    } else if env.type_info(oid).is_some_and(|t| t.input == "shell_in") {
+        return Err(syntax_err(format!("type modifier cannot be specified for shell type \"{}\"", written_name(tn))));
     } else if !has_typmodin(env.typmod_like(oid)) {
         return Err(syntax_err(format!("type modifier is not allowed for type \"{}\"", written_name(tn))));
     } else {

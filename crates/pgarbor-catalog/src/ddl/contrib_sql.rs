@@ -135,3 +135,11 @@ pub(super) const LO: &[&str] = &[
     "CREATE FUNCTION lo_oid(lo) RETURNS pg_catalog.oid LANGUAGE SQL STRICT IMMUTABLE PARALLEL SAFE \
      RETURN (SELECT $1::pg_catalog.oid)",
 ];
+
+pub(super) static DBLINK: &[&str] = &[
+    "ALTER FUNCTION dblink_connect_u(text) SECURITY DEFINER",
+    "ALTER FUNCTION dblink_connect_u(text, text) SECURITY DEFINER",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text) FROM public",
+    "REVOKE ALL ON FUNCTION dblink_connect_u(text, text) FROM public",
+    "CREATE FOREIGN DATA WRAPPER dblink_fdw VALIDATOR dblink_fdw_validator",
+];

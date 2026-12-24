@@ -665,6 +665,14 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
         if let Some(d) = default {
             push_expr_normal(out, me, d);
         }
+        // A domain writes, sends and analyzes with its base type's functions.
+        if let Some(b) = crate::vrel::pg_type::base_of_domain(snapshot, base.oid) {
+            for f in [b.output, b.send, b.analyze] {
+                if f != 0 {
+                    push(out, me, ObjectAddress::proc(f), DepType::Normal);
+                }
+            }
+        }
     }
     match &t.def {
         TypeDef::Range(r) => {
@@ -685,10 +693,13 @@ fn derive_type(snapshot: &CatalogSnapshot, t: &TypeObj, out: &mut Vec<DepEntry>)
             push_constructors(out, me, constructors);
         }
         TypeDef::Base(b) => {
-            for f in [b.input, b.output, b.receive, b.send] {
+            for f in [b.input, b.output, b.receive, b.send, b.typmod_in, b.typmod_out, b.analyze, b.subscript] {
                 if f != 0 {
                     push(out, me, ObjectAddress::proc(f), DepType::Normal);
                 }
+            }
+            if b.elem != 0 {
+                push(out, me, ObjectAddress::type_(b.elem), DepType::Normal);
             }
         }
         TypeDef::Enum { .. } | TypeDef::Domain { .. } | TypeDef::Shell => {}

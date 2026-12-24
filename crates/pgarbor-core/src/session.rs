@@ -217,6 +217,8 @@ pub struct SessionShared {
     /// Secret for CancelRequest (length per `SessionRequest::cancel_key_len`).
     pub cancel_key: Vec<u8>,
     pub interrupts: Interrupts,
+    /// What the session keeps as a client of other servers (dblink's connections).
+    pub client_state: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     pub activity: Mutex<Activity>,
     /// currval/lastval and CACHE>1 ranges (sequence/store.rs).
     pub sequences: Mutex<SessionSequences>,
@@ -286,6 +288,7 @@ impl SessionShared {
             backend_start_ms: 0,
             cancel_key: Vec::new(),
             interrupts: Interrupts::new(),
+            client_state: Mutex::new(None),
             activity: Mutex::new(Activity {
                 state: BackendState::Idle,
                 query: String::new(),
@@ -474,6 +477,7 @@ impl SessionRegistry {
             backend_start_ms: now_ms,
             cancel_key,
             interrupts: Interrupts::new(),
+            client_state: Mutex::new(None),
             activity: Mutex::new(Activity {
                 state: BackendState::Idle,
                 query: String::new(),

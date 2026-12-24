@@ -238,14 +238,21 @@ pub(crate) enum DatabaseOp {
     Drop { oid: Oid },
 }
 
-fn database_in_use(message: String, sessions: usize) -> pgarbor_common::PgError {
-    let detail = if sessions == 1 {
-        "There is 1 other session using the database.".to_string()
-    } else {
-        format!("There are {sessions} other sessions using the database.")
+/// PG `errdetail_busy_db` for database `name`.
+fn database_in_use(message: String, sessions: usize, prepared: usize) -> pgarbor_common::PgError {
+    let plural = |n: usize, one: &str| if n == 1 { format!("{n} {one}") } else { format!("{n} {one}s") };
+    let (verb, users) = match (sessions, prepared) {
+        (n, 0) => (n, plural(n, "other session")),
+        (0, n) => (n, plural(n, "prepared transaction")),
+        (s, p) => (s + p, format!("{} and {}", plural(s, "other session"), plural(p, "prepared transaction"))),
     };
+    let verb = if verb == 1 { "is" } else { "are" };
+    let detail = format!("There {verb} {users} using the database.");
     pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail)
 }
+
+/// The longest a command waits for the other users of a database to leave (PG `CountOtherDBBackends`).
+const DATABASE_USERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // CONTRACT
 #[derive(Debug)]
@@ -597,19 +604,15 @@ impl Txn {
         self.prevent_in_subtransaction("CREATE DATABASE")?;
         if let DatabaseSource::Copy(template) = source {
             // Closed until this transaction ends, so that the copy holds no later write.
-            let others = self.close_database(template);
-            if !others.is_empty() {
-                let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+            let name = self.close_database(template).first().map(|s| s.database_name.clone());
+            let (sessions, prepared) = self.wait_for_database_users(template)?;
+            if sessions + prepared > 0 {
                 self.reopen_database(template);
-                return Err(database_in_use(
-                    format!("source database \"{name}\" is being accessed by other users"),
-                    others.len(),
-                ));
-            }
-            let message = "source database is being accessed by other users".to_string();
-            if let Err(e) = self.require_none_prepared(template, message) {
-                self.reopen_database(template);
-                return Err(e);
+                let message = match name {
+                    Some(name) => format!("source database \"{name}\" is being accessed by other users"),
+                    None => "source database is being accessed by other users".to_string(),
+                };
+                return Err(database_in_use(message, sessions, prepared));
             }
         }
         self.database_ops.push(DatabaseOp::Create { oid, source });
@@ -623,44 +626,64 @@ impl Txn {
         self.prevent_in_subtransaction("DROP DATABASE")?;
         // Closed before looking, so that nobody connects between this check and the commit.
         let others = self.close_database(oid);
-        if !others.is_empty() {
-            if !force {
+        if force {
+            // PG `TerminateOtherDBBackends`: nothing can end a prepared transaction.
+            let prepared = self.prepared_in_database(oid);
+            if prepared > 0 {
                 self.reopen_database(oid);
-                return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
+                let message = format!("database \"{name}\" is being used by prepared transactions");
+                return Err(database_in_use(message, 0, prepared));
             }
             self.engine.terminate_sessions(&others);
         }
-        if let Err(e) = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")) {
+        let (sessions, prepared) = self.wait_for_database_users(oid)?;
+        if sessions + prepared > 0 {
             self.reopen_database(oid);
-            return Err(e);
+            let message = format!("database \"{name}\" is being accessed by other users");
+            return Err(database_in_use(message, sessions, prepared));
         }
         self.database_ops.push(DatabaseOp::Drop { oid });
         Ok(())
     }
 
-    /// 55006 when prepared transactions have still to commit into database `oid`.
-    fn require_none_prepared(&self, oid: Oid, message: String) -> Result<()> {
+    /// Prepared transactions that have still to commit into database `oid`.
+    fn prepared_in_database(&self, oid: Oid) -> usize {
         let here = |p: &crate::twophase::PreparedInfo| p.branch == self.branch && p.database == oid;
-        let detail = match self.engine.prepared_transactions().iter().filter(|p| here(p)).count() {
-            0 => return Ok(()),
-            1 => "There is 1 prepared transaction using the database.".to_string(),
-            n => format!("There are {n} prepared transactions using the database."),
-        };
-        Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail))
+        self.engine.prepared_transactions().iter().filter(|p| here(p)).count()
     }
 
-    /// 55006 when another session is connected to database `oid`, called `name`.
-    pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
-        let others = self.close_database(oid);
-        if others.is_empty() {
-            let prepared = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users"));
-            if prepared.is_err() {
-                self.reopen_database(oid);
+    /// PG `CountOtherDBBackends`: wait for the other sessions and prepared transactions of the closed database
+    /// `oid` to end, stopping autovacuum workers. Returns how many of each are still there after the wait.
+    fn wait_for_database_users(&self, oid: Oid) -> Result<(usize, usize)> {
+        let started = std::time::Instant::now();
+        loop {
+            self.check_interrupts()?;
+            let mut others = self.engine.sessions().on_branch(&self.branch, Some(self.session.id));
+            // A terminated session outside a transaction can do nothing more, though an embedded one stays
+            // listed until its owner drops it. Workers are waited for.
+            others.retain(|s| {
+                s.database_oid == oid && (s.autovacuum || !s.interrupts.is_terminating() || s.activity().txn.is_some())
+            });
+            let prepared = self.prepared_in_database(oid);
+            if others.is_empty() && prepared == 0 || started.elapsed() >= DATABASE_USERS_WAIT {
+                return Ok((others.len(), prepared));
             }
-            return prepared;
+            let workers: Vec<_> = others.into_iter().filter(|s| s.autovacuum).collect();
+            self.engine.terminate_sessions(&workers);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// 55006 when another session stays connected to database `oid`, called `name`. The database admits no
+    /// new session until this transaction ends.
+    pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
+        self.close_database(oid);
+        let (sessions, prepared) = self.wait_for_database_users(oid)?;
+        if sessions + prepared == 0 {
+            return Ok(());
         }
         self.reopen_database(oid);
-        Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()))
+        Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), sessions, prepared))
     }
 
     /// The latest committed tree of another database of the branch, `None` for one without a tree (a

@@ -178,6 +178,9 @@ pub(crate) fn call_extension(
         let value = unaccent(cx, f, args)?;
         return Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) });
     }
+    if f.body.starts_with("dblink_") {
+        return crate::fdw::dblink::call(cx, &f.body, args);
+    }
     if let Some(out) = crate::tablefunc::call(cx, f, args)? {
         return Ok(out);
     }
@@ -194,6 +197,7 @@ pub(crate) fn call_extension(
             Ok(())
         },
         notice: &|n| cx.se.notices.borrow_mut().push(n),
+        check_interrupts: &|| cx.check_interrupts(),
     }, &f.body, args))?;
     for (name, value) in changes.into_inner() {
         spi::set_setting(cx, &name, &value, false)?;

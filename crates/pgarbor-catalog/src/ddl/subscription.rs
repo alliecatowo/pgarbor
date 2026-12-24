@@ -242,6 +242,7 @@ struct ConnInfo {
     port: Option<String>,
     password: bool,
     keywords: Vec<String>,
+    values: Vec<(String, String)>,
 }
 
 impl ConnInfo {
@@ -254,6 +255,8 @@ impl ConnInfo {
         if !LIBPQ_KEYWORDS.contains(&key) {
             return false;
         }
+        self.values.retain(|(k, _)| k != key);
+        self.values.push((key.to_string(), value.clone()));
         match key {
             "password" => self.password = !value.is_empty(),
             "port" => self.port = Some(value),
@@ -271,6 +274,16 @@ impl ConnInfo {
 fn check_conninfo(conninfo: &str) -> Result<(Option<String>, bool)> {
     let info = parse_conninfo(conninfo)?;
     Ok((info.port, info.password))
+}
+
+/// The options a libpq connection string gives, each with its last value.
+pub fn conninfo_options(conninfo: &str) -> Result<Vec<(String, String)>> {
+    parse_conninfo(conninfo).map(|info| info.values)
+}
+
+/// PG `libpqsrv_is_valid_proxy_option` for every option of `conninfo`.
+pub fn check_proxy_options(conninfo: &str) -> Result<()> {
+    check_proxy_conninfo(conninfo).map(|_| ())
 }
 
 /// `PQconninfoParse`: a `key=value` string or a URI. Every keyword must be one libpq 18 knows.

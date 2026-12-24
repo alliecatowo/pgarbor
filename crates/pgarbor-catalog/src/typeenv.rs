@@ -924,7 +924,7 @@ impl TypeEnv for CatalogEnv {
     fn typmod_like(&self, oid: Oid) -> Oid {
         let user = self.snapshot().type_obj(oid);
         match user.map(|t| &t.def) {
-            Some(TypeDef::Base(b)) if b.typmod_in != 0 => pgarbor_types::oids::NUMERIC,
+            Some(TypeDef::Base(b)) if b.typmod_in != 0 => crate::ddl::base_type::modifiers_of(b.typmod_in).unwrap_or(oid),
             _ => oid,
         }
     }
