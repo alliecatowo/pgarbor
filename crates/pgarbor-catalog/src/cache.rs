@@ -21,7 +21,6 @@
 use crate::persist::{self, CatalogVersion};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{KvRead, Result};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Default number of cached snapshots (committed heads of live branches + a few in-flight txns).
@@ -44,8 +43,6 @@ fn key_of(snap: &CatalogSnapshot) -> Key {
 pub struct CatalogCache {
     capacity: usize,
     upgrade: Option<Upgrade>,
-    /// How many snapshots were built from storage.
-    loads: AtomicU64,
     /// Most recently used LAST.
     entries: Mutex<Vec<(Key, CatalogSnapshot)>>,
 }
@@ -58,7 +55,7 @@ impl Default for CatalogCache {
 
 impl CatalogCache {
     pub fn with_capacity(capacity: usize) -> CatalogCache {
-        CatalogCache { capacity: capacity.max(1), upgrade: None, loads: AtomicU64::new(0), entries: Mutex::new(Vec::new()) }
+        CatalogCache { capacity: capacity.max(1), upgrade: None, entries: Mutex::new(Vec::new()) }
     }
 
     /// Pass every snapshot read from storage through `upgrade`.
@@ -75,7 +72,6 @@ impl CatalogCache {
             }
         }
         let mut snap = CatalogSnapshot::load(kv)?;
-        self.loads.fetch_add(1, Ordering::Relaxed);
         if let Some(upgrade) = self.upgrade {
             let latest = self.entries.lock().unwrap_or_else(|p| p.into_inner()).last().map(|(_, s)| s.clone());
             snap = upgrade(snap, latest.as_ref())?;
@@ -123,11 +119,6 @@ impl CatalogCache {
     /// to release memory or in tests).
     pub fn clear(&self) {
         self.entries.lock().unwrap_or_else(|p| p.into_inner()).clear();
-    }
-
-    /// How many snapshots were built from storage, each at a cost that grows with the catalog.
-    pub fn loads(&self) -> u64 {
-        self.loads.load(Ordering::Relaxed)
     }
 
     pub fn len(&self) -> usize {

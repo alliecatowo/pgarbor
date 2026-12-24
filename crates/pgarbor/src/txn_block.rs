@@ -884,6 +884,7 @@ mod tests {
     use super::*;
     use crate::database::Database;
     use crate::types::{SessionOptions, TxnStatus};
+    use pgarbor_catalog::CatalogSnapshot;
     use pgarbor_sql::ir::BoundStatement;
 
     #[test]
@@ -913,18 +914,41 @@ mod tests {
         let mut s = db.session("main", SessionOptions::default())?;
         s.simple_query("CREATE TABLE warmup (id int PRIMARY KEY)")?;
         s.simple_query("SELECT 1 FROM warmup")?;
-        let before = db.inner.catalog_cache.loads();
+        let before = CatalogSnapshot::loads_on_this_thread();
         for i in 0..10 {
             s.simple_query(&format!("CREATE TABLE t{i} (id int PRIMARY KEY, a text)"))?;
         }
         s.simple_query("SELECT 1 FROM t9")?;
-        let loads = db.inner.catalog_cache.loads() - before;
+        let loads = CatalogSnapshot::loads_on_this_thread() - before;
         assert!(loads <= 11, "10 tables built the catalog {loads} times");
 
         s.simple_query("CREATE TEMP TABLE kept (a int) ON COMMIT DELETE ROWS")?;
         s.simple_query("INSERT INTO kept VALUES (1)")?;
         let count = s.simple_query("SELECT count(*) FROM kept")?;
         assert_eq!(format!("{:?}", count[0].result.rows()), "[[Int8(0)]]");
+        Ok(())
+    }
+
+    /// pg_dump locks every table it dumps. A lock that finds the catalog unchanged does not read it again,
+    /// and one that follows a change does.
+    #[test]
+    fn locking_a_table_does_not_read_an_unchanged_catalog() -> Result<()> {
+        let db = Database::in_memory()?;
+        let mut s = db.session("main", SessionOptions::default())?;
+        s.simple_query("CREATE TABLE parent (a int); CREATE TABLE child () INHERITS (parent)")?;
+        s.simple_query("BEGIN ISOLATION LEVEL REPEATABLE READ")?;
+        s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        let before = CatalogSnapshot::loads_on_this_thread();
+        for _ in 0..10 {
+            s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        }
+        assert_eq!(CatalogSnapshot::loads_on_this_thread(), before);
+
+        let mut other = db.session("main", SessionOptions::default())?;
+        other.simple_query("CREATE TABLE later () INHERITS (parent)")?;
+        s.simple_query("LOCK TABLE parent IN ACCESS SHARE MODE")?;
+        let held = s.simple_query("SELECT count(*) FROM pg_locks WHERE mode = 'AccessShareLock' AND relation = 'later'::regclass")?;
+        assert_eq!(format!("{:?}", held[0].result.rows()), "[[Int8(1)]]");
         Ok(())
     }
 
