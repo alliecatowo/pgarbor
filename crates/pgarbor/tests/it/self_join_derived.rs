@@ -1,0 +1,28 @@
+//! A table joined twice to another on its key is joined to itself (PG 18.7 `remove_useless_self_joins`), also where the
+//! outer joins become inner only by the condition of a join above them.
+use crate::support;
+use pgarbor::Database;
+use pgarbor_types::Datum;
+use support::*;
+
+#[test]
+fn a_self_join_that_follows_from_two_conditions_is_removed() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    s.simple_query(
+        "CREATE TABLE t(id int PRIMARY KEY, x int); CREATE TABLE u(id int PRIMARY KEY);
+         INSERT INTO t SELECT g, g FROM generate_series(1, 5) g; INSERT INTO u VALUES (1), (2); ANALYZE",
+    )
+    .expect("setup");
+    let query = "SELECT count(*) FROM (SELECT s1.id FROM u LEFT JOIN
+        (SELECT s0.id FROM u LEFT JOIN t s0 USING (id)) s1 USING (id)) z";
+    let lines: Vec<String> = rows(&mut s, &format!("EXPLAIN (COSTS OFF) {query}"))
+        .iter()
+        .map(|r| match &r[0] {
+            Datum::Text(line) => line.clone(),
+            other => panic!("expected text: {other:?}"),
+        })
+        .collect();
+    assert_eq!(lines.iter().filter(|l| l.contains("Seq Scan on u")).count(), 2, "{lines:?}");
+    assert_eq!(rows(&mut s, query), [[Datum::Int8(2)]]);
+}
