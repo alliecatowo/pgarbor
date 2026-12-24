@@ -1507,7 +1507,7 @@ pub(crate) fn candidates<'c>(
     for k in &wanted.keys {
         simplified.push(simplify_expr(st, k.expr.clone())?);
     }
-    let mut indexes: Vec<&Index> = env.snapshot().indexes_of(table.oid).into_iter().collect();
+    let mut indexes: Vec<&Index> = crate::system_index::indexes_of(env, table.oid);
     indexes.retain(|i| env.index_covers_snapshot(i));
     indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
     let mut out = Vec::new();
@@ -1835,6 +1835,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
 
     if is_virtual {
+        if let Some(n) = catalog_index_scan(st, scan, table, &out, &vars, wanted)? {
+            return Ok(Some(n));
+        }
         let width = cost::output_width(&out);
         let node = VirtualScan {
             table: table.clone(),
@@ -1919,6 +1922,44 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     if let Some(c) = cost {
         n.est = Estimate { startup_cost: c.startup, total_cost: c.total, rows, width: n.est.width };
     }
+    Ok(Some(n))
+}
+
+/// The index scan of a system catalog, where one with a condition or in the wanted order is cheapest. A
+/// bitmap heap scan reads in the order of a sequential scan, which answers in its place.
+fn catalog_index_scan(
+    st: &mut PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    out: &[OutCol],
+    vars: &[BoundExpr],
+    wanted: &Wanted,
+) -> Result<Option<PlanNode>> {
+    // Row ids and system columns are numbered over the whole catalog.
+    if scan.with_rowid || !scan.system.is_empty() || wanted.pick.is_some() || wanted.loops.is_some() {
+        return Ok(None);
+    }
+    let Some(rel) = crate::system_index::estimate(st, table.oid) else { return Ok(None) };
+    let mut all = candidates(st, scan, table, wanted)?;
+    all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
+    if all.is_empty() {
+        return Ok(None);
+    }
+    let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &all)?;
+    let Some(Way::Index(i)) = best_way(st.ctx.env, &st.ctx.options, scan, wanted, &rel, &all, &[], bitmap, Vec::new()) else {
+        return Ok(None);
+    };
+    if i >= all.len() {
+        return Ok(None);
+    }
+    let c = all.swap_remove(i);
+    let search = scan_cost::btree_search(&rel, c.idx, &c.predicate, c.m.as_ref());
+    let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, &scan.quals), c.only.is_some());
+    let rows = rel.rows(&scan.quals);
+    let Candidate { idx, m, dir, ordering, only, .. } = c;
+    let base = rows;
+    let mut n = index_scan_node(st, scan, table, idx, m, dir, ordering, only, out.to_vec(), vars.to_vec(), base);
+    n.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: n.est.width };
     Ok(Some(n))
 }
 

@@ -1,0 +1,36 @@
+//! Index scans of the system catalogs. Their indexes are the ones `pg_index` lists, their sizes and
+//! statistics those `initdb` leaves. The executor answers such a scan from the rows the catalog shows
+//! ([`crate::plan::IndexScan`] on a catalog).
+
+use pgarbor_catalog::builtin::{self, system_statistics};
+use pgarbor_catalog::env::CatalogEnv;
+use pgarbor_catalog::model::Index;
+use pgarbor_common::{Oid, FIRST_NORMAL_OID};
+
+use crate::context::PlannerState;
+use crate::relstats::RelEstimate;
+
+/// Whether `table` is a system catalog that has indexes to scan.
+pub fn is_indexed_catalog(table: Oid) -> bool {
+    table < FIRST_NORMAL_OID
+        && builtin::system_rel(table).is_some_and(|r| r.kind == b'r')
+        && pgarbor_catalog::vrel::lookup(table).is_some()
+        && pgarbor_catalog::system_objects::has_index(table)
+}
+
+/// The indexes of `table`, of the user's or of a system catalog.
+pub(crate) fn indexes_of(env: &CatalogEnv, table: Oid) -> Vec<&Index> {
+    if is_indexed_catalog(table) {
+        return pgarbor_catalog::system_objects::indexes().iter().filter(|i| i.table == table).collect();
+    }
+    env.snapshot().indexes_of(table)
+}
+
+/// What is known of the size and the values of the catalog `table`.
+pub(crate) fn estimate<'a>(st: &PlannerState<'a>, table: Oid) -> Option<RelEstimate<'a>> {
+    if !is_indexed_catalog(table) {
+        return None;
+    }
+    let stats = system_statistics::system_relation_stats(table)?;
+    Some(RelEstimate::of_catalog(st, table, stats))
+}

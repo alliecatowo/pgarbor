@@ -77,6 +77,7 @@ mod srf_cost;
 pub mod simplify;
 pub mod sort_limit;
 pub mod subplan;
+pub mod system_index;
 mod tid;
 mod unscanned;
 mod upper;
