@@ -214,3 +214,15 @@ fn operator_partners_return_one_type() {
         &[("CREATE OPERATOR </> (LEFTARG = text, RIGHTARG = int, FUNCTION = f2)", "42501 must be owner of operator </>")],
     );
 }
+
+/// CVE-2026-120143: a cursor over a transition table ends with its trigger function.
+#[test]
+fn cursors_over_transition_tables_end_with_the_trigger() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE m(i int)");
+    execute(&mut s, "CREATE FUNCTION tg() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE c refcursor := 'kc'; BEGIN OPEN c FOR SELECT * FROM newt; RETURN NULL; END $$");
+    execute(&mut s, "CREATE TRIGGER t AFTER INSERT ON m REFERENCING NEW TABLE AS newt FOR EACH STATEMENT EXECUTE FUNCTION tg()");
+    execute(&mut s, "BEGIN; INSERT INTO m VALUES (1)");
+    check(&mut s, &[("FETCH ALL FROM kc", "34000 cursor \"kc\" does not exist")]);
+}
