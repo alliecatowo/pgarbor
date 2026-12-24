@@ -540,17 +540,7 @@ fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result
 /// Anonymous records without declared column types: columns are compared in order up to the first NULL; a
 /// NULL column has no known type, so reaching one gives 42883 (PG's lookup of the unknown column's
 /// equality operator).
-/// PG `record_cmp` and `record_eq` compare the column counts of the two values before anything else,
-/// even when the operands have different composite types (`row(1, 2)::t2 < row(1)::t1`).
-fn check_column_counts(a: &Datum, b: &Datum) -> Result<()> {
-    match (a, b) {
-        (Datum::Record(x), Datum::Record(y)) if x.len() != y.len() => Err(column_count_error()),
-        _ => Ok(()),
-    }
-}
-
 fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
-    check_column_counts(a, b)?;
     let ty = rec_type(ctx);
     if ty.oid != oids::RECORD {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
@@ -583,7 +573,6 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
 
 /// `record_cmp` semantics (NULL sorts after non-NULL; NULL = NULL).
 fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
-    check_column_counts(a, b)?;
     if !a.is_null() && !b.is_null() && rec_type(ctx).oid == oids::RECORD {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {
