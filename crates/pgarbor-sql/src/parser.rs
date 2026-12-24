@@ -9503,6 +9503,19 @@ mod tests {
         );
     }
 
+    /// The storage-clause scan of `CREATE TABLE [AS]` stops at the AS that starts the query, so an unquoted
+    /// `tablespace` or `using` in the query's select list is a column.
+    #[test]
+    fn tablespace_word_in_a_select_list_is_a_column() {
+        for sql in [
+            "CREATE TABLE dst AS SELECT tablespace, id FROM src",
+            "CREATE MATERIALIZED VIEW mv AS SELECT tablespace, id FROM src",
+            "CREATE TABLE dst TABLESPACE pg_default AS SELECT tablespace, id FROM src",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+    }
+
     #[test]
     fn not_valid_inside_an_alter_column_expression_stays_put() {
         // `USING NOT valid NOT IN (true)` is an expression: the first NOT is not a constraint attribute.
