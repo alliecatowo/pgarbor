@@ -5,6 +5,7 @@ mod sorted_group_key_text;
 #[path = "../support/mod.rs"]
 mod support;
 mod rescanned_functions;
+mod review_215_queries;
 
 mod after_trigger_role;
 mod plpgsql_raise_legacy_strings;
