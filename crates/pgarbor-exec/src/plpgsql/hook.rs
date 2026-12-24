@@ -673,6 +673,11 @@ impl Interp {
             let mut run = |cx: &mut ExecContext| -> Result<SpiResult> {
                 interp.opening_cursor = opening;
                 if let Some(command) = crate::cursor_commands::parse(cx, text).map_err(decorate)? {
+                    // A query that opens a cursor must return rows: PG `_SPI_cursor_open` refuses a cursor command first.
+                    if opening {
+                        let tag = crate::cursor_commands::name(&command);
+                        return Err(decorate(PgError::new(SqlState(*b"42P11"), format!("cannot open {tag} query as cursor"))));
+                    }
                     if interp.read_only {
                         return Err(decorate(not_read_only(crate::cursor_commands::name(&command))));
                     }
