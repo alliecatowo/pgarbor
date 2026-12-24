@@ -819,30 +819,18 @@ impl Session {
         let env = self.refresh_env()?;
         let command = command_name(stmt);
         let mut chan = self.copy_channel.take();
-        // PG sends the rows of an executed SELECT as it produces them, like any other query's.
-        let outlet = match (stmt, plan.as_deref()) {
-            (BoundStatement::Query(_), Some(plan)) if self.declaring.is_none() && self.row_sink.is_some() => {
-                self.row_outlet(self.column_infos(&env, &plan.output)?, &[], true)?
-            }
-            _ => None,
-        };
-        let mut queued = outlet.as_ref().map(|_| std::mem::take(&mut self.pending_notices)).unwrap_or_default();
         let takes_rows = self.rule_results.is_some() && matches!(stmt, BoundStatement::Rewritten(_));
         let mut rule_rows = takes_rows.then(Vec::new);
         let run = self.with_exec(command, &env, values, types, |cx| {
             cx.stmt.rule_rows = rule_rows.take();
-            cx.se.notices.borrow_mut().append(&mut queued);
-            cx.stmt.outlet = outlet.as_ref().map(crate::row_stream::as_exec);
-            let mut result = match chan.as_deref_mut() {
+            let result = match chan.as_deref_mut() {
                 Some(c) => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, c),
                 None => pgarbor_exec::execute_with_channel(stmt, plan.as_deref(), cx, &mut NoCopyChannel),
             };
-            crate::row_stream::put_last(outlet.as_ref(), cx, &mut result);
             rule_rows = cx.stmt.rule_rows.take();
             result
         });
         self.copy_channel = chan;
-        self.rows_left |= outlet.as_ref().is_some_and(|o| o.borrow().sent);
         let (exec_result, effects) = run?;
         self.pending_notices.extend(effects.notices);
         self.set_rule_results(&env, rule_rows)?;

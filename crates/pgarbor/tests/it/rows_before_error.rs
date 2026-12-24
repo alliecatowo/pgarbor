@@ -40,7 +40,6 @@ fn rows_before_the_error_are_sent() {
     for (sql, rows) in [
         ("select 1/(10-i) from generate_series(1,20) i", 9),
         ("select 1/(600-i) from generate_series(1,700) i", 599),
-        ("prepare p as select 1/(3-i) from generate_series(1,8) i; execute p", 2),
     ] {
         let (headers, sent, out) = run(sql);
         assert_eq!((headers, sent), (1, rows), "{sql}");
@@ -60,6 +59,15 @@ fn a_short_result_and_returning_are_returned_whole() {
     let (headers, sent, _) = run("select * from generate_series(1,5)");
     assert_eq!((headers, sent), (0, 0));
     let (headers, sent, out) = run("create table t(a int); insert into t select generate_series(1,1000) returning 1/(a-900)");
+    assert_eq!((headers, sent), (0, 0));
+    assert_eq!(sqlstate(&out).as_deref(), Some("22012"));
+}
+
+/// SQL EXECUTE is a utility that returns tuples (`PORTAL_UTIL_SELECT`): it runs to its end before
+/// anything is sent.
+#[test]
+fn execute_sends_nothing_before_its_error() {
+    let (headers, sent, out) = run("prepare p as select 1/(600-i) from generate_series(1,700) i; execute p");
     assert_eq!((headers, sent), (0, 0));
     assert_eq!(sqlstate(&out).as_deref(), Some("22012"));
 }
