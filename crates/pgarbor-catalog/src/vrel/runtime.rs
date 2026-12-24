@@ -141,18 +141,14 @@ impl VirtualRelation for PgStatActivity {
         let mut rows = Vec::with_capacity(activity.len());
         let visible = may_read_stats(snap, ctx.env.database(), ctx.env.current_user(), activity.iter().map(|a| a.usesysid))?;
         for (a, visible) in activity.iter().zip(visible) {
-            // Names are resolved from the catalog when the object still exists; the session's
-            // copy is the fallback (e.g. a role dropped while the session was connected).
+            // A database name is resolved from the catalog when it still exists, else the session's copy
+            // serves. A role dropped while its session is connected has no name (PG joins `pg_authid`).
             let datname: Option<&str> = if a.datid == 0 {
                 None
             } else {
                 Some(snap.database(a.datid).map(|db| db.name.as_str()).unwrap_or(a.datname.as_str()))
             };
-            let usename: Option<&str> = if a.usesysid == 0 {
-                None
-            } else {
-                Some(snap.role_name(a.usesysid).unwrap_or(a.usename.as_str()))
-            };
+            let usename: Option<&str> = snap.role_name(a.usesysid);
             let mut b = RowBuilder::new(schema);
             b.set("datid", nonzero_oid(a.datid))
                 .set("datname", d::opt_text(datname))
@@ -457,8 +453,7 @@ impl VirtualRelation for PgStatProgressCopy {
         let me = ctx.env.current_user();
         let mut rows = Vec::with_capacity(copies.len());
         for c in &copies {
-            let owner = snap.role_by_name(&c.usename).map_or(0, |r| r.oid);
-            let visible = graph.has_privs_of_role(me, owner)? || graph.has_privs_of_role(me, PG_READ_ALL_STATS)?;
+            let visible = graph.has_privs_of_role(me, c.usesysid)? || graph.has_privs_of_role(me, PG_READ_ALL_STATS)?;
             let stat = |v: u64| if visible { d::int8(i64::try_from(v).unwrap_or(i64::MAX)) } else { Datum::Null };
             let mut b = RowBuilder::new(schema);
             b.set("pid", d::int4(c.pid))

@@ -6076,7 +6076,12 @@ fn statement_head(toks: &[TokenWithSpan]) -> Option<usize> {
 /// is returned as it is.
 fn mark_subscript_targets(toks: &[TokenWithSpan], src: &SourceMap) -> Result<Vec<TokenWithSpan>> {
     let mut found: Vec<IndirectedTarget> = Vec::new();
-    if let Some(head) = statement_head(toks) {
+    // `PREPARE name [(types)] AS statement` writes its targets as the statement itself would.
+    let prepared = statement_head(toks).and_then(|head| match bare_word(&toks[head].token).as_deref() {
+        Some("PREPARE") => next_significant(toks, find_depth0_word(toks, head + 1, "AS")? + 1),
+        _ => Some(head),
+    });
+    if let Some(head) = prepared {
         match bare_word(&toks[head].token).as_deref() {
             Some("UPDATE") => {
                 if let Some(set) = find_depth0_word(toks, head + 1, "SET") {

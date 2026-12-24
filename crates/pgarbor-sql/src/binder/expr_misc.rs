@@ -354,6 +354,38 @@ pub fn bind_composite_row_literal(b: &mut Binder, elems: &[Expr], ec: ExprCtx) -
     Ok(BoundExpr::new(ExprKind::Row(Box::new(RowExpr { args, names, explicit_cast: false, join_alias: None })), TypeId::of(oids::RECORD)))
 }
 
+/// [`bind_composite_row_literal`] under a cast to the composite type `target`. An unknown literal is
+/// read as its field's type here, where its position is known, as that is where PostgreSQL reports it.
+/// A row that does not have the type's width, or stored text written for other attributes, is left to
+/// the coercion of the whole row.
+pub fn bind_row_literal_as(b: &mut Binder, elems: &[Expr], target: TypeId, ec: ExprCtx) -> Result<BoundExpr> {
+    let env: &dyn TypeEnv = b.env;
+    let composite = if coerce::is_domain(env, target.oid) { coerce::domain_base(env, target) } else { target };
+    let fields: Vec<TypeId> = env
+        .composite_fields(composite.oid)
+        .map(|fields| fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect())
+        .unwrap_or_default();
+    let stored = env.type_info(composite.oid).is_some_and(|t| b.env.stored_shape(t.relid).is_some());
+    if fields.len() != elems.len() || stored {
+        return bind_composite_row_literal(b, elems, ec);
+    }
+    let mut args: Vec<BoundExpr> = Vec::with_capacity(elems.len());
+    for (e, field) in elems.iter().zip(fields) {
+        let arg = match row_literal_elems(e) {
+            Some(inner) => bind_row_literal_as(b, &inner, field, ec)?,
+            None => {
+                let arg = bind_arg(b, e, ec)?;
+                match arg.is_unknown() {
+                    true => coerce::coerce_strict(b, &arg, field, CastContext::Explicit, CoercionForm::Explicit)?,
+                    false => arg.expr,
+                }
+            }
+        };
+        args.push(arg);
+    }
+    Ok(row_keep_unknown(args))
+}
+
 /// A `ROW` constructor over already bound arguments. As in PostgreSQL an unknown literal stays
 /// unknown until something gives the row, or the field, a type.
 pub fn row_from_args(b: &mut Binder, bound: Vec<BoundArg>) -> Result<BoundExpr> {

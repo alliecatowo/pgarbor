@@ -330,6 +330,9 @@ pub(super) fn coerce_indirect(
     match coerce::try_coerce(b, arg, required, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(value) => Ok(value),
         None => {
+            if let Some(error) = coerce::record_to_composite_error(b, arg, required) {
+                return Err(error);
+            }
             let msg = match &kind.kind {
                 IndirectKind::Element => format!(
                     "subscripted assignment to \"{column}\" requires type {} but expression is of type {}",

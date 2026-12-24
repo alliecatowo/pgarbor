@@ -157,7 +157,7 @@ impl CatalogEnv {
             Some(s) => self.explicit_namespace(s).ok_or_else(|| crate::errors::schema_does_not_exist(s))?,
             None => self.creation_namespace()?,
         };
-        if ns == builtin::PG_CATALOG_NAMESPACE || ns == builtin::PG_TOAST_NAMESPACE {
+        if ns == builtin::PG_CATALOG_NAMESPACE || crate::temp_schema::is_toast_namespace(ns) {
             let ns_name = self.snapshot().namespace(ns).map(|n| n.name.as_str()).unwrap_or("pg_catalog");
             return Err(crate::errors::system_catalog_create_denied(ns_name, name));
         }

@@ -104,7 +104,7 @@ pub struct Session {
 impl Session {
     /// The OID of this session's temporary namespace, whether or not it exists yet.
     pub(crate) fn temp_namespace_oid(&self) -> pgarbor_common::Oid {
-        pgarbor_catalog::search_path::temp_namespace_oid(self.pid())
+        pgarbor_catalog::search_path::temp_namespace_oid(self.handle.shared().number)
     }
 
     /// Backend process id (`pg_backend_pid()`, BackendKeyData).

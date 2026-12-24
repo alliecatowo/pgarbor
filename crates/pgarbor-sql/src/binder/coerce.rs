@@ -146,13 +146,22 @@ pub fn coerce_assignment(b: &mut Binder, arg: &BoundArg, col_name: &str, col_typ
     }
     match try_coerce(b, arg, col_type, CastContext::Assignment, CoercionForm::Implicit)? {
         Some(e) => Ok(e),
-        None => Err(diag::assignment_type_mismatch(
-            col_name,
-            &b.type_name(col_type),
-            &b.type_name(arg.ty()),
-            arg.pos,
-        )),
+        None => Err(record_to_composite_error(b, arg, col_type).unwrap_or_else(|| {
+            diag::assignment_type_mismatch(col_name, &b.type_name(col_type), &b.type_name(arg.ty()), arg.pos)
+        })),
     }
+}
+
+/// PG takes a `record` to be coercible to any composite type and finds out while building the
+/// coercion that it can take apart only a written row: that failure is 42846, not a type mismatch.
+pub(super) fn record_to_composite_error(b: &Binder, arg: &BoundArg, target: TypeId) -> Option<PgError> {
+    if arg.ty().oid != oids::RECORD {
+        return None;
+    }
+    let env: &dyn TypeEnv = b.env;
+    let composite = if is_domain(env, target.oid) { domain_base(env, target) } else { target };
+    env.type_info(composite.oid).filter(|t| t.typtype == b'c')?;
+    Some(diag::cannot_cast(&b.type_name(arg.ty()), &b.type_name(target), arg.pos))
 }
 
 /// Assignment coercion of a column DEFAULT to the column type (PG `build_column_default`): as
@@ -296,13 +305,13 @@ pub fn make_cast_node(arg: BoundExpr, plan: pgarbor_types::cast::CastPlan, form:
 // ---------------------------------------------------------------------------------------------
 
 /// Is `oid` a domain type (`typtype = 'd'`)?
-fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
+pub(super) fn is_domain(env: &dyn TypeEnv, oid: Oid) -> bool {
     env.type_info(oid).map(|t| t.typtype == b'd').unwrap_or(false)
 }
 
 /// Base type of a domain target, carrying the domain's typmod unless the target supplies one
 /// (same rule as `io::domain_base` and `plan_cast`).
-fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
+pub(super) fn domain_base(env: &dyn TypeEnv, target: TypeId) -> TypeId {
     let (base, tm) = base_type_and_typmod(env, target.oid, -1);
     TypeId::new(base, if target.typmod >= 0 { target.typmod } else { tm })
 }
@@ -434,9 +443,9 @@ fn coerce_plain(
         return Ok(Some(expr.clone()));
     }
     // PG `coerce_record_to_complex` takes apart a `ROW(..)` or a whole-row reference, not a column
-    // that happens to hold a record.
+    // or a sub-select that happens to hold a record.
     if from.oid == oids::RECORD
-        && matches!(&expr.kind, ExprKind::Column(c) if c.attnum > 0)
+        && (matches!(&expr.kind, ExprKind::Column(c) if c.attnum > 0) || matches!(expr.kind, ExprKind::SubLink(_)))
         && env.type_info(target.oid).is_some_and(|t| t.typtype == b'c')
     {
         return Ok(None);

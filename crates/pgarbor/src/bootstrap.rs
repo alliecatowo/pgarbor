@@ -16,8 +16,8 @@
 //!      `can_login`: FATAL 28000 `role "x" is not permitted to log in`; `valid_until` in the past: FATAL
 //!      28000 `role "x" password has expired`? (only when a password was used; skip in trust mode);
 //!   4. database: `snapshot.database_by_name(name)` - missing: FATAL 3D000 `database "x" does not exist`;
-//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 42501 `database "x" is not
-//!      currently accepting connections`;
+//!      oid != 5: 0A000 (core amendment 02); `allow_conn == false`: FATAL 55000 `database "x" is not
+//!      currently accepting connections`, for superusers too; no CONNECT privilege: FATAL 42501;
 //!   5. `engine.attach_session(&SessionRequest{branch, database_oid: 5, database_name, user,
 //!      application_name, client_addr, client_port, cancel_key_len})`; 53300 FATAL when full;
 //!   6. `NotifyHub::register(pid, (branch, database), None)`; GUC table `GucTable::new(role.superuser)`;

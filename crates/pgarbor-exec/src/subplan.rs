@@ -10,7 +10,9 @@
 //!   `Executor::with_outer` around the whole probe; then `op.rescan(ex, &args)` and `next()` calls.
 //! * Uncorrelated sub-plans (`SubPlanRt::is_initplan`): run once, store the result in
 //!   `SubPlanRt::cache` (`SubPlanCache`) and reuse it for later probes of the same execution.
-//!   Volatile uncorrelated sub-plans (`volatility == Volatile`) are re-run for every probe.
+//!   Volatile uncorrelated sub-plans (`volatility == Volatile`) are re-run for every probe, except
+//!   `Row`: all columns of `SET (a, b) = (SELECT ..)` come from one run.
+//! * A correlated `Row` sub-plan runs once for each row an UPDATE builds (`Runtime::row_memo`).
 //!
 //! ## Result per kind (PG semantics)
 //! * `Exists`: TRUE iff the sub-plan yields at least one row (stop after the first row); never NULL.
@@ -57,7 +59,11 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         None => return Err(PgError::internal(format!("sub-plan {} is not in the runtime", sp.plan_id))),
     };
     // Uncorrelated, non-volatile sub-plans (PG InitPlan) are executed once per execution.
-    let cacheable = is_initplan && !volatile;
+    let cacheable = is_initplan && (!volatile || sp.kind == SubLinkKind::Row);
+    let memoized = !is_initplan && sp.kind == SubLinkKind::Row;
+    if let Some((_, v)) = ex.rt.row_memo.iter().flatten().find(|(id, _)| memoized && *id == sp.plan_id) {
+        return Ok(v.clone());
+    }
 
     let mut args: Vec<Datum> = Vec::with_capacity(sp.args.len());
     for a in &sp.args {
@@ -67,7 +73,13 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
     match sp.kind {
         SubLinkKind::Exists => eval_exists(ex, idx, args, cacheable),
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
-        SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
+        SubLinkKind::Row => {
+            let value = eval_row(ex, idx, args, cacheable)?;
+            if let Some(memo) = ex.rt.row_memo.as_mut().filter(|_| memoized) {
+                memo.push((sp.plan_id, value.clone()));
+            }
+            Ok(value)
+        }
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
         SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, false),
         SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, true),

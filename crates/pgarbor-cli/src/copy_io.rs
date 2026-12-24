@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use pgarbor::{CopyChannel, Session};
 use pgarbor_common::{PgError, Result};
 
+use crate::cmd::shell_meta::write_diagnostic;
 use crate::ctx::{CliError, Ctx};
 use crate::render;
 use crate::sql_script::{ItemKind, ScriptItem};
@@ -155,7 +156,7 @@ pub fn meta_copy(ctx: &mut Ctx, session: &mut Session, arg: &str) -> std::result
     let meta = match parse_meta_copy(arg) {
         Ok(meta) => meta,
         Err(message) => {
-            let _ = writeln!(ctx.err, "{message}");
+            write_diagnostic(ctx, &message);
             return Ok(());
         }
     };
@@ -168,7 +169,7 @@ pub fn meta_copy(ctx: &mut Ctx, session: &mut Session, arg: &str) -> std::result
         (Some(path), false) => match std::fs::read(path) {
             Ok(data) => Some(data),
             Err(error) => {
-                let _ = writeln!(ctx.err, "{path}: {}", io_reason(&error));
+                write_diagnostic(ctx, &format!("{path}: {}", io_reason(&error)));
                 return Ok(());
             }
         },
@@ -184,7 +185,7 @@ pub fn meta_copy(ctx: &mut Ctx, session: &mut Session, arg: &str) -> std::result
             None => ctx.out.write_all(&data).and_then(|()| ctx.out.flush()).map_err(|error| error.to_string()),
         };
         if let Err(message) = written {
-            let _ = writeln!(ctx.err, "{message}");
+            write_diagnostic(ctx, &message);
             return Ok(());
         }
     }

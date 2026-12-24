@@ -327,6 +327,8 @@ pub struct Runtime {
     /// The same for support functions of user aggregates, which are checked against the aggregate's owner.
     pub support_funcs: HashMap<Oid, FuncHandle>,
     pub subplans: Vec<SubPlanRt>,
+    /// Results of correlated `Row` sub-plans by plan id, while the new values of one row are computed.
+    pub row_memo: Option<Vec<(u32, Datum)>>,
     pub ctes: Vec<CteRt>,
     /// The CTEs whose bodies are running, by index into `ctes`, innermost last.
     pub running_ctes: Vec<usize>,

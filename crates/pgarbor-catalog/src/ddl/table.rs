@@ -612,10 +612,9 @@ impl<'a> CatalogTxn<'a> {
 
     /// Give a table or materialized view whose rows may be too long for a page a TOAST table (PG
     /// `NewRelationCreateToastTable`, `AlterTableCreateToastTables`). It keeps it when the columns change.
-    /// The TOAST schemas of temporary tables do not exist, so those go without.
     pub fn ensure_toast(&mut self, relation: Oid) -> Result<()> {
         let Some(rel) = self.data().relations.get(&relation) else { return Ok(()) };
-        let stores = matches!(rel.kind, RelKind::Table | RelKind::MatView) && rel.persistence != Persistence::Temp;
+        let stores = matches!(rel.kind, RelKind::Table | RelKind::MatView);
         if !stores || rel.toast.is_some() {
             return Ok(());
         }

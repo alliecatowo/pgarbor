@@ -665,7 +665,6 @@ fn signal_backend(ex: &Executor, pid: i32, terminate: bool) -> Result<bool> {
     let se = ex.se();
     let Some(target) = se.services.backend_role(pid) else { return Ok(false) };
     // A role dropped since its session logged in holds no privileges and is not a superuser.
-    let target = se.env.snapshot().role_by_name(&target).map_or(0, |r| r.oid);
     let graph = RoleGraph::build(se.env.snapshot(), se.env.database())?;
     check_may_signal(&graph, se.env.current_user(), &[target], terminate)?;
     let signalled = se.services.cancel_backend(pid, terminate)?;

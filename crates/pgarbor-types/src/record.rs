@@ -595,7 +595,7 @@ fn record_eq_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<bool> {
         return Ok(order == Ordering::Equal);
     }
     let ty = rec_type(ctx);
-    if ty.oid != oids::RECORD && !differing_types(ctx) && !either_has_unknown(ctx) {
+    if ty.oid != oids::RECORD && !either_has_unknown(ctx) && !differing_types(ctx) {
         return Ok(compare::sql_eq(ctx.env, ty, a, b)?.unwrap_or(false));
     }
     let (x, y) = record_pair(a, b)?;
@@ -638,9 +638,7 @@ fn record_ord_value(ctx: &FuncCtx, a: &Datum, b: &Datum) -> Result<Ordering> {
     if let Some(order) = compare_uneven(ctx, a, b, false)? {
         return Ok(order);
     }
-    if !a.is_null() && !b.is_null()
-        && (rec_type(ctx).oid == oids::RECORD || differing_types(ctx) || either_has_unknown(ctx))
-    {
+    if !a.is_null() && !b.is_null() && (rec_type(ctx).oid == oids::RECORD || either_has_unknown(ctx) || differing_types(ctx)) {
         let (x, y) = record_pair(a, b)?;
         if let Some(order) = typed_record_cmp(ctx, x, y, false)? {
             return Ok(order);

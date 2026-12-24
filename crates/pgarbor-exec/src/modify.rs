@@ -444,11 +444,12 @@ impl ModifyTableOp {
         let pull = matches!(self.op, ModifyOp::Update | ModifyOp::Delete)
             && ex.cx.stmt.view.is_some()
             && td.kind == pgarbor_catalog::model::RelKind::Table;
-        while !pull {
-            let Some(row) = self.input.next(ex)? else { break };
-            ex.tick(&mut ticks)?;
-            input_rows.push(row);
-            marks.push(ex.cx.stmt.after.len());
+        if !pull {
+            while let Some(row) = self.input.next(ex)? {
+                ex.tick(&mut ticks)?;
+                input_rows.push(row);
+                marks.push(ex.cx.stmt.after.len());
+            }
         }
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 

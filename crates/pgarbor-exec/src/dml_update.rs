@@ -282,6 +282,28 @@ pub fn build_new_row(
         )));
     }
     let mut row: Vec<Datum> = old_row.to_vec();
+    with_row_memo(ex, |ex| assign_values(ex, td, target, spec, input, &mut row))?;
+    Ok(row)
+}
+
+/// Compute the new values of one row: the columns of `(a, b) = (SELECT ..)` select from one run of
+/// its sub-plan.
+pub(crate) fn with_row_memo<T>(ex: &mut Executor, compute: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+    let outer = ex.rt.row_memo.replace(Vec::new());
+    let out = compute(ex);
+    ex.rt.row_memo = outer;
+    out
+}
+
+fn assign_values(
+    ex: &mut Executor,
+    td: &TableDesc,
+    target: &ModifyTarget,
+    spec: &UpdateSpec,
+    input: &[Datum],
+    row: &mut [Datum],
+) -> Result<()> {
+    let n = td.ncols();
     // Every assignment is evaluated over the INPUT row (the old values), so order does not matter.
     for (attnum, expr) in spec.assignments.iter() {
         let idx = slot(*attnum, n)?;
@@ -297,7 +319,7 @@ pub fn build_new_row(
         let value = row.get(slot(*attnum, n)?);
         crate::carried::note(&mut ex.rt.carried, td, *attnum, value, &method);
     }
-    Ok(row)
+    Ok(())
 }
 
 /// Recompute stored generated columns `(attnum, expr)` over the (new) row, in order.

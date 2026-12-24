@@ -55,7 +55,8 @@ pub struct CopyProgressRow {
     pub datid: Oid,
     pub datname: String,
     /// The role that runs the COPY, by name (the view resolves its OID).
-    pub usename: String,
+    /// The role that logged in.
+    pub usesysid: Oid,
     pub relid: Oid,
     /// `COPY FROM` (true) or `COPY TO` (false).
     pub from: bool,
@@ -74,6 +75,8 @@ pub struct ActivityRow {
     pub datid: Oid,
     pub datname: String,
     pub pid: i32,
+    /// `ProcNumber` (`pg_stat_get_backend_idset`).
+    pub number: i32,
     pub leader_pid: Option<i32>,
     pub usesysid: Oid,
     pub usename: String,
