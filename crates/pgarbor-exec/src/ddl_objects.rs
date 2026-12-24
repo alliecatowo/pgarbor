@@ -630,12 +630,20 @@ pub fn exec_create_database(cx: &mut ExecContext, d: &BoundCreateDatabase) -> Re
         Some(t) => DatabaseSource::Copy(t),
         None => DatabaseSource::Fresh(pristine_database(oid)?),
     };
+    let from_template1 = d.template.as_deref().unwrap_or("template1") == "template1"
+        && matches!(source, DatabaseSource::Fresh(_))
+        && cx.txn.committed_database(TEMPLATE1_DATABASE)?.is_some();
+    let source = if from_template1 { DatabaseSource::Copy(TEMPLATE1_DATABASE) } else { source };
     cx.txn.create_database(oid, source)?;
     Ok(result)
 }
 
+/// `template1`, the one built-in database that takes connections. It has no tree until the first one
+/// (`pgarbor` makes it then), and from then on new databases are copies of it.
+pub const TEMPLATE1_DATABASE: Oid = 1;
+
 /// The local entries of a freshly bootstrapped database (shared catalog rows live elsewhere).
-fn pristine_database(oid: Oid) -> Result<WriteBatch> {
+pub fn pristine_database(oid: Oid) -> Result<WriteBatch> {
     let mut kv = MemKv::default();
     persist::bootstrap(&mut kv)?;
     // A stamp no DDL uses, so cached snapshots of other databases are never taken for this one.

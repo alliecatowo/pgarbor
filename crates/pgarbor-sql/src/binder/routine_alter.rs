@@ -13,7 +13,7 @@ use super::context::Binder;
 use super::ddl_alter_other::ident_role;
 use super::rights::require_owner;
 use super::routine::{require_leakproof_right, Attributes};
-use super::types::resolve_data_type;
+use super::types::lookup_data_type;
 use crate::extra_stmt::{AlterRoutine, AlterRoutineAction, RoutineKind, RoutineOption, RoutineParam, RoutineParamMode};
 use crate::ir::{AlterAction, BoundStatement};
 use crate::names::QualName;
@@ -96,8 +96,9 @@ pub(super) fn lookup_routine(
 ) -> Result<NamedRoutine> {
     let word = kind_word(kind);
     let mut types: Vec<Oid> = Vec::new();
+    // PG `LookupFuncWithArgs` finds shell types: a type's own I/O functions name it before it exists.
     for a in args.unwrap_or(&[]).iter().filter(|a| a.mode != RoutineParamMode::Out) {
-        let ty = resolve_data_type(b, &a.data_type, None).map_err(|mut e| {
+        let ty = lookup_data_type(b, &a.data_type, None).map_err(|mut e| {
             e.position = None;
             e
         })?;

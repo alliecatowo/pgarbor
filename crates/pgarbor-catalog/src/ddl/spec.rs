@@ -45,6 +45,8 @@ pub struct SequenceOptions {
     pub restart: Option<Option<i64>>,
     pub cache: Option<i64>,
     pub cycle: Option<bool>,
+    /// `LOGGED` / `UNLOGGED` of an identity column's sequence; `None` = the table's persistence.
+    pub logged: Option<bool>,
 }
 
 /// `serial` pseudo-types.
