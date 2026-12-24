@@ -52,3 +52,51 @@ fn a_body_compiled_before_the_set_is_lexed_under_the_setting_at_the_call() {
     let notices: Vec<&str> = out.iter().flat_map(|o| &o.notices).map(|n| n.message.as_str()).collect();
     assert_eq!(notices, ["a\\b!c"]);
 }
+
+/// The messages of the backslash warnings of `sql`, whether it succeeds or not.
+fn backslash_warnings(s: &mut pgarbor::Session, sql: &str) -> usize {
+    let out = s.simple_query(sql).unwrap();
+    out.iter().flat_map(|o| &o.notices).filter(|n| n.message == BACKSLASH_WARNING).count()
+}
+
+#[test]
+fn an_expression_warns_when_it_is_first_read_not_at_each_execution() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    let create = "CREATE OR REPLACE FUNCTION f() RETURNS text LANGUAGE plpgsql AS $$ declare x text; begin for i in 1..3 loop x := 'a\\\\b'; end loop; return x; end $$";
+    execute(&mut s, create);
+    let first = s.simple_query("SELECT f()").unwrap();
+    let got: Vec<_> = first.iter().flat_map(|o| &o.notices).map(|n| (n.internal_query.as_deref(), n.internal_position)).collect();
+    assert_eq!(got, [(Some("x := 'a\\\\b'"), Some(6))]);
+    assert_eq!(backslash_warnings(&mut s, "SELECT f()"), 0);
+    execute(&mut s, &create.replace("return x;", "return x || '';"));
+    assert_eq!(backslash_warnings(&mut s, "SELECT f()"), 1);
+}
+
+#[test]
+fn every_sql_statement_of_a_body_is_read_twice_and_under_the_settings_of_the_function() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let body = "AS $$ begin perform 'a\\\\b'; end $$";
+    let create = |name: &str, set: &str| format!("CREATE FUNCTION {name}() RETURNS void LANGUAGE plpgsql {set} {body}");
+    assert_eq!(backslash_warnings(&mut s, &create("a", "SET standard_conforming_strings = off")), 2);
+    assert_eq!(backslash_warnings(&mut s, &create("b", "SET standard_conforming_strings = off SET escape_string_warning = off")), 0);
+    execute(&mut s, "SET standard_conforming_strings = off");
+    assert_eq!(backslash_warnings(&mut s, &create("c", "")), 2);
+    assert_eq!(backslash_warnings(&mut s, &create("d", "SET standard_conforming_strings = on")), 0);
+    execute(&mut s, "SET escape_string_warning = off");
+    assert_eq!(backslash_warnings(&mut s, &create("e", "")), 0);
+}
+
+#[test]
+fn a_syntax_error_keeps_the_warnings_of_the_literals_before_it() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "SET standard_conforming_strings = off");
+    let sql = "CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ begin perform 'a\\\\b'; this is not sql; end $$";
+    let out = s.simple_query_raw_with(sql, |_, _| Ok(()));
+    assert!(out.error.is_some());
+    let warned = out.error_notices.iter().filter(|n| n.message == BACKSLASH_WARNING).count();
+    assert_eq!(warned, 2);
+}

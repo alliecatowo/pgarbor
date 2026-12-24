@@ -18,6 +18,7 @@ use std::borrow::Cow;
 
 use crate::eval::eval;
 use crate::eval_call::with_func_ctx;
+use crate::eval_cast::{check_domain_input, DomainCheckError};
 use crate::runtime::Executor;
 
 /// Evaluate `e` with `value` as the value of its `CaseTestValue`.
@@ -108,8 +109,12 @@ fn soft_jsonpath_input(e: &SqlJsonExpr, err: &PgError) -> bool {
 pub fn eval_sql_json(ex: &mut Executor, e: &SqlJsonExpr, ty: TypeId, row: &[Datum]) -> Result<Datum> {
     let context = eval(ex, &e.context, row)?;
     let path = eval(ex, &e.path, row)?;
+    ex.rt.domain_check_raised = false;
     if context.is_null() || path.is_null() {
-        return Ok(Datum::Null);
+        // PG `ExecEvalJsonExprPath`: the NULL is still coerced to the returning type, so that a domain's
+        // constraints apply to it, and what they refuse is handled by `ON ERROR`.
+        let result = finish(ex, e, Datum::Null, row);
+        return handle_error(ex, e, result, row);
     }
     let Datum::Jsonb(context) = context else {
         return Err(PgError::internal("SQL/JSON context item is not jsonb"));
@@ -174,8 +179,17 @@ fn apply(
         Ok(Selected::Suppressed) => return on_behavior(ex, e, false, &e.on_error, None, row),
         Err(err) => Err(err),
     };
+    handle_error(ex, e, result, row)
+}
+
+/// `ON ERROR` for a soft error of the conversion to the returning type. What a domain's CHECK expression
+/// raised itself is not one: PG's error-save context holds only the violations of the constraints.
+fn handle_error(ex: &mut Executor, e: &SqlJsonExpr, result: Result<Datum>, row: &[Datum]) -> Result<Datum> {
+    let raise = matches!(e.on_error, Some(JsonBehavior::Error));
     match result {
-        Err(err) if !raise && (catchable(&err) || soft_jsonpath_input(e, &err)) => on_behavior(ex, e, false, &e.on_error, Some(err), row),
+        Err(err) if !raise && !ex.rt.domain_check_raised && (catchable(&err) || soft_jsonpath_input(e, &err)) => {
+            on_behavior(ex, e, false, &e.on_error, Some(err), row)
+        }
         other => other,
     }
 }
@@ -247,9 +261,21 @@ fn select(e: &SqlJsonExpr, strict: bool, found: Found) -> Result<Selected> {
 
 /// Run the coercion expression over an input value of type `e.coerce_from`.
 fn finish(ex: &mut Executor, e: &SqlJsonExpr, value: Datum, row: &[Datum]) -> Result<Datum> {
-    match &e.coercion {
-        Some(c) => eval_with(ex, c, value, row),
-        None => Ok(value),
+    let Some(c) = &e.coercion else { return Ok(value) };
+    let ExprKind::CoerceToDomain(domain) = &c.kind else { return eval_with(ex, c, value, row) };
+    let value = eval_with(ex, &domain.arg, value, row)?;
+    check_domains(ex, c.ty, value)
+}
+
+/// `value`, which must satisfy every domain in `ty` (PG `domain_check`).
+fn check_domains(ex: &mut Executor, ty: TypeId, value: Datum) -> Result<Datum> {
+    match check_domain_input(ex, ty, &value) {
+        Ok(()) => Ok(value),
+        Err(DomainCheckError::Soft(err)) => Err(err),
+        Err(DomainCheckError::Hard(err)) => {
+            ex.rt.domain_check_raised = true;
+            Err(err)
+        }
     }
 }
 
@@ -300,6 +326,8 @@ fn coerce_item(ex: &mut Executor, e: &SqlJsonExpr, item: Option<Item>, row: &[Da
                     let value = with_func_ctx(&*ex.cx, &[], e.coerce_from, |f| {
                         pgarbor_types::json::srf::populate_value(f, e.coerce_from, &text)
                     })?;
+                    // PG `populate_record_field` ends in `domain_check`, for fields and elements too.
+                    let value = check_domains(ex, e.coerce_from, value)?;
                     return finish(ex, e, value, row);
                 }
                 text
@@ -364,6 +392,9 @@ fn on_behavior(
         Some(JsonBehavior::EmptyObject) => "EMPTY OBJECT",
         _ => return value,
     };
+    if ex.rt.domain_check_raised {
+        return value;
+    }
     value.map_err(|err| coercion_error(err, empty, written))
 }
 
@@ -431,12 +462,11 @@ fn eval_soft_default(ex: &mut Executor, d: &BoundExpr, row: &[Datum]) -> std::re
         _ => return eval(ex, d, row).map_err(|err| (err, false)),
     };
     let value = eval_soft_default(ex, arg, row)?;
+    if matches!(d.kind, ExprKind::CoerceToDomain(_)) {
+        return check_domains(ex, d.ty, value).map_err(|err| (err, !ex.rt.domain_check_raised));
+    }
     let mut node = d.clone();
     let soft = match &mut node.kind {
-        ExprKind::CoerceToDomain(c) => {
-            c.arg.kind = ExprKind::Const(value);
-            true
-        }
         ExprKind::Cast(c) => {
             // PG converts a constant through an immutable input function while planning: a hard error.
             let folded = matches!(c.arg.kind, ExprKind::Const(_)) && immutable_input(&ex.cx.se.env, d.ty.oid);

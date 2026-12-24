@@ -642,17 +642,7 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
 
 /// Sub-query in FROM: each path of the child under a pass-through projection (module docs).
 pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan, child_lp: &LogicalPlan, goal: &Goal, equal: Rc<Equal>) -> Result<Rel> {
-    // The conditions of views over a sub-select, as the target of a change that INSTEAD OF triggers carry out. Only
-    // those of the lowest security level may go into the sub-select: the others run above it, level by level, and
-    // the statement's own conditions after all of them.
-    let secured = !scan.policies.is_empty();
-    let lowest = scan.policies.iter().map(|p| p.level).min();
-    let (first, above): (Vec<_>, Vec<_>) = scan.policies.iter().partition(|p| Some(p.level) == lowest);
-    let mut quals: Vec<BoundExpr> =
-        if secured { first.iter().map(|p| p.qual.clone()).collect() } else { scan.quals.clone() };
-    if secured {
-        st.barrier_scans.insert((lp.level, scan.rt_index));
-    }
+    let mut quals = scan.quals.clone();
     let narrowed = push_below_locks(st, scan.rt_index, &mut quals, child_lp)?;
     let child_lp = narrowed.as_ref().unwrap_or(child_lp);
     if crate::append::is_union_all(child_lp) {
@@ -661,20 +651,6 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
     }
     let restricted = push_into_subquery(st, (lp.level, scan.rt_index), &mut quals, child_lp)?;
     let child_lp = restricted.as_ref().unwrap_or(child_lp);
-    let mut barrier = Vec::new();
-    if secured {
-        barrier.push(quals.len());
-        for (i, p) in above.iter().enumerate() {
-            if i == 0 || above[i - 1].level != p.level {
-                barrier.push(0);
-            }
-            if let Some(n) = barrier.last_mut() {
-                *n += 1;
-            }
-            quals.push(p.qual.clone());
-        }
-        quals.extend(scan.quals.iter().cloned());
-    }
     let outs: Vec<BoundExpr> =
         lp.out.iter().enumerate().map(|(i, c)| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, c.ty)).collect();
     let below = if crate::append::is_union_all(child_lp) {
@@ -693,7 +669,7 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         share *= cost::selectivity(q)?;
     }
     let width = f64::from(width_of(lp));
-    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, quals, barrier });
+    let shown = Rc::new(SubqueryShown { rt_index: scan.rt_index, out: lp.out.clone(), outs, merged, quals });
     let mut rel = Rel::new(goal.first_rows(), equal);
     for path in &child.paths {
         let mut cost = path.cost;
@@ -723,8 +699,6 @@ struct SubqueryShown {
     outs: Vec<BoundExpr>,
     merged: bool,
     quals: Vec<BoundExpr>,
-    /// How many of the first `quals` belong to each security level, lowest first.
-    barrier: Vec<usize>,
 }
 
 /// The scan of the sub-query `child`.
@@ -766,7 +740,7 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
     // Quals pushed onto the sub-query scan (outer WHERE on its columns) apply on top of the projection.
     // They are terms of this level, as the columns of the projection are.
     let quals = subplan::process_sublinks_in(st, shown.quals.clone())?;
-    let predicate = match qual_order::behind_barrier(st, quals, &shown.barrier) {
+    let predicate = match qual_order::filter(st, quals) {
         Some(p) => p,
         None => return Ok(node),
     };

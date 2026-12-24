@@ -452,7 +452,9 @@ impl Builder<'_, '_> {
                 }
                 self.steps_of(&each)
             }
-            ExprKind::NullTest(t) if !t.row_semantics => {
+            // PG `match_clause_to_partition_key` does not look at `argisrow`: a test of the fields of a row
+            // key prunes as a test of the key itself.
+            ExprKind::NullTest(t) => {
                 Ok(if strip(&t.arg) == strip(expr) { Match::Null(t.is_null) } else { Match::No })
             }
             _ => Ok(boolean),

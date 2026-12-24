@@ -114,7 +114,7 @@ impl Session {
             .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
             .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
+            .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
             .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
             .with_io_config(guc_derive::io_config(&self.guc)?)
             .with_plpgsql_extra_checks(
@@ -127,6 +127,24 @@ impl Session {
 
     /// Statement-start catalog protocol (module docs). Returns a clone of the current env.
     pub(crate) fn refresh_env(&mut self) -> Result<CatalogEnv> {
+        let env = self.current_env()?;
+        if self.kept_members.is_empty() {
+            return Ok(env);
+        }
+        let env = env.with_kept_members(self.kept_members.clone());
+        self.env = Some(env.clone());
+        Ok(env)
+    }
+
+    /// A statement begins: nothing is kept from the attempts at the one before.
+    pub(crate) fn forget_kept_members(&mut self) {
+        if !self.kept_members.is_empty() {
+            self.kept_members = Default::default();
+            self.env = self.env.take().map(|env| env.with_kept_members(Default::default()));
+        }
+    }
+
+    fn current_env(&mut self) -> Result<CatalogEnv> {
         if self.txn.is_none() {
             // Step 1: no live transaction snapshot; reuse the last env.
             let Some(env) = self.env.clone() else {
@@ -160,7 +178,7 @@ impl Session {
                 .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
                 .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
-                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?)
+                .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
                 .with_plpgsql_extra_checks(
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_errors"),
                     guc_derive::plpgsql_extra_checks(&self.guc, "plpgsql.extra_warnings"),
@@ -263,7 +281,7 @@ impl Session {
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
         self.env = Some(env.clone());
         Ok(env)
     }
@@ -389,7 +407,7 @@ impl Session {
         let client_min = self.guc.show("client_min_messages").unwrap_or_default();
         let notice_sink = self.notice_sink.clone();
         let (result, notices, catalog_changed, new_env) = {
-            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, .. } = self;
+            let Session { txn, guc, rng, prepared, db, handle, listen, signatures, pending_notices, deferred, mid_statement_commit, notices_sent, kept_members, .. } = self;
             let txn = txn
                 .as_mut()
                 .ok_or_else(|| PgError::internal("statement execution requested without a transaction"))?;
@@ -454,6 +472,12 @@ impl Session {
             let mut notices = cx.se.take_notices();
             let catalog_changed = cx.stmt.catalog_changed;
             let new_env = if catalog_changed { Some(cx.se.env.clone()) } else { None };
+            // An earlier attempt's list of a parent's children stands.
+            for (parent, children) in cx.stmt.kept_members.drain(..) {
+                if !kept_members.iter().any(|(p, _)| *p == parent) {
+                    Arc::make_mut(kept_members).push((parent, children));
+                }
+            }
             drop(cx);
             match abandoned {
                 true => {

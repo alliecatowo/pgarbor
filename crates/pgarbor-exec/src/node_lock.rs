@@ -71,7 +71,11 @@ fn members_of(target: &LockTarget, env: &pgarbor_catalog::CatalogEnv) -> Vec<Oid
 pub(crate) fn lock_target_tables(ex: &mut Executor, targets: &[LockTarget]) -> Result<()> {
     let env = ex.cx.se.env.clone();
     for table in targets.iter().flat_map(|t| members_of(t, &env)) {
-        if !ex.txn().lock_relation(table, LockMode::RowShare, WaitPolicy::Block)? {
+        let locked = ex.txn().lock_relation(table, LockMode::RowShare, WaitPolicy::Block);
+        if locked.as_ref().is_err_and(crate::error::is_catalog_retry) {
+            crate::node_scan::keep_members(ex, table);
+        }
+        if !locked? {
             let snapshot = ex.cx.se.env.snapshot();
             let name = snapshot.relation(table).map(|r| r.name.to_string()).unwrap_or_default();
             return Err(crate::error::relation_lock_not_available(&name));

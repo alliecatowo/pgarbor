@@ -6,7 +6,7 @@ use super::spec::*;
 use crate::errors;
 use crate::model::*;
 use crate::naming::choose_constraint_name;
-use crate::partition::{self, PartitionBound, ResolvedBound};
+use crate::partition::{self, PartitionBound, ResolvedBound, RowChange};
 use crate::txn::CatalogTxn;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::names::format_type;
@@ -193,6 +193,39 @@ impl<'a> CatalogTxn<'a> {
         }
         partition::check_new_partition_bound(&env, &partition::key_orders(&env, &prel), name, &new_bound, &existing, positions)?;
         Ok(default_part.filter(|_| !bound.is_default()))
+    }
+
+    /// A column was added to `table` or dropped from it. The bounds that hold rows of it (a partition key
+    /// that is its whole row, or of its row type) follow.
+    pub(crate) fn reshape_row_bounds(&mut self, table: Oid, change: RowChange) -> Result<()> {
+        let Some(rel) = self.data.relations.get(&table) else { return Ok(()) };
+        let live = rel.columns.iter().filter(|c| !c.dropped).count();
+        let columns = match change {
+            RowChange::Added => live.saturating_sub(1),
+            RowChange::Dropped(_) => live + 1,
+        };
+        let rowtype = rel.rowtype;
+        let mut bounds = Vec::new();
+        for parent in self.data.relations.values().filter(|r| r.partition_key.is_some()) {
+            let key_types = partition::key_types(parent);
+            let rows: Vec<usize> = (0..key_types.len()).filter(|i| key_types.get(*i).is_some_and(|t| t.oid == rowtype)).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            for child in self.data.relations.values() {
+                let Some((_, text)) = child.partition_of.as_ref().filter(|(p, _)| *p == parent.oid) else { continue };
+                let mut bound = PartitionBound::parse(text)?;
+                bound.reshape_rows(&rows, columns, change)?;
+                bounds.push((child.oid, parent.oid, bound.to_sql(&key_types)));
+            }
+        }
+        for (child, parent, text) in bounds {
+            self.update_relation(child, |r| {
+                r.partition_of = Some((parent, text));
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// ALTER TABLE `parent` ATTACH PARTITION `child` (PG `ATExecAttachPartition`).

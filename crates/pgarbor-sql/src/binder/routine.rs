@@ -822,31 +822,50 @@ pub fn bind_create_routine(b: &mut Binder<'_>, cr: &CreateRoutine) -> Result<Bou
     })))
 }
 
-/// The environment a string body is checked in when the routine has its own `search_path`: PG
-/// `ProcedureCreate` runs the validator with the SET clauses in effect, unless
+/// The environment a string body is checked in when the routine has its own `search_path` or string
+/// settings: PG `ProcedureCreate` runs the validator with the SET clauses in effect, unless
 /// `check_function_bodies` is off. A SQL-standard body is analyzed before that, with the session's
-/// path, and `FROM CURRENT` / `RESET` leave the session's path in effect.
+/// settings, and `FROM CURRENT` / `RESET` leave the session's in effect.
 fn body_env(env: &CatalogEnv, config: &[ConfigChange], standard_body: bool) -> Result<Option<CatalogEnv>> {
     if standard_body || !env.check_function_bodies() {
         return Ok(None);
     }
-    let mut values = None;
-    for change in config {
-        match change {
-            ConfigChange::Set { name, values: v } if name.eq_ignore_ascii_case("search_path") => values = Some(v),
-            ConfigChange::FromCurrent { name } | ConfigChange::Reset { name } if name.eq_ignore_ascii_case("search_path") => {
-                values = None
+    let set = |wanted: &str| {
+        let mut values = None;
+        for change in config {
+            match change {
+                ConfigChange::Set { name, values: v } if name.eq_ignore_ascii_case(wanted) => values = Some(v),
+                ConfigChange::FromCurrent { name } | ConfigChange::Reset { name } if name.eq_ignore_ascii_case(wanted) => {
+                    values = None
+                }
+                ConfigChange::ResetAll => values = None,
+                _ => {}
             }
-            ConfigChange::ResetAll => values = None,
-            _ => {}
         }
+        values
+    };
+    // A value that is no boolean is refused when the setting is applied.
+    let switch = |wanted: &str| {
+        let value = set(wanted)?.first()?;
+        Some(!["off", "false", "no", "0"].iter().any(|off| value.eq_ignore_ascii_case(off)))
+    };
+    let path = set("search_path");
+    let strings = switch("standard_conforming_strings");
+    let warnings = switch("escape_string_warning");
+    if path.is_none() && strings.is_none() && warnings.is_none() {
+        return Ok(None);
     }
-    let Some(values) = values else { return Ok(None) };
-    let items = values
-        .iter()
-        .map(|v| if v == "$user" { SearchPathItem::CurrentUser } else { SearchPathItem::Name(v.clone()) })
-        .collect();
-    Ok(Some(env.with_current_user(env.current_user(), &SearchPath { items })?))
+    let mut body = env.clone();
+    if let Some(values) = path {
+        let items = values
+            .iter()
+            .map(|v| if v == "$user" { SearchPathItem::CurrentUser } else { SearchPathItem::Name(v.clone()) })
+            .collect();
+        body = env.with_current_user(env.current_user(), &SearchPath { items })?;
+    }
+    let strings = strings.unwrap_or(env.standard_strings());
+    let warnings = warnings.unwrap_or(env.escape_string_warning());
+    Ok(Some(body.with_standard_strings(strings).with_escape_string_warning(warnings)))
 }
 
 /// [`validate`] under `env` instead of the statement's environment.
