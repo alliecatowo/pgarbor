@@ -18,22 +18,40 @@ struct Exported {
     read_only: bool,
     snapshot: TxnSnapshot,
     xids: XidSnapshot,
+    /// The oldest transaction id whose start the snapshot may predate: rows that it can still see are
+    /// remembered as for a transaction of that id.
+    horizon: u64,
 }
 
 /// Snapshots of running transactions, by identifier.
 #[derive(Debug, Default)]
 pub(crate) struct ExportedSnapshots {
-    by_id: Mutex<HashMap<String, Exported>>,
+    state: Mutex<Snapshots>,
+}
+
+#[derive(Debug, Default)]
+struct Snapshots {
+    by_id: HashMap<String, Exported>,
+    /// The horizons of the running transactions that imported a snapshot.
+    importers: HashMap<TxnId, u64>,
 }
 
 impl ExportedSnapshots {
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, Exported>> {
-        self.by_id.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Snapshots> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The transaction `exporter` ended.
-    pub(crate) fn forget(&self, exporter: TxnId) {
-        self.lock().retain(|_, e| e.exporter != exporter);
+    /// Transaction `txn` ended.
+    pub(crate) fn forget(&self, txn: TxnId) {
+        let mut state = self.lock();
+        state.by_id.retain(|_, e| e.exporter != txn);
+        state.importers.remove(&txn);
+    }
+
+    /// The oldest horizon of an exported or imported snapshot.
+    pub(crate) fn horizon(&self) -> Option<u64> {
+        let state = self.lock();
+        state.by_id.values().map(|e| e.horizon).chain(state.importers.values().copied()).min()
     }
 }
 
@@ -56,7 +74,9 @@ impl Txn {
         self.exported_snapshots += 1;
         // The virtual transaction id and a number, as in PG.
         let id = format!("{:08X}-{:08X}-{}", self.session.id.0, self.id.0, self.exported_snapshots);
+        let imported = self.engine.exported.lock().importers.get(&self.id).copied();
         let exported = Exported {
+            horizon: imported.map_or(self.id.0, |h| h.min(self.id.0)),
             exporter: self.id,
             branch: self.branch,
             generation: self.generation,
@@ -68,7 +88,7 @@ impl Txn {
         };
         // Storage changes are kept for it: an importer may read a relation this transaction never touched.
         self.engine.storage_changes.keep_since(self.id, exported.snapshot.commit_seq);
-        self.engine.exported.lock().insert(id.clone(), exported);
+        self.engine.exported.lock().by_id.insert(id.clone(), exported);
         Ok(id)
     }
 
@@ -89,11 +109,12 @@ impl Txn {
             return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid snapshot identifier: \"{id}\"")));
         }
         let found = {
-            let exported = self.engine.exported.lock();
-            let found = exported.get(id).cloned();
+            let mut exported = self.engine.exported.lock();
+            let found = exported.by_id.get(id).cloned();
             // While the exporter is still listed, and so keeps the changes this transaction has to know.
             if let Some(found) = &found {
                 self.engine.storage_changes.keep_since(self.id, found.snapshot.commit_seq);
+                exported.importers.insert(self.id, found.horizon);
             }
             found
         };
