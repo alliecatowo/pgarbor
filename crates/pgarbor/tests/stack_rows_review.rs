@@ -76,3 +76,17 @@ fn a_filter_under_another_collation_does_not_restrict_the_inputs_of_a_full_join(
     let want = vec![vec![Datum::Text("A".into()), Datum::Null], vec![Datum::Null, Datum::Text("a".into())]];
     assert_eq!(got, want);
 }
+
+#[test]
+fn in_runs_the_volatile_sort_of_its_subquery_once() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE su (x int4)");
+    execute(&mut s, "CREATE TABLE tt (x int4)");
+    execute(&mut s, "INSERT INTO su VALUES (1), (2)");
+    execute(&mut s, "INSERT INTO tt VALUES (1), (2), (3), (4)");
+    execute(&mut s, "CREATE SEQUENCE s");
+    let got = rows(&mut s, "SELECT x FROM tt WHERE tt.x IN (SELECT su.x FROM su ORDER BY nextval('s')) ORDER BY x");
+    assert_eq!(got, vec![vec![Datum::Int4(1)], vec![Datum::Int4(2)]]);
+    assert_eq!(rows(&mut s, "SELECT last_value FROM s"), vec![vec![Datum::Int8(2)]]);
+}
