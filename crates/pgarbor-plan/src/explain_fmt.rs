@@ -561,6 +561,11 @@ fn top_entries(
             // PG rounds the volume up to whole kilobytes.
             entries.push(("Output Volume".to_string(), vnum(s.bytes.div_ceil(1024) as f64, 0)));
             entries.push(("Format".to_string(), vstr(serialize_name(format))));
+            // Serializing reads no pages.
+            if options.buffers {
+                let none = buffer_props(IoCounts::default());
+                entries.extend(none.into_iter().map(|(k, v)| (k.to_string(), vnum(v as f64, 0))));
+            }
             top.push(("Serialization".to_string(), Val::Obj(entries)));
         }
         // PG: `Execution Time` is printed only with SUMMARY on (`es->summary && es->analyze`).
@@ -1878,6 +1883,7 @@ mod tests {
     #[test]
     fn analyze_footer_times_need_summary() {
         let actual = ActualStats {
+            planning_buffers: Default::default(),
             serialization: None,
             triggers: TriggerReport::default(),
             nodes: vec![NodeActual { rows: 2.0, loops: 1, startup_ms: 0.0, total_ms: 0.0, removed_by_filter: None, scan: ScanCounters::default(), buffers: Default::default() }],

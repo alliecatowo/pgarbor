@@ -152,6 +152,8 @@ impl ServerStats {
         db.blocks_hit += io.hits as i64;
         db.deadlocks += io.deadlocks as i64;
         db.session_us += lived.max(0);
+        db.active_us += io.active_us as i64;
+        db.idle_in_xact_us += io.idle_in_xact_us as i64;
     }
 
     /// The file work of one backend, `None` if it never was one.
