@@ -10,4 +10,5 @@ pub(super) mod hstore;
 pub(super) mod intarray;
 pub(super) mod ltree;
 pub(super) mod pg_trgm;
+pub(super) mod uuid_ossp;
 pub(super) mod xml2;

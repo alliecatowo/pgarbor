@@ -287,6 +287,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "uuid-ossp",
+        versions: &["1.1"],
+        comment: "generate universally unique identifiers (UUIDs)",
+        scripts: scripts::uuid_ossp::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",
@@ -660,7 +667,14 @@ impl<'a> CatalogTxn<'a> {
             auto_dependents: Vec::new(),
             requires,
         }))?;
+        self.comment_extension(oid, control.comment)?;
         Ok(control.sql)
+    }
+
+    /// PG `CreateExtensionInternal` comments the extension with the `comment` of its control file.
+    fn comment_extension(&mut self, oid: Oid, comment: &str) -> Result<()> {
+        let key = DescriptionKey { objoid: oid, classoid: ObjClass::Extension.classid(), objsubid: 0 };
+        self.set_description(key, Some(comment))
     }
 
     /// Make the functions and types that exist now but not in `before` members of the planned
@@ -710,7 +724,8 @@ impl<'a> CatalogTxn<'a> {
             members: Vec::new(),
             auto_dependents: Vec::new(),
             requires: Vec::new(),
-        }))
+        }))?;
+        self.comment_extension(builtin::EXTENSION_PLPGSQL, plan.control.comment)
     }
 
     /// Run the object lists of `control`'s version in schema `namespace` and return the members.
