@@ -12,9 +12,7 @@ use crate::sequence::SessionSequences;
 use crate::session_numbers::SessionNumbers;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -590,26 +588,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// First backend pid handed out.
 pub const FIRST_PID: i32 = 1000;
 
-/// `n` unpredictable bytes without an RNG dependency: repeatedly hash (pid, counter, nanos since
-/// UNIX_EPOCH, a static AtomicU64 counter) with `std::collections::hash_map::RandomState::new()
-/// .build_hasher()` (randomly keyed SipHash) and append the 8-byte outputs.
+/// `n` random bytes from the operating system (PG `pg_strong_random`).
 pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = pgarbor_common::time::process_id();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mut out = Vec::with_capacity(n + 8);
-    let mut chunk: u64 = 0;
-    while out.len() < n {
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(pid);
-        hasher.write_u64(chunk);
-        hasher.write_u128(nanos);
-        hasher.write_u64(counter);
-        out.extend_from_slice(&hasher.finish().to_le_bytes());
-        chunk += 1;
-    }
-    out.truncate(n);
+    let mut out = vec![0; n];
+    getrandom::fill(&mut out).map_err(|_| PgError::internal("could not generate random values"))?;
     Ok(out)
 }
 

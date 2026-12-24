@@ -14,6 +14,7 @@ pub(super) mod intarray;
 pub(super) mod ltree;
 pub(super) mod pg_trgm;
 pub(super) mod tablefunc;
+pub(super) mod uuid_ossp;
 pub(super) mod xml2;
 pub(super) mod dict_int;
 pub(super) mod dict_xsyn;

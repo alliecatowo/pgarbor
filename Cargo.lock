@@ -336,9 +336,9 @@ dependencies = [
 
 [[package]]
 name = "error-code"
-version = "3.4.0"
+version = "3.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b5343afd4a8365a643ac588dab4cf234a190c7f6c88c9f6dd6ffe00837661b7"
+checksum = "dea2df4cf52843e0452895c455a1a2cfbb842a1e7329671acf418fdc53ed4c59"
 
 [[package]]
 name = "fastrand"
@@ -823,6 +823,7 @@ dependencies = [
 name = "pgarbor-core"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.3.4",
  "pgarbor-branches",
  "pgarbor-common",
  "pgarbor-storage",
@@ -923,6 +924,7 @@ version = "0.1.0"
 dependencies = [
  "bigdecimal",
  "frostem",
+ "getrandom 0.3.4",
  "icu_collator",
  "icu_locale_core",
  "icu_properties",
@@ -933,6 +935,7 @@ dependencies = [
  "rust-stemmers",
  "serde",
  "serde_json",
+ "sha1",
  "unicode-normalization",
  "unicode-segmentation",
 ]
@@ -1240,6 +1243,17 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
+]
+
+[[package]]
+name = "sha1"
+version = "0.10.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a978451301f4db1d02937a4ab3ccce137717b81826e79b7d49ffe3244a13c3b8"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest",
 ]
 
 [[package]]

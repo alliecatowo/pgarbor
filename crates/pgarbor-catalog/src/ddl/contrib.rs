@@ -353,6 +353,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "uuid-ossp",
+        versions: &["1.1"],
+        comment: "generate universally unique identifiers (UUIDs)",
+        scripts: scripts::uuid_ossp::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "xml2",
         versions: &["1.1", "1.2"],
         comment: "XPath querying and XSLT",

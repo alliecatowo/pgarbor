@@ -67,6 +67,10 @@ pub trait GucAccess {
     fn set_outlives_local(&self, _name: &str) -> bool {
         false
     }
+    /// `RESET name`, or `SET [LOCAL] name TO DEFAULT`.
+    fn reset_to_default(&self, _name: &str, _is_local: bool) -> Result<()> {
+        Err(PgError::internal("settings can only be reset in a session"))
+    }
     /// The value `RESET name` brings back, when the adapter keeps one.
     fn reset_value(&self, _name: &str) -> Option<String> {
         None

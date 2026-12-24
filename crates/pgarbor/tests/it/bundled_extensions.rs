@@ -616,6 +616,31 @@ fn intarray_searches_sets_of_integers() {
 }
 
 #[test]
+fn uuid_ossp() {
+    check(
+        &[r#"CREATE EXTENSION "uuid-ossp""#, "CREATE TABLE t (id uuid DEFAULT uuid_generate_v4(), n int)", "INSERT INTO t (n) VALUES (1), (2)"],
+        &[
+            ("SELECT uuid_generate_v3(uuid_ns_dns(), 'www.widgets.com')::text", "3d813cbb-47fb-32ba-91df-831e1593ac29"),
+            ("SELECT uuid_generate_v5(uuid_ns_dns(), 'www.widgets.com')::text", "21f7f8de-8051-5b89-8680-0195ef798b6a"),
+            ("SELECT uuid_ns_x500()::text", "6ba7b814-9dad-11d1-80b4-00c04fd430c8"),
+            ("SELECT count(DISTINCT id)::text FROM t WHERE substr(id::text, 15, 1) = '4'", "2"),
+            ("SELECT (uuid_extract_version(uuid_generate_v1()) = 1 AND uuid_extract_timestamp(uuid_generate_v1()) > now() - interval '1 minute')::text", "true"),
+            ("SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'uuid-ossp'", "generate universally unique identifiers (UUIDs)"),
+            ("SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'plpgsql'", "PL/pgSQL procedural language"),
+        ],
+        &[(
+            "CREATE EXTENSION hstore VERSION '1.0'",
+            "22023 extension \"hstore\" has no installation script nor update path for version \"1.0\"",
+        )],
+    );
+    check(
+        &["CREATE EXTENSION citext"],
+        &[("SELECT obj_description(oid, 'pg_extension') FROM pg_extension WHERE extname = 'citext'", "data type for case-insensitive character strings")],
+        &[],
+    );
+}
+
+#[test]
 fn fuzzystrmatch_compares_how_words_sound() {
     check(
         &["CREATE EXTENSION fuzzystrmatch"],
