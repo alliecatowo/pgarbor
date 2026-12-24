@@ -1139,8 +1139,8 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
 /// The row security conditions of a table scan, and all its conditions with these first, ready to be evaluated.
 pub(crate) fn scan_conditions(st: &mut PlannerState, level: u32, scan: &LogicalScan) -> Result<(Vec<Policy>, Vec<BoundExpr>)> {
     let mut quals = scan.quals.clone();
-    // The members of an inheritance tree may disagree on what cannot be NULL. `level` is the query level of the scan.
-    if !st.is_inherit_scan(level, scan.rt_index) {
+    // `level` is the query level of the scan.
+    if judged_by_own_columns(st, level, scan) {
         drop_null_tests(st, scan, &mut quals);
     }
     let mut policies = scan.policies.clone();
@@ -1181,6 +1181,17 @@ pub(crate) fn drop_null_tests(st: &PlannerState, scan: &LogicalScan, quals: &mut
     decide_null_tests(st, &[(scan.rt_index, table.oid)], quals);
 }
 
+/// Whether the NOT NULL columns of the scanned table hold for every row of the scan. The members of an inheritance
+/// tree may disagree with their parent, so theirs are judged one by one. Those of a partitioned table go by the
+/// parent's constraints (PG `var_is_nonnullable`), which vouch for the partitions even where one has its own NOT VALID.
+fn judged_by_own_columns(st: &PlannerState, level: u32, scan: &LogicalScan) -> bool {
+    let partitioned = match &scan.source {
+        ScanSource::Table { table, .. } => st.ctx.env.snapshot().is_partitioned(table.oid),
+        _ => false,
+    };
+    partitioned || !st.is_inherit_scan(level, scan.rt_index)
+}
+
 /// The same for the conditions of a join. A column that a join below may null-extend can be NULL here, and a table
 /// that stands for its inheritance tree is judged by its members alone.
 pub(crate) fn drop_join_null_tests(st: &PlannerState, left: &LogicalPlan, right: &LogicalPlan, quals: &mut Vec<BoundExpr>) {
@@ -1194,7 +1205,7 @@ fn collect_never_nulled(st: &PlannerState, plan: &LogicalPlan, out: &mut Vec<(u3
     match &plan.node {
         LogicalNode::Scan(scan) => {
             if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-                if !st.is_inherit_scan(plan.level, scan.rt_index) {
+                if judged_by_own_columns(st, plan.level, scan) {
                     out.push((scan.rt_index, table.oid));
                 }
             }
