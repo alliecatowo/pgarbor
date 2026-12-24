@@ -52,8 +52,6 @@ pub struct SessionServices<'a> {
     /// The statement runs inside a transaction block (explicit or implicit).
     pub in_block: bool,
     pub read_only: bool,
-    /// `pg_cursors` rows of this session's SQL cursors (snapshot taken for the statement).
-    pub cursors: Vec<CursorRow>,
 }
 
 impl SessionServices<'_> {
@@ -172,7 +170,7 @@ impl EngineServices for SessionServices<'_> {
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
-        pgarbor_exec::cursors::end_transaction(pid);
+        pgarbor_exec::cursors::end_transaction(self.session_key());
         let mut listen = self.listen.borrow_mut();
         if committed {
             listen.at_commit(self.db.notify_hub(), pid);
@@ -245,6 +243,9 @@ impl EngineServices for SessionServices<'_> {
             }
         }
         Ok(())
+    }
+    fn session_key(&self) -> pgarbor_exec::context::SessionKey {
+        crate::portal::session_key(self.shared)
     }
     fn backend_pid(&self) -> i32 {
         self.shared.id.0
@@ -374,9 +375,7 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn cursors(&self) -> Result<Vec<CursorRow>> {
-        // Those of PL/pgSQL come and go while the statement runs.
-        let mut rows = self.cursors.clone();
-        rows.extend(pgarbor_exec::cursors::listed(self.shared.id.0));
+        let mut rows = pgarbor_exec::cursors::listed(self.session_key());
         rows.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(rows)
     }
@@ -467,7 +466,6 @@ mod tests {
             prepared: &s.prepared,
             listen: &s.listen,
             database_name: "missing".to_string(),
-            cursors: Vec::new(),
             in_block: false,
             read_only: false,
             signatures: &s.signatures,
@@ -491,7 +489,6 @@ mod tests {
             database_name: "postgres".to_string(),
             in_block: false,
             read_only: false,
-            cursors: Vec::new(),
         };
         let rows = svc.activity().expect("activity");
         assert_eq!(rows.iter().filter(|r| r.pid == svc.backend_pid()).count(), 1);

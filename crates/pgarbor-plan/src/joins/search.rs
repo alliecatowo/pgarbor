@@ -511,7 +511,7 @@ impl<'s> Search<'s> {
                 continue;
             }
             let (Some(outer_is_left), Some((a, b))) = (c.sides(x, y), c.operands()) else { continue };
-            keys.push(self.p.plain(if outer_is_left { b } else { a })?);
+            keys.push((self.p.plain(if outer_is_left { b } else { a })?, c.families.to_vec()));
         }
         let unique = !keys.is_empty() && crate::join::is_unique_by(st, &entry.plan, &keys);
         self.unique_by.insert((y, x), unique);
@@ -1208,8 +1208,8 @@ impl<'s> Search<'s> {
         }
         (by.exprs, by.ops) = (exprs, ops);
         let mut plain = Vec::with_capacity(by.exprs.len());
-        for e in &by.exprs {
-            plain.push(self.p.plain(e)?);
+        for (e, op) in by.exprs.iter().zip(&by.ops) {
+            plain.push((self.p.plain(e)?, crate::join::equality_families(st, *op)));
         }
         let rel = &self.rels[rel];
         let with = |by: super::problem::UniqueBy, how: Unique, rows: f64, cost: Cost, keys: Vec<Key>| Path {
@@ -1231,6 +1231,7 @@ impl<'s> Search<'s> {
         if entry.is_some_and(|e| crate::join::is_unique_by(st, &e.plan, &plain)) {
             return Ok(Some(with(by, Unique::Already, rel.rows, input.cost, input.keys.clone())));
         }
+        let plain: Vec<BoundExpr> = plain.into_iter().map(|(e, _)| e).collect();
         let (groups, _) = join_size::groups(st, self.from, &plain, rel.rows)?;
         let count = by.exprs.len();
         let sorted = by.sorts.then(|| {

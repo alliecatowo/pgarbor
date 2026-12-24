@@ -501,7 +501,14 @@ fn two(args: &[Datum]) -> Result<(&Datum, &Datum)> {
 /// `None` when a side does not name its column types.
 fn typed_record_cmp(ctx: &FuncCtx, x: &[Datum], y: &[Datum], eq: bool) -> Result<Option<Ordering>> {
     let env = ctx.env;
-    let shape = |i: usize, n: usize| anon_record::field_types(env, ctx.arg_type(i)).filter(|t| t.len() == n);
+    let shape = |i: usize, n: usize| {
+        let ty = ctx.arg_type(i);
+        let declared = || {
+            let fields = env.composite_fields(ty.oid)?;
+            Some(fields.iter().filter(|f| !f.dropped).map(|f| f.type_id).collect())
+        };
+        anon_record::field_types(env, ty).or_else(declared).filter(|t| t.len() == n)
+    };
     let (Some(left), Some(right)) = (shape(0, x.len()), shape(1, y.len())) else { return Ok(None) };
     for (column, ((l, r), (a, b))) in left.iter().zip(right.iter()).zip(x.iter().zip(y)).enumerate() {
         if l.oid != r.oid {

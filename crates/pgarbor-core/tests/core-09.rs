@@ -386,3 +386,85 @@ fn row_mode_on_relation_tag_is_internal_error() {
     let e = acq(&m, &s1, tx(1, 0), &rel(16384), LockMode::ForUpdate, &patient()).unwrap_err();
     assert_eq!(e.sqlstate.code(), "XX000");
 }
+
+fn quick() -> WaitLimits {
+    WaitLimits { deadlock_timeout_ms: 20, ..patient() }
+}
+
+/// PostgreSQL's isolation test `deadlock-simple`: two holders that both ask for more on one table. The second
+/// request fails at once, long before `deadlock_timeout`.
+#[test]
+fn two_lock_upgrades_on_one_table_deadlock_at_once() {
+    let m = Arc::new(LockManager::new());
+    let (s1, s2) = (sess(1), sess(2));
+    let t = rel(16384);
+    acq(&m, &s1, tx(1, 0), &t, LockMode::AccessShare, &patient()).unwrap();
+    acq(&m, &s2, tx(2, 0), &t, LockMode::AccessShare, &patient()).unwrap();
+    let first = spawn_acquire(&m, &s1, tx(1, 0), t.clone(), LockMode::AccessExclusive, patient());
+    wait_until_waiting(&m, SessionId(1));
+    let nowait = m.acquire(&s2, tx(2, 0), &t, LockMode::AccessExclusive, WaitPolicy::NoWait, &patient()).unwrap();
+    assert!(matches!(nowait, AcquireResult::NotAvailable));
+    let err = acq(&m, &s2, tx(2, 0), &t, LockMode::AccessExclusive, &patient()).unwrap_err();
+    assert_eq!(err.sqlstate.code(), "40P01");
+    assert_eq!(
+        err.detail.as_deref(),
+        Some(
+            "Process 2 waits for AccessExclusiveLock on relation 16384 of database 5; blocked by process 1.\n\
+             Process 1 waits for AccessExclusiveLock on relation 16384 of database 5; blocked by process 2."
+        )
+    );
+    m.release_txn(SessionId(2), TxnId(2)).unwrap();
+    assert!(first.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+}
+
+/// PostgreSQL's isolation test `deadlock-soft`: d2 waits behind e1, e1 for d1, d1 behind e2 and e2 for d2. The
+/// check of d2 lets d1 go before e2, and nobody fails.
+#[test]
+fn a_soft_deadlock_is_resolved_by_reordering_a_queue() {
+    let m = Arc::new(LockManager::new());
+    let (d1, d2, e1, e2) = (sess(1), sess(2), sess(3), sess(4));
+    let (a1, a2) = (rel(16384), rel(16385));
+    acq(&m, &d1, tx(1, 0), &a1, LockMode::AccessShare, &patient()).unwrap();
+    acq(&m, &d2, tx(2, 0), &a2, LockMode::AccessShare, &patient()).unwrap();
+    let e1l = spawn_acquire(&m, &e1, tx(3, 0), a1.clone(), LockMode::AccessExclusive, patient());
+    wait_until_waiting(&m, SessionId(3));
+    let e2l = spawn_acquire(&m, &e2, tx(4, 0), a2.clone(), LockMode::AccessExclusive, patient());
+    wait_until_waiting(&m, SessionId(4));
+    let d1a2 = spawn_acquire(&m, &d1, tx(1, 0), a2.clone(), LockMode::AccessShare, patient());
+    wait_until_waiting(&m, SessionId(1));
+    let d2a1 = spawn_acquire(&m, &d2, tx(2, 0), a1.clone(), LockMode::AccessShare, quick());
+    assert!(d1a2.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    assert!(d2a1.recv_timeout(Duration::from_millis(100)).is_err());
+    m.release_txn(SessionId(1), TxnId(1)).unwrap();
+    assert!(e1l.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    assert!(d2a1.recv_timeout(Duration::from_millis(100)).is_err());
+    m.release_txn(SessionId(3), TxnId(3)).unwrap();
+    assert!(d2a1.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    m.release_txn(SessionId(2), TxnId(2)).unwrap();
+    assert!(e2l.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+}
+
+/// PostgreSQL's isolation test `deadlock-soft-2`: s1 has to go before two waiters.
+#[test]
+fn a_soft_deadlock_can_need_more_than_one_reversal() {
+    let m = Arc::new(LockManager::new());
+    let (s1, s2, s3, s4) = (sess(1), sess(2), sess(3), sess(4));
+    let (a1, a2) = (rel(16384), rel(16385));
+    acq(&m, &s1, tx(1, 0), &a1, LockMode::ShareUpdateExclusive, &patient()).unwrap();
+    acq(&m, &s2, tx(2, 0), &a2, LockMode::AccessShare, &patient()).unwrap();
+    let s2b = spawn_acquire(&m, &s2, tx(2, 0), a1.clone(), LockMode::ShareUpdateExclusive, patient());
+    wait_until_waiting(&m, SessionId(2));
+    let s3a = spawn_acquire(&m, &s3, tx(3, 0), a2.clone(), LockMode::AccessExclusive, patient());
+    wait_until_waiting(&m, SessionId(3));
+    let s4a = spawn_acquire(&m, &s4, tx(4, 0), a2.clone(), LockMode::AccessExclusive, patient());
+    wait_until_waiting(&m, SessionId(4));
+    let s1b = spawn_acquire(&m, &s1, tx(1, 0), a2.clone(), LockMode::ShareUpdateExclusive, quick());
+    assert!(s1b.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    assert!(s2b.recv_timeout(Duration::from_millis(100)).is_err());
+    m.release_txn(SessionId(1), TxnId(1)).unwrap();
+    assert!(s2b.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    m.release_txn(SessionId(2), TxnId(2)).unwrap();
+    assert!(s3a.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+    m.release_txn(SessionId(3), TxnId(3)).unwrap();
+    assert!(s4a.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+}

@@ -628,6 +628,19 @@ fn a_data_only_dump_ignores_an_unused_tablespace() {
     assert!(std::fs::read_to_string(&dump).unwrap().contains("7"));
 }
 
+/// A column privilege is a schema object, so a data-only dump writes the rows and is not blocked by it.
+#[test]
+fn a_data_only_dump_ignores_a_column_grant() {
+    let c = Cli::new();
+    c.init();
+    json_ok(c.sql("main", "CREATE TABLE g(x int, y int); INSERT INTO g VALUES (1, 2); GRANT SELECT(x) ON g TO PUBLIC"));
+    let dump = c.dir.path().join("data.sql");
+    ok(c.run(&["dump", path(&c.db), "--data-only", "--output", path(&dump)]));
+    let text = std::fs::read_to_string(&dump).unwrap();
+    assert!(text.contains("INSERT INTO") && text.contains("(1, 2)"), "{text}");
+    assert!(!text.contains("GRANT") && !text.contains("CREATE "), "{text}");
+}
+
 /// A data-only dump writes no schema object, so a user-defined operator or collation does not block it.
 /// The full dump still refuses them (see `dump_safely_refuses_inheritance_policies_and_extensibility_without_publishing`).
 #[test]

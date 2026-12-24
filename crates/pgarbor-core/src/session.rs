@@ -203,6 +203,8 @@ pub struct Running {
 #[derive(Clone, Copy, Debug)]
 pub struct HeldSnapshot {
     pub commit_seq: CommitSeq,
+    /// Transactions with a lower id were over when it was taken ([`crate::txn::XidSnapshot::xmin`]).
+    pub xmin: u64,
     /// Kept to the end of the transaction, not only by statements (REPEATABLE READ and SERIALIZABLE).
     pub whole_transaction: bool,
 }
@@ -253,13 +255,25 @@ impl SessionShared {
 
     /// The transaction this session is in, if it reads under a snapshot taken at `limit` or before.
     pub fn transaction_reading_as_of(&self, limit: CommitSeq) -> Option<TxnId> {
+        self.snapshot_in_use().filter(|(_, s)| s.commit_seq <= limit).map(|(txn, _)| txn)
+    }
+
+    /// The transaction this session is in and the oldest snapshot it still reads under.
+    fn snapshot_in_use(&self) -> Option<(TxnId, HeldSnapshot)> {
         let (txn, snapshot, cursors) = {
             let running = self.running();
             let r = running.as_ref()?;
             (r.txn, r.snapshot?, r.cursors.load(Ordering::SeqCst))
         };
         let in_use = snapshot.whole_transaction || cursors > 0 || self.activity().state == BackendState::Active;
-        (in_use && snapshot.commit_seq <= limit).then_some(txn)
+        in_use.then_some((txn, snapshot))
+    }
+
+    /// What transactions with this id or a higher one deleted, this session may still see or, when it is one of
+    /// them, take back. `None` when it holds nothing back.
+    pub(crate) fn oldest_needed_xid(&self) -> Option<u64> {
+        let own = self.activity().backend_xid.map(|x| x.0);
+        own.into_iter().chain(self.snapshot_in_use().map(|(_, s)| s.xmin)).min()
     }
     pub fn branch_name(&self) -> String {
         self.branch_name.lock().unwrap_or_else(|e| e.into_inner()).clone()

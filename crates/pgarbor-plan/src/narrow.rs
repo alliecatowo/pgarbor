@@ -512,7 +512,12 @@ impl Cutter<'_, '_> {
         let (est, level) = (node.est, node.vars_level());
         let placeholder = PlanNode::new(NodeKind::BitmapOr(Vec::new()), Vec::new());
         let input = std::mem::replace(node, placeholder);
-        *node = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(input, exprs.clone()))), out);
+        // A volatile target is read by its place: another one that is written the same way has another value.
+        let read = exprs.iter().zip(&slots).map(|(e, &slot)| match is_volatile(e) {
+            true => BoundExpr { kind: ExprKind::InputRef(slot as u32), ty: e.ty, collation: e.collation },
+            false => e.clone(),
+        });
+        *node = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(input, read.collect()))), out);
         node.vars = exprs;
         node.est = est;
         node.est.width = bytes(&mut slots.iter().map(|&s| cut.widths[s]));

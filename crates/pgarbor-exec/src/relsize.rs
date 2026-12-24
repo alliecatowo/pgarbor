@@ -231,7 +231,7 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     let td = tabledesc::build_table_desc(ex.se(), oid)?;
     let columns = stored_columns(&td);
     let has_toast = has_toast_table(ex.se(), &td)?;
-    let mut survey = Survey::open(ex.cx, &td)?;
+    let mut survey = Survey::open(ex.cx, &td, 0)?;
     let measured: Vec<usize> = (0..td.indexes.len())
         .filter(|&i| match indexes {
             Indexes::None => false,
@@ -244,11 +244,11 @@ fn table_pages(ex: &mut Executor, oid: Oid, indexes: Indexes) -> Result<Pages> {
     let stored = measured.iter().map(|&i| stored_entries(ex, &td.indexes[i])).collect::<Result<Vec<_>>>()?;
     let mut cursor = HeapCursor::by_rowid(oid);
     let mut ticks = 0u32;
-    while let Some((rowid, row)) = cursor.next(ex, &td, None)? {
+    while let Some((rowid, version, row)) = cursor.next_version(ex, &td, None)? {
         ex.tick(&mut ticks)?;
         let written = crate::toast::columns_as_written(&columns, &cursor.long_values);
         let (size, external) = stored_row(&ex.se().env, &written, &row)?;
-        survey.row(ex.cx, rowid, size, &external)?;
+        survey.row(ex.cx, rowid, version.xmin, size, &external)?;
         for ((&i, total), stored) in measured.iter().zip(&mut keys).zip(&stored) {
             let idx = &td.indexes[i];
             let entries = stored.as_ref().and_then(|s| s.get(&rowid));

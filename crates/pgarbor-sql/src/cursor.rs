@@ -1,5 +1,6 @@
 //! Simple Query grammar for session-owned cursors (amendment 0031).
 use super::*;
+use std::collections::VecDeque;
 
 #[derive(Debug)]
 pub enum SimpleStatement {
@@ -80,10 +81,58 @@ pub fn parse_simple_client(sql: &str, lexing: Lexing, warnings: &mut Vec<PgError
     }).collect()
 }
 
+/// `EXPLAIN [options] DECLARE name ... CURSOR ... FOR query`: `EXPLAIN [options] query`, marked as the query of
+/// a cursor. `None` for any other statement.
+pub(super) fn stage_explained(
+    src: &SourceMap,
+    tokens: &[TokenWithSpan],
+    start: usize,
+    end: usize,
+) -> Result<Option<Staged>> {
+    let sig: VecDeque<usize> = (start..end).filter(|&i| !matches!(tokens[i].token, Token::Whitespace(_))).collect();
+    let mut p = Header { src, tokens, indices: sig, end };
+    if !p.eat("EXPLAIN") {
+        return Ok(None);
+    }
+    if matches!(p.peek(), Some(Token::LParen)) {
+        let mut depth = 0usize;
+        while let Some(i) = p.indices.pop_front() {
+            match tokens[i].token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                break;
+            }
+        }
+    } else {
+        let _ = p.eat("ANALYZE") || p.eat("ANALYSE");
+        p.eat("VERBOSE");
+    }
+    let Some(&declare) = p.indices.front() else { return Ok(None) };
+    if !p.eat("DECLARE") {
+        return Ok(None);
+    }
+    let StagedSimple::Declare { scroll, unsupported, query, .. } = p.declare()? else {
+        return Err(PgError::internal("DECLARE did not parse as DECLARE"));
+    };
+    let first = (declare..end)
+        .find(|&i| src.byte_offset(tokens[i].span.start) == Some(query.byte_start))
+        .ok_or_else(|| PgError::internal("the query of DECLARE has no position"))?;
+    if let Some(err) = unsupported {
+        return Err(err);
+    }
+    let without: Vec<TokenWithSpan> = tokens[start..declare].iter().chain(&tokens[first..]).cloned().collect();
+    let mut staged = stage_tokens(src, &without, 0, without.len() - (tokens.len() - end))?;
+    staged.explained_cursor = Some(crate::ir::stmt::CursorPlan { scroll: scroll == Some(true) });
+    Ok(Some(staged))
+}
+
 struct Header<'a> {
     src: &'a SourceMap,
     tokens: &'a [TokenWithSpan],
-    indices: std::collections::VecDeque<usize>,
+    indices: VecDeque<usize>,
     end: usize,
 }
 

@@ -501,7 +501,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
     let schemas=text_rows(s,"SELECT nspname FROM pg_namespace WHERE nspname NOT IN ('pg_catalog','information_schema','public') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp%' ORDER BY nspname")?;
     let mut text=String::from("-- PGArbor plain SQL dump\nSET standard_conforming_strings = on;\n");
     if !args.data_only {for r in schemas {text.push_str(&format!("CREATE SCHEMA {};\n",quote_ident(required(&r,0)?)?));}text.push_str(&types);}
-    let text_search=super::dump_extras::text_search(s,&mut blockers)?;
+    // A data-only dump writes none of these objects, so they must not block it either.
+    let text_search=if args.data_only {String::new()} else {super::dump_extras::text_search(s,&mut blockers)?};
     if !args.data_only {text.push_str(&text_search);}
     // A string body may name what a later statement creates, so it is not checked on reload.
     if !args.data_only && !routines.is_empty() {text.push_str("SET check_function_bodies = false;\n");}
@@ -629,7 +630,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
             }
             ddl_columns.push(ColumnDdl {def,attnum,needs,needs_complete,row_type,reads,identity:identity_ddl.filter(|_|!args.data_only)});
         }
-        delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);
+        // Column statistics, storage and privileges are written only by a full dump.
+        if !args.data_only {delayed_defaults.extend(super::dump_extras::column_settings(s,oid,&qualified,&mut blockers)?);}
         let zero_columns=ddl_columns.is_empty();
         if !args.data_only {
             table_ddl.push(TableDdl {oid:oid.to_string(),qualified:qualified.clone(),columns:ddl_columns});
@@ -668,7 +670,7 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs) -> CliResult<(String,us
         }
         tables.push(super::dump_data::TableRef {schema,name,columns:names,identity_always});
     }
-    let statistics=super::dump_extras::extended_statistics(s,&mut blockers)?;
+    let statistics=if args.data_only {Vec::new()} else {super::dump_extras::extended_statistics(s,&mut blockers)?};
     if args.data_only {routines.clear();}
     let views=super::dump_objects::views(s,&relations,&mut blockers)?;
     blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));

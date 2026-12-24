@@ -69,8 +69,8 @@ pub fn eval_subplan(ex: &mut Executor, sp: &SubPlanRef, row: &[Datum]) -> Result
         SubLinkKind::Scalar => eval_scalar(ex, idx, args, cacheable),
         SubLinkKind::Row => eval_row(ex, idx, args, cacheable),
         SubLinkKind::Array => eval_array(ex, idx, args, cacheable),
-        SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, false),
-        SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, true),
+        SubLinkKind::Any => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, false),
+        SubLinkKind::All => eval_quantified(ex, sp, idx, row, args, cacheable, is_initplan, true),
     }
 }
 
@@ -435,6 +435,7 @@ fn eval_quantified(
     row: &[Datum],
     args: Vec<Datum>,
     cacheable: bool,
+    once: bool,
     is_all: bool,
 ) -> Result<Datum> {
     let test_expr = sp
@@ -449,7 +450,8 @@ fn eval_quantified(
         return Err(PgError::internal("ANY/ALL sub-plan has fewer output columns than comparison operators"));
     }
 
-    if sp.use_hash && cacheable && !is_all {
+    // The hash table of an uncorrelated sub-plan is built once, volatile or not (`ExecHashSubPlan`).
+    if sp.use_hash && once && !is_all {
         let cols: Vec<KeyColumn> =
             tys.iter().zip(&sp.ops).map(|(ty, op)| KeyColumn::asc(*ty).collated(op.collation)).collect();
         return eval_hashed_any(ex, idx, args, &test, &cols);

@@ -18,12 +18,13 @@
 //! 3. **Sequences and OIDs are non-transactional** (core `alloc`/`sequence::store`).
 //! 4. Every write method fails with 25P02 in a failed transaction and 25006 in a read-only one.
 use pgarbor_core::later::StorageChange;
+use pgarbor_core::ssi::{IndexItem, IndexItems};
 use pgarbor_core::txn::DatabaseSource;
 use std::ops::Range;
 
 use pgarbor_catalog::model::stats::RowsWritten;
-use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader};
-use pgarbor_core::txn::TxnSnapshot;
+use pgarbor_common::{KvIter, KvRead, KvWrite, Oid, PgError, RelId, Result, RowHeader, TxnId};
+use pgarbor_core::txn::{OuterSnapshot, TxnSnapshot};
 use pgarbor_core::locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockMode, UnlockResult};
 use pgarbor_core::FrozenView;
 use pgarbor_core::sequence::store as seqstore;
@@ -217,6 +218,10 @@ pub trait ExecTxn: KvWrite {
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         Ok(None)
     }
+    /// `view`, opened under the current snapshot, made to stay on it as [`ExecTxn::open_pinned_view`] does.
+    fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
+        Ok(view.clone())
+    }
     /// The value of `key` counts as read although nobody fetched it (an index-only scan and its row):
     /// writers of the key conflict with a serializable transaction.
     fn note_read(&self, _key: &[u8]) -> Result<()> {
@@ -289,7 +294,8 @@ pub trait ExecTxn: KvWrite {
     /// with own writes (see [`LatestRead`]). Waits for conflicting holders under `WaitPolicy::Block`
     /// subject to lock_timeout / deadlock detection / cancel. The caller decides what a value committed
     /// after the snapshot of a REPEATABLE READ transaction means: a unique key is looked up as of now, as
-    /// in PG, and is then written with [`ExecTxn::put_fresh`]. For rows see [`ExecTxn::lock_and_read_latest`].
+    /// in PG, and is then written with [`ExecTxn::put_fresh`]. Locking is no read of a SERIALIZABLE
+    /// transaction (PG `_bt_check_unique`, `heap_lock_tuple`). For rows see [`ExecTxn::lock_and_read_latest`].
     fn lock_current(&mut self, key: &[u8], mode: LockMode, policy: WaitPolicy) -> Result<LatestRead>;
     /// [`ExecTxn::lock_current`] that fails with 40001 under REPEATABLE READ / SERIALIZABLE when the value
     /// was changed after the transaction's snapshot.
@@ -310,6 +316,42 @@ pub trait ExecTxn: KvWrite {
     /// transaction that only locked it does not count.
     fn ended_by_other(&self, _relid: RelId, _v: &RowHeader) -> bool {
         false
+    }
+    /// See `Txn::removable_before`.
+    fn removable_before(&self, _temporary: bool) -> u64 {
+        u64::MAX
+    }
+    /// See `Txn::dead_entries_marked_before`.
+    fn dead_entries_marked_before(&self, _index: Oid) -> u64 {
+        0
+    }
+    /// See `Txn::mark_dead_entries`.
+    fn mark_dead_entries(&self, _index: Oid, _xid: u64) -> bool {
+        false
+    }
+    /// See `Txn::set_untracked_reads`.
+    fn set_untracked_reads(&mut self, _on: bool) -> bool {
+        false
+    }
+    /// See `SsiTracker::on_search`.
+    fn note_search(&self, _index: Oid, _search: IndexItem) -> Result<IndexItems> {
+        Ok(Vec::new())
+    }
+    /// See `SsiTracker::on_index_key`.
+    fn note_index_key(&self, _index: Oid, _key: IndexItem) -> Result<IndexItems> {
+        Ok(Vec::new())
+    }
+    /// This transaction does not see what `writer` wrote.
+    fn conflict_with_writer(&self, _writer: TxnId) -> Result<()> {
+        Ok(())
+    }
+    /// Transaction `reader` does not see what this one wrote.
+    fn conflict_with_reader(&self, _reader: TxnId) -> Result<()> {
+        Ok(())
+    }
+    /// See `TxnKv::get_untracked`.
+    fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.get(key)
     }
     /// The value of `key` in the transaction's snapshot, without its own writes. None without a snapshot.
     fn snapshot_get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -406,8 +448,14 @@ pub trait ExecTxn: KvWrite {
     fn refresh_snapshot(&mut self) -> Result<()> {
         Ok(())
     }
-    /// A number that stays the same as long as the transaction writes nothing (core `Overlay::changes`).
-    fn changes(&self) -> u64 {
+    /// See `Txn::push_statement_snapshot`.
+    fn push_statement_snapshot(&mut self) -> Result<Option<OuterSnapshot>> {
+        Ok(None)
+    }
+    /// See `Txn::pop_statement_snapshot`.
+    fn pop_statement_snapshot(&mut self, _outer: OuterSnapshot) {}
+    /// See `Txn::writes_so_far`.
+    fn writes_so_far(&self) -> u64 {
         0
     }
     /// See `Txn::hide_snapshot`.
@@ -722,6 +770,9 @@ impl ExecTxn for TxnKv<'_> {
     fn open_pinned_view(&mut self) -> Result<Option<ReadView>> {
         TxnKv::open_pinned_view(self).map(Some)
     }
+    fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
+        TxnKv::pin_view(self, view)
+    }
     fn note_read(&self, key: &[u8]) -> Result<()> {
         TxnKv::note_read(self, key)
     }
@@ -809,7 +860,7 @@ impl ExecTxn for TxnKv<'_> {
         let latest = match outcome {
             LockOutcome::NotAvailable => return Ok(LatestRead::NotAvailable),
             LockOutcome::Unchanged => {
-                let value = KvRead::get(self, key)?;
+                let value = TxnKv::get_untracked(self, key)?;
                 return Ok(LatestRead::Locked { value, changed: false });
             }
             LockOutcome::Changed(latest) => latest,
@@ -826,6 +877,42 @@ impl ExecTxn for TxnKv<'_> {
 
     fn note_write(&self, key: &[u8]) -> Result<()> {
         TxnKv::note_write_attempt(self, key)
+    }
+
+    fn removable_before(&self, temporary: bool) -> u64 {
+        self.txn().removable_before(temporary)
+    }
+
+    fn dead_entries_marked_before(&self, index: Oid) -> u64 {
+        self.txn().dead_entries_marked_before(index)
+    }
+
+    fn mark_dead_entries(&self, index: Oid, xid: u64) -> bool {
+        self.txn().mark_dead_entries(index, xid)
+    }
+
+    fn set_untracked_reads(&mut self, on: bool) -> bool {
+        self.txn_mut().set_untracked_reads(on)
+    }
+
+    fn note_search(&self, index: Oid, search: IndexItem) -> Result<IndexItems> {
+        self.txn().engine().ssi().on_search(self.txn(), index, search)
+    }
+
+    fn note_index_key(&self, index: Oid, key: IndexItem) -> Result<IndexItems> {
+        self.txn().engine().ssi().on_index_key(self.txn(), index, key)
+    }
+
+    fn conflict_with_writer(&self, writer: TxnId) -> Result<()> {
+        self.txn().engine().ssi().conflict_with_writer(self.txn(), writer)
+    }
+
+    fn conflict_with_reader(&self, reader: TxnId) -> Result<()> {
+        self.txn().engine().ssi().conflict_with_reader(self.txn(), reader)
+    }
+
+    fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        TxnKv::get_untracked(self, key)
     }
 
     fn snapshot_get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -938,8 +1025,16 @@ impl ExecTxn for TxnKv<'_> {
         self.txn_mut().begin_statement()
     }
 
-    fn changes(&self) -> u64 {
-        self.txn().overlay().changes()
+    fn push_statement_snapshot(&mut self) -> Result<Option<OuterSnapshot>> {
+        self.txn_mut().push_statement_snapshot()
+    }
+
+    fn pop_statement_snapshot(&mut self, outer: OuterSnapshot) {
+        self.txn_mut().pop_statement_snapshot(outer);
+    }
+
+    fn writes_so_far(&self) -> u64 {
+        self.txn().writes_so_far()
     }
 
     fn hide_snapshot(&mut self) {

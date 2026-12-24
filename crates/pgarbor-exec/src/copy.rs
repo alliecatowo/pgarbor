@@ -335,12 +335,14 @@ impl FileChannel {
     }
 
     fn create(path: &str, database: Option<&std::path::Path>) -> Result<FileChannel> {
+        use crate::large_object::Created;
         match crate::large_object::create_unless_database(std::path::Path::new(path), database) {
-            Ok(Some(file)) => Ok(FileChannel { file }),
-            Ok(None) => Err(PgError::new(
+            Ok(Created::File(file)) => Ok(FileChannel { file }),
+            Ok(Created::IsDatabase) => Err(PgError::new(
                 SqlState::OBJECT_IN_USE,
                 format!("could not open file \"{path}\" for writing: it is the open database"),
             )),
+            Ok(Created::Unidentified) => Err(crate::large_object::unidentified_file()),
             Err(e) => Err(open_error(&format!("could not open file \"{path}\" for writing"), &e)),
         }
     }

@@ -147,7 +147,7 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
     };
     let with_forms = if reads_stored_forms(sel)? { bind_stored_forms(st, sel)? } else { None };
     let sel = with_forms.as_ref().unwrap_or(sel);
-    let (without, pulled) = match semijoin::pull_up(sel)?.filter(|_| q.locking.is_empty()) {
+    let (without, pulled) = match semijoin::pull_up(st.ctx.env, sel)?.filter(|_| q.locking.is_empty()) {
         Some((sel, pulled)) => (Some(sel), pulled),
         None => (None, Vec::new()),
     };
@@ -590,6 +590,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             {
                 lock.barrier = crate::row_marks::is_barrier(st, entry.access.view);
             }
+            if let Some(outputs) = result_outputs(query) {
+                st.result_outputs.insert((st.current_level(), rt_index), outputs);
+            }
             ScanSource::Subquery(plan)
         }
         RangeKind::Function { funcs, with_ordinality } => {
@@ -643,6 +646,25 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
         },
         policies,
     })
+}
+
+/// What `PlannerState::result_outputs` keeps of `query`: `None` unless it reads no table and only computes a row.
+fn result_outputs(query: &BoundQuery) -> Option<Vec<Option<BoundExpr>>> {
+    let QueryBody::Select(sel) = &query.body else { return None };
+    let computes_a_row = sel.range_table.is_empty()
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.distinct == DistinctSpec::None
+        && sel.group_by.exprs.is_empty()
+        && !(sel.has_aggs || sel.has_windows || sel.has_target_srfs || sel.has_sublinks)
+        && query.order_by.is_empty();
+    if !computes_a_row {
+        return None;
+    }
+    let reads_a_column =
+        |e: &BoundExpr| e.any(&mut |p| matches!(p.kind, ExprKind::Column(_) | ExprKind::OuterRef(_)));
+    let visible = sel.target_list.iter().filter(|t| !t.junk);
+    Some(visible.map(|t| Some(t.expr.clone()).filter(|e| !reads_a_column(e))).collect())
 }
 
 /// The sub-query with NULL in place of the outputs the query around it does not read, so nothing computes them (PG

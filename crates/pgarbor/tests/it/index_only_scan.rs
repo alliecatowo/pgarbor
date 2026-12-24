@@ -131,6 +131,60 @@ fn heap_fetches_follow_the_visibility_map() {
     assert_eq!(fetches(&mut s, "SELECT a FROM f WHERE a BETWEEN 600 AND 620"), "Heap Fetches: 0");
 }
 
+/// `Heap Fetches` of index-only scans while another session holds a snapshot, as in PostgreSQL (isolation test
+/// `horizons` and more).
+#[test]
+fn dead_rows_stay_while_a_snapshot_sees_them() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    let mut other = session(&db, "main");
+    let fetches = |s: &mut Session, query: &str| -> i64 {
+        let shown = explain(s, "ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF", query);
+        let line = shown.iter().find_map(|l| l.trim().strip_prefix("Heap Fetches: ")).unwrap_or_else(|| panic!("{shown:#?}"));
+        line.parse().unwrap()
+    };
+    let pages = |s: &mut Session, table: &str| {
+        rows(s, &format!("SELECT relpages, relallvisible FROM pg_class WHERE relname = '{table}'"))
+    };
+    execute(&mut s, "SET enable_seqscan = off; SET enable_bitmapscan = off");
+
+    execute(&mut s, "CREATE TABLE v (a int PRIMARY KEY, b text) WITH (autovacuum_enabled = off)");
+    execute(&mut s, "INSERT INTO v SELECT g, repeat('x', 200) FROM generate_series(1, 1000) g");
+    execute(&mut other, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+    execute(&mut s, "INSERT INTO v SELECT g, repeat('x', 200) FROM generate_series(1001, 1500) g");
+    execute(&mut s, "VACUUM v");
+    assert_eq!(pages(&mut s, "v"), [[Datum::Int4(45), Datum::Int4(29)]]);
+    assert_eq!(fetches(&mut s, "SELECT a FROM v"), 514);
+    assert_eq!(fetches(&mut s, "SELECT a FROM v WHERE a <= 500"), 0);
+    assert_eq!(fetches(&mut s, "SELECT a FROM v WHERE a > 1200"), 300);
+    execute(&mut s, "DELETE FROM v WHERE a <= 100");
+    assert_eq!([fetches(&mut s, "SELECT a FROM v"), fetches(&mut s, "SELECT a FROM v")], [616, 616]);
+    execute(&mut s, "VACUUM v");
+    assert_eq!(pages(&mut s, "v"), [[Datum::Int4(45), Datum::Int4(26)]]);
+    assert_eq!([fetches(&mut s, "SELECT a FROM v"), fetches(&mut s, "SELECT a FROM v")], [616, 616]);
+    assert_eq!(fetches(&mut s, "SELECT a FROM v WHERE a BETWEEN 300 AND 500"), 0);
+    execute(&mut other, "COMMIT");
+    execute(&mut s, "VACUUM v");
+    assert_eq!(pages(&mut s, "v"), [[Datum::Int4(45), Datum::Int4(45)]]);
+    assert_eq!(fetches(&mut s, "SELECT a FROM v"), 0);
+
+    // Nobody else sees the rows of a temporary table, and a transaction may roll its own deletion back.
+    for (persistence, table, after) in [("", "p", [2, 2]), ("TEMPORARY", "t", [2, 0])] {
+        execute(&mut s, &format!("CREATE {persistence} TABLE {table} (a int UNIQUE); INSERT INTO {table} VALUES (1), (2)"));
+        execute(&mut other, "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1");
+        let query = format!("SELECT a FROM {table} ORDER BY a");
+        assert_eq!([fetches(&mut s, &query), fetches(&mut s, &query)], [2, 2]);
+        execute(&mut s, &format!("BEGIN; DELETE FROM {table}"));
+        assert_eq!([fetches(&mut s, &query), fetches(&mut s, &query)], [2, 2]);
+        execute(&mut s, "COMMIT");
+        assert_eq!([fetches(&mut s, &query), fetches(&mut s, &query)], after, "{table}");
+        execute(&mut s, &format!("INSERT INTO {table} VALUES (3), (4); DELETE FROM {table}"));
+        execute(&mut s, &format!("VACUUM {table}"));
+        assert_eq!(fetches(&mut s, &query), if table == "p" { 4 } else { 0 }, "{table}");
+        execute(&mut other, "COMMIT");
+    }
+}
+
 #[test]
 fn values_come_back_as_they_were_stored() {
     let db = Database::in_memory().unwrap();

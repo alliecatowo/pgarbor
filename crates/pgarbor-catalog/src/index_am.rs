@@ -764,6 +764,16 @@ pub fn parse_reloption_int(s: &str) -> Option<i32> {
     (f >= f64::from(i32::MIN) && f <= f64::from(i32::MAX)).then_some(f as i32)
 }
 
+/// Boolean storage parameter `name` of an index, `default` when it is not set.
+pub fn bool_option(opts: &[String], name: &str, default: bool) -> bool {
+    opts.iter()
+        .find_map(|o| match split_option(o) {
+            (n, v) if n == name => parse_bool_option(v.unwrap_or("true")),
+            _ => None,
+        })
+        .unwrap_or(default)
+}
+
 /// Integer storage parameter `name` of an index, `default` when it is not set.
 pub fn int_option(opts: &[String], name: &str, default: i64) -> i64 {
     opts.iter()

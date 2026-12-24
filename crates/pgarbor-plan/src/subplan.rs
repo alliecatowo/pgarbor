@@ -235,15 +235,17 @@ fn hash_ok(st: &PlannerState, test: Option<&BoundExpr>, ops: &[OpRef], root: &Pl
         return Ok(false);
     }
     for (left, col) in lefts.iter().zip(root.out.iter()) {
-        // A hashed set compares key bytes; records are compared by their `=` operator, row by row.
-        if left.ty.oid != col.ty.oid || left.ty.oid == oids::RECORD {
-            return Ok(false);
-        }
-        if !is_orderable(st.ctx.env, left.ty)? || !is_hashable(st.ctx.env, left.ty)? {
+        if !hashes(st.ctx.env, left.ty, col.ty)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether a hash table of values of type `column` answers for a test value of type `test`.
+pub(crate) fn hashes(env: &pgarbor_catalog::CatalogEnv, test: TypeId, column: TypeId) -> Result<bool> {
+    // A hashed set compares key bytes; records are compared by their `=` operator, row by row.
+    Ok(test.oid == column.oid && test.oid != oids::RECORD && is_orderable(env, test)? && is_hashable(env, test)?)
 }
 
 // ---------------------------------------------------------------------------------------------

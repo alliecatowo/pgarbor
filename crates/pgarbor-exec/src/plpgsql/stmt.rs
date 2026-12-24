@@ -102,13 +102,13 @@ impl Interp {
         let pid = cx.se.services.backend_pid();
         crate::large_object::begin_block(pid);
         cx.se.services.subtransaction_started();
-        crate::cursors::begin_level(pid, None);
+        crate::cursors::begin_level(cx.se.services.session_key(), None);
         cx.stmt.subxact_depth += 1;
         let body = self.exec_stmts(cx, &block.body);
         cx.stmt.subxact_depth -= 1;
         crate::large_object::end_block(pid, body.is_err());
         cx.se.services.subtransaction_ended(body.is_err());
-        crate::cursors::end_block(pid, body.is_err());
+        crate::cursors::end_block(cx.se.services.session_key(), body.is_err());
         match body {
             Ok(flow) => {
                 cx.txn.subxact_release(token)?;
@@ -329,17 +329,7 @@ impl Interp {
                 self.exec_fori(cx, label, var, *reverse, lower, upper, step.as_ref(), body)
             }
             PlStmtKind::ForQuery { label, targets, query, body } => {
-                // The loop's portal cannot be carried across a commit unless it is a SELECT that
-                // changes nothing (PG `PORTAL_ONE_SELECT`).
-                let writes = Cell::new(false);
-                let (text, args) = self.query_text(cx, query)?;
-                let portal = self.open_loop_portal(cx, text.clone())?;
-                let flow = self.run_query(cx, query, &text, &args, &|stmt| writes.set(modifies(stmt)), false).and_then(|rows| {
-                    self.flush_notices(cx);
-                    self.loop_over_portal(cx, label, targets, rows, writes.get(), body)
-                });
-                super::cursor::close_portal(cx, &portal);
-                flow
+                self.exec_for_query(cx, label, targets, query, body)
             }
             PlStmtKind::ForCursor { label, target, cursor, args, body } => {
                 self.exec_for_cursor(cx, label, target, cursor, args.as_ref(), body)
@@ -540,22 +530,6 @@ impl Interp {
         Ok(r)
     }
 
-    /// [`Self::loop_over_rows`] over a loop's portal. One that `writes` refuses COMMIT and ROLLBACK.
-    pub(super) fn loop_over_portal(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, writes: bool, body: &[PlStmt]) -> Result<Flow> {
-        cx.stmt.writable_loops += u32::from(writes);
-        let flow = self.loop_over_rows(cx, label, targets, rows, body);
-        cx.stmt.writable_loops -= u32::from(writes);
-        flow
-    }
-
-    /// Run a loop body over materialized rows (FOR over query).
-    pub fn loop_over_rows(&mut self, cx: &mut ExecContext, label: &Option<String>, targets: &[PlTarget], rows: SpiResult, body: &[PlStmt]) -> Result<Flow> {
-        let types: Vec<TypeId> = rows.columns.iter().map(|c| c.type_id).collect();
-        let names: Vec<String> = rows.columns.iter().map(|c| c.name.clone()).collect();
-        let mut rows = rows.rows.into_iter();
-        self.loop_over(cx, label, targets, &types, &names, &mut |_| Ok(rows.next()), body)
-    }
-
     /// Run `body` for each row `next` gives, assigned to `targets`.
     #[allow(clippy::too_many_arguments)]
     pub fn loop_over(
@@ -572,7 +546,9 @@ impl Interp {
         self.push_scope(label.clone());
         let mut out = Ok(Flow::Normal);
         loop {
-            let row = match next(cx) {
+            let next = next(cx);
+            self.flush_notices(cx);
+            let row = match next {
                 Ok(Some(row)) => row,
                 Ok(None) => break,
                 Err(e) => {
@@ -711,7 +687,7 @@ impl Interp {
 
     /// The text of the query, and the arguments of EXECUTE.
     #[allow(clippy::type_complexity)]
-    fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
+    pub(super) fn query_text(&mut self, cx: &mut ExecContext, q: &PlQuery) -> Result<(String, Vec<(Datum, TypeId)>)> {
         Ok(match q {
             PlQuery::Static(sql) => (sql.text.clone(), Vec::new()),
             PlQuery::Execute { query, using } => (self.eval_query_string(cx, query)?, self.eval_using(cx, using)?),
@@ -719,7 +695,7 @@ impl Interp {
     }
 
     /// Run a query with what [`Self::query_text`] gave, showing the bound statement to `observe` before it runs.
-    fn run_query(
+    pub(super) fn run_query(
         &mut self,
         cx: &mut ExecContext,
         q: &PlQuery,

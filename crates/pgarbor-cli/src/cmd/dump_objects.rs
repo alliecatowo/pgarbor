@@ -163,10 +163,11 @@ pub(super) struct Views {
 /// Whether a populated materialized view can be refreshed right after the dump creates it with no
 /// data: PostgreSQL's refresh runs the view's query, which fails at an unpopulated materialized view
 /// that the query reads, directly or through plain views (`has not been populated`). A view that
-/// cannot be refreshed stays unpopulated in the dump, as PostgreSQL's `pg_dump` makes it.
+/// cannot be refreshed stays unpopulated in the dump, as PostgreSQL's `pg_dump` makes it. `reads`
+/// holds the relations a query reads, not those it only names through a row type.
 fn refreshable(
     oid: &str,
-    items: &HashMap<&str, &Item>,
+    reads: &HashMap<String, Vec<String>>,
     kinds: &HashMap<String, String>,
     populated: &HashSet<String>,
     memo: &mut HashMap<String, bool>,
@@ -174,7 +175,7 @@ fn refreshable(
     if let Some(known) = memo.get(oid) {
         return *known;
     }
-    let ok = populated.contains(oid) && reads_refreshable(oid, items, kinds, populated, memo);
+    let ok = populated.contains(oid) && reads_refreshable(oid, reads, kinds, populated, memo);
     memo.insert(oid.to_owned(), ok);
     ok
 }
@@ -182,15 +183,14 @@ fn refreshable(
 /// Whether every materialized view that the query of `oid` reads can be refreshed.
 fn reads_refreshable(
     oid: &str,
-    items: &HashMap<&str, &Item>,
+    reads: &HashMap<String, Vec<String>>,
     kinds: &HashMap<String, String>,
     populated: &HashSet<String>,
     memo: &mut HashMap<String, bool>,
 ) -> bool {
-    let Some(item) = items.get(oid) else { return false };
-    item.needs.iter().all(|need| match kinds.get(need).map(String::as_str) {
-        Some("m") => refreshable(need, items, kinds, populated, memo),
-        Some("v") => reads_refreshable(need, items, kinds, populated, memo),
+    reads.get(oid).into_iter().flatten().all(|need| match kinds.get(need).map(String::as_str) {
+        Some("m") => refreshable(need, reads, kinds, populated, memo),
+        Some("v") => reads_refreshable(need, reads, kinds, populated, memo),
         _ => true,
     })
 }
@@ -209,13 +209,19 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
             ids.insert(required(&row, slot)?.to_owned(), view.to_owned());
         }
     }
+    // `needs` orders the definitions: a row type counts too. `reads` holds the relations a definition
+    // reads, which alone decide whether a materialized view can be refreshed.
     let mut needs: HashMap<String, Vec<String>> = HashMap::new();
-    for row in text_rows(s, "SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid IN (1259, 1247)")? {
-        let (class, object, referenced) = (required(&row, 0)?, required(&row, 1)?, required(&row, 2)?);
+    let mut reads: HashMap<String, Vec<String>> = HashMap::new();
+    for row in text_rows(s, "SELECT classid, objid, refobjid, refclassid FROM pg_depend WHERE refclassid IN (1259, 1247)")? {
+        let (class, object, referenced, referenced_class) = (required(&row, 0)?, required(&row, 1)?, required(&row, 2)?, required(&row, 3)?);
         let Some(view) = ids.get(referenced) else { continue };
         if matches!(class, "1259" | "2618") && is_view(object) {
             if view != object {
                 needs.entry(object.to_owned()).or_default().push(view.clone());
+                if referenced_class == "1259" {
+                    reads.entry(object.to_owned()).or_default().push(view.clone());
+                }
             } else {
                 // The view's definition reads the view itself. A plain CREATE VIEW cannot recreate it.
                 blockers.push(format!("view oid {object} (view): its definition reads the view itself"));
@@ -252,7 +258,6 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
     }
     s.simple_query("RESET search_path")?;
     let ids: HashMap<String, String> = items.iter().map(|i| (i.oid.clone(), i.oid.clone())).collect();
-    let by_oid: HashMap<&str, &Item> = items.iter().map(|i| (i.oid.as_str(), i)).collect();
     let mut memo = HashMap::new();
     let mut out = Views { definitions: String::new(), refreshes: String::new() };
     for index in ordered(&items, &ids, "view", blockers) {
@@ -262,7 +267,7 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], blockers: &mut 
         for i in text_rows(s, &format!("SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid={oid} ORDER BY indexrelid"))? {
             out.definitions.push_str(&format!("{};\n", required(&i, 0)?));
         }
-        if refreshable(oid, &by_oid, &kinds, &populated, &mut memo) {
+        if refreshable(oid, &reads, &kinds, &populated, &mut memo) {
             out.refreshes.push_str(&format!("REFRESH MATERIALIZED VIEW {};\n", item.name));
         }
     }

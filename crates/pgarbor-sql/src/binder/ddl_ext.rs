@@ -660,7 +660,7 @@ pub fn bind_ext(b: &mut Binder, stmt: &ExtStmt) -> Result<BoundStatement> {
                 kind: DropKind::Aggregate,
                 targets,
                 if_exists: *if_exists,
-                cascade: *cascade,
+                cascade: *cascade, concurrently: false
             })))
         }
         ExtStmt::CreateOpFamily { name, method } => {

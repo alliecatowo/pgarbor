@@ -101,7 +101,7 @@ pub struct Interp {
     pub atomic: bool,
     /// Bound statements of the function, looked up on first use.
     pub statements: std::cell::OnceCell<Rc<super::hook::KeptStatements>>,
-    /// The query that runs next is a cursor's: note its row positions for `WHERE CURRENT OF`.
+    /// The query that runs next is that of a cursor or a loop, and is only opened.
     pub opening_cursor: bool,
     pub retval: Option<(Datum, TypeId)>,
     /// The columns of the row variable `retval` was read from, when RETURN named one.

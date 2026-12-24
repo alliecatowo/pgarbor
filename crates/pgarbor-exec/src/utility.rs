@@ -308,8 +308,18 @@ pub(crate) fn restart_transaction(
             "cannot perform transaction commands inside a cursor loop that is not read-only",
         ));
     }
+    crate::cursors::hold_pinned(cx)?;
     if commit {
-        crate::after::fire_deferred(cx, true)?;
+        // A deferred trigger may declare a cursor, and the query of a cursor may postpone triggers.
+        loop {
+            crate::after::fire_deferred(cx, true)?;
+            if !crate::cursors::hold_declared(cx)? {
+                break;
+            }
+        }
+    }
+    crate::cursors::end_transaction(cx.se.services.session_key());
+    if commit {
         crate::temp::on_commit(cx)?;
     }
     cx.stmt.ended_transaction = true;
@@ -321,7 +331,6 @@ pub(crate) fn restart_transaction(
         let defaults = guc.transaction_boundary(committed)?;
         Ok(options(defaults))
     })?;
-    crate::cursors::hold_pinned(services.backend_pid(), cx.txn.txn_id());
     if commit {
         cx.se.env = cx.se.env.clone().with_committed(None);
     } else if let Some(env) = &cx.stmt.boundary_env {
@@ -335,6 +344,7 @@ pub(crate) fn restart_transaction(
     cx.stmt.deferred.end_transaction();
     cx.stmt.tables.borrow_mut().clear();
     cx.stmt.view = None;
+    crate::spi::follow_catalog(cx)?;
     Ok(())
 }
 
@@ -448,7 +458,7 @@ fn require_maintenance_rights(cx: &ExecContext, kind: MaintenanceKind, targets: 
 /// processed.
 fn cluster(cx: &mut ExecContext, targets: &[Oid], verbose: bool) -> Result<ExecResult> {
     if let Some(&table) = targets.first() {
-        crate::after::check_no_pending_events(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
+        crate::after::check_not_in_use(cx, cx.se.env.snapshot(), table, "CLUSTER")?;
     }
     // The leaf partitions of a partitioned table that the role may MAINTAIN.
     let mut partitions: Option<Vec<Oid>> = None;

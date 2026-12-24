@@ -143,6 +143,7 @@ impl<'e> Printer<'e> {
             has_range_table: true,
             merge_action_rt,
             merged: Vec::new(),
+            aliases: Vec::new(),
         };
         let mut child_enc: Vec<String> = enclosing.to_vec();
         child_enc.extend(scope.names.iter().cloned());
@@ -485,6 +486,7 @@ impl<'e> Printer<'e> {
                     has_range_table: true,
                     merge_action_rt: 0,
             merged: Vec::new(),
+            aliases: Vec::new(),
                 };
                 self.buf.push('(');
                 for (i, element) in elements.iter().enumerate() {

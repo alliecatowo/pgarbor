@@ -319,7 +319,7 @@ impl Session {
         let env = if self.txn.is_some() {
             self.refresh_env()?
         } else {
-            let (_, snapshot) = crate::bootstrap::read_catalog_in(&self.db, &self.branch_name(), self.database_oid)?;
+            let snapshot = self.committed_catalog()?;
             let path = SearchPath::parse(&self.guc.show("search_path")?)?;
             CatalogEnv::new(snapshot, &path, current)?
                 .with_temp_namespace(self.temp_namespace_oid(), &path)?
@@ -528,6 +528,7 @@ impl Session {
         self.prevent_in_transaction_block("DISCARD ALL")?;
         self.ensure_txn()?;
         self.portals.clear();
+        pgarbor_exec::cursors::close_all(self.session_key())?;
         self.prepared.clear();
         pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         self.guc.reset_all()?;

@@ -215,7 +215,7 @@ impl MethodScanSource {
         if self.only && ex.cx.se.options.collect_stats {
             let visibility = match self.visibility.take() {
                 Some(v) => v,
-                None => Visibility::of(ex, &self.td)?,
+                None => Visibility::of(ex, &self.td, self.td.indexes.get(self.index).map_or(0, |i| i.oid))?,
             };
             self.heap_fetches += u64::from(!visibility.covers(rowid));
             self.visibility = Some(visibility);

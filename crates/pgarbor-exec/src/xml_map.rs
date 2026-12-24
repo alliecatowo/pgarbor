@@ -406,16 +406,13 @@ fn existing_namespace(cx: &mut ExecContext, name: &str) -> Result<()> {
 
 /// Fetch `count` rows from an open cursor (negative fetches backward); `None` fetches nothing.
 fn cursor_data(cx: &mut ExecContext, name: &str, count: Option<i64>) -> Result<Data> {
-    let pid = cx.se.services.backend_pid();
+    let session = cx.se.services.session_key();
     let txn = cx.txn.txn_id();
-    if let Some(n) = count {
-        cursors::advance(cx, name, Direction::Forward, n)?;
-    }
-    cursors::with_portal(pid, txn, name, |portal| {
-        let rows = match count {
-            Some(n) => portal.fetch(Direction::Forward, n, true)?.0,
-            None => Vec::new(),
-        };
+    let rows = match count {
+        Some(n) => cursors::fetch(cx, name, Direction::Forward, n, true)?.0,
+        None => Vec::new(),
+    };
+    cursors::with_portal(session, txn, name, |portal| {
         let columns = portal.columns.iter().map(|c| (c.name.clone(), c.type_id)).collect();
         Ok(Data { columns, rows })
     })

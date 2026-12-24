@@ -116,6 +116,9 @@ pub struct RawStatement {
     /// Schema elements of a `CREATE SCHEMA` statement, in written order (see `schema_elements`); empty
     /// for every other statement.
     pub schema_elements: Vec<RawStatement>,
+    /// `EXPLAIN DECLARE name CURSOR FOR query`: `parsed` explains the query, which is to be planned as that
+    /// of a cursor.
+    pub explained_cursor: Option<crate::ir::stmt::CursorPlan>,
     /// Byte range of `text` inside `source.text()`.
     pub byte_start: usize,
     pub byte_end: usize,
@@ -386,6 +389,9 @@ fn parse_ranges(
 /// Stage the statement in `tokens[start..end]`. PostgreSQL's parser sees the `;` that ends a statement, so
 /// a statement that stops too early is a syntax error at that `;`.
 pub(crate) fn stage_statement(src: &SourceMap, tokens: &[TokenWithSpan], start: usize, end: usize) -> Result<Staged> {
+    if let Some(staged) = cursor::stage_explained(src, tokens, start, end)? {
+        return Ok(staged);
+    }
     stage_tokens(src, tokens, start, end).map_err(|e| match next_significant(tokens, end) {
         Some(i) if matches!(tokens[i].token, Token::SemiColon) && diag::is_syntax_error_eof(&e) => {
             syntax_error::token_problem(&tokens[i], src)
@@ -433,6 +439,7 @@ fn stage_tokens(
             cte_overriding: Vec::new(),
             table_layout: None,
             schema_elements: Vec::new(),
+            explained_cursor: None,
             text: src.slice(byte_start, byte_end).to_string(),
             byte_start,
             byte_end,
@@ -553,6 +560,7 @@ fn stage_tokens(
         cte_overriding,
         table_layout,
         schema_elements: Vec::new(),
+        explained_cursor: None,
         text: src.slice(byte_start, byte_end).to_string(),
         byte_start,
         byte_end,
@@ -619,6 +627,7 @@ pub(crate) struct Staged {
     pub(crate) cte_overriding: CteOverriding,
     table_layout: Option<TableLayout>,
     schema_elements: Vec<Staged>,
+    explained_cursor: Option<crate::ir::stmt::CursorPlan>,
     pub(crate) text: String,
     pub(crate) byte_start: usize,
     byte_end: usize,
@@ -642,6 +651,7 @@ impl Staged {
                 .into_iter()
                 .map(|e| e.finish(src, index))
                 .collect::<Result<Vec<_>>>()?,
+            explained_cursor: self.explained_cursor,
             text: self.text,
             byte_start: self.byte_start,
             byte_end: self.byte_end,

@@ -71,11 +71,20 @@ impl<'t> TxnKv<'t> {
     /// [`TxnKv::open_read_view`] that also keeps the current snapshot's tree, so that later
     /// statements' newer snapshots do not show through it (a suspended portal's view).
     pub fn open_pinned_view(&mut self) -> Result<ReadView> {
+        let view = self.txn.overlay.open_view();
+        self.pin_view(&view)
+    }
+
+    /// `view`, opened under the current snapshot, made to keep that snapshot's tree too.
+    pub fn pin_view(&self, view: &ReadView) -> Result<ReadView> {
+        if view.is_pinned() {
+            return Ok(view.clone());
+        }
         let base = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?.clone();
-        let mut view = self.txn.overlay.open_view();
-        view.base = Some(std::sync::Arc::new(base));
-        view.mark = Some(std::sync::Arc::new(crate::session::CursorMark::new(&self.txn.cursors)));
-        Ok(view)
+        let mut pinned = view.clone();
+        pinned.base = Some(std::sync::Arc::new(base));
+        pinned.mark = Some(std::sync::Arc::new(crate::session::CursorMark::new(&self.txn.cursors)));
+        Ok(pinned)
     }
 
     /// `get` as of `view`.
@@ -149,11 +158,10 @@ impl<'t> TxnKv<'t> {
 
     /// Delete a key without materializing its previous value when the caller does not need the
     /// existence result. The normal write protocol (including TXN-09's fresh-head outcome check),
-    /// serializable read/write tracking, and overlay bookkeeping still apply.
+    /// serializable write tracking, and overlay bookkeeping still apply.
     pub fn delete_without_existence_read(&mut self, key: &[u8]) -> Result<()> {
         self.prepare_write(key, true)?;
         self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
-        ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
         ssi_write(&*self.txn, key)?;
         self.txn.overlay.delete(key)?;
         self.note_write(key);
@@ -197,6 +205,9 @@ fn no_snapshot() -> pgarbor_common::PgError {
 
 /// SSI read hook (ssi.rs): records the SIREAD range of a SERIALIZABLE transaction; no-op otherwise.
 fn ssi_read(txn: &Txn, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<()> {
+    if txn.untracked_reads {
+        return Ok(());
+    }
     txn.engine().ssi().on_read(txn, lower, upper)
 }
 
@@ -210,6 +221,16 @@ impl TxnKv<'_> {
     /// writers of the key as if it had.
     pub fn note_read(&self, key: &[u8]) -> Result<()> {
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))
+    }
+
+    /// `get` for upkeep and constraint checks, which PostgreSQL does under a dirty snapshot: a SERIALIZABLE
+    /// transaction does not count as a reader of the key.
+    pub fn get_untracked(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        match self.txn.overlay.get(key) {
+            Some(entry) => Ok(entry.map(|v| v.to_vec())),
+            None => snap.base_get(key),
+        }
     }
 
     /// The value of `key` in the snapshot, without this transaction's writes.
@@ -232,12 +253,9 @@ impl TxnKv<'_> {
 
 impl KvRead for TxnKv<'_> {
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
+        self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
         ssi_read(&*self.txn, Bound::Included(key), Bound::Included(key))?;
-        match self.txn.overlay.get(key) {
-            Some(entry) => Ok(entry.map(|v| v.to_vec())),
-            None => snap.base_get(key),
-        }
+        self.get_untracked(key)
     }
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         let snap = self.txn.snapshot.as_ref().ok_or_else(no_snapshot)?;
@@ -257,7 +275,7 @@ impl KvWrite for TxnKv<'_> {
     }
     fn delete(&mut self, key: &[u8]) -> Result<bool> {
         let outcome = self.prepare_write(key, true)?;
-        let mut existed = self.get(key)?.is_some();
+        let mut existed = self.get_untracked(key)?.is_some();
         // A row committed after the statement snapshot (READ COMMITTED, e.g. found by a
         // referential action) is there to delete although the snapshot does not have it.
         if let Some(LockOutcome::Changed(latest)) = outcome
