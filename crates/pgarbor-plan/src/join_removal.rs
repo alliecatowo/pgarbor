@@ -25,7 +25,19 @@ pub(crate) fn remove_useless_joins(st: &mut PlannerState, plan: &mut LogicalPlan
     while remove_one(st, plan)? {
         narrow::note_above(st, plan, above.to_vec());
     }
+    only_the_contradiction(plan);
     Ok(())
+}
+
+/// Over one table a contradiction of constants is all that is left to test (see `push_down_quals`), also when the
+/// other tables are gone only now.
+fn only_the_contradiction(plan: &mut LogicalPlan) {
+    let LogicalNode::Filter(filter) = &mut plan.node else { return };
+    let LogicalNode::Scan(scan) = &mut filter.input.node else { return };
+    if let Some(never) = filter.quals.iter().find(|q| q.is_false_const()).cloned() {
+        filter.quals = vec![never];
+        scan.quals.clear();
+    }
 }
 
 fn has_subquery(plan: &LogicalPlan) -> bool {
