@@ -1172,6 +1172,11 @@ pub(crate) fn new_filenodes(cx: &mut ExecContext, objects: Vec<Oid>) -> Result<(
     .map(|_| ())
 }
 
+/// The new file nodes of the TOAST table of `table` and its index, after VACUUM FULL rewrote them.
+pub(crate) fn rewritten_toast(cx: &mut ExecContext, table: Oid) -> Result<()> {
+    run_ddl(cx, move |d| d.rewritten_toast(table)).map(|_| ())
+}
+
 /// Fill the indexes of a table that CLUSTER or VACUUM FULL has rewritten. PG `reindex_relation` builds
 /// every live index again from the rows, so index expressions run once per row, and an invalid index
 /// becomes valid. An invalid unique or exclusion index is filled but stays invalid: the rewrite does not

@@ -483,7 +483,7 @@ fn level(
     let path = constant_path(spec)?;
     let path_name = match text(spec, "pathname") {
         Some(n) => {
-            claim(names, n, None)?;
+            claim(names, n, number(spec, "pathname_at"))?;
             n.to_string()
         }
         None => {
