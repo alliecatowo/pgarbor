@@ -819,8 +819,23 @@ pub(super) fn schema_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<Str
     Ok(statements)
 }
 
-/// `ALTER ... OWNER TO` and the privileges of the functions, procedures and aggregates whose owner is
-/// not the bootstrap superuser or whose ACL is set. An aggregate is granted on as a function is.
+/// `ALTER ... OWNER TO` of the functions, procedures and aggregates whose owner is not the bootstrap
+/// superuser. PostgreSQL states it with the routine, so a statement that calls the routine later (a CHECK
+/// constraint, say) sees the owner that the source had.
+pub(super) fn routine_owners(s: &mut pgarbor::Session) -> CliResult<Vec<String>> {
+    let roles = role_names(s)?;
+    let mut statements = Vec::new();
+    for r in text_rows(s, "SELECT p.oid, n.nspname, p.proname, p.prokind, p.proowner, pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE p.oid >= 16384 AND n.nspname NOT IN ('pg_catalog','information_schema') AND p.prokind IN ('f','p','a') AND p.proowner <> 10 ORDER BY p.oid")? {
+        let object = format!("{}({})", qualified_name(required(&r, 1)?, required(&r, 2)?)?, required(&r, 5)?);
+        let kind = if required(&r, 3)? == "p" { "PROCEDURE" } else { "FUNCTION" };
+        let name = roles.get(required(&r, 4)?).ok_or_else(|| CliError::internal("routine names a missing owner"))?;
+        statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
+    }
+    Ok(statements)
+}
+
+/// The privileges of the functions, procedures and aggregates whose ACL is set. An aggregate is granted on as
+/// a function is. Their owner is set with the routine, by `routine_owners`.
 pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let roles = role_names(s)?;
     let mut statements = Vec::new();
@@ -828,10 +843,6 @@ pub(super) fn routine_privileges(s: &mut pgarbor::Session, blockers: &mut Vec<St
         let object = format!("{}({})", qualified_name(required(&r, 1)?, required(&r, 2)?)?, required(&r, 6)?);
         let kind = if required(&r, 3)? == "p" { "PROCEDURE" } else { "FUNCTION" };
         let owner = required(&r, 4)?;
-        if owner != OWNER {
-            let name = roles.get(owner).ok_or_else(|| CliError::internal("routine names a missing owner"))?;
-            statements.push(format!("ALTER {kind} {object} OWNER TO {};\n", quote_ident(name)?));
-        }
         if required(&r, 5)? == "t" {
             let source = format!("pg_proc p, aclexplode(p.proacl) a WHERE p.oid={}", required(&r, 0)?);
             statements.extend(acl_statements(s, &roles, &source, &object, owner, kind, "routine", blockers)?);
