@@ -1121,7 +1121,7 @@ enum Single {
     Set(Arc<CharSet>),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Inst {
     One(Single),
     /// Repetition of a single-character matcher; `max == u32::MAX` means unbounded.
@@ -1161,7 +1161,7 @@ fn preference(n: &Node) -> Option<bool> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Program {
     ctype: Ctype,
     insts: Vec<Inst>,
@@ -1535,6 +1535,8 @@ struct Vm<'a> {
     steps: u64,
     best: Option<(usize, Vec<usize>)>,
     longest: bool,
+    /// When set, only a match that ends here counts.
+    target: Option<usize>,
 }
 
 impl<'a> Vm<'a> {
@@ -1726,7 +1728,9 @@ impl<'a> Vm<'a> {
                     None => ok = false,
                 },
                 Inst::Match => {
-                    if self.longest {
+                    if self.target.is_some_and(|t| t != pos) {
+                        ok = false;
+                    } else if self.longest {
                         let better = match &self.best {
                             None => true,
                             Some((e, _)) => pos > *e,
@@ -1807,6 +1811,63 @@ impl<'a> Vm<'a> {
     }
 }
 
+fn has_backref(prog: &Program) -> bool {
+    prog.insts.iter().any(|i| matches!(i, Inst::Backref(_)))
+}
+
+/// `prog` with each back reference read as any text, the way PostgreSQL's search pass reads it.
+fn approx_program(prog: &Program) -> Program {
+    let mut approx = prog.clone();
+    for inst in approx.insts.iter_mut() {
+        if matches!(inst, Inst::Backref(_)) {
+            *inst = Inst::Rep { one: Single::Any, min: 0, max: u32::MAX, greedy: true };
+        }
+    }
+    approx
+}
+
+/// Whether `prog` matches exactly `s[from..end]` when back references read as any text.
+fn approx_matches(prog: &Program, s: &[char], from: usize, end: usize) -> Result<bool> {
+    let mut vm = Vm {
+        p: prog,
+        s,
+        slots: vec![UNSET; prog.nslots],
+        steps: 0,
+        best: None,
+        longest: false,
+        target: Some(end),
+    };
+    vm.run(0, from, None).map_err(exec_error)
+}
+
+/// PostgreSQL's search loop (`cfindloop`) tries a start at the end of the subject only when the
+/// earliest match of its search pass (back references read as any text) ends there, reached by
+/// stepping past each earlier match end. A real match at the end is otherwise not reported.
+fn end_start_reached(prog: &Program, s: &[char], from: usize) -> Result<bool> {
+    let approx = approx_program(prog);
+    let n = s.len();
+    let mut cur = from;
+    loop {
+        let mut close = None;
+        'search: for e in cur..=n {
+            for b in cur..=e {
+                if approx_matches(&approx, s, b, e)? {
+                    close = Some(e);
+                    break 'search;
+                }
+            }
+        }
+        let Some(close) = close else { return Ok(false) };
+        if close == n {
+            return Ok(true);
+        }
+        cur = close + 1;
+        if cur >= n {
+            return Ok(false);
+        }
+    }
+}
+
 /// Search `s` for `prog` starting at char index `from`. Returns capture slots (char indices).
 fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Result<Option<Vec<usize>>> {
     let n = s.len();
@@ -1820,6 +1881,7 @@ fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Resu
         steps: 0,
         best: None,
         longest: prog.longest && !first_only,
+        target: None,
     };
     let mut st = from;
     while st <= n {
@@ -1839,6 +1901,9 @@ fn exec_slots(prog: &Program, s: &[char], from: usize, first_only: bool) -> Resu
         }
         vm.best = None;
         let hit = vm.run(0, st, None).map_err(exec_error)?;
+        if hit && st == n && has_backref(prog) && !end_start_reached(prog, s, from)? {
+            break;
+        }
         if hit {
             if let Some((end, mut slots)) = vm.best.take() {
                 slots[0] = st;
@@ -2609,6 +2674,17 @@ mod tests {
         assert!(!m("(\\w)\\1", "ab"));
         assert!(m("(a)\\1", "aa"));
         assert!(is_match(&rei("(a)\\1"), "aA").unwrap());
+    }
+
+    #[test]
+    fn backref_search_loop_tries_end_start_like_postgres() {
+        // PostgreSQL's search pass reads `\1` as any text, finds its first match at 0, and then
+        // never tries the end of the subject, so the match at the end is not reported.
+        assert!(!m("$()|^\\1", "a"));
+        assert!(m("$()|^\\1", ""));
+        assert!(m("$()|^\\1", "ab"));
+        assert!(m("()\\1|$", "a"));
+        assert!(m("$()|b\\1", "ab"));
     }
 
     #[test]
