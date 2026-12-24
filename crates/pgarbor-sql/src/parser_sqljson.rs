@@ -244,6 +244,40 @@ fn one_column_alias(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::Word(Word { value: name.to_string(), quote_style, keyword: Keyword::NoKeyword }), like)
 }
 
+/// Whether a table of FROM may begin at token `at`, also as the first one of a parenthesized join.
+fn starts_table_factor(toks: &[TokenWithSpan], at: usize) -> bool {
+    let from_word = |t: &TokenWithSpan| matches!(word(t).as_deref(), Some("FROM" | "JOIN" | "LATERAL"));
+    let mut i = at;
+    while i > 0 && toks[i - 1].token == Token::LParen {
+        i -= 1;
+    }
+    let Some(before) = i.checked_sub(1).and_then(|j| toks.get(j)) else { return false };
+    if before.token != Token::Comma {
+        return from_word(before);
+    }
+    if i == at {
+        return true;
+    }
+    // `, (`: a list of FROM, unless a SELECT list comes first going back.
+    let mut depth = 0usize;
+    for t in toks[..i - 1].iter().rev() {
+        match t.token {
+            Token::RParen => depth += 1,
+            Token::LParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 && from_word(t) => return true,
+            _ if depth == 0 && word(t).as_deref() == Some("SELECT") => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether token `at` is the word `name` and not a field of that name after a period.
+fn is_clause_word(toks: &[TokenWithSpan], at: usize, name: &str) -> bool {
+    let field = at > 0 && toks[at - 1].token == Token::Period;
+    !field && toks.get(at).and_then(word).as_deref() == Some(name)
+}
+
 fn keyword(name: &str, like: &TokenWithSpan) -> TokenWithSpan {
     synth(Token::make_keyword(name), like)
 }
@@ -296,7 +330,7 @@ impl Rewriter<'_> {
                     continue;
                 }
             }
-            let table_ref = i > 0 && (matches!(toks[i - 1].token, Token::Comma) || matches!(word(&toks[i - 1]).as_deref(), Some("FROM" | "JOIN" | "LATERAL")));
+            let table_ref = starts_table_factor(toks, i);
             let qualified = i > 0 && matches!(toks[i - 1].token, Token::Period | Token::DoubleColon);
             // `AS name(...)` is an alias, not a call.
             let alias = i > 0 && word(&toks[i - 1]).as_deref() == Some("AS");
@@ -693,7 +727,7 @@ impl Rewriter<'_> {
     /// `JSON_ARRAY(query [FORMAT JSON] [RETURNING type [FORMAT JSON]])`
     fn array_query(&self, name: &TokenWithSpan, inner: &[TokenWithSpan]) -> Result<Vec<TokenWithSpan>> {
         let mut c = Cursor { toks: inner, at: 0 };
-        let query = c.until(|c| c.is(0, "RETURNING") || (c.is(0, "FORMAT") && c.is(1, "JSON")));
+        let query = c.until(|c| is_clause_word(c.toks, c.at, "RETURNING") || (c.is(0, "FORMAT") && c.is(1, "JSON")));
         self.format_note(&mut c)?;
         let clauses = c.toks.get(c.at..).unwrap_or_default();
         if c.eat("RETURNING") {
@@ -835,7 +869,7 @@ impl Rewriter<'_> {
                     }
                     continue;
                 }
-                returning |= word(t).as_deref() == Some("RETURNING");
+                returning |= is_clause_word(toks, c.at, "RETURNING");
             }
             out.push(t.clone());
             c.at += 1;
