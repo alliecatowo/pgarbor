@@ -100,3 +100,26 @@ fn an_ended_session_has_no_backend_statistics() {
     drop(b);
     assert_eq!((int(&mut a, &io), int(&mut a, &wal)), (0, 0));
 }
+
+/// The reads of a transaction stay its own when another session commits on the same thread meanwhile.
+#[test]
+fn sessions_on_one_thread_keep_their_own_file_work() {
+    let db = Database::in_memory().unwrap();
+    let mut a = session(&db, "main");
+    let mut b = session(&db, "main");
+    execute(&mut a, "CREATE TABLE t(a int, b text)");
+    execute(&mut a, "INSERT INTO t SELECT i, repeat('x', 100) FROM generate_series(1, 100000) i");
+    let pid = int(&mut b, "SELECT pg_backend_pid()");
+    let hits = format!("SELECT sum(hits)::int8 FROM pg_stat_get_backend_io({pid})");
+    execute(&mut b, "SELECT 1");
+    let before = int(&mut b, &hits);
+    execute(&mut a, "BEGIN");
+    execute(&mut a, "SELECT count(*) FROM t");
+    execute(&mut a, "SELECT count(*) FROM t");
+    execute(&mut b, "SELECT 1");
+    let others = int(&mut b, &hits) - before;
+    execute(&mut a, "COMMIT");
+    let pid = int(&mut a, "SELECT pg_backend_pid()");
+    let own = int(&mut a, &format!("SELECT sum(hits)::int8 FROM pg_stat_get_backend_io({pid})"));
+    assert!(others < 500 && own > 2000, "other session {others}, scanning session {own}");
+}

@@ -66,6 +66,7 @@ impl IoCounts {
 thread_local! {
     static COUNTS: Cell<IoCounts> = Cell::new(IoCounts::default());
     static TAKEN: Cell<IoCounts> = Cell::new(IoCounts::default());
+    static GIVEN_BACK: Cell<IoCounts> = Cell::new(IoCounts::default());
 }
 
 /// Count something the thread did.
@@ -82,9 +83,14 @@ pub fn current() -> IoCounts {
     COUNTS.with(Cell::get)
 }
 
-/// What the thread did since the last `take`.
+/// Add counts an earlier `take` returned to the next one.
+pub fn give_back(counts: IoCounts) {
+    GIVEN_BACK.with(|g| g.set(g.get().plus(counts)));
+}
+
+/// What the thread did since the last `take`, and what was given back.
 pub fn take() -> IoCounts {
     let now = current();
     let before = TAKEN.with(|t| t.replace(now));
-    now.minus(before)
+    now.minus(before).plus(GIVEN_BACK.with(Cell::take))
 }

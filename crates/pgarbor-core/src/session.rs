@@ -215,6 +215,8 @@ pub struct SessionShared {
     pub sequences: Mutex<SessionSequences>,
     /// What other sessions can wait for (`Txn::wait_for_lockers`, `Txn::wait_for_older_snapshots`).
     pub running: Mutex<Option<Running>>,
+    /// File work of this session that no statistics have taken over yet.
+    io: Mutex<pgarbor_common::iocounts::IoCounts>,
 }
 
 /// The transaction a session is in.
@@ -288,6 +290,7 @@ impl SessionShared {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            io: Mutex::default(),
         })
     }
 
@@ -308,6 +311,13 @@ impl SessionShared {
                     BackendState::IdleInTransaction | BackendState::IdleInTransactionAborted => c.idle_in_xact_us += us,
                     BackendState::Idle => {}
                 });
+                // Sessions may share a thread: what this one did stays with it until it runs again.
+                let mut kept = self.io.lock().unwrap_or_else(|e| e.into_inner());
+                if before == BackendState::Active {
+                    *kept = kept.plus(pgarbor_common::iocounts::take());
+                } else if activity.state == BackendState::Active {
+                    pgarbor_common::iocounts::give_back(std::mem::take(&mut *kept));
+                }
             }
             activity.state == BackendState::Active
         };
@@ -456,6 +466,7 @@ impl SessionRegistry {
             }),
             sequences: Mutex::new(SessionSequences::default()),
             running: Mutex::new(None),
+            io: Mutex::default(),
         });
         sessions.insert(id, Arc::clone(&shared));
         Ok(shared)
