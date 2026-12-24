@@ -136,9 +136,7 @@ pub(crate) fn by_partition(st: &mut PlannerState, level: u32, node: PlanNode) ->
     // A sub-query belongs to one node of the plan.
     let sub_query = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
     let shareable = !a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(sub_query);
-    // Run-time pruning finds the children of an Append by their places.
-    let nested = append.prune.is_none();
-    if shareable && !a.group_keys.is_empty() && covers(&a.group_keys, tree) && (nested || tree.all_covered(&a.group_keys)) {
+    if shareable && !a.group_keys.is_empty() && covers(&a.group_keys, tree) {
         let tree = tree.clone();
         return full(st, node, &tree);
     }
@@ -158,7 +156,9 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
         _ => std::mem::take(&mut append.merge),
     };
     // This Append has the groups of the parts, not the rows of the table: the table itself takes no name in EXPLAIN.
+    // Nor is it pruned when the query runs (PG prunes only the Append of a table or join).
     append.rels.clear();
+    append.prune = None;
     append.merge = merge;
     let share = 1.0 / append.children.len().max(1) as f64;
     aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
@@ -416,6 +416,7 @@ fn split(st: &mut PlannerState, mut node: PlanNode) -> Result<PlanNode> {
     }
     // The Append has states, not the rows of the table: the table itself takes no name in EXPLAIN.
     append.rels.clear();
+    append.prune = None;
     append.merge = merge;
     let mut joined = st.new_node(NodeKind::Append(append), node.out.clone());
     joined.vars = node.vars.clone();

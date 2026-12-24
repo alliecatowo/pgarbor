@@ -138,7 +138,7 @@ pub enum PropValue {
 pub enum AggSplit {
     #[default]
     Simple,
-    /// Runs in each participant of a `Gather` and hands on its transition states.
+    /// Runs in each participant of a `Gather`, or on each partition of an `Append`, and hands on its transition states.
     Partial,
     /// Combines the transition states of the `Partial` node below.
     Final,
