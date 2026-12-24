@@ -348,6 +348,8 @@ pub struct Runtime {
     /// Values of the enclosing simple-form `CASE x WHEN ...` operands (innermost last), read by
     /// `ExprKind::CaseTestValue`.
     pub case_stack: Vec<Datum>,
+    /// A domain's CHECK expression raised an error of its own, which no `ON ERROR` handles.
+    pub(crate) domain_check_raised: bool,
     /// `(relation, rowid)` of every row the statement's UPDATE / DELETE operators have modified: a
     /// later operator of the same statement skips them (PG `TM_SelfModified`).
     pub modified_rows: std::collections::HashMap<(pgarbor_common::Oid, u64), Option<Vec<u8>>>,
