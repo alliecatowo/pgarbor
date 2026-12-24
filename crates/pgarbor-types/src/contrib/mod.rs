@@ -11,6 +11,7 @@ pub mod earthdistance;
 pub mod hstore;
 pub mod intarray;
 pub mod ltree;
+pub mod pgcrypto;
 pub mod pg_trgm;
 pub mod uuid_ossp;
 pub mod xml2;
@@ -39,6 +40,8 @@ pub struct Session<'a> {
     /// Changes a setting for the session.
     pub set_setting: &'a dyn Fn(&str, &str) -> Result<()>,
     pub notice: &'a dyn Fn(PgError),
+    /// Fails when the statement is to stop: for functions that loop as often as their argument says.
+    pub check_interrupts: &'a dyn Fn() -> Result<()>,
 }
 
 /// The I/O functions of the extension types whose values are canonical text.
@@ -208,6 +211,7 @@ pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
         Some(("citext", _)) => citext::call(session.env, symbol, args)?,
         Some(("cube", _)) | Some(("distance", _)) => cube::call(symbol, args)?,
         _ if symbol == "geo_distance" => earthdistance::call(args)?,
+        Some(("pg" | "pgp", _)) => pgcrypto::call(session, symbol, args)?,
         Some(("uuid", _)) => uuid_ossp::call(session.env.database_text().encoding, symbol, args)?,
         _ => None,
     };

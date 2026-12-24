@@ -183,6 +183,7 @@ pub(crate) fn call_extension(
             Ok(())
         },
         notice: &|n| cx.se.notices.borrow_mut().push(n),
+        check_interrupts: &|| cx.check_interrupts(),
     }, &f.body, args))?;
     for (name, value) in changes.into_inner() {
         spi::set_setting(cx, &name, &value, false)?;

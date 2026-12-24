@@ -279,6 +279,13 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "pgcrypto",
+        versions: &["1.3", "1.4"],
+        comment: "cryptographic functions",
+        scripts: scripts::pgcrypto::SCRIPTS,
+        ..NOTHING
+    },
+    Control {
         name: "plpgsql",
         versions: &["1.0"],
         comment: "PL/pgSQL procedural language",
