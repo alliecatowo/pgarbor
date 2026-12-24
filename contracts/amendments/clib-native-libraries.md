@@ -14,3 +14,8 @@ The Rust version is a stand-in for tests, not support for C. Loading real C exte
 to the same registry later (issue 136).
 
 `pgarbor-regress` sits above `pgarbor-exec` and below `pgarbor` in the dependency order.
+
+A library may also register a user base type's input and output functions
+(`pgarbor_types::native_io`): the type's values are held as those of a builtin type of the same
+length, and `CREATE TYPE` accepts that pair. `typmod_in`/`typmod_out` are accepted for numeric's two
+functions, stored in `BaseTypeDef` (absent when 0), and read through `TypeEnv::typmod_like`.
