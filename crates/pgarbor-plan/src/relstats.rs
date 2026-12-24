@@ -129,7 +129,7 @@ impl<'a> RelEstimate<'a> {
         let visible = (f64::from(stats.all_visible.max(0)) / pages).min(1.0);
         let params = st.ctx.param_values.as_deref();
         let extended = extended::Extended::load(st.ctx, table, Some(stats), false);
-        RelEstimate { extended, inherited: false, loops: 1.0, env, params, table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
+        RelEstimate { extended, inherited: false, loops: 1.0, env, params, readers: st.stat_readers.clone(), table, pages, tuples, visible, entries: (added > 0.0).then_some(tuples), stats: Some(stats) }
     }
 
     /// A partitioned table, which has no rows of its own but `tuples` in its partitions, with the statistics taken
