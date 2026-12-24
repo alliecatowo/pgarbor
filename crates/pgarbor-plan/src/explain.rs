@@ -832,12 +832,27 @@ fn merge_cond_text(st: &PlannerState<'_>, m: &MergeJoinNode, sc: Scope<'_>) -> R
 /// Group keys of an Aggregate (PG `show_agg_keys`). Grouping sets print one property per set:
 /// `Hash Key` when hashed, `Group Key` otherwise; the empty set prints `()`.
 fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode, sc: Scope<'_>) -> Result<()> {
+    let mut source: &PlanNode = &a.input;
+    while let NodeKind::Project(p) = &source.kind {
+        if p.shown.is_some() {
+            break;
+        }
+        source = &p.input;
+    }
+    let sorted = matches!(source.kind, NodeKind::Sort(_));
+    // PG deparses a key as the input has it: a `Sort` passes up what was computed below it.
+    let key_text = |st: &PlannerState<'_>, e: &BoundExpr| -> Result<String> {
+        let text = render_one(st, e, sc)?;
+        let computed = !matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_));
+        let wrap = sorted && computed && !sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
+        Ok(if wrap { format!("({text})") } else { text })
+    };
     if let Some(sets) = &a.grouping_sets {
         let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
             let mut items = Vec::with_capacity(set.len());
             for idx in set {
                 let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                items.push(render_one(st, e, sc)?);
+                items.push(key_text(st, e)?);
             }
             Ok(items)
         };
@@ -852,7 +867,8 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
                 // The node's keys are the ones that can be printed: they read its input.
                 for (k, m) in rollup.keys.iter().zip(here.first().into_iter().flatten()) {
                     let expr = a.group_keys.get(*m).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
-                    items.push(sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?);
+                    let text = sort_key_text(st, &SortKeySpec { expr: expr.clone(), ..k.clone() }, sc)?;
+                    items.push(text.replacen(&render_one(st, expr, sc)?, &key_text(st, expr)?, 1));
                 }
                 props.push(prop_list("Sort Key", items));
                 indent = "  ";
@@ -876,23 +892,9 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
         let stored: Vec<usize> = (0..a.group_keys.len()).collect();
         let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
-        let mut source: &PlanNode = &a.input;
-        while let NodeKind::Project(p) = &source.kind {
-            if p.shown.is_some() {
-                break;
-            }
-            source = &p.input;
-        }
-        let sorted = matches!(source.kind, NodeKind::Sort(_));
         for i in sequence.iter().filter(|i| !a.dependent.contains(i)) {
             let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
-            let mut text = render_one(st, e, sc)?;
-            // PG deparses the key as the input has it: a `Sort` passes up what was computed below it.
-            let computed = !matches!(key_expr(st, e).kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_));
-            if sorted && computed && !sc.below.iter().any(|k| k.level == sc.level && k.expr == *e) {
-                text = format!("({text})");
-            }
-            items.push(text);
+            items.push(key_text(st, e)?);
         }
         props.push(prop_list("Group Key", items));
     }
