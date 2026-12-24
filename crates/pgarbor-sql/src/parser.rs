@@ -526,6 +526,7 @@ fn stage_tokens(
         index_opclass_opts = opclass_opts;
         let toks = storage_parameters(toks);
         let toks = public_before_grantees(toks);
+        let toks = only_parenthesized_names(toks);
         let toks = not_valid_last(toks);
         reject_include_expressions(&toks)?;
         let (toks, trailer) = view_trailer_opts::extract(&toks);
@@ -5470,6 +5471,42 @@ fn misplaced_key_enforced(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()>
         return Err(e);
     }
     Ok(())
+}
+
+/// gram.y `relation_expr`: `ONLY '(' qualified_name ')'` names the same relation as `ONLY qualified_name`. ONLY is
+/// reserved, so a bare `ONLY (` is always this form, and the parentheses are dropped before sqlparser reads it.
+fn only_parenthesized_names(toks: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    let sig: Vec<usize> = (0..toks.len()).filter(|&i| !matches!(toks[i].token, Token::Whitespace(_))).collect();
+    let mut remove: Vec<usize> = Vec::new();
+    for (k, &i) in sig.iter().enumerate() {
+        if bare_word(&toks[i].token).as_deref() != Some("ONLY") {
+            continue;
+        }
+        let Some(&open) = sig.get(k + 1) else { continue };
+        if !matches!(toks[open].token, Token::LParen) {
+            continue;
+        }
+        let mut n = k + 2;
+        let close = loop {
+            if !sig.get(n).is_some_and(|&j| ident_text(&toks[j].token).is_some()) {
+                break None;
+            }
+            n += 1;
+            match sig.get(n) {
+                Some(&j) if matches!(toks[j].token, Token::Period) => n += 1,
+                Some(&j) if matches!(toks[j].token, Token::RParen) => break Some(j),
+                _ => break None,
+            }
+        };
+        if let Some(close) = close {
+            remove.push(open);
+            remove.push(close);
+        }
+    }
+    if remove.is_empty() {
+        return toks;
+    }
+    toks.into_iter().enumerate().filter(|(i, _)| !remove.contains(i)).map(|(_, t)| t).collect()
 }
 
 /// gram.y `ConstraintAttributeSpec` takes `NOT VALID` among the other attributes in any order, but sqlparser

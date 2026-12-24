@@ -49,3 +49,15 @@ fn using_is_reserved_and_names_no_column() {
     }
     execute(&mut s, "CREATE TABLE m13 (\"using\" int)");
 }
+
+#[test]
+fn alter_table_only_with_a_parenthesized_name() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE t1 (a int)");
+    execute(&mut s, "ALTER TABLE ONLY (t1) ADD COLUMN q1 int");
+    execute(&mut s, "ALTER TABLE ONLY (t1) ADD CONSTRAINT ca5 CHECK (a > 0) NOT VALID");
+    execute(&mut s, "INSERT INTO t1 (a, q1) VALUES (1, 2)");
+    let message = s.simple_query("INSERT INTO t1 (a) VALUES (-1)").expect_err("check").message;
+    assert_eq!(message, "new row for relation \"t1\" violates check constraint \"ca5\"");
+}
