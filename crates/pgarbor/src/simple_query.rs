@@ -34,7 +34,7 @@
 use pgarbor_common::{stack, Oid, PgError, Result, Severity, SqlState};
 use pgarbor_core::BackendState;
 use pgarbor_sql::parser::cursor::{parse_simple_client, SimpleStatement};
-use pgarbor_types::{oids, Datum};
+use pgarbor_types::{oids, Datum, TypeId};
 
 use crate::txn_block::BlockState;
 use crate::run_stmt::ParamValues;
@@ -387,11 +387,9 @@ impl Session {
             param_oids.push(param_type_oid(value)?);
         }
         // An autocommit statement runs in a `Started` transaction, committed below (or rolled back on error).
+        // Parse, bind, plan and run are one statement in that one transaction, as in `run_statement`.
         self.ensure_txn()?;
-        let result = match self.prepare("", sql, &param_oids) {
-            Ok(_) => self.execute_prepared("", params),
-            Err(err) => Err(err),
-        };
+        let result = self.query_in_txn(sql, params, &param_oids);
         match result {
             Ok(result) => {
                 self.finish_command()?;
@@ -402,6 +400,21 @@ impl Session {
                 Err(err)
             }
         }
+    }
+
+    /// The body of [`Self::query`] inside its implicit transaction. Preparing takes the statement's
+    /// snapshot (before the catalog is read); the execution plans and runs under that same snapshot.
+    fn query_in_txn(&mut self, sql: &str, params: &[Datum], param_oids: &[Oid]) -> Result<StatementResult> {
+        if self.block == BlockState::Failed {
+            return Err(pgarbor_core::error::in_failed_transaction());
+        }
+        let declared: Vec<TypeId> = param_oids.iter().map(|oid| TypeId::of(*oid)).collect();
+        self.prepare_in_txn("", sql, &declared)?;
+        // A statement that takes no snapshot while it binds (utility statements) still needs one to run.
+        if !self.live_txn()?.has_snapshot() {
+            self.live_txn()?.begin_statement()?;
+        }
+        self.execute_in_txn("", params)
     }
 }
 

@@ -309,6 +309,9 @@ pub struct PartitionKeyItemSpec {
     pub collation: Option<Oid>,
     /// Explicit operator class; `None` = the default class of the key type.
     pub opclass: Option<Oid>,
+    /// The whole row of the table being created. Its type is that table's row type once it exists (PG
+    /// `transformPartitionSpec` names the new relation), not the anonymous record its columns make here.
+    pub self_row: bool,
 }
 
 impl PartitionKeyItemSpec {
@@ -321,6 +324,7 @@ impl PartitionKeyItemSpec {
             expr_collation: 0,
             collation: None,
             opclass: None,
+            self_row: false,
         }
     }
 }
@@ -407,7 +411,7 @@ pub enum LikeObjectSource {
     /// CHECK, PRIMARY KEY, UNIQUE or EXCLUDE.
     Constraint(ConstraintSpec),
     /// An extended statistics object: its kinds as stored, its columns by name and its expressions.
-    Statistics { kinds: Vec<u8>, columns: Vec<String>, exprs: Vec<StoredExpr> },
+    Statistics { kinds: Vec<u8>, columns: Vec<String>, exprs: Vec<StoredExpr>, expr_types: Vec<TypeId> },
 }
 
 impl LikeObject {

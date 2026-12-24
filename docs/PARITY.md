@@ -1,9 +1,22 @@
 # PostgreSQL 18.7 parity tracker
 
 The goal is complete behavioral parity with PostgreSQL 18.7, plus live branching from one `.pga` file.
-Every number here comes from a real run of the recorded PostgreSQL corpus (`./check`).
+It is measured in two ways: with PostgreSQL's own test suites, and with a corpus of recorded PostgreSQL cases (`./check`).
+Every number here comes from a real run.
 
-## Score
+## PostgreSQL's own tests
+
+The regression and isolation suites from the 18.7 source, run against `pgarbor serve`. PostgreSQL 18.7 itself does not
+pass every file in the same setup, because some need its C test library or another platform.
+
+| When (UTC) | Revision | Regression files passing | Isolation files passing |
+|---|---|---|---|
+| | PostgreSQL 18.7 itself | 203 / 235 | 128 / 130 |
+| 2026-12-24 | `45f85f6c3` (`main`) | 163 / 235 | 120 / 130 |
+
+The files that still differ are listed in issue #188.
+
+## Recorded cases
 
 | When (UTC) | Revision | Corpus passing | Open | Rust tests |
 |---|---|---|---|---|
@@ -15,17 +28,14 @@ Every number here comes from a real run of the recorded PostgreSQL corpus (`./ch
 | 2026-12-22 | `e057c9f2` | 5,802 / 5,837 | 35 | all pass (landing gate) |
 | 2026-12-22 | `86772500` | 5,807 / 5,837 | 30 | all pass (landing gate) |
 | 2026-12-22 | `3b4ce549` | 5,810 / 5,837 | 27 | all pass (landing gate) |
+| 2026-12-24 | `1ab57f7d6` | 5,828 / 5,837 | 9 | all pass (landing gate) |
 
 Complete parity (100%) is not reached yet.
 
-Of the 5,837 cases, 5,817 pass, through the embedded API or over the wire against a server (those with several
-sessions, protocol steps or a restart). 9 are quarantined as invalid as recorded and do not run: each needs something
-that one scratch database on the reference server does not have, and the `quarantine` entry in its file says what.
-All 20 cases that do not pass count as open.
-
-The numbers above are from before the move to 18.7. Since these two cases were recorded from 18.7, they do not pass
-until PGArbor writes `pg_attver` in `pg_attribute.attoptions`: `cmd-alter-materialized-view.attribute-options-n-distinct`
-and `cmd-alter-materialized-view.multi-action-atomic`.
+Of the 5,837 cases, 5,828 pass, through the embedded API or over the wire against a server (those with several
+sessions, protocol steps or a restart). The other 9 are quarantined as invalid as recorded and do not run: each needs
+something that one scratch database on the reference server does not have, and the `quarantine` entry in its file says
+what. They count as open.
 
 ## How work lands
 
@@ -34,7 +44,8 @@ and `cmd-alter-materialized-view.multi-action-atomic`.
    all Rust tests.
 3. It is refused if any case that passed before stops passing, if a case newly crashes or hangs, if a Rust test
    fails, or if recorded cases, expected output or the harness were edited.
-4. `parity/integration` goes to `main` in large pull requests.
+4. `parity/integration` goes to `main` in pull requests, after a run of PostgreSQL's own suites in which no file that
+   passed before is lost.
 
 ## Corpus lanes
 

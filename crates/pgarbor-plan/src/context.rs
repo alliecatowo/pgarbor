@@ -215,6 +215,10 @@ pub struct PlannerState<'a> {
     pub partitioned: Vec<pgarbor_common::Oid>,
     /// Views the plan reads (for `Plan::view_access`).
     pub view_access: Vec<crate::plan::ViewAccess>,
+    /// Grouping expressions whose value is read above the grouping: folding stops at them (`simplify::simplify_expr`).
+    pub grouped_values: Vec<BoundExpr>,
+    /// Grouping expressions that read columns until a sub-query pulled up made them constant.
+    pub pulled_grouping_keys: Vec<BoundExpr>,
     /// Who scans each table, for who may see its statistics.
     pub stat_readers: Vec<crate::relstats::StatReader>,
     /// See `Plan::depends_on_role`.
@@ -315,6 +319,8 @@ impl<'a> PlannerState<'a> {
             level_cte_scopes: Vec::new(),
             partitioned: Vec::new(),
             view_access: Vec::new(),
+            grouped_values: Vec::new(),
+            pulled_grouping_keys: Vec::new(),
             stat_readers: Vec::new(),
             unscanned: Vec::new(),
             depends_on_role: false,

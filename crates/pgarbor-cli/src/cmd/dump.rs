@@ -466,6 +466,46 @@ fn read_routines(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliRes
     Ok(routines)
 }
 
+/// The oids of the routines that call a user aggregate or operator, and of the routines that call those.
+/// Such a routine is written after the aggregates and operators. An aggregate or operator whose own
+/// function is one of them cannot be ordered, so it is refused.
+fn deferred_routines(s: &mut pgarbor::Session, routines: &[RoutineDdl], data_only: bool, blockers: &mut Vec<String>) -> CliResult<std::collections::HashSet<String>> {
+    let mut deferred = std::collections::HashSet::<String>::new();
+    for row in text_rows(s,"SELECT d.objid, d.refclassid, d.refobjid FROM pg_depend d WHERE d.classid=1255 AND ((d.refclassid=2617 AND d.refobjid>=16384) OR (d.refclassid=1255 AND d.refobjid IN (SELECT aggfnoid::oid FROM pg_aggregate WHERE aggfnoid::oid>=16384)))")? {
+        deferred.insert(required(&row,0)?.to_owned());
+    }
+    while let Some(r) = routines.iter().find(|r| !deferred.contains(&r.oid) && r.needs.iter().any(|n| deferred.contains(n))) {
+        deferred.insert(r.oid.clone());
+    }
+    if !data_only {
+        for row in text_rows(s,"SELECT n.nspname, p.proname, a.aggtransfn::oid, a.aggfinalfn::oid FROM pg_aggregate a JOIN pg_proc p ON p.oid=a.aggfnoid JOIN pg_namespace n ON n.oid=p.pronamespace WHERE a.aggfnoid::oid>=16384")? {
+            if deferred.contains(required(&row,2)?) || deferred.contains(required(&row,3)?) {
+                blockers.push(format!("{} (aggregate): a support function calls a user aggregate or operator", qualified_name(required(&row,0)?,required(&row,1)?)?));
+            }
+        }
+        for row in text_rows(s,"SELECT n.nspname, o.oprname, o.oprcode::oid FROM pg_operator o JOIN pg_namespace n ON n.oid=o.oprnamespace WHERE o.oid>=16384 AND o.oprcode<>0")? {
+            if deferred.contains(required(&row,2)?) {
+                blockers.push(format!("{}.{} (operator): its function calls a user aggregate or operator", quote_ident(required(&row,0)?)?, required(&row,1)?));
+            }
+        }
+    }
+    Ok(deferred)
+}
+
+/// Writes the routines of `pending` once the routines of `pending` that they call are written. The
+/// others are already created by then. Returns a blocker for each one that cannot be written.
+fn write_late_routines(mut pending: Vec<RoutineDdl>, text: &mut String) -> Vec<String> {
+    let late: std::collections::HashSet<String> = pending.iter().map(|r| r.oid.clone()).collect();
+    let mut created = std::collections::HashSet::<String>::new();
+    while let Some(i) = pending.iter().position(|r| r.needs.iter().all(|n| !late.contains(n) || created.contains(n))) {
+        let r = pending.remove(i);
+        text.push_str(r.def.trim_end());
+        text.push_str(";\n");
+        created.insert(r.oid);
+    }
+    pending.iter().map(|r| format!("{} (routine): depends on objects that cannot be created before it", r.qualified)).collect()
+}
+
 /// `CREATE TRIGGER` for every user trigger, each followed by its firing state when not the default.
 fn read_triggers(s: &mut pgarbor::Session, blockers: &mut Vec<String>) -> CliResult<Vec<String>> {
     let mut triggers=Vec::new();
@@ -892,12 +932,16 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     if !args.data_only {for r in text_rows(s,"SELECT n.nspname, c.relname, o.oprname FROM pg_depend d JOIN pg_attrdef a ON a.oid=d.objid JOIN pg_class c ON c.oid=a.adrelid JOIN pg_namespace n ON n.oid=c.relnamespace JOIN pg_operator o ON o.oid=d.refobjid WHERE d.classid=2604 AND d.refclassid=2617 AND o.oid>=16384 ORDER BY 1, 2, 3")? {
         blockers.push(format!("{} (table): an expression uses the user-defined operator {}",qualified_name(required(&r,0)?,required(&r,1)?)?,required(&r,2)?));
     }}
-    blockers.extend(schedule_tables(&table_ddl,&routines,&mut text));
+    // A routine that calls a user aggregate or operator is written after them: PostgreSQL records the call as a
+    // dependency, and a SQL-standard body is checked when it is created.
+    let deferred=deferred_routines(s,&routines,args.data_only,&mut blockers)?;
+    let (early,late):(Vec<RoutineDdl>,Vec<RoutineDdl>)=routines.into_iter().partition(|r|!deferred.contains(&r.oid));
+    blockers.extend(schedule_tables(&table_ddl,&early,&mut text));
     // The owners of the routines come before any constraint that may call one of them.
-    if !args.data_only {text.push_str(&super::dump_extras::routine_owners(s)?.concat());}
+    if !args.data_only {text.push_str(&super::dump_extras::routine_owners(s,&deferred,false)?.concat());}
     let aggregates=super::dump_extras::aggregates(s,&mut blockers)?;
     let operators=super::dump_extras::operators(s,&mut blockers)?;
-    if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);}
+    if !args.data_only {text.push_str(&operators);text.push_str(&super::dump_extras::casts(s)?);text.push_str(&aggregates);blockers.extend(write_late_routines(late,&mut text));text.push_str(&super::dump_extras::routine_owners(s,&deferred,true)?.concat());}
     if !blockers.is_empty() {
         let mut seen=std::collections::HashSet::new();
         blockers.retain(|b|seen.insert(b.clone()));
@@ -943,8 +987,11 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
     // definitions below name these objects, so a schema-only dump creates them too.
     text.push_str(&large_creates);
     if !args.schema_only {text.push_str(&large_contents);}
-    if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments).chain(super::dump_extras::event_triggers(s)?) {text.push_str(&c);}}
+    if !args.data_only {for c in super::dump_extras::row_security(s)?.into_iter().chain(relation_privileges).chain(large_definitions).chain(rules).chain(comments) {text.push_str(&c);}}
     // A refresh runs the view's query as its owner, who may read only once the privileges are back.
-    if !args.schema_only {text.push_str(&views.refreshes);}
+    // A data-only dump does not refresh, as pg_dump does: the views keep the rows they have.
+    if !args.schema_only && !args.data_only {text.push_str(&views.refreshes);}
+    // Event triggers come last: one that fires on DDL would refuse the REFRESH statements above.
+    if !args.data_only {text.push_str(&super::dump_extras::event_triggers(s)?.concat());}
     Ok((text,tables.len(),rows))
 }

@@ -428,6 +428,7 @@ fn bind_partition_expr(
         expr_collation,
         collation: None,
         opclass: None,
+        self_row: matches!(&inner.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0),
     })
 }
 

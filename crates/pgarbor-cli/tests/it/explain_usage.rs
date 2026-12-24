@@ -77,3 +77,70 @@ fn gather_counts_the_pages_its_workers_asked_for() {
     assert!(hits.len() == 4 && hits[3] > 0, "{explained}");
     assert!(hits.windows(2).all(|pair| pair[0] >= pair[1]), "{explained}");
 }
+
+#[test]
+fn a_bad_explain_option_list_is_raised_without_the_sql_statement_line() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: the option list is checked when a cursor runs the EXPLAIN, so the error names the
+    // PL/pgSQL statement only (no `SQL statement "explain ..."` line); the body still analyzes first.
+    let script = "CREATE FUNCTION ef(text) RETURNS void LANGUAGE plpgsql AS $$ DECLARE r record; BEGIN FOR r IN EXECUTE $1 LOOP END LOOP; END $$;
+        SELECT ef('explain (analyze, generic_plan) select 1');";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 1);
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("EXPLAIN options ANALYZE and GENERIC_PLAN cannot be used together"), "{err}");
+    assert!(err.contains("PL/pgSQL function ef(text) line 1 at FOR over EXECUTE statement"), "{err}");
+    assert!(!err.contains("SQL statement"), "{err}");
+}
+
+#[test]
+fn verbose_explain_names_the_session_temp_schema_as_pg_temp() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7 (ruleutils `get_namespace_name_or_temp`): the own temporary schema prints as pg_temp.
+    let script = "CREATE TEMP TABLE t1(f1 float8);
+        CREATE FUNCTION pg_temp.mysin(float8) RETURNS float8 LANGUAGE plpgsql AS 'begin return sin($1); end';
+        EXPLAIN (VERBOSE, COSTS OFF) SELECT * FROM t1 WHERE pg_temp.mysin(f1) < 0.5;";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("Filter: (pg_temp.mysin(t1.f1) < '0.5'::double precision)"), "{text}");
+    assert!(!text.contains("pg_temp_"), "{text}");
+}
+
+#[test]
+fn a_bad_explain_option_list_evaluates_nothing() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7: the option list is refused before EXECUTE arguments are evaluated or the name is looked
+    // up, and a bad GENERIC_PLAN value wins over the missing parameter.
+    let fail = |sql: &str| {
+        let out = c.run(&["exec", path(&c.db), "-c", sql]);
+        code(&out, 1);
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    code(&c.run(&["exec", path(&c.db), "-c", "CREATE SEQUENCE s"]), 0);
+    let err = fail("PREPARE p AS SELECT $1; EXPLAIN (FOO) EXECUTE p(nextval('s'))");
+    assert!(err.contains("unrecognized EXPLAIN option"), "{err}");
+    let err = fail("EXPLAIN (FOO) EXECUTE nosuch");
+    assert!(err.contains("unrecognized EXPLAIN option"), "{err}");
+    let err = fail("EXPLAIN (GENERIC_PLAN 'maybe', ANALYZE) SELECT $1");
+    assert!(err.contains("generic_plan requires a Boolean value"), "{err}");
+    let out = c.run(&["exec", path(&c.db), "-c", "SELECT 'called=' || is_called FROM s"]);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("called=f"));
+}
+
+#[test]
+fn equality_on_a_column_nothing_counted_takes_each_row_as_distinct() {
+    let c = Cli::new();
+    c.init();
+    // PostgreSQL 18.7 (`get_variable_numdistinct`): 7 rows hold 7 values, so `<>` keeps 6 of them, and the
+    // filtered side is the outer one of the join.
+    let script = "EXPLAIN WITH v(x) AS (VALUES (0.0),(1),(-1),(4.2),(2),(3),(5)) SELECT * FROM v AS a, v AS b WHERE b.x != 0;";
+    let out = c.run(&["exec", path(&c.db), "-c", script]);
+    code(&out, 0);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (outer, inner) = (text.find("CTE Scan on v b"), text.find("CTE Scan on v a"));
+    assert!(text.contains("rows=42") && outer.is_some() && outer < inner, "{text}");
+}

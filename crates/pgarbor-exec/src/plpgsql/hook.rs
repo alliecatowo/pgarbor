@@ -591,6 +591,7 @@ impl Interp {
             }
             Ok(())
         })?;
+        rebase_expr_notices(cx, mark, &text, &e.text);
         if !simple {
             annotate_notices(cx, mark, &label);
         }
@@ -644,6 +645,9 @@ impl Interp {
             }
             Ok(())
         });
+        if assign.is_none() {
+            rebase_expr_notices(cx, mark, &text, &e.text);
+        }
         let (r, simple) = match res {
             Ok(x) => x,
             Err(e) => return Err(e),
@@ -875,6 +879,19 @@ impl Interp {
 
 fn not_read_only(command: &str) -> PgError {
     PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("{command} is not allowed in a non-volatile function"))
+}
+
+/// Notices raised while lexing `SELECT <expr>` (the `escape_string_warning` ones) name the expression, as
+/// PG lexes the bare expression: its position and query text are the expression's.
+fn rebase_expr_notices(cx: &ExecContext, from: usize, text: &str, expr: &str) {
+    const PREFIX_CHARS: u32 = "SELECT ".len() as u32;
+    let mut n = cx.se.notices.borrow_mut();
+    for item in n.iter_mut().skip(from) {
+        if item.internal_query.as_deref() == Some(text) {
+            item.internal_query = Some(expr.to_string());
+            item.internal_position = item.internal_position.map(|p| p.saturating_sub(PREFIX_CHARS).max(1));
+        }
+    }
 }
 
 /// Append a CONTEXT line to the notices queued since index `from`.

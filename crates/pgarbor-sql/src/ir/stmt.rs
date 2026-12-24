@@ -1087,6 +1087,9 @@ impl Default for ExplainOptions {
 pub struct BoundExplain {
     pub options: ExplainOptions,
     pub statement: Box<BoundStatement>,
+    /// The error of the option list (amendment sqltext-2-explain-option-errors). PG checks the options when
+    /// the statement runs (`ExplainQuery`), after the statement is analyzed, so it is raised by the executor.
+    pub option_error: Option<PgError>,
 }
 
 /// PREPARE name [(types)] AS statement.

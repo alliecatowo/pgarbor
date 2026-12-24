@@ -73,6 +73,7 @@ use pgarbor_sql::ir::{BoundExpr, ExplainFormat, ExplainOptions, ExplainSerialize
 use crate::context::PlanOptions;
 use crate::explain::node_label;
 use crate::plan::{
+    SubPlanDef,
     AggSplit, AggStrategy, CteBodyPlan, DistinctStrategy, Estimate, JoinType, KeyEq, ModifyOp, NodeKind, Plan, PlanNode,
     Prop, PropValue, ScanDirection, SetOpCmd, ShownProject, TableRef, TidTest,
 };
@@ -805,8 +806,7 @@ impl<'a> Builder<'a> {
         self.printed[id] = true;
         let first = self.first_node(id);
         let next = std::mem::replace(&mut self.next_index, first);
-        // PG never makes an init plan of `ANY` or `ALL`, whether or not their rows are kept.
-        let block = if body.is_initplan && !matches!(body.kind, SubLinkKind::Any | SubLinkKind::All) {
+        let block = if shown_as_init_plan(body) {
             self.build_node(&body.plan, "InitPlan", Some(format!("InitPlan {}", id + 1)))
         } else {
             self.build_node(&body.plan, "SubPlan", Some(format!("SubPlan {}", id + 1)))
@@ -864,7 +864,7 @@ impl<'a> Builder<'a> {
                     continue;
                 }
                 self.below_top.insert(std::ptr::from_ref(below));
-                let is_init = |id: &u32| self.plan.subplans.get(*id as usize).is_some_and(|d| d.is_initplan);
+                let is_init = |id: &u32| self.plan.subplans.get(*id as usize).is_some_and(shown_as_init_plan);
                 ids.extend(owned_subplan_ids(below).into_iter().filter(is_init));
                 level.extend(under(below));
             }
@@ -1437,10 +1437,19 @@ fn node_exprs(kind: &NodeKind) -> Vec<&BoundExpr> {
 /// Whether `below` is planned as part of the query of `top`: at its level, or in a sub-select that PostgreSQL merges into it.
 fn same_query_level(parent: &PlanNode, below: &PlanNode) -> bool {
     let merged = |n: &PlanNode| matches!(&n.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| s.merged));
-    parent.level == below.level || merged(parent) || merged(below)
+    // The scan of a sub-query that was not merged ends its level: the init plans of the sub-query stay below it (PG
+    // attaches them to the top node of the sub-query's own plan).
+    let boundary = matches!(&parent.kind, NodeKind::Project(p) if p.scan.as_ref().is_some_and(|s| !s.merged));
+    (!boundary && parent.level == below.level) || merged(parent) || merged(below)
 }
 
 /// Sub-plan ids referenced by the node's own expressions (sorted, unique).
+/// Whether the sub-plan is an init plan for PostgreSQL, which never makes one of `ANY` or `ALL`, whether or not their
+/// rows are kept.
+fn shown_as_init_plan(def: &SubPlanDef) -> bool {
+    def.is_initplan && !matches!(def.kind, SubLinkKind::Any | SubLinkKind::All)
+}
+
 fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
     for e in node_exprs(&node.kind) {
@@ -1876,7 +1885,13 @@ fn yaml_scalar(v: &Val) -> String {
 
 /// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
 fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
-    tables.extend(crate::explain_names::scanned_table(node).map(|(table, _)| table.oid));
+    // Not `scanned_table`: a scan that returns no column of its table still reads it.
+    tables.extend(match &node.kind {
+        NodeKind::SeqScan(scan) => Some(scan.table.oid),
+        NodeKind::IndexScan(scan) => Some(scan.table.oid),
+        NodeKind::BitmapHeapScan(scan) => Some(scan.table.oid),
+        _ => None,
+    });
     *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
     for child in node.children() {
         scans_below(child, tables, removed);

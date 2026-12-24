@@ -52,12 +52,36 @@ use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
 use pgarbor_types::{Datum, TypeId};
 
+use pgarbor_sql::binder::rule_walk::walk_expr;
 use crate::context::{PlanContext, PlannerState};
+use crate::index::unread_attnum;
 
 /// Simplify one expression (module docs).
-pub fn simplify_expr(st: &mut PlannerState, e: BoundExpr) -> Result<BoundExpr> {
+pub fn simplify_expr(st: &mut PlannerState, mut e: BoundExpr) -> Result<BoundExpr> {
     let ctx = st.ctx;
-    simp(ctx, e, None)
+    // An expression over a grouping expression reads its value (PostgreSQL does from the parser on), so folding must
+    // not reach into it: `NOT (NOT a)` over `GROUP BY NOT a` is not `a`. A marker stands for it meanwhile.
+    let grouped = &st.grouped_values;
+    if !grouped.iter().any(|key| e != *key && e.any(&mut |x| x == key)) {
+        return simp(ctx, e, None);
+    }
+    let marker = |i: usize, ty| BoundExpr::column(0, 0, unread_attnum(i16::try_from(i + 2).unwrap_or(i16::MAX)), ty);
+    walk_expr(&mut e, 0, &mut |x, depth| {
+        let found = grouped.iter().position(|key| depth == 0 && x == key);
+        if let Some(i) = found {
+            *x = marker(i, x.ty);
+        }
+        Ok(found.is_some())
+    })?;
+    let mut e = simp(ctx, e, None)?;
+    walk_expr(&mut e, 0, &mut |x, _| {
+        let found = grouped.iter().enumerate().find(|(i, _)| *x == marker(*i, x.ty));
+        if let Some((_, key)) = found {
+            *x = key.clone();
+        }
+        Ok(found.is_some())
+    })?;
+    Ok(e)
 }
 
 /// Simplify a list of AND-ed quals: split top-level ANDs into conjuncts, simplify each, drop constant
@@ -178,6 +202,12 @@ fn simp_node(ctx: &PlanContext, e: BoundExpr, case_val: Option<&Datum>) -> Resul
                 return Ok(BoundExpr::constant(d, ty));
             }
             if never_called(&e) {
+                // The plan holds no call, and still depends on the function: CREATE OR REPLACE can end its strictness.
+                match &e.kind {
+                    ExprKind::FuncCall(f) => ctx.functions.note_folded(f.func),
+                    ExprKind::Op(o) => ctx.functions.note_folded(o.op.proc),
+                    _ => {}
+                }
                 return Ok(BoundExpr::constant(Datum::Null, ty));
             }
             if let ExprKind::FuncCall(call) = &e.kind {

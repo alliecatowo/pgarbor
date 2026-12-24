@@ -50,6 +50,10 @@ const EXPLAIN_TAG: &str = "EXPLAIN";
 const CREATE_TABLE_AS_TAG: &str = "CREATE TABLE AS";
 
 pub fn exec_explain(cx: &mut ExecContext, explain: &BoundExplain) -> Result<ExecResult> {
+    // PG `ExplainQuery`: the option list is checked before anything is planned or run.
+    if let Some(err) = &explain.option_error {
+        return Err(err.clone());
+    }
     let opts = &explain.options;
     let lines = match explain.statement.as_ref() {
         BoundStatement::Rewritten(rewritten) => {

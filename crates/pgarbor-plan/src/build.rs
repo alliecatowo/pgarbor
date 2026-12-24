@@ -521,11 +521,50 @@ fn add_presence_marker(plan: &mut LogicalPlan, rt: u32) {
 /// Copy of `sel` whose target list, HAVING and window expressions are constant-folded.
 fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<BoundSelect> {
     let mut out = sel.clone();
+    // What is read above the grouping, as written and as folded.
+    let mut grouped: Vec<(BoundExpr, BoundExpr)> = Vec::new();
+    for t in sel.group_by.exprs.iter().filter_map(|&i| sel.target_list.get(i)) {
+        let constant = !t.expr.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
+        // A constant is never absent but in a grouping set, and only one that was not written as such keeps its value.
+        let pulled = sel.group_by.sets.is_some() && st.pulled_grouping_keys.contains(&t.expr);
+        if matches!(t.expr.kind, ExprKind::Column(_) | ExprKind::Const(_)) || (constant && !pulled) {
+            continue;
+        }
+        let folded = simplify::simplify_expr(st, t.expr.clone())?;
+        if !matches!(folded.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+            st.grouped_values.push(folded.clone());
+        }
+        grouped.push((t.expr.clone(), folded));
+    }
+    // A written form that folds to something else is replaced first, or folding what is over it would reach into it.
+    let changed: Vec<(BoundExpr, BoundExpr)> = grouped.into_iter().filter(|(written, folded)| written != folded).collect();
+    let marker = |i: usize, ty| BoundExpr::column(1, 0, crate::index::unread_attnum(i16::try_from(i + 2).unwrap_or(i16::MAX)), ty);
+    let fold = |st: &mut PlannerState, mut e: BoundExpr| -> Result<BoundExpr> {
+        if !changed.iter().any(|(written, _)| e != *written && e.any(&mut |x| x == written)) {
+            return simplify::simplify_expr(st, e);
+        }
+        walk_expr(&mut e, 0, &mut |x, depth| {
+            let found = changed.iter().position(|(written, _)| depth == 0 && x == written);
+            if let Some(i) = found {
+                *x = marker(i, x.ty);
+            }
+            Ok(found.is_some())
+        })?;
+        let mut e = simplify::simplify_expr(st, e)?;
+        walk_expr(&mut e, 0, &mut |x, _| {
+            let found = changed.iter().enumerate().find(|(i, _)| *x == marker(*i, x.ty));
+            if let Some((_, (_, folded))) = found {
+                *x = folded.clone();
+            }
+            Ok(found.is_some())
+        })?;
+        Ok(e)
+    };
     for t in out.target_list.iter_mut() {
-        t.expr = simplify::simplify_expr(st, t.expr.clone())?;
+        t.expr = fold(st, t.expr.clone())?;
     }
     if let Some(h) = out.having.take() {
-        out.having = Some(simplify::simplify_expr(st, h)?);
+        out.having = Some(fold(st, h)?);
     }
     for w in out.windows.iter_mut() {
         for e in w.partition_by.iter_mut() {
