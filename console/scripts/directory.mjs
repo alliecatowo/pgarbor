@@ -114,7 +114,10 @@ const single = {
   BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
   DATABASE_URL: "postgres://pgarbor_web@localhost/directory",
 };
-assert.equal(singleTenantFor("Console.example.org", single)?.provider, "vercel");
+assert.equal(
+  singleTenantFor("Console.example.org", single)?.provider,
+  "vercel",
+);
 for (const host of [null, "preview.example.org", "console.example.org:8443"])
   assert.equal(singleTenantFor(host, single), null);
 assert.equal(
@@ -125,6 +128,42 @@ assert.equal(
   null,
 );
 assert.equal(identityProvider({ ...vercel, VERCEL_ENV: "" }), null);
+import { canCreate, canRegister, creators } from "../lib/admission.ts";
+const person = { email: "lee@example.org", emailVerified: true };
+const restricted = creators(
+  "Lee@example.org, data+pilot@example.org",
+  "workforce",
+);
+assert.equal(canCreate(restricted, person), true);
+assert.equal(canCreate(restricted, { ...person, emailVerified: false }), false);
+assert.equal(
+  canCreate(restricted, { ...person, email: "data@example.org" }),
+  false,
+);
+assert.equal(canCreate(creators("", "github"), person), false);
+assert.equal(canCreate(creators(undefined, "github"), person), true);
+assert.equal(
+  canCreate(singleTenantFor("console.example.org", single).creators, person),
+  false,
+);
+assert.equal(
+  await canRegister(restricted, { ...person, emailVerified: false }, null),
+  false,
+);
+for (const raw of [
+  "*@example.org",
+  "lee@example.org,",
+  "lee",
+  "x@y.z,".repeat(100) + "a@b.c",
+]) {
+  assert.equal(
+    singleTenantFor("console.example.org", {
+      ...single,
+      PGARBOR_ORGANIZATION_CREATORS: raw,
+    }),
+    null,
+  );
+}
 const hosted = (name) => ({
   BETTER_AUTH_URL: "https://" + name + ".example.org",
   BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
@@ -138,6 +177,13 @@ const maple = hosted("maple"),
   forest = hosted("forest");
 const hosts = (second) => directoryForHosts(JSON.stringify([maple, second]));
 assert.equal(hosts(forest).size, 2);
+const isolated = hosts({ ...forest, PGARBOR_ORGANIZATION_CREATORS: "" });
+assert.equal(isolated.get("maple.example.org").creators, null);
+assert.equal(isolated.get("forest.example.org").creators.size, 0);
+assert.throws(() => hosts({ ...forest, PGARBOR_ORGANIZATION_CREATORS: "*" }));
+console.log(
+  "Verified organization creators, closed enrollment and per-directory defaults passed",
+);
 for (const key of [
   "BETTER_AUTH_URL",
   "BETTER_AUTH_SECRET",

@@ -68,6 +68,7 @@ export async function check({
     BETTER_AUTH_SECRET: opts.secret,
     BETTER_AUTH_URL: origin,
     ...provider.env,
+    PGARBOR_ORGANIZATION_CREATORS: "owner@example.org",
 
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
@@ -75,6 +76,7 @@ export async function check({
     env,
     {
       ...provider.second,
+      PGARBOR_ORGANIZATION_CREATORS: "Lee@Example.org",
       BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
       BETTER_AUTH_URL: secondOrigin,
       DATABASE_URL:

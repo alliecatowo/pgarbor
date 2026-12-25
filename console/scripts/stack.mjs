@@ -112,6 +112,7 @@ async function main() {
     PGARBOR_OIDC_CLIENT_ID,
     PGARBOR_OIDC_CLIENT_SECRET,
     PGARBOR_OIDC_ISSUER,
+    PGARBOR_ORGANIZATION_CREATORS,
   } = JSON.parse(readFileSync(file("identity.json"), "utf8"));
   const keys = file("keys.json");
   const first = !existsSync(keys);
@@ -140,6 +141,7 @@ async function main() {
         PGARBOR_OIDC_CLIENT_ID,
         PGARBOR_OIDC_CLIENT_SECRET,
         PGARBOR_OIDC_ISSUER,
+        PGARBOR_ORGANIZATION_CREATORS,
         DATABASE_URL: db("pgarbor_web"),
         PGARBOR_EXPORT_ONLY: exportOnly ? "1" : undefined,
       },

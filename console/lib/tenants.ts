@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { identityProvider } from "./identity.ts";
+import { creators, type Creators } from "./admission.ts";
 
 type Settings = Record<string, string | undefined>;
 export type Tenant = {
   bound: boolean;
+  creators: Creators;
   origin: string;
   database: string;
   secret: string;
@@ -27,7 +29,14 @@ function parse(e: Settings): Tenant | null {
     !provider
   )
     return null;
+  let allowed;
+  try {
+    allowed = creators(e.PGARBOR_ORGANIZATION_CREATORS, provider);
+  } catch {
+    return null;
+  }
   return {
+    creators: allowed,
     bound: false,
     origin: new URL(origin).origin,
     secret,

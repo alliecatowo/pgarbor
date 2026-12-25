@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { Pool } from "pg";
 import { betterAuth } from "better-auth";
 import { setup } from "./runtime-roles.mjs";
+import { canRegister } from "../lib/admission.ts";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
@@ -161,6 +162,25 @@ try {
     body: { name: "Research", organizationId },
     headers,
   });
+  const recipient = { email: "pending@example.org", emailVerified: true };
+  const invitation = await api.createInvitation({
+    headers,
+    body: { organizationId, email: recipient.email, role: "member" },
+  });
+  const admitted = (person) => canRegister(new Set(), person, web);
+  assert.equal(await admitted(recipient), true);
+  assert.equal(await admitted({ ...recipient, emailVerified: false }), false);
+  assert.equal(
+    await admitted({ ...recipient, email: "else@example.org" }),
+    false,
+  );
+  await pool.query(
+    'UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP WHERE id = $1',
+    [invitation.id],
+  );
+  assert.equal(await admitted(recipient), false);
+  await pool.query("DELETE FROM invitation WHERE id = $1", [invitation.id]);
+  console.log("Verified recipient and invitation expiry passed");
   const actor = { userId, organizationId };
   const call = (data, id, scope = team.id) =>
     projects(
@@ -510,6 +530,11 @@ try {
   console.log(
     "Provision, restart, copy, CLI export, quota, membership and revocation passed",
   );
+} catch (error) {
+  // Next installs an uncaught exception handler. Preserve CI failure even
+  // when that handler logs the error and lets the process finish normally.
+  process.exitCode = 1;
+  throw error;
 } finally {
   try {
     await web?.end();

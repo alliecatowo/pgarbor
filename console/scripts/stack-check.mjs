@@ -113,7 +113,11 @@ try {
   provider = await keycloak(file, origin, "https://localhost");
   await writeFile(
     file("identity.json"),
-    JSON.stringify({ BETTER_AUTH_URL: origin, ...provider.env }),
+    JSON.stringify({
+      BETTER_AUTH_URL: origin,
+      ...provider.env,
+      PGARBOR_ORGANIZATION_CREATORS: "lee@example.org",
+    }),
     { mode: 0o600 },
   );
   await start();
@@ -324,7 +328,11 @@ try {
   expect(mismatch.stderr).toContain("already bound to a different tenant");
   await writeFile(
     file("identity.json"),
-    JSON.stringify({ BETTER_AUTH_URL: origin, ...provider.env }),
+    JSON.stringify({
+      BETTER_AUTH_URL: origin,
+      ...provider.env,
+      PGARBOR_ORGANIZATION_CREATORS: "",
+    }),
   );
   async function openSnapshot() {
     const tab = context.waitForEvent("page");
@@ -342,6 +350,12 @@ try {
   await expect(
     page.getByText("Export-only mode", { exact: true }),
   ).toBeVisible();
+  const policy = await page.request.get(origin + "/api/directory/access");
+  expect(await policy.json()).toEqual({
+    invitationOnly: true,
+    canCreate: false,
+  });
+  await expect(page.getByLabel("Organization name")).toHaveCount(0);
   await expect(link).toHaveAttribute("href", href);
   for (const name of ["New project", "Copy", "Run on server", "Copy CI URL"]) {
     await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
@@ -397,6 +411,14 @@ try {
     true,
   );
   await stop();
+  await writeFile(
+    file("identity.json"),
+    JSON.stringify({
+      BETTER_AUTH_URL: origin,
+      ...provider.env,
+      PGARBOR_ORGANIZATION_CREATORS: "lee@example.org",
+    }),
+  );
   await start("resume");
   expect(
     (await (await context.request.get(api + "/projects")).json()).serverSql,
