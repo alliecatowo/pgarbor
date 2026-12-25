@@ -14,7 +14,7 @@ Keep the CLI dashboard usable offline.
 | /docs and /docs/[slug] | Render existing guides, searchable from the header | Server loads approved Markdown by slug, unknown pages return 404 |
 | /pricing | Show proposed plans and limits from the shared catalog | Coming soon, no checkout |
 | /demo | Open the festival workspace directly | Browser worker only, no uploads or tenant credentials |
-| Console / | Open local files or a configured private workspace | Resolve identity per request, keep server execution explicitly opt-in |
+| Public /console and private / | Open local files or a configured private workspace | Resolve identity per request, keep server execution explicitly opt-in |
 
 ## Removal order
 

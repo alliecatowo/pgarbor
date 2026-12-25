@@ -9,14 +9,14 @@ weight = 20
 |---|---|
 | `init FILE` (alias `create`) | Create a database file |
 | `exec FILE -c SQL` | Run SQL from `-c`, `-f FILE` or stdin. Use `--command-stdin` to send stdin as a single command like `-c`; `--format table\|csv\|json` |
-| `dashboard start` | [Start the local console](@/docs/dashboard.md) with `--dir DIR` and optional `--port PORT` |
+| `dashboard start` | [Start the local console](/docs/dashboard/) with `--dir DIR` and optional `--port PORT` |
 | `shell FILE` | Interactive SQL shell |
 | `serve FILE` | Serve a branch over the PostgreSQL wire protocol |
 | `status`, `inspect`, `doctor` | Summarise, report structure and space, diagnose problems |
 | `verify` | Check checksums and structure |
 | `compact` | Rewrite the file keeping only reachable pages |
 | `dump`, `import` | Write and replay plain SQL |
-| `branch ...` | [Branch management](@/docs/branching.md) |
+| `branch ...` | [Branch management](/docs/branching/) |
 | `version` | Version and build information |
 
 ## Which database and branch

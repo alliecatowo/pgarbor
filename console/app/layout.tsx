@@ -3,7 +3,14 @@ import { GeistSans } from "geist/font/sans";
 import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 export const metadata: Metadata = {
-  title: "PGArbor Console",
+  metadataBase: new URL("https://pgarbor.vercel.app"),
+  title: {
+    default:
+      process.env.PGARBOR_SURFACE === "site"
+        ? "PGArbor · Branch your database"
+        : "PGArbor Console",
+    template: "%s · PGArbor",
+  },
   description:
     "Branch a database, test a change, and inspect the result right here in your browser.",
 };

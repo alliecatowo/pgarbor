@@ -7,7 +7,7 @@ Give an agent a disposable database to inspect. The [plugin](https://github.com/
 
 ## Connect a file
 
-[Install the CLI](@/docs/quickstart.md) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and save its absolute path.
+[Install the CLI](/docs/quickstart/) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and save its absolute path.
 
 ```sh
 pgarbor init sample.pga
@@ -36,7 +36,7 @@ claude
 
 Ask the agent to “Use PGArbor MCP to list branches and public tables, then show stock for tree 1 on main.” Expect 8. The four tools are `branches`, `tables`, `schema_diff` and `query`. Each call starts a separate process. Schema comparisons show changes since the fork. Compare selected rows by querying each branch.
 
-Next, ask “Use the CLI skill on sample.pga to fork rehearsal from main and add one unit to tree 1 there. Verify both values and stop before apply.” This step needs separate shell permission. You should see 9 on rehearsal and 8 on main. [Review the branch rules](@/docs/branching.md) before applying changes.
+Next, ask “Use the CLI skill on sample.pga to fork rehearsal from main and add one unit to tree 1 there. Verify both values and stop before apply.” This step needs separate shell permission. You should see 9 on rehearsal and 8 on main. [Review the branch rules](/docs/branching/) before applying changes.
 
 ## Troubleshooting
 

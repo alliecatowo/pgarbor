@@ -1,0 +1,502 @@
+@scope (.product) {
+  :scope {
+    --ink: #103e2c;
+    --accent-ink: #197549;
+    --soft: #52695e;
+    color: var(--ink);
+    font-size: 16px;
+    background: #fff;
+    letter-spacing: -0.012em;
+  }
+  .bound {
+    width: min(1180px, 90%);
+    margin-inline: auto;
+  }
+  :scope header {
+    border-bottom: 1px solid #e7eee6;
+    background: #fff;
+  }
+  .mast,
+  .links,
+  .actions,
+  :scope .site-brand,
+  :scope .cta,
+  .links a,
+  .version,
+  .actions a,
+  .kicker,
+  .local,
+  .turn,
+  :scope footer {
+    display: flex;
+    align-items: center;
+  }
+  .mast {
+    min-height: 78px;
+    gap: 26px;
+  }
+  .site-brand {
+    font-weight: 750;
+    letter-spacing: -0.055em;
+    font-size: 24px;
+    gap: 9px;
+  }
+  .links {
+    gap: 28px;
+    margin-right: auto;
+    margin-left: 20px;
+    font-size: 14px;
+    font-weight: 540;
+  }
+  .links a {
+    gap: 4px;
+  }
+  :scope a:hover {
+    color: #1b9251;
+  }
+  .finder {
+    color: var(--soft);
+    font-weight: 450;
+    gap: 10px;
+  }
+  :scope .cta {
+    background: #123e2c;
+    color: #fff;
+    border-radius: 10px;
+    gap: 10px;
+    font-size: 14px;
+    font-weight: 550;
+    padding: 11px 17px;
+  }
+  :scope .cta:hover {
+    background: #1b6341;
+    color: white;
+  }
+  .opening,
+  .install {
+    display: grid;
+    grid-template-columns: 46% 54%;
+    align-items: center;
+  }
+  .opening {
+    padding-block: clamp(65px, 8vw, 126px);
+    overflow: visible;
+  }
+  .opening > div {
+    position: relative;
+    z-index: 1;
+  }
+  .version,
+  .kicker,
+  .byline,
+  .edit {
+    font-size: 13px;
+  }
+  .version {
+    display: inline-flex;
+    gap: 9px;
+    background: #f1f7ee;
+    border: 1px solid #dbe9d8;
+    padding: 6px 12px;
+    border-radius: 30px;
+    font-weight: 550;
+  }
+  .version span {
+    width: 7px;
+    height: 7px;
+    background: #409552;
+    border-radius: 100%;
+  }
+  :scope h1,
+  :scope h2,
+  :scope h3 {
+    letter-spacing: -0.055em;
+    font-weight: 590;
+    line-height: 1.07;
+    color: var(--ink);
+    text-wrap: balance;
+  }
+  :scope h1 {
+    font-size: clamp(54px, 6.25vw, 91px);
+    margin: 22px 0;
+  }
+  :scope h1 em {
+    font-family: Georgia, serif;
+    color: #267e4d;
+    font-weight: 400;
+    letter-spacing: -0.056em;
+    font-size: 1.12em;
+  }
+  :scope .lede,
+  .paths p,
+  .install p:not(.kicker),
+  .local p {
+    line-height: 1.57;
+    color: var(--soft);
+  }
+  :scope .lede {
+    font-size: clamp(18px, 1.5vw, 22px);
+    max-width: 490px;
+  }
+  .actions {
+    gap: 30px;
+    font-weight: 550;
+    margin: 30px 0 19px;
+  }
+  .actions a {
+    gap: 8px;
+  }
+  .actions .cta {
+    font-size: 16px;
+    padding: 15px 22px;
+  }
+  .byline {
+    color: #64796e;
+  }
+  .arbor {
+    width: 110%;
+    max-width: 110%;
+    margin-left: -4%;
+    height: auto;
+  }
+  :scope {
+    overflow: clip;
+  }
+  .use,
+  .install,
+  .rates {
+    padding-block: clamp(55px, 7vw, 104px);
+  }
+  .kicker {
+    gap: 9px;
+    font-family: var(--font-geist-mono);
+    color: var(--accent-ink);
+    text-transform: uppercase;
+    letter-spacing: 0.09em;
+    font-size: 12px;
+    font-weight: 560;
+  }
+  :scope h2 {
+    font-size: clamp(35px, 3.7vw, 54px);
+    margin: 20px 0;
+  }
+  .install p:not(.kicker) {
+    max-width: 400px;
+    margin: 0 25px 23px 0;
+    font-size: 17px;
+  }
+  .paths a,
+  .install a,
+  .local a,
+  .prose a,
+  .rates a {
+    color: var(--accent-ink);
+    font-weight: 560;
+  }
+  .turn,
+  .local {
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .use h2 {
+    max-width: 710px;
+  }
+  .paths {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 44px;
+    margin-top: 50px;
+  }
+  .paths article {
+    border-top: 1px solid #cddbd2;
+    padding-top: 28px;
+  }
+  .paths svg {
+    color: #23774a;
+  }
+  .paths h3 {
+    font-size: 25px;
+    margin: 20px 0 14px;
+    letter-spacing: -0.035em;
+  }
+  .paths p {
+    margin-bottom: 20px;
+  }
+  .install,
+  :scope footer {
+    border-top: 1px solid #dae6db;
+  }
+  :scope footer {
+    padding-block: 38px;
+    gap: 24px;
+    color: #557063;
+    flex-wrap: wrap;
+    font-size: 14px;
+  }
+  :scope footer b {
+    margin-right: auto;
+  }
+  .snippet {
+    position: relative;
+    min-width: 0;
+    color: #e3f8e8;
+    background: #102d24;
+    border-radius: 12px;
+    margin: 20px 0;
+  }
+  .snippet pre {
+    overflow-x: auto;
+    padding: 48px 20px 22px;
+    font: 14px/1.72 var(--font-geist-mono);
+    letter-spacing: -0.015em;
+  }
+  .snippet button {
+    position: absolute;
+    right: 8px;
+    top: 7px;
+    font-size: 12px;
+    color: #d0eada;
+  }
+  .snippet button:hover {
+    background: #214838;
+  }
+  .guides {
+    display: grid;
+    grid-template-columns: 235px minmax(0, 780px);
+    gap: clamp(32px, 6vw, 92px);
+    padding-block: 58px 100px;
+    align-items: start;
+  }
+  .toc {
+    position: sticky;
+    top: 24px;
+  }
+  .toc .kicker {
+    margin: 0 10px 18px;
+  }
+  .toc a {
+    display: block;
+    border-radius: 7px;
+    padding: 8px 12px;
+    font-size: 15px;
+    color: #4e6458;
+    font-weight: 480;
+  }
+  .toc [aria-current],
+  .toc a:hover {
+    background: #edf6ec;
+    color: var(--accent-ink);
+    font-weight: 580;
+  }
+  .prose {
+    min-width: 0;
+    line-height: 1.75;
+    overflow-wrap: anywhere;
+    color: #334d41;
+  }
+  .prose h1 {
+    font-size: clamp(38px, 4vw, 56px);
+    margin-bottom: 30px;
+  }
+  .prose h2,
+  .rates .panel h2 {
+    font-size: 28px;
+    letter-spacing: -0.035em;
+    margin: 44px 0 18px;
+  }
+  .prose h3 {
+    font-size: 21px;
+    margin: 28px 0 12px;
+    letter-spacing: -0.025em;
+  }
+  .prose p,
+  .prose ul,
+  .prose ol {
+    margin-bottom: 18px;
+  }
+  .prose ul,
+  .prose ol {
+    padding-left: 24px;
+    list-style: disc;
+  }
+  .prose ol {
+    list-style: decimal;
+  }
+  .prose li {
+    margin-block: 7px;
+  }
+  .prose a {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+  .prose :not(pre) > code {
+    background: #edf3ed;
+    border-radius: 5px;
+    padding: 2px 4px;
+    font-size: 0.88em;
+  }
+  .prose img {
+    border: 1px solid var(--border);
+    border-radius: 14px;
+  }
+  .table-scroll {
+    overflow: auto;
+    margin-bottom: 24px;
+  }
+  .prose table {
+    font-size: 14px;
+    width: 100%;
+    min-width: 440px;
+    text-align: left;
+  }
+  .prose th,
+  .prose td {
+    border-bottom: 1px solid var(--border);
+    padding: 10px;
+  }
+  .turn {
+    margin: 44px 0 22px;
+    border-top: 1px solid var(--border);
+    padding-top: 16px;
+  }
+  .rates {
+    max-width: 960px;
+  }
+  .rates .lede {
+    max-width: 700px;
+  }
+  .rates .local {
+    padding: 24px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    margin: 32px 0;
+    flex-wrap: wrap;
+  }
+  .rates .panel h2 {
+    margin: 0;
+  }
+  @media (max-width: 940px) {
+    .mast {
+      gap: 15px;
+    }
+    .links {
+      gap: 16px;
+      margin-left: 0;
+    }
+    .finder span,
+    .finder kbd {
+      display: none;
+    }
+    .opening,
+    .install {
+      grid-template-columns: 1fr;
+    }
+    .opening {
+      padding-bottom: 30px;
+    }
+    .arbor {
+      width: 100%;
+      margin: 0 auto;
+      max-width: 660px;
+    }
+    .install {
+      gap: 30px;
+    }
+    .install p:not(.kicker) {
+      max-width: 620px;
+    }
+    .guides {
+      grid-template-columns: 190px minmax(0, 1fr);
+      gap: 30px;
+    }
+    .paths {
+      gap: 24px;
+    }
+    .paths h3 {
+      font-size: 21px;
+    }
+  }
+  @media (max-width: 740px) {
+    .mast {
+      padding: 14px 0;
+      flex-wrap: wrap;
+      gap: 12px;
+    }
+    .links {
+      order: 3;
+      width: 100%;
+      justify-content: space-between;
+      font-size: 13px;
+      gap: 6px;
+    }
+    .site-brand {
+      margin-right: auto;
+      font-size: 20px;
+    }
+    .mast .cta {
+      padding: 8px 11px;
+      font-size: 13px;
+    }
+    .opening {
+      padding-top: 42px;
+    }
+    :scope h1 {
+      font-size: clamp(43px, 11.5vw, 72px);
+    }
+    .actions {
+      gap: 18px;
+      font-size: 14px;
+    }
+    .actions .cta {
+      padding: 12px 14px;
+      font-size: 14px;
+    }
+    .paths,
+    .guides {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .guides {
+      padding-top: 24px;
+    }
+    .toc {
+      position: static;
+      min-width: 0;
+    }
+    .toc .kicker {
+      display: none;
+    }
+    .toc > div {
+      display: flex;
+      overflow: auto;
+      white-space: nowrap;
+    }
+    .toc a {
+      font-size: 14px;
+    }
+    .prose h1 {
+      font-size: 38px;
+    }
+    .paths article {
+      padding-bottom: 10px;
+    }
+    :scope footer {
+      gap: 15px;
+    }
+    :scope footer b {
+      width: 100%;
+    }
+    .install,
+    .opening {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .rates .panel h2 {
+      font-size: 21px;
+    }
+    .snippet pre {
+      font-size: 13px;
+    }
+    .prose {
+      font-size: 15px;
+    }
+  }
+}

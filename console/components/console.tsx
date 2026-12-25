@@ -227,7 +227,8 @@ function Workspace({
     };
     if (
       !identity &&
-      new URLSearchParams(location.search).get("playground") === "festival"
+      (location.pathname.replace(/\/$/, "") === "/demo" ||
+        new URLSearchParams(location.search).get("playground") === "festival")
     ) {
       job.current = {
         start: true,
@@ -332,11 +333,7 @@ function Workspace({
           Console
         </span>
         <div className="grow" />
-        <a
-          href="https://pgarbor.vercel.app/docs/"
-          target="_blank"
-          rel="noreferrer"
-        >
+        <a href="/docs" target="_blank" rel="noreferrer">
           <BookOpen />
           Docs
           <ArrowUpRight />

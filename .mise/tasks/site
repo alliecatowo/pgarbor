@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+#MISE description="Serve or build the product routes in the Next.js app"
+set -euo pipefail
+unset PGARBOR_TENANTS
+export PGARBOR_SURFACE=site
+case "${1:-build}" in
+  build) exec mise run platform build ;;
+  dev)
+    mise run wasm
+    cd console
+    pnpm install --frozen-lockfile
+    node scripts/runtime.mjs
+    exec pnpm dev --hostname 127.0.0.1 --port 8149 ;;
+  *) echo 'Use mise run site [build|dev]' >&2; exit 2 ;;
+esac

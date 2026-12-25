@@ -8,7 +8,6 @@ pnpm = "12.18.0"
 python = "3.14.10"
 uv = "0.13.7"
 go = "1.27.3"
-zola = "0.23.6"
 "github:wasm-bindgen/wasm-bindgen" = "0.2.129"
 "github:nextest-rs/nextest" = "cargo-nextest-0.9.151"
 gh = "2.103.3"
@@ -34,10 +33,6 @@ rustup target add wasm32-unknown-unknown
 sh demo/build.sh
 node demo/test-node.mjs
 """
-
-[tasks.site]
-description = "Assemble Zola docs, editor and engine (pass -- --base-url URL)"
-run = 'rustup target add wasm32-unknown-unknown && sh site/build.sh'
 
 [tasks.dashboard]
 description = "Start the local console (optional -- --dir PATH)"

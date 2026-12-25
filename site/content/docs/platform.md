@@ -18,7 +18,7 @@ The useful handoff is a reproducible fixture. A reviewer should be able to downl
 
 ## Try the web console
 
-Open the [PGArbor console](https://pgarbor-console.vercel.app/). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
+Open the [PGArbor console](/console). Create a branch called `ticket-price`. Under **Examples**, choose **Raise one ticket price**, then run the SQL. Choose **Compare**, select `main` and the `shows` table. The two rows show the old and new prices. The SQL runs in your browser. Refreshing clears the session.
 
 Choose **Files → Save .pga copy** before reloading to keep both branches. Verify the download and query it with the CLI.
 
@@ -59,7 +59,7 @@ The test checks that two people with the same email at different organizations o
 
 ## What has to be true before production?
 
-- **Compatibility.** Run your application's SQL and drivers against PostgreSQL and PGArbor. [Review known differences](@/docs/compatibility.md).
+- **Compatibility.** Run your application's SQL and drivers against PostgreSQL and PGArbor. [Review known differences](/docs/compatibility/).
 - **Recovery.** Store independent backups outside the failure domain. Restore into a fresh project, check the application and measure both downtime and data loss. A snapshot on the same disk cannot cover a lost volume.
 - **Isolation.** Require encrypted connections, scoped identities, tenant isolation, resource budgets and audited access. The current wire server lacks TLS.
 - **Operations.** Monitor errors, latency, disk growth, backup age and restore success. Page the team on sustained failures. Publish incident history and measured recovery targets before promising service levels.
@@ -68,4 +68,4 @@ The test checks that two people with the same email at different organizations o
 
 Use [workplace sign-in](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) and [GitHub Actions workload identity](https://github.com/alliecatowo/pgarbor/tree/main/.github/actions/fixture) for people and CI. [Monitor the worker](https://github.com/alliecatowo/pgarbor/tree/main/console#monitor-the-private-pilot) with Prometheus, Grafana and OpenTelemetry. These are separate from database query instrumentation. No production integration or hosted account is offered here.
 
-[Compare proposed plans](@/pricing.md) · [Read the launch checklist](https://github.com/alliecatowo/pgarbor/blob/main/docs/COMMERCIAL.md)
+[Compare proposed plans](/pricing/) · [Read the launch checklist](https://github.com/alliecatowo/pgarbor/blob/main/docs/COMMERCIAL.md)
