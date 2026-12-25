@@ -472,6 +472,26 @@ pub(crate) fn exhausted_rowids(relid: RelId) -> PgError {
     )
 }
 
+/// Where the OID counter of a branch starts: above everything its databases hold.
+fn first_oid(engine: &crate::engine::Engine, branch: BranchId, database: Oid, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
+            let head = engine.branch_head(&branch, database)?;
+            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID).max(first_free_relid(&head.tree)?);
+            for database in &head.record.extra_databases {
+                let tree = head.snapshot.tree(database.root)?;
+                next = next.max(seed(&tree)?).max(first_free_relid(&tree)?);
+            }
+            Ok(next)
+}
+
+/// The OID [`next_oid`] would hand out next; nothing is allocated.
+pub fn peek_next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<Oid> {
+    let engine = txn.engine();
+    match engine.ids().next_oid_of(txn.branch(), SHARED_DATABASE_OID) {
+        Some(next) => Ok(next),
+        None => first_oid(engine, txn.branch(), SHARED_DATABASE_OID, seed),
+    }
+}
+
 /// Next OID for the txn's branch. As in PostgreSQL there is one counter for all databases, so a
 /// shared object never takes the OID of a local one. `seed` is called once per branch per process,
 /// on the latest head tree of every database, and must return the smallest OID not used by any
@@ -483,15 +503,7 @@ pub fn next_oid(txn: &Txn, seed: &dyn Fn(&dyn KvRead) -> Result<Oid>) -> Result<
     let mut map = ids.oids.lock().unwrap_or_else(|e| e.into_inner());
     let cur = match map.get(&key) {
         Some(v) => *v,
-        None => {
-            let head = engine.branch_head(&key.0, key.1)?;
-            let mut next = seed(&head.tree)?.max(FIRST_NORMAL_OID).max(first_free_relid(&head.tree)?);
-            for database in &head.record.extra_databases {
-                let tree = head.snapshot.tree(database.root)?;
-                next = next.max(seed(&tree)?).max(first_free_relid(&tree)?);
-            }
-            next
-        }
+        None => first_oid(engine, key.0, key.1, seed)?,
     };
     if cur == Oid::MAX {
         return Err(PgError::new(

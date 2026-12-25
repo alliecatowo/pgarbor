@@ -1,16 +1,16 @@
 //! Generic file access functions (PostgreSQL `utils/adt/genfile.c`) and `pg_current_logfile`
 //! (`utils/adt/misc.c`).
 //!
-//! A PGArbor database is one file, not a directory of files, so these functions see an empty data
-//! directory that came into being when the server started. No path is ever looked up on the host:
+//! A PGArbor database is one file, so its data directory holds that file and, while a server runs, the
+//! server's lock file (`postmaster.pid`). No other path is ever looked up on the host:
 //!
-//! - a path in the data directory names nothing, which is NULL, no rows, or PostgreSQL's 58P01;
+//! - any other path in the data directory names nothing, which is NULL, no rows, or PostgreSQL's 58P01;
 //! - `.` is the data directory itself;
 //! - a path out of it fails as in PostgreSQL for a role without the privileges of
 //!   `pg_read_server_files`. A role with them could read the host file in PostgreSQL, which PGArbor
 //!   does not support: 0A000, because "no such file" could be untrue;
-//! - the listings of directories that initdb makes (`pg_wal`, `pg_logical/snapshots`, ...) have no rows:
-//!   they never fail in PostgreSQL, and PGArbor writes none of the files they list.
+//! - there is no write-ahead log and there are no relation files: the listings of the directories initdb
+//!   makes (`pg_wal`, `pg_logical/snapshots`, ...) have no rows.
 //!
 //! EXECUTE on all of them is revoked from PUBLIC; the caller checks that.
 use super::CatalogCallCtx;
@@ -19,25 +19,29 @@ use crate::builtin;
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_types::catalog_data::BuiltinProc;
 use pgarbor_types::Datum;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::path::{Path, PathBuf};
 
 pub const NAMES: &[&str] = pgarbor_types::func::SERVER_FILE_PROCS;
 
 const PG_READ_SERVER_FILES: Oid = 4569;
+/// Microseconds from the Unix epoch to PostgreSQL's.
+const PG_EPOCH_US: i64 = 946_684_800_000_000;
 /// The largest request PostgreSQL can return in one datum: `MaxAllocSize - VARHDRSZ`.
 const MAX_READ: i64 = 0x3fff_ffff - 4;
 
 /// Scalar dispatch on `proc.name`. All but `pg_current_logfile` are strict.
 pub fn call(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Result<Datum> {
     match (proc.name, args) {
-        ("pg_read_file" | "pg_read_binary_file", [path]) => read(ctx, proc, path, None, false),
+        ("pg_read_file" | "pg_read_binary_file", [path]) => read(ctx, proc, path, 0, None, false),
         ("pg_read_file" | "pg_read_binary_file", [path, Datum::Bool(missing_ok)]) => {
-            read(ctx, proc, path, None, *missing_ok)
+            read(ctx, proc, path, 0, None, *missing_ok)
         }
-        ("pg_read_file" | "pg_read_binary_file", [path, Datum::Int8(_), Datum::Int8(length)]) => {
-            read(ctx, proc, path, Some(*length), false)
+        ("pg_read_file" | "pg_read_binary_file", [path, Datum::Int8(offset), Datum::Int8(length)]) => {
+            read(ctx, proc, path, *offset, Some(*length), false)
         }
-        ("pg_read_file" | "pg_read_binary_file", [path, Datum::Int8(_), Datum::Int8(length), Datum::Bool(missing_ok)]) => {
-            read(ctx, proc, path, Some(*length), *missing_ok)
+        ("pg_read_file" | "pg_read_binary_file", [path, Datum::Int8(offset), Datum::Int8(length), Datum::Bool(missing_ok)]) => {
+            read(ctx, proc, path, *offset, Some(*length), *missing_ok)
         }
         ("pg_stat_file", [path]) => stat(ctx, proc, path, false),
         ("pg_stat_file", [path, Datum::Bool(missing_ok)]) => stat(ctx, proc, path, *missing_ok),
@@ -64,9 +68,9 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
         }
         ("pg_ls_logdir", []) => {
             let directory = ctx.session.setting("log_directory")?.unwrap_or_default();
-            match locate(&canonicalize(&directory)) {
+            match locate_name(&canonicalize(&directory)) {
                 Place::DataDirectory => Ok(Vec::new()),
-                Place::Missing => Err(cannot_open_directory(&directory)),
+                Place::File(_) | Place::Missing => Err(cannot_open_directory(&directory)),
                 Place::Outside => Err(outside()),
             }
         }
@@ -94,9 +98,16 @@ pub fn call_set(ctx: &CatalogCallCtx, proc: &BuiltinProc, args: &[Datum]) -> Res
     }
 }
 
-/// `pg_read_file` and `pg_read_binary_file`. `length` is `None` for a read to the end of the file. The
-/// offset has no effect: nothing here has contents to seek in.
-fn read(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, length: Option<i64>, missing_ok: bool) -> Result<Datum> {
+/// `pg_read_file` and `pg_read_binary_file`. `length` is `None` for a read to the end of the file; a
+/// negative offset counts from the end.
+fn read(
+    ctx: &CatalogCallCtx,
+    proc: &BuiltinProc,
+    path: &Datum,
+    offset: i64,
+    length: Option<i64>,
+    missing_ok: bool,
+) -> Result<Datum> {
     let invalid = |message: &str| Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message));
     if length.is_some_and(|l| l < 0) {
         return invalid("requested length cannot be negative");
@@ -105,25 +116,50 @@ fn read(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, length: Option<i
     if length.is_some_and(|l| l > MAX_READ) {
         return invalid("requested length too large");
     }
-    match locate(&path) {
-        // A directory can be opened; only reading from it fails.
-        Place::DataDirectory if length == Some(0) => {
-            Ok(if proc.name == "pg_read_file" { Datum::text("") } else { Datum::Bytea(Vec::new()) })
+    let result = |bytes: Vec<u8>| {
+        if proc.name != "pg_read_file" {
+            return Ok(Datum::Bytea(bytes));
         }
+        String::from_utf8(bytes).map(Datum::text).map_err(|_| {
+            PgError::new(SqlState::CHARACTER_NOT_IN_REPERTOIRE, "invalid byte sequence for encoding \"UTF8\"")
+        })
+    };
+    match locate(ctx, &path) {
+        // A directory can be opened; only reading from it fails.
+        Place::DataDirectory if length == Some(0) => result(Vec::new()),
         Place::DataDirectory => Err(PgError::new(
             SqlState::WRONG_OBJECT_TYPE,
             format!("could not read file \"{path}\": Is a directory"),
         )),
+        Place::File(file) => match read_part(&file, offset, length) {
+            Ok(Some(bytes)) => result(bytes),
+            Ok(None) => invalid("requested length too large"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_ok => Ok(Datum::Null),
+            Err(e) => Err(file_error(format!("could not open file \"{path}\" for reading"), &e)),
+        },
         Place::Missing if missing_ok => Ok(Datum::Null),
         Place::Missing => Err(no_such_file(format!("could not open file \"{path}\" for reading"))),
         Place::Outside => Err(outside()),
     }
 }
 
+/// The bytes asked for; `None` if a read to the end would not fit in one datum.
+fn read_part(file: &Path, offset: i64, length: Option<i64>) -> std::io::Result<Option<Vec<u8>>> {
+    let mut f = std::fs::File::open(file)?;
+    if offset < 0 {
+        f.seek(SeekFrom::End(offset))?;
+    } else {
+        f.seek(SeekFrom::Start(offset.unsigned_abs()))?;
+    }
+    let mut bytes = Vec::new();
+    f.take(length.unwrap_or(MAX_READ + 1).unsigned_abs()).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= MAX_READ.unsigned_abs()).then_some(bytes))
+}
+
 /// `pg_stat_file`: size, access, modification, change, creation (NULL except on Windows), isdir.
 fn stat(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, missing_ok: bool) -> Result<Datum> {
     let path = checked_path(ctx, proc, path)?;
-    match locate(&path) {
+    match locate(ctx, &path) {
         Place::DataDirectory => {
             let started = Datum::TimestampTz(ctx.session.server_start_time());
             Ok(Datum::record(vec![
@@ -135,35 +171,108 @@ fn stat(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, missing_ok: bool
                 Datum::Bool(true),
             ]))
         }
+        Place::File(file) => match std::fs::metadata(&file) {
+            Ok(m) => {
+                let accessed = timestamp(m.accessed());
+                let modified = timestamp(m.modified());
+                #[cfg(unix)]
+                let changed = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    Datum::TimestampTz(m.ctime().saturating_mul(1_000_000).saturating_sub(PG_EPOCH_US))
+                };
+                #[cfg(not(unix))]
+                let changed = modified.clone();
+                Ok(Datum::record(vec![
+                    Datum::Int8(i64::try_from(m.len()).unwrap_or(i64::MAX)),
+                    accessed,
+                    modified,
+                    changed,
+                    Datum::Null,
+                    Datum::Bool(m.is_dir()),
+                ]))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && missing_ok => Ok(Datum::Null),
+            Err(e) => Err(file_error(format!("could not stat file \"{path}\""), &e)),
+        },
         Place::Missing if missing_ok => Ok(Datum::Null),
         Place::Missing => Err(no_such_file(format!("could not stat file \"{path}\""))),
         Place::Outside => Err(outside()),
     }
 }
 
+fn timestamp(time: std::io::Result<std::time::SystemTime>) -> Datum {
+    time.ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_micros()).ok())
+        .map_or(Datum::Null, |us| Datum::TimestampTz(us - PG_EPOCH_US))
+}
+
 /// `pg_ls_dir`.
 fn list(ctx: &CatalogCallCtx, proc: &BuiltinProc, path: &Datum, missing_ok: bool, dot_dirs: bool) -> Result<Vec<Datum>> {
     let path = checked_path(ctx, proc, path)?;
-    match locate(&path) {
-        Place::DataDirectory if dot_dirs => Ok(vec![Datum::text("."), Datum::text("..")]),
-        Place::DataDirectory => Ok(Vec::new()),
-        Place::Missing if missing_ok => Ok(Vec::new()),
-        Place::Missing => Err(cannot_open_directory(&path)),
+    match locate(ctx, &path) {
+        Place::DataDirectory => {
+            let mut names = Vec::new();
+            if dot_dirs {
+                names.extend([Datum::text("."), Datum::text("..")]);
+            }
+            names.extend(
+                data_files(ctx)
+                    .into_iter()
+                    .filter(|(_, file)| file.is_file())
+                    .map(|(name, _)| Datum::text(name)),
+            );
+            Ok(names)
+        }
+        Place::File(file) if file.is_file() => Err(PgError::new(
+            SqlState::WRONG_OBJECT_TYPE,
+            format!("could not open directory \"{path}\": Not a directory"),
+        )),
+        Place::File(_) | Place::Missing if missing_ok => Ok(Vec::new()),
+        Place::File(_) | Place::Missing => Err(cannot_open_directory(&path)),
         Place::Outside => Err(outside()),
     }
 }
 
+/// The files of the data directory that are this database's: the database file under its own name and,
+/// while a server runs, its lock file as `postmaster.pid`. Other files beside them are not the server's.
+fn data_files(ctx: &CatalogCallCtx) -> Vec<(String, PathBuf)> {
+    let Some(db) = ctx.session.database_file() else {
+        return Vec::new();
+    };
+    let mut files = Vec::new();
+    if let Some(name) = db.file_name().and_then(|n| n.to_str()) {
+        files.push((name.to_string(), db.clone()));
+    }
+    let mut lock = db.into_os_string();
+    lock.push(".postmaster.pid");
+    files.push(("postmaster.pid".to_string(), lock.into()));
+    files
+}
+
 /// What a canonical path names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Place {
     DataDirectory,
+    /// A file of the data directory.
+    File(PathBuf),
     /// In the data directory, where nothing exists.
     Missing,
     /// Somewhere else on the host.
     Outside,
 }
 
-fn locate(path: &str) -> Place {
+fn locate(ctx: &CatalogCallCtx, path: &str) -> Place {
+    match locate_name(path) {
+        Place::Missing => data_files(ctx)
+            .into_iter()
+            .find(|(name, _)| name == path)
+            .map_or(Place::Missing, |(_, file)| Place::File(file)),
+        other => other,
+    }
+}
+
+fn locate_name(path: &str) -> Place {
     if path == "." {
         Place::DataDirectory
     } else if path.starts_with('/') || has_parent_reference(path) {
@@ -232,6 +341,13 @@ fn canonicalize(path: &str) -> String {
     }
 }
 
+fn file_error(what: String, e: &std::io::Error) -> PgError {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => no_such_file(what),
+        _ => PgError::new(SqlState::IO_ERROR, format!("{what}: {e}")),
+    }
+}
+
 fn no_such_file(what: String) -> PgError {
     PgError::new(SqlState::UNDEFINED_FILE, format!("{what}: No such file or directory"))
 }
@@ -273,12 +389,12 @@ mod tests {
 
     #[test]
     fn only_the_data_directory_exists() {
-        assert_eq!(locate("."), Place::DataDirectory);
+        assert_eq!(locate_name("."), Place::DataDirectory);
         for path in ["", "x", "..x/y", "PG_VERSION"] {
-            assert_eq!(locate(path), Place::Missing, "{path}");
+            assert_eq!(locate_name(path), Place::Missing, "{path}");
         }
         for path in ["/", "/etc/passwd", "..", "../x"] {
-            assert_eq!(locate(path), Place::Outside, "{path}");
+            assert_eq!(locate_name(path), Place::Outside, "{path}");
         }
     }
 }
