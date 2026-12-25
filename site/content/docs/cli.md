@@ -54,8 +54,24 @@ psql 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=verify-full' \
 Expect `on` and `TLSv1.3`. Check the negotiated protocol with `\conninfo` in psql. For a direct handshake with a supporting client, append `&sslnegotiation=direct` to the URL. Run `mise run wire-tls` from a checkout to test both handshakes with temporary keys and a disposable database.
 
 - **Encryption is mandatory** on an enabled listener. The default minimum is TLS 1.2. A plaintext client cannot connect. Omitted paths default to `server.crt` and `server.key` in the working directory. Restart after replacing the key or certificate.
-- **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`. SCRAM channel binding is pending.
+- **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`.
 - **Branch leases** inherit the active server's TLS policy. A standalone `branch exec` starts its own plaintext loopback listener. TLS listeners reject `--socket-dir` and `--transcript`.
+
+## Bind SCRAM to the server certificate
+
+When you use a SCRAM password over TLS, PGArbor offers [SCRAM-SHA-256-PLUS](https://www.postgresql.org/docs/18/sasl-authentication.html) first if it can compute the server certificate digest. This ties the password exchange to the certificate your client saw. Keep `sslmode=verify-full` to check the issuer and hostname as well.
+
+Start the TLS listener above with `--auth scram-sha-256` after setting the role password. Require channel binding in psql so the connection fails if the server cannot provide it.
+
+```sh
+PGSSLROOTCERT="$HOME/private/ca.crt" \
+psql 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=verify-full&channel_binding=require' \
+  -c 'SELECT current_user'
+```
+
+For a branch on that running listener, set `PGCHANNELBINDING=require` in the client environment. A standalone plaintext branch listener cannot satisfy this requirement. Node's `pg` driver can opt in with `enableChannelBinding: true` alongside a verified TLS configuration.
+
+Ordinary SCRAM remains available. Use a SHA-256, SHA-384 or SHA-512 signed RSA or ECDSA server certificate for client compatibility. Unsupported signature algorithms leave PLUS unavailable. You can combine channel binding with a client certificate and SCRAM. Certificate-only login skips SCRAM, so it cannot satisfy `channel_binding=require`.
 
 ## Require client certificates
 
