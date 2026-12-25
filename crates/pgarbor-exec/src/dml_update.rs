@@ -452,7 +452,8 @@ pub(crate) fn store_update(
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
     let update = crate::heap_space::Update::of(ex, td, old_row, &new_row)?;
     let mode = if td.key_changed(old_row, &new_row) { LockMode::ForUpdate } else { LockMode::ForNoKeyUpdate };
-    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(), computed)?;
+    let old_size = crate::row_size::tuple_len(ex, td, old_row)?;
+    rowstore::write_row_locked(ex, td, rowid, &new_row, mode, update.placement(old_size), computed)?;
     let rechecks = index_maint::update_entries(ex, td, rowid, old_row, &new_row, modified_cols)?;
     crate::heap_space::updated(ex, td, rowid, old_row, &update)?;
     crate::stat_counts::changed(ex, td.oid, [0, 1, 0]);

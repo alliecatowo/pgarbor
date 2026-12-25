@@ -279,7 +279,7 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// Replace a row by a new version (UPDATE keeps the rowid, the version gets its own slot). Plain `put`
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
-    let anywhere = Placement { heap_only: false };
+    let anywhere = Placement { heap_only: false, old_size: None };
     write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
 }
 
@@ -288,6 +288,7 @@ pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -
 pub(crate) struct Placement {
     /// No index needs an entry for it if it is on the page of the old one.
     pub heap_only: bool,
+    pub old_size: Option<u32>,
 }
 
 impl Placement {
@@ -348,7 +349,7 @@ pub(crate) fn write_row_locked(
     };
     put(ex, &stored(&header, rowid, &values, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
-    header.xmax = ex.txn().end_version(td.oid, &old, cid, mode);
+    header.xmax = ex.txn().end_sized_version(td.oid, &old, cid, mode, placement.old_size);
     ex.txn().note_replaced(td.oid, rowid, &old);
     if header.xmax != 0 {
         put(ex, &stored(&header, rowid, &values, &tuple))?;
@@ -477,13 +478,17 @@ fn placed_slot(ex: &mut Executor, td: &TableDesc, size: u32) -> Result<u64> {
 
 /// Delete a row's heap key. Returns whether it existed in the transaction view.
 pub fn delete_heap(ex: &mut Executor, relid: Oid, rowid: u64) -> Result<bool> {
+    delete_sized_heap(ex, relid, rowid, None)
+}
+
+pub(crate) fn delete_sized_heap(ex: &mut Executor, relid: Oid, rowid: u64, size: Option<u32>) -> Result<bool> {
     let old = current_version(ex, relid, rowid)?;
     let cid = ex.output_command()?;
     toast::lock_for_dropped(ex, relid, &row_key(relid, rowid), 0)?;
     let existed = ex.txn().delete(&row_key(relid, rowid))?;
     if let Some(old) = old {
         row_order::leave(ex.cx, relid, &old)?;
-        ex.txn().end_version(relid, &old, cid, LockMode::ForUpdate);
+        ex.txn().end_sized_version(relid, &old, cid, LockMode::ForUpdate, size);
         ex.rt.versions.ended(relid, old);
     }
     Ok(existed)

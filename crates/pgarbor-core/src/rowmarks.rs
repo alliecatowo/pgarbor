@@ -112,6 +112,9 @@ pub(crate) struct EndedRun {
     pub key: StorageKey,
     pub first: u64,
     pub last: u64,
+    /// Heap tuple bytes and HOT root (zero when each slot is its own root).
+    /// Only needed for slots ended in this process, never for row ids.
+    pub footprint: Option<(u32, u64)>,
 }
 
 /// One transaction's mark on a run of slots; `ended` is the command that deleted or replaced them.
@@ -479,6 +482,34 @@ impl RowMarks {
         }
     }
 
+    /// The relation Share lock excludes writers. Retire only this storage's marks
+    /// that predate every possible reader. Remove them from the queue as well:
+    /// a later global prune must never clear the mark of a reused slot.
+    pub(crate) fn retained_slots(&self, key: StorageKey, oldest: u64) -> Vec<EndedRun> {
+        let mut inner = self.lock();
+        let mut retained = Vec::new();
+        let mut expired = Vec::new();
+        for (horizon, runs) in &mut inner.dead {
+            runs.retain(|run| {
+                if run.key != key {
+                    return true;
+                }
+                if *horizon <= oldest {
+                    expired.push(*run);
+                    false
+                } else {
+                    retained.push(*run);
+                    true
+                }
+            });
+        }
+        inner.dead.retain(|(_, runs)| !runs.is_empty());
+        for run in expired {
+            inner.clear(&key, run.first, run.last);
+        }
+        retained
+    }
+
     /// The slots `first..=last` hold no version any more.
     pub(crate) fn forget_slots(&self, key: &StorageKey, first: u64, last: u64) {
         self.lock().clear(key, first, last);
@@ -534,7 +565,7 @@ mod tests {
     #[test]
     fn moved_rows_are_known_while_somebody_may_look_for_them() {
         let marks = RowMarks::default();
-        let run = |first, last| EndedRun { xid: 10, key: KEY, first, last };
+        let run = |first, last| EndedRun { xid: 10, key: KEY, first, last, footprint: None };
         marks.rows_moved(12, vec![run(3, 5), run(9, 9)]);
         assert_eq!([2, 3, 5, 6, 9].map(|r| marks.moved_away(&KEY, r)), [false, true, true, false, true]);
         marks.prune(|| 11);
@@ -609,7 +640,7 @@ mod tests {
     fn committed_deletions_go_when_no_older_transaction_runs() {
         let marks = RowMarks::default();
         marks.end_version(KEY, 7, 0, 10, 0, LockMode::ForNoKeyUpdate);
-        marks.finish(&[10], 12, vec![EndedRun { xid: 10, key: KEY, first: 7, last: 7 }]);
+        marks.finish(&[10], 12, vec![EndedRun { xid: 10, key: KEY, first: 7, last: 7, footprint: None }]);
         marks.prune(|| 11);
         assert_eq!(marks.get(&KEY, 7), mark(10, Some(0)));
         marks.prune(|| 12);

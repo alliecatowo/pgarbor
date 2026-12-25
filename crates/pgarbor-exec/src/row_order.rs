@@ -278,8 +278,12 @@ impl UsedSlots {
             return Ok(None);
         }
         let begun = (|| {
-            let Some((end, free)) = cx.txn.begin_free_slots(relid)? else { return Ok(None) };
-            Ok(Some((UsedSlots { bytes: BTreeMap::new(), end, runs: Vec::new(), free }, cx.txn.begin_latest_read()?)))
+            let mut used = UsedSlots { bytes: BTreeMap::new(), end: 0, runs: Vec::new(), free: Vec::new() };
+            let mut reserve = |slot, root, bytes| used.occupy(slot, root, bytes as usize);
+            let Some((end, free)) = cx.txn.begin_vacuum_slots(relid, &mut reserve)? else { return Ok(None) };
+            used.end = end;
+            used.free = free;
+            Ok(Some((used, cx.txn.begin_latest_read()?)))
         })();
         cx.txn.unlock_relation(relid, LockMode::Share)?;
         begun
@@ -288,9 +292,13 @@ impl UsedSlots {
     /// A version occupies its own slot and, as the start of a chain of heap-only updates, that of its root
     /// (PG keeps a redirecting line pointer there).
     pub(crate) fn add(&mut self, version: &RowHeader, size: usize) {
-        let bytes = self.bytes.entry(block_of(version.slot)).or_default();
+        self.occupy(version.slot, version.root, size);
+    }
+
+    fn occupy(&mut self, slot: u64, root: u64, size: usize) {
+        let bytes = self.bytes.entry(block_of(slot)).or_default();
         *bytes = bytes.saturating_add(u32::try_from(size.next_multiple_of(8)).unwrap_or(CAPACITY));
-        for slot in [version.root, version.slot] {
+        for slot in [root, slot] {
             match self.runs.last_mut() {
                 Some(run) if run.end == slot => run.end += 1,
                 Some(run) if run.contains(&slot) => {}

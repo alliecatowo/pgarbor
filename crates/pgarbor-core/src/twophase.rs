@@ -587,7 +587,7 @@ impl<'a> In<'a> {
         Ok(StorageKey { branch: self.branch()?, database: self.u32()?, relid: self.u32()?, storage: self.u64()? })
     }
     fn runs(&mut self) -> Result<Vec<EndedRun>> {
-        self.many(|r| Ok(EndedRun { xid: r.u64()?, key: r.storage_key()?, first: r.u64()?, last: r.u64()? }))
+        self.many(|r| Ok(EndedRun { xid: r.u64()?, key: r.storage_key()?, first: r.u64()?, last: r.u64()?, footprint: None }))
     }
 }
 

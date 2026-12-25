@@ -131,14 +131,14 @@ impl TxnVersions {
 }
 
 /// Add `n` (a slot or a row id) to `runs`.
-fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64) {
-    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key) {
+fn extend(runs: &mut Vec<EndedRun>, xid: u64, key: StorageKey, n: u64, footprint: Option<(u32, u64)>) {
+    if let Some(run) = runs.last_mut().filter(|r| r.xid == xid && r.key == key && r.footprint == footprint) {
         if run.last.checked_add(1) == Some(n) {
             run.last = n;
             return;
         }
     }
-    runs.push(EndedRun { xid, key, first: n, last: n });
+    runs.push(EndedRun { xid, key, first: n, last: n, footprint });
 }
 
 /// Row ids and slots of new rows: the first ones fill slots VACUUM freed, which places them before rows
@@ -332,10 +332,16 @@ impl Txn {
     /// (`ForNoKeyUpdate` if the replacement has the same key). Returns the `xmax` a replacement is
     /// written with.
     pub fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
+        self.end_sized_version(relid, v, cid, mode, None)
+    }
+
+    /// As `end_version`, recording the size of the old tuple for concurrent VACUUM.
+    pub fn end_sized_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode, bytes: Option<u32>) -> u64 {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
         let cid = if self.versions.own.contains(&v.xmin) { self.versions.combo(v.cid, cid) } else { cid };
-        extend(&mut self.versions.ended, xid, key, v.slot);
+        let footprint = bytes.map(|size| (size, if v.root == v.slot { 0 } else { v.root }));
+        extend(&mut self.versions.ended, xid, key, v.slot, footprint);
         if v.root != v.slot {
             self.versions.heap_only.insert((relid, v.slot));
         }
@@ -354,7 +360,7 @@ impl Txn {
         if self.version_replaced(relid, old).is_some_and(|r| !r.key_kept) {
             let xid = self.write_xid();
             let key = self.storage_key(relid);
-            extend(&mut self.versions.rekeyed, xid, key, rowid);
+            extend(&mut self.versions.rekeyed, xid, key, rowid, None);
         }
     }
 
@@ -369,7 +375,7 @@ impl Txn {
     pub fn move_row_away(&mut self, relid: RelId, rowid: u64) {
         let xid = self.write_xid();
         let key = self.storage_key(relid);
-        extend(&mut self.versions.moved_away, xid, key, rowid);
+        extend(&mut self.versions.moved_away, xid, key, rowid, None);
     }
 
     /// Whether a transaction that this one overlapped committed the move of row `rowid` to another partition.
@@ -486,7 +492,8 @@ impl Txn {
             let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
             let sessions = self.engine.transaction_sessions();
             let others = sessions.iter().filter(|s| s.id != self.session.id);
-            others.filter_map(|s| s.activity().txn).map(|x| x.0).min().unwrap_or(u64::MAX).min(imported)
+            let oldest = others.filter_map(|s| s.activity().txn).map(|x| x.0).fold(imported, u64::min);
+            oldest.min(self.engine.exported.horizon().unwrap_or(u64::MAX))
         });
     }
 }
