@@ -119,7 +119,7 @@ def check_copy_in_out(conn: psycopg.Connection) -> None:
         cur.execute("CREATE TABLE dm_copy (id integer, name text)")
         with cur.copy("COPY dm_copy (id, name) FROM STDIN WITH (FORMAT csv)") as copy:
             for i in range(1, 101):
-                copy.write_row((i, f"row-{i}"))
+                copy.write(f"{i},row-{i}\n".encode("utf-8"))
         buf = io.BytesIO()
         with cur.copy("COPY (SELECT id, name FROM dm_copy ORDER BY id) TO STDOUT WITH (FORMAT csv)") as copy:
             for chunk in copy:
