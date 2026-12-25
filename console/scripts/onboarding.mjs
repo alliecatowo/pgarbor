@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { setTimeout as delay } from "node:timers/promises";
 import { expect } from "@playwright/test";
 export async function onboarding({
   browser,
@@ -28,6 +29,16 @@ export async function onboarding({
   await invite("cancel@example.org");
   await page.getByRole("button", { name: "Cancel invitation" }).click();
   await expect(page.getByText("cancel@example.org")).toHaveCount(0);
+  const canceled = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    const view = await canceled.newPage();
+    expect(await login(view, "cancel")).toBeNull();
+    await expect(
+      view.getByText(/New accounts need an invitation/),
+    ).toBeVisible();
+  } finally {
+    await canceled.close();
+  }
   await invite(email);
   const guest = await browser.newContext({
     ignoreHTTPSErrors: true,
@@ -41,21 +52,20 @@ export async function onboarding({
     expect(session?.user.email).toBe(email);
     expect(session.user.emailVerified).toBe(true);
     const person = session.user;
-    const returning = await browser.newContext({ ignoreHTTPSErrors: true });
-    try {
-      const again = await login(await returning.newPage(), "lee");
-      expect(again?.user.id).toBe(person.id);
-    } finally {
-      await returning.close();
-    }
-    console.log(
-      "Keycloak authorization code login and verified email gate passed",
-    );
+    const signedInAt = Date.now();
     const teams = async () => {
       await view.goto(origin);
       await view.getByRole("button", { name: "Teams" }).click();
     };
     await teams();
+    await expect(view.getByText(/Accept an invitation above/)).toBeVisible();
+    await expect(view.getByLabel("Organization name")).toHaveCount(0);
+    const create = () =>
+      guest.request.post(origin + "/api/auth/organization/create", {
+        headers: { origin },
+        data: { name: "Garden", slug: "garden" },
+      });
+    expect((await create()).status()).toBe(403);
     const inbox = view.getByRole("region", { name: "Invitations" });
     await expect(inbox.getByText("Maple", { exact: true })).toBeVisible();
     await inbox.getByRole("button", { name: "Review invitation" }).click();
@@ -85,6 +95,10 @@ export async function onboarding({
       direct.getByRole("button", { name: "Open private branch" }),
     ).toHaveCount(0);
     await direct.close();
+    expect((await create()).status()).toBe(403);
+    console.log(
+      "Canceled invitation denied, active invite admitted without organization creation",
+    );
     const people = view.getByRole("region", { name: "Organization members" });
     expect(
       await people.evaluate((el) => el.scrollWidth <= el.clientWidth),
@@ -119,6 +133,19 @@ export async function onboarding({
     ).toBeVisible();
     await expect(view.getByText("Browser check", { exact: true })).toHaveCount(
       0,
+    );
+    // Four fresh sign-ins share one client address. Respect the provider's
+    // three attempts per ten seconds, even on a fast local browser.
+    await delay(Math.max(0, signedInAt + 11000 - Date.now()));
+    const returning = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const again = await login(await returning.newPage(), "lee");
+      expect(again?.user.id).toBe(person.id);
+    } finally {
+      await returning.close();
+    }
+    console.log(
+      "Keycloak authorization code login and verified email gate passed",
     );
     console.log(
       "Two-session verified invitation, assignment and revocation passed",

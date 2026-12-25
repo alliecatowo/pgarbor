@@ -44,6 +44,16 @@ export default function Teams({
   const orgs = client.useListOrganizations();
   const active = client.useActiveOrganization();
   const user = session.data?.user.id;
+  const access = useSWR(
+    session.isPending ? null : ["directory-access", user ?? null],
+    async (): Promise<{ invitationOnly: boolean; canCreate: boolean }> => {
+      const result = await fetch("/api/directory/access", {
+        cache: "no-store",
+      });
+      if (!result.ok) throw Error("Directory access unavailable");
+      return result.json();
+    },
+  );
   const teams = useSWR(
     user && active.data?.id ? ["teams", user, active.data.id] : null,
     async ([, , id]) => {
@@ -149,6 +159,13 @@ export default function Teams({
           {pilot &&
             "Open shared database snapshots and review changes with your teammates."}
         </p>
+        {access.data?.invitationOnly && (
+          <p className="mb-4 text-sm">
+            New accounts need an invitation or approval to create an
+            organization. Sign in with the verified email your administrator
+            used.
+          </p>
+        )}
         {retry && (
           <p
             className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-950"
@@ -255,33 +272,49 @@ export default function Teams({
             </Button>
           ))}
         </div>
-        <form
-          className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
-          action={async (f) => {
-            const name = String(f.get("name")).trim();
-            await submit(() =>
-              client.organization.create({
-                name,
-                slug:
-                  name.toLowerCase().replace(/[^a-z0-9]+/g, "-") +
-                  "-" +
-                  crypto.randomUUID().slice(0, 8),
-              }),
-            );
-          }}
-        >
-          <Input
-            name="name"
-            aria-label="Organization name"
-            required
-            placeholder="Organization name"
-            maxLength={60}
-          />
-          <Button type="submit" disabled={busy}>
-            <Plus />
-            Create
+        {access.error ? (
+          <Button
+            variant="outline"
+            className="mt-4"
+            onClick={() => access.mutate()}
+          >
+            Retry access check
           </Button>
-        </form>
+        ) : access.data?.canCreate ? (
+          <form
+            className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
+            action={async (f) => {
+              const name = String(f.get("name")).trim();
+              await submit(() =>
+                client.organization.create({
+                  name,
+                  slug:
+                    name.toLowerCase().replace(/[^a-z0-9]+/g, "-") +
+                    "-" +
+                    crypto.randomUUID().slice(0, 8),
+                }),
+              );
+            }}
+          >
+            <Input
+              name="name"
+              aria-label="Organization name"
+              required
+              placeholder="Organization name"
+              maxLength={60}
+            />
+            <Button type="submit" disabled={busy}>
+              <Plus />
+              Create
+            </Button>
+          </form>
+        ) : access.data && !orgs.data?.length ? (
+          <p className="mt-3 text-sm text-muted-foreground">
+            Accept an invitation above to join an organization. If you’re
+            missing one, ask your administrator to invite your verified email
+            address.
+          </p>
+        ) : null}
       </section>
       {active.data && user && org && (
         <People

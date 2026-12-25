@@ -62,6 +62,21 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 
 The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
 
+### Invitation-only registration
+
+Set `PGARBOR_ORGANIZATION_CREATORS` on the web server to a comma-separated list of up to 100 individual verified addresses, for example `lee@example.org,ops@example.org`. For multiple hosts, put the setting **inside each entry** of `PGARBOR_TENANTS`. For the private stack, use `identity.json`. Restart the web service after editing. The list stays on the server.
+
+| Setting | Who can register | Who can create organizations |
+| --- | --- | --- |
+| One or more addresses | Listed users and recipients of pending, unexpired invitations with verified email | Listed users with verified email |
+| Empty string | Verified recipients of active invitations | Nobody |
+| Omitted with Vercel | Same as an empty string | Nobody |
+| Omitted with workforce or GitHub | Users admitted by the provider | Any signed-in user |
+
+Use an approved address for the first organization. Then choose **Invite member**, select a team and send the private console URL through your usual channel. The recipient must review and accept the invitation in Teams. Invitations expire after 48 hours. The server checks permission separately when anyone tries to create an organization. Operator capacity grants still control project provisioning.
+
+Addresses are compared in lowercase. Use individual addresses with no wildcard or domain rules. An invalid list disables identity. Removing an address ends its creation privilege after restart. Existing accounts can still sign in and keep their memberships. For offboarding, remove access, cancel pending invitations and revoke sessions separately. Restrict access at the identity provider as well.
+
 ### Sign in with Vercel
 
 For a single directory, [register a Vercel app](https://vercel.com/docs/sign-in-with-vercel/getting-started) with the exact redirect URL `https://your-console.example/api/auth/callback/vercel`. Request `openid email profile`. Set `BETTER_AUTH_URL` to the exact HTTPS origin without a trailing slash. Set `PGARBOR_VERCEL_CLIENT_ID` to your app ID. Use just one client authentication method.

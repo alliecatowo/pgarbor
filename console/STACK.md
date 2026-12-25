@@ -26,11 +26,12 @@ Replace all four example values. Use the canonical origin without a trailing sla
   "BETTER_AUTH_URL": "https://console.example.org",
   "PGARBOR_OIDC_ISSUER": "https://login.example.org/realms/studio",
   "PGARBOR_OIDC_CLIENT_ID": "pgarbor-console",
+  "PGARBOR_ORGANIZATION_CREATORS": "lee@example.org",
   "PGARBOR_OIDC_CLIENT_SECRET": "replace-with-client-secret"
 }
 ```
 
-4. Run `mise run stack` from the repository root. Keep the terminal open. Visit your HTTPS origin, choose **Teams**, sign in, create an organization and copy its **Organization ID**.
+4. Replace `lee@example.org` with your verified email for [invitation-only registration](README.md#invitation-only-registration). Run `mise run stack` from the repository root. Keep the terminal open. Visit your HTTPS origin, choose **Teams**, sign in, create an organization and copy its **Organization ID**.
 5. From a second terminal in the checkout, run `mise run stack capacity ORG_ID 1` with that ID. Choose **Refresh capacity → Enable projects → New project**. Once the worker finishes, choose **Open in SQL**. Capacity is per organization and starts at zero. Only grant slots to organizations you recognize.
 
 ## Operate the pilot

@@ -42,6 +42,12 @@ Open **Teams** in your private workspace and check the displayed hostname. Choos
 
 If your browser blocks new tabs, save a database copy and copy out any SQL text before choosing **Leave and sign in**. The public playground has no account requirement. Operators can configure [Vercel sign-in with workload identity](https://github.com/alliecatowo/pgarbor/tree/main/console#sign-in-with-vercel) for a single directory or [workplace identity](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) for separate customer domains.
 
+## Join an invitation-only workspace
+
+Ask your administrator for the private console URL and confirm which email they invited. Open **Teams** on that host and sign in with the matching verified email. PGArbor shows pending invitations in the console. No invitation email is sent.
+
+Choose **Review invitation**, check the organization and inviter, then **Accept invitation**. If the invitation expired after 48 hours or was canceled, request a new one. Joining a team lets you work in that organization. Creating a separate organization requires [approval from the operator](https://github.com/alliecatowo/pgarbor/tree/main/console#invitation-only-registration) on restricted directories.
+
 ## Review two pull requests together
 
 Suppose the API changes how it stores ticket prices and the web app changes how it displays them. Give both reviewers the same starting data and pin both revisions in one link. This workflow needs a [private Next.js deployment](https://github.com/alliecatowo/pgarbor/tree/main/console#identity-setup-for-a-private-deployment) with a worker and approved repositories.

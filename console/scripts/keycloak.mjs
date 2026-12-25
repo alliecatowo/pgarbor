@@ -32,13 +32,13 @@ export async function keycloak(file, origin, secondOrigin) {
         attributes: { "pkce.code.challenge.method": "S256" },
       },
     ],
-    users: [true, false].map((verified) => ({
-      username: verified ? "lee" : "guest",
-      email: verified ? "lee@example.org" : "guest@example.org",
+    users: ["lee", "guest", "cancel"].map((username) => ({
+      username,
+      email: username + "@example.org",
       firstName: "Lee",
       lastName: "River",
       enabled: true,
-      emailVerified: verified,
+      emailVerified: username !== "guest",
       credentials: [{ type: "password", value: password, temporary: false }],
     })),
   };
@@ -163,7 +163,7 @@ export async function keycloak(file, origin, secondOrigin) {
       await view.locator("#password").fill(password);
       await view.locator("#kc-login").click();
       await view.waitForURL((url) => url.origin === host, { timeout: 20000 });
-      if (user === "guest")
+      if (user === "guest" || user === "cancel")
         await expect(view.getByText(/Sign-in didn’t finish/)).toBeVisible();
       else
         await expect(
