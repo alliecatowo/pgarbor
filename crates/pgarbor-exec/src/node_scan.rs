@@ -500,18 +500,26 @@ impl RowSource for SeqScanSource {
         }
         loop {
             ex.tick(&mut self.counter)?;
-            let pages = crate::stat_counts::mark_pages();
-            let item = match &mut self.found {
-                Some(found) => match found.pop_front() {
-                    Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
-                        Some((version, row)) => Some((rowid, version, row)),
-                        None => continue,
+            let item = if let Some(sample) = self.sample.as_mut().filter(|s| s.uses_block_sampling()) {
+                let pages = crate::stat_counts::mark_pages();
+                let next = sample.next_block_row(ex, &self.td)?;
+                pages.count(&self.reads, Some(&self.td));
+                next
+            } else {
+                let pages = crate::stat_counts::mark_pages();
+                let next = match &mut self.found {
+                    Some(found) => match found.pop_front() {
+                        Some(rowid) => match rowstore::get_row_for_query(ex, &self.td, rowid)? {
+                            Some((version, row)) => Some((rowid, version, row)),
+                            None => continue,
+                        },
+                        None => None,
                     },
-                    None => None,
-                },
-                None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
+                    None => self.cursor.next_version(ex, &self.td, self.needed.as_deref())?,
+                };
+                pages.count(&self.reads, Some(&self.td));
+                next
             };
-            pages.count(&self.reads, Some(&self.td));
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
@@ -522,7 +530,7 @@ impl RowSource for SeqScanSource {
                 }
             };
             if let Some(sample) = &mut self.sample {
-                if !sample.keep(version.slot)? {
+                if !sample.uses_block_sampling() && !sample.keep(version.slot)? {
                     continue;
                 }
             }
