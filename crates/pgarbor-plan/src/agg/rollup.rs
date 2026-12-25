@@ -249,6 +249,8 @@ impl Planning<'_> {
             let groups: f64 = chain.groups.iter().sum();
             let width = chain.keys.len();
             let from = if at == 0 { below.cost } else { nothing };
+            // Grouping sets are always an `Agg` node (PG `create_groupingsets_path` costs each rollup with `cost_agg`, never
+            // `cost_group`), which charges for every group it emits, aggregates or none.
             let step = if *hashed {
                 disabled += u32::from(!st.ctx.options.enable_hashagg);
                 let mut step = from.hashed(self.input_rows, groups, width, self.work);
@@ -258,13 +260,13 @@ impl Planning<'_> {
                 }
                 step.spilled(self.input_rows, below.width, groups, self.a.aggrefs.len(), st.ctx.options.hash_mem)
             } else if at == 0 || first_sorted {
-                from.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
+                from.grouped(self.input_rows, groups, width, self.work, true)
             } else {
                 let keys = sorted_keys(st, &chain.keys);
                 let sorted = crate::upper::sort_path(st, &self.a.input, below, &keys, 0, None)?;
                 disabled += sorted.disabled.saturating_sub(below.disabled);
                 let sort = Cost { startup: sorted.cost.startup - below.cost.total, total: sorted.cost.total - below.cost.total };
-                sort.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
+                sort.grouped(self.input_rows, groups, width, self.work, true)
             };
             first_sorted &= *hashed;
             if at == 0 {
