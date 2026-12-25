@@ -743,8 +743,6 @@ fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<Strin
         // PG prints bare constant sort keys (e.g., `Sort Key: 42, 42` in Merge Append over UNION ALL).
         ExprKind::Const(_) if !text.contains(' ') && !text.contains("::") => text,
         _ if known => text,
-        // An operator already prints its own parentheses (PG `get_oper_expr` without pretty parens).
-        _ if encloses_whole(&text) => text,
         _ => format!("({text})"),
     })
 }
@@ -1006,8 +1004,17 @@ fn hash_cond_text(st: &PlannerState<'_>, h: &HashJoinNode, sc: Scope<'_>) -> Res
 fn merge_cond_text(st: &PlannerState<'_>, m: &MergeJoinNode, sc: Scope<'_>) -> Result<Option<String>> {
     let mut parts: Vec<String> = Vec::new();
     for (l, r) in m.left_keys.iter().zip(m.right_keys.iter()) {
-        let left = render_one(st, &l.expr, sc)?;
-        let right = render_one(st, &r.expr, sc)?;
+        let side = |e: &BoundExpr| -> Result<String> {
+            let text = render_one(st, e, sc)?;
+            let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
+            Ok(match &pgarbor_sql::predicate::strip_relabel(key_expr(st, e)).kind {
+                ExprKind::Column(_) | ExprKind::InputRef(_) => text,
+                _ if known => text,
+                _ => format!("({text})"),
+            })
+        };
+        let left = side(&l.expr)?;
+        let right = side(&r.expr)?;
         parts.push(format!("({left} = {right})"));
     }
     Ok(match parts.len() {
@@ -2486,6 +2493,27 @@ fn ann_shown(
     let propagates_merge = is_join || matches!(&node.kind, NodeKind::Sort(_));
     let propagates_dml = propagates_merge || matches!(&node.kind, NodeKind::Materialize(_) | NodeKind::Memoize(_));
     let own_grouping_sets = matches!(&node.kind, NodeKind::Aggregate(a) if a.grouping_sets.is_some());
+    // Under a grouping-sets `GroupAggregate`, PG includes constant grouping sort keys in the
+    // `Sort` node's `Output:` (parenthesized) and its scan child's `Output:` (bare).
+    let mut gs_const_keys: Vec<BoundExpr> = Vec::new();
+    if pend.wrap_const_sort
+        && let NodeKind::Sort(s) = &node.kind
+    {
+        let existing = pend.output.as_ref().map(|(e, _)| e.as_slice()).unwrap_or(&node.vars);
+        for k in &s.keys {
+            if matches!(pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)).kind, ExprKind::Const(_))
+                && !existing.contains(&k.expr)
+                && !gs_const_keys.contains(&k.expr)
+            {
+                gs_const_keys.push(k.expr.clone());
+            }
+        }
+        if !gs_const_keys.is_empty() {
+            let mut extended = gs_const_keys.clone();
+            extended.extend(existing.iter().cloned());
+            pend.output = Some((extended, level));
+        }
+    }
     let join_extra_cols: Vec<BoundExpr> = match &node.kind {
         NodeKind::NestedLoop(n) => n.qual.iter().flat_map(|q| columns_of(std::slice::from_ref(q))).collect(),
         NodeKind::HashJoin(h) => columns_of(&h.outer_keys)
@@ -2550,6 +2578,11 @@ fn ann_shown(
             if own_grouping_sets {
                 child_pend.wrap_const_sort = true;
             }
+            if !gs_const_keys.is_empty() && is_plain_scan(child) {
+                let mut child_out = gs_const_keys.clone();
+                child_out.extend(child.vars.iter().cloned());
+                child_pend.output = Some((child_out, terms_level(child)));
+            }
         }
         if propagates_merge
             && let Some((merge_out, join_cols, partitioned)) = &pend.merge_cols
@@ -2598,7 +2631,7 @@ fn ann_shown(
         if let Some(first) = a.children.first() {
             let scope = Scope { level: terms_level(first), qualify, outer: outer.as_slice(), below: &input.under, reads: input.reads };
             let mut named: Vec<Known> = Vec::new();
-            let setop = a.rels.is_empty();
+            let setop = a.rels.is_empty() || st.setop_inputs.contains_key(&terms_level(first));
             for (v, e) in node.vars.iter().zip(&first.vars) {
                 if (!setop && e == v) || matches!(v.kind, ExprKind::Column(_)) || (!setop && matches!(v.kind, ExprKind::Const(_))) {
                     continue;
@@ -2734,10 +2767,17 @@ fn ann_shown(
             }
         }
     }
+    let mut gs_known = Vec::with_capacity(gs_const_keys.len());
+    for k in gs_const_keys {
+        let text = render_one(st, &k, scope)?;
+        let wrapped = if encloses_whole(&text) { text } else { format!("({text})") };
+        gs_known.push(Known { level, expr: k, bare: wrapped.clone(), qualified: wrapped });
+    }
     for known in answered {
         under.retain(|k| k.expr != known.expr);
         under.push(known);
     }
+    under.extend(gs_known);
     Ok(Given { under, out, windows, reads })
 }
 
@@ -2968,6 +3008,19 @@ fn node_props(
             }
             if !items.is_empty() {
                 let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
+                let gs_sort_consts: Vec<BoundExpr> = if pend.wrap_const_sort {
+                    if let NodeKind::Sort(s) = &node.kind {
+                        s.keys
+                            .iter()
+                            .filter(|k| matches!(pgarbor_sql::predicate::strip_relabel(key_expr(st, &k.expr)).kind, ExprKind::Const(_)))
+                            .map(|k| k.expr.clone())
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
                 for (item, expr) in items.iter_mut().zip(exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask)) {
                     let target = pgarbor_sql::predicate::strip_relabel(key_expr(st, expr));
                     let inner = match &target.kind {
@@ -2976,8 +3029,11 @@ fn node_props(
                     };
                     let from_term = matches!(&inner.kind, ExprKind::Column(c) if scan_term(st, scope.level, c).is_some_and(|t| !t.simple));
                     let from_const_or_cast = matches!(target.kind, ExprKind::Const(_) | ExprKind::Cast(_));
+                    let from_gs_sort_const = matches!(target.kind, ExprKind::Const(_))
+                        && gs_sort_consts.iter().any(|k| pgarbor_sql::predicate::strip_relabel(key_expr(st, k)) == target);
                     if !encloses_whole(item)
                         && ((from_setop_result && (from_const_or_cast || from_term))
+                            || from_gs_sort_const
                             || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
                             || (matches!(target.kind, ExprKind::Const(_))
                                 && sc_keys.below.iter().any(|k| {
@@ -3929,6 +3985,118 @@ mod tests {
         let (out_p, _, part_p) = dml_merge_output(&m).expect("partition-less partitioned");
         assert!(part_p);
         assert_eq!(out_p, vec![s_a, s_ctid, t_ctid]);
+    }
+
+    fn render_explain(env: &pgarbor_catalog::CatalogEnv, sql: &str, verbose: bool, extra_opts: impl FnOnce(&mut crate::context::PlanOptions)) -> String {
+        let raw = pgarbor_sql::parse_one(sql).expect("parse");
+        let bctx = pgarbor_sql::BindContext {
+            env,
+            session: pgarbor_sql::BindSession { database: "postgres".to_string() },
+            io_config: pgarbor_types::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind");
+        let mut opts = crate::context::PlanOptions { for_explain: true, verbose, ..crate::context::PlanOptions::default() };
+        extra_opts(&mut opts);
+        let pctx = crate::context::PlanContext {
+            env,
+            param_types: bound.param_types.clone(),
+            param_values: None,
+            options: opts,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let plan = crate::plan(&bound.statement, &pctx).expect("plan");
+        let sess = crate::explain_fmt::ExplainSession {
+            planner: pctx.options.clone(),
+            ..Default::default()
+        };
+        explain_plan(
+            &plan,
+            &ExplainOptions { verbose, costs: false, ..ExplainOptions::default() },
+            &sess,
+        )
+        .expect("explain")
+        .join("\n")
+    }
+
+    #[test]
+    fn wave9_9f_explain_shapes() {
+        let (mut kv, mut env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        for ddl in [
+            "create table i8t (q1 int8, q2 int8)",
+            "create table i4t (f1 int4)",
+            "create table prt_a (a int4, b int4, c text)",
+            "create table prt_b (a int4, b int4, c text)",
+            "create table graph0 (f int4, t int4, label text)",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = pgarbor_catalog::testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("create");
+            env = next;
+        }
+        // groupingsets:572
+        let gs = render_explain(
+            &env,
+            "select * from (select 1 as x, q1, sum(q2) from i8t i1 group by grouping sets(1, 2)) ss where x = 1 and q1 = 123",
+            true,
+            |o| {
+                o.enable_hashagg = false;
+            },
+        );
+        // partition_join:1401-1510 style Merge Cond + Sort Key
+        let mj = render_explain(
+            &env,
+            "select t1.a from prt_a t1 join prt_b t2 on t2.b = (t1.a + t1.b) / 2",
+            false,
+            |o| {
+                o.enable_hashjoin = false;
+                o.enable_nestloop = false;
+            },
+        );
+        // with:814,824,925,934
+        let w1 = render_explain(
+            &env,
+            "with recursive search_graph(f, t, label) as (select * from graph0 g union all select g.* from graph0 g, search_graph sg where g.f = sg.t) search breadth first by f, t set seq select * from search_graph order by seq",
+            true,
+            |_| {},
+        );
+        let w2 = render_explain(
+            &env,
+            "with recursive test as (select 1 as x union all select x + 1 from test) search breadth first by x set y select * from test limit 5",
+            true,
+            |_| {},
+        );
+        // subselect:1623
+        let ss = render_explain(
+            &env,
+            "select * from i4t i4, lateral (select i4.f1 > 1 as b, 1 as id from (select random() order by 1) as t1 union all select true as b, 2 as id) as t2 where b and f1 >= 0",
+            true,
+            |_| {},
+        );
+        assert!(gs.contains("Output: (1), i1.q1, sum(i1.q2)"), "gs:\n{gs}");
+        assert!(gs.contains("Output: (1), i1.q1, i1.q2"), "gs:\n{gs}");
+        assert!(gs.contains("Output: 1, i1.q1, i1.q2"), "gs:\n{gs}");
+        assert!(mj.contains("Sort Key: (((t1.a + t1.b) / 2))"), "mj:\n{mj}");
+        assert!(mj.contains("Merge Cond: ((((t1.a + t1.b) / 2)) = t2.b)") || mj.contains("Merge Cond: (t2.b = (((t1.a + t1.b) / 2)))"), "mj:\n{mj}");
+        assert!(w1.contains("ROW(int8inc((sg.seq).\"*DEPTH*\"), g_1.f, g_1.t)"), "w1:\n{w1}");
+        assert!(w2.contains("ROW(int8inc((test_1.y).\"*DEPTH*\"), (test_1.x + 1))"), "w2:\n{w2}");
+        assert!(ss.contains("Output: i4.f1, ((i4.f1 > 1)), (1)"), "ss:\n{ss}");
     }
 }
 

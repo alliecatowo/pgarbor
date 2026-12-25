@@ -178,10 +178,24 @@ pub fn plan_query_node(st: &mut PlannerState, q: &BoundQuery) -> Result<PlanNode
 pub(crate) fn plan_query_share(st: &mut PlannerState, q: &BoundQuery, fraction: f64) -> Result<PlanNode> {
     // An expression of a node that has not planned its input yet may hold the query.
     let outer = st.wanted.take();
-    let planned = crate::initplans::charged(st, |st| {
+    let mut planned = crate::initplans::charged(st, |st| {
         build::build_query(st, q).and_then(|lp| plan_goal(st, &lp, Goal::part(fraction)))
     });
     st.wanted = outer;
+    // PG `subquery_planner`: a plain SELECT with no ORDER BY / GROUP BY / DISTINCT / WINDOW leaves
+    // `query_pathkeys` empty, so an incidental index-scan order is not propagated to CTE consumers.
+    if let Ok(node) = &mut planned
+        && q.order_by.is_empty()
+        && let pgarbor_sql::ir::QueryBody::Select(sel) = &q.body
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && matches!(sel.distinct, pgarbor_sql::ir::DistinctSpec::None)
+        && !sel.has_aggs
+        && !sel.has_windows
+        && sel.windows.is_empty()
+    {
+        node.ordering.clear();
+    }
     planned
 }
 
@@ -629,8 +643,18 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
             let never = is_const_false(&quals);
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            let node = rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)?;
-            if never { Ok(dummy_result(st, node)) } else { Ok(node) }
+            let mut node = rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)?;
+            if never {
+                return Ok(dummy_result(st, node));
+            }
+            // PG `set_cte_pathlist`: propagate the materialized CTE body's pathkeys onto the CTE Scan.
+            if let Some(cte) = st.ctes.get(*cte_id as usize)
+                && let CteBodyPlan::Query(body) = &cte.body
+                && !body.ordering.is_empty()
+            {
+                node.ordering = map_ordering(&body.ordering, &body.vars, &lp.vars);
+            }
+            Ok(node)
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
@@ -1205,12 +1229,44 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
             return Ok(child);
         }
     }
-    if let NodeKind::Result(r) = &mut child.kind {
-        if gate && r.one_time_filter.is_none() {
-            r.one_time_filter = Some(predicate);
-            child.est = est;
-            return Ok(child);
+    if let NodeKind::Result(r) = &mut child.kind
+        && gate
+    {
+        match r.one_time_filter.take() {
+            None => r.one_time_filter = Some(predicate),
+            Some(existing) if existing.is_false_const() => {
+                r.one_time_filter = Some(existing);
+                return Ok(child);
+            }
+            Some(existing) => {
+                let mut conjuncts = Vec::new();
+                for part in [predicate, existing] {
+                    match part.kind {
+                        ExprKind::Bool(b) if b.op == BoolOp::And => conjuncts.extend(b.args),
+                        _ => conjuncts.push(part),
+                    }
+                }
+                r.one_time_filter = Some(BoundExpr::and_all(conjuncts));
+            }
         }
+        child.est = est;
+        return Ok(child);
+    }
+    if let NodeKind::Filter(f) = &mut child.kind
+        && gate
+        && f.gate
+    {
+        let existing = std::mem::replace(&mut f.predicate, BoundExpr::bool_const(true));
+        let mut conjuncts = Vec::new();
+        for part in [predicate, existing] {
+            match part.kind {
+                ExprKind::Bool(b) if b.op == BoolOp::And => conjuncts.extend(b.args),
+                _ => conjuncts.push(part),
+            }
+        }
+        f.predicate = BoundExpr::and_all(conjuncts);
+        child.est = est;
+        return Ok(child);
     }
     let vars = child.vars.clone();
     let ordering = child.ordering.clone();
@@ -1727,6 +1783,120 @@ mod tests {
         assert_eq!(plan.output[0].name, "a");
         assert_eq!(plan.output[0].column_attnum, 1);
         assert!(!plan.deps.relations.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn filter_node_merges_nested_one_time_gates() -> Result<()> {
+        use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = plan_ctx(&env);
+        let mut st = crate::context::PlannerState::new(&ctx);
+        let inner = BoundExpr::new(ExprKind::Param(0), TypeId::BOOL);
+        let outer = BoundExpr::new(ExprKind::Param(1), TypeId::BOOL);
+        let result = st.new_node(
+            super::NodeKind::Result(super::ResultNode {
+                exprs: vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)],
+                one_time_filter: Some(inner),
+                unscanned: Vec::new(),
+            }),
+            vec![crate::plan::OutCol { name: "a".to_string(), ty: TypeId::INT4 }],
+        );
+        let merged = super::filter_node(&mut st, result, &[outer], 0)?;
+        let super::NodeKind::Result(r) = &merged.kind else {
+            panic!("expected single merged Result, got {:?}", merged.kind);
+        };
+        let Some(ExprKind::Bool(b)) = r.one_time_filter.as_ref().map(|e| &e.kind) else {
+            panic!("expected merged AND one_time_filter, got {:?}", r.one_time_filter);
+        };
+        assert_eq!(b.op, BoolOp::And);
+        assert_eq!(b.args.len(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn cte_scan_propagates_body_ordering_only_when_requested() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut cur_env = env;
+        for sql in [
+            "create table tenk_like (unique1 int4)",
+            "create index tenk_like_unique1 on tenk_like (unique1)",
+        ] {
+            let bound = bind_sql(&cur_env, sql)?;
+            let (_res, next) = testing::run(&mut kv, &cur_env, |t| match &bound.statement {
+                BoundStatement::CreateTable(spec) => t.create_table(spec).map(|_| ()),
+                BoundStatement::CreateIndex(spec) => t.create_index(spec).map(|_| ()),
+                _ => Ok(()),
+            })?;
+            cur_env = next;
+        }
+        let ctx = PlanContext {
+            options: PlanOptions {
+                for_explain: false,
+                enable_hashjoin: false,
+                enable_nestloop: false,
+                enable_hashagg: false,
+                ..PlanOptions::default()
+            },
+            ..plan_ctx(&cur_env)
+        };
+        let bound_ordered = bind_sql(
+            &cur_env,
+            "with x as materialized (select unique1 from tenk_like b order by unique1) select count(*) from tenk_like a where unique1 in (select * from x)",
+        )?;
+        let mut st_ord = crate::context::PlannerState::new(&ctx);
+        let BoundStatement::Query(q_ord) = &bound_ordered.statement else {
+            return Err(PgError::internal("expected query"));
+        };
+        let lp_ord = crate::build::build_query(&mut st_ord, q_ord)?;
+        assert!(
+            matches!(&st_ord.ctes[0].body, super::CteBodyPlan::Query(body) if !body.ordering.is_empty()),
+            "ordered CTE body should retain ordering"
+        );
+        let cte_scan_ord = super::plan_scan(
+            &mut st_ord,
+            &crate::logical::LogicalPlan {
+                node: crate::logical::LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                    rt_index: 2,
+                    source: crate::logical::ScanSource::Cte { cte_id: 0 },
+                    quals: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    policies: Vec::new(),
+                    reads: None,
+                })),
+                vars: vec![pgarbor_sql::ir::BoundExpr::column(0, 2, 1, TypeId::INT4)],
+                out: vec![crate::plan::OutCol { name: "unique1".to_string(), ty: TypeId::INT4 }],
+                rels: vec![2],
+                level: 0,
+            },
+            &crate::logical::LogicalScan {
+                rt_index: 2,
+                source: crate::logical::ScanSource::Cte { cte_id: 0 },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            },
+        )?;
+        assert_eq!(cte_scan_ord.ordering.len(), 1, "CTE Scan must inherit body ordering");
+        assert!(matches!(&cte_scan_ord.ordering[0].expr.kind, pgarbor_sql::ir::ExprKind::Column(c) if c.rt_index == 2 && c.attnum == 1));
+        let _ = lp_ord;
+
+        let bound_plain = bind_sql(
+            &cur_env,
+            "with x as materialized (select unique1 from tenk_like b) select count(*) from tenk_like a where unique1 in (select * from x)",
+        )?;
+        let mut st_plain = crate::context::PlannerState::new(&ctx);
+        let BoundStatement::Query(q_plain) = &bound_plain.statement else {
+            return Err(PgError::internal("expected query"));
+        };
+        let _ = crate::build::build_query(&mut st_plain, q_plain)?;
+        assert!(
+            matches!(&st_plain.ctes[0].body, super::CteBodyPlan::Query(body) if body.ordering.is_empty()),
+            "unordered plain SELECT CTE body should not expose incidental ordering"
+        );
         Ok(())
     }
 }
