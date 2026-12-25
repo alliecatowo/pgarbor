@@ -219,7 +219,7 @@ fn a_replication_origin_name_is_checked() {
     for (name, code, message) in [
         ("repeat('a', 513)", "54000", "replication origin name is too long"),
         ("'pg_x'", "42939", "replication origin name \"pg_x\" is reserved"),
-        ("'regress_o'", "0A000", "function pg_replication_origin_create is not supported by PGArbor yet"),
+        ("'any'", "42939", "replication origin name \"any\" is reserved"),
     ] {
         let e = s.simple_query(&format!("SELECT pg_replication_origin_create({name})")).expect_err(name);
         assert_eq!((e.sqlstate.code(), e.message.as_str()), (code, message));

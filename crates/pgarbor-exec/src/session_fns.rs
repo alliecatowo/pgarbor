@@ -125,6 +125,7 @@ pub fn handles(proc: &BuiltinProc) -> bool {
         || index_method::functions::NAMES.contains(&proc.name)
         || crate::event_trigger::LISTING_FNS.contains(&proc.name)
         || pgarbor_types::func::WAL_POSITION_PROCS.contains(&proc.name)
+        || pgarbor_types::func::REPLICATION_ORIGIN_PROCS.contains(&proc.name)
         || matches!(proc.prosrc, "xid_age" | "mxid_age")
 }
 
@@ -146,6 +147,9 @@ pub fn call(ex: &mut Executor, proc: &BuiltinProc, args: &[Datum], arg_types: &[
             // No multixact is ever created, so the next one is still the first.
             id_age(FIRST_MULTIXACT_ID, xid, FIRST_MULTIXACT_ID)
         }));
+    }
+    if pgarbor_types::func::REPLICATION_ORIGIN_PROCS.contains(&proc.name) {
+        return crate::replication_origin::call(ex, proc.name, args);
     }
     if crate::xml_map::handles(proc.name) {
         return crate::xml_map::call(ex, proc, args);

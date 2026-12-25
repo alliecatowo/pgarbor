@@ -187,6 +187,8 @@ pub enum ObjKind {
     Stats,
     /// pg_tablespace row (amendment pgarbor-catalog-tablespaces).
     Tablespace,
+    /// pg_replication_origin row; its OID is its `roident`.
+    ReplicationOrigin,
     /// pg_parameter_acl row (amendment pgarbor-catalog-parameter-acl).
     ParameterAcl,
     /// A subscription, an `ExtObject` kept with the shared rows: `pg_subscription` is one for all databases.
@@ -214,6 +216,7 @@ impl ObjKind {
             ObjKind::Trigger => b'g',
             ObjKind::Stats => b's',
             ObjKind::Tablespace => b'T',
+            ObjKind::ReplicationOrigin => b'o',
             ObjKind::ParameterAcl => b'p',
         }
     }
@@ -236,12 +239,13 @@ impl ObjKind {
             b'g' => ObjKind::Trigger,
             b's' => ObjKind::Stats,
             b'T' => ObjKind::Tablespace,
+            b'o' => ObjKind::ReplicationOrigin,
             b'p' => ObjKind::ParameterAcl,
             _ => return None,
         })
     }
     /// All OID-keyed kinds (everything but Description and SecLabel).
-    pub const OID_KINDS: [ObjKind; 16] = [
+    pub const OID_KINDS: [ObjKind; 17] = [
         ObjKind::Namespace,
         ObjKind::Relation,
         ObjKind::Index,
@@ -256,6 +260,7 @@ impl ObjKind {
         ObjKind::Trigger,
         ObjKind::Stats,
         ObjKind::Tablespace,
+        ObjKind::ReplicationOrigin,
         ObjKind::ParameterAcl,
         ObjKind::Subscription,
     ];
@@ -270,6 +275,13 @@ pub struct ParameterAcl {
     /// `parname`: the parameter name in lower case.
     pub name: String,
     pub acl: Acl,
+}
+
+/// A replication origin (`pg_replication_origin`, shared by all databases). `oid` is its `roident`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplicationOrigin {
+    pub oid: Oid,
+    pub name: String,
 }
 
 /// One OID-keyed catalog object.
@@ -291,6 +303,7 @@ pub enum CatalogObject {
     /// Shared: a DDL statement copies the catalog data, and collected statistics can be large.
     Stats(std::sync::Arc<RelationStats>),
     Tablespace(Tablespace),
+    ReplicationOrigin(ReplicationOrigin),
     ParameterAcl(ParameterAcl),
 }
 
@@ -311,6 +324,7 @@ impl CatalogObject {
             CatalogObject::Ext(e) => return e.address(),
             CatalogObject::Trigger(t) => ObjectAddress::new(ObjClass::Trigger, t.oid),
             CatalogObject::RoleMembership(_) | CatalogObject::Stats(_) | CatalogObject::ParameterAcl(_) => return None,
+            CatalogObject::ReplicationOrigin(_) => return None,
         })
     }
     pub fn kind(&self) -> ObjKind {
@@ -330,6 +344,7 @@ impl CatalogObject {
             CatalogObject::Ext(ExtObject::Subscription(_)) => ObjKind::Subscription,
             CatalogObject::Ext(_) => ObjKind::Ext,
             CatalogObject::Tablespace(_) => ObjKind::Tablespace,
+            CatalogObject::ReplicationOrigin(_) => ObjKind::ReplicationOrigin,
             CatalogObject::ParameterAcl(_) => ObjKind::ParameterAcl,
         }
     }
@@ -349,6 +364,7 @@ impl CatalogObject {
             CatalogObject::Stats(o) => o.relation,
             CatalogObject::Ext(o) => o.oid(),
             CatalogObject::Tablespace(o) => o.oid,
+            CatalogObject::ReplicationOrigin(o) => o.oid,
             CatalogObject::ParameterAcl(o) => o.oid,
         }
     }

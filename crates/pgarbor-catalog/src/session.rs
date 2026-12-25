@@ -361,6 +361,10 @@ pub trait SessionInfo {
     fn control_data(&self) -> Result<Option<ControlData>> {
         Ok(None)
     }
+    /// `(roident, remote_lsn, local_lsn)` of the replication origins that have progress.
+    fn replication_progress(&self) -> Result<Vec<(Oid, u64, u64)>> {
+        Ok(Vec::new())
+    }
     /// `pg_backend_memory_contexts`.
     fn memory_contexts(&self) -> Result<Vec<MemoryContext>> {
         Ok(Vec::new())

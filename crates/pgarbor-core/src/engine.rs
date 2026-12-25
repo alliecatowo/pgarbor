@@ -586,6 +586,11 @@ impl Engine {
         }
     }
 
+    /// Whether a session with this id is open.
+    pub fn has_session(&self, pid: SessionId) -> bool {
+        self.sessions.get(pid).is_some()
+    }
+
     /// `pg_log_backend_memory_contexts(pid)`; false when no such session.
     pub fn request_memory_log(&self, pid: SessionId) -> bool {
         self.sessions.get(pid).inspect(|s| s.interrupts.request_memory_log()).is_some()

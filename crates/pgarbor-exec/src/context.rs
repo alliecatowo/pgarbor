@@ -357,6 +357,9 @@ pub trait EngineServices {
     fn safe_snapshot_blocking_pids(&self, _pid: i32) -> Vec<i32> {
         Vec::new()
     }
+    fn replication_origins(&self) -> Option<&dyn crate::replication_origin::ReplicationOrigins> {
+        None
+    }
     /// The memory the session holds for prepared statements and cursors.
     fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
         Vec::new()

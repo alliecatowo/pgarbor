@@ -54,7 +54,42 @@ pub struct SessionServices<'a> {
     pub read_only: bool,
 }
 
+impl pgarbor_exec::replication_origin::ReplicationOrigins for SessionServices<'_> {
+    fn all(&self) -> Result<Vec<(pgarbor_common::Oid, u64, u64)>> {
+        self.db.engine().branches().replication_progress()
+    }
+    fn set_progress(&self, origin: pgarbor_common::Oid, progress: Option<(u64, u64)>) -> Result<()> {
+        self.db.engine().branches().set_replication_progress(origin, progress)
+    }
+    fn session(&self) -> Option<pgarbor_common::Oid> {
+        self.origin_sessions().get(&self.shared.id.0).map(|s| s.0)
+    }
+    fn set_session(&self, origin: Option<pgarbor_common::Oid>) {
+        let mut all = self.origin_sessions();
+        match origin {
+            Some(origin) => all.insert(self.shared.id.0, (origin, None)),
+            None => all.remove(&self.shared.id.0),
+        };
+    }
+    fn holder(&self, origin: pgarbor_common::Oid) -> Option<i32> {
+        let mut all = self.origin_sessions();
+        // A backend that has ended holds nothing.
+        all.retain(|pid, _| *pid == self.shared.id.0 || self.db.engine().has_session(SessionId(*pid)));
+        all.iter().find(|(_, s)| s.0 == origin).map(|(pid, _)| *pid)
+    }
+    fn set_commit_position(&self, remote: Option<u64>) {
+        if let Some(s) = self.origin_sessions().get_mut(&self.shared.id.0) {
+            s.1 = remote;
+        }
+    }
+}
+
 impl SessionServices<'_> {
+    fn origin_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<i32, (pgarbor_common::Oid, Option<u64>)>> {
+        self.db.inner.origin_sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+
     /// The parent of branch `name`, while that parent still exists.
     fn parent_branch(&self, name: &str) -> Result<Option<String>> {
         let branches = self.db.list_branches(false)?;
@@ -174,6 +209,7 @@ impl EngineServices for SessionServices<'_> {
     fn transaction_ended(&self, committed: bool) {
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
+        self.db.end_replayed_transaction(pid, committed);
         pgarbor_exec::cursors::end_transaction(self.session_key());
         let mut listen = self.listen.borrow_mut();
         if committed {
@@ -431,6 +467,9 @@ impl EngineServices for SessionServices<'_> {
     }
     fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
         diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
+    }
+    fn replication_origins(&self) -> Option<&dyn pgarbor_exec::replication_origin::ReplicationOrigins> {
+        Some(self)
     }
     fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
         use pgarbor_catalog::session::MemoryContext;

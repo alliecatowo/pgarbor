@@ -347,6 +347,53 @@ impl VirtualRelation for PgBackendMemoryContexts {
     }
 }
 
+/// Producer for `pg_replication_origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOrigin;
+
+impl VirtualRelation for PgReplicationOrigin {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let mut rows = Vec::new();
+        for origin in ctx.env.snapshot().data().replication_origins.values() {
+            let mut b = RowBuilder::new(schema);
+            b.set("roident", Datum::Oid(origin.oid)).set("roname", d::text(&origin.name));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_replication_origin_status`: the origins that have progress.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOriginStatus;
+
+impl VirtualRelation for PgReplicationOriginStatus {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN_STATUS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let origins = &ctx.env.snapshot().data().replication_origins;
+        let mut rows = Vec::new();
+        for (id, remote, local) in ctx.session.replication_progress()? {
+            let Some(origin) = origins.get(&id) else { continue };
+            let mut b = RowBuilder::new(schema);
+            b.set("local_id", Datum::Oid(id))
+                .set("external_id", d::text(&origin.name))
+                .set("remote_lsn", Datum::Int8(remote as i64))
+                .set("local_lsn", Datum::Int8(local as i64));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_timezone_names`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgTimezoneNames;
@@ -461,6 +508,8 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgPreparedXacts,
     &PgCursors,
     &PgBackendMemoryContexts,
+    &PgReplicationOrigin,
+    &PgReplicationOriginStatus,
     &PgStatSsl,
     &PgStatGssapi,
     &PgTimezoneNames,
