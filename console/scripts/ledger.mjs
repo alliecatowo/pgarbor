@@ -81,6 +81,8 @@ if (
 ) {
   const connectionString = process.env.PGARBOR_LEDGER_URL;
   try {
+    const batch =
+      process.argv.length === 4 && process.argv[2] === "--portfolio";
     const url = new URL(connectionString);
     if (
       ![4, 5, 7, 9].includes(process.argv.length) ||
@@ -97,28 +99,51 @@ if (
       options: "-c default_transaction_read_only=on",
     });
     try {
-      const report = await ledger(db, process.argv[2], process.argv[3]);
-      if (process.argv.length === 4)
-        console.log(JSON.stringify(report, null, 2));
-      else {
-        const { reconcile } = await import("./shadow.mjs");
+      if (batch) {
+        const { portfolio, StatementMismatch } =
+          await import("./portfolio.mjs");
+        const { readFile } = await import("node:fs/promises");
+        const client = await db.connect();
         try {
-          console.log(
-            JSON.stringify(
-              await reconcile(report, process.argv.slice(4)),
-              null,
-              2,
-            ),
-          );
+          const manifest = JSON.parse(await readFile(process.argv[3], "utf8"));
+          await client.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+          const result = await portfolio(manifest, ledger.bind(null, client));
+          await client.query("COMMIT");
+          console.log(JSON.stringify(result, null, 2));
         } catch (error) {
           console.error(
-            process.argv[5] === "export"
-              ? "Warehouse export failed. Verify the baseline, private directory, key file and existing window."
-              : error.code === "EEXIST"
-                ? "Baseline already exists. Use verify."
-                : "Shadow comparison failed. Check evidence, baseline and blockers. Run with only the evidence file to inspect.",
+            error instanceof StatementMismatch
+              ? error.message
+              : "Portfolio verification failed. Check the statement, unique accounts and closed baselines.",
           );
           process.exitCode = 1;
+        } finally {
+          client.release(true);
+        }
+      } else {
+        const report = await ledger(db, process.argv[2], process.argv[3]);
+        if (process.argv.length === 4)
+          console.log(JSON.stringify(report, null, 2));
+        else {
+          const { reconcile } = await import("./shadow.mjs");
+          try {
+            console.log(
+              JSON.stringify(
+                await reconcile(report, process.argv.slice(4)),
+                null,
+                2,
+              ),
+            );
+          } catch (error) {
+            console.error(
+              process.argv[5] === "export"
+                ? "Warehouse export failed. Verify the baseline, private directory, key file and existing window."
+                : error.code === "EEXIST"
+                  ? "Baseline already exists. Use verify."
+                  : "Shadow comparison failed. Check evidence, baseline and blockers. Run with only the evidence file to inspect.",
+            );
+            process.exitCode = 1;
+          }
         }
       }
     } finally {

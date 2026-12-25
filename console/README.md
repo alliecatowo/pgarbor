@@ -418,7 +418,7 @@ Use the same read-only ledger login. Prepare an independent evidence file for **
 }
 ```
 
-The report shows 11 cents of net Cloudflare spend in `cash.cloudflare_net_cents` and 182 cents of total allocated costs after credit. Gross costs remain 212 cents for both margin scenarios. Include only credits applied for this month. Keep the unused balance and expiry in your forecast. Reconcile all organization shares to the provider statement before closing. The command checks one allocation at a time and cannot detect duplicated credits across organizations. Omit the field to reproduce older reports.
+The report shows 11 cents of net Cloudflare spend in `cash.cloudflare_net_cents` and 182 cents of total allocated costs after credit. Gross costs remain 212 cents for both margin scenarios. Include only credits applied for this month. Keep the unused balance and expiry in your forecast. Reconcile all organization shares to the provider statement before closing. Use the [portfolio check](#reconcile-a-cloudflare-statement) to catch excess allocations across organizations. Omit the field to reproduce older reports.
 
 If the month includes SQL admissions, also supply `observed.measured_sql_ms` as a decimal string from independent runner records. Assign the whole duration to the admission month even when the response arrives in the next month. Explain differences in timing boundaries. Include the cost in `cost_cents.compute` once alongside builds. Without admissions the ledger omits all five SQL fields and the evidence format above stays unchanged. Earlier baselines that include unpaired SQL admissions must be kept for review and cannot be verified as complete.
 
@@ -438,6 +438,35 @@ mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" verif
 The report compares the proposed full subscription price with allocated spend. The annual model spreads one payment and its estimated fee over twelve months. It uses the [commercial assumptions](../docs/COMMERCIAL.md#will-it-make-money) of 3.6% plus 30 cents per payment. It rounds only for display. `margin_bps` uses 100 basis points per percentage point. Targets are 70% at reported costs and 50% at double allocated costs, with the payment fee held constant. A loss can still be recorded. These estimates omit taxes, churn, refunds, discounts, plan changes and proration.
 
 This is a local comparison of aggregate totals. It cannot verify the source records, determine plan eligibility, detect offsetting errors or lock a database period. No Stripe calls, customer invoices, charges or overages occur. The reported amount due is always zero.
+
+## Reconcile a Cloudflare statement
+
+After closing each organization, compare the whole cohort to the PGArbor share of one settled USD statement. Use the read-only ledger connection above. Save a private manifest with an internal statement reference and absolute file paths. The example assigns 116 cents of storage and 10 cents of shared operations across two organizations. A credit of 111 cents leaves 15 cents of Cloudflare spend.
+
+```json
+{
+  "month": "2026-11",
+  "reference": "archive-2026-11",
+  "cloudflare": {
+    "cost_cents": { "compute": "0", "storage": "116", "transfer": "0", "shared": "10" },
+    "applied_credit_cents": "111"
+  },
+  "accounts": [
+    { "organization": "org_a", "evidence": "/private/a.json", "baseline": "/private/a-closed.json" },
+    { "organization": "org_b", "evidence": "/private/b.json", "baseline": "/private/b-closed.json" }
+  ]
+}
+```
+
+```sh
+mise run platform ledger --portfolio "$HOME/private/portfolio.json"
+```
+
+The command verifies each baseline against its evidence, current prices and one read-only database snapshot. A repeated organization, blocked or changed baseline, unequal resource total or credit mismatch stops the report. Organizations without a Cloudflare allocation contribute zero to the statement and still count toward margin. The report includes aggregate amounts only, plus the month, reference and organization count.
+
+For mixed plans the command sums revenue, processing fees and costs before rounding. It divides total contribution by total revenue to evaluate both targets. Credits affect only the cash figures. A missed margin target returns a valid report with `meets_target` set to `false`.
+
+Check the roster against the pilot list and the totals against the original invoice. The command cannot establish roster completeness, detect offsetting mistakes or prevent the same statement from being used in separate runs. Retain the manifest and report with the protected baselines. This workflow requires no Cloudflare or Stripe credentials.
 
 ## Export a closed month to Databricks
 

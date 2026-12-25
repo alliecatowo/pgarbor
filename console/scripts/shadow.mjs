@@ -9,7 +9,7 @@ const buildDimensions = [
   "prepared_bytes",
 ];
 const categories = ["compute", "storage", "transfer", "shared", "support"];
-const fields = (obj, keys) => {
+export const fields = (obj, keys) => {
   if (
     !obj ||
     typeof obj !== "object" ||
@@ -18,7 +18,7 @@ const fields = (obj, keys) => {
   )
     throw Error("Unexpected or missing fields");
 };
-function amount(value) {
+export function amount(value) {
   if (typeof value !== "string" || !/^(0|[1-9][0-9]{0,39})$/.test(value))
     throw Error("Use unsigned decimal strings");
   return BigInt(value);
@@ -57,10 +57,7 @@ export function shadow(report, input) {
     throw Error("Check evidence scope, price and source reference");
   fields(input.observed, dimensions);
   fields(input.cost_cents, categories);
-  const costs = categories.reduce(
-    (sum, k) => sum + amount(input.cost_cents[k]),
-    0n,
-  );
+  const costs = totalCost(input);
   // The statement allocation is a subset of the gross cost already entered.
   // Promotional credits affect cash only, never the plan viability tests.
   let cash;
@@ -117,34 +114,16 @@ export function shadow(report, input) {
     if (!Object.hasOwn(notes, k)) blockers.push("unexplained_" + k);
 
   const plan = plans[input.plan];
-  const months = input.term === "year" ? 12n : 1n;
-  const price = BigInt(plan[input.term]);
-  const gross = price * 1000n;
-  const processor = price * 36n + 30000n;
-  function model(multiplier) {
-    const contribution =
-      gross - processor - months * costs * 1000n * multiplier;
-    const threshold = multiplier === 1n ? 7000n : 5000n;
-    return {
-      monthly_contribution_cents: round(contribution, months * 1000n),
-      margin_bps: round(contribution * 10000n, gross),
-      target_bps: String(threshold),
-      meets_target: contribution * 10000n >= threshold * gross,
-    };
-  }
+  const projection = project([input]);
   return {
     version: 1,
     billable: false,
     currency: "USD",
     amount_due_cents: "0",
     lookup_key: plan.product + "_" + input.term,
-    term_price_cents: String(price),
-    monthly_revenue_cents: round(gross, months * 1000n),
-    estimated_monthly_fee_cents: round(processor, months * 1000n),
-    allocated_monthly_cost_cents: String(costs),
+    term_price_cents: String(plan[input.term]),
+    ...projection,
     ...(hasCloudflare ? { cash } : {}),
-    base: model(1n),
-    double_cost: model(2n),
     blockers,
     variance,
     ledger: report,
@@ -152,26 +131,72 @@ export function shadow(report, input) {
   };
 }
 
+function totalCost(input) {
+  return categories.reduce((sum, k) => sum + amount(input.cost_cents[k]), 0n);
+}
+
+// Annualize each subscription in thousandths of a cent before summing.
+// Monthly terms incur twelve processor fees, annual terms only one.
+export function project(inputs) {
+  let gross = 0n,
+    processor = 0n,
+    costs = 0n;
+  for (const input of inputs) {
+    const payments = input.term === "year" ? 1n : 12n;
+    const price = BigInt(plans[input.plan][input.term]);
+    gross += price * 1000n * payments;
+    processor += (price * 36n + 30000n) * payments;
+    costs += totalCost(input);
+  }
+  function model(multiplier) {
+    const contribution = gross - processor - costs * 12000n * multiplier;
+    const threshold = multiplier === 1n ? 7000n : 5000n;
+    return {
+      monthly_contribution_cents: round(contribution, 12000n),
+      margin_bps: round(contribution * 10000n, gross),
+      target_bps: String(threshold),
+      meets_target: contribution * 10000n >= threshold * gross,
+    };
+  }
+  return {
+    monthly_revenue_cents: round(gross, 12000n),
+    estimated_monthly_fee_cents: round(processor, 12000n),
+    allocated_monthly_cost_cents: String(costs),
+    base: model(1n),
+    double_cost: model(2n),
+  };
+}
+
+const read = async (path) => JSON.parse(await readFile(path, "utf8"));
+
+export async function verified(report, input, output) {
+  const result = shadow(report, await read(input));
+  if (result.blockers.length) throw Error("Resolve blockers before verifying");
+  if (
+    !isDeepStrictEqual(JSON.parse(JSON.stringify(result)), await read(output))
+  )
+    throw Error("Baseline differs from current ledger, pricing or evidence");
+  return result;
+}
+
 export async function reconcile(report, filenames) {
   const [input, mode, output, directory, keyFile] = filenames;
-  const read = async (path) => JSON.parse(await readFile(path, "utf8"));
-  const result = shadow(report, await read(input));
-  if (filenames.length === 1) return result;
+  if (filenames.length === 1) return shadow(report, await read(input));
   if (
     !(filenames.length === 5 && mode === "export") &&
     (filenames.length !== 3 || !["close", "verify"].includes(mode))
   )
     throw Error("Use close, verify or export with matching arguments");
-  if (result.blockers.length)
-    throw Error("Resolve blockers before closing or verifying");
-  const baseline = JSON.parse(JSON.stringify(result));
+  let result;
   if (mode === "close") {
-    await writeFile(output, JSON.stringify(baseline, null, 2) + "\n", {
+    result = shadow(report, await read(input));
+    if (result.blockers.length) throw Error("Resolve blockers before closing");
+    await writeFile(output, JSON.stringify(result, null, 2) + "\n", {
       flag: "wx",
       mode: 0o600,
     });
-  } else if (!isDeepStrictEqual(baseline, await read(output))) {
-    throw Error("Baseline differs from current ledger, pricing or evidence");
+  } else {
+    result = await verified(report, input, output);
   }
   if (mode === "export") {
     const { publishMonth } = await import("./warehouse.mjs");
