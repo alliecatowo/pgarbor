@@ -22,10 +22,10 @@ use crate::build_dml::{
     lower_value, remap_columns, returning_system, table_ref, target_alias, target_checks, with_ctes,
 };
 use crate::context::PlannerState;
-use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalProject};
+use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalProject, ScanSource};
 use crate::plan::{
     InsertSpec, JoinType, MergePlanAction, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget,
-    NodeKind, OutCol, PlanNode, UpdateSpec,
+    NodeKind, OutCol, PlanNode, ProjectNode, UpdateSpec,
 };
 use crate::{planner, pushdown, simplify, subplan};
 
@@ -82,7 +82,14 @@ fn with_marker(st: &PlannerState, input: LogicalPlan, marker: BoundExpr, name: &
 }
 
 pub fn plan_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
-    with_ctes(st, &m.ctes, |st| in_level(st, &m.range_table, |st| plan_merge_inner(st, m)))
+    with_ctes(st, &m.ctes, |st| {
+        let pulled = crate::pull_up::pull_up_merge(st, m)?;
+        let m = pulled.as_ref().unwrap_or(m);
+        in_level(st, &m.range_table, |st| {
+            crate::placeholder::register(st, &m.range_table)?;
+            plan_merge_inner(st, m)
+        })
+    })
 }
 
 fn same_col(v: &BoundExpr, c: &ColumnRef) -> bool {
@@ -140,36 +147,72 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
     let mut source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
     build::add_table_identity(&mut source_lp, &extras.identity, by_source);
+    // Evaluate any PlaceHolderVars from a pulled-up nullable source before wrapping it with the marker
+    // projection, so they stay below the LEFT/FULL join instead of lifting above it.
+    if let Some(with_phv) = crate::placeholder::in_projections(st, &source_lp)? {
+        source_lp = with_phv;
+    }
     let marker = BoundExpr::bool_const(true);
-    let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
-
     let level = st.current_level();
     let quals = simplify::simplify_quals(st, simplify::split_conjuncts(m.join_condition.clone()))?;
-    let (left, right, join_type) = match (by_source, by_target) {
-        (false, false) => (target_lp, source_lp, JoinType::Inner),
-        (true, false) => (target_lp, source_lp, JoinType::Left),
-        (false, true) => (source_lp, target_lp, JoinType::Left),
-        (true, true) => (target_lp, source_lp, JoinType::Full),
+    // When `pull_up_merge` reduced an INNER-join source to a bare one-row placeholder with no columns or
+    // PlaceHolderVars, push the inlined join condition straight onto the target scan (matching PG 18.7).
+    let bare_one_row = !by_source
+        && !by_target
+        && source_lp.vars.is_empty()
+        && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
+        && matches!(&source_lp.node, LogicalNode::Scan(s) if matches!(s.source, ScanSource::OneRow) && s.quals.is_empty());
+    let mut input = if bare_one_row {
+        let target_lp = pushdown::push_down_quals(st, target_lp, quals)?;
+        let scan_node = planner::plan_logical(st, &target_lp)?;
+        // Wrap the physical scan directly so `ROWID_ATTNUM` appended by `SeqScan`/`IndexScan` is preserved
+        // (`scan_to_plan` does not carry `ROWID_ATTNUM` in `LogicalPlan::vars`).
+        let mut exprs: Vec<BoundExpr> = scan_node
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| BoundExpr::input_ref(i as u32, v.ty))
+            .collect();
+        exprs.push(marker.clone());
+        let mut vars = scan_node.vars.clone();
+        vars.push(marker.clone());
+        let mut out = scan_node.out.clone();
+        out.push(OutCol { name: "?merge_source?".to_string(), ty: TypeId::BOOL });
+        let (est, scan_level, ordering) = (scan_node.est, scan_node.level, scan_node.ordering.clone());
+        let mut wrapped = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(scan_node, exprs))), out);
+        wrapped.vars = vars;
+        wrapped.est = est;
+        wrapped.level = scan_level;
+        wrapped.ordering = ordering;
+        wrapped
+    } else {
+        let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
+        let (left, right, join_type) = match (by_source, by_target) {
+            (false, false) => (target_lp, source_lp, JoinType::Inner),
+            (true, false) => (target_lp, source_lp, JoinType::Left),
+            (false, true) => (source_lp, target_lp, JoinType::Left),
+            (true, true) => (target_lp, source_lp, JoinType::Full),
+        };
+        let mut vars = left.vars.clone();
+        vars.extend(right.vars.iter().cloned());
+        let mut out = left.out.clone();
+        out.extend(right.out.iter().cloned());
+        let mut rels = left.rels.clone();
+        rels.extend(right.rels.iter().copied());
+        rels.sort_unstable();
+        rels.dedup();
+        let joined = LogicalPlan {
+            node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false, above: None, from_list: None })),
+            vars,
+            out,
+            rels,
+            level,
+        };
+        // A condition of ON that reads one side only filters that side's scan, where the join keeps no row for failing it.
+        // The executor checks the whole condition again against a target row that changed meanwhile.
+        let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
+        planner::plan_logical(st, &joined)?
     };
-    let mut vars = left.vars.clone();
-    vars.extend(right.vars.iter().cloned());
-    let mut out = left.out.clone();
-    out.extend(right.out.iter().cloned());
-    let mut rels = left.rels.clone();
-    rels.extend(right.rels.iter().copied());
-    rels.sort_unstable();
-    rels.dedup();
-    let joined = LogicalPlan {
-        node: LogicalNode::Join(Box::new(LogicalJoin { join_type, left, right, quals, lateral: false, above: None, from_list: None })),
-        vars,
-        out,
-        rels,
-        level,
-    };
-    // A condition of ON that reads one side only filters that side's scan, where the join keeps no row for failing it.
-    // The executor checks the whole condition again against a target row that changed meanwhile.
-    let joined = pushdown::push_down_quals(st, joined, Vec::new())?;
-    let mut input = planner::plan_logical(st, &joined)?;
 
     // Slots of the physical join output.
     let in_vars: Vec<BoundExpr> = input.vars.clone();

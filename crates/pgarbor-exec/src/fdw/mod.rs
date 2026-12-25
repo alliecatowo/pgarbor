@@ -88,11 +88,17 @@ pub(crate) fn build_scan(n: &ForeignScan, b: &mut BuildCtx) -> Result<Box<dyn Ro
     crate::perm::require_scan_select(&b.cx.se, &n.table)?;
     let snap = b.cx.se.env.snapshot();
     let oid = n.table.oid;
-    let rows: Box<dyn ForeignRows> = match pgarbor_catalog::ddl::foreign::table_handler(snap, oid) {
-        Some(Handler::File) => Box::new(file::scan(b.cx, oid)?),
-        None => return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid)),
-    };
-    Ok(Box::new(ForeignScanSource { rows, table: oid, with_rowid: n.with_rowid, system: n.system.clone(), filter: n.filter.clone(), removed: 0 }))
+    let (rows, filter): (Box<dyn ForeignRows>, Option<BoundExpr>) =
+        match pgarbor_catalog::ddl::foreign::table_handler(snap, oid) {
+            Some(Handler::File) => (Box::new(file::scan(b.cx, oid)?), n.filter.clone()),
+            Some(Handler::Postgres) => {
+                let info = postgres_fdw::table_info(b.cx, oid)?;
+                let (pushed, residual) = postgres_fdw::split_filter(&info, n.filter.as_ref())?;
+                (Box::new(postgres_fdw::scan(b.cx, oid, pushed.as_deref())?), residual)
+            }
+            None => return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid)),
+        };
+    Ok(Box::new(ForeignScanSource { rows, table: oid, with_rowid: n.with_rowid, system: n.system.clone(), filter, removed: 0 }))
 }
 
 /// Run the option validator of a wrapper PGArbor has, if `symbol` names one.
@@ -145,4 +151,3 @@ fn invalid_option(name: &str, valid: &[&str]) -> PgError {
         None => error,
     }
 }
-

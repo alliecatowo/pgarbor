@@ -1171,9 +1171,9 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     let names = &clause.method.name.0[1..];
     let method_pos = names.first().and_then(|p| p.as_ident()).and_then(|i| b.pos(&ObjectName(vec![ObjectNamePart::Identifier(i.clone())])));
     let parts: Vec<String> = names.iter().filter_map(|p| p.as_ident()).map(|i| b.ident(i)).collect();
-    let method = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        ["bernoulli"] | ["pg_catalog", "bernoulli"] => SampleMethod::Bernoulli,
-        ["system"] | ["pg_catalog", "system"] => SampleMethod::System,
+    let (method, arg_type) = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        ["bernoulli"] | ["pg_catalog", "bernoulli"] => (SampleMethod::Bernoulli, TypeId::of(oids::FLOAT4)),
+        ["system"] | ["pg_catalog", "system"] => (SampleMethod::System, TypeId::of(oids::FLOAT4)),
         other => {
             // Check installed `tsm_system_rows` / `tsm_system_time` extension handlers.
             let (target_schema, target_name) = match other {
@@ -1209,32 +1209,20 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
                     method_pos,
                 ));
             };
-            let args = sample_args(clause.method)?;
-            let [limit] = args.as_slice() else {
+            if clause.repeatable.is_some() {
                 return Err(at(
                     PgError::new(
-                        SqlState::INVALID_TABLESAMPLE_ARGUMENT,
-                        format!("tablesample method {target_name} requires 1 argument, not {}", args.len()),
+                        SqlState::FEATURE_NOT_SUPPORTED,
+                        format!("tablesample method {} does not support REPEATABLE", parts.join(".")),
                     ),
                     method_pos,
                 ));
-            };
-            let wanted_ty = if sym == "tsm_system_rows_handler" {
-                TypeId::of(oids::INT8)
+            }
+            if sym == "tsm_system_rows_handler" {
+                (SampleMethod::SystemRows, TypeId::of(oids::INT8))
             } else {
-                TypeId::of(oids::FLOAT8)
-            };
-            let bound_arg = expr::bind_arg(b, limit, ExprCtx::function_in_from())?;
-            coerce::coerce_to_specific(b, &bound_arg, wanted_ty, "TABLESAMPLE")?;
-            return Err(at(
-                PgError::unimplemented(
-                    "SQL-23",
-                    format!(
-                        "TABLESAMPLE {target_name} requires SampleMethod::{{SystemRows, SystemTime}} IR variants in pgarbor-sql/src/ir/query.rs"
-                    ),
-                ),
-                method_pos,
-            ));
+                (SampleMethod::SystemTime, TypeId::of(oids::FLOAT8))
+            }
         }
     };
     let args = sample_args(clause.method)?;
@@ -1263,7 +1251,7 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     );
     let bound = (|| {
         let arg = expr::bind_arg(b, percent, ExprCtx::function_in_from())?;
-        let percent = coerce::coerce_to_specific(b, &arg, TypeId::of(oids::FLOAT4), "TABLESAMPLE")?;
+        let percent = coerce::coerce_to_specific(b, &arg, arg_type, "TABLESAMPLE")?;
         let repeatable = match seed {
             Some(e) => {
                 let arg = expr::bind_arg(b, e, ExprCtx::function_in_from())?;

@@ -181,6 +181,15 @@ pub(crate) fn call_extension(
     if f.body.starts_with("dblink_") {
         return crate::fdw::dblink::call(cx, &f.body, args);
     }
+    if let Some(out) = crate::fdw::postgres_fdw::call_helper(cx, &f.body, args)? {
+        return Ok(out);
+    }
+    if matches!(
+        f.body.as_str(),
+        "pg_stat_statements_1_12" | "pg_stat_statements_info" | "pg_stat_statements_reset_1_11"
+    ) {
+        return call_pgss(cx, f, args, want_set, collation);
+    }
     if let Some(out) = crate::tablefunc::call(cx, f, args)? {
         return Ok(out);
     }
@@ -207,6 +216,37 @@ pub(crate) fn call_extension(
         contrib::Output::Scalar(v) if want_set => CallOutput::Set(vec![v]),
         contrib::Output::Scalar(v) => CallOutput::Scalar(v),
     })
+}
+
+/// Dispatch `pg_stat_statements` extension functions through the registered native provider.
+fn call_pgss(
+    cx: &mut ExecContext,
+    f: &Function,
+    args: &[Datum],
+    want_set: bool,
+    collation: Oid,
+) -> Result<CallOutput> {
+    let arg_types: Vec<TypeId> = f
+        .args
+        .iter()
+        .filter(|a| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+        .map(|a| TypeId::of(a.type_oid))
+        .collect();
+    let result_type = TypeId::of(f.ret);
+    let func = match crate::native::function("pg_stat_statements", &f.body)? {
+        crate::native::NativeFunction::Value(func) => func,
+        crate::native::NativeFunction::Trigger(_) => {
+            return Err(PgError::internal(format!("{}: not a value function", f.body)));
+        }
+    };
+    let value = func(&mut crate::native::NativeCall { cx, args, arg_types: &arg_types, result_type, collation })?;
+    if f.body == "pg_stat_statements_1_12" {
+        return match value {
+            Datum::Array(arr) => Ok(CallOutput::Set(arr.items)),
+            _ => Err(PgError::internal("pg_stat_statements_1_12 provider did not return an array of records")),
+        };
+    }
+    Ok(if want_set { CallOutput::Set(vec![value]) } else { CallOutput::Scalar(value) })
 }
 
 /// `unaccent([dictionary,] text)`: what the dictionary makes of the whole string, or the string. The

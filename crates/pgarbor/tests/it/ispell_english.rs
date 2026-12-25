@@ -35,7 +35,7 @@ fn english_ispell_files_read_as_postgresql_reads_them() {
     let mut differ = Vec::new();
     for line in ORACLE.lines() {
         let mut fields = line.split('\t');
-        let (word, lexized, vector) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap());
+        let (word, lexized, vector) = (fields.next().unwrap(), fields.next().unwrap(), fields.next().unwrap_or(""));
         let literal = word.replace('\'', "''");
         let sql = format!(
             "SELECT coalesce(ts_lexize('english_ispell', '{literal}')::text, 'NULL'), to_tsvector('public.english', '{literal}'::text)::text"

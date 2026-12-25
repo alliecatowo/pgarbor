@@ -58,6 +58,7 @@ use crate::context::ExecContext;
 use crate::ddl_driver::{lock_new_name, parallel_alter_table, parallel_create_table, run_ddl, with_parallel_ddl};
 use crate::ddl_followup::{run_followups, run_followups_by_table, ColumnRewrite};
 use crate::result::ExecResult;
+use crate::runtime::{Executor, Runtime};
 
 /// CREATE TABLE (module docs). The catalog queues `CreateSequenceState` for serial/identity
 /// sequences; any created sequence without one gets it added here so its state always exists.
@@ -87,7 +88,18 @@ fn create_table(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<ExecResu
         check_not_in_use(cx, cx.se.env.snapshot(), of.parent, "CREATE TABLE .. PARTITION OF")?;
     }
     let locked = lock_new_name(cx, spec.namespace, &spec.name);
-    let (created, outcome) = locked.and_then(|()| run_ddl(cx, |ddl| ddl.create_table(spec))).map_err(|e| {
+    let prevalidated = if locked.is_ok() {
+        prevalidate_create_partition_bound(cx, spec)?
+    } else {
+        Vec::new()
+    };
+    let (created, outcome) = locked
+        .and_then(|()| {
+            pgarbor_catalog::ddl::partitioned::with_prevalidated_custom_bounds(&prevalidated, || {
+                run_ddl(cx, |ddl| ddl.create_table(spec))
+            })
+        })
+        .map_err(|e| {
         let e = crate::ddl_objects::name_lost_wait(cx, crate::ddl_objects::NameIndex::Relation, spec.namespace, &spec.name, e);
         let types: Vec<_> = spec.columns.iter().map(|c| crate::ddl_objects::Reference::Type(c.type_id.oid)).collect();
         crate::ddl_objects::reference_lost_wait(cx, &types, e)
@@ -195,7 +207,9 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
     if matches!(detach, Some((_, DetachMode::Finalize))) {
         crate::detach::wait_for_readers(cx)?;
     }
-    let ((), outcome) = run_ddl(cx, |ddl| {
+    let prevalidated = prevalidate_attach_partition_bounds(cx, &commands)?;
+    let ((), outcome) = pgarbor_catalog::ddl::partitioned::with_prevalidated_custom_bounds(&prevalidated, || {
+        run_ddl(cx, |ddl| {
         // PG `RangeVarCallbackForAlterRelation`, whatever the sub-commands do.
         ddl.require_owner(&pgarbor_catalog::ObjectAddress::relation(table))?;
         if !alter.commands.iter().all(renames) && !matches!(detach, Some((_, DetachMode::Finalize))) {
@@ -223,6 +237,7 @@ fn alter_table(cx: &mut ExecContext, alter: &BoundAlterTable) -> Result<ExecResu
             }
         }
         Ok(())
+        })
     })?;
     // After every sub-command, so that expressions see all the new types; before any row is read.
     for &table in &tables {
@@ -596,6 +611,96 @@ fn with_missing_value<'c>(cx: &mut ExecContext, table: Oid, cmd: &'c AlterTableC
     let mut spec = spec.clone();
     spec.fast_default = pgarbor_types::io::output_opt(&cx.se.io_ctx(), spec.type_id, &value)?;
     Ok(Cow::Owned(AlterTableCmd::AddColumn { spec, if_not_exists: *if_not_exists }))
+}
+
+/// Validate the partition bound of `CREATE TABLE ... PARTITION OF` before `run_ddl` when the
+/// parent uses a non-default operator class comparison function, so the comparison can run through
+/// an [`Executor`] calling `call_support_proc`.
+fn prevalidate_create_partition_bound(cx: &mut ExecContext, spec: &CreateTableSpec) -> Result<Vec<(Oid, Oid, String)>> {
+    let Some(of) = &spec.extra.partition_of else {
+        return Ok(Vec::new());
+    };
+    if !pgarbor_catalog::ddl::partitioned::has_custom_partition_cmp(&cx.se.env, of.parent) {
+        return Ok(Vec::new());
+    }
+    if cx.se.env.snapshot().class_in_namespace(spec.namespace, &spec.name).is_some() {
+        return Ok(Vec::new());
+    }
+    let env = cx.se.env.clone();
+    let mut rt = Runtime::default();
+    let mut ex = Executor::new(&mut rt, cx);
+    pgarbor_catalog::ddl::partitioned::check_partition_bound_with(
+        &env,
+        None,
+        &spec.name,
+        of.parent,
+        &of.bound,
+        &of.positions,
+        &[],
+        &mut |proc, collation, ty, a, b| crate::partition::call_cmp_proc(&mut ex, proc, collation, ty, a, b),
+    )?;
+    Ok(vec![(of.parent, spec.namespace, spec.name.clone())])
+}
+
+/// Validate the partition bound of each `ALTER TABLE ... ATTACH PARTITION` before `run_ddl` when
+/// the parent uses a non-default operator class comparison function, so comparisons run through an
+/// [`Executor`] calling `call_support_proc`.
+fn prevalidate_attach_partition_bounds(
+    cx: &mut ExecContext,
+    commands: &[(Oid, &AlterTableCmd)],
+) -> Result<Vec<(Oid, Oid, String)>> {
+    let mut validated = Vec::new();
+    let mut extra: std::collections::HashMap<Oid, Vec<(String, pgarbor_catalog::partition::ResolvedBound)>> =
+        std::collections::HashMap::new();
+    for &(parent, cmd) in commands {
+        let AlterTableCmd::AttachPartition { child, of } = cmd else { continue };
+        if !pgarbor_catalog::ddl::partitioned::has_custom_partition_cmp(&cx.se.env, parent) {
+            continue;
+        }
+        let Some((child_ns, child_name)) = ({
+            let snap = cx.se.env.snapshot();
+            let (Some(prel), Some(crel)) = (snap.relation(parent), snap.relation(*child)) else { continue };
+            if prel.detach_pending
+                || crel.detach_pending
+                || !matches!(crel.kind, RelKind::Table | RelKind::PartitionedTable | RelKind::ForeignTable)
+                || crel.partition_of.is_some()
+                || crel.of_type.is_some()
+                || !crel.inherits.is_empty()
+                || *child == parent
+                || snap.inheritance_tree(*child).contains(&parent)
+            {
+                continue;
+            }
+            let same_cols = crel.columns.iter().filter(|c| !c.dropped).all(|c| prel.column_by_name(&c.name).is_some())
+                && prel.columns.iter().filter(|c| !c.dropped).all(|p| {
+                    crel.column_by_name(&p.name)
+                        .is_some_and(|c| c.type_id == p.type_id && c.collation == p.collation)
+                });
+            if !same_cols {
+                continue;
+            }
+            Some((crel.namespace, crel.name.clone()))
+        }) else {
+            continue;
+        };
+        let env = cx.se.env.clone();
+        let siblings = extra.get(&parent).map(Vec::as_slice).unwrap_or(&[]);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, cx);
+        let (resolved, _) = pgarbor_catalog::ddl::partitioned::check_partition_bound_with(
+            &env,
+            Some(*child),
+            &child_name,
+            parent,
+            &of.bound,
+            &of.positions,
+            siblings,
+            &mut |proc, collation, ty, a, b| crate::partition::call_cmp_proc(&mut ex, proc, collation, ty, a, b),
+        )?;
+        extra.entry(parent).or_default().push((child_name.clone(), resolved));
+        validated.push((parent, child_ns, child_name));
+    }
+    Ok(validated)
 }
 
 /// Apply one ALTER TABLE sub-command to the open catalog statement (module docs).

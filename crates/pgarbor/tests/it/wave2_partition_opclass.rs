@@ -126,7 +126,8 @@ fn custom_btree_opclass_partition_table_and_safe_default_routing() {
     );
     assert_eq!(lines(&mut s, "SELECT a::text FROM partkey_t WHERE a = 100 ORDER BY a"), ["100"]);
     let err = error(&mut s, "CREATE TABLE partkey_t_1 PARTITION OF partkey_t FOR VALUES FROM (0) TO (1000)");
-    assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED, "{err:?}");
+    assert_ne!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED, "custom opclass bound validation should be wired: {err:?}");
+    assert_eq!(err.sqlstate, SqlState::CHECK_VIOLATION, "{err:?}");
     execute(
         &mut s,
         "DROP TABLE partkey_t;

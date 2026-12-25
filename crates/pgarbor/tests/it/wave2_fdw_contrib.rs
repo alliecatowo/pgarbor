@@ -86,11 +86,11 @@ fn tablesample_system_rows_and_time_bind_against_installed_extensions() {
     assert_eq!(bad_args.sqlstate.code(), "2202H");
     assert_eq!(bad_args.message, "tablesample method system_rows requires 1 argument, not 2");
 
-    let unimpl_rows = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_rows(5)").expect_err("ir hook");
-    assert_eq!(unimpl_rows.sqlstate.code(), "0A000");
+    let rows_out = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_rows(5)").expect("system_rows executes");
+    assert_eq!(rows_out.len(), 1);
 
-    let unimpl_time = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_time(100)").expect_err("ir hook");
-    assert_eq!(unimpl_time.sqlstate.code(), "0A000");
+    let time_out = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_time(100)").expect("system_time executes");
+    assert_eq!(time_out.len(), 1);
 }
 
 #[test]

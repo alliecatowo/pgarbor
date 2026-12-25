@@ -1,8 +1,8 @@
 This package was debianized by David Coe <davidc@debian.org>
 on Sun, 15 Jun 2003.
 
-SCOWL (Spell Checker Oriented Word Lists) is a collection of 
-English word lists maintained by Kevin Atkinson 
+SCOWL (Spell Checker Oriented Word Lists) is a collection of
+English word lists maintained by Kevin Atkinson
 <kevina@users.sourceforge.net>
 
 It was downloaded from:
@@ -205,7 +205,7 @@ found anywhere else.
 Accent information was taken from UKACD.
 
 My VARCON package was used to create the American, British, and
-Canadian word list. 
+Canadian word list.
 
 Since the original word lists used used in the VARCON package came
 from the Ispell distribution they are under the Ispell copyright:

@@ -41,6 +41,8 @@ pub(crate) struct FunctionSpec {
     name: &'static str,
     /// (type name, parameter name, `pg_proc.proargmodes` letter).
     args: &'static [(&'static str, &'static str, u8)],
+    /// SQL default expressions aligned to the trailing IN/INOUT/VARIADIC parameters.
+    defaults: &'static [&'static str],
     ret: &'static str,
     retset: bool,
     symbol: &'static str,
@@ -62,7 +64,23 @@ pub(crate) const fn f(
     strict: bool,
     parallel: u8,
 ) -> FunctionSpec {
-    FunctionSpec { name, args, ret, retset, symbol, internal, volatility, strict, parallel }
+    FunctionSpec { name, args, defaults: &[], ret, retset, symbol, internal, volatility, strict, parallel }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) const fn f_defaults(
+    name: &'static str,
+    args: &'static [(&'static str, &'static str, u8)],
+    defaults: &'static [&'static str],
+    ret: &'static str,
+    retset: bool,
+    symbol: &'static str,
+    internal: bool,
+    volatility: u8,
+    strict: bool,
+    parallel: u8,
+) -> FunctionSpec {
+    FunctionSpec { name, args, defaults, ret, retset, symbol, internal, volatility, strict, parallel }
 }
 
 #[derive(PartialEq)]
@@ -1179,6 +1197,18 @@ impl<'a> CatalogTxn<'a> {
                 _ => ArgMode::In,
             };
             args.push(FuncArg { name: name.to_string(), type_oid: self.script_type(x, ty)?, mode, default: None });
+        }
+        if !spec.defaults.is_empty() {
+            let in_indices: Vec<usize> = args
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| matches!(a.mode, ArgMode::In | ArgMode::InOut | ArgMode::Variadic))
+                .map(|(i, _)| i)
+                .collect();
+            let start = in_indices.len().saturating_sub(spec.defaults.len());
+            for (idx, sql) in in_indices[start..].iter().zip(spec.defaults.iter()) {
+                args[*idx].default = Some(StoredExpr { sql: (*sql).to_string(), ..StoredExpr::default() });
+            }
         }
         let function = Function {
             probin: None,

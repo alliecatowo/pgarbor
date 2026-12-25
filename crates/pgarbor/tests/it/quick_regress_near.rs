@@ -71,4 +71,3 @@ fn a_pattern_whose_automaton_grows_with_its_square_is_too_complex() {
     assert_eq!(e.message, "invalid regular expression: regular expression is too complex");
     assert_eq!(rows(&mut s, "select 'xyz' ~ repeat('x*y*z*', 100)"), [[Datum::Bool(true)]]);
 }
-

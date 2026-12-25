@@ -686,6 +686,8 @@ fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<Strin
     let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
     Ok(match &key_expr(st, e).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) => text,
+        // PG prints bare constant sort keys (e.g., `Sort Key: 42, 42` in Merge Append over UNION ALL).
+        ExprKind::Const(_) if !text.contains(' ') && !text.contains("::") => text,
         _ if known => text,
         // An operator already prints its own parentheses (PG `get_oper_expr` without pretty parens).
         _ if encloses_whole(&text) => text,
@@ -1841,6 +1843,14 @@ fn ann_shown(
     {
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
         props.extend(hash_output(st, &h.inner, scope)?);
+    }
+    // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
+    for p in node.props.iter() {
+        if (p.key == crate::parallel::DEFERRED_GATHER_PROP || p.key == crate::parallel::PLANNER_HANDLED_PROP)
+            && !props.iter().any(|existing| existing.key == p.key)
+        {
+            props.push(p.clone());
+        }
     }
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;

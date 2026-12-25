@@ -744,12 +744,14 @@ impl<'a> CatalogTxn<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handler {
     File,
+    Postgres,
 }
 
 /// What the handler function `oid` of a wrapper is, if PGArbor has it.
 pub fn handler(snap: &CatalogSnapshot, oid: Oid) -> Option<Handler> {
     match c_symbol(snap, oid)? {
         "file_fdw_handler" => Some(Handler::File),
+        "postgres_fdw_handler" => Some(Handler::Postgres),
         _ => None,
     }
 }

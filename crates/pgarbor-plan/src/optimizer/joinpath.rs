@@ -103,6 +103,31 @@ impl PlannerInfo {
             }
             binary_mode = true;
         }
+        // PG `paraminfo_get_equal_hashops`: extract outer-query Params buried inside
+        // cache key expressions so the cache survives rescans when the outer Param is
+        // constant across inner iterations. Only outer-level Columns (`levels_up > 0`)
+        // are safe to evaluate as cache keys (SubPlan/InitPlan outputs may not have a
+        // value yet); this is only an optimization, so unhashable outer Columns are
+        // skipped rather than disabling Memoize.
+        let mut outer_params: Vec<BoundExpr> = Vec::new();
+        for key in &param_exprs {
+            key.walk(&mut |e| {
+                if let ExprKind::Column(c) = &e.kind {
+                    if c.levels_up > 0 && !outer_params.contains(e) {
+                        outer_params.push(e.clone());
+                    }
+                }
+                true
+            });
+        }
+        for expr in outer_params {
+            if param_exprs.contains(&expr) {
+                binary_mode = true;
+            } else if super::createplan::can_hash(st, &expr) {
+                param_exprs.push(expr);
+                binary_mode = true;
+            }
+        }
         Some((param_exprs, binary_mode))
     }
 
@@ -675,3 +700,108 @@ impl PlannerInfo {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::logical::{LogicalNode, LogicalPlan};
+    use crate::optimizer::initsplan::{Clause, Problem};
+    use pgarbor_sql::ir::{OpExpr, OpRef};
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn paraminfo_extracts_outer_column_as_extra_binary_cache_key() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 0,
+                source: crate::logical::ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: Vec::new(),
+            level: 1,
+        });
+        let t2_hundred = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let t0_ten = BoundExpr::column(1, 1, 2, TypeId::INT4);
+        let t1_unique1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let plus = OpRef { op: 551, name: "+".into(), proc: 177, strict: true, collation: 0, volatility: pgarbor_types::catalog_data::Volatility::Immutable };
+        let sum_expr = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: plus, args: vec![t2_hundred, t0_ten.clone()] })), TypeId::INT4);
+        let eq = OpRef { op: 96, name: "=".into(), proc: 65, strict: true, collation: 0, volatility: pgarbor_types::catalog_data::Volatility::Immutable };
+        let join_expr = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: eq, args: vec![sum_expr.clone(), t1_unique1] })), TypeId::BOOL);
+        let clause = Clause {
+            expr: join_expr,
+            required: Relids::one(1).with(2),
+            relids: Relids::one(1).with(2),
+            left: Relids::one(2),
+            right: Relids::one(1),
+            outer: Relids::EMPTY,
+            joins: true,
+            filters: false,
+            constant: false,
+            families: Rc::new(vec![1976]),
+            hashes: true,
+            security: 0,
+            left_class: None,
+            right_class: None,
+            serial: 1,
+            made_for: None,
+            selectivity: None,
+            has_clone: false,
+            is_clone: false,
+            incompatible: Relids::EMPTY,
+        };
+        let p = Problem {
+            level: 1,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: vec![clause],
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 1,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let inner_rel = root.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(1),
+            10.0,
+            8.0,
+        ));
+        let mut inner_path = root.blank_path(inner_rel, super::super::pathnodes::PathNode::Dummy);
+        inner_path.ppi_clauses = vec![0];
+        let (keys, binary) = root.paraminfo_get_equal_hashops(&st, &inner_path, Relids::one(2), Relids::one(1), Vec::new()).unwrap();
+        assert_eq!(keys, vec![sum_expr, t0_ten]);
+        assert!(binary);
+        Ok(())
+    }
+}

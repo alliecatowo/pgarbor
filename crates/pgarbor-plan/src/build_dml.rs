@@ -1282,7 +1282,12 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         returning_routed_old_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.old_rt])?,
         merge: None,
     };
-    Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+    let input_rows = node.input.est.rows;
+    let mut root = st.new_node(NodeKind::ModifyTable(Box::new(node)), out);
+    if input_rows == 0.0 {
+        root.est.rows = 0.0;
+    }
+    Ok(root)
 }
 
 /// For `SET column = other_column`: the method the value has now, if the target declares another.
@@ -1342,7 +1347,12 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         returning_routed_old_system: false,
         merge: None,
     };
-    Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+    let input_rows = node.input.est.rows;
+    let mut root = st.new_node(NodeKind::ModifyTable(Box::new(node)), out);
+    if input_rows == 0.0 {
+        root.est.rows = 0.0;
+    }
+    Ok(root)
 }
 
 #[cfg(test)]
