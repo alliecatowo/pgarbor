@@ -76,7 +76,7 @@ if (
   try {
     const url = new URL(connectionString);
     if (
-      ![4, 5, 7].includes(process.argv.length) ||
+      ![4, 5, 7, 9].includes(process.argv.length) ||
       !["postgres:", "postgresql:"].includes(url.protocol) ||
       !url.hostname ||
       (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
@@ -105,9 +105,11 @@ if (
           );
         } catch (error) {
           console.error(
-            error.code === "EEXIST"
-              ? "Baseline already exists. Use verify."
-              : "Shadow comparison failed. Check evidence, baseline and blockers. Run with only the evidence file to inspect.",
+            process.argv[5] === "export"
+              ? "Warehouse export failed. Verify the baseline, private directory, key file and existing window."
+              : error.code === "EEXIST"
+                ? "Baseline already exists. Use verify."
+                : "Shadow comparison failed. Check evidence, baseline and blockers. Run with only the evidence file to inspect.",
           );
           process.exitCode = 1;
         }

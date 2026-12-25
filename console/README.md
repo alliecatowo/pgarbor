@@ -420,6 +420,31 @@ The report compares the proposed full subscription price with allocated spend. T
 
 This is a local comparison of aggregate totals. It cannot verify the source records, determine plan eligibility, detect offsetting errors or lock a database period. No Stripe calls, customer invoices, charges or overages occur. The reported amount due is always zero.
 
+## Export a closed month to Databricks
+
+Use this operator-only export to compare projected contribution with actual allocated spend. Keep it in a restricted finance workspace. Anyone with access can link an account across months and infer its usage and costs. Obtain authorization for that destination before transferring any data.
+
+1. Close the month using the procedure above. Keep the read-only ledger connection configured. On a trusted POSIX filesystem with hard links, create a private landing directory and a dedicated random key **once per control database**. Keep the key outside the directory and back it up separately.
+
+```sh
+umask 077
+mkdir "$HOME/private/monthly"
+mise exec -- node -e 'require("node:fs").writeFileSync(process.argv[1], require("node:crypto").randomBytes(32), {flag:"wx",mode:0o600})' "$HOME/private/monthly.key"
+```
+
+2. Export one organization and UTC month. Use absolute paths. The command checks the current ledger, catalog and evidence against the closed baseline before writing one JSON line.
+
+```sh
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" export \
+  "$HOME/private/baseline.json" "$HOME/private/monthly" "$HOME/private/monthly.key"
+```
+
+3. Keep the local directory and its hidden key binding intact. The receipt gives the filename and whether this invocation created it. Identical retries reuse the existing file. A changed key, a changed baseline or conflicting bytes require investigation. Never replace a published window. For corrections or key rotation, rebuild the affected history in a separate directory and volume, reconcile it and switch readers together. Mixing key generations double counts accounts.
+4. Copy only the named JSON file to a dedicated restricted volume using a create-only transfer. Preserve its name. Never upload the key, evidence, baseline, hidden files or directory tree. The command makes no warehouse connection. Enforce immutable retention at the destination. The local owner can still edit files.
+5. Adapt [monthly.sql](ops/monthly.sql) to the volume and run the statements in order in Databricks SQL. Use one [streaming table](https://docs.databricks.com/aws/en/sql/language-manual/functions/read_files) and refresh it after delivery. Compare expected account-month receipts with ingested rows and investigate missing, duplicate or invalid windows before sharing totals. The review view flags duplicates even when the files have different names. It performs basic shape checks only. Test the stream on synthetic data before enabling any recurring transfer.
+
+The account is an HMAC-SHA256 pseudonym of the organization ID. The projection excludes raw identifiers, SQL, evidence references and free text. Resource quantities, cents and basis points travel as decimal strings to preserve precision. Missing Cloudflare allocations are null. Gross costs drive contribution and target checks even when a credit lowers net spend. The file is a nonbillable forecast. Keep the [local prototype activity stream](../cloud/ops/databricks.sql) in a separate location.
+
 ## Containerized worker
 
 Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
