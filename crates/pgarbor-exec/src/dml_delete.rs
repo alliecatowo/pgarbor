@@ -119,7 +119,8 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
         return Ok(false);
     }
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
-    let existed = rowstore::delete_heap(ex, td.oid, rowid)?;
+    let old_size = crate::row_size::tuple_len(ex, td, old_row)?;
+    let existed = rowstore::delete_sized_heap(ex, td.oid, rowid, Some(old_size))?;
     if !existed {
         return Ok(false);
     }

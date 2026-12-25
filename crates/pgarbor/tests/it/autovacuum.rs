@@ -303,3 +303,23 @@ fn a_reload_starts_the_nap_again() {
     assert_eq!(count(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'"), 0);
     wait_for(&mut s, "SELECT autoanalyze_count FROM pg_stat_user_tables WHERE relname = 't'");
 }
+
+/// A long-running reader pins the later delete. The worker can still
+/// reclaim the earlier one without changing what the reader sees.
+#[test]
+fn autovacuum_reuses_the_older_delete_with_a_reader_open() {
+    let db = open();
+    let (mut s, mut reader) = (session(&db, "main"), session(&db, "main"));
+    execute(&mut s, "CREATE TABLE t (a int) WITH (autovacuum_enabled = off)");
+    execute(&mut s, "INSERT INTO t SELECT generate_series(1, 2000)");
+    execute(&mut s, "DELETE FROM t WHERE a % 2 = 0");
+    execute(&mut reader, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    assert_eq!(count(&mut reader, "SELECT count(*) FROM t"), 1000);
+    execute(&mut s, "DELETE FROM t WHERE a = 1");
+    execute(&mut s, "ALTER TABLE t SET (autovacuum_enabled = on)");
+    wait_for(&mut s, VACUUMED);
+    execute(&mut s, "INSERT INTO t SELECT generate_series(2001, 2900)");
+    assert_eq!(count(&mut s, "SELECT count(*) FROM t WHERE ctid = '(0,1)'"), 0);
+    assert_eq!(count(&mut s, "SELECT count(*) FROM t WHERE ctid = '(0,2)'"), 1);
+    assert_eq!(count(&mut reader, "SELECT sum(a) FROM t"), 1_000_000);
+}

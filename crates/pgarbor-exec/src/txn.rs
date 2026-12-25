@@ -188,6 +188,10 @@ pub trait ExecTxn: KvWrite {
     fn begin_free_slots(&mut self, _relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         Ok(None)
     }
+    /// Reserve the slots of versions an older snapshot can see during the scan.
+    fn begin_vacuum_slots(&mut self, relid: RelId, _reserve: &mut dyn FnMut(u64, u64, u32)) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+        self.begin_free_slots(relid)
+    }
     /// It found these, given as ranges (core `Txn::free_slots`).
     fn free_slots(&mut self, _relid: RelId, _runs: &[Range<u64>], _rooms: &[PageRoom]) {}
     /// The table is about to be written again from empty: its slots start at 1.
@@ -210,6 +214,10 @@ pub trait ExecTxn: KvWrite {
     /// replacement.
     fn end_version(&mut self, _relid: RelId, _v: &RowHeader, _cid: u32, _mode: LockMode) -> u64 {
         0
+    }
+    /// End a version with the old tuple's physical size when available.
+    fn end_sized_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode, _size: Option<u32>) -> u64 {
+        self.end_version(relid, v, cid, mode)
     }
     /// `pg_export_snapshot()`: the identifier under which other transactions can import the snapshot.
     fn export_snapshot(&mut self) -> Result<String> {
@@ -1085,6 +1093,9 @@ impl ExecTxn for TxnKv<'_> {
     fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
         self.txn_mut().begin_free_slots(relid)
     }
+    fn begin_vacuum_slots(&mut self, relid: RelId, reserve: &mut dyn FnMut(u64, u64, u32)) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+        self.txn_mut().begin_vacuum_slots(relid, Some(reserve))
+    }
     fn free_slots(&mut self, relid: RelId, runs: &[Range<u64>], rooms: &[PageRoom]) {
         self.txn_mut().free_slots(relid, runs, rooms);
     }
@@ -1105,6 +1116,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn end_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode) -> u64 {
         self.txn_mut().end_version(relid, v, cid, mode)
+    }
+    fn end_sized_version(&mut self, relid: RelId, v: &RowHeader, cid: u32, mode: LockMode, size: Option<u32>) -> u64 {
+        self.txn_mut().end_sized_version(relid, v, cid, mode, size)
     }
     fn export_snapshot(&mut self) -> Result<String> {
         self.txn_mut().export_snapshot()

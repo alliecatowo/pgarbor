@@ -314,8 +314,8 @@ impl Update {
         Ok(Update { entry, size, changed })
     }
 
-    pub(crate) fn placement(&self) -> crate::rowstore::Placement {
-        crate::rowstore::Placement { heap_only: !self.entry }
+    pub(crate) fn placement(&self, old_size: u32) -> crate::rowstore::Placement {
+        crate::rowstore::Placement { heap_only: !self.entry, old_size: Some(old_size) }
     }
 }
 
@@ -1028,9 +1028,8 @@ pub(crate) struct Vacuumed {
     toast: bool,
     /// Dead line pointers and index entries stay.
     keep_entries: bool,
-    /// Dead rows from this transaction on stay, and whether there are any.
+    /// Dead rows from this transaction on stay.
     recent_from: u64,
-    keeps_recent: bool,
     moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
@@ -1113,7 +1112,6 @@ impl HeapSpace {
             toast: what.toast,
             keep_entries,
             recent_from: self.recent_from,
-            keeps_recent: self.found.recent_rows > 0,
             moved: self.moved.clone(),
             records: self.found.records > 0,
             map: (map != SpaceMap::default()).then_some(map),
@@ -1124,7 +1122,8 @@ impl HeapSpace {
 impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
-        self.keep_entries || self.keeps_recent
+        // Old snapshots reserve their own slots and bytes in UsedSlots.
+        self.keep_entries
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.

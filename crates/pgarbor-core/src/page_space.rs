@@ -300,15 +300,42 @@ impl PageSpace {
 impl Txn {
     /// Before VACUUM looks for the room on the pages of `relid`, whose writers it has locked out for the
     /// moment: the first slot no version has had, and the slots known to be empty. Versions written from now
-    /// on get that slot or later ones. `None`: another transaction is open, so it may still see versions that
-    /// have ended, and none can make room yet.
+    /// on get that slot or later ones. The simple interface cannot reserve old versions.
     pub fn begin_free_slots(&mut self, relid: RelId) -> Result<Option<(u64, Vec<Range<u64>>)>> {
-        let own = self.session.id;
-        if self.engine.transaction_sessions().iter().any(|s| s.id != own && s.activity().txn.is_some()) {
-            return Ok(None);
+        self.begin_vacuum_slots(relid, None)
+    }
+
+    /// Also reserve every slot, HOT root and tuple size a pre-commit reader may need.
+    /// As in finish_versions, check exported snapshots before surveying sessions.
+    pub fn begin_vacuum_slots(
+        &mut self,
+        relid: RelId,
+        mut reserve: Option<&mut dyn FnMut(u64, u64, u32)>,
+    ) -> Result<Option<(u64, Vec<Range<u64>>)>> {
+        let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
+        let sessions = self.engine.transaction_sessions();
+        let oldest = sessions.iter()
+            .filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database)
+            .filter_map(|s| {
+                let state = s.activity();
+                // Between READ COMMITTED statements there is no reader unless
+                // a cursor or exported snapshot keeps the older view alive.
+                if state.state == crate::session::BackendState::IdleInTransaction && s.oldest_needed_xid().is_none() {
+                    return None;
+                }
+                state.txn.map(|x| x.0)
+            }).fold(imported, u64::min);
+        // A reader may have handed off its snapshot during the session scan.
+        let oldest = oldest.min(self.engine.exported.horizon().unwrap_or(u64::MAX));
+        let retained = self.engine.row_marks().retained_slots(self.storage_key(relid), oldest);
+        for run in retained {
+            // Prepared records do not carry a footprint. Wait for those
+            // readers to finish rather than guessing a tuple size or HOT root.
+            let (Some(keep), Some((bytes, root))) = (reserve.as_mut(), run.footprint) else { return Ok(None) };
+            for slot in run.first..=run.last {
+                keep(slot, if root == 0 { slot } else { root }, bytes);
+            }
         }
-        // Nobody can see the ended versions, whose marks would outlive the next use of their slots.
-        self.engine.row_marks().prune(|| u64::MAX);
         let next = self.next_slot(relid)?;
         let space = self.engine.ids().set_page_space(&(self.branch, self.database, relid), PageSpace::default());
         Ok(Some((next, space.empty_slots())))

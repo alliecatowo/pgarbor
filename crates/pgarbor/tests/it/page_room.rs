@@ -152,3 +152,138 @@ fn versions_that_pruning_removed_are_no_longer_counted_dead() {
     let dead = crate::support::rows(&mut s, "SELECT n_dead_tup < 100 FROM pg_stat_user_tables WHERE relname = 't'");
     assert_eq!(dead, vec![vec![pgarbor::Datum::Bool(true)]]);
 }
+
+/// A reader taken between two deletes protects the second slot but not the first.
+#[test]
+fn vacuum_reuses_only_the_invisible_version_on_a_shared_page() {
+    let db = Database::in_memory().expect("create");
+    let (mut writer, mut reader) = (session(&db), session(&db));
+    query(&mut writer, "create table t (id int) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select g from generate_series(1, 600) g");
+    query(&mut writer, "delete from t where id = 4");
+    query(&mut reader, "begin isolation level repeatable read");
+    assert_eq!(query(&mut reader, "select id from t where id in (4,5)"), ["5"]);
+    query(&mut writer, "delete from t where id = 5");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 601), ["(0,4)"]);
+    assert_eq!(added(&mut writer, 602), ["(2,149)"]);
+    assert_eq!(query(&mut reader, "select id from t where ctid = '(0,5)'"), ["5"]);
+    query(&mut reader, "commit");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 603), ["(0,5)"]);
+}
+
+/// At least one older snapshot is open at every VACUUM. A new fifth of
+/// the table is replaced in each round. Growth must stop as readers rotate.
+#[test]
+fn overlapping_snapshots_do_not_pin_every_generation() {
+    let db = Database::in_memory().expect("create");
+    let (mut writer, mut older, mut newer) = (session(&db), session(&db), session(&db));
+    query(&mut writer, "create table t (id int, pad text) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select i, repeat('x',100) from generate_series(1,1000) i");
+    let size = |s: &mut Session| query(s, "select pg_relation_size('t') / 8192")[0].parse::<usize>().expect("pages");
+    // PostgreSQL 18.7 starts at 18 pages and has 28 at each checkpoint.
+    assert_eq!(size(&mut writer), 18);
+    let begin = "begin isolation level repeatable read";
+    let check = "select count(*), sum(id), count(distinct ctid) from t";
+    query(&mut older, begin);
+    assert_eq!(query(&mut older, check), ["1000 500500 1000"]);
+    for round in 0..80 {
+        query(&mut newer, begin);
+        assert_eq!(query(&mut newer, check), ["1000 500500 1000"]);
+        let first = (round % 5) * 200 + 1;
+        let last = first + 199;
+        query(&mut writer, &format!("delete from t where id between {first} and {last}"));
+        query(&mut writer, &format!("insert into t select i, repeat('x',100) from generate_series({first},{last}) i"));
+        query(&mut writer, "vacuum t");
+        assert_eq!(query(&mut older, check), ["1000 500500 1000"]);
+        query(&mut older, "commit");
+        std::mem::swap(&mut older, &mut newer);
+        if round % 20 == 19 {
+            assert_eq!(size(&mut writer), 28, "round {}", round + 1);
+        }
+    }
+    assert_eq!(query(&mut writer, check), ["1000 500500 1000"]);
+}
+
+#[test]
+fn an_importer_keeps_a_deleted_version_until_its_own_commit() {
+    let db = Database::in_memory().expect("create");
+    let (mut writer, mut exporter, mut importer) = (session(&db), session(&db), session(&db));
+    query(&mut writer, "create table t (id int) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select g from generate_series(1,600) g");
+    query(&mut exporter, "begin isolation level repeatable read");
+    let id = &query(&mut exporter, "select pg_export_snapshot()")[0];
+    query(&mut writer, "delete from t where id = 4");
+    query(&mut importer, "begin isolation level repeatable read");
+    query(&mut importer, &format!("set transaction snapshot '{id}'"));
+    query(&mut exporter, "commit");
+    query(&mut writer, "vacuum t");
+    assert_ne!(added(&mut writer, 601), ["(0,4)"]);
+    assert_eq!(query(&mut importer, "select id from t where ctid = '(0,4)'"), ["4"]);
+    query(&mut importer, "commit");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 602), ["(0,4)"]);
+}
+
+#[test]
+fn a_crash_preserves_reused_slots_and_leaves_no_live_reader() {
+    use pgarbor_fault::{FaultPlan, FaultVfs};
+    let options = |vfs: &FaultVfs| OpenOptions { vfs: Some(std::sync::Arc::new(vfs.clone())), ..OpenOptions::default() };
+    let vfs = FaultVfs::new(FaultPlan::none(1));
+    let db = Database::create("/mixed.pga", options(&vfs)).expect("create");
+    let (mut writer, mut reader) = (session(&db), session(&db));
+    query(&mut writer, "create table t (id int) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select g from generate_series(1,600) g");
+    query(&mut writer, "delete from t where id = 4");
+    query(&mut reader, "begin isolation level repeatable read");
+    assert_eq!(query(&mut reader, "select id from t where id = 5"), ["5"]);
+    query(&mut writer, "delete from t where id = 5");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 601), ["(0,4)"]);
+    let image = vfs.live_image().expect("image");
+    let recovered = FaultVfs::from_image(&image, FaultPlan::none(1));
+    let reopened = Database::open("/mixed.pga", options(&recovered)).expect("open");
+    let mut next = session(&reopened);
+    assert_eq!(query(&mut next, "select id from t where ctid = '(0,4)'"), ["601"]);
+    query(&mut next, "vacuum t");
+    assert_eq!(added(&mut next, 602), ["(0,5)"]);
+    assert_eq!(query(&mut next, "select count(*), count(distinct ctid) from t"), ["600 600"]);
+    assert_eq!(query(&mut reader, "select id from t where ctid = '(0,5)'"), ["5"]);
+}
+
+/// The version the reader sees was itself a heap-only update. Its root must
+/// remain unavailable even though the original tuple was already invisible.
+#[test]
+fn a_retained_heap_only_tuple_also_reserves_its_root() {
+    let db = Database::in_memory().expect("create");
+    let (mut writer, mut reader) = (session(&db), session(&db));
+    query(&mut writer, "create table t (id int) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select g from generate_series(1,200) g");
+    query(&mut writer, "update t set id = 505 where id = 5");
+    query(&mut writer, "delete from t where id = 4");
+    query(&mut reader, "begin isolation level repeatable read");
+    assert_eq!(query(&mut reader, "select ctid::text from t where id = 505"), ["(0,201)"]);
+    query(&mut writer, "delete from t where id = 505");
+    query(&mut writer, "vacuum t");
+    query(&mut writer, "insert into t select g from generate_series(601,630) g");
+    assert_eq!(query(&mut writer, "select count(*) from t where ctid in ('(0,5)','(0,201)')"), ["0"]);
+    assert_eq!(query(&mut reader, "select id from t where ctid = '(0,201)'"), ["505"]);
+    query(&mut reader, "commit");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 631), ["(0,5)"]);
+}
+
+#[test]
+fn an_idle_read_committed_transaction_releases_its_statement_snapshot() {
+    let db = Database::in_memory().expect("create");
+    let (mut writer, mut reader) = (session(&db), session(&db));
+    query(&mut writer, "create table t (id int) with (autovacuum_enabled = off)");
+    query(&mut writer, "insert into t select generate_series(1,600)");
+    query(&mut reader, "begin isolation level read committed");
+    assert_eq!(query(&mut reader, "select id from t where ctid = '(0,5)'"), ["5"]);
+    query(&mut writer, "delete from t where id = 5");
+    query(&mut writer, "vacuum t");
+    assert_eq!(added(&mut writer, 601), ["(0,5)"]);
+    assert_eq!(query(&mut reader, "select id from t where ctid = '(0,5)'"), ["601"]);
+}
