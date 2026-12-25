@@ -898,30 +898,71 @@ impl<'a> Builder<'a> {
         inner_ids
     }
 
+    /// Non-initplan sub-plan IDs from `MergeSpec::on_condition` that are also referenced inside
+    /// `ModifyTable`'s input subtree (so the input join node renders them instead of `Merge`).
+    fn merge_on_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::ModifyTable(m) = &node.kind else { return Vec::new() };
+        let Some(mg) = &m.merge else { return Vec::new() };
+        let Some(on) = &mg.on_condition else { return Vec::new() };
+        let mut on_ids = Vec::new();
+        on.walk(&mut |x: &BoundExpr| {
+            if let ExprKind::SubPlan(sp) = &x.kind {
+                on_ids.push(sp.plan_id);
+            }
+            true
+        });
+        if on_ids.is_empty() {
+            return Vec::new();
+        }
+        let mut input_ids = Vec::new();
+        collect_subtree_subplans(&m.input, &mut input_ids);
+        on_ids.retain(|id| {
+            input_ids.contains(id)
+                && self.plan.subplans.get(*id as usize).is_some_and(|d| !shown_as_init_plan(d))
+        });
+        on_ids.sort_unstable();
+        on_ids.dedup();
+        on_ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
         // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`),
-        // and those of a HashJoin's inner_keys belong to its synthetic `Hash` child.
+        // those of a HashJoin's inner_keys belong to its synthetic `Hash` child, and those of a
+        // MergeSpec::on_condition present in the input join belong to that join node.
         let moved = self.input_subplans(node);
         let hash_moved = self.hash_subplans(node);
-        ids.retain(|id| !moved.contains(id) && !hash_moved.contains(id));
+        let merge_on_moved = self.merge_on_subplans(node);
+        ids.retain(|id| !moved.contains(id) && !hash_moved.contains(id) && !merge_on_moved.contains(id));
         ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
             let under = |parent| PlanNode::children(parent).into_iter().map(move |child| (parent, child));
             let mut level: Vec<(&PlanNode, &PlanNode)> = under(node).collect();
+            let mut extra_inits = Vec::new();
             while let Some((parent, below)) = level.pop() {
                 if !same_query_level(parent, below) {
                     continue;
                 }
                 self.below_top.insert(std::ptr::from_ref(below));
                 let is_init = |id: &u32| self.plan.subplans.get(*id as usize).is_some_and(shown_as_init_plan);
-                ids.extend(owned_subplan_ids(below).into_iter().filter(is_init));
+                extra_inits.extend(owned_subplan_ids(below).into_iter().filter(is_init));
                 level.extend(under(below));
             }
+            extra_inits.sort_unstable();
+            extra_inits.dedup();
+            for id in extra_inits {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        // Keep `InitPlan`s sorted by id while preserving `Merge` action `SubPlan` order
+        // (PG `ExecInitMerge` initializes `action->qual` before `action->targetList`).
+        if !matches!(&node.kind, NodeKind::ModifyTable(m) if m.merge.is_some()) {
             ids.sort_unstable();
             ids.dedup();
         }
@@ -954,8 +995,16 @@ impl<'a> Builder<'a> {
             // Keep the projection width and post-filter cardinality.
             inner.cost = Some(node.est);
             let mut children = init_blocks;
-            children.append(&mut inner.children);
-            children.extend(sub_blocks);
+            if matches!(node.kind, NodeKind::Project(_)) && inner.node_type == "Aggregate" && !sub_blocks.is_empty() {
+                // PG `ExecInitAgg` initializes `targetlist` before `qual`/`aggref` args, so
+                // sub-plans from the hidden `Project` above `Aggregate` print before `Aggregate`'s own.
+                let at = inner.children.iter().position(|c| c.rel == "SubPlan").unwrap_or(inner.children.len());
+                inner.children.splice(at..at, sub_blocks);
+                children.append(&mut inner.children);
+            } else {
+                children.append(&mut inner.children);
+                children.extend(sub_blocks);
+            }
             inner.children = children;
             return Ok(inner);
         }
@@ -1062,8 +1111,13 @@ impl<'a> Builder<'a> {
             let verb = label.split(' ').next().unwrap_or_default();
             // PG leaves the result relations of subplans pruned when the plan starts out too.
             let (mut scanned, mut removed) = (Vec::new(), false);
-            scans_below(node, &mut scanned, &mut removed);
-            let shown = m.target.members.iter().map(|m| &m.table).filter(|t| !removed || scanned.contains(&t.oid));
+            scans_below(&m.input, &mut scanned, &mut removed);
+            let shown = m
+                .target
+                .members
+                .iter()
+                .filter(|mem| !removed || scanned.contains(&(m.input.level, mem.rt)))
+                .map(|mem| &mem.table);
             for table in shown {
                 members.push(format!("{verb} on {}", crate::explain::rel_display(table, self.opts.verbose)?));
             }
@@ -1559,6 +1613,20 @@ fn shown_as_init_plan(def: &SubPlanDef) -> bool {
     def.is_initplan && !matches!(def.kind, SubLinkKind::Any | SubLinkKind::All)
 }
 
+fn collect_subtree_subplans(node: &PlanNode, out: &mut Vec<u32>) {
+    for e in node_exprs(&node.kind) {
+        e.walk(&mut |x: &BoundExpr| {
+            if let ExprKind::SubPlan(sp) = &x.kind {
+                out.push(sp.plan_id);
+            }
+            true
+        });
+    }
+    for child in node.children() {
+        collect_subtree_subplans(child, out);
+    }
+}
+
 fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
     let mut ids: Vec<u32> = Vec::new();
     for e in node_exprs(&node.kind) {
@@ -1575,8 +1643,22 @@ fn owned_subplan_ids(node: &PlanNode) -> Vec<u32> {
             prune.init_plans(&mut ids);
         }
     }
-    ids.sort_unstable();
-    ids.dedup();
+    if matches!(&node.kind, NodeKind::ModifyTable(m) if m.merge.is_some()) {
+        // Preserve `node_exprs` order for MERGE actions (`action->qual` before `action->targetList`,
+        // matching PG `ExecInitMerge`).
+        let mut seen = Vec::with_capacity(ids.len());
+        ids.retain(|id| {
+            if seen.contains(id) {
+                false
+            } else {
+                seen.push(*id);
+                true
+            }
+        });
+    } else {
+        ids.sort_unstable();
+        ids.dedup();
+    }
     ids
 }
 
@@ -2004,17 +2086,15 @@ fn yaml_scalar(v: &Val) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
-fn scans_below(node: &PlanNode, tables: &mut Vec<pgarbor_common::Oid>, removed: &mut bool) {
-    // Not `scanned_table`: a scan that returns no column of its table still reads it.
-    tables.extend(match &node.kind {
-        NodeKind::SeqScan(scan) => Some(scan.table.oid),
-        NodeKind::IndexScan(scan) => Some(scan.table.oid),
-        NodeKind::BitmapHeapScan(scan) => Some(scan.table.oid),
-        _ => None,
-    });
+fn scans_below(node: &PlanNode, scans: &mut Vec<(u32, u32)>, removed: &mut bool) {
+    // Match `(level, rt)` rather than table OID so a MERGE source scan of the same partition
+    // leaf does not falsely keep a pruned target partition in `Merge on <part>`.
+    if let Some((_, rt)) = crate::explain_names::scanned_table(node) {
+        scans.push((node.level, rt));
+    }
     *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
     for child in node.children() {
-        scans_below(child, tables, removed);
+        scans_below(child, scans, removed);
     }
 }
 
@@ -2455,5 +2535,289 @@ mod string_list_tests {
             members: Vec::new(),
         };
         assert_eq!(keys_of(&modify), ["Node Type", "Operation", "Parallel Aware", "Async Capable", "Relation Name", "Disabled"]);
+    }
+
+    fn subplan_ref(plan_id: u32) -> pgarbor_sql::ir::BoundExpr {
+        use pgarbor_sql::ir::{ExprKind, SubLinkKind, SubPlanRef};
+        use pgarbor_types::TypeId;
+        pgarbor_sql::ir::BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id,
+                kind: SubLinkKind::Scalar,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: Vec::new(),
+                use_hash: false,
+            })),
+            TypeId::INT4,
+        )
+    }
+
+    fn subplan_def(id: u32, plan_num: u32, plan: crate::plan::PlanNode) -> crate::plan::SubPlanDef {
+        crate::plan::SubPlanDef {
+            id,
+            plan_num,
+            kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+            plan,
+            n_params: 1,
+            is_initplan: false,
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+        }
+    }
+
+    fn plain_node(kind: crate::plan::NodeKind) -> crate::plan::PlanNode {
+        crate::plan::PlanNode::new(kind, Vec::new())
+    }
+
+    fn result_leaf() -> crate::plan::PlanNode {
+        plain_node(crate::plan::NodeKind::Result(crate::plan::ResultNode {
+            exprs: Vec::new(),
+            one_time_filter: None,
+            unscanned: Vec::new(),
+        }))
+    }
+
+    fn table_ref(oid: u32, name: &str, alias: &str) -> crate::plan::TableRef {
+        crate::plan::TableRef {
+            oid,
+            schema: "public".into(),
+            name: name.into(),
+            alias: alias.into(),
+            ncols: 0,
+            col_types: Vec::new(),
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        }
+    }
+
+    fn target_meta(oid: u32, name: &str, kind: pgarbor_catalog::model::RelKind) -> pgarbor_sql::ir::TargetTable {
+        pgarbor_sql::ir::TargetTable {
+            oid,
+            namespace: 2200,
+            schema: "public".into(),
+            name: name.into(),
+            kind,
+            columns: Vec::new(),
+            checks: Vec::new(),
+            wco: Vec::new(),
+            check_as: None,
+            requires: Vec::new(),
+        }
+    }
+
+    fn plan_of(root: crate::plan::PlanNode, subplans: Vec<crate::plan::SubPlanDef>) -> crate::plan::Plan {
+        crate::plan::Plan {
+            kind: crate::plan::PlanKind::Select,
+            root,
+            subplans,
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: pgarbor_catalog::invalidation::PlanDeps::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: pgarbor_catalog::persist::CatalogVersion::default(),
+        }
+    }
+
+    fn text_opts() -> super::ExplainOptions {
+        super::ExplainOptions { costs: false, ..super::ExplainOptions::default() }
+    }
+
+    #[test]
+    fn merge_on_subplan_moves_to_input_and_action_qual_precedes_targetlist() {
+        use crate::plan::{
+            HashJoinNode, JoinType, MergePlanAction, MergePlanActionKind, MergeSpec, ModifyOp, ModifyTableNode,
+            ModifyTarget, NodeKind, SeqScan, UpdateSpec,
+        };
+        use pgarbor_catalog::model::RelKind;
+        use pgarbor_sql::ir::MergeMatchKind;
+
+        let table = table_ref(100, "tgt", "t");
+        let src = table_ref(101, "src", "s");
+        let outer = plain_node(NodeKind::SeqScan(SeqScan {
+            table: table.clone(),
+            filter: None,
+            with_rowid: true,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        let inner = plain_node(NodeKind::SeqScan(SeqScan {
+            table: src,
+            filter: None,
+            with_rowid: true,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        let hj = plain_node(NodeKind::HashJoin(Box::new(HashJoinNode {
+            join_type: JoinType::Inner,
+            inner_unique: false,
+            outer,
+            inner,
+            outer_keys: Vec::new(),
+            inner_keys: Vec::new(),
+            eq_ops: Vec::new(),
+            qual: Some(subplan_ref(0)),
+            parallel: false,
+        })));
+        let target = ModifyTarget {
+            table,
+            rt: 1,
+            members: Vec::new(),
+            meta: target_meta(100, "tgt", RelKind::Table),
+            checks: Vec::new(),
+            wco: Vec::new(),
+        };
+        let mt = plain_node(NodeKind::ModifyTable(Box::new(ModifyTableNode {
+            op: ModifyOp::Merge,
+            target,
+            input: hj,
+            rowid_slot: Some(0),
+            insert: None,
+            update: None,
+            returning: Vec::new(),
+            returning_extra_from: None,
+            target_system: Vec::new(),
+            returning_system: Vec::new(),
+            returning_versions: false,
+            returning_routed_system: false,
+            returning_routed_old_system: false,
+            merge: Some(MergeSpec {
+                source_marker_slot: 1,
+                target_slots: Vec::new(),
+                on_condition: Some(subplan_ref(0)),
+                actions: vec![MergePlanAction {
+                    match_kind: MergeMatchKind::Matched,
+                    condition: Some(subplan_ref(3)),
+                    kind: MergePlanActionKind::Update(UpdateSpec {
+                        assignments: vec![(1, subplan_ref(2))],
+                        generated: Vec::new(),
+                        carried: Vec::new(),
+                    }),
+                }],
+            }),
+        })));
+        let plan = plan_of(
+            mt,
+            vec![
+                subplan_def(0, 0, result_leaf()),
+                subplan_def(1, 1, result_leaf()),
+                subplan_def(2, 2, result_leaf()),
+                subplan_def(3, 3, result_leaf()),
+            ],
+        );
+        let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
+        let p_hj = text.find("->  Hash Join").expect("Hash Join");
+        let p_s1 = text.find("        SubPlan 1").expect("SubPlan 1 under Hash Join");
+        let p_s4 = text.find("  SubPlan 4").expect("SubPlan 4 under Merge");
+        let p_s3 = text.find("  SubPlan 3").expect("SubPlan 3 under Merge");
+        assert!(p_hj < p_s1 && p_s1 < p_s4 && p_s4 < p_s3, "unexpected order:\n{text}");
+    }
+
+    #[test]
+    fn hidden_project_over_aggregate_orders_targetlist_subplan_first() {
+        use crate::plan::{AggCall, AggSplit, AggStrategy, AggregateNode, NodeKind, ProjectNode};
+        use pgarbor_types::TypeId;
+
+        let agg = plain_node(NodeKind::Aggregate(Box::new(AggregateNode {
+            strategy: AggStrategy::Plain,
+            input: result_leaf(),
+            group_keys: Vec::new(),
+            aggs: vec![AggCall {
+                agg: 2116,
+                name: "max".into(),
+                args: vec![subplan_ref(0)],
+                direct_args: Vec::new(),
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: false,
+                result_type: TypeId::INT4,
+                arg_types: vec![TypeId::INT4],
+            }],
+            grouping_sets: None,
+            expected_groups: Vec::new(),
+            having: None,
+            split: AggSplit::Simple,
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+        })));
+        let proj = plain_node(NodeKind::Project(Box::new(ProjectNode::new(agg, vec![subplan_ref(1)]))));
+        let plan = plan_of(proj, vec![subplan_def(0, 0, result_leaf()), subplan_def(1, 1, result_leaf())]);
+        let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
+        let p_s2 = text.find("  SubPlan 2").expect("SubPlan 2");
+        let p_s1 = text.find("  SubPlan 1").expect("SubPlan 1");
+        assert!(p_s2 < p_s1, "expected SubPlan 2 before SubPlan 1:\n{text}");
+    }
+
+    #[test]
+    fn merge_pruned_target_not_kept_by_source_scan_of_same_oid() {
+        use crate::plan::{
+            AppendNode, ChangedMember, JoinType, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NestedLoopNode,
+            NodeKind, SeqScan,
+        };
+        use pgarbor_catalog::model::RelKind;
+
+        let part2_src = plain_node(NodeKind::SeqScan(SeqScan {
+            table: table_ref(202, "part_abc_2", "pt2"),
+            filter: None,
+            with_rowid: true,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        let pruned_target = plain_node(NodeKind::Append(AppendNode {
+            children: Vec::new(),
+            merge: Vec::new(),
+            rels: Vec::new(),
+            prune: None,
+            removed: 2,
+            partitionwise: false,
+        }));
+        let join = plain_node(NodeKind::NestedLoop(Box::new(NestedLoopNode {
+            join_type: JoinType::Left,
+            inner_unique: false,
+            outer: part2_src,
+            inner: pruned_target,
+            qual: None,
+            inner_params: Vec::new(),
+        })));
+        let target = ModifyTarget {
+            table: table_ref(200, "part_abc", "pt"),
+            rt: 1,
+            members: vec![ChangedMember { rt: 4, table: table_ref(202, "part_abc_2", "pt") }],
+            meta: target_meta(200, "part_abc", RelKind::PartitionedTable),
+            checks: Vec::new(),
+            wco: Vec::new(),
+        };
+        let mt = plain_node(NodeKind::ModifyTable(Box::new(ModifyTableNode {
+            op: ModifyOp::Merge,
+            target,
+            input: join,
+            rowid_slot: Some(0),
+            insert: None,
+            update: None,
+            returning: Vec::new(),
+            returning_extra_from: None,
+            target_system: Vec::new(),
+            returning_system: Vec::new(),
+            returning_versions: false,
+            returning_routed_system: false,
+            returning_routed_old_system: false,
+            merge: Some(MergeSpec { source_marker_slot: 1, target_slots: Vec::new(), on_condition: None, actions: Vec::new() }),
+        })));
+        let plan = plan_of(mt, Vec::new());
+        let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
+        assert!(!text.contains("Merge on part_abc_2"), "unexpected Merge on part_abc_2:\n{text}");
     }
 }
