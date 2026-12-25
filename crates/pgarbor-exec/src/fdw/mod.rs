@@ -6,6 +6,7 @@ mod connect;
 pub(crate) mod dblink;
 mod dblink_sql;
 mod file;
+pub mod postgres_fdw;
 mod pq;
 mod program;
 
@@ -99,6 +100,7 @@ pub(crate) fn validate_options(cx: &mut ExecContext, symbol: &str, check: &Optio
     match symbol {
         "file_fdw_validator" => file::validate(cx, &check.options, check.catalog)?,
         "dblink_fdw_validator" => validate_dblink(&check.options, check.catalog)?,
+        "postgres_fdw_validator" => postgres_fdw::validate(cx, &check.options, check.catalog)?,
         _ => return Ok(false),
     }
     Ok(true)

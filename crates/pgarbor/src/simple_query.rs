@@ -285,7 +285,20 @@ impl Session {
                 let added = self.rule_results.take().unwrap_or_default();
                 result.map(|output| with_rule_results(output, added))
             }
-            _ => self.run_cursor(raw),
+            _ => {
+                let pgss = crate::pg_stat_statements::global();
+                let t0 = pgss.is_enabled().then(pgarbor_common::time::Instant::now);
+                let out = self.run_cursor(raw);
+                if let (Some(t0), Ok(o)) = (t0, &out) {
+                    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let text = self.handle.shared().activity.lock().map(|a| a.query.clone()).unwrap_or_default();
+                    if !text.is_empty() {
+                        let qid = crate::query_id::query_id(&text);
+                        pgss.record_exec(self.user_oid, self.database_oid, qid, true, &text, elapsed_ms, o.result.rows().len() as i64);
+                    }
+                }
+                out
+            }
         };
         let mut output = match result {
             Ok(output) => output,

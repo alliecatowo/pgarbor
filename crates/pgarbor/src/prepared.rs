@@ -289,23 +289,6 @@ fn row_type_changed(old: &[ColumnInfo], new: &[ColumnInfo]) -> bool {
         || old.iter().zip(new.iter()).any(|(o, n)| o.type_oid != n.type_oid || o.type_mod != n.type_mod)
 }
 
-/// True when `ps` must be re-bound against the new snapshot. Without a bound snapshot, or without a cached
-/// generic plan, every catalog change counts (the all-true dependency set); otherwise `plan_is_stale`.
-fn needs_rebind(ps: &PreparedStatement, new: &CatalogSnapshot) -> bool {
-    let old = match ps.bound_snapshot.as_ref() {
-        Some(old) => old,
-        None => return true,
-    };
-    let inv = invalidation::diff(old, new);
-    if inv.is_empty() {
-        return false;
-    }
-    match ps.generic_plan.as_ref() {
-        Some(kept) => invalidation::plan_is_stale(&kept.plan.deps, &inv, old, new),
-        None => true,
-    }
-}
-
 /// The static command name used in 25006 messages for an executed statement.
 fn command_name(stmt: &BoundStatement) -> &'static str {
     match stmt {
@@ -484,27 +467,66 @@ impl Session {
     }
 
     /// Revalidate/re-bind `name` after catalog changes and return a clone of the current statement
-    /// (module docs, "Revalidation").
+    /// (module docs, "Revalidation", delegating dependency checks to [`crate::plancache`]).
     pub(crate) fn ensure_current(&mut self, name: &str) -> Result<PreparedStatement> {
         let env = self.refresh_env()?;
         let snap = env.snapshot();
         let new_version = snap.version();
+        let discard_caches = self
+            .guc
+            .show("debug_discard_caches")
+            .ok()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let mut drop_generic_only = false;
         let rebound: Option<Rebound> = {
             let ps = self.prepared.get(name).ok_or_else(|| missing_statement(name))?;
-            // New statistics are a change too: the plan is made again, as after PostgreSQL's invalidation.
-            let new_statistics = ps.bound_snapshot.as_ref().is_some_and(|old| old.data().stats_stamp != snap.data().stats_stamp);
-            let version_changed = ps.catalog_version != new_version || new_statistics;
-            let path_changed = ps.bound_path != *env.path();
-            let role_changed = ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true));
-            let replica_changed = ps.bound_replica != env.replica_role();
-            match ps.raw.as_ref() {
-                // With row-level security any catalog change counts: a role's attributes and memberships
-                // decide which policies apply, and no plan dependency records them.
-                Some(raw) if path_changed || role_changed || replica_changed || version_changed && (ps.bound_role.is_some() || needs_rebind(ps, snap)) => {
+            let action = match (ps.raw.as_ref(), ps.bound_snapshot.as_ref()) {
+                (Some(_), Some(old_snap)) => {
+                    if let Some(kept) = ps.generic_plan.as_ref() {
+                        let plan_deps = crate::plancache::merge_view_deps(kept.plan.deps.clone(), &ps.views);
+                        let meta = crate::plancache::CachedPlanMeta {
+                            query_snapshot: old_snap.clone(),
+                            query_deps: plan_deps.clone(),
+                            plan_snapshot: Some(old_snap.clone()),
+                            plan_deps: Some(plan_deps),
+                            search_path: ps.bound_path.clone(),
+                            rewrite_role: ps.bound_role,
+                            plan_role: kept.role,
+                            replica_role: ps.bound_replica,
+                            attr_versions: Vec::new(),
+                        };
+                        let result = crate::plancache::check_validity(&meta, &env, discard_caches);
+                        // With RLS, any catalog version change forces rebind (policies depend on role state).
+                        if ps.bound_role.is_some() && ps.catalog_version != new_version {
+                            crate::plancache::PlanInvalidation::RebindAndReplan
+                        } else {
+                            result
+                        }
+                    } else if discard_caches > 0
+                        || ps.bound_path != *env.path()
+                        || ps.bound_role.is_some_and(|role| Some(role) != plan_role(&env, true))
+                        || ps.bound_replica != env.replica_role()
+                        || !invalidation::diff(old_snap, snap).is_empty()
+                    {
+                        crate::plancache::PlanInvalidation::RebindAndReplan
+                    } else {
+                        crate::plancache::PlanInvalidation::Valid
+                    }
+                }
+                (Some(_), None) => crate::plancache::PlanInvalidation::RebindAndReplan,
+                (None, _) => crate::plancache::PlanInvalidation::Valid,
+            };
+            match (ps.raw.as_ref(), action) {
+                (Some(raw), crate::plancache::PlanInvalidation::RebindAndReplan) => {
                     let (out, columns) =
                         self.rebind(&env, raw, ps.declared.clone(), ps.from_sql, ps.columns.as_deref())?;
                     let role = plan_role(&env, out.depends_on_role);
                     Some(Rebound { views: out.views, bound: out.statement, param_types: out.param_types, columns, role })
+                }
+                (_, crate::plancache::PlanInvalidation::ReplanGenericOnly) => {
+                    drop_generic_only = true;
+                    None
                 }
                 _ => None,
             }
@@ -520,6 +542,8 @@ impl Session {
             ps.param_types = r.param_types;
             ps.columns = r.columns;
             ps.bound_role = r.role;
+            ps.generic_plan = None;
+        } else if drop_generic_only {
             ps.generic_plan = None;
         }
         let user = env.current_user();
