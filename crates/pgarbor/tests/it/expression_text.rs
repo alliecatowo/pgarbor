@@ -67,8 +67,8 @@ fn get_expr_prints_for_the_search_path_and_pretty() {
     assert_eq!(text(&mut s, "true"), [Datum::text("s.f()"), Datum::text("a + 1")]);
     let check = "SELECT pg_get_expr(conbin, conrelid, true) FROM pg_constraint WHERE conrelid = 's.d'::regclass";
     assert_eq!(texts(&mut s, check), [Datum::text("a > 0 AND b > 0 OR a IS NULL")]);
-    assert_eq!(texts(&mut s, "SELECT pg_get_expr('x', 0)"), [Datum::text("x")]);
-    assert_eq!(texts(&mut s, "SELECT pg_get_expr('x', 999999)"), [Datum::Null]);
+    // PostgreSQL takes no literal for a node tree.
+    assert!(s.simple_query("SELECT pg_get_expr('x', 0)").is_err());
 }
 
 #[test]

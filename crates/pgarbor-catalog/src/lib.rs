@@ -58,6 +58,7 @@ pub mod model;
 pub mod native;
 pub mod naming;
 pub mod ownership;
+pub mod nodetree;
 pub mod partition;
 pub mod persist;
 pub mod printer;

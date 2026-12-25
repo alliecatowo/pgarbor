@@ -351,7 +351,11 @@ fn user_row(
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());
-            default_expr = def.as_ref().map(|e| env.list_stored(TextOwner::Constant, e));
+            let base = match &obj.def {
+                TypeDef::Domain { base, .. } => Some(base.clone()),
+                _ => None,
+            };
+            default_expr = def.as_ref().map(|e| Cow::Owned(env.tree_stored(TextOwner::Constant, e, base)));
             // Domains never get typsubscript; typanalyze is inherited from the base type.
             analyze = analyze_of(snapshot, info.basetype, 0);
         }

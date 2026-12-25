@@ -48,7 +48,6 @@
 //! lanispl, lanpltrusted, lanplcallfoid, laninline, lanvalidator, lanacl` (NULL).
 use pgarbor_types::catalog_data::estimators::{aggregate_sort_operator, operator_selectivity};
 use crate::env::CatalogEnv;
-use crate::vrel::rowbuild::expr_list;
 use crate::printer::TextOwner;
 use super::pg_type::regproc_oid;
 use super::rowbuild::{d, RowBuilder};
@@ -393,12 +392,8 @@ fn user_proc_row(env: &CatalogEnv, schema: &'static SystemRel, f: &Function) -> 
     let all_types: Vec<Oid> = f.args.iter().map(|a| a.type_oid).collect();
     let modes: Vec<u8> = f.args.iter().map(|a| a.mode.as_char()).collect();
     let names: Vec<String> = f.args.iter().map(|a| a.name.clone()).collect();
-    let shown: Vec<_> = f
-        .args
-        .iter()
-        .filter_map(|a| Some(env.list_stored(TextOwner::Argument(a.type_oid), a.default.as_ref()?)))
-        .collect();
-    let defaults = if shown.is_empty() { Datum::Null } else { d::text(&shown.join(", ")) };
+    let items = crate::nodetree::argument_defaults(f);
+    let defaults = if items.is_empty() { Datum::Null } else { d::text(&env.tree_list(&items).0) };
     // PG fills proallargtypes/proargmodes only when some argument is not IN; proargnames whenever
     // any argument is named.
     let (allargtypes, argmodes) = if f.all_in() {
