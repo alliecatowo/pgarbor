@@ -32,6 +32,8 @@ pub mod group_commit;
 pub mod later;
 mod page_space;
 pub mod locks;
+pub mod logical_changes;
+pub mod logical_slots;
 pub mod options;
 pub mod overlay;
 pub mod pending_list;
