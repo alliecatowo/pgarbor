@@ -53,19 +53,20 @@ async function finish(pool, row, image, duration = null) {
     const approved = ["admin", "owner"].includes(current?.role);
     const status = approved && image ? "ready" : "failed";
     const result = await db.query(
-      "UPDATE pga_projects SET status=$1,image=$2,build_ms=$5,finished_at=now() WHERE team=$3 AND id=$4 AND status='queued'",
+      "UPDATE pga_projects SET status=$1,image=$2,build_ms=$5,finished_at=now() WHERE team=$3 AND id=$4 AND status='queued' AND generation=$6",
       [
         status,
         status === "ready" ? image : null,
         row.team,
         row.id,
         status === "ready" ? duration : null,
+        row.generation,
       ],
     );
     if (result.rowCount)
       await db.query(
-        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,'worker',$3)",
-        [row.team, row.id, status],
+        "INSERT INTO pga_events(team,project,actor,action,generation) VALUES($1,$2,'worker',$3,$4)",
+        [row.team, row.id, status, row.generation],
       );
     await db.query("COMMIT");
   } catch (error) {
@@ -95,15 +96,15 @@ export function tasks(pool) {
         "DELETE FROM pga_review_deliveries WHERE received_at<now()-interval '7 days'",
       );
     },
-    async provision({ id }, { job }) {
+    async provision({ id, generation = 0 }, { job }) {
       const {
         rows: [row],
       } = await pool.query(
-        `SELECT p.id,p.team,p.creator,p.template,t."organizationId" AS org,s.image AS source_image
+        `SELECT p.id,p.team,coalesce(p.retried_by,p.creator) AS creator,p.generation,p.template,t."organizationId" AS org,s.image AS source_image
  FROM pga_projects p JOIN "team" t ON t.id=p.team
  LEFT JOIN pga_projects s ON s.id=p.source AND s.team=p.team
- WHERE p.id=$1 AND p.status='queued'`,
-        [id],
+ WHERE p.id=$1 AND p.status='queued' AND p.generation=$2`,
+        [id, generation],
       );
       if (!row) return;
       const actor = { userId: row.creator, organizationId: row.org };
@@ -118,9 +119,16 @@ export function tasks(pool) {
       let image;
       const attempt = async (action, elapsed) =>
         pool.query(
-          `INSERT INTO pga_events(team,project,actor,action,attempt_key,attempt_ms)
-           VALUES($1,$2,'worker',$3,$4,$5) ON CONFLICT DO NOTHING`,
-          [row.team, row.id, action, job.id + ":" + job.attempts, elapsed],
+          `INSERT INTO pga_events(team,project,actor,action,attempt_key,attempt_ms,generation)
+           VALUES($1,$2,'worker',$3,$4,$5,$6) ON CONFLICT DO NOTHING`,
+          [
+            row.team,
+            row.id,
+            action,
+            job.id + ":" + job.attempts,
+            elapsed,
+            row.generation,
+          ],
         );
       const started = performance.now();
       try {

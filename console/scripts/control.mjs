@@ -17,6 +17,7 @@ const files = [
   "008-ledger",
   "009-tenant",
   "010-team-capacity",
+  "011-retry",
 ];
 async function control(mode) {
   if (!["plan", "apply", "verify", "bind", "capacity"].includes(mode))
@@ -148,7 +149,17 @@ async function control(mode) {
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
    CROSS JOIN unnest(ARRAY['public.pga_activations','public.pga_capacity','public.pga_enabled_teams','public.pga_capacity_events']) t(rel)
    WHERE has_any_column_privilege(r.name,t.rel,'UPDATE,INSERT')
-      OR has_table_privilege(r.name,t.rel,'DELETE,TRUNCATE')) AS capacity`);
+      OR has_table_privilege(r.name,t.rel,'DELETE,TRUNCATE')) AS capacity,
+ has_function_privilege('pgarbor_web','public.pga_retry(uuid,text,text,text,integer)','EXECUTE')
+ AND NOT has_function_privilege('pgarbor_worker','public.pga_retry(uuid,text,text,text,integer)','EXECUTE')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_projects','status','UPDATE')
+ AND has_column_privilege('pgarbor_worker','public.pga_events','generation','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_events','generation','INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_column_privilege(r.name,'public.pga_projects','generation','UPDATE,INSERT')
+      OR has_column_privilege(r.name,'public.pga_projects','retried_by','UPDATE,INSERT'))
+ AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.pga_event_terminal'::regclass
+   AND indisunique AND indisvalid AND indnkeyatts=2) AS retry`);
       const failures = Object.keys(checks).filter((key) => !checks[key]);
       if (failures.length)
         throw new SetupError(

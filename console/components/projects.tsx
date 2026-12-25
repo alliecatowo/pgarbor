@@ -28,6 +28,7 @@ export type Project = {
   name: string;
   status: "queued" | "ready" | "failed";
   template: string;
+  generation: number;
   bytes: number | null;
   seconds: number;
 };
@@ -103,19 +104,24 @@ export default function Projects({
       setSaving(false);
     }
   }
-  async function submit(form: FormData) {
-    if (!create || saving) return;
-    const source = create === "new" ? undefined : create.id;
+  async function submit(form: FormData | Project) {
+    if (saving) return;
+    const source = create && create !== "new" ? create.id : undefined;
+    const retry = !(form instanceof FormData);
     setSaving(true);
     try {
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          name: form.get("name"),
-          template: source ? "copy" : form.get("template"),
-          source,
-        }),
+        body: JSON.stringify(
+          retry
+            ? { action: "retry", id: form.id, generation: form.generation }
+            : {
+                name: form.get("name"),
+                template: source ? "copy" : form.get("template"),
+                source,
+              },
+        ),
       });
       if (!response.ok) {
         const reason = await response.json().catch(() => null);
@@ -123,7 +129,7 @@ export default function Projects({
         return;
       }
       setCreate(null);
-      toast.success("Project queued");
+      toast.success(retry ? "Retry queued" : "Project queued");
       await mutate();
     } catch {
       toast.error("Could not confirm the request. Refresh before retrying.");
@@ -286,7 +292,9 @@ export default function Projects({
           <div className="min-w-0 break-all">
             <b>{p.name}</b>
             <small>
-              {p.template} · {p.status === "queued" ? "Waiting " : "Took "}
+              {p.template} ·{" "}
+              {p.generation > 0 && "Retry " + p.generation + " · "}
+              {p.status === "queued" ? "Waiting " : "Took "}
               {p.seconds < 1 ? "under 1s" : p.seconds + "s"}
               {p.bytes ? " · " + (p.bytes / 1024).toFixed(0) + " KiB" : ""}
             </small>
@@ -295,9 +303,27 @@ export default function Projects({
             {p.status}
           </Badge>
           {p.status === "failed" && (
-            <small>
-              Ask the operator to check the worker log and access grants.
-            </small>
+            <div className="flex flex-wrap gap-2 items-center">
+              {data.manage && p.generation < 2 ? (
+                <>
+                  <small>
+                    Check worker access first. Uses the same project slot.
+                  </small>
+                  <Button
+                    variant="outline"
+                    disabled={saving}
+                    onClick={() => void submit(p)}
+                  >
+                    <RefreshCw />
+                    Retry build ({2 - p.generation} left)
+                  </Button>
+                </>
+              ) : (
+                <small>
+                  Ask the operator to check the worker log and access grants.
+                </small>
+              )}
+            </div>
           )}
           {p.status === "ready" && data.manage && (
             <>
