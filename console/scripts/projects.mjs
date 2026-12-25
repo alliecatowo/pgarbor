@@ -15,6 +15,7 @@ import { checkFixture } from "./fixtures.mjs";
 import { checkGitHubApp } from "./github-app.mjs";
 import { checkReviews } from "./reviews.mjs";
 import { checkAttempts, checkLedger } from "./ledger-check.mjs";
+import { checkActivity } from "./activity-check.mjs";
 import { checkSlots } from "./capacity.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
@@ -301,6 +302,17 @@ try {
   assert.ok(events.every((e) => !("actor" in e)));
   await checkReviews({ web, pool, team, actor, sam, id, clone });
   await checkGitHubApp({ web, pool, team, other, actor, id, worker });
+  const revokedActivity = await checkActivity({
+    web,
+    pool,
+    actor,
+    sam,
+    team,
+    other,
+    id,
+    clone,
+    origin,
+  });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
@@ -314,6 +326,7 @@ try {
   });
   assert.equal((await call(null, id)).status, 404);
   await checkRevocation();
+  await revokedActivity();
   assert.deepEqual((await usage(pool, actor, "current")).lines, []);
   worker("once");
   assert.equal(

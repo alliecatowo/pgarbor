@@ -1,4 +1,5 @@
 "use client";
+import ActivityLog from "./activity";
 import { Reviews } from "./reviews";
 import useSWR, { useSWRConfig } from "swr";
 import { usageKey } from "./usage";
@@ -36,12 +37,6 @@ export type ProjectList = {
   projects: Project[];
   manage: boolean;
   activation?: { enabled: boolean; slots: number; used: number };
-  events: {
-    project: string;
-    action: string;
-    at: string;
-    github_run: string | null;
-  }[];
 };
 export default function Projects({
   team,
@@ -375,22 +370,7 @@ export default function Projects({
           )}
         </div>
       ))}
-      {data.events.length > 0 && (
-        <details className="pt-3 border-t">
-          <summary>Recent activity</summary>
-          {data.events.map((e, i) => (
-            <div key={i} className="flex flex-wrap gap-3 mt-2 text-sm">
-              <span>{data.projects.find((p) => p.id === e.project)?.name}</span>
-              <b>
-                {e.github_run
-                  ? "GitHub export · run #" + e.github_run
-                  : e.action}
-              </b>
-              <small>{new Date(e.at).toLocaleString()}</small>
-            </div>
-          ))}
-        </details>
-      )}
+      <ActivityLog projects={data.projects} team={team} user={user} org={org} />
       {data.manage && (
         <Reviews
           team={team}
