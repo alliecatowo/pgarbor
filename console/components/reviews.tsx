@@ -3,6 +3,7 @@ import { useState, useSyncExternalStore } from "react";
 import { GitPullRequest, Link2, ArrowUpRight } from "lucide-react";
 import useSWR, { SWRConfig } from "swr";
 import { toast } from "sonner";
+import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import {
@@ -18,7 +19,11 @@ type Review = {
   expires: string;
   pins: { repository: string; number: number; sha: string }[];
 };
-type List = { repositories: string[]; reviews: Review[] };
+type List = {
+  appRepositories: string[];
+  repositories: string[];
+  reviews: Review[];
+};
 const endpoint = (team: string) =>
   "/api/teams/" + encodeURIComponent(team) + "/reviews";
 async function list(url: string): Promise<List | null> {
@@ -108,7 +113,7 @@ export function Reviews({
     <section className="mt-4 border-t pt-4 space-y-3">
       <h3 className="flex items-center gap-2 font-semibold">
         <GitPullRequest size={16} />
-        PR reviews
+        PR reviews <Badge variant="secondary">{data.reviews.length} / 5</Badge>
       </h3>
       <p className="text-sm text-muted-foreground">
         Pin up to five PRs to one snapshot for 24 hours. Each teammate with
@@ -148,10 +153,19 @@ export function Reviews({
             required
             placeholder={data.repositories[0] + "#123"}
           />
-          <small className="break-words">
-            Separate PRs with spaces. Approved repositories include{" "}
-            {data.repositories.join(", ")}.
-          </small>
+          <small>Separate PRs with spaces.</small>
+          <ul aria-label="Approved repositories" className="grid gap-1 text-xs">
+            {data.repositories.map((repo) => (
+              <li key={repo} className="flex flex-wrap items-center gap-2">
+                <span className="break-all font-mono">{repo}</span>
+                <Badge variant="outline">
+                  {data.appRepositories.includes(repo)
+                    ? "GitHub App"
+                    : "Public API"}
+                </Badge>
+              </li>
+            ))}
+          </ul>
           <Button type="submit" disabled={busy}>
             Create review link
           </Button>

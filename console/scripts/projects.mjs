@@ -12,6 +12,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
+import { checkGitHubApp } from "./github-app.mjs";
 import { checkReviews } from "./reviews.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
@@ -95,6 +96,8 @@ try {
           "DATABASE_URL",
           "-e",
           "PGARBOR_PROJECT_TEAMS",
+          "-e",
+          "PGARBOR_REVIEW_CLEANUP",
           "pgarbor-worker:check",
           command,
         ],
@@ -119,6 +122,9 @@ try {
   await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
   await pool.query(await readFile("migrations/003-usage.sql", "utf8"));
   await pool.query(await readFile("migrations/004-reviews.sql", "utf8"));
+  await pool.query(
+    await readFile("migrations/005-review-deliveries.sql", "utf8"),
+  );
   const { api } = betterAuth(opts);
   const name = "Maple";
   const res = await api.signUpEmail({
@@ -270,6 +276,7 @@ try {
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
   await checkReviews({ pool, team, actor, sam, id, clone });
+  await checkGitHubApp({ pool, team, other, actor, id, worker });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
