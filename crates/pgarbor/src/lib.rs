@@ -44,6 +44,8 @@ pub mod guc_derive;
 pub mod guc_table;
 pub mod guc_value;
 pub mod notify;
+pub mod pg_stat_statements;
+pub mod plancache;
 pub mod portal;
 pub mod prepared;
 mod query_id;

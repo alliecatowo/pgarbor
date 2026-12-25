@@ -274,15 +274,36 @@ impl Session {
 
     fn execute_deep(&mut self, portal: &str, max_rows: u32) -> Result<PortalOutput> {
         self.message(|s: &mut Session| {
-            let bound = s.portals.get(portal).ok_or_else(|| no_portal(portal))?;
-            // PG `exec_execute_message`: a failed block runs only the statements that leave it.
-            if let Some(statement) = bound.statement.as_ref() {
-                s.check_statement_allowed(statement)?;
-            } else if bound.cursor.is_some() && s.block == BlockState::Failed {
-                // No cursor command leaves the block, even one whose portal has already run.
-                return Err(pgarbor_core::error::in_failed_transaction());
-            }
+            let query_text = match s.portals.get(portal) {
+                Some(bound) => {
+                    // PG `exec_execute_message`: a failed block runs only the statements that leave it.
+                    if let Some(statement) = bound.statement.as_ref() {
+                        s.check_statement_allowed(statement)?;
+                    } else if bound.cursor.is_some() && s.block == BlockState::Failed {
+                        // No cursor command leaves the block, even one whose portal has already run.
+                        return Err(pgarbor_core::error::in_failed_transaction());
+                    }
+                    bound.text.clone()
+                }
+                None if s.has_declared_cursor(portal) => {
+                    // A portal created by SQL DECLARE never exits a failed transaction block.
+                    if s.block == BlockState::Failed {
+                        return Err(pgarbor_core::error::in_failed_transaction());
+                    }
+                    s.declared_cursor_text(portal).unwrap_or_default()
+                }
+                None => return Err(no_portal(portal)),
+            };
+            let pgss = crate::pg_stat_statements::global();
+            let track = pgss.is_enabled() && !query_text.is_empty();
+            let started = track.then(pgarbor_common::time::Instant::now);
             let mut output = s.run_portal(portal, max_rows)?;
+            if let Some(t0) = started {
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let qid = crate::query_id::query_id(&query_text);
+                let rows = output.rows.len() as i64;
+                pgss.record_exec(s.user_oid, s.database_oid, qid, true, &query_text, elapsed_ms, rows);
+            }
             s.filter_client_notices(&mut output.notices);
             // PG pipelining: after the first Execute the implicit transaction lasts until Sync.
             if s.block == BlockState::Started {
