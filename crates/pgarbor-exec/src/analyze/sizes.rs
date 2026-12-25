@@ -13,7 +13,30 @@ use pgarbor_types::physical::value_size;
 use pgarbor_types::Datum;
 
 use super::store::{change, latest};
-use super::{index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
+use super::{heap_count, index_stats, own_rows, slot, vacuum_relation, Scope, VacuumWork};
+pub(crate) use super::heap_count::HeapCount;
+
+pub(crate) fn heap_count_wanted(cx: &ExecContext, table: Oid) -> bool {
+    heap_count::wanted(cx, table)
+}
+
+pub(crate) fn heap_count_raw_spec(
+    cx: &ExecContext,
+    table: Oid,
+    td: &TableDesc,
+) -> Result<Option<crate::index_build::RawHeapSpec>> {
+    heap_count::raw_spec(cx, table, td)
+}
+
+pub(crate) fn heap_count_finish(
+    cx: &ExecContext,
+    table: Oid,
+    pages: u32,
+    tuples: u64,
+    all_visible: u32,
+) -> Result<Option<HeapCount>> {
+    heap_count::finish(cx, table, pages, tuples, all_visible)
+}
 use crate::context::ExecContext;
 use crate::heap_space;
 use crate::rowstore::HeapCursor;
@@ -125,7 +148,22 @@ fn forget_table_size(stats: &mut RelationStats) {
 /// Indexes of `table` were built. The table's own estimates are written too, unless autovacuum leaves
 /// it alone ([`super::heap_count`]).
 pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltIndex], origin: Origin) -> Result<()> {
-    let heap = super::heap_count::count(cx, table)?;
+    record_builds_counted(cx, table, built, origin, None)
+}
+
+/// [`record_builds`] accepting an already-counted [`super::heap_count::HeapCount`] from the index
+/// build pass (`Some(h)` avoids rescanning the heap; `None` counts it here).
+pub(crate) fn record_builds_counted(
+    cx: &mut ExecContext,
+    table: Oid,
+    built: &[BuiltIndex],
+    origin: Origin,
+    precomputed: Option<Option<super::heap_count::HeapCount>>,
+) -> Result<()> {
+    let heap = match precomputed {
+        Some(h) => h,
+        None => super::heap_count::count(cx, table)?,
+    };
     change(cx, table, |s| {
         built.iter().for_each(|b| put_built(s, b, origin));
         super::heap_count::put(s, heap);
