@@ -529,6 +529,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let merge_ordered = !goal.order.is_empty()
         && goal.order.len() <= keys.len()
         && goal.order.iter().zip(&keys).all(|(o, k)| equal.presorted(std::slice::from_ref(k), std::slice::from_ref(o)) == 1);
+    let part_key_grouped = st.ctx.options.enable_partitionwise_aggregate
+        && crate::partition_agg::can_split_logical(a)
+        && crate::partition_agg::key_is_partition_key(st, &a.input, &a.group_exprs);
     let parts = Rc::new(Parts {
         level: a.input.level,
         group_exprs: a.group_exprs.clone(),
@@ -540,6 +543,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         dependent,
         key_order: Vec::new(),
         merge_ordered,
+        part_key_grouped,
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
@@ -562,45 +566,82 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         Path { order, disabled: below.disabled, ..path }
     };
     let mut out = input.next();
+    let price_split = merge_ordered
+        && st.ctx.options.enable_partitionwise_aggregate
+        && !only_hashed
+        && hashable
+        && !ordered_aggregates
+        && st.ctx.options.enable_hashagg
+        && st.ctx.options.enable_sort
+        && !keys.is_empty()
+        && crate::partition_agg::can_split_logical(a);
     if !only_hashed {
         for path in &input.paths {
             for keys in sequences(st, &input.equal, path, &keys, &goal.order_by) {
                 let full: Vec<SortKeySpec> = keys.iter().chain(&extra).cloned().collect();
                 let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, &full, None)? else { continue };
-                let est = crate::optimizer::planner::cost_serial_grouping(
-                    st,
-                    a,
-                    AggStrategy::Sorted,
-                    keys.len(),
-                    groups,
-                    work,
-                    &a.having,
-                    sorted.disabled,
-                    sorted.cost,
-                    input_rows,
-                    sorted.width,
-                )?;
-                out.add(grouped(st, &sorted, AggStrategy::Sorted, est.cost, full));
+                let (cost, disabled) = if price_split && extra.is_empty() && path.parts.len() >= 2 {
+                    let cost = crate::partition_agg::estimate_hash_sort_split(
+                        &path.parts,
+                        groups,
+                        keys.len(),
+                        work,
+                        sorted.width,
+                        part_key_grouped,
+                    )?;
+                    (cost, path.disabled)
+                } else {
+                    let est = crate::optimizer::planner::cost_serial_grouping(
+                        st,
+                        a,
+                        AggStrategy::Sorted,
+                        keys.len(),
+                        groups,
+                        work,
+                        &a.having,
+                        sorted.disabled,
+                        sorted.cost,
+                        input_rows,
+                        sorted.width,
+                    )?;
+                    (est.cost, sorted.disabled)
+                };
+                let mut built = grouped(st, &sorted, AggStrategy::Sorted, cost, full);
+                built.disabled = disabled;
+                out.add(built);
             }
         }
     }
     if hashable && !ordered_aggregates && !keys.is_empty() || only_hashed {
         let path = input.cheapest()?;
-        let est = crate::optimizer::planner::cost_serial_grouping(
-            st,
-            a,
-            AggStrategy::Hashed,
-            keys.len(),
-            groups,
-            work,
-            &a.having,
-            path.disabled,
-            path.cost,
-            input_rows,
-            path.width,
-        )?;
-        let mut hashed = grouped(st, path, AggStrategy::Hashed, est.cost, Vec::new());
-        hashed.disabled = est.disabled_nodes;
+        let (cost, disabled) = if price_split && path.parts.len() >= 2 {
+            let cost = crate::partition_agg::estimate_hash_split(
+                &path.parts,
+                groups,
+                keys.len(),
+                work,
+                path.width,
+                part_key_grouped,
+            )?;
+            (cost, path.disabled)
+        } else {
+            let est = crate::optimizer::planner::cost_serial_grouping(
+                st,
+                a,
+                AggStrategy::Hashed,
+                keys.len(),
+                groups,
+                work,
+                &a.having,
+                path.disabled,
+                path.cost,
+                input_rows,
+                path.width,
+            )?;
+            (est.cost, est.disabled_nodes)
+        };
+        let mut hashed = grouped(st, path, AggStrategy::Hashed, cost, Vec::new());
+        hashed.disabled = disabled;
         out.add(hashed);
     }
     if !only_hashed && !ordered_aggregates && supports_partial_agg(a) && st.parallel_mode_ok && !input.partial.is_empty() {
@@ -668,6 +709,7 @@ fn grouping_set_paths(
         dependent: st.dependent_group_keys.get(&a.input.level).cloned().unwrap_or_default(),
         key_order: Vec::new(),
         merge_ordered: false,
+        part_key_grouped: false,
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -706,6 +748,7 @@ struct Parts {
     dependent: Vec<usize>,
     key_order: Vec<usize>,
     merge_ordered: bool,
+    part_key_grouped: bool,
 }
 
 impl Parts {
@@ -728,7 +771,7 @@ impl Parts {
 
     fn node(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
         let node = self.node_plain(st, strategy, input)?;
-        crate::partition_agg::by_partition(st, self.level, node, self.merge_ordered)
+        crate::partition_agg::by_partition(st, self.level, node, self.merge_ordered, self.part_key_grouped)
     }
 
     fn node_plain(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
@@ -850,6 +893,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         dependent: Vec::new(),
         key_order: Vec::new(),
         merge_ordered: false,
+        part_key_grouped: false,
     };
     let having = parts.having(st)?;
     let extra = presorted::extra_keys(st, a, &[]);

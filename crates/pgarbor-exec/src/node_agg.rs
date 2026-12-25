@@ -49,6 +49,7 @@
 //! Memory: all groups are held in memory (no spilling in v1). Call `ex.check_interrupts()` at least
 //! every 1024 input rows.
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use pgarbor_catalog::model::{FuncKind, Function};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
@@ -72,7 +73,7 @@ use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
 use crate::eval_call::{call_collated, resolve_support_handle, with_collated_ctx};
 use crate::memory_model::hash_mem;
-use crate::runtime::{Executor, Row, RowSource};
+use crate::runtime::{Executor, Instrumented, Row, RowSource};
 use crate::sortutil::{sort_pairs, SortKeyRt};
 use crate::spill::{
     estimate_group_bytes, hash_agg_mem_limit, hash_bytes_u32, hash_choose_num_partitions, HashSpillStats,
@@ -671,17 +672,30 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     };
     let place = b.participant.as_ref().map(|p| std::sync::Arc::clone(&p.place));
     let mut merge = Vec::new();
-    let merged_by = match &n.input.kind {
-        NodeKind::Gather(g) => g.merge.as_slice(),
-        NodeKind::Append(append) => append.merge.as_slice(),
+    let (source_node, sort_keys) = match &n.input.kind {
+        NodeKind::Sort(s)
+            if n.split == AggSplit::Final
+                && s.limit.is_none()
+                && matches!(s.input.kind, NodeKind::Append(_) | NodeKind::Gather(_)) =>
+        {
+            (&s.input, Some(s.keys.as_slice()))
+        }
+        _ => (&n.input, None),
+    };
+    let merged_by = match (sort_keys, &source_node.kind) {
+        (Some(keys), _) => keys,
+        (None, NodeKind::Gather(g)) => g.merge.as_slice(),
+        (None, NodeKind::Append(append)) => append.merge.as_slice(),
         _ => &[],
     };
     if n.split == AggSplit::Final {
-        // Append's keys are read off the rows of a part, which start with its group keys; the group keys here are the
-        // part's own, read off the rows below it. Gather's are written as the group keys are.
+        // Append's keys and a Sort sitting between Finalize and Append/Gather are read off the rows of a part,
+        // which start with its group keys; the group keys here are the part's own, read off the rows below it.
+        // Gather's are written as the group keys are.
         for spec in merged_by {
-            let at = match (&n.input.kind, &spec.expr.kind) {
-                (NodeKind::Append(_), ExprKind::InputRef(slot)) => Some(*slot as usize).filter(|at| *at < nkeys),
+            let at = match (sort_keys.is_some(), &source_node.kind, &spec.expr.kind) {
+                (true, _, ExprKind::InputRef(slot))
+                | (false, NodeKind::Append(_), ExprKind::InputRef(slot)) => Some(*slot as usize).filter(|at| *at < nkeys),
                 _ => n.group_keys.iter().position(|k| *k == spec.expr),
             };
             if let Some(at) = at {
@@ -689,7 +703,17 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
             }
         }
     }
-    let input = b.child(&n.input)?;
+    let input = if sort_keys.is_some() {
+        let sort_idx = b.number();
+        let stats = b.stats.as_ref().map(Rc::clone);
+        let inner = b.child(source_node)?;
+        match stats {
+            Some(stats) => Box::new(Instrumented::new(Box::new(PassPartialSort { inner }), sort_idx, stats)),
+            None => inner,
+        }
+    } else {
+        b.child(&n.input)?
+    };
     let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
     Ok(Box::new(AggregateOp {
         input,
@@ -1565,6 +1589,27 @@ impl AggregateOp {
     }
 }
 
+/// Pass-through wrapper for a `Sort` node positioned between `Finalize GroupAggregate` and an
+/// `Append` or `Gather` yielding partial aggregate states. `AggregateOp::combine` sorts the
+/// combined groups by `merge`, while keeping the `Sort` node's stats slot aligned.
+struct PassPartialSort {
+    inner: Box<dyn RowSource>,
+}
+
+impl RowSource for PassPartialSort {
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
+        self.inner.take_partial(ex)
+    }
+
+    fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
+        self.inner.next(ex)
+    }
+
+    fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
+        self.inner.rescan(ex, params)
+    }
+}
+
 impl RowSource for AggregateOp {
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
         if self.split != AggSplit::Partial {
@@ -2013,5 +2058,111 @@ mod tests {
         a.sort_by_key(key);
         b.sort_by_key(key);
         assert_eq!(b, a);
+    }
+
+    #[test]
+    fn final_agg_over_sort_append_combines_in_sorted_order_and_keeps_stats_slots() {
+        use pgarbor_plan::plan::{AppendNode, OutCol, SortNode, ValuesScan};
+        let make_part = |values: Vec<Vec<i32>>| {
+            let rows: Vec<Vec<BoundExpr>> = values
+                .into_iter()
+                .map(|r| vec![BoundExpr::constant(Datum::Int4(r[0]), int4()), BoundExpr::constant(Datum::Int4(r[1]), int4())])
+                .collect();
+            let vscan = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(rows, None)),
+                vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "v".into(), ty: int4() }],
+            );
+            PlanNode::new(
+                NodeKind::Aggregate(Box::new(AggregateNode {
+                    split: AggSplit::Partial,
+                    strategy: AggStrategy::Hashed,
+                    input: vscan,
+                    group_keys: vec![BoundExpr::input_ref(0, int4())],
+                    aggs: vec![sum_int4(1)],
+                    grouping_sets: None,
+                    expected_groups: vec![2.0],
+                    rollups: Vec::new(),
+                    dependent: Vec::new(),
+                    key_order: Vec::new(),
+                    having: None,
+                })),
+                vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+            )
+        };
+        let append = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![make_part(vec![vec![3, 10], vec![1, 5]]), make_part(vec![vec![2, 7], vec![1, 4]])],
+                ..AppendNode::default()
+            }),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let sort = PlanNode::new(
+            NodeKind::Sort(Box::new(SortNode {
+                input: append,
+                keys: vec![SortKeySpec { expr: BoundExpr::input_ref(0, int4()), descending: false, nulls_first: false, collation: 0, using_op: None }],
+                limit: None,
+                presorted: 0,
+            })),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let final_node = AggregateNode {
+            split: AggSplit::Final,
+            strategy: AggStrategy::Sorted,
+            input: sort,
+            group_keys: vec![BoundExpr::input_ref(0, int4())],
+            aggs: vec![sum_int4(1)],
+            grouping_sets: None,
+            expected_groups: vec![3.0],
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+            having: None,
+        };
+        let final_node = PlanNode::new(
+            NodeKind::Aggregate(Box::new(final_node)),
+            vec![OutCol { name: "k".into(), ty: int4() }, OutCol { name: "sum".into(), ty: int8() }],
+        );
+        let plan = pgarbor_plan::plan::Plan {
+            kind: pgarbor_plan::plan::PlanKind::Select,
+            root: final_node.clone(),
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: Default::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: Default::default(),
+        };
+        let NodeKind::Aggregate(final_agg) = &final_node.kind else {
+            panic!("expected aggregate");
+        };
+        with_executor(|ex| {
+            let stats = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let mut b = BuildCtx::new(&plan, ex.cx);
+            b.stats = Some(std::rc::Rc::clone(&stats));
+            let _root_idx = b.number();
+            let mut op = build_aggregate(&final_node, final_agg, &mut b)?;
+            // Final (0), Sort (1), Append (2), Partial1 (3), Values1 (4), Partial2 (5), Values2 (6)
+            assert_eq!(stats.borrow().len(), 7);
+            let mut out = Vec::new();
+            while let Some(row) = op.next(ex)? {
+                out.push(row);
+            }
+            assert_eq!(
+                out,
+                vec![
+                    vec![Datum::Int4(1), Datum::Int8(9)],
+                    vec![Datum::Int4(2), Datum::Int8(7)],
+                    vec![Datum::Int4(3), Datum::Int8(10)],
+                ]
+            );
+            assert_eq!(stats.borrow()[1].loops, 1);
+            assert_eq!(stats.borrow()[1].rows, 4.0);
+            Ok(())
+        })
+        .expect("final agg over sort->append");
     }
 }
