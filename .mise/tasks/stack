@@ -29,7 +29,7 @@ node scripts/runtime.mjs
 # Build in a fresh directory without checkout dotenv files or the public Next cache.
 build=$(mktemp -d "$PWD/../target/private-console.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
-cp -R app components lib docs.json next.config.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
+cp -R app components lib docs.json next.config.ts instrumentation.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
 mkdir "$build/worker"
 cp worker/package.json "$build/worker/"
 (

@@ -469,6 +469,18 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
 
+### Report server errors to Sentry
+
+Use a dedicated operator project for each deployment. Supply its **public DSN** in the server runtime environment as `PGARBOR_SENTRY_DSN`. The [Next.js server hook](instrumentation.ts) runs in production builds and skips Vercel previews and development. Supported DSNs use HTTPS, a 32-character lowercase hex public key, an organization host such as `o123.ingest.us.sentry.io`, `o123.ingest.de.sentry.io` or `o123.ingest.sentry.io`, and a numeric project ID. Omit the variable to disable delivery. Restart or redeploy after changes.
+
+1. From the operator host with that variable set, run `mise run platform sentry-test`. This sends **one real error event** labeled `PGArbor operator delivery test`. Coordinate with on-call before testing. Look up the returned event ID in Sentry to confirm ingestion and drill the notification route.
+2. Group issues by `surface` and `operation`. For an `api/teams` route failure, check the deployment timeline, project queue, SQL outcomes and database connectivity around the event time. Correlate with restricted local logs. Keep raw request data out of shared incident reports.
+3. Run `mise run platform check` to verify the compiled hook and delivery command with mocked transport. This check uses synthetic credentials and never needs a Sentry account.
+
+The [reporter](lib/sentry.ts) uses Sentry's SDK for [event envelopes](https://develop.sentry.dev/sdk/foundations/envelopes/) and transport backoff. Only a fixed area, operation, grouping fields, event ID and timestamps accompany the generic message. It omits exception text, stack, route parameters, request headers, identity and SQL. It covers errors surfaced by Next.js through `onRequestError`. Handled API responses, background worker failures and browser errors are outside this hook.
+
+Each server instance attempts one event per group per minute, with two in flight at most and a 1.2-second HTTP timeout. Delivery can add latency to a failing request. Drops trigger a generic local warning at most once per minute. Counts are sampled and limits reset on cold starts. Use fleet metrics for rates and set an ingestion budget in the provider.
+
 ### Send fleet metrics to Datadog
 
 Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the ten fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.

@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 #MISE description="Run, check, or build the Next.js console"
 set -euo pipefail
+if [[ "${1:-}" == sentry-test ]]; then
+  cd console
+  env -u PGARBOR_SENTRY_DSN -u PGARBOR_TENANTS pnpm install --frozen-lockfile
+  exec node scripts/sentry-test.mjs
+fi
 if [[ "${1:-}" == tenants ]]; then
   cd console
   env -u PGARBOR_TENANTS pnpm install --frozen-lockfile >&2
@@ -103,7 +108,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check|recover-project]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|sentry-test|ledger|database|tenants|operator|worker|projects|monitor|backup|restore|restore-check|recover-project]" >&2; exit 2;; esac
 env -u PGARBOR_TENANTS mise run wasm
 cd console
 env -u PGARBOR_TENANTS pnpm install --frozen-lockfile
@@ -119,6 +124,7 @@ case "${1:-dev}" in
     fi
     # Restore public settings after the signed-in fixture build.
     pnpm build
+    node scripts/sentry-check.mjs
     if [[ "${GITHUB_ACTIONS:-}" == true ]]; then node scripts/smoke.mjs; fi ;;
   build) exec pnpm build ;;
 esac
