@@ -57,6 +57,8 @@ class WebTest(unittest.TestCase):
                 {"viewer": 403, "editor": 302, "revoke": 404}[role],
             )
             self.assertIn(c.post(self.url + "/grant").status_code, [403, 404])
+            self.assertEqual(c.post(self.url + "/download").status_code, 404 if role == "revoke" else 403)
+            self.assertEqual(c.get(self.url + "/usage.json").status_code, 404 if role == "revoke" else 403)
 
     def test_rehearsal(self):
         self.c.post(self.url + "/project")
@@ -107,3 +109,28 @@ class WebTest(unittest.TestCase):
     def test_csrf(self):
         self.app.config["WTF_CSRF_ENABLED"] = True
         self.assertEqual(self.c.post(self.url + "/project").status_code, 400)
+
+    def test_download(self):
+        w = Workspace(self.root + "/" + self.team, "team")
+        self.addCleanup(w.close)
+        p = w.create()
+        branch = w.fork(p, "github:one")
+        w.query(p, "CREATE TABLE fruit(n int); INSERT INTO fruit VALUES(42)", branch)
+        report = self.c.get(self.url + "/usage.json").get_json()
+        self.assertEqual(report["due_usd_cents"], 0)
+        self.assertTrue(report["simulation"])
+        self.assertNotIn(p, str(report))
+        self.assertIn(b"Download preview", self.c.get(self.url).data)
+        data = {"project": p, "branch": branch}
+        url = self.c.post("/teams", data={"name": "Other"}).location
+        self.assertEqual(self.c.post(url + "/download", data=data).status_code, 302)
+        with self.c.post(self.url + "/download", data=data) as download:
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(download.headers["Cache-Control"], "no-store")
+            self.assertFalse(list(w.root.glob("export-*")))
+            file = w.root / "export-downloaded.pga"
+            file.write_bytes(download.data)
+        restored = w.restore_copy(file)
+        self.assertEqual(w.query(restored, "SELECT * FROM fruit")[0]["rows"], [[42]])
+        w.retire(p, branch)
+        self.assertEqual(self.c.post(self.url + "/download", data=data).status_code, 302)

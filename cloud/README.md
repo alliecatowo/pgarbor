@@ -15,19 +15,22 @@ The integration test creates a workspace, forks a real file, isolates an update,
 
 The catalog uses PGArbor-only sandbox lookup keys. The pricing check rejects live prices and mismatched amounts, currencies or recurrence. It cannot create subscriptions or accept payments.
 
-This is a local operator library. Its caller is trusted. At the library layer there is no user authentication, hostile SQL isolation, cross-machine fencing, background reaper, durable job recovery, invoice ledger, regulated-data support or export retention service. The SQLite transaction cannot roll back a CLI side effect. Reconcile files after an interrupted operation before retrying. Only project and preview counts are enforced. See [commercial launch gates](../docs/COMMERCIAL.md).
+This is a local operator library. Its caller is trusted. At the library layer there is no user authentication, hostile SQL isolation, cross-machine fencing, background reaper, durable job recovery, invoice ledger, regulated-data support or export retention service. The SQLite transaction cannot roll back a CLI side effect. Reconcile files after an interrupted operation before retrying. Project and preview counts and workspace capacity gate provisioning. See [commercial launch gates](../docs/COMMERCIAL.md).
 
 ## Private web console
 
-From the repository root, set PGARBOR_BIN as above. Then run with Python 3.12+ and uv.
+From the repository root on macOS or Linux, run the console through mise.
 
 ```sh
-cd cloud
-uv run --locked python -m unittest discover -v
-uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+mise run test platform
+mise run platform
 ```
 
 Visit [the loopback console](http://127.0.0.1:8732). Local mode trusts all processes on the machine as one operator. Never expose it through a tunnel or proxy. Select a new team, add a project, enter space-separated references such as `org/web#2 org/api#7` and supply a revision. Repeating the same set and revision reuses the branch. Each new preview lasts 24 hours. Retire expired branches to reclaim slots. These references are labels. No GitHub credentials, checkout or app deployment are involved.
+
+**Usage** totals successful CLI calls recorded in committed transactions by completion month (UTC). Current project file allocation uses filesystem blocks once per project, including soft-deleted data. This estimate excludes exports, controller metadata and backups, and can double count cloned extents. Egress is unknown. The console warns at 80% and stops new projects, restores and forks once either limit is reached. A single operation can overshoot. This is admission control, not a disk or runtime sandbox. Owners can download a simulated monthly report. No payment is taken.
+
+**Download** gives owners a verified file for main or an available preview even at capacity. The temporary path is removed before streaming on POSIX. Keep free scratch space for exports. The activity log records preparation, not receipt by the client.
 
 **Restore to new project** exports the current preview, verifies the copy and restores into a separate file. This consumes a project slot. It cannot recover historical writes or a lost disk. Use a disposable workspace. Record and reconcile orphaned files after interruptions.
 

@@ -15,6 +15,7 @@ from pathlib import Path
 
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.flask_client import OAuth
+from flask import send_file, jsonify
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from flask_wtf.csrf import CSRFProtect
 from markupsafe import escape
@@ -168,7 +169,7 @@ def app_for(root, *, local=False):
             if request.method == "POST" and (
                 g.role == "viewer"
                 or (
-                    request.endpoint in {"grant", "expire", "recover"}
+                    request.endpoint in {"grant", "expire", "recover", "download"}
                     and g.role != "owner"
                 )
             ):
@@ -221,6 +222,7 @@ def app_for(root, *, local=False):
                 (team,),
             ).fetchall()
             context.update(
+                usage=g.ws.usage_report(),
                 projects=[row[0] for row in projects],
                 refs=refs,
                 previews=previews,
@@ -260,7 +262,7 @@ def app_for(root, *, local=False):
                         set_status_on_exception=False,
                     ) as span:
                         try:
-                            fn()
+                            response = fn()
                         except Exception:
                             span.set_status(trace.StatusCode.ERROR)
                             raise
@@ -298,6 +300,8 @@ def app_for(root, *, local=False):
                                 round(elapsed * 1000),
                             ),
                         )
+                if outcome == "ok" and response is not None:
+                    return response
                 return redirect(url_for("home", team=team))
 
             return handle
@@ -410,6 +414,30 @@ def app_for(root, *, local=False):
     @action("expire")
     def expire():
         g.ws.expire()
+
+    @app.get("/teams/<team>/usage.json")
+    def report(team):
+        if g.role != "owner":
+            abort(403)
+        response = jsonify(g.ws.usage_report())
+        response.headers["Content-Disposition"] = "attachment; filename=pgarbor-usage.json"
+        return response
+
+    @action("download")
+    def download():
+        project, branch = request.form["project"], request.form["branch"]
+        snapshot = g.ws.export(project, branch)
+        # POSIX workers can stream an open file after unlinking its temporary path.
+        try:
+            stream = snapshot.open("rb")
+        finally:
+            snapshot.unlink(missing_ok=True)
+        try:
+            return send_file(stream, as_attachment=True, mimetype="application/octet-stream",
+                             download_name=f"{project}-{branch}.pga")
+        except Exception:
+            stream.close()
+            raise
 
     @action("recover")
     def recover():

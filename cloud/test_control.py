@@ -46,3 +46,34 @@ class PreviewTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 verify_prices(plan, rows)
             self.assertLess(scenario(plan,"month",2)["margin"], scenario(plan,"month")["margin"])
+
+
+class CapacityTest(unittest.TestCase):
+    def test_month_boundary_and_admission(self):
+        with tempfile.TemporaryDirectory() as root:
+            now = 1735689599  # Last second of December 2024 UTC
+            w = Workspace(root, clock=lambda: now)
+            self.addCleanup(w.close)
+            p = w.create()
+            name = w.fork(p, "github:one")
+            baseline = w.usage_report()
+            self.assertEqual(baseline["allocated_bytes"]["used"], w.path(p).stat().st_blocks * 512)
+            limit = baseline["cli_ms"]["limit"]
+            with w.db:
+                w.db.execute("UPDATE usage SET elapsed_ms=0")
+                w.db.execute("INSERT INTO usage VALUES(?,?,?,?,?)", (p,"exec",now,limit*4//5,0))
+            self.assertEqual(w.usage_report()["cli_ms"]["state"], "warning")
+            with w.db:
+                w.db.execute("UPDATE usage SET elapsed_ms=? WHERE kind='exec'", (limit,))
+            self.assertEqual(w.fork(p, "github:one"), name)
+            snapshot = w.export(p, name)
+            for fn, args in [(w.create, ()), (w.fork, (p, "two")), (w.restore_copy, (snapshot,))]:
+                with self.assertRaisesRegex(ValueError, "capacity"):
+                    fn(*args)
+            now += 1
+            self.assertEqual(w.usage_report()["cli_ms"]["used"], 0)
+            w.plan = dict(w.plan, storage_gb=0)
+            with self.assertRaisesRegex(ValueError, "capacity"):
+                w.create()
+            w.retire(p, name)
+            self.assertEqual(w.db.execute("SELECT closed FROM previews").fetchone()[0], 1)
