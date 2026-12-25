@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:38, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:45, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -439,7 +439,7 @@ engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip
 it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-**State on December 24 at 17:38, when the engineers were told to save and stop**
+**State on December 24 at 17:45, when the engineers were told to save and stop**
 
 | Branch | What | State | Next step |
 |---|---|---|---|
@@ -447,14 +447,23 @@ unfinished work**: merge `parity/integration` into it, read its last commits, fi
 | `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | about 1,900 lines with a test that compares trees | finish the missing node types, land |
 | `wip/catdml-2` | after `catdml-1`, which landed: views over dropped columns, alias names, `COPY` into catalogs, error codes. **`DELETE FROM pg_class` on `parity/integration` removes the whole relation; PostgreSQL removes only the row** | about 180 lines | that repair first, then `merge` (110 lines left) and `create_view` (61) |
 | `wip/server-1` | second part: replication origins, memory contexts, support functions, `temp_buffers` (`misc_functions`, `temp`) | finished part is in the landing queue | then what is left of `misc_functions` and `temp` |
-| `wip/cat-1` | partition bounds, partition checks, system views (`update`, `create_table`, `sysviews`) | finished, in the landing queue | then user operator classes in partition keys, `privileges`, `pg_locks` rows for indexes and TOAST |
 | `wip/text-7` | names in the plan of an empty result (`tsrf`, a file that passed before `ecd4b23df`) | finished, in the landing queue | then `rowtypes`, `with`, `returning`, `rangefuncs` |
-| `wip/rowtype-3` | the row type a recheck reads after waiting for a lock (`eval-plan-qual*`), `rowtypes_alter` | first part (`CHECK` with a cast to the own row type; the recheck sees what the statement saw) is in the landing queue | `execMain.c`, `plancache.c`, `typcache.c` for the rest |
 | `wip/coll-1` | `collate.icu.utf8` | about 70 lines, begun | `pg_locale_icu.c`, `varlena.c` |
-| `wip/views-3` | `updatable_views`, `rowsecurity` | begun | `rewriteHandler.c`, `rowsecurity.c` |
+| `wip/views-3` | `updatable_views` (172 lines), `rowsecurity` (32) | not landed; its Rust tests pass. Its change of `_1` alias names measured 187 lines against 172 | merge integration, measure again, drop that change if it is still worse. Then keep duplicate conditions where view and policy conditions are first combined, and merge a single-row `VALUES` into `MERGE`. Most of the 172 lines are plan shapes. Run `barrier.sql` before landing |
 | `wip/ext-5` | extension `seg`: its own test passes | version 1.2 is missing | nobody works on it |
 
-Landed this afternoon: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `text-6` and the first part of `server-1`.
+Landed this afternoon: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `rowtype-3`, `text-6`, `cat-1` and the first part of `server-1`.
+
+**What the finished engineers found, and nobody has begun:**
+
+- **The catalog can't call a user's comparison function.** Partition keys with user operator classes need that for bound checks, routing and sorting (`create_table` 27 lines,
+  `update` 30, part of `alter_table` 89). Don't prune partitions where it can't be called.
+- **Plans don't follow PostgreSQL's cache rules** (`plancache.c`): PL/pgSQL, SQL functions, `PREPARE` and cursors keep plans and old constants across `ALTER TYPE`, we
+  plan again (`rowtypes_alter` 116).
+- `eval-plan-qual` (41) and `eval-plan-qual-dropped-column` (19) differ in plan shapes only, as far as sampled: they belong to the planner port.
+- `pg_locks` has no rows for indexes and TOAST tables (`privileges` 5, `alter_table`), and `sysviews` (18) lists memory contexts we don't have.
+- Smaller: a table's own row type in its partition key, the order of permission checks in a natural join, `USAGE` on a type in an index expression, and
+  `REFRESH MATERIALIZED VIEW CONCURRENTLY` with an index predicate.
 
 **The planner port.** It lives in `crates/pgarbor-plan/src/optimizer/` and has PostgreSQL's file and function names.
 [`STATUS.md`](https://github.com/alliecatowo/pgarbor/blob/wip/planner-port/crates/pgarbor-plan/src/optimizer/STATUS.md) next to the code lists every open point.
