@@ -1,6 +1,15 @@
 "use client";
 import { createAuthClient } from "better-auth/react";
 import { organizationClient } from "better-auth/client/plugins";
+import {
+  Dialog,
+  DialogContent,
+  DialogTitle,
+  DialogDescription,
+  DialogHeader,
+  DialogTrigger,
+  DialogClose,
+} from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
@@ -41,9 +50,42 @@ export default function Teams() {
   if (session.isPending) return <p>Checking your session…</p>;
   if (!session.data)
     return (
-      <Button onClick={() => client.signIn.social({ provider: "github" })}>
-        Continue with GitHub
-      </Button>
+      <Dialog>
+        <DialogTrigger render={<Button />}>Continue with GitHub</DialogTrigger>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Leave this sandbox?</DialogTitle>
+            <DialogDescription>
+              GitHub sign-in will clear your queries, branches and edits in this
+              tab. To keep this session, open the console in a new tab and sign
+              in there.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-wrap justify-end gap-2">
+            <DialogClose render={<Button variant="outline" />}>
+              Stay here
+            </DialogClose>
+            <Button
+              disabled={busy}
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const result = await client.signIn.social({
+                    provider: "github",
+                  });
+                  if (result.error) toast.error("GitHub sign-in unavailable");
+                } catch {
+                  toast.error("Could not reach GitHub sign-in");
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Leave and sign in
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     );
   return (
     <div className="space-y-5">

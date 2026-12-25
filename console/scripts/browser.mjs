@@ -3,7 +3,7 @@ const browser = await chromium.launch({
   channel: process.env.CHROME_CHANNEL || "chrome",
 });
 try {
-  for (const width of [1370, 390]) {
+  for (const width of [1370, 390, 320]) {
     const page = await browser.newPage({ viewport: { width, height: 940 } });
     const errors = [];
     page.on("pageerror", (e) => errors.push(e.message));
@@ -52,6 +52,23 @@ try {
         .locator("td")
         .last(),
     ).toHaveText("20");
+    await editor.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText("BEGIN;");
+    await click("Run SQL");
+    await expect(
+      page.getByRole("button", { name: "Roll back transaction" }),
+    ).toBeVisible();
+    const run = page.getByRole("button", { name: "Run SQL" });
+    await run.scrollIntoViewIfNeeded();
+    await expect(run).toBeInViewport({ ratio: 0.99 });
+    await editor.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText("COMMIT;");
+    await run.click();
+    await expect(
+      page.getByRole("button", { name: "Roll back transaction" }),
+    ).toHaveCount(0);
     await click("Activity");
     await expect(page.getByText("Compared shows")).toBeVisible();
     expect(errors).toEqual([]);

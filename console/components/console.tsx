@@ -591,7 +591,11 @@ function Workspace({
                   Organizations and teams are private while we test hosted
                   access. This sandbox belongs to your tab.
                 </p>
-                <a href="https://pgarbor.vercel.app/pricing/">
+                <a
+                  href="https://pgarbor.vercel.app/pricing/"
+                  target="_blank"
+                  rel="noreferrer"
+                >
                   Explore plans <ExternalLink />
                 </a>
               </div>
