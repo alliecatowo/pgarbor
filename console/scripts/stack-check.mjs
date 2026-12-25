@@ -121,7 +121,7 @@ try {
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
   page.setDefaultTimeout(15000);
-  await provider.login(page, "lee");
+  await provider.login(page, "lee", origin, true);
   const click = (name) =>
     page.getByRole("button", { name, exact: true }).first().click();
   await page.getByLabel("Organization name").fill("Fieldwork");

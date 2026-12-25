@@ -13,7 +13,14 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { Users, LogOut, Building2, Plus, ArrowRight } from "lucide-react";
+import {
+  Users,
+  LogOut,
+  Building2,
+  Plus,
+  ArrowRight,
+  ExternalLink,
+} from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
 import Usage from "./usage";
@@ -24,10 +31,14 @@ export default function Teams({
   retry,
 }: {
   pilot: boolean;
-  provider: "github" | "workforce";
+  provider: "github" | "workforce" | "vercel";
   retry: boolean;
 }) {
-  const label = provider === "github" ? "GitHub" : "your organization";
+  const label = {
+    github: "GitHub",
+    vercel: "Vercel",
+    workforce: "your organization",
+  }[provider];
   const { mutate } = useSWRConfig();
   const session = client.useSession();
   const orgs = client.useListOrganizations();
@@ -55,6 +66,41 @@ export default function Teams({
   const role = active.data?.members.find((m) => m.userId === user)?.role;
   const admin = role === "owner" || role === "admin";
   const [busy, setBusy] = useState(false);
+  const [waiting, setWaiting] = useState(false);
+
+  async function signIn(separate: boolean) {
+    // Open during the click so the browser can authorize the new tab.
+    const tab = separate ? window.open("about:blank", "_blank") : null;
+    if (separate && !tab) {
+      toast.error("Allow a new tab for this site or sign in here.");
+      return;
+    }
+    setBusy(true);
+    try {
+      if (tab) {
+        tab.opener = null;
+        tab.document.title = "PGArbor · Signing in";
+        tab.document.body.textContent = "Opening sign-in…";
+      }
+      const result = await client.signIn.social({
+        provider,
+        callbackURL: "/console?teams=open",
+        errorCallbackURL: "/console?teams=retry",
+        disableRedirect: separate,
+      });
+      if (result.error || !result.data?.url) throw Error();
+      if (tab) {
+        if (tab.closed) return;
+        tab.location.replace(result.data.url);
+        setWaiting(true);
+      }
+    } catch {
+      tab?.close();
+      toast.error("Could not open sign-in. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
   async function submit(
     work?: () => Promise<{ error: { message?: string } | null }>,
   ) {
@@ -124,43 +170,46 @@ export default function Teams({
           </DialogTrigger>
           <DialogContent>
             <DialogHeader>
-              <DialogTitle>Leave this sandbox?</DialogTitle>
+              <DialogTitle>Keep your work open?</DialogTitle>
               <DialogDescription>
-                Signing in will clear your queries, branches and edits in this
-                tab. To keep this session, open the console in a new tab and
-                sign in there.
+                Open a new tab to keep this sandbox running. Signing in here
+                clears your queries, branches and unsaved edits.
               </DialogDescription>
             </DialogHeader>
             <div className="flex flex-wrap justify-end gap-2">
-              <DialogClose render={<Button variant="outline" />}>
-                Stay here
-              </DialogClose>
               <Button
                 disabled={busy}
-                onClick={async () => {
-                  setBusy(true);
-                  try {
-                    const result = await client.signIn.social({
-                      provider,
-                      callbackURL: "/?teams=open",
-                      errorCallbackURL: "/?teams=retry",
-                    });
-                    if (result.error) toast.error("Sign-in unavailable");
-                  } catch {
-                    toast.error("Could not reach the sign-in service");
-                  } finally {
-                    setBusy(false);
-                  }
-                }}
+                variant="outline"
+                onClick={() => signIn(false)}
               >
                 Leave and sign in
               </Button>
+              <DialogClose
+                render={<Button disabled={busy} onClick={() => signIn(true)} />}
+              >
+                <ExternalLink /> Sign in separately
+              </DialogClose>
             </div>
           </DialogContent>
         </Dialog>
-        <p className="mt-4 text-xs text-muted-foreground">
-          Save a local copy before leaving this tab.
-        </p>
+        {waiting && (
+          <div
+            className="mt-4 flex flex-wrap items-center gap-2 text-sm"
+            role="status"
+          >
+            Finish in the new tab, then return here.
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={async () => {
+                await session.refetch();
+                await submit();
+              }}
+            >
+              Check sign-in
+            </Button>
+          </div>
+        )}
       </section>
     );
   return (

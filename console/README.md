@@ -49,7 +49,7 @@ The platform CI job runs the signed-in browser drill against disposable PostgreS
 
 ## Identity setup for a private deployment
 
-Better Auth handles GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
+Better Auth handles Vercel, GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
 
 Configure a dedicated managed PostgreSQL database with verified TLS for the directory. Set the following variables on the server before building and running. Keep production, preview and local credentials separate.
 
@@ -61,6 +61,21 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | For GitHub login only, a GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
 The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
+
+### Sign in with Vercel
+
+For a single directory, [register a Vercel app](https://vercel.com/docs/sign-in-with-vercel/getting-started) with the exact redirect URL `https://your-console.example/api/auth/callback/vercel`. Request `openid email profile`. Set `BETTER_AUTH_URL` to the exact HTTPS origin without a trailing slash. Set `PGARBOR_VERCEL_CLIENT_ID` to your app ID. Use just one client authentication method.
+
+| Deployment | Client authentication |
+| --- | --- |
+| Vercel production | Enable OpenID Connect client authentication on the Vercel app. Restrict issuer, audience and trusted claims to the intended team, project and production environment. Set `PGARBOR_VERCEL_CLIENT_AUTH=oidc_token` and leave `PGARBOR_VERCEL_CLIENT_SECRET` unset. [Better Auth and the Vercel SDK](https://www.better-auth.com/docs/authentication/vercel#oidc-client-authentication) request the deployment identity at each exchange. |
+| Separate confidential deployment | Enable client secret POST on the Vercel app. Supply `PGARBOR_VERCEL_CLIENT_SECRET` from the secret manager and leave `PGARBOR_VERCEL_CLIENT_AUTH` unset. |
+
+Both modes still require a dedicated session secret and the control database. Keep provider credentials out of preview builds. Vercel sign-in requires a matching canonical hostname and is disabled when `VERCEL_ENV` identifies a preview. Workload authentication requires `VERCEL_ENV=production`. Never set this system variable manually to emulate production.
+
+Open **Console → Teams → Continue with Vercel**. Choose **Sign in separately** to preserve the current browser database. Return to the original tab and choose **Check sign-in** if needed. **Leave and sign in** replaces the current session. Test the full redirect on the registered hostname before onboarding people. The local test uses synthetic token and profile responses.
+
+A Vercel login creates no organization membership by itself. Invitations require a verified email. Deployment protection is a separate access check. Workforce settings take precedence over Vercel, then GitHub. Incomplete settings for the selected provider disable sign-in. Keep multi-domain directories on their assigned workforce issuers. Plan a directory migration before changing providers.
 
 ### Workplace sign-in with OpenID Connect
 
@@ -74,9 +89,9 @@ Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`
 | `PGARBOR_OIDC_CLIENT_ID` | Client ID from the provider |
 | `PGARBOR_OIDC_CLIENT_SECRET` | Confidential client secret from the operator's secret manager |
 
-[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
+[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables and the Vercel credentials to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
 
-In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
+In **Teams**, choose **Continue with your organization**. Choose **Sign in separately** to keep your editor open. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
 
 The directory identifies a workplace account by issuer and subject. Automatic account linking is disabled. Switching issuers or moving from GitHub requires a planned directory migration and revocation of existing sessions. Disabling a person at the provider alone does not remove an existing PGArbor session. Remove organization access during offboarding. [Account write hooks](https://better-auth.com/docs/concepts/database#database-hooks) discard login tokens. Existing rows and historical backups require separate review.
 
