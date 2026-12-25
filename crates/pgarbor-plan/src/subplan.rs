@@ -444,8 +444,20 @@ fn plan_one_sublink_with_top(
             test = Some(Box::new(new_test));
             ops = vec![new_op];
         }
+        // PG `build_subplan` runs `eval_const_expressions` on `testexpr`: a strict single-column
+        // `NULL::T op PARAM_SUBLINK` folds to `NULL::boolean`, which is not hashable so an
+        // uncorrelated subplan materializes and EXPLAIN prints `(ANY NULL::boolean)`.
+        if inlined_test.is_none()
+            && let (Some(test_expr), [op]) = (test.as_deref(), ops.as_slice())
+            && root.out.len() == 1
+            && op.strict
+            && is_const_null_quantified_lhs(st, test_expr)?
+        {
+            inlined_test = Some(BoundExpr::null(TypeId::BOOL));
+        }
     }
-    let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
+    let test_is_const_null = inlined_test.as_ref().is_some_and(BoundExpr::is_null_const);
+    let use_hash = kind == SubLinkKind::Any && unrelated && !test_is_const_null && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
     // A scan computes its target list itself in PostgreSQL: a projection over one computes anew over the kept rows.
     let top = match &root.kind {
@@ -488,6 +500,19 @@ fn plan_one_sublink_with_top(
     });
     let sub = SubPlanRef { plan_id: id, kind, test, ops, eq_ops, args: corr.args, use_hash };
     Ok(BoundExpr::new(ExprKind::SubPlan(Box::new(sub)), ty))
+}
+
+/// Return `true` when `test_expr` is (or immutably folds to) a SQL `NULL` constant.
+fn is_const_null_quantified_lhs(st: &PlannerState, test_expr: &BoundExpr) -> Result<bool> {
+    if test_expr.as_const().is_some_and(pgarbor_types::Datum::is_null) {
+        return Ok(true);
+    }
+    if test_expr.contains_sublink() || test_expr.volatility() != Volatility::Immutable {
+        return Ok(false);
+    }
+    Ok(crate::simplify::simplify_node(st.ctx, test_expr.clone())?
+        .as_const()
+        .is_some_and(pgarbor_types::Datum::is_null))
 }
 
 /// Sentinel parameter number standing for the sub-plan's output column while simplifying an
@@ -1821,6 +1846,50 @@ mod tests {
         assert!(!sp4.use_hash, "asymmetric AND must not hash: {sp4:?}");
         assert_eq!(sp4.ops[0].proc, fn4);
         assert!(lines4.iter().any(|l| l.contains("Materialize")), "unexpected Case 4 EXPLAIN: {lines4:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn null_lhs_quantified_sublink_materializes_and_prints_null_boolean() -> PgResult<()> {
+        let env = two_tables()?;
+        for (sql, want_prefix) in [
+            ("select a from t where null::int in (select d from u)", "(ANY NULL::boolean)"),
+            ("select a from t where coalesce(null::int, null::int) in (select d from u)", "(ANY NULL::boolean)"),
+            ("select a from t where null::int = all (select d from u)", "(ALL NULL::boolean)"),
+        ] {
+            let q = bind_query(&env, sql)?;
+            let ctx = PlanContext {
+                env: &env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: PlanOptions { for_explain: true, ..PlanOptions::default() },
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let w = q.as_select().and_then(|s| s.where_.clone()).ok_or_else(|| PgError::internal("missing WHERE"))?;
+            let mut st = PlannerState::new(&ctx);
+            let out = process_sublinks(&mut st, w)?;
+            let sp = find_subplan(&out).ok_or_else(|| PgError::internal("missing SubPlan"))?;
+            assert!(!sp.use_hash, "expected unhashed subplan for {sql}");
+            assert!(
+                matches!(st.subplans[sp.plan_id as usize].plan.kind, NodeKind::Materialize(_)),
+                "expected Materialize for {sql}, got {:?}",
+                st.subplans[sp.plan_id as usize].plan.kind
+            );
+            assert_eq!(st.subplan_tests.get(&sp.plan_id), Some(&BoundExpr::null(TypeId::BOOL)));
+            let plan = crate::planner::plan_statement(&BoundStatement::Query(Box::new(q)), &ctx)?;
+            let sess = crate::explain_fmt::ExplainSession { planner: ctx.options.clone(), ..Default::default() };
+            let lines = crate::explain::explain_plan(
+                &plan,
+                &pgarbor_sql::ir::ExplainOptions { costs: false, ..pgarbor_sql::ir::ExplainOptions::default() },
+                &sess,
+            )?;
+            let joined = lines.join("\n");
+            assert!(joined.contains(want_prefix), "missing {want_prefix} in:\n{joined}");
+            assert!(joined.contains("Materialize"), "missing Materialize in:\n{joined}");
+            assert!(!joined.contains("hashed SubPlan"), "unexpected hashed SubPlan in:\n{joined}");
+        }
         Ok(())
     }
 }
