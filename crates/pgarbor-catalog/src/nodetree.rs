@@ -135,6 +135,12 @@ pub fn source_of(env: &CatalogEnv, rel: Oid, tree: &str, io: &IoConfig) -> Resul
             return Ok(Some(found));
         }
     }
+    for q in r.rules.iter().filter_map(|rule| rule.qual.as_ref()) {
+        let stored = crate::StoredExpr { sql: q.clone(), ..crate::StoredExpr::default() };
+        if let Some(found) = one(TextOwner::Trigger(rel), &stored, None) {
+            return Ok(Some(found));
+        }
+    }
     for s in snap.data().statistics_objects().filter(|s| s.relation == rel) {
         let items: Vec<_> = s.exprs.iter().map(|e| (over, e, None)).collect();
         if let Some(found) = many(&items) {

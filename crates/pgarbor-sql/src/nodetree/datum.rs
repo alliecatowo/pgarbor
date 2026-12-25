@@ -228,7 +228,11 @@ pub(super) fn image(env: &dyn TypeEnv, ty: Oid, value: &Datum) -> Option<Vec<u8>
                 pad(&mut out, 8);
             }
             for item in a.items.iter().filter(|i| !matches!(i, Datum::Null)) {
-                out.extend(image(env, a.elem, item)?);
+                let mut bytes = image(env, a.elem, item)?;
+                if element.len > 0 {
+                    bytes.truncate(usize::try_from(element.len).ok()?);
+                }
+                out.extend(bytes);
                 pad(&mut out, align);
             }
             varlena(out.get(4..)?)
@@ -279,8 +283,18 @@ pub(super) fn image(env: &dyn TypeEnv, ty: Oid, value: &Datum) -> Option<Vec<u8>
             out.push(flags);
             varlena(out.get(4..)?)
         }
-        Datum::Null | Datum::Bits(_) | Datum::Record(_) | Datum::TsVector(_) | Datum::TsQuery(_) => None,
-        Datum::Multirange(_) | Datum::Geo(_) | Datum::Inet(_) => None,
+        Datum::Bits(b) => {
+            let mut out = i32::try_from(b.len()).ok()?.to_le_bytes().to_vec();
+            out.extend_from_slice(b.bytes());
+            varlena(&out)
+        }
+        Datum::Inet(n) => {
+            let mut out = vec![if n.v6 { 3 } else { 2 }, n.bits];
+            out.extend_from_slice(n.addr.get(..if n.v6 { 16 } else { 4 })?);
+            varlena(&out)
+        }
+        Datum::Null | Datum::Record(_) | Datum::TsVector(_) | Datum::TsQuery(_) => None,
+        Datum::Multirange(_) | Datum::Geo(_) => None,
     }
 }
 

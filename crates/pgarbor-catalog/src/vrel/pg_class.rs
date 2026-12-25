@@ -697,7 +697,11 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         .collect();
     for rel in snap.user_relations() {
         for r in &rel.rules {
-            let qual = r.qual.clone().unwrap_or_else(|| "<>".to_string());
+            // A condition reads `old` and `new`, as a trigger's WHEN does.
+            let qual = r.qual.as_ref().map_or_else(|| "<>".to_string(), |q| {
+                let stored = crate::StoredExpr { sql: q.clone(), ..crate::StoredExpr::default() };
+                ctx.env.tree_stored(crate::printer::TextOwner::Trigger(rel.oid), &stored, None)
+            });
             rules.push((r.oid, r.name.clone(), rel.oid, r.event, r.enabled, r.instead, qual, r.actions.join("; ")));
         }
     }

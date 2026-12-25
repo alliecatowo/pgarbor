@@ -261,7 +261,7 @@ impl BitString {
         self.len == 0
     }
 
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
 

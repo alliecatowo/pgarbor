@@ -171,6 +171,16 @@ impl<'a> TreeWriter<'a> {
         (text, result)
     }
 
+    fn array_coerce(&self, arg: &str, each: &str, to: TypeId, how: u8, inputs: Coll) -> (String, Coll) {
+        let result = self.result(to.oid, inputs);
+        let text = format!(
+            "{{ARRAYCOERCEEXPR :arg {arg} :elemexpr {each} :resulttype {} :resulttypmod {} :resultcollid {} \
+             :coerceformat {how} :location -1}}",
+            to.oid, to.typmod, result.oid
+        );
+        (text, result)
+    }
+
     fn case_test(&self) -> Result<(String, Coll)> {
         let (ty, coll) = *self.case_test.last().ok_or_else(|| unsupported("a stray CASE value"))?;
         let text =
@@ -190,7 +200,22 @@ impl<'a> TreeWriter<'a> {
         let mut from = plan.from;
         for step in &plan.steps {
             (text, coll) = match step {
-                CastStep::Relabel => self.relabel(&text, TypeId::of(target.oid), how_code, coll),
+                // A conversion to the type the value already has leaves no node.
+                CastStep::Relabel if from.oid == target.oid => (text, coll),
+                CastStep::Relabel => {
+                    let element = |oid: Oid| self.env.type_info(oid).filter(|t| t.category == b'A').map_or(0, |t| t.elem);
+                    let (old, new) = (element(from.oid), element(target.oid));
+                    if old != 0 && new != 0 {
+                        // PG relabels the elements of an array one by one.
+                        let element = self.result(old, coll);
+                        self.case_test.push((TypeId::of(old), element));
+                        let each = self.case_test().map(|(t, c)| self.relabel(&t, TypeId::of(new), how_code, c));
+                        self.case_test.pop();
+                        self.array_coerce(&text, &each?.0, target, how_code, coll)
+                    } else {
+                        self.relabel(&text, TypeId::of(target.oid), how_code, coll)
+                    }
+                }
                 CastStep::Func { proc, nargs, .. } => {
                     let mut args = vec![text];
                     if *nargs > 1 {
@@ -237,16 +262,8 @@ impl<'a> TreeWriter<'a> {
                     self.case_test.push((elem_plan.from, element));
                     let each = self.case_test().and_then(|(t, c)| self.cast(t, c, elem_plan, how));
                     self.case_test.pop();
-                    let result = self.result(target.oid, coll);
-                    let written = format!(
-                        "{{ARRAYCOERCEEXPR :arg {text} :elemexpr {} :resulttype {} :resulttypmod {} :resultcollid {} \
-                         :coerceformat {how_code} :location -1}}",
-                        each?.0,
-                        target.oid,
-                        elem_plan.to.typmod,
-                        result.oid
-                    );
-                    (written, result)
+                    let typed = TypeId { oid: target.oid, typmod: elem_plan.to.typmod };
+                    self.array_coerce(&text, &each?.0, typed, how_code, coll)
                 }
                 CastStep::RecordCoerce { to } => {
                     let written = format!(
@@ -259,7 +276,6 @@ impl<'a> TreeWriter<'a> {
             };
             from = target;
         }
-        let _ = from;
         Ok((text, coll))
     }
 
@@ -516,9 +532,13 @@ impl<'a> TreeWriter<'a> {
                         Some(b) => w.expr(b),
                         None => Ok("<>".to_string()),
                     };
-                    upper.push(bound(self, &item.upper)?);
+                    // A single subscript is PostgreSQL's upper index, whichever side holds it here.
                     if s.is_slice {
+                        upper.push(bound(self, &item.upper)?);
                         lower.push(bound(self, &item.lower)?);
+                    } else {
+                        let index = if item.upper.is_some() { &item.upper } else { &item.lower };
+                        upper.push(bound(self, index)?);
                     }
                 }
                 let result = self.result(ty, coll);
