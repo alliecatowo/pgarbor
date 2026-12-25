@@ -366,6 +366,14 @@ pub struct StoredExpr {
     pub null_const: bool,
 }
 
+/// A column as it was when a stored text that reads it was written.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LostColumn {
+    pub attnum: i16,
+    pub name: String,
+    pub type_id: Oid,
+}
+
 /// The columns of one relation as a stored text saw them (see `StoredExpr::shapes`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelShape {
@@ -379,6 +387,10 @@ pub struct RelShape {
     /// has since raised `natts`: the text's alias lists for functions stay as wide as they were.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub function_natts: Option<i16>,
+    /// Columns that the text reads and that were dropped or given another type while it still did: only
+    /// possible after the `pg_depend` rows that forbid it were deleted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lost: Vec<LostColumn>,
 }
 
 /// One conversion used by a stored expression (see `StoredExpr::casts`).

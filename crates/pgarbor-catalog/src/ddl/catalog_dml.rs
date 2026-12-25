@@ -153,6 +153,36 @@ fn stored<T: Clone>(map: &std::collections::BTreeMap<Oid, T>, oid: Oid, what: &s
 }
 
 impl<'a> CatalogTxn<'a> {
+    /// Column `attnum` of `table` is about to be dropped or retyped: the views that still read it keep what
+    /// it was.
+    pub(crate) fn record_lost_column(&mut self, table: Oid, attnum: i16) -> Result<()> {
+        let snap = self.snapshot()?;
+        let Some(rel) = snap.relation(table) else { return Ok(()) };
+        let Some(column) = rel.column(attnum).filter(|c| !c.dropped) else { return Ok(()) };
+        let lost = LostColumn { attnum, name: column.name.clone(), type_id: column.type_id.oid };
+        let address = ObjectAddress::column(table, attnum);
+        let readers = snap.data().relations.values().filter(|r| r.view.as_ref().is_some_and(|v| v.query.depends_on.contains(&address)));
+        for mut view in readers.cloned().collect::<Vec<_>>() {
+            let Some(query) = view.view.as_mut().map(|v| &mut v.query) else { continue };
+            if !query.shapes.iter().any(|s| s.rel == table) {
+                query.shapes.push(RelShape {
+                    rel: table,
+                    natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
+                    dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
+                    function_natts: None,
+                    lost: Vec::new(),
+                });
+            }
+            for shape in query.shapes.iter_mut().filter(|s| s.rel == table) {
+                if !shape.lost.iter().any(|l| l.attnum == attnum) {
+                    shape.lost.push(lost.clone());
+                }
+            }
+            self.put(CatalogObject::Relation(view))?;
+        }
+        Ok(())
+    }
+
     /// Write one row of `catalog`. `false` when the row is not there any more.
     pub fn write_catalog_row(&mut self, catalog: Oid, write: RowWrite<'_>) -> Result<bool> {
         match (catalog, write) {

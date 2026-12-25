@@ -801,6 +801,7 @@ pub fn bind_sql_value_function(b: &mut Binder, op: SqlValueOp, precision: Option
         | SqlValueOp::User
         | SqlValueOp::CurrentCatalog
         | SqlValueOp::CurrentSchema => (oids::NAME, None),
+        SqlValueOp::LostColumn { expected, .. } => (expected, None),
     };
     let typmod = match (precision, prec_kind) {
         (Some(p), Some((kind, istz))) => anytime_typmod(b, kind, istz, p, pos)?,

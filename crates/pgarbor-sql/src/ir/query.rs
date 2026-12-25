@@ -102,6 +102,10 @@ pub enum ColumnMark {
     Newer,
     /// Dropped after the stored text was written: it still takes its place in a column alias list.
     DroppedSince,
+    /// Dropped while the stored text still read it: reading it is an error.
+    Gone,
+    /// Given another type while the stored text still read it: reading it is an error.
+    Retyped(Oid),
 }
 
 /// A column visible through a range entry (after any column-alias list).

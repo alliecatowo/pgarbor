@@ -1673,7 +1673,7 @@ impl<'e> Printer<'e> {
                 if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
                     // The names the alias gives: the entry's own columns, not the functions' (an alias list renames them).
                     let own = &entry.columns[..entry.columns.len().saturating_sub(usize::from(*with_ordinality))];
-                    let names: Vec<String> = own.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+                    let names: Vec<String> = own.iter().filter(|c| !c.dropped && c.mark != ColumnMark::Gone).map(|c| c.name.clone()).collect();
                     // A column list can only follow an alias, whatever the alias is called.
                     if entry.written_alias || refname != default_name || declared != names {
                         self.push_alias(&refname)?;
@@ -1697,7 +1697,7 @@ impl<'e> Printer<'e> {
                     .iter()
                     .zip(shown)
                     .enumerate()
-                    .filter(|(position, (c, _))| !c.dropped && c.mark != ColumnMark::Newer && !dropped_now(*position))
+                    .filter(|(position, (c, _))| !c.dropped && !matches!(c.mark, ColumnMark::Newer | ColumnMark::Gone) && !dropped_now(*position))
                     .map(|(_, (_, name))| name.clone())
                     .collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete

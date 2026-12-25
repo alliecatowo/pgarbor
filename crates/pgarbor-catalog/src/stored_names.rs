@@ -394,8 +394,11 @@ impl CatalogEnv {
             .map(|old| {
                 let composite = self.snapshot().relation(old.rel).is_some_and(|r| r.kind == RelKind::CompositeType);
                 match self.shape_now(old.rel) {
-                    Some(now) if composite => RelShape { natts: old.natts, ..now },
-                    Some(now) => RelShape { function_natts: Some(old.function_natts.unwrap_or(old.natts)), ..now },
+                    Some(now) if composite => RelShape { natts: old.natts, lost: old.lost.clone(), ..now },
+                    Some(now) => {
+                        let function_natts = Some(old.function_natts.unwrap_or(old.natts));
+                        RelShape { function_natts, lost: old.lost.clone(), ..now }
+                    }
                     None => old.clone(),
                 }
             })
@@ -409,6 +412,7 @@ impl CatalogEnv {
             natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
             dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
             function_natts: None,
+            lost: Vec::new(),
         })
     }
 
