@@ -11,6 +11,8 @@ import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
+import { checkUsage } from "./usage.mjs";
+import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
 
 const origin = "http://localhost:3000";
@@ -23,6 +25,8 @@ const docker = (...args) =>
   }).trim();
 let pool, container, network;
 try {
+  const image =
+    "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f";
   container = docker(
     "run",
     "--rm",
@@ -31,7 +35,7 @@ try {
     "POSTGRES_PASSWORD",
     "-p",
     "127.0.0.1::5432",
-    "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+    image,
   );
   const port = docker("port", container, "5432/tcp").split(":")[1];
   const connectionString =
@@ -111,6 +115,7 @@ try {
   };
   worker("migrate");
   await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
+  await pool.query(await readFile("migrations/003-usage.sql", "utf8"));
   const { api } = betterAuth(opts);
   const name = "Maple";
   const res = await api.signUpEmail({
@@ -248,6 +253,7 @@ try {
       .rows,
     [[269]],
   );
+  await checkUsage({ pool, actor, sam, id, clone, team, other });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
@@ -260,6 +266,7 @@ try {
     body: { organizationId, teamId: team.id, userId },
   });
   assert.equal((await call(null, id)).status, 404);
+  assert.deepEqual((await usage(pool, actor, "current")).lines, []);
   worker("once");
   assert.equal(
     (
@@ -269,6 +276,22 @@ try {
     ).rowCount,
     3,
   );
+  if (process.argv.includes("monitor")) {
+    const { checkMonitoring } = await import("./monitor.mjs");
+    await checkMonitoring({
+      pool,
+      container,
+      port,
+      docker,
+      call,
+      other,
+      worker,
+    });
+  }
+  if (process.argv.includes("recovery")) {
+    const { drill } = await import("./recovery-check.mjs");
+    await drill({ dir, image, port, password, pool, run });
+  }
   if (process.argv.includes("browser")) {
     const { check } = await import("./pilot-local.mjs");
     await check({

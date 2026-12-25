@@ -4,6 +4,18 @@
 
 The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. The sandbox runs SQL locally in a dedicated worker. Each tab starts with a fresh festival database. Refreshing or resetting the page discards it. Results show up to 100 rows per statement. Comparisons cover tables of up to 500 rows each.
 
+### Explore the festival
+
+Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
+
+## Take a database offline
+
+Open **Files** to save a complete `.pga` copy, or select a trusted local file up to 16 MiB and confirm replacement. The original stays on disk. Opening requires a main branch and postgres login and database. Finish open transactions first. Successful replacement discards the old tab state, including editor text and activity. Invalid files leave the old database running.
+
+Downloads contain the entire container, including every branch, role, snapshot and possibly historical data. Keep files private. There is no automatic save or upload. For independent identities use native branch export. See the [round-trip example](../site/content/docs/platform.md).
+
+Build the CLI with `mise exec -- cargo build --locked -p pgarbor-cli`. Run `mise exec -- node console/scripts/files.mjs http://127.0.0.1:3000` against a running console to verify file exchange in Chrome at mobile and desktop widths.
+
 ## Develop
 
 From the repository root, run `mise install`, then `mise run platform`. Open [localhost](http://127.0.0.1:3000). Run `mise run test platform` to check the engine, browser bundle, Go binding, MCP, identity fixtures and operator tests. Use `mise run platform build` for a production build. To exercise a running console in Chrome, run `mise exec -- node console/scripts/browser.mjs http://127.0.0.1:3000`.
@@ -33,14 +45,28 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 
 ### Set up a private worker
 
-1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) with your migration tool. Graphile requires a direct connection with session support.
+1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) and [build timing](migrations/003-usage.sql) with your migration tool. Apply 003 before upgrading either the worker or the web app. Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
 2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
 
+### Monthly usage
+
+An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+
+The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
+
+| Field | How to reconcile it |
+| --- | --- |
+| `bytes` and `byteSeconds` | File payload size, and payload size multiplied by seconds held within the period, rounded down per file. Divide total byte-seconds by 3,686,400 for KiB-hours. Excludes physical database overhead and backups. |
+| `exports` and `exportBytes` | Each committed export preparation counts, including repeats. Multiply by payload size. The client may disconnect before receiving the file. |
+| `builtInPeriod` and `buildMs` | New files and wall time spent creating and verifying each successful file. Excludes queue time, failed attempts and idle capacity. A null timing means an older file or an unmeasured build. |
+
+Run `mise run platform projects browser` to check the signed-in report against a downloaded file. The regular projects test also exercises month boundaries, access changes and repeated exports. Encrypted recovery includes timings in the existing project table.
+
 ### Operational limits
 
-The pilot permits five projects per team, including queued and failed jobs. File size is capped at 4,000,000 bytes for a single download. The small snapshots live in PostgreSQL. This design needs external storage, retention, billing metering and encrypted recovery before larger datasets. The team foreign key blocks removal of a team with retained projects. Do not delete data to release a slot without an export and an approved retention decision.
+The pilot permits five projects per team, including queued and failed jobs. File size is capped at 4,000,000 bytes for a single download. The small snapshots live in PostgreSQL. This design needs external storage, retention, billing metering and scheduled off-site recovery tests before larger datasets. The team foreign key blocks removal of a team with retained projects. Do not delete data to release a slot without an export and an approved retention decision.
 
 Check the worker log for failed tasks. Graphile retries execution failures up to three attempts. A revoked grant causes queued work to fail without publishing data. Successful retries cannot replace a ready file. A crashed host can leave local scratch files for operator cleanup. No automated removal or support SLA is offered. Events record file preparation, not receipt by the client.
 
@@ -68,3 +94,46 @@ docker run --rm --init --platform linux/amd64 \
 ```
 
 The worker has no inbound port. The limits apply to the entire worker. This configuration still processes trusted templates only. It does not provide tenant isolation for arbitrary SQL.
+
+## Recover private projects
+
+Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
+
+### Take a snapshot
+
+Use a dedicated operator machine with a trusted checkout. Mise installs pinned PostgreSQL clients, age and rclone. Configure the following outside the repository.
+
+- Set libpq `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and an absolute `PGPASSFILE` with mode 0600. Give the backup role read access to organization, team, pga_projects and pga_events in public. For remote hosts provide `PGSSLROOTCERT` and use a hostname on the certificate. Remote TCP connections require verify-full.
+- Set `PGARBOR_ARCHIVE` to a private rclone location such as `vault:pgarbor/pilot`. Give the writer upload and read-back access. Configure separate provider-enforced retention and deletion protection. The client flag `--immutable` alone cannot enforce retention.
+- Generate an age identity on the recovery host, escrow it separately and test recovery of the key. Give the writer only the public `age1…` recipient in `PGARBOR_RECIPIENT`.
+
+Run `mise run platform backup`. On success, save the object name and SHA-256 digest from stdout with the timestamp, source environment, commit and key identifier in a separately protected log. The writer streams a consistent four-table dump through age, stages ciphertext, uploads it and checks a full read-back. Treat organization metadata, events, actor IDs and files as sensitive. A failed upload may leave an object without a receipt.
+
+### Restore into quarantine
+
+Use an isolated, disposable PostgreSQL cluster with no application or worker connections. Point the libpq variables at its maintenance database and use a dedicated role with CREATEDB. Use read-only archive credentials and set `PGARBOR_IDENTITY` to the absolute path of the private key. Keep scratch space on an encrypted volume. Only restore trusted dumps with independently retained receipts. A party with the public recipient can encrypt arbitrary content.
+
+Run `mise run platform restore "$object" "$digest"` from the matching checkout. The command checks the digest and decryptability before creating a randomly named database. It restores in one transaction, then verifies each ready image with the CLI. It prints the database name and verified count on success. The database remains for inspection even if verification fails. Discard the isolated cluster and scratch volume after the drill.
+
+Compare counts, tenant IDs and a known query against independent records. Record elapsed time and snapshot age. Reconcile deletions and outstanding jobs before exporting any file. The snapshot omits the identity service, grants, sessions and job queue. Revalidate ownership separately. Never point the app at quarantine. This procedure does not provide failover, continuous replay or point-in-time recovery.
+
+## Monitor the private pilot
+
+**Teams** shows ready, queued and failed projects and the combined size of retained images for each team you can access. The project API calculates elapsed seconds using the database clock. A request still queued after two minutes displays a warning. The panel refreshes every three seconds while work is queued in the foreground. Team members never need access to Grafana.
+
+Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, verifies queue and provisioning alerts, drains the queue, interrupts the collector and waits for fresh data after restart. The worker image workflow runs this check with synthetic data.
+
+### Connect the operator dashboard
+
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after the project migration. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
+3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.
+
+| Alert | Operator response |
+| --- | --- |
+| ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
+| ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
+| ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
+
+This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.

@@ -96,7 +96,7 @@ type Outcome<T> = std::result::Result<T, FfiError>;
 thread_local! {
     /// Next handle to hand out (starts at 1: handle 0 is never valid).
     static NEXT_HANDLE: Cell<u64> = const { Cell::new(1) };
-    static DATABASES: RefCell<HashMap<Handle, Database>> = RefCell::new(HashMap::new());
+    static DATABASES: RefCell<HashMap<Handle, (Database, Option<crate::types::MemVfs>)>> = RefCell::new(HashMap::new());
     static SESSIONS: RefCell<HashMap<Handle, Session>> = RefCell::new(HashMap::new());
 }
 
@@ -141,16 +141,16 @@ fn guard<T>(body: impl FnOnce() -> Outcome<T>) -> Outcome<T> {
     }
 }
 
-fn insert_database(db: Database) -> Handle {
+fn insert_database(db: Database, memory: Option<crate::types::MemVfs>) -> Handle {
     let h = next_handle();
     DATABASES.with(|m| {
-        m.borrow_mut().insert(h, db);
+        m.borrow_mut().insert(h, (db, memory));
     });
     h
 }
 
 fn get_database(h: Handle) -> Outcome<Database> {
-    DATABASES.with(|m| m.borrow().get(&h).cloned()).ok_or_else(|| bad_handle("database"))
+    DATABASES.with(|m| m.borrow().get(&h).map(|(db, _)| db.clone())).ok_or_else(|| bad_handle("database"))
 }
 
 fn insert_session(session: Session) -> Handle {
@@ -398,7 +398,7 @@ pub fn db_open(path: &str, flags: u32) -> std::result::Result<Handle, FfiError> 
                 )
                 .into());
             }
-            Database::in_memory()?
+            return memory_handle(None);
         } else {
             let opts = OpenOptions { read_only, ..OpenOptions::default() };
             if (flags & FLAG_CREATE) != 0 {
@@ -407,7 +407,45 @@ pub fn db_open(path: &str, flags: u32) -> std::result::Result<Handle, FfiError> 
                 Database::open(path, opts)?
             }
         };
-        Ok(insert_database(db))
+        Ok(insert_database(db, None))
+    })
+}
+
+const MEMORY_FILE: &str = "memory.pga";
+
+fn memory_handle(image: Option<Vec<u8>>) -> Outcome<Handle> {
+    let memory = crate::types::MemVfs::new();
+    let opts = OpenOptions {
+        vfs: Some(std::sync::Arc::new(memory.clone())),
+        sync: crate::SyncMode::Off,
+        ..OpenOptions::default()
+    };
+    let db = if let Some(bytes) = image {
+        memory.write_bytes(std::path::Path::new(MEMORY_FILE), bytes);
+        let db = Database::open(MEMORY_FILE, opts)?;
+        if !db.engine().branches().verify(crate::VerifyLevel::Full)?.is_ok() {
+            return Err(PgError::corruption("database image failed verification").into());
+        }
+        db
+    } else {
+        Database::create(MEMORY_FILE, opts)?
+    };
+    Ok(insert_database(db, Some(memory)))
+}
+
+/// Open an existing complete file in a private memory filesystem (API-15, amendment 0058).
+pub fn db_open_image(bytes: Vec<u8>) -> Outcome<Handle> {
+    guard(|| memory_handle(Some(bytes)))
+}
+
+/// Copy the entire in-memory container, including every branch and historical page.
+pub fn db_image(db: Handle) -> Outcome<Vec<u8>> {
+    guard(|| {
+        let memory = DATABASES.with(|m| m.borrow().get(&db).map(|(_, vfs)| vfs.clone()))
+            .ok_or_else(|| bad_handle("database"))?
+            .ok_or_else(|| PgError::new(SqlState::INVALID_PARAMETER_VALUE, "expected an in-memory database"))?;
+        memory.read_bytes(std::path::Path::new(MEMORY_FILE))
+            .ok_or_else(|| PgError::corruption("missing in-memory file").into())
     })
 }
 
@@ -416,7 +454,7 @@ pub fn db_open(path: &str, flags: u32) -> std::result::Result<Handle, FfiError> 
 // CONTRACT
 pub fn db_close(db: Handle) -> std::result::Result<(), FfiError> {
     guard(|| -> Outcome<()> {
-        let database = DATABASES
+        let (database, _) = DATABASES
             .with(|m| m.borrow_mut().remove(&db))
             .ok_or_else(|| bad_handle("database"))?;
         database.close()?;

@@ -1,0 +1,19 @@
+groups:
+  - name: projects
+    rules:
+      - alert: ProjectQueueStalled
+        expr: pgarbor_oldest_seconds > 120
+        labels: {severity: warning}
+        annotations:
+          summary: A project has waited over two minutes. Check the worker and queue retries.
+      - alert: ProjectProvisioningFailed
+        expr: pgarbor_recent_failures > 0
+        labels: {severity: warning}
+        annotations:
+          summary: A project failed in the last 15 minutes. Review worker logs and recent access changes.
+      - alert: ProjectMetricsStale
+        expr: absent(pgarbor_observed_seconds) or time() - pgarbor_observed_seconds > 45
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: Check collector connectivity and the health view before relying on fleet totals.

@@ -15,6 +15,23 @@ try {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(width);
+    await click("Chart");
+    const bars = page.locator(".result-chart li");
+    await expect(bars).toHaveCount(6);
+    await expect(bars.first().locator("strong")).toHaveText("47475");
+    await page.getByLabel("Filter loaded rows").fill("velVET");
+    await expect(bars).toHaveCount(1);
+    await page.getByRole("combobox", { name: "Value" }).selectOption("3");
+    await expect(bars.first().locator("strong")).toHaveText("1055");
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    await expect(page.getByRole("button", { name: "Teams" })).toBeInViewport({
+      ratio: 0.99,
+    });
+    await click("Clear filter");
+    await click(/^Table$/);
+    await expect(page.locator("tbody tr")).toHaveCount(6);
     // HTML option text normalizes whitespace. Quoted identifiers must survive.
     const editor = page.locator(".cm-content");
     await editor.click();
@@ -69,11 +86,22 @@ try {
     await expect(
       page.getByRole("button", { name: "Roll back transaction" }),
     ).toHaveCount(0);
+    await editor.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(
+      "SELECT -5 AS delta UNION ALL SELECT 0 UNION ALL SELECT 10 UNION ALL SELECT NULL;",
+    );
+    await run.click();
+    await click("Chart");
+    await expect(bars.locator("strong")).toHaveText(["-5", "0", "10", "NULL"]);
     await click("Activity");
     await expect(page.getByText("Compared shows")).toBeVisible();
     expect(errors).toEqual([]);
     await page.close();
-    console.log(width, "SQL, branch isolation, diff and activity passed");
+    console.log(
+      width,
+      "SQL, filters, signed charts, branch isolation, diff and activity passed",
+    );
   }
 } finally {
   await browser.close();

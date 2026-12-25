@@ -88,14 +88,68 @@ export async function check({
     await expect(
       page.getByText("Browser check", { exact: true }).first(),
     ).toBeVisible();
+    const health = page.getByLabel("Team project health");
+    await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
+    await opts.database.query(
+      "UPDATE pga_projects SET created_at=now()-interval '3 minutes' WHERE team=$1 AND status='queued'",
+      [team.id],
+    );
+    await page.getByRole("button", { name: "Refresh projects" }).click();
+    await expect(page.getByText(/has waited over two minutes/)).toBeVisible();
     worker("once");
     await expect(page.getByText("ready", { exact: true }).first()).toBeVisible({
       timeout: 15000,
     });
+    await expect(health.locator("dd")).toHaveText([
+      "1",
+      "0",
+      "0",
+      /[1-9].* KiB/,
+    ]);
+    await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
     const downloaded = page.waitForEvent("download");
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();
     execFileSync(process.env.PGARBOR_BIN, ["--json", "verify", path]);
+    const usage = page.getByRole("region", { name: "Monthly usage" });
+    await usage.getByRole("button", { name: "Refresh usage" }).click();
+    await expect(usage.getByText("1 of 1 measured")).toBeVisible();
+    await usage.getByText("Usage by project").click();
+    await expect(usage.getByText("Research / Browser check")).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await expect(usage.getByText("Usage JSON")).toBeVisible();
+    expect(await usage.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
+    const statement = page.waitForEvent("download");
+    await usage.getByText("Usage JSON").click();
+    const report = JSON.parse(
+      await readFile(await (await statement).path(), "utf8"),
+    );
+    expect(report.organizationId).toBe(organizationId);
+    expect(report.lines).toHaveLength(1);
+    expect(report.lines[0].teamId).toBe(team.id);
+    expect(report.lines[0].exportBytes).toBe(
+      String((await readFile(path)).length),
+    );
+    await usage.getByLabel("Usage period").selectOption("previous");
+    await expect(
+      usage.getByText("No verified snapshots in this period."),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Files" }).click();
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "orchard.pga",
+      mimeType: "application/octet-stream",
+      buffer: await readFile(path),
+    });
+    await page.getByRole("button", { name: "Replace workspace" }).click();
+    await expect(
+      page.getByRole("heading", { name: "orchard.pga" }),
+    ).toBeVisible({ timeout: 20000 });
+    await page.getByRole("button", { name: "Examples" }).click();
+    await page.getByText("Browse varieties").click();
+    await page.getByRole("button", { name: "Run SQL" }).click();
+    await expect(page.getByText("Honeycrisp")).toBeVisible();
     expect(errors).toEqual([]);
     console.log(
       "Real Next app, test identity, queued project and download passed",
