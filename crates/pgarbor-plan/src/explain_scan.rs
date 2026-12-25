@@ -79,8 +79,10 @@ pub(crate) fn mark_shown(
                     let other = junk || !hands_on(scan, output.as_deref().unwrap_or(&node.vars), output.is_none());
                     // The rows a rule's action reads are a sub-query of the rewriter here only. PG puts OLD and NEW
                     // into the action's own query, so without a condition on them there is no scan to name.
+                    // Keep Subquery Scan above a gated Result (One-Time Filter, e.g. bug #17972).
+                    let gated_result = !scan.merged && has_gated_result(input);
                     let rewritten = alias(names, scan) == pgarbor_sql::ir::RULE_ROWS_ALIAS;
-                    if filtered || scan.copied || other && !rewritten {
+                    if filtered || scan.copied || (other || gated_result) && !rewritten {
                         *shown = Some(ShownProject::Subquery { alias: alias(names, scan) });
                     }
                     None
@@ -98,6 +100,19 @@ pub(crate) fn mark_shown(
                 mark_shown(names, child, false, None, None)?;
             }
             Ok(())
+        }
+    }
+}
+
+fn has_gated_result(node: &PlanNode) -> bool {
+    let mut cur = node;
+    loop {
+        match &cur.kind {
+            NodeKind::Filter(f) if f.gate => return true,
+            NodeKind::Result(r) => return r.one_time_filter.as_ref().is_some_and(|e| !e.is_false_const()),
+            NodeKind::Project(p) if p.shown.is_none() => cur = &p.input,
+            NodeKind::BindCtes(b) => cur = &b.input,
+            _ => return false,
         }
     }
 }
@@ -192,5 +207,55 @@ pub(crate) fn only_reads(node: &PlanNode) -> bool {
         | NodeKind::SetOp(_) => true,
         NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Sorted),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::{AppendNode, FilterNode, ResultNode};
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn mark_shown_keeps_subquery_scan_over_gated_filter() {
+        let names = vec![vec![("v1".to_string(), vec!["a".to_string()])]];
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let dummy_leaf = PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new());
+        let gate = PlanNode::new(
+            NodeKind::Filter(Box::new(FilterNode {
+                input: dummy_leaf,
+                predicate: BoundExpr::bool_const(true),
+                gate: true,
+            })),
+            Vec::new(),
+        );
+        let mut proj = ProjectNode::new(gate, vec![BoundExpr::new(ExprKind::InputRef(0), TypeId::INT4)]);
+        proj.scan = Some(Box::new(SubqueryScan { level: 0, rt_index: 1, width: 1, merged: false, whole: true, copied: false }));
+        let mut node = PlanNode::new(NodeKind::Project(Box::new(proj)), Vec::new());
+        node.vars = vec![col];
+        mark_shown(&names, &mut node, false, None, None).expect("mark_shown");
+        let NodeKind::Project(p) = &node.kind else { unreachable!() };
+        assert_eq!(p.shown, Some(ShownProject::Subquery { alias: "v1".to_string() }));
+    }
+
+    #[test]
+    fn mark_shown_drops_subquery_scan_over_false_dummy_result() {
+        let names = vec![vec![("v1".to_string(), vec!["a".to_string()])]];
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let dummy = PlanNode::new(
+            NodeKind::Result(ResultNode {
+                exprs: vec![col.clone()],
+                one_time_filter: Some(BoundExpr::bool_const(false)),
+                unscanned: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        let mut proj = ProjectNode::new(dummy, vec![BoundExpr::new(ExprKind::InputRef(0), TypeId::INT4)]);
+        proj.scan = Some(Box::new(SubqueryScan { level: 0, rt_index: 1, width: 1, merged: false, whole: true, copied: false }));
+        let mut node = PlanNode::new(NodeKind::Project(Box::new(proj)), Vec::new());
+        node.vars = vec![col];
+        mark_shown(&names, &mut node, false, None, None).expect("mark_shown");
+        let NodeKind::Project(p) = &node.kind else { unreachable!() };
+        assert_eq!(p.shown, None);
     }
 }
