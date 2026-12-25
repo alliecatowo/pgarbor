@@ -427,9 +427,10 @@ impl Cutter<'_, '_> {
                         Mode::Loose
                     }
                     NodeKind::Limit(_) if mode != Mode::Exact => mode,
-                    // A Materialize over a SubqueryScan preserves the scan's full row shape so
-                    // `trivial_subqueryscan` can still elide an unfiltered subquery boundary.
-                    NodeKind::Materialize(m) if matches!(&m.input.kind, NodeKind::Project(p) if p.scan.is_some()) => Mode::Loose,
+                    // A Materialize over a SubqueryScan (even with a Filter above the scan) preserves
+                    // the scan's full row shape so `trivial_subqueryscan` can elide unfiltered
+                    // boundaries and PG's Materialize keeps the Subquery Scan's targetlist (`subselect:1565`).
+                    NodeKind::Materialize(m) if under_filter_is_subquery_scan(&m.input) => Mode::Loose,
                     _ => Mode::Small,
                 };
                 let input = match &mut node.kind {
@@ -533,12 +534,12 @@ impl Cutter<'_, '_> {
         };
         let keeps_outer = matches!(join_type, JoinType::Semi | JoinType::Anti);
         let keeps_inner = matches!(join_type, JoinType::RightSemi | JoinType::RightAnti);
-        let mut all = Slots::of(&read.0);
-        if keeps_inner {
-            all.add_all(need.iter().map(|&s| s + split));
+        let mut all = if keeps_inner {
+            Slots::of(&need.iter().map(|&s| s + split).collect::<Vec<_>>())
         } else {
-            all.add_all(need.iter().copied());
-        }
+            Slots::of(need)
+        };
+        all.add_all(read.0.iter().copied());
         let outer_need: Vec<usize> = all.0.iter().copied().filter(|&s| s < split).collect();
         let inner_need: Vec<usize> = all.0.iter().filter(|&&s| s >= split).map(|&s| s - split).collect();
         let inner_mode = if matches!(node.kind, NodeKind::HashJoin(_)) { Mode::Small } else { Mode::Loose };
@@ -575,7 +576,7 @@ impl Cutter<'_, '_> {
     fn in_shown_order(&self, node: &PlanNode, need: &[usize], slots: Vec<usize>) -> (Vec<usize>, Vec<usize>) {
         let mut both: Vec<(usize, usize)> = need.iter().copied().zip(slots).collect();
         match &node.kind {
-            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => both.sort_by_key(|b| b.1),
+            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {}
             NodeKind::SeqScan(_)
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapHeapScan(_)
@@ -656,6 +657,14 @@ impl Cutter<'_, '_> {
 
 fn pick<T: Clone>(all: &[T], slots: &[usize]) -> Vec<T> {
     slots.iter().filter_map(|&s| all.get(s).cloned()).collect()
+}
+
+/// Whether `node` (peeling any `Filter` nodes above it) is a `SubqueryScan` projection.
+fn under_filter_is_subquery_scan(mut node: &PlanNode) -> bool {
+    while let NodeKind::Filter(f) = &node.kind {
+        node = &f.input;
+    }
+    matches!(&node.kind, NodeKind::Project(p) if p.scan.is_some())
 }
 
 /// Whether `node` only strips resjunk columns off a `ProjectSet` at the same query level
@@ -1086,6 +1095,133 @@ mod tests {
             cut_plan(st, &mut root)?;
             let NodeKind::ModifyTable(mt) = &root.kind else { return Err(PgError::internal("expected ModifyTable")) };
             assert_eq!(mt.input.est.width, 10, "dummy UPDATE Result width should be 4 (int4) + 6 (ctid) = 10");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn materialize_over_filtered_subquery_scan_keeps_filter_column() -> Result<()> {
+        use crate::plan::{FilterNode, MaterializeNode, SubqueryScan};
+        with_state(|st| {
+            let f1 = BoundExpr::column(0, 2, 1, TypeId::INT4);
+            let g = BoundExpr::column(0, 2, 2, TypeId::INT4);
+            let mut inner = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(
+                    vec![vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4), BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]],
+                    None,
+                )),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            inner.vars = vec![f1.clone(), g.clone()];
+            let mut scan = PlanNode::new(
+                NodeKind::Project(Box::new(ProjectNode {
+                    input: inner,
+                    exprs: vec![f1.clone(), g.clone()],
+                    scan: Some(Box::new(SubqueryScan { level: 0, rt_index: 2, width: 2, merged: false, whole: false, copied: false })),
+                    shown: None,
+                })),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            scan.vars = vec![f1.clone(), g.clone()];
+            let eq = OpRef_eq();
+            let pred = BoundExpr::new(
+                ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr { op: eq, args: vec![f1.clone(), g.clone()] })),
+                TypeId::BOOL,
+            );
+            let mut filt = PlanNode::new(
+                NodeKind::Filter(Box::new(FilterNode { input: scan, predicate: pred, gate: false })),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            filt.vars = vec![f1.clone(), g];
+            let mut mat = PlanNode::new(
+                NodeKind::Materialize(Box::new(MaterializeNode { input: filt })),
+                vec![OutCol { name: "f1".into(), ty: TypeId::INT4 }, OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            mat.vars = vec![f1, BoundExpr::column(0, 2, 2, TypeId::INT4)];
+            let mut cutter = Cutter { st, columns: HashMap::new() };
+            let cut = cutter.cut(&mut mat, &[0], Mode::Loose)?;
+            assert_eq!(cut.widths.len(), 2, "Materialize over Filter -> SubqueryScan should keep f1 and g");
+            assert_eq!(mat.out.len(), 2);
+            Ok(())
+        })
+    }
+
+    #[allow(non_snake_case)]
+    fn OpRef_eq() -> pgarbor_sql::ir::OpRef {
+        pgarbor_sql::ir::OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 }
+    }
+
+    #[test]
+    fn cut_join_preserves_need_order_before_join_cond_columns() -> Result<()> {
+        use crate::plan::HashJoinNode;
+        with_state(|st| {
+            let t2_q1 = BoundExpr::column(0, 2, 1, TypeId::INT8);
+            let t2_q2 = BoundExpr::column(0, 2, 2, TypeId::INT8);
+            let t3_q1 = BoundExpr::column(0, 3, 1, TypeId::INT8);
+            let t1_q1 = BoundExpr::column(0, 1, 1, TypeId::INT8);
+            let make_scan = |cols: Vec<(BoundExpr, &str)>| {
+                let vars: Vec<BoundExpr> = cols.iter().map(|(e, _)| e.clone()).collect();
+                let out: Vec<OutCol> = cols.into_iter().map(|(_, n)| OutCol { name: n.into(), ty: TypeId::INT8 }).collect();
+                let mut n = PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), out);
+                n.vars = vars;
+                n
+            };
+            let eq = OpRef_eq();
+            let hj_inner = PlanNode::new(
+                NodeKind::HashJoin(Box::new(HashJoinNode {
+                    inner_unique: false,
+                    join_type: JoinType::Inner,
+                    outer: make_scan(vec![(t2_q1.clone(), "q1"), (t2_q2.clone(), "q2")]),
+                    inner: make_scan(vec![(t3_q1.clone(), "q1")]),
+                    outer_keys: vec![t2_q2.clone()],
+                    inner_keys: vec![t3_q1.clone()],
+                    eq_ops: vec![eq.clone()],
+                    qual: None,
+                    parallel: false,
+                })),
+                vec![
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q2".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                ],
+            );
+            let mut hj_inner = hj_inner;
+            hj_inner.vars = vec![t2_q1.clone(), t2_q2.clone(), t3_q1];
+            let mut hj_outer = PlanNode::new(
+                NodeKind::HashJoin(Box::new(HashJoinNode {
+                    inner_unique: false,
+                    join_type: JoinType::Right,
+                    outer: hj_inner,
+                    inner: make_scan(vec![(t1_q1.clone(), "q1")]),
+                    outer_keys: vec![t2_q1.clone()],
+                    inner_keys: vec![t1_q1.clone()],
+                    eq_ops: vec![eq],
+                    qual: None,
+                    parallel: false,
+                })),
+                vec![
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q2".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                    OutCol { name: "q1".into(), ty: TypeId::INT8 },
+                ],
+            );
+            hj_outer.vars = vec![t2_q1.clone(), t2_q2.clone(), BoundExpr::column(0, 3, 1, TypeId::INT8), t1_q1.clone()];
+            let mut cutter = Cutter { st, columns: HashMap::new() };
+            // Ask for `[t1.q1, t2.q2]`, matching `subselect:2478`: outer HashJoin must emit `[t2.q2, t2.q1]`.
+            let _ = cutter.cut(&mut hj_outer, &[3, 1], Mode::Small)?;
+            let outer_node = match &hj_outer.kind {
+                NodeKind::Project(p) => &p.input,
+                _ => &hj_outer,
+            };
+            let NodeKind::HashJoin(outer_hj) = &outer_node.kind else {
+                return Err(PgError::internal("expected outer HashJoin"));
+            };
+            let NodeKind::Project(proj) = &outer_hj.outer.kind else {
+                return Err(PgError::internal("expected Project over inner HashJoin"));
+            };
+            assert_eq!(proj.input.vars.len(), 3);
+            assert_eq!(outer_hj.outer.vars, vec![t2_q2, t2_q1]);
             Ok(())
         })
     }

@@ -494,6 +494,60 @@ pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<Log
             let (j, keep) = distribute_join(*j, quals)?;
             (LogicalNode::Join(Box::new(j)), keep)
         }
+        LogicalNode::Project(mut p) => {
+            // `build::compute_group_keys` places a `Project` over the scan/join below `Aggregate`;
+            // push safe non-volatile quals through it so they run as scan/join filters (matching
+            // PG 18.7, e.g. `subselect:1883` evaluating stable `tattle` in both Filter and Output).
+            let joinish = !p.has_srf
+                && matches!(
+                    p.input.node,
+                    LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_) | LogicalNode::Project(_)
+                );
+            let mut down: Vec<BoundExpr> = Vec::new();
+            let mut keep: Vec<BoundExpr> = Vec::new();
+            if joinish {
+                for q in quals {
+                    let can_push = !is_volatile(&q)
+                        && !q.contains_srf()
+                        && !q.any(&mut |x| {
+                            matches!(
+                                x.kind,
+                                ExprKind::SubLink(_)
+                                    | ExprKind::SubPlan(_)
+                                    | ExprKind::Aggref(_)
+                                    | ExprKind::WindowFunc(_)
+                                    | ExprKind::Grouping(_)
+                                    | ExprKind::InputRef(_)
+                            )
+                        })
+                        && {
+                            let ids = expr_relids(&q);
+                            !ids.is_empty() && subset(&ids, &p.input.rels)
+                        }
+                        && {
+                            let mut cols = Vec::new();
+                            q.collect_columns(0, &mut cols);
+                            cols.into_iter().all(|c| {
+                                c.levels_up != 0
+                                    || p.input.vars.iter().any(|v| {
+                                        matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == c.attnum)
+                                    })
+                            })
+                        };
+                    if can_push {
+                        down.push(q);
+                    } else {
+                        keep.push(q);
+                    }
+                }
+            } else {
+                keep = quals;
+            }
+            if !down.is_empty() {
+                p.input = distribute(p.input, down)?;
+            }
+            (LogicalNode::Project(p), keep)
+        }
         other => (other, quals),
     };
     let plan = LogicalPlan {
@@ -1196,6 +1250,81 @@ mod tests {
         assert!(j.quals.contains(&p12), "expected outer ON qual kept for OJ identity 3: {:?}", j.quals);
         let inner_j = join_of(&j.right);
         assert!(scan_quals(&inner_j.left).is_empty(), "t2 must not receive t2.f1 > 1 prematurely");
+        Ok(())
+    }
+
+    #[test]
+    fn distribute_pushes_safe_qual_through_project_for_subselect_1883() -> Result<()> {
+        // `build::compute_group_keys` wraps the scan in a `LogicalProject`; safe non-volatile quals
+        // must push through into the scan so stable calls run in both Filter and Output.
+        let s = scan(1);
+        let stable_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: FIRST_NORMAL_OID + 1,
+                name: "tattle".into(),
+                args: vec![int(3), col(1, 2)],
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Stable,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::BOOL,
+        );
+        let volatile_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: FIRST_NORMAL_OID + 2,
+                name: "tattle_v".into(),
+                args: vec![int(3), col(1, 2)],
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::BOOL,
+        );
+        let proj = LogicalPlan {
+            node: LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                input: s,
+                exprs: vec![stable_call.clone(), col(1, 1), col(1, 2)],
+                n_visible: 3,
+                has_srf: false,
+            })),
+            vars: vec![stable_call.clone(), col(1, 1), col(1, 2)],
+            out: vec![
+                OutCol { name: "v".into(), ty: TypeId::BOOL },
+                OutCol { name: "c1".into(), ty: TypeId::INT4 },
+                OutCol { name: "c2".into(), ty: TypeId::INT4 },
+            ],
+            rels: vec![1],
+            level: 0,
+        };
+        let out = run_push(proj, vec![stable_call.clone(), volatile_call.clone()])?;
+        let LogicalNode::Filter(f) = &out.node else {
+            return Err(pgarbor_common::PgError::internal("expected volatile qual kept above Project"));
+        };
+        assert_eq!(f.quals, vec![volatile_call]);
+        let LogicalNode::Project(p) = &f.input.node else {
+            return Err(pgarbor_common::PgError::internal("expected Project under Filter"));
+        };
+        assert_eq!(scan_quals(&p.input), vec![stable_call]);
         Ok(())
     }
 }
