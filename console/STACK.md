@@ -254,7 +254,15 @@ Configure your HTTPS proxy to propagate client disconnects upstream. To verify t
 
 ### Team allowance
 
-The [team SQL guide](../site/content/docs/team-sql.md) explains the meter and the rolling window. Reading the allowance requires the same project access as a run. The console checks when the dialog opens, after submissions, at the next scheduled opening and every 30 seconds while visible. A reading reserves no capacity. A concurrent submission may fill the last slot. The team-limit response includes HTTP 429 and a `Retry-After` delay in seconds. A busy runner also returns 429, but that admitted request consumes a slot.
+The [team SQL guide](../site/content/docs/team-sql.md) explains the meter and the rolling window. Reading the allowance requires the same project access as a run. The console checks when the dialog opens, after submissions, at the next scheduled opening and every 30 seconds while visible. A reading reserves no capacity. A concurrent submission may fill the last slot. The hourly limit response includes HTTP 429 and a `Retry-After` delay in seconds. A busy runner also returns 429, but that admitted request consumes a slot.
+
+### Monthly server run limits
+
+Apply [migration 016](migrations/016-team-run-limits.sql) with the web processes drained. Verify the database and replace every web instance before enabling server traffic. Old web processes ignore monthly limits. Reload open consoles. Run `mise run stack check` with a disposable stack to exercise the owner control and race two requests for the final slot.
+
+An organization owner on the team can [set a recurring team cap](../site/content/docs/team-sql.md#set-a-monthly-team-cap) of 0 to 22,320 admissions. Zero pauses new admissions until the setting changes. Null removes the optional limit. A rejected monthly request returns HTTP 429 without consuming capacity. An old revision returns 409. The UTC accounting month uses the start of the admission transaction, matching the event ledger even across a month boundary. A submission that waits for the team lock can therefore belong to the prior month.
+
+Keep `pga_run_limits` and `pga_events` with the control database backups. The most recent revision for each organization and team records the effective limit. Earlier revisions retain the actor and timestamp. Runtime roles cannot modify or delete this history. The project image archive alone cannot restore these controls. Verify limits and reconcile admissions before resuming a recovered control database.
 
 ### How a run works
 

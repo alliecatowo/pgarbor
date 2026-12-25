@@ -22,6 +22,7 @@ const files = [
   "013-query-ledger",
   "014-fixture-access",
   "015-query-disconnects",
+  "016-team-run-limits",
 ];
 async function control(mode) {
   if (
@@ -112,6 +113,13 @@ async function control(mode) {
       const {
         rows: [checks],
       } = await client.query(`SELECT
+ has_table_privilege('pgarbor_web','public.pga_run_limits','SELECT')
+ AND has_column_privilege('pgarbor_web','public.pga_run_limits','monthly','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_run_limits','at','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_run_limits','SELECT,INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_run_limits','UPDATE')
+      OR has_table_privilege(r.name,'public.pga_run_limits','DELETE,TRUNCATE')) AS run_limits,
  has_column_privilege('pgarbor_web','public.pga_events','fixture_revision','INSERT')
  AND NOT has_column_privilege('pgarbor_worker','public.pga_events','fixture_revision','INSERT')
  AND EXISTS (SELECT FROM pg_index WHERE indexrelid='public.pga_fixture_revision'::regclass AND indisunique AND indisvalid)

@@ -7,6 +7,7 @@ import { usageKey } from "./usage";
 import type { RunBudget } from "@/lib/server-sql";
 import { level } from "@/lib/limits";
 import { Server, Play, Square, LoaderCircle, RefreshCw } from "lucide-react";
+import { Input } from "./ui/input";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -19,6 +20,143 @@ import {
 import Editor from "./editor";
 import ResultView, { type Result } from "./result-view";
 import type { Project } from "./projects";
+
+function MonthlyLimit({
+  month,
+  url,
+  refresh,
+  setMessage,
+}: {
+  month: RunBudget["monthly"];
+  url: string;
+  refresh: () => Promise<unknown>;
+  setMessage: (text: string) => void;
+}) {
+  const [draft, setDraft] = useState(String(month.limit ?? ""));
+  const [saving, setSaving] = useState(false);
+  const { limit, used } = month;
+  const full = limit !== null && used >= limit;
+  const warn = limit !== null && level(used, limit) === "Near limit";
+  async function save(next: number | null) {
+    if (saving) return;
+    setSaving(true);
+    setMessage("");
+    try {
+      const response = await fetch(url, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ limit: next, revision: month.revision }),
+      });
+      if (response.status === 409)
+        setMessage("The team limit changed. Check the latest setting.");
+      else if (!response.ok)
+        setMessage(
+          "Could not update the limit. Check team access and refresh.",
+        );
+      await refresh();
+    } catch {
+      setMessage("Refresh to check whether the limit changed.");
+    } finally {
+      setSaving(false);
+    }
+  }
+  return (
+    <div className="mt-3 border-t pt-3 space-y-2">
+      <div
+        className="flex flex-wrap justify-between gap-2 font-medium"
+        aria-live="polite"
+      >
+        <span>Monthly team runs</span>
+        <span className="tabular-nums">
+          {limit === null
+            ? used + " used · No monthly cap"
+            : limit === 0
+              ? used + " used · Paused"
+              : used + " of " + limit + " used"}
+        </span>
+      </div>
+      {limit !== null && limit > 0 && (
+        <div className="h-1 overflow-hidden rounded bg-muted">
+          <div
+            className={
+              full
+                ? "h-full bg-destructive"
+                : warn
+                  ? "h-full bg-amber-600"
+                  : "h-full bg-emerald-600"
+            }
+            style={{ width: Math.min(100, (100 * used) / limit) + "%" }}
+          />
+        </div>
+      )}
+      <p className="text-muted-foreground">
+        {limit === 0
+          ? "An organization owner can resume server runs. "
+          : full
+            ? "Monthly cap reached. "
+            : warn
+              ? "Near monthly cap. "
+              : ""}
+        All projects · Usage resets {month.reset.slice(0, 10)} UTC. Downloads
+        stay available.
+      </p>
+      {month.editable && (
+        <details>
+          <summary className="cursor-pointer font-medium underline underline-offset-4">
+            Manage monthly cap
+          </summary>
+          <form
+            className="mt-2 space-y-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void save(Number(draft));
+            }}
+          >
+            <label className="grid gap-1">
+              Runs per month
+              <Input
+                type="number"
+                min={0}
+                max={22320}
+                step={1}
+                required
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                disabled={saving}
+              />
+            </label>
+            <p>
+              Applies immediately to everyone on this team and repeats each
+              month. Enter 0 to pause new runs. Existing usage still counts.
+            </p>
+            <div className="flex gap-2 flex-wrap">
+              <Button
+                size="sm"
+                disabled={saving || draft === "" || Number(draft) === limit}
+                type="submit"
+              >
+                {Number(draft) === 0 && draft !== ""
+                  ? "Pause runs"
+                  : "Save cap"}
+              </Button>
+              {limit !== null && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={saving}
+                  onClick={() => void save(null)}
+                >
+                  Remove cap
+                </Button>
+              )}
+            </div>
+          </form>
+        </details>
+      )}
+    </div>
+  );
+}
 
 export default function ServerSql({
   team,
@@ -54,7 +192,14 @@ export default function ServerSql({
     },
   );
   const budget = budgetError ? undefined : data;
-  const full = !!budget && budget.used >= budget.limit;
+  const hourlyFull = !!budget && budget.used >= budget.limit;
+  const full =
+    hourlyFull ||
+    !!(
+      budget &&
+      budget.monthly.limit !== null &&
+      budget.monthly.used >= budget.monthly.limit
+    );
   const warning = budget && level(budget.used, budget.limit) === "Near limit";
   const [sql, setSql] = useState(
     project.template === "orchard"
@@ -64,6 +209,7 @@ export default function ServerSql({
   const [pending, setPending] = useState(false);
   const [stopped, setStopped] = useState(false);
   const [error, setError] = useState("");
+  const [limitError, setLimitError] = useState("");
   const [result, setResult] = useState<Result | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const inflight = useRef<AbortController | null>(null);
@@ -115,6 +261,7 @@ export default function ServerSql({
       onOpenChange={(open) => {
         setOpen(open);
         if (!open) {
+          setLimitError("");
           inflight.current?.abort();
           setStopped(false);
           setResult(null);
@@ -168,7 +315,7 @@ export default function ServerSql({
               >
                 <div
                   className={
-                    full
+                    hourlyFull
                       ? "h-full bg-destructive"
                       : warning
                         ? "h-full bg-amber-600"
@@ -178,7 +325,7 @@ export default function ServerSql({
                 />
               </div>
               <p className="mt-2 text-muted-foreground">
-                {full ? "Limit reached. " : warning ? "Near limit. " : ""}
+                {hourlyFull ? "Limit reached. " : warning ? "Near limit. " : ""}
                 Rolling hour · Failed attempts count.
                 {budget.nextAt && (
                   <>
@@ -191,6 +338,14 @@ export default function ServerSql({
                   </>
                 )}
               </p>
+              <MonthlyLimit
+                key={budget.monthly.revision}
+                month={budget.monthly}
+                url={url}
+                refresh={() => mutate()}
+                setMessage={setLimitError}
+              />
+              {limitError && <p role="alert">{limitError}</p>}
             </>
           )}
         </div>

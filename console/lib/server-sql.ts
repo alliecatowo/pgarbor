@@ -15,29 +15,62 @@ export type RunBudget = {
   used: number;
   nextAt: string | null;
   waitSeconds: number | null;
+  monthly: {
+    limit: number | null;
+    used: number;
+    reset: string;
+    revision: number;
+    editable: boolean;
+  };
 };
 
-async function budget(db: PoolClient, team: string): Promise<RunBudget> {
-  // If the cap falls, the oldest of the last cap admissions releases the next slot.
+// The ledger defaults to transaction_timestamp(). Use the same clock here,
+// including when a waiting admission straddles midnight.
+async function budget(
+  db: PoolClient,
+  team: string,
+  org: string,
+  editable: boolean,
+): Promise<RunBudget> {
   const {
     rows: [row],
   } = await db.query(
     `
-    SELECT count(*)::int AS used,
-           min(at)+interval '1 hour' AS next,
-           ceil(extract(epoch FROM min(at)+interval '1 hour'-statement_timestamp()))::int AS wait
-    FROM (
+    WITH bounds AS (
+      SELECT date_trunc('month', now() AT TIME ZONE 'UTC') AS start
+    ), hourly AS (
       SELECT at FROM public.pga_events
-      WHERE team=$1 AND action='query-started' AND at>statement_timestamp()-interval '1 hour'
+      WHERE team=$1 AND organization_id=$3 AND action='query-started'
+        AND at>statement_timestamp()-interval '1 hour'
       ORDER BY at DESC LIMIT $2
-    ) recent`,
-    [team, cap],
+    )
+    SELECT (SELECT count(*)::int FROM hourly) AS used,
+           (SELECT min(at) FROM hourly)+interval '1 hour' AS next,
+           ceil(extract(epoch FROM (SELECT min(at) FROM hourly)+interval '1 hour'-statement_timestamp()))::int AS wait,
+           (SELECT count(*)::int FROM public.pga_events
+            WHERE team=$1 AND organization_id=$3 AND action='query-started'
+              AND at >= b.start AT TIME ZONE 'UTC'
+              AND at < (b.start + interval '1 month') AT TIME ZONE 'UTC') AS admissions,
+           (b.start + interval '1 month') AT TIME ZONE 'UTC' AS reset,
+           l.monthly, coalesce(l.revision,0) AS revision
+    FROM bounds b LEFT JOIN (
+      SELECT revision,monthly FROM public.pga_run_limits
+      WHERE organization=$3 AND team=$1 ORDER BY revision DESC LIMIT 1
+    ) l ON true`,
+    [team, cap, org],
   );
   return {
     limit: cap,
     used: row.used,
     nextAt: row.next?.toISOString() ?? null,
     waitSeconds: row.wait,
+    monthly: {
+      limit: row.monthly,
+      used: row.admissions,
+      reset: row.reset.toISOString(),
+      revision: row.revision,
+      editable,
+    },
   };
 }
 
@@ -146,9 +179,10 @@ export async function serverSql(
     !socket ||
     !id ||
     !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id) ||
-    !["GET", "POST"].includes(request.method)
+    !["GET", "POST", "PUT"].includes(request.method)
   )
     return missing();
+  let change: { revision: number; limit: number | null } | undefined;
   // Hold a database connection only during admission and final authorization.
   async function authorize(
     action: string | null,
@@ -170,11 +204,55 @@ export async function serverSql(
         (await organizationPaused(db, actor.organizationId))
       )
         return missing();
-      if (starting) {
+      const owner = grant?.role === "owner";
+      if (change && !owner) return missing();
+      if (starting || change) {
         await db.query("SELECT pg_advisory_xact_lock(52819, hashtext($1))", [
           team,
         ]);
-        const usage = await budget(db, team);
+      }
+      const project =
+        " FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'";
+      if (
+        !starting &&
+        !(await db.query("SELECT id" + project, [team, id])).rowCount
+      )
+        return missing();
+      if (starting || action === null) {
+        const usage = await budget(db, team, actor.organizationId, owner);
+        const month = usage.monthly;
+        if (change) {
+          if (month.revision !== change.revision)
+            return reply(
+              409,
+              "The team limit changed. Refresh and review it before saving.",
+            );
+          if (month.limit !== change.limit)
+            await db.query(
+              "INSERT INTO public.pga_run_limits(organization,team,actor,revision,monthly) VALUES($1,$2,$3,$4,$5)",
+              [
+                actor.organizationId,
+                team,
+                actor.userId,
+                month.revision + 1,
+                change.limit,
+              ],
+            );
+          await db.query("COMMIT");
+          committed = true;
+          return new Response(null, { status: 204, headers });
+        }
+        if (!starting) return Response.json(usage, { headers });
+        if (month.limit !== null && month.used >= month.limit)
+          return reply(
+            429,
+            month.limit === 0
+              ? "Server runs paused by an organization owner."
+              : "Monthly team limit reached. Ask an owner or wait until " +
+                  month.reset.slice(0, 10) +
+                  " UTC.",
+          );
+
         if (usage.used >= usage.limit) {
           return Response.json(
             {
@@ -188,15 +266,11 @@ export async function serverSql(
           );
         }
       }
-      const source = await db.query(
-        "SELECT " +
-          (starting ? "image" : "id") +
-          " FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'",
-        [team, id],
-      );
-      if (!source.rowCount) return missing();
-      if (action === null)
-        return Response.json(await budget(db, team), { headers });
+      // Fetch the image only after both admission checks.
+      const source = starting
+        ? (await db.query("SELECT image" + project, [team, id])).rows[0]
+        : null;
+      if (starting && !source) return missing();
       const event = await db.query(
         "INSERT INTO pga_events(team,project,actor,action,query_start,query_ms) VALUES($1,$2,$3,$4,$5,$6) RETURNING event_id",
         [team, id, actor.userId, action, timing?.start, timing?.ms],
@@ -205,7 +279,7 @@ export async function serverSql(
       committed = true;
       return starting
         ? {
-            image: source.rows[0].image as Buffer,
+            image: source.image as Buffer,
             start: event.rows[0].event_id as string,
           }
         : null;
@@ -221,26 +295,54 @@ export async function serverSql(
     const status = await authorize(null);
     return status instanceof Response ? status : missing();
   }
+  const editing = request.method === "PUT";
   if (
     request.headers.get("origin") !== origin ||
-    request.headers.get("content-type") !== "text/plain;charset=UTF-8"
+    request.headers.get("content-type") !==
+      (editing ? "application/json" : "text/plain;charset=UTF-8")
   )
-    return reply(403, "Use the console to submit SQL.");
+    return reply(403, "Use the console to submit this request.");
   const reader = request.body?.getReader();
-  if (!reader) return reply(400, "Enter SQL.");
+  if (!reader)
+    return reply(400, editing ? "Provide a monthly limit." : "Enter SQL.");
   let bytes = 0;
   const chunks = [];
   for (;;) {
     const { done, value } = await reader.read();
     if (done) break;
     bytes += value.length;
-    if (bytes > 16384) {
+    if (bytes > (editing ? 128 : 16384)) {
       await reader.cancel();
-      return reply(413, "Use up to 16 KiB of SQL.");
+      return reply(
+        413,
+        editing ? "Limit request too large." : "Use up to 16 KiB of SQL.",
+      );
     }
     chunks.push(value);
   }
   const sql = Buffer.concat(chunks);
+  if (editing) {
+    const invalid = () =>
+      reply(
+        400,
+        "Use a whole number from 0 to 22,320 or remove the monthly limit.",
+      );
+    try {
+      const { limit, revision } = JSON.parse(sql.toString());
+      if (
+        !Number.isSafeInteger(revision) ||
+        revision < 0 ||
+        (limit !== null &&
+          (!Number.isInteger(limit) || limit < 0 || limit > 22320))
+      )
+        return invalid();
+      change = { limit, revision };
+    } catch {
+      return invalid();
+    }
+    const updated = await authorize(null);
+    return updated instanceof Response ? updated : missing();
+  }
   if (!sql.toString().trim() || sql.includes(0))
     return reply(400, "Enter SQL.");
   if (request.signal.aborted) return missing();
