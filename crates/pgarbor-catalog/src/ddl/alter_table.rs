@@ -1002,7 +1002,7 @@ impl<'a> CatalogTxn<'a> {
         // Views / matviews reading the column.
         for r in snap.user_relations() {
             if let Some(v) = &r.view {
-                if v.query.depends_on.contains(&addr) {
+                if v.query.depends_on.contains(&addr) && !snap.dependency_removed(ObjectAddress::relation(r.oid), addr) {
                     let vname = env.qualified_class_name(r.oid)?;
                     return Err(errors::cannot_alter_type_used_by_view(&vname, column));
                 }

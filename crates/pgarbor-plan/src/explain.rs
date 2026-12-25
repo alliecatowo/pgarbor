@@ -897,7 +897,9 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
             let e = a.group_keys.get(*i).ok_or_else(|| PgError::internal("group key order names a missing key"))?;
             items.push(key_text(st, e)?);
         }
-        props.push(prop_list("Group Key", items));
+        if !items.is_empty() {
+            props.push(prop_list("Group Key", items));
+        }
     }
     Ok(())
 }

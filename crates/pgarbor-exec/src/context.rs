@@ -51,6 +51,8 @@ pub trait GucAccess {
         Ok(Vec::new())
     }
     /// The seed of a `SET seed` not yet applied to the session PRNG.
+    /// A temporary table is being accessed: `temp_buffers` cannot change from here on.
+    fn temp_buffers_used(&self) {}
     fn take_seed(&self) -> Option<f64> {
         None
     }

@@ -173,7 +173,61 @@ const TOO_MANY_COLUMNS: SqlState = SqlState(*b"54011");
 /// clauses, key constraints, the relation itself (`DefineRelation`), then defaults, partitioning, CHECKs
 /// and foreign keys.
 pub fn bind_create_table(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    if ct.query.is_none() && casts_to_own_row_type(ct) {
+        return bind_with_own_row_type(b, ct);
+    }
     with_access_method(b, ct, bind_create_table_plain)
+}
+
+/// Whether an expression of the statement may convert to the row type of the table itself.
+fn casts_to_own_row_type(ct: &CreateTable) -> bool {
+    let Some(name) = ct.name.0.last().and_then(|part| part.as_ident()) else {
+        return false;
+    };
+    let text = ct.to_string().to_lowercase();
+    let name = name.value.to_lowercase();
+    let is_it = |rest: &str| {
+        let word = rest.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.' || c == '"')).next();
+        word.and_then(|w| w.rsplit('.').next()).is_some_and(|w| w.trim_matches('"') == name)
+    };
+    ["::", " as "].iter().any(|mark| text.match_indices(mark).any(|(at, _)| is_it(&text[at + mark.len()..])))
+}
+
+/// Binds the columns first, then the whole statement where the table and its row type exist
+/// (PG `DefineRelation` makes the relation before it cooks the constraints and the partition key).
+fn bind_with_own_row_type(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
+    let mut bare = ct.clone();
+    bare.partition_by = None;
+    bare.constraints.clear();
+    bare.columns.iter_mut().for_each(|c| c.options.clear());
+    let layout = b.table_layout.clone();
+    let first = with_access_method(b, &bare, bind_create_table_plain);
+    let BoundStatement::CreateTable(spec) = first? else {
+        return with_access_method(b, ct, bind_create_table_plain);
+    };
+    b.table_layout = layout;
+    let columns: Vec<(String, TypeId, u32)> = spec
+        .columns
+        .iter()
+        .map(|c| {
+            let of_type = || b.env.type_info(c.type_id.oid).map_or(0, |t| t.collation);
+            (c.name.clone(), c.type_id, c.collation.unwrap_or_else(of_type))
+        })
+        .collect();
+    let env = b.env.with_pending_table(spec.namespace, &spec.name, &columns)?;
+    let ctx = crate::BindContext {
+        env: &env,
+        session: b.ctx.session.clone(),
+        io_config: b.ctx.io_config.clone(),
+        statement_timestamp: b.ctx.statement_timestamp,
+        declared_params: b.ctx.declared_params.clone(),
+        transform_null_equals: b.ctx.transform_null_equals,
+    };
+    let mut inner = Binder::new(&ctx, b.src);
+    inner.table_layout = b.table_layout.take();
+    let bound = with_access_method(&mut inner, ct, bind_create_table_plain);
+    b.notices.append(&mut inner.notices);
+    bound
 }
 
 fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStatement> {
@@ -232,7 +286,7 @@ fn bind_create_table_plain(b: &mut Binder, ct: &CreateTable) -> Result<BoundStat
             columns: f.columns.iter().map(|(c, o)| (b.ident(c), super::ddl_ext::option_changes(b, o))).collect(),
         });
     }
-    let exists = b.env.snapshot().class_in_namespace(namespace, &table).is_some();
+    let exists = b.env.snapshot().class_in_namespace(namespace, &table).is_some_and(|class| !matches!(class, pgarbor_catalog::snapshot::ClassRef::Relation(pgarbor_catalog::pending::PENDING_TABLE)));
     if exists && ct.if_not_exists {
         // transformCreateStmt stops here; the catalog reports the notice.
         return Ok(BoundStatement::CreateTable(Box::new(spec)));

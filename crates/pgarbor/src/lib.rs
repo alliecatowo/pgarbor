@@ -31,6 +31,7 @@ pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;
 pub mod database;
+pub use database::server_lock_file;
 mod rebuild_keys;
 pub mod engine_info;
 pub mod extended;

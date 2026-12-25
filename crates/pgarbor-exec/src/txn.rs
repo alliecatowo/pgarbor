@@ -118,6 +118,10 @@ pub trait ExecTxn: KvWrite {
     fn note_builtin_family_members(&mut self) {}
     /// Composite values with a version were written: builds that do not know them must refuse the file.
     fn note_composite_versions(&mut self) {}
+    /// What the database file says about itself. `None` for a view that is not backed by one.
+    fn control_data(&self) -> Result<Option<pgarbor_catalog::session::ControlData>> {
+        Ok(None)
+    }
     /// Isolation level of the transaction.
     fn isolation(&self) -> IsolationLevel;
     fn is_read_only(&self) -> bool;
@@ -820,6 +824,35 @@ macro_rules! read_methods {
     }
     fn commit_position(&self) -> Option<u64> {
         Some(self.txn().engine().container().commit_position())
+    }
+    fn control_data(&self) -> Result<Option<pgarbor_catalog::session::ControlData>> {
+        /// Microseconds from the Unix epoch to PostgreSQL's.
+        const PG_EPOCH_US: i64 = 946_684_800_000_000;
+        let txn = self.txn();
+        let engine = txn.engine();
+        let container = engine.container();
+        let header = container.superblock();
+        let written = container
+            .host_path()
+            .and_then(|p| std::fs::metadata(p).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_micros() as u64)
+            .unwrap_or_else(|| header.created_unix_ms.saturating_mul(1000));
+        let running = txn.xid_snapshot();
+        let mut id = [0u8; 8];
+        for (to, from) in id.iter_mut().zip(header.db_uuid.to_hyphenated().bytes().filter(u8::is_ascii_hexdigit).collect::<Vec<_>>().chunks(2)) {
+            *to = std::str::from_utf8(from).ok().and_then(|h| u8::from_str_radix(h, 16).ok()).unwrap_or(0);
+        }
+        Ok(Some(pgarbor_catalog::session::ControlData {
+            format_version: header.format_version,
+            system_identifier: i64::from_be_bytes(id),
+            page_size: header.page_size,
+            commit_position: container.commit_position(),
+            modified: i64::try_from(written).unwrap_or(i64::MAX).saturating_sub(PG_EPOCH_US),
+            next_oid: pgarbor_core::alloc::peek_next_oid(txn, &|kv| pgarbor_catalog::persist::oid_seed(kv))?,
+            next_xid: engine.peek_next_txn_id(),
+            oldest_xid: engine.oldest_xid(),
+            oldest_active_xid: running.xmin,
+        }))
     }
     fn isolation(&self) -> IsolationLevel {
         self.txn().isolation()

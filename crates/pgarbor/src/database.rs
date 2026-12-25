@@ -368,3 +368,10 @@ mod tests {
         s.simple_query("SELECT 1").unwrap();
     }
 }
+
+/// The lock file a server of the database at `db` writes, PostgreSQL's `postmaster.pid`.
+pub fn server_lock_file(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".postmaster.pid");
+    name.into()
+}
