@@ -206,6 +206,43 @@ export async function check({
     ]);
     await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
     await page.setViewportSize({ width: 320, height: 850 });
+    await research.getByRole("button", { name: "Trends", exact: true }).click();
+    const trends = page.getByRole("dialog", { name: "Team trends" });
+    await expect(
+      trends.getByRole("button", { name: /Build outcomes/ }),
+    ).toContainText("1 / 1");
+    await trends
+      .getByLabel("Trend project")
+      .selectOption({ label: "Browser check" });
+    await trends.getByLabel("Trend period").selectOption("30");
+    await expect(trends.getByRole("listitem")).toHaveCount(30);
+    expect(
+      await trends.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await trends
+      .getByRole("button", { name: /Worker p95/ })
+      .first()
+      .click();
+    await expect(trends.getByText(/1 measured attempt/)).toBeVisible();
+    const point = trends
+      .getByRole("listitem")
+      .getByRole("button", { name: / ms$/ })
+      .first();
+    const date = (await point.getAttribute("aria-label")).slice(0, 10);
+    await point.click();
+    const drill = page.getByRole("dialog", { name: "Team activity" });
+    await expect(
+      drill
+        .getByRole("combobox", { name: "Project", exact: true })
+        .locator("option:checked"),
+    ).toHaveText("Browser check");
+    await expect(drill.getByLabel("UTC date")).toHaveValue(date);
+    await expect(drill.getByLabel("Event type")).toHaveValue("builds");
+    await expect(drill.getByText("Worker finished building")).toBeVisible();
+    await drill.getByRole("button", { name: "Back to trends" }).click();
+    await expect(trends.getByLabel("Trend period")).toHaveValue("30");
+    await page.keyboard.press("Escape");
+    console.log("Mobile team trends and filtered event drill passed");
     await research.getByRole("button", { name: "Activity log" }).click();
     const log = page.getByRole("dialog", { name: "Team activity" });
     await expect(log.getByText("Snapshot ready")).toBeVisible();

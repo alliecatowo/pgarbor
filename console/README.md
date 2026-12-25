@@ -162,6 +162,19 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Read team trends
+
+In **Teams → Trends**, choose a project or keep the whole team selected. Compare 7, 14 or 30 UTC calendar days, including today so far. The buttons show totals for the selected window. Choose a metric to see its daily values. Select a date to open the matching activity log and **Back to trends** to keep your selection.
+
+| Metric | What it measures |
+| --- | --- |
+| Build outcomes | Ready and failed builds shown side by side. A manual retry produces a separate outcome. An automatic attempt that recovers before publication adds no failed build. |
+| Worker p95 | The smallest duration covering at least 95% of measured worker attempts, including failures. The window uses all samples across days. With fewer than 20 measurements, this is the slowest attempt. A day without timed attempts shows **No data**. Queue time and unrecorded crashes are excluded. |
+| Exports | Files prepared for download, CI or review. This counts events even when the recipient disconnects. |
+| Review events | Link creation, manual retirement, expiration cleanup and retirement after a change. A single link can produce several events. |
+
+Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. These are project operations, separate from database query latency or application uptime.
+
 ### Investigate project activity
 
 Open **Teams → Activity log** on an enabled team. Select a project and **Failures** to find failed builds or individual worker attempts. Switch to **Builds** to see the queue, retries and eventual publication. A successful worker attempt can still be followed by a failed publication when permissions change. Event times use UTC. Duration is the measured worker time, so a ready event and its successful attempt can show the same duration.

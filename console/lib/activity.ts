@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { trends } from "./trends.ts";
 import type { Pool } from "pg";
 import { access, projectEnabled } from "./projects.ts";
 
@@ -51,14 +52,20 @@ export async function activity(
     project = params.get("project"),
     before = params.get("before"),
     day = params.get("day"),
-    run = params.get("run");
+    run = params.get("run"),
+    days = params.get("days");
   for (const key of params.keys())
     if (
-      !["project", "category", "before", "day", "run"].includes(key) ||
+      !(
+        days !== null
+          ? ["project", "days"]
+          : ["project", "category", "before", "day", "run"]
+      ).includes(key) ||
       params.getAll(key).length !== 1
     )
       return unavailable(400);
   if (
+    (days !== null && !["7", "14", "30"].includes(days)) ||
     !Object.hasOwn(categories, category) ||
     (project !== null && !uuid.test(project)) ||
     (before !== null && !uuid.test(before)) ||
@@ -77,6 +84,11 @@ export async function activity(
       !(await projectEnabled(db, team, actor.organizationId, settings))
     )
       return unavailable(404);
+    if (days !== null)
+      return Response.json(
+        await trends(db, team, actor.organizationId, project, Number(days)),
+        { headers },
+      );
     const { rows } = await db.query<ActivityEvent>(
       `
       SELECT e.event_id AS id,e.project,p.name,e.action,e.at,

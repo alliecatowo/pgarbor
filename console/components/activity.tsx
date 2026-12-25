@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import TeamTrends from "./trends";
 import { useState } from "react";
 import useSWR, { SWRConfig } from "swr";
 import {
   Activity,
+  ChartNoAxesColumn,
   ArrowDownToLine,
   CheckCircle2,
   CircleAlert,
@@ -101,8 +103,14 @@ function Row({ event: e }: { event: ActivityEvent }) {
 }
 type Props = { team: string; org: string; user: string; projects: Project[] };
 const empty = { project: "", category: "all", day: "", run: "" };
-function Timeline({ team, org, user, projects }: Props) {
-  const [filters, setFilters] = useState(empty);
+function Timeline({
+  team,
+  org,
+  user,
+  projects,
+  initial = empty,
+}: Props & { initial?: typeof empty }) {
+  const [filters, setFilters] = useState(initial);
   const [pages, go] = useState<string[]>([]);
   const before = pages.at(-1);
   const params = new URLSearchParams();
@@ -254,28 +262,64 @@ function Timeline({ team, org, user, projects }: Props) {
     </>
   );
 }
+function Panel({ chart, ...props }: Props & { chart: boolean }) {
+  const [selected, select] = useState<typeof empty | null>(null);
+  const overview = chart && !selected;
+  return (
+    <>
+      <DialogHeader>
+        <DialogTitle>{overview ? "Team trends" : "Team activity"}</DialogTitle>
+        <DialogDescription>
+          {overview
+            ? "UTC days including today so far. Choose a metric and open any day to see its events."
+            : "Builds, reviews and prepared exports. The first page refreshes every 30 seconds."}
+        </DialogDescription>
+      </DialogHeader>
+      {chart && (
+        <div className="min-w-0" hidden={!overview}>
+          <TeamTrends
+            {...props}
+            inspect={(choice) => select({ ...empty, ...choice })}
+          />
+        </div>
+      )}
+      {selected && (
+        <Button variant="outline" size="sm" onClick={() => select(null)}>
+          Back to trends
+        </Button>
+      )}
+      {!overview && <Timeline {...props} initial={selected ?? empty} />}
+    </>
+  );
+}
 export default function ActivityLog(props: Props) {
   return (
-    <Dialog>
-      <DialogTrigger render={<Button variant="outline" size="sm" />}>
-        <Activity />
-        Activity log
-      </DialogTrigger>
-      <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
-        <DialogHeader>
-          <DialogTitle>Team activity</DialogTitle>
-          <DialogDescription>
-            Builds, reviews and prepared exports. The first page refreshes every
-            30 seconds.
-          </DialogDescription>
-        </DialogHeader>
-        <SWRConfig
-          key={JSON.stringify([props.user, props.org, props.team])}
-          value={{ provider: () => new Map() }}
-        >
-          <Timeline {...props} />
-        </SWRConfig>
-      </DialogContent>
-    </Dialog>
+    <div className="flex flex-wrap gap-2">
+      {[false, true].map((chart) => (
+        <Dialog key={String(chart)}>
+          <DialogTrigger render={<Button variant="outline" size="sm" />}>
+            {chart ? (
+              <>
+                <ChartNoAxesColumn />
+                Trends
+              </>
+            ) : (
+              <>
+                <Activity />
+                Activity log
+              </>
+            )}
+          </DialogTrigger>
+          <DialogContent className="max-h-[90dvh] overflow-y-auto sm:max-w-xl">
+            <SWRConfig
+              key={JSON.stringify([props.user, props.org, props.team])}
+              value={{ provider: () => new Map() }}
+            >
+              <Panel {...props} chart={chart} />
+            </SWRConfig>
+          </DialogContent>
+        </Dialog>
+      ))}
+    </div>
   );
 }
