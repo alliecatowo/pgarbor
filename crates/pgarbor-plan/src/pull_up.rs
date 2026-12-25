@@ -59,7 +59,10 @@ pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Re
 /// Like [`pull_up_subqueries`], leaving range entry `skip_rt` untouched (used by [`pull_up_merge`] so a
 /// trigger-updatable view target is never pulled up as if it were a source subquery).
 fn pull_up_subqueries_except(st: &mut PlannerState, sel: &BoundSelect, skip_rt: Option<u32>) -> Result<Option<BoundSelect>> {
-    pull_up_subqueries_filtered(st, sel, skip_rt.is_some(), |rt, _| skip_rt != Some(rt))
+    // `pull_up_merge` restores a bare one-row source if an INNER-joined FROM-less source vanishes
+    // completely, so leaving `keep_one_row = false` avoids a spurious `Nested Loop -> Result` when
+    // a FROM-less subquery is INNER-joined to another source relation.
+    pull_up_subqueries_filtered(st, sel, false, |rt, _| skip_rt != Some(rt))
 }
 
 /// Pull up simple table-less subqueries (e.g. `(SELECT 1 AS x)`) in a query with locking clauses,
@@ -241,7 +244,8 @@ fn can_replace(sel: &BoundSelect, entry: &RangeEntry, part: &Part, place: &Place
     }
     // `GROUPING` in a sub-query names a grouping expression from levels further in, which is found by the column it is
     // written as; anything else that took its place would not be recognized there.
-    let named = sel.group_by.sets.is_some() || part.outputs.iter().all(is_own_column);
+    let named = sel.group_by.sets.is_some()
+        || part.outputs.iter().all(|e| is_own_column(e) || matches!(e.kind, ExprKind::SubLink(_)));
     // System columns stay with the entry.
     let mut refused = false;
     walk_select(&mut sel.clone(), 0, &mut |e, depth| {
@@ -832,6 +836,167 @@ mod tests {
             };
             // On source LEFT JOIN target, a WHERE on source cannot be pushed into ON, so pull_up_merge bails out.
             assert!(pull_up_merge(st, &m)?.is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pull_up_allows_sublink_outputs_with_outer_grouping_and_plain_group_by() -> Result<()> {
+        with_state(|st| {
+            let sublink_query = BoundQuery {
+                ctes: Vec::new(),
+                body: QueryBody::Select(Box::new(BoundSelect {
+                    target_list: vec![TargetEntry {
+                        expr: BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                        name: "?column?".into(),
+                        junk: false,
+                        origin: None,
+                    }],
+                    ..BoundSelect::empty()
+                })),
+                output: vec![pgarbor_sql::ir::OutputColumn {
+                    name: "?column?".into(),
+                    ty: TypeId::INT4,
+                    origin: None,
+                }],
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                limit_with_ties: false,
+                limit_all: false,
+                locking: Vec::new(),
+            };
+            let sublink_expr = BoundExpr::new(
+                ExprKind::SubLink(Box::new(pgarbor_sql::ir::SubLink {
+                    kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+                    test: None,
+                    ops: Vec::new(),
+                    eq_ops: Vec::new(),
+                    subquery: std::sync::Arc::new(sublink_query),
+                })),
+                TypeId::INT4,
+            );
+            let grouping_sub = BoundQuery {
+                ctes: Vec::new(),
+                body: QueryBody::Select(Box::new(BoundSelect {
+                    target_list: vec![TargetEntry {
+                        expr: BoundExpr::new(
+                            ExprKind::Grouping(Box::new(pgarbor_sql::ir::GroupingExpr {
+                                args: vec![0],
+                                mask_slot: None,
+                                levels_up: 1,
+                            })),
+                            TypeId::INT4,
+                        ),
+                        name: "grouping".into(),
+                        junk: false,
+                        origin: None,
+                    }],
+                    ..BoundSelect::empty()
+                })),
+                output: vec![pgarbor_sql::ir::OutputColumn {
+                    name: "grouping".into(),
+                    ty: TypeId::INT4,
+                    origin: None,
+                }],
+                order_by: Vec::new(),
+                limit: None,
+                offset: None,
+                limit_with_ties: false,
+                limit_all: false,
+                locking: Vec::new(),
+            };
+            let grouping_expr = BoundExpr::new(
+                ExprKind::SubLink(Box::new(pgarbor_sql::ir::SubLink {
+                    kind: pgarbor_sql::ir::SubLinkKind::Scalar,
+                    test: None,
+                    ops: Vec::new(),
+                    eq_ops: Vec::new(),
+                    subquery: std::sync::Arc::new(grouping_sub),
+                })),
+                TypeId::INT4,
+            );
+            let mut sel = BoundSelect::empty();
+            sel.range_table = vec![RangeEntry {
+                alias: "v".into(),
+                written_alias: false,
+                visible: true,
+                kind: RangeKind::Values {
+                    values: BoundValues { rows: vec![vec![sublink_expr.clone()]], types: vec![TypeId::INT4] },
+                },
+                columns: vec![col_meta("v1", TypeId::INT4)],
+                lateral: false,
+                access: AccessNeeded::default(),
+            }];
+            sel.from = vec![FromItem::Range(1)];
+            sel.target_list = vec![
+                TargetEntry { expr: grouping_expr, name: "grouping".into(), junk: false, origin: None },
+                TargetEntry { expr: BoundExpr::column(0, 1, 1, TypeId::INT4), name: "v1".into(), junk: true, origin: None },
+            ];
+            sel.group_by.exprs = vec![1];
+            let pulled = pull_up_subqueries(st, &sel)?.ok_or_else(|| PgError::internal("expected VALUES sublink pull-up"))?;
+            assert!(pulled.from.is_empty());
+            assert_eq!(pulled.target_list[1].expr, sublink_expr);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn pull_up_merge_drops_inner_joined_fromless_subquery_without_one_row() -> Result<()> {
+        with_state(|st| {
+            let mut m = merge_with_values(MergeMatchKind::Matched, MergeActionKind::Delete);
+            m.range_table.push(RangeEntry {
+                alias: "pt1".into(),
+                written_alias: false,
+                visible: true,
+                kind: RangeKind::Relation {
+                    oid: 16385,
+                    schema: "public".into(),
+                    name: "pt1".into(),
+                    rel_kind: RelKind::Table,
+                    only: false,
+                    pseudo: None,
+                    sample: None,
+                },
+                columns: vec![col_meta("a", TypeId::INT4)],
+                lateral: false,
+                access: AccessNeeded::default(),
+            });
+            m.range_table[1].kind = RangeKind::Subquery {
+                query: Box::new(BoundQuery {
+                    ctes: Vec::new(),
+                    body: QueryBody::Select(Box::new(BoundSelect {
+                        target_list: vec![TargetEntry {
+                            expr: BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                            name: "pid".into(),
+                            junk: false,
+                            origin: None,
+                        }],
+                        ..BoundSelect::empty()
+                    })),
+                    output: Vec::new(),
+                    order_by: Vec::new(),
+                    limit: None,
+                    offset: None,
+                    limit_with_ties: false,
+                    limit_all: false,
+                    locking: Vec::new(),
+                }),
+            };
+            m.range_table[1].columns = vec![col_meta("pid", TypeId::INT4)];
+            m.source = FromItem::Join(Box::new(JoinItem {
+                kind: JoinKind::Inner,
+                left: FromItem::Range(2),
+                right: FromItem::Range(3),
+                quals: Some(BoundExpr::column(0, 2, 1, TypeId::INT4)),
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            }));
+            m.returning.clear();
+            let out = pull_up_merge(st, &m)?.ok_or_else(|| PgError::internal("expected pulled merge"))?;
+            assert_eq!(out.source, FromItem::Range(3));
+            assert!(out.range_table.iter().all(|r| r.alias != "*RESULT*"));
             Ok(())
         })
     }

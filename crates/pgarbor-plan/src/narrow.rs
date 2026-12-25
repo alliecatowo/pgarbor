@@ -293,10 +293,30 @@ impl Cutter<'_, '_> {
                 n.exprs = pick(&n.exprs, &kept);
                 (retarget(node, &kept, widths), mode)
             }
+            NodeKind::ValuesScan(n) => {
+                // PG `create_valuesscan_plan`: drop unused non-volatile, non-SRF columns while
+                // keeping any column referenced by the filter or carrying side effects / SRFs.
+                let mut kept = Slots::of(need);
+                kept.add_all(marks.own.0);
+                for row in &n.rows {
+                    for (i, cell) in row.iter().enumerate() {
+                        if cell.contains_srf() || is_volatile(cell) {
+                            kept.add(i);
+                        }
+                    }
+                }
+                let mut kept = kept.0;
+                kept.sort_unstable();
+                kept.retain(|&i| i < node.vars.len());
+                for row in &mut n.rows {
+                    *row = pick(row, &kept);
+                }
+                let widths = kept.iter().map(|&i| node.out.get(i).map_or(8.0, |c| self.typical(c.ty))).collect();
+                (retarget(node, &kept, widths), mode)
+            }
             NodeKind::Result(_)
             | NodeKind::VirtualScan(_)
             | NodeKind::ForeignScan(_)
-            | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
@@ -514,7 +534,13 @@ impl Cutter<'_, '_> {
         let mut both: Vec<(usize, usize)> = need.iter().copied().zip(slots).collect();
         match &node.kind {
             NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => both.sort_by_key(|b| b.1),
-            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
+            NodeKind::SeqScan(_)
+            | NodeKind::IndexScan(_)
+            | NodeKind::BitmapHeapScan(_)
+            | NodeKind::WorkTableScan(_)
+            | NodeKind::CteScan(_)
+            | NodeKind::ValuesScan(_)
+            | NodeKind::FunctionScan(_) => {
                 let place = |slot: usize| {
                     let ExprKind::Column(c) = &node.vars.get(slot)?.kind else { return None };
                     self.st.named_columns.get(&(node.level, c.rt_index))?.iter().position(|a| *a == c.attnum)
@@ -734,4 +760,146 @@ fn renumber(kind: &mut NodeKind, cut: &Cut) -> Result<()> {
         })?;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::plan::{CteScan, OutCol, ProjectSetNode, ValuesScan, WorkTableScan};
+    use pgarbor_catalog::testing;
+    use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::Datum;
+
+    fn with_state<T>(f: impl FnOnce(&mut PlannerState<'_>) -> Result<T>) -> Result<T> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        f(&mut st)
+    }
+
+    fn volatile_expr() -> BoundExpr {
+        BoundExpr::new(
+            ExprKind::FuncCall(Box::new(pgarbor_sql::ir::FuncCallExpr {
+                func: 1598,
+                name: "random".into(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                identity_next: false,
+                input_collation: 0,
+                packed_arg: false,
+                written_args: None,
+            })),
+            TypeId::FLOAT8,
+        )
+    }
+
+    #[test]
+    fn values_scan_drops_unused_non_volatile_columns() -> Result<()> {
+        with_state(|st| {
+            let v1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+            let v2 = BoundExpr::column(0, 1, 2, TypeId::INT4);
+            let rows = vec![
+                vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4), BoundExpr::constant(Datum::Int4(10), TypeId::INT4)],
+                vec![BoundExpr::constant(Datum::Int4(2), TypeId::INT4), BoundExpr::constant(Datum::Int4(20), TypeId::INT4)],
+            ];
+            let mut input = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(rows, None)),
+                vec![OutCol { name: "column1".into(), ty: TypeId::INT4 }, OutCol { name: "column2".into(), ty: TypeId::INT4 }],
+            );
+            input.vars = vec![v1.clone(), v2];
+            let mut root = PlanNode::new(
+                NodeKind::ProjectSet(Box::new(ProjectSetNode { input, exprs: vec![v1.clone()] })),
+                vec![OutCol { name: "g".into(), ty: TypeId::INT4 }],
+            );
+            root.vars = vec![v1];
+            cut_plan(st, &mut root)?;
+            let NodeKind::ProjectSet(ps) = &root.kind else {
+                return Err(PgError::internal("expected ProjectSet"));
+            };
+            let NodeKind::ValuesScan(vs) = &ps.input.kind else {
+                return Err(PgError::internal("expected ValuesScan"));
+            };
+            assert_eq!(ps.input.out.len(), 1);
+            assert_eq!(ps.input.out[0].name, "column1");
+            assert_eq!(vs.rows.len(), 2);
+            assert!(vs.rows.iter().all(|r| r.len() == 1));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn values_scan_keeps_filter_and_volatile_columns() -> Result<()> {
+        with_state(|st| {
+            let v1 = BoundExpr::column(0, 1, 1, TypeId::INT4);
+            let v2 = BoundExpr::column(0, 1, 2, TypeId::INT4);
+            let v3 = BoundExpr::column(0, 1, 3, TypeId::FLOAT8);
+            let rows = vec![vec![
+                BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                BoundExpr::constant(Datum::Int4(2), TypeId::INT4),
+                volatile_expr(),
+            ]];
+            let mut node = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(rows, Some(v1.clone()))),
+                vec![
+                    OutCol { name: "column1".into(), ty: TypeId::INT4 },
+                    OutCol { name: "column2".into(), ty: TypeId::INT4 },
+                    OutCol { name: "column3".into(), ty: TypeId::FLOAT8 },
+                ],
+            );
+            node.vars = vec![v1, v2.clone(), v3];
+            let mut cutter = Cutter { st, columns: HashMap::new() };
+            let _ = cutter.cut(&mut node, &[1], Mode::Projects)?;
+            let NodeKind::ValuesScan(vs) = &node.kind else {
+                return Err(PgError::internal("expected ValuesScan"));
+            };
+            assert_eq!(node.out.len(), 3);
+            assert_eq!(vs.rows[0].len(), 3);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn in_shown_order_orders_worktable_and_cte_scans_by_named_columns() -> Result<()> {
+        with_state(|st| {
+            // Query mentions column 4 (seq) before column 2 (t).
+            st.named_columns.insert((0, 1), vec![4, 2]);
+            let cutter = Cutter { st, columns: HashMap::new() };
+            let col_t = BoundExpr::column(0, 1, 2, TypeId::INT4);
+            let col_seq = BoundExpr::column(0, 1, 4, TypeId::INT4);
+
+            let mut wt = PlanNode::new(
+                NodeKind::WorkTableScan(WorkTableScan { cte_id: 0, alias: "sg".into(), filter: None }),
+                vec![OutCol { name: "t".into(), ty: TypeId::INT4 }, OutCol { name: "seq".into(), ty: TypeId::INT4 }],
+            );
+            wt.vars = vec![col_t.clone(), col_seq.clone()];
+            let (need, slots) = cutter.in_shown_order(&wt, &[0, 1], vec![0, 1]);
+            assert_eq!((need, slots), (vec![1, 0], vec![1, 0]));
+
+            let mut cte = PlanNode::new(
+                NodeKind::CteScan(CteScan { cte_id: 0, alias: "sg".into(), filter: None }),
+                vec![OutCol { name: "t".into(), ty: TypeId::INT4 }, OutCol { name: "seq".into(), ty: TypeId::INT4 }],
+            );
+            cte.vars = vec![col_t, col_seq];
+            let (need, slots) = cutter.in_shown_order(&cte, &[0, 1], vec![0, 1]);
+            assert_eq!((need, slots), (vec![1, 0], vec![1, 0]));
+            Ok(())
+        })
+    }
 }

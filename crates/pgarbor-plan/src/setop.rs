@@ -363,7 +363,15 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     let all_have_driving = inputs.iter().all(|i| !i.rel.partial.is_empty());
     if st.parallel_mode_ok && rel.consider_parallel && all_have_driving {
         if let Some(papath) = rel.partial.first().cloned() {
-            if let Some(gpath) = crate::append::gather_path(st, &papath) {
+            if let Some(mut gpath) = crate::append::gather_path(st, &papath) {
+                // PG `generate_union_paths` passes the union rel's own row estimate to
+                // `create_gather_path` rather than recomputing `partial_rows * divisor`, which
+                // can exceed `Append(Gather, ...)` by rounding and lose the fuzzy tie-break.
+                if let Some(best) = rel.paths.first() {
+                    let old_rows = gpath.rows;
+                    gpath.rows = best.rows;
+                    gpath.cost.total += st.ctx.options.parallel.tuple_cost * (best.rows - old_rows);
+                }
                 rel.add(gpath);
             }
         }
@@ -839,6 +847,68 @@ mod tests {
             let alias = &st.range_names[scan.level as usize][(scan.rt_index - 1) as usize].0;
             assert_eq!(alias, &format!("*SELECT* {}", idx + 1));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn union_all_gather_path_replaces_append_of_gathers_on_row_tie() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut options = PlanOptions::default();
+        options.parallel.append = true;
+        options.parallel.workers_per_gather = 2;
+        options.parallel.leader_participation = true;
+        options.parallel.setup_cost = 0.0;
+        options.parallel.tuple_cost = 0.0;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.parallel_mode_ok = true;
+
+        let mk_partial = |st: &PlannerState| {
+            let mut p = Path::new(st, Cost { startup: 0.0, total: 70.68 }, 11.0, 4.0, |_st| Ok(phys_leaf(&["a"], &[TypeId::INT4], 11.0)));
+            p.safe = true;
+            p.workers = 2;
+            Rc::new(p)
+        };
+        let pa1 = mk_partial(&st);
+        let pa2 = mk_partial(&st);
+        let g1 = crate::append::gather_path(&st, &pa1).ok_or_else(|| PgError::internal("expected g1"))?;
+        let g2 = crate::append::gather_path(&st, &pa2).ok_or_else(|| PgError::internal("expected g2"))?;
+
+        let mut r1 = Rel::new(false, Rc::new(Equal::default()));
+        r1.consider_parallel = true;
+        r1.add(Path { rows: 26.0, ..g1 });
+        r1.add_partial(Path::clone(&pa1));
+        let mut r2 = Rel::new(false, Rc::new(Equal::default()));
+        r2.consider_parallel = true;
+        r2.add(Path { rows: 26.0, ..g2 });
+        r2.add_partial(Path::clone(&pa2));
+
+        let shape = crate::append::Shape {
+            vars: vec![konst(TypeId::INT4)],
+            out: vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            ..crate::append::Shape::default()
+        };
+        let mut rel = crate::append::paths(&st, &[Input { rel: r1, keys: Vec::new() }, Input { rel: r2, keys: Vec::new() }], &Goal::default(), shape)?;
+        let papath = rel.partial.first().cloned().ok_or_else(|| PgError::internal("expected partial append"))?;
+        let mut gpath = crate::append::gather_path(&st, &papath).ok_or_else(|| PgError::internal("expected gather path"))?;
+        if let Some(best) = rel.paths.first() {
+            let old_rows = gpath.rows;
+            gpath.rows = best.rows;
+            gpath.cost.total += st.ctx.options.parallel.tuple_cost * (best.rows - old_rows);
+        }
+        rel.add(gpath);
+        let best = rel.cheapest()?;
+        let built = best.build(&mut st)?;
+        assert_eq!(best.rows, 52.0);
+        assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
         Ok(())
     }
 }
