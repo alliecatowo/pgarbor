@@ -1,0 +1,121 @@
+import { chromium, expect } from "@playwright/test";
+import { createServer } from "node:https";
+import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { once } from "node:events";
+import { join } from "node:path";
+import { testUtils } from "better-auth/plugins";
+import { betterAuth } from "better-auth";
+import next from "next";
+
+export async function check({
+  opts,
+  dir,
+  connectionString,
+  userId,
+  organizationId,
+  team,
+  worker,
+}) {
+  const file = (name) => join(dir, name);
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-newkey",
+      "rsa:2048",
+      "-nodes",
+      "-x509",
+      "-days",
+      "1",
+      "-subj",
+      "/CN=localhost",
+      "-keyout",
+      file("key.pem"),
+      "-out",
+      file("cert.pem"),
+    ],
+    { stdio: "ignore" },
+  );
+  const server = createServer({
+    key: await readFile(file("key.pem")),
+    cert: await readFile(file("cert.pem")),
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  const origin = "https://127.0.0.1:" + port;
+  const env = {
+    DATABASE_URL: connectionString + "?application_name=pgarbor-browser-check",
+    BETTER_AUTH_SECRET: opts.secret,
+    BETTER_AUTH_URL: origin,
+    GITHUB_CLIENT_ID: "fixture",
+    GITHUB_CLIENT_SECRET: "fixture",
+    PGARBOR_PROJECT_TEAMS: team.id,
+  };
+  Object.assign(process.env, env);
+  let browser, app;
+  try {
+    const auth = betterAuth({
+      ...opts,
+      baseURL: origin,
+      plugins: [...opts.plugins, testUtils()],
+    });
+    const { test } = await auth.$context;
+    app = next({ dev: false, hostname: "127.0.0.1", port });
+    execFileSync("pnpm", ["build"], { stdio: "inherit" });
+    const handle = app.getRequestHandler();
+    await app.prepare();
+    server.on("request", (req, res) => handle(req, res));
+    browser = await chromium.launch({ channel: "chrome" });
+    const context = await browser.newContext({ ignoreHTTPSErrors: true });
+    await context.addCookies(
+      await test.getCookies({
+        userId,
+        session: { activeOrganizationId: organizationId },
+        domain: "127.0.0.1",
+      }),
+    );
+    const page = await context.newPage();
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.setDefaultTimeout(9000);
+    await page.goto(origin);
+    await page.getByRole("button", { name: "Teams" }).click();
+    await page.getByRole("button", { name: "New project" }).click();
+    await page.getByLabel("Project name").fill("Browser check");
+    await page.getByRole("button", { name: "Queue project" }).click();
+    await expect(
+      page.getByText("Browser check", { exact: true }).first(),
+    ).toBeVisible();
+    worker("once");
+    await expect(page.getByText("ready", { exact: true }).first()).toBeVisible({
+      timeout: 15000,
+    });
+    const downloaded = page.waitForEvent("download");
+    await page.getByText("Download", { exact: true }).first().click();
+    const path = await (await downloaded).path();
+    execFileSync(process.env.PGARBOR_BIN, ["--json", "verify", path]);
+    expect(errors).toEqual([]);
+    console.log(
+      "Real Next app, test identity, queued project and download passed",
+    );
+  } finally {
+    await browser?.close();
+    server.closeAllConnections();
+    server.close();
+    await app?.close();
+    // Next's production bundle owns an independent pool. Let it drain before stopping Postgres.
+    await expect
+      .poll(
+        async () =>
+          (
+            await opts.database.query(
+              "SELECT 1 FROM pg_stat_activity WHERE application_name='pgarbor-browser-check'",
+            )
+          ).rowCount,
+        { timeout: 15000 },
+      )
+      .toBe(0);
+  }
+}

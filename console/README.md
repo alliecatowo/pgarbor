@@ -10,7 +10,7 @@ From the repository root, run `mise install`, then `mise run platform`. Open [lo
 
 ## Identity setup for a private deployment
 
-Better Auth handles GitHub sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. Until an audited server-side mapping from authenticated team memberships to scoped database operations is in place, the SQL surface is a disposable sandbox even when signed in.
+Better Auth handles GitHub sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
 
 Configure a dedicated managed PostgreSQL database with verified TLS for the directory. Set the following variables on the server before building and running. Keep production, preview and local credentials separate.
 
@@ -22,6 +22,27 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
 From `console/`, with the above environment supplied by your secret manager, run `mise exec -- node scripts/schema.mjs` to print the [Better Auth schema plan](https://better-auth.com/docs/concepts/database). Review it and use your database migration process before enabling sign-in. The app does not apply migrations. The isolated directory test uses temporary in-memory SQLite and test-only email credentials. The deployed app has no password sign-in or shared test user.
+
+## Team project pilot
+
+Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. No customer SQL or file uploads are accepted. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
+
+Run `mise run platform projects` with Docker running to exercise the flow without cloud credentials. The test starts a disposable PostgreSQL 18 container on loopback, installs the real identity and queue schemas, restarts the worker, verifies a downloaded file with PGArbor, and checks sibling team access, permissions, revocation and quota races. GitHub Actions runs it with platform checks.
+
+With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
+
+### Set up a private worker
+
+1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) with your migration tool. Graphile requires a direct connection with session support.
+2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
+3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
+4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
+
+### Operational limits
+
+The pilot permits five projects per team, including queued and failed jobs. File size is capped at 4,000,000 bytes for a single download. The small snapshots live in PostgreSQL. This design needs external storage, retention, billing metering and encrypted recovery before larger datasets. The team foreign key blocks removal of a team with retained projects. Do not delete data to release a slot without an export and an approved retention decision.
+
+Check the worker log for failed tasks. Graphile retries execution failures up to three attempts. A revoked grant causes queued work to fail without publishing data. Successful retries cannot replace a ready file. A crashed host can leave local scratch files for operator cleanup. No automated removal or support SLA is offered. Events record file preparation, not receipt by the client.
 
 ## Publish
 

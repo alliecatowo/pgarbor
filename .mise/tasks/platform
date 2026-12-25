@@ -7,13 +7,32 @@ if [[ "${1:-}" == operator ]]; then
   cd cloud
   exec uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator]" >&2; exit 2;; esac
+if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
+  cargo build --locked -p pgarbor-cli
+  export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+  cd console
+  pnpm install --frozen-lockfile
+  if [[ "$1" == projects ]]; then
+    if [[ "${2:-}" == browser ]]; then
+      (cd .. && mise run wasm)
+      node scripts/runtime.mjs
+      exec pnpm run projects browser
+    fi
+    exec pnpm run projects
+  fi
+  exec node worker/start.mjs start
+fi
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator|worker|projects]" >&2; exit 2;; esac
 mise run wasm
 cd console
 pnpm install --frozen-lockfile
 node scripts/runtime.mjs
 case "${1:-dev}" in
   dev) exec pnpm dev --hostname 127.0.0.1 ;;
-  check) pnpm lint; node scripts/directory.mjs; pnpm build ;;
+  check)
+    pnpm lint
+    node scripts/directory.mjs
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then pnpm run projects; fi
+    pnpm build ;;
   build) exec pnpm build ;;
 esac

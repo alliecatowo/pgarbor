@@ -12,17 +12,25 @@ export function authReady() {
     e.GITHUB_CLIENT_SECRET,
   );
 }
+let pool: Pool | undefined;
+export function controlPool() {
+  if (!authReady()) throw Error("Configure managed identity first");
+  if (pool) return pool;
+  pool = new Pool({
+    connectionString: process.env.DATABASE_URL,
+    max: 3,
+    connectionTimeoutMillis: 5000,
+  });
+  pool.on("error", () => console.error("Control database connection lost"));
+  return pool;
+}
 function createAuth() {
   if (!authReady()) throw Error("Configure managed identity first");
   const e = process.env;
   return betterAuth({
     baseURL: e.BETTER_AUTH_URL,
     secret: e.BETTER_AUTH_SECRET,
-    database: new Pool({
-      connectionString: e.DATABASE_URL,
-      max: 3,
-      connectionTimeoutMillis: 5000,
-    }),
+    database: controlPool(),
     socialProviders: {
       github: {
         clientId: e.GITHUB_CLIENT_ID!,
