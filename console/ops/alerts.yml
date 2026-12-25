@@ -17,3 +17,8 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: Check collector connectivity and the health view before relying on fleet totals.
+      - alert: ServerSqlOutcomeMissing
+        expr: pgarbor_sql_unpaired > 0 and (time() - pgarbor_observed_seconds < 45)
+        labels: {severity: warning}
+        annotations:
+          summary: A server SQL admission in the last 15 minutes has no outcome after two minutes. Check the runner and final authorization.

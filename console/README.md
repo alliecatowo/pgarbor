@@ -201,7 +201,7 @@ In **Teams**, find a failed project. Confirm the worker is healthy and you still
 
 Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
 
-**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 012. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 013. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
 
 ### Open a team snapshot in SQL
 
@@ -408,22 +408,34 @@ Compare counts, tenant IDs and a known query against independent records. Record
 
 **Teams** shows ready, queued and failed projects and the combined size of retained images for each team you can access. The project API calculates elapsed seconds using the database clock. A request still queued after two minutes displays a warning. The panel refreshes every three seconds while work is queued in the foreground. Team members never need access to Grafana.
 
-Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, verifies queue and provisioning alerts, drains the queue, interrupts the collector and waits for fresh data after restart. The worker image workflow runs this check with synthetic data.
+Run `mise run platform projects monitor` with Docker Compose to test the full operator path. This creates disposable services and a restricted database login. It checks every Grafana panel against Prometheus, drains the queue, pairs a late SQL outcome and interrupts the collector. An isolated test receiver rejects the first delivery of each alert with HTTP 503. The drill checks retries, firing and resolution notifications and the payload label set without contacting your webhook. The worker image workflow runs this check with synthetic data.
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 011. Reapply this optional view on upgrade to measure queue age from the latest retry. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 013. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining ten gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
 | ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
 | ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
+| ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
 
-This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.
+The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
+
+### Route operator alerts
+
+By default Prometheus sends [rules](ops/alerts.yml) to a local Alertmanager with no outbound receiver. Only use a trusted operator endpoint that accepts [Alertmanager webhook payloads](https://prometheus.io/docs/alerting/latest/configuration/#webhook_config). Fleet signals span organizations. Keep them out of tenant destinations.
+
+1. Store a single HTTPS webhook URL in a dedicated file outside the checkout. Have the secret manager grant read access to the mise operator and the Alertmanager container user (UID 65534) and restrict access to the parent directory. Pass the absolute **file path** as `PGARBOR_ALERT_WEBHOOK_FILE`. Keep URLs out of shell history. Compose mounts the file only into Alertmanager.
+2. With the dashboard settings above, run `mise run platform monitor`. The [notification override](ops/notify.yml) adds a delivery network to Alertmanager. Restrict egress to the intended destination on the host. The [route](ops/webhook.yml) groups by alert name, waits five seconds before initial delivery and repeats active alerts every four hours. Redirects are disabled.
+3. Test in a staging stack with the intended on-call operator. Stop the collector for two minutes, check for a firing ProjectMetricsStale notification, restart it and confirm the resolved notice. Record acknowledgment and escalation separately. Check Alertmanager logs for receiver errors. Treat logs as sensitive.
+4. Stop the stack before rotating or revoking a URL. Remove the stopped Alertmanager container with `docker compose -p pgarbor-monitor -f console/ops/compose.yml rm -f alertmanager` from the repository root before restarting so the mount follows the new file. Unset `PGARBOR_ALERT_WEBHOOK_FILE` and restart for local-only operation. Verify delivery again after changes.
+
+The named volume retains Alertmanager state across container replacements. This single-host setup still needs independent monitoring for host loss, notification failures and storage exhaustion. Test retention, receiver availability and escalation before relying on it for production.
 
 ### Multi-repository review links
 

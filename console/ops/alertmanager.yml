@@ -1,0 +1,5 @@
+# Local evaluation only. No notification destinations by default.
+route:
+  receiver: local
+receivers:
+  - name: local

@@ -1,6 +1,10 @@
 global:
   scrape_interval: 5s
   evaluation_interval: 5s
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ['alertmanager:9093']
 rule_files: [/etc/prometheus/alerts.yml]
 scrape_configs:
   - job_name: pgarbor
@@ -8,7 +12,7 @@ scrape_configs:
       - targets: ['collector:9464']
     metric_relabel_configs:
       - source_labels: [__name__]
-        regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds)
+        regex: pgarbor_(queued|ready|recent_failures|retained_bytes|oldest_seconds|observed_seconds|sql_runs|sql_failures|sql_unpaired|sql_p95_ms)
         action: keep
       - regex: __name__|instance|job
         action: labelkeep

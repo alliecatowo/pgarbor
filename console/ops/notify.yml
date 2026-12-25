@@ -1,0 +1,21 @@
+services:
+  alertmanager:
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        test -s /run/secrets/operations_url && test -r /run/secrets/operations_url || {
+          echo "Alertmanager cannot read the operator webhook file or it is empty" >&2
+          exit 1
+        }
+        exec /bin/alertmanager "$$@"
+      - alertmanager
+    networks: [default, delivery]
+    volumes:
+      - ./webhook.yml:/etc/alertmanager/alertmanager.yml:ro
+    secrets: [operations_url]
+secrets:
+  operations_url:
+    file: ${PGARBOR_ALERT_WEBHOOK_FILE:?Provide the webhook file path}
+networks:
+  delivery: {}
