@@ -76,7 +76,23 @@ export async function checkUsage({ pool, actor, sam, id, clone, team, other }) {
         starts.rows[2].event_id,
       ],
     );
+    // Revisions just before and at the boundary belong to different reports.
+    await db.query("DELETE FROM pga_run_limits WHERE team=$1", [team.id]);
+    await db.query(
+      `INSERT INTO pga_run_limits(organization,team,revision,actor,monthly,at)
+      VALUES ($1,$2,1,$3,12,$4::timestamptz - interval '1 microsecond'),
+             ($1,$2,2,$3,NULL,$4::timestamptz)`,
+      [actor.organizationId, team.id, actor.userId, start],
+    );
     const previous = await report(actor, "previous");
+    assert.equal(previous.canEditLimits, false);
+    assert.deepEqual(previous.runLimits, [
+      { teamId: team.id, team: team.name, used: 3, limit: 12, revision: 1 },
+    ]);
+    assert.deepEqual((await report()).runLimits, [
+      { teamId: team.id, team: team.name, used: 1, limit: null, revision: 2 },
+    ]);
+    assert.equal(JSON.stringify(previous).includes(actor.userId), false);
     assert.equal(previous.capacity, null);
     assert.equal(previous.end, start);
     assert.equal(previous.lines.length, 1);
@@ -116,7 +132,32 @@ export async function checkUsage({ pool, actor, sam, id, clone, team, other }) {
     );
     process.env.PGARBOR_PROJECT_TEAMS = other.id;
     assert.deepEqual((await report(actor, "previous")).lines, []);
+    assert.deepEqual((await report(actor, "previous")).runLimits, []);
     process.env.PGARBOR_PROJECT_TEAMS = original;
+    // A second team's pause must stay independent of the first team's admissions.
+    await db.query(
+      `INSERT INTO pga_projects(id,team,name,creator,template,status,image,finished_at)
+       SELECT gen_random_uuid(),$1,name,creator,template,status,image,finished_at FROM pga_projects WHERE id=$2`,
+      [other.id, id],
+    );
+    await db.query(
+      "INSERT INTO pga_run_limits(organization,team,revision,actor,monthly) VALUES($1,$2,1,$3,0)",
+      [actor.organizationId, other.id, actor.userId],
+    );
+    const combined = (await report()).runLimits;
+    assert.equal(combined.length, 2);
+    assert.deepEqual(
+      combined.find((r) => r.teamId === other.id),
+      { teamId: other.id, team: other.name, revision: 1, limit: 0, used: 0 },
+    );
+    await db.query(
+      'DELETE FROM "teamMember" WHERE "teamId"=$1 AND "userId"=$2',
+      [other.id, actor.userId],
+    );
+    assert.deepEqual(
+      (await report()).runLimits,
+      combined.filter((r) => r.teamId !== other.id),
+    );
     assert.equal(retained.builtInPeriod, false);
     assert.equal(retained.exportBytes, String(2 * line.bytes));
     await db.query('UPDATE member SET role=$1 WHERE "userId"=$2', [

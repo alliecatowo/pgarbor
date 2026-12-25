@@ -18,6 +18,7 @@ import { checkReviews } from "./reviews.mjs";
 import { checkAttempts, checkLedger } from "./ledger-check.mjs";
 import { checkActivity } from "./activity-check.mjs";
 import { checkSlots } from "./capacity.mjs";
+import { limitHistory } from "../lib/limit-history.ts";
 import { runLimits } from "./run-limits.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
@@ -425,6 +426,18 @@ try {
     body: { organizationId, teamId: team.id, userId },
   });
   assert.equal((await call(null, id)).status, 404);
+  assert.equal(
+    (
+      await limitHistory(
+        web,
+        team.id,
+        actor,
+        new Request(origin + "?through=14"),
+        origin,
+      )
+    ).status,
+    404,
+  );
   await checkRevocation();
   await revokedActivity();
   assert.deepEqual((await usage(pool, actor, "current")).lines, []);
