@@ -671,7 +671,9 @@ function Workspace({
                 Table
                 <select name="table">
                   {tables.map((t) => (
-                    <option key={t}>{t}</option>
+                    <option key={t} value={t}>
+                      {t}
+                    </option>
                   ))}
                 </select>
               </label>

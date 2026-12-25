@@ -15,6 +15,15 @@ try {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(width);
+    // HTML option text normalizes whitespace. Quoted identifiers must survive.
+    const editor = page.locator(".cm-content");
+    await editor.click();
+    await page.keyboard.press("ControlOrMeta+a");
+    await page.keyboard.insertText(
+      'CREATE TABLE "ticket  sales" (n int); SELECT 42 AS ready;',
+    );
+    await click("Run SQL");
+    await expect(page.locator("td").first()).toHaveText("42");
     await click("New branch");
     await page.getByLabel("Branch name").fill("ticket-price");
     await click("Create branch");
@@ -23,6 +32,9 @@ try {
     await click("Run SQL");
     await expect(page.locator("td").last()).toHaveText("25");
     await click("Compare");
+    await expect(
+      page.locator('select[name=table] option[value="ticket  sales"]'),
+    ).toHaveCount(1);
     await page.locator("select[name=table]").selectOption("shows");
     await click("Compare rows");
     await expect(
