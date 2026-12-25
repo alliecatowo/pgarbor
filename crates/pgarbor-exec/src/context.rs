@@ -252,6 +252,16 @@ pub struct PlAnalysis {
     pub deps: pgarbor_catalog::invalidation::PlanDeps,
 }
 
+/// A cached SQL-function statement plan (PG 18 caches SQL function plans across calls).
+#[derive(Clone, Debug)]
+pub struct PlSqlCachedPlan {
+    pub search_path: PlSearchPath,
+    pub transform_null_equals: bool,
+    pub snapshot: pgarbor_catalog::CatalogSnapshot,
+    pub deps: pgarbor_catalog::invalidation::PlanDeps,
+    pub plan: pgarbor_plan::Plan,
+}
+
 /// What a function needs of a prepared statement to run it.
 #[derive(Clone, Debug)]
 pub struct SessionPrepared {
@@ -293,6 +303,12 @@ pub trait EngineServices {
     }
     /// Remember a successful analysis, for [`Self::plpgsql_analysis`].
     fn plpgsql_analyzed(&self, _key: PlStatementKey, _analysis: PlAnalysis) {}
+    /// A cached plan for a non-inlined SQL function statement.
+    fn plsql_plan(&self, _key: &PlStatementKey, _search_path: &PlSearchPath, _snapshot: &pgarbor_catalog::CatalogSnapshot) -> Option<(bool, pgarbor_plan::Plan)> {
+        None
+    }
+    /// Remember a compiled SQL function statement plan, for [`Self::plsql_plan`].
+    fn plsql_planned(&self, _key: PlStatementKey, _entry: PlSqlCachedPlan) {}
     /// `CREATE OR REPLACE FUNCTION` rewrote this routine: PG compiles it again even when nothing
     /// in it changed, so its analyses are forgotten.
     fn forget_plpgsql_analyses(&self, _function: Oid) {}

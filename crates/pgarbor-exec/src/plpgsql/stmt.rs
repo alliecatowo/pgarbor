@@ -1105,13 +1105,22 @@ impl Interp {
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
     ) -> Result<Datum> {
-        let v = crate::record_check::readable(cx, t.oid, v)?;
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
             return Ok(Datum::Null);
         }
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
+        // PG returns a datum of the exact declared composite type without deforming/re-stamping it,
+        // so an outdated datum fails in the caller rather than under "while casting return value".
+        if t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some() {
+            if let Datum::Record(r) = &v {
+                if r.stamp().is_some_and(|s| s.type_oid() == base) {
+                    return Ok(v);
+                }
+            }
+        }
+        let v = crate::record_check::readable(cx, t.oid, v)?;
         if let Some(fields) = plfunc::composite_fields(cx, base) {
             let row = match crate::record_check::live_values(cx, t.oid, v) {
                 Datum::Null => Datum::Null,

@@ -298,7 +298,7 @@ pub fn open_plan(plan: &Plan, cx: &mut ExecContext) -> Result<PlanStream> {
         let mut rt = Runtime::default();
         for def in &plan.subplans {
             rt.subplan_actuals.push(b.counter);
-            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, NodeKind::Materialize(_));
+            b.keeps_rows = def.is_initplan && def.n_params == 0 && matches!(def.plan.kind, NodeKind::Materialize(_));
             let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,

@@ -487,7 +487,7 @@ pub(crate) fn distinct_paths(st: &mut PlannerState, d: &LogicalDistinct, goal: G
         }
     }
     if hashes && (st.ctx.options.enable_hashagg || out.paths.is_empty()) {
-        out.add(hashed(st, input.cheapest()?, keys.len(), groups, made));
+        out.add(hashed(st, input.cheapest()?, &exprs, keys.len(), groups, made));
     }
     Ok(out)
 }
@@ -514,8 +514,14 @@ fn unique(st: &PlannerState, input: &Path, keys: usize, groups: f64, made: Made)
     Path { rows: groups, ..path }
 }
 
-fn hashed(st: &PlannerState, input: &Path, keys: usize, groups: f64, made: Made) -> Path {
+fn hashed(st: &PlannerState, input: &Path, exprs: &[BoundExpr], keys: usize, groups: f64, made: Made) -> Path {
     let cost = input.cost.hashed(input.rows, groups, keys, 0.0).spilled(input.rows, input.width, groups, 0, st.ctx.options.hash_mem);
+    // PG `create_agg_path` (`pathnode.c:3442-3444`): add target-list evaluation cost per output row.
+    let tlist_per_row: f64 = exprs
+        .iter()
+        .map(|e| crate::qual_order::per_row(st.ctx.env, &st.subplans, e) * CPU_OPERATOR_COST)
+        .sum();
+    let cost = Cost { total: cost.total + tlist_per_row * groups, ..cost };
     let path = input.above(st, cost, move |st, input| Ok(distinct_node(st, input, DistinctStrategy::Hashed, &made)));
     let disabled = input.disabled + u32::from(!st.ctx.options.enable_hashagg);
     Path { rows: groups, disabled, order: Vec::new(), ..path }
@@ -537,7 +543,7 @@ fn union_paths(st: &mut PlannerState, d: &LogicalDistinct, union: &LogicalSetOp,
         return Ok(out);
     }
     if hashes {
-        out.add(hashed(st, &all, exprs.len(), groups, made.clone()));
+        out.add(hashed(st, &all, exprs, exprs.len(), groups, made.clone()));
     }
     if sorts {
         let sorted = crate::paths::sort(st, &all, keys.clone(), 0, 1.0, None);

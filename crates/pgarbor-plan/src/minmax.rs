@@ -111,9 +111,11 @@ pub(crate) fn by_index(
         st.leave_level();
         correlated?;
         let plan_id = st.subplans.len() as u32;
+        let plan_num = st.next_plan_num;
+        st.next_plan_num += 1;
         let n_params = corr.args.len() as u32;
         let volatility = corr.volatility.max(Volatility::Stable);
-        st.subplans.push(SubPlanDef { id: plan_id, kind: SubLinkKind::Scalar, plan: limit, n_params, is_initplan: true, volatility });
+        st.subplans.push(SubPlanDef { id: plan_id, plan_num, kind: SubLinkKind::Scalar, plan: limit, n_params, is_initplan: true, volatility });
         results.push((*call, plan_id, corr.args));
     }
     let value_of = |call: &Aggref, ty: TypeId, collation| {

@@ -91,6 +91,8 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
             .checked_add(rank_before(&decs, i)?)
             .ok_or_else(|| PgError::internal("too many CTEs in one WITH list"))?;
         let def = plan_cte_body(st, cte, id)?;
+        // PG `SS_process_ctes`: materialized CTEs share `glob->subplans` numbering with SubPlans/InitPlans.
+        st.next_plan_num += 1;
         // A WITH item inside a recursive term that reads the rows of the last step has other rows at each step.
         let each_step = matches!(&def.body, CteBodyPlan::Query(n) if reads_worktable(n)?);
         if each_step && !st.cte_binds.iter().any(|b| b.cte_id == id) {

@@ -45,7 +45,7 @@ use pgarbor_plan::context::PlannedSizes;
 use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot, CatalogVersion, ResolvedSearchPath};
 use pgarbor_common::{stack, Oid, PgError, Result, SqlState};
 use pgarbor_exec::execute::NoCopyChannel;
-use pgarbor_exec::context::{PlAnalysis, PlStatementKey};
+use pgarbor_exec::context::{PlAnalysis, PlSqlCachedPlan, PlStatementKey};
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::ExecResult;
 use pgarbor_plan::plan::{ColumnDesc, Plan};
@@ -134,6 +134,8 @@ pub struct PreparedStore {
     pub(crate) dropped: RefCell<HashSet<String>>,
     /// PL/pgSQL statements analysed so far.
     pub(crate) plpgsql: RefCell<HashMap<PlStatementKey, PlAnalysis>>,
+    /// Non-inlined SQL function statement plans cached across calls.
+    pub(crate) plsql_plans: RefCell<HashMap<PlStatementKey, PlSqlCachedPlan>>,
 }
 
 impl PreparedStore {
@@ -172,6 +174,7 @@ impl PreparedStore {
         self.queued.get_mut().clear();
         self.dropped.get_mut().clear();
         self.plpgsql.get_mut().clear();
+        self.plsql_plans.get_mut().clear();
     }
     /// Names of named statements, sorted.
     pub fn names(&self) -> Vec<String> {
@@ -191,6 +194,7 @@ impl PreparedStore {
     /// Drop cached generic plans (DISCARD PLANS, DDL invalidation).
     pub fn drop_plans(&mut self) {
         self.plpgsql.get_mut().clear();
+        self.plsql_plans.get_mut().clear();
         for ps in self.named.values_mut() {
             ps.generic_plan = None;
         }

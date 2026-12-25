@@ -60,6 +60,7 @@ pub(crate) struct RowLayout {
 impl RowLayout {
     /// The layout of a value of composite type `type_oid` made now; `None` for another type.
     pub(crate) fn of_type(cx: &ExecContext, type_oid: Oid) -> Option<RowLayout> {
+        let type_oid = pgarbor_types::registry::base_type(&cx.se.env, type_oid);
         let version = cx.se.env.row_version(type_oid, usize::MAX)?.version;
         let fields = cx.se.env.composite_fields(type_oid)?;
         Some(RowLayout { stamp: Stamp::new(type_oid, version)?, dropped: fields.iter().map(|f| f.dropped).collect() })
@@ -83,6 +84,10 @@ impl RowLayout {
 
     pub(crate) fn type_oid(&self) -> Oid {
         self.stamp.type_oid()
+    }
+
+    pub(crate) fn stamp(&self) -> Stamp {
+        self.stamp
     }
 
     /// Whether the two have an attribute, or a dropped one, at the same places.
