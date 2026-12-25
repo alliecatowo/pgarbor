@@ -38,9 +38,9 @@ pub struct BulkBuildStats {
 
 /// Sort `entries` strictly by `(key, rowid)` and check uniqueness in one linear pass.
 ///
-/// When `check_unique` is `true` and two adjacent entries share the same non-empty `probe` prefix,
-/// returns `Err(Some((first_rowid, second_rowid)))` where `first_rowid` is the smallest physical
-/// rowid in the duplicate group (preserving PostgreSQL's physical-order error reporting).
+/// When `check_unique` is `true` and duplicate non-empty `probe` prefixes exist, returns
+/// `Err((first_rowid, second_rowid))` for the duplicate group whose *second* physical rowid is
+/// earliest (matching PostgreSQL's physical-order duplicate error reporting).
 pub fn sort_and_check_unique(
     entries: &mut [PendingEntry],
     check_unique: bool,
@@ -49,6 +49,7 @@ pub fn sort_and_check_unique(
     if !check_unique || entries.len() < 2 {
         return Ok(());
     }
+    let mut best_dup: Option<(u64, u64)> = None;
     let mut i = 0;
     while i < entries.len() {
         let plen = entries[i].probe_len;
@@ -66,10 +67,13 @@ pub fn sort_and_check_unique(
             j += 1;
         }
         if j - i > 1 {
-            // Find the earliest physical rowid (and the second earliest for the error trigger).
+            // Find the earliest two physical rowids in this duplicate group.
             let mut min_rowid = entries[i].rowid;
             let mut second_rowid = entries[i + 1].rowid;
-            for item in &entries[i + 1..j] {
+            if second_rowid < min_rowid {
+                std::mem::swap(&mut min_rowid, &mut second_rowid);
+            }
+            for item in &entries[i + 2..j] {
                 if item.rowid < min_rowid {
                     second_rowid = min_rowid;
                     min_rowid = item.rowid;
@@ -77,11 +81,16 @@ pub fn sort_and_check_unique(
                     second_rowid = item.rowid;
                 }
             }
-            return Err((min_rowid, second_rowid));
+            if best_dup.is_none_or(|(_, best_second)| second_rowid < best_second) {
+                best_dup = Some((min_rowid, second_rowid));
+            }
         }
         i = j;
     }
-    Ok(())
+    match best_dup {
+        Some(pair) => Err(pair),
+        None => Ok(()),
+    }
 }
 
 /// Rewrite duplicate unique entries (only when `check_unique == false`, e.g. `CLUSTER`/`ALTER TYPE`)
@@ -179,6 +188,7 @@ pub fn build_sorted_btree_index(
 
     let written = entries.len() as u64;
     for entry in entries {
+        ex.tick(&mut ticks)?;
         if fresh {
             ex.txn().put_fresh(&entry.key, &entry.value)?;
         } else {

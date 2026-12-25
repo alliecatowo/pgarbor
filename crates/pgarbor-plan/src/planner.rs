@@ -612,9 +612,11 @@ fn plan_scan(st: &mut PlannerState, lp: &LogicalPlan, scan: &LogicalScan) -> Res
         }
         ScanSource::Cte { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
+            let never = is_const_false(&quals);
             let rows = scan_rows(st, scan, &quals)?;
             let kind = NodeKind::CteScan(CteScan { cte_id: *cte_id, alias: range_alias(st, scan.rt_index), filter: qual_order::filter(st, quals) });
-            rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)
+            let node = rows_node(st, scan, lp, kind, rows, 2.0 * cost::CPU_TUPLE_COST, 0.0)?;
+            if never { Ok(dummy_result(st, node)) } else { Ok(node) }
         }
         ScanSource::WorkTable { cte_id } => {
             let quals = subplan::process_sublinks_in(st, scan.quals.clone())?;
@@ -745,6 +747,18 @@ fn subquery_node(st: &mut PlannerState, mut child: PlanNode, shown: &SubquerySho
         Some(p) => p,
         None => return Ok(node),
     };
+    if is_const_false(std::slice::from_ref(&predicate)) {
+        let mut inner = &node;
+        while let NodeKind::Project(p) = &inner.kind {
+            if p.shown.is_some() || p.scan.as_ref().is_some_and(|s| !s.merged) {
+                break;
+            }
+            inner = &p.input;
+        }
+        if matches!(&inner.kind, NodeKind::CteScan(_)) {
+            return Ok(dummy_result(st, node));
+        }
+    }
     let rows = node.est.rows * cost::selectivity(&predicate)?;
     let f_est = cost::cost_node("filter", rows, node.est.width, &[node.est])?;
     let (vars, ordering, out) = (node.vars.clone(), node.ordering.clone(), node.out.clone());
@@ -1119,14 +1133,19 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     };
     let mut inner = &child;
     while let NodeKind::Project(p) = &inner.kind {
-        if p.shown.is_some() || p.scan.is_some() {
+        if p.shown.is_some() || p.scan.as_ref().is_some_and(|s| !s.merged) {
             break;
         }
         inner = &p.input;
     }
     let is_relation = matches!(
         inner.kind,
-        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::Append(_)
+        NodeKind::SeqScan(_)
+            | NodeKind::NestedLoop(_)
+            | NodeKind::HashJoin(_)
+            | NodeKind::MergeJoin(_)
+            | NodeKind::Append(_)
+            | NodeKind::CteScan(_)
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));

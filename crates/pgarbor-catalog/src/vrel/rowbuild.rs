@@ -138,20 +138,16 @@ pub mod d {
     pub fn char_array(v: &[u8]) -> Datum {
         Datum::Array(Box::new(Array::from_vec(oids::CHAR, v.iter().map(|c| Datum::Char(*c)).collect())))
     }
-    /// `int2vector` (lower bound 0; empty -> no dims).
+    /// `int2vector` (1-D, lower bound 0 even when empty, matching PG `buildint2vector`).
     pub fn int2vector(v: &[i16]) -> Datum {
         let mut a = Array::from_vec(oids::INT2, v.iter().map(|x| Datum::Int2(*x)).collect());
-        if !v.is_empty() {
-            a.dims = vec![(v.len() as i32, 0)];
-        }
+        a.dims = vec![(v.len() as i32, 0)];
         Datum::Array(Box::new(a))
     }
-    /// `oidvector` (lower bound 0; empty -> no dims).
+    /// `oidvector` (1-D, lower bound 0 even when empty, matching PG `buildoidvector`).
     pub fn oidvector(v: &[Oid]) -> Datum {
         let mut a = Array::from_vec(oids::OID, v.iter().map(|o| Datum::Oid(*o)).collect());
-        if !v.is_empty() {
-            a.dims = vec![(v.len() as i32, 0)];
-        }
+        a.dims = vec![(v.len() as i32, 0)];
         Datum::Array(Box::new(a))
     }
     /// `aclitem[]`; `None` -> NULL (default privileges).

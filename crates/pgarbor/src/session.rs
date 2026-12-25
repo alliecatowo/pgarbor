@@ -283,6 +283,7 @@ impl Session {
         if let Some(t) = self.txn.take() {
             let _ = t.rollback();
         }
+        self.db.engine().clear_session_synchronous_commit(self.handle.id());
         self.block = BlockState::Idle;
         self.handle.shared().interrupts.begin_exit();
         // Session end cannot report an error; what stays behind is removed by the next session

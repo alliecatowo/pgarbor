@@ -233,16 +233,25 @@ fn run_followups_on_rows(
 }
 
 /// Every row of the rewritten `table` has a value of its own in each column (PG `RelationClearMissing`).
+/// Also drops the TOAST table when no live column still requires one (PG `make_new_heap`).
 fn forget_missing_values(cx: &mut ExecContext, table: Oid) -> Result<()> {
     let rel = cx.se.env.snapshot().relation(table).ok_or_else(|| error::relation_vanished(table))?;
-    if rel.columns.iter().all(|c| c.missing_value.is_none()) {
+    let clear_missing = rel.columns.iter().any(|c| c.missing_value.is_some());
+    let has_toast = rel.toast.is_some();
+    if !clear_missing && !has_toast {
         return Ok(());
     }
     crate::ddl_driver::run_ddl(cx, |ddl| {
-        ddl.update_relation(table, |r| {
-            r.columns.iter_mut().for_each(|c| c.missing_value = None);
-            Ok(())
-        })
+        if clear_missing {
+            ddl.update_relation(table, |r| {
+                r.columns.iter_mut().for_each(|c| c.missing_value = None);
+                Ok(())
+            })?;
+        }
+        if has_toast {
+            ddl.drop_unneeded_toast(table)?;
+        }
+        Ok(())
     })
     .map(|_| ())
 }

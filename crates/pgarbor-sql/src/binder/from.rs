@@ -370,7 +370,9 @@ pub fn apply_column_aliases(b: &mut Binder, entry: &mut RangeEntry, alias: &Tabl
             Some(n) if col.dropped => drop(n),
             Some(n) => {
                 col.name = n;
-                col.mark = ColumnMark::Aliased;
+                if col.mark == ColumnMark::Plain {
+                    col.mark = ColumnMark::Aliased;
+                }
             }
             None => break,
         }

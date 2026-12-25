@@ -721,7 +721,32 @@ pub fn exec_comment(cx: &mut ExecContext, addr: &ObjectAddress, text: Option<&st
     if let Some(relation) = crate::rel_locks::owning_relation(cx.se.env.snapshot(), addr) {
         crate::rel_locks::lock_relation(cx, relation, pgarbor_core::locks::LockMode::ShareUpdateExclusive)?;
     }
-    ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))
+    let shared_change = if matches!(
+        addr.class,
+        pgarbor_catalog::model::ObjClass::Role
+            | pgarbor_catalog::model::ObjClass::Database
+            | pgarbor_catalog::model::ObjClass::Tablespace
+    ) {
+        let key = pgarbor_catalog::txn::CatalogTxn::description_key_for(addr);
+        let existed = key.as_ref().is_some_and(|k| cx.se.env.snapshot().description(k).is_some());
+        let clearing = text.is_none_or(str::is_empty);
+        match (existed, clearing) {
+            (false, false) => Some([1i64, 0, 0]),
+            (true, false) => Some([0, 1, 0]),
+            (true, true) => Some([0, 0, 1]),
+            (false, true) => None,
+        }
+    } else {
+        None
+    };
+    let out = ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))?;
+    if let Some([ins, upd, del]) = shared_change {
+        let (_, subxact) = cx.txn.writer_id();
+        if let Some(stats) = cx.txn.stats() {
+            stats.changed(subxact, pgarbor_catalog::builtin::relid::PG_SHDESCRIPTION, ins, upd, del);
+        }
+    }
+    Ok(out)
 }
 
 /// PG `ExecGrant_Relation`: when a target relation vanished from `pg_class` while GRANT/REVOKE
@@ -847,7 +872,11 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
     let folded_usable = if concurrently {
-        crate::ctas::has_usable_matview_index(cx, view).unwrap_or(false)
+        let owner = env.snapshot().relation(view).map_or_else(|| env.current_user(), |r| r.owner);
+        crate::ctas::with_restricted_search_path(cx, owner, true, |cx| {
+            crate::ctas::has_usable_matview_index(cx, view)
+        })
+        .unwrap_or(false)
     } else {
         false
     };

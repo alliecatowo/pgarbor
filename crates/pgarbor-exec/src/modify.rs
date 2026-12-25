@@ -196,6 +196,7 @@ struct Progress {
     count: u64,
     seen: HashSet<(pgarbor_common::Oid, u64)>,
     conflict: ConflictState,
+    delete_cache: Option<dml_delete::DeleteCache>,
     ticks: u32,
     /// Set when a data-modifying CTE queued AFTER events while the input was read.
     order: Option<EventOrder>,
@@ -456,6 +457,11 @@ impl ModifyTableOp {
         }
         let order = (ex.cx.stmt.after.len() > queued).then(|| EventOrder { marks: marks.into_iter(), moved: 0 });
 
+        let delete_cache = if self.op == ModifyOp::Delete && td.kind == pgarbor_catalog::model::RelKind::Table {
+            Some(dml_delete::DeleteCache::new(ex, &td)?)
+        } else {
+            None
+        };
         let mut p = Progress {
             td,
             events,
@@ -463,6 +469,7 @@ impl ModifyTableOp {
             count: 0,
             seen: HashSet::new(),
             conflict: ConflictState::default(),
+            delete_cache,
             ticks,
             order,
             pull,
@@ -577,7 +584,11 @@ impl ModifyTableOp {
                         return Ok(None);
                     }
                     let deleted = if member == oid {
-                        dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?.map(|r| (oid, r))
+                        match &p.delete_cache {
+                            Some(cache) => dml_delete::delete_one_cached(ex, &p.td, &self.policy, input_row, rowid, cache)?,
+                            None => dml_delete::delete_one(ex, &p.td, &self.policy, input_row, rowid)?,
+                        }
+                        .map(|r| (oid, r))
                     } else {
                         crate::dml_inherit::delete_member(ex, &p.td, &self.policy, input_row, member, rowid)?
                     };

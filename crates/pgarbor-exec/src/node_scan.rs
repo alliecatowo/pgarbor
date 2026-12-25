@@ -56,7 +56,7 @@ use std::rc::Rc;
 use pgarbor_catalog::builtin::relid;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_catalog::row_versions::{RowVersions, FROZEN};
-use pgarbor_catalog::vrel::{scan as vrel_scan, ScanContext, ScanRequest};
+use pgarbor_catalog::vrel::{scan_limit as vrel_scan_limit, ScanContext, ScanRequest};
 use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -1378,6 +1378,8 @@ struct VirtualScanSource {
     bitmap: Option<BitmapCounts>,
     eq_filters: Vec<(i16, BoundExpr)>,
     filter: Option<BoundExpr>,
+    /// Optional row cap passed down via [`RowSource::set_tuple_bound`] (when no filter/index/bitmap/CTID).
+    limit: Option<usize>,
     locked: bool,
     loaded: bool,
     /// The rows read so far, when the scan also goes backwards.
@@ -1420,7 +1422,17 @@ impl VirtualScanSource {
             let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
             let env = ex.cx.se.env.as_of_snapshot();
             let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
-            vrel_scan(&ctx, self.oid, &ScanRequest { eq })?
+            let cap = if self.index.is_none()
+                && self.bitmap.is_none()
+                && self.filter.is_none()
+                && !numbered
+                && eq.len() == self.eq_filters.len()
+            {
+                self.limit
+            } else {
+                None
+            };
+            vrel_scan_limit(&ctx, self.oid, &ScanRequest { eq }, cap)?
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
@@ -1501,6 +1513,11 @@ impl RowSource for VirtualScanSource {
                 return Ok(Some(row));
             }
         }
+    }
+
+    fn set_tuple_bound(&mut self, _ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        self.limit = bound.and_then(|n| usize::try_from(n).ok());
+        Ok(())
     }
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
@@ -1585,6 +1602,7 @@ pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan:
         bitmap: BitmapCounts::of(b, &n.source),
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: pgarbor_plan::system_index::all_of(conditions),
+        limit: None,
         locked: false,
         loaded: false,
         trail: None,
@@ -1605,6 +1623,7 @@ fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) ->
         bitmap: None,
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: n.filter.clone(),
+        limit: None,
         locked: false,
         loaded: false,
         trail: None,
@@ -1634,6 +1653,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         bitmap: None,
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
+        limit: None,
         locked: false,
         loaded: false,
         trail: None,

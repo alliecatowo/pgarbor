@@ -11,11 +11,12 @@ use crate::context::ExecContext;
 use crate::runtime::Executor;
 
 /// Rows inserted, updated and deleted, for the subtransaction that runs.
-pub(crate) fn changed(ex: &mut Executor, rel: Oid, [inserted, updated, deleted]: [i64; 3]) {
+pub(crate) fn changed(ex: &mut Executor, td: &TableDesc, [inserted, updated, deleted]: [i64; 3]) {
     let txn = ex.txn();
     let (_, subxact) = txn.writer_id();
     if let Some(stats) = txn.stats() {
-        stats.changed(subxact, rel, inserted, updated, deleted);
+        stats.note_write_locality(td.schema.starts_with("pg_temp_"));
+        stats.changed(subxact, td.oid, inserted, updated, deleted);
     }
 }
 
@@ -32,22 +33,23 @@ pub(crate) fn add(counter: &Option<Arc<ScanCounter>>, of: fn(&ScanCounter) -> &A
 }
 
 /// What the thread had of pages before some work on a relation.
-pub(crate) struct PageMark((u64, u64));
+pub(crate) struct PageMark((u64, u64, u64));
 
 pub(crate) fn mark_pages() -> PageMark {
-    PageMark(pgarbor_common::iocounts::pages())
+    PageMark(pgarbor_common::iocounts::pages_with_bytes())
 }
 
 impl PageMark {
     /// Count the pages asked for since as those of the relation `counter` counts for.
     pub(crate) fn count(self, counter: &Option<Arc<ScanCounter>>, td: Option<&TableDesc>) {
-        let (hits, reads) = pgarbor_common::iocounts::pages();
+        let (hits, reads, read_bytes) = pgarbor_common::iocounts::pages_with_bytes();
         let hit = hits.saturating_sub(self.0 .0);
         let read = reads.saturating_sub(self.0 .1);
+        let bytes = read_bytes.saturating_sub(self.0 .2);
         let fetched = hit + read;
         // The pages of a temporary table are local buffers. The schema names that start so are reserved.
         if fetched > 0 && td.is_some_and(|td| td.schema.starts_with("pg_temp_")) {
-            pgarbor_common::iocounts::made_local(hit, read);
+            pgarbor_common::iocounts::made_local_bytes(hit, read, bytes);
         }
         if let Some(counter) = counter.as_ref().filter(|_| fetched > 0) {
             counter.blocks_fetched.fetch_add(fetched as i64, Ordering::Relaxed);

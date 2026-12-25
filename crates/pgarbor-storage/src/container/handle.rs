@@ -44,10 +44,34 @@ pub(crate) struct ContainerState {
 }
 
 /// Writer-exclusive state guarded by the writer mutex.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct WriterState {
     /// Commits published by this process (diagnostics).
     pub(crate) commits: u64,
+    /// Latest superblock known to be durably written to `durable_slot`.
+    pub(crate) durable_sb: Superblock,
+    /// Slot holding `durable_sb`; the next durable superblock write goes to `1 - durable_slot`.
+    pub(crate) durable_slot: usize,
+    /// Latest commit published in memory whose pages and superblock slot have not yet been synced.
+    pub(crate) pending_durable: Option<(usize, Superblock)>,
+}
+
+impl WriterState {
+    pub(crate) fn new(sb: Superblock, slot: usize) -> Self {
+        Self { commits: 0, durable_sb: sb, durable_slot: slot, pending_durable: None }
+    }
+
+    /// Reconcile writer tracking after an out-of-band durable generation swap (`compact`).
+    /// Only compaction can advance the published `ContainerState.sb.commit_seq` strictly past
+    /// both `durable_sb` and `pending_durable`.
+    pub(crate) fn sync_after_compaction(&mut self, st: &ContainerState) {
+        let tracked = self.pending_durable.as_ref().map_or(self.durable_sb.commit_seq, |(_, sb)| sb.commit_seq);
+        if st.sb.commit_seq > tracked {
+            self.durable_sb = st.sb;
+            self.durable_slot = st.slot;
+            self.pending_durable = None;
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -96,6 +120,54 @@ impl ContainerInner {
     }
     pub(crate) fn syncing(&self) -> bool {
         self.sync == SyncMode::Full
+    }
+    /// Flush any deferred superblock commit while holding the writer mutex.
+    /// Strict ordering: `sync_data` (pages) -> `write_slot` -> `sync_data` (superblock).
+    pub(crate) fn flush_durable_locked(&self, guard: &mut WriterState, pager: &Pager) -> Result<()> {
+        let Some((slot, sb)) = guard.pending_durable else {
+            return Ok(());
+        };
+        if self.syncing()
+            && let Err(e) = pager.sync_data()
+        {
+            self.poison(format!("fsync before deferred superblock failed: {}", e.message));
+            return Err(e);
+        }
+        let image = sb.encode()?;
+        if let Err(e) = pager.write_slot(slot, &image) {
+            self.poison(format!("deferred superblock write to slot {slot} failed: {}", e.message));
+            return Err(e);
+        }
+        if self.syncing()
+            && let Err(e) = pager.sync_data()
+        {
+            self.poison(format!("fsync after deferred superblock write failed: {}", e.message));
+            return Err(e);
+        }
+        if self.syncing() {
+            pgarbor_common::iocounts::note(|c| {
+                c.wal_syncs += 1;
+            });
+        }
+        guard.durable_slot = slot;
+        guard.durable_sb = sb;
+        guard.pending_durable = None;
+        Ok(())
+    }
+    pub(crate) fn flush_durable(&self) -> Result<()> {
+        if self.read_only {
+            return Ok(());
+        }
+        if let Some(r) = self.poison_reason() {
+            return Err(error::poisoned(&self.path, &r));
+        }
+        let mut guard = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(r) = self.poison_reason() {
+            return Err(error::poisoned(&self.path, &r));
+        }
+        let st = self.current();
+        guard.sync_after_compaction(&st);
+        self.flush_durable_locked(&mut guard, &st.pager)
     }
 }
 
@@ -149,7 +221,7 @@ impl Container {
                 cache_pages: opts.cache_pages,
                 spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::default()),
+                writer: Mutex::new(WriterState::new(sb, slot)),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
@@ -201,7 +273,7 @@ impl Container {
                 cache_pages: opts.cache_pages,
                 spill_threshold: opts.spill_threshold_bytes,
                 state: RwLock::new(ContainerState { pager, sb, slot }),
-                writer: Mutex::new(WriterState::default()),
+                writer: Mutex::new(WriterState::new(sb, slot)),
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
@@ -274,9 +346,26 @@ impl Container {
         WriteTxn::begin(&self.inner)
     }
 
+    /// Flush any deferred commits (`WriteTxn::commit_deferred`) durably to disk using the strict
+    /// `sync_data` -> `write_slot` -> `sync_data` barrier. Safe to call when nothing is pending.
+    pub fn flush_durable(&self) -> Result<()> {
+        self.inner.flush_durable()
+    }
+
+    /// Whether in-memory deferred commits are awaiting [`Container::flush_durable`].
+    pub fn has_pending_durable(&self) -> bool {
+        let mut guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sync_after_compaction(&self.inner.current());
+        guard.pending_durable.is_some()
+    }
+
     /// Rewrite the file with only live pages (STORE-16). See `gc::compact::compact`.
     pub fn compact(&self, resolver: &dyn RootResolver, opts: &CompactOptions) -> Result<CompactReport> {
-        crate::gc::compact::compact(&self.inner, resolver, opts)
+        self.flush_durable()?;
+        let rep = crate::gc::compact::compact(&self.inner, resolver, opts)?;
+        let mut guard = self.inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        guard.sync_after_compaction(&self.inner.current());
+        Ok(rep)
     }
 
     /// Verify the current snapshot (doctor). See `doctor::verify::verify_container`.
@@ -289,12 +378,13 @@ impl Container {
         crate::doctor::space::space_report(&self.snapshot(), resolver)
     }
 
-    /// Drop this handle. The file lock is released when the last clone AND the last snapshot of
-    /// the current file generation are dropped (snapshots keep the Pager, which owns the locked
-    /// file handle). There is nothing to flush: every acknowledged commit is already durable.
+    /// Drop this handle. Flushes any deferred commits first if writable and not poisoned.
+    /// The file lock is released when the last clone AND the last snapshot of the current file
+    /// generation are dropped (snapshots keep the Pager, which owns the locked file handle).
     pub fn close(self) -> Result<()> {
+        let res = self.flush_durable();
         drop(self);
-        Ok(())
+        res
     }
 }
 

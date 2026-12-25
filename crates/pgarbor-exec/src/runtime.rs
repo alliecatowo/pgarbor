@@ -106,6 +106,9 @@ pub trait RowSource {
     /// `search_plan_tree`): scans under nodes that hand on one input row at a time, and locked rows.
     /// Before the first row it names the tables alone. An operator that says nothing hides its input.
     fn positions(&self, _out: &mut Vec<RowPosition>) {}
+    /// Active in-memory sort tuple buffer statistics `(total_bytes, total_nblocks, free_bytes)`
+    /// modeled with PostgreSQL's Bump allocator sizing (for `pg_backend_memory_contexts`).
+    fn sort_memory(&self, _out: &mut Vec<(u64, u64, u64)>) {}
 }
 
 /// The place of a reader among tuples that are kept: on one of them, counted from 1, before the first (0) or after
@@ -595,6 +598,9 @@ impl RowSource for Instrumented {
     }
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.inner.positions(out);
+    }
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        self.inner.sort_memory(out);
     }
     fn scan_counters(&self) -> ScanCounters {
         self.inner.scan_counters()

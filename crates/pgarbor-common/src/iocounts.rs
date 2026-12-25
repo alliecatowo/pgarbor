@@ -12,6 +12,12 @@ pub struct IoCounts {
     /// Pages of temporary tables found in the cache and read from the file, which are not among the two above.
     pub local_hits: u64,
     pub local_reads: u64,
+    pub local_read_bytes: u64,
+    pub local_writes: u64,
+    pub local_write_bytes: u64,
+    pub local_extends: u64,
+    pub local_extend_bytes: u64,
+    pub local_evictions: u64,
     /// Pages read from the file.
     pub reads: u64,
     pub read_bytes: u64,
@@ -43,6 +49,12 @@ macro_rules! each_count {
             hits: $a.hits.$op($b.hits),
             local_hits: $a.local_hits.$op($b.local_hits),
             local_reads: $a.local_reads.$op($b.local_reads),
+            local_read_bytes: $a.local_read_bytes.$op($b.local_read_bytes),
+            local_writes: $a.local_writes.$op($b.local_writes),
+            local_write_bytes: $a.local_write_bytes.$op($b.local_write_bytes),
+            local_extends: $a.local_extends.$op($b.local_extends),
+            local_extend_bytes: $a.local_extend_bytes.$op($b.local_extend_bytes),
+            local_evictions: $a.local_evictions.$op($b.local_evictions),
             reads: $a.reads.$op($b.reads),
             read_bytes: $a.read_bytes.$op($b.read_bytes),
             writes: $a.writes.$op($b.writes),
@@ -93,12 +105,39 @@ pub fn current() -> IoCounts {
     COUNTS.with(Cell::get)
 }
 
-/// Make `hits` and `reads` pages counted as shared those of temporary tables.
+/// Make `hits`, `reads` and `read_bytes` pages counted as shared those of temporary tables.
 pub fn made_local(hits: u64, reads: u64) {
+    made_local_bytes(hits, reads, 0);
+}
+
+/// Make `hits`, `reads` and `read_bytes` pages counted as shared those of temporary tables.
+pub fn made_local_bytes(hits: u64, reads: u64, read_bytes: u64) {
     note(|c| {
         (c.hits, c.local_hits) = (c.hits.saturating_sub(hits), c.local_hits + hits);
         (c.reads, c.local_reads) = (c.reads.saturating_sub(reads), c.local_reads + reads);
+        (c.read_bytes, c.local_read_bytes) = (c.read_bytes.saturating_sub(read_bytes), c.local_read_bytes + read_bytes);
     });
+}
+
+/// Reclassify real write/extend/eviction deltas from shared to local when a commit only modified temp relations.
+pub fn reclassify_writes_as_local(io: &mut IoCounts) {
+    io.local_writes = io.local_writes.saturating_add(io.writes);
+    io.writes = 0;
+    io.local_write_bytes = io.local_write_bytes.saturating_add(io.write_bytes);
+    io.write_bytes = 0;
+    io.local_extends = io.local_extends.saturating_add(io.extends);
+    io.extends = 0;
+    io.local_extend_bytes = io.local_extend_bytes.saturating_add(io.extend_bytes);
+    io.extend_bytes = 0;
+    io.local_evictions = io.local_evictions.saturating_add(io.evictions);
+    io.evictions = 0;
+}
+
+/// The pages the thread has found in the cache and read from the file (and bytes read) so far.
+#[inline]
+pub fn pages_with_bytes() -> (u64, u64, u64) {
+    let counts = current();
+    (counts.hits, counts.reads, counts.read_bytes)
 }
 
 /// The pages the thread has found in the cache and has read from the file so far.

@@ -795,9 +795,18 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        if !fb_inits.is_empty() {
+            root_inits.append(&mut fb_inits);
+            root_inits.sort_by_key(|b| {
+                b.heading
+                    .as_deref()
+                    .and_then(|h| h.strip_prefix("InitPlan "))
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(usize::MAX)
+            });
+        }
         let mut children = cte_blocks;
         children.append(&mut root_inits);
-        children.append(&mut fb_inits);
         children.append(&mut arrows);
         children.append(&mut root_subs);
         children.append(&mut fb_subs);

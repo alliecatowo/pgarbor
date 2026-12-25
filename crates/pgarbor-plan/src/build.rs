@@ -96,7 +96,8 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     } else {
         locked = row_marks::spread(st, q)?;
         if let QueryBody::Select(sel) = &locked.body {
-            let level = st.current_level();
+            // `build_select_block` enters the next query level right after this.
+            let level = st.range_names.len() as u32;
             let marked = |rt: &u32| locked.locking.iter().any(|clause| clause.of.contains(rt));
             st.copied_scans.extend(row_marks::ranges(&sel.from).into_iter().filter(|rt| !marked(rt)).map(|rt| (level, rt)));
         }
@@ -104,7 +105,8 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     };
     let pulled;
     let q = match &q.body {
-        // Row locks and row identities go by the entries of the range table as they were written.
+        // Row locks and row identities go by the entries of the range table as they were written,
+        // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
         QueryBody::Select(sel) if q.locking.is_empty() => match pull_up::pull_up_subqueries(st, sel)? {
             Some(sel) => {
                 pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
@@ -112,6 +114,16 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
             }
             None => q,
         },
+        QueryBody::Select(sel) => {
+            let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
+            match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {
+                Some(sel) => {
+                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                    &pulled
+                }
+                None => q,
+            }
+        }
         _ => q,
     };
     // The binder opens a CTE frame only for query levels that have a WITH clause, so
@@ -548,6 +560,7 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
     let changed: Vec<(BoundExpr, BoundExpr)> = grouped.into_iter().filter(|(written, folded)| written != folded).collect();
     let marker = |i: usize, ty| BoundExpr::column(1, 0, crate::index::unread_attnum(i16::try_from(i + 2).unwrap_or(i16::MAX)), ty);
     let fold = |st: &mut PlannerState, mut e: BoundExpr| -> Result<BoundExpr> {
+        expand_values_whole_row_null_tests(&out.range_table, &mut e);
         if !changed.iter().any(|(written, _)| e != *written && e.any(&mut |x| x == written)) {
             return simplify::simplify_expr(st, e);
         }
@@ -585,6 +598,30 @@ fn simplify_select_exprs(st: &mut PlannerState, sel: &BoundSelect) -> Result<Bou
     Ok(out)
 }
 
+/// Expand whole-row references to `FROM (VALUES ...)` inside `IS [NOT] NULL` into `ROW(...)`
+/// so `simplify::split_row_test` breaks them into per-field tests matching PG 18.7 (bug #14235).
+fn expand_values_whole_row_null_tests(range_table: &[RangeEntry], e: &mut BoundExpr) {
+    if let ExprKind::NullTest(nt) = &mut e.kind {
+        if nt.row_semantics
+            && let ExprKind::Column(c) = &nt.arg.kind
+            && c.levels_up == 0
+            && c.attnum == 0
+            && let Some(entry) = c.rt_index.checked_sub(1).and_then(|i| range_table.get(i as usize))
+            && matches!(entry.kind, RangeKind::Values { .. })
+            && !entry.columns.is_empty()
+        {
+            let args: Vec<BoundExpr> = (1i16..)
+                .zip(&entry.columns)
+                .map(|(attnum, col)| BoundExpr::column(0, c.rt_index, attnum, col.ty))
+                .collect();
+            let names: Vec<String> = entry.columns.iter().map(|col| col.name.clone()).collect();
+            let row = pgarbor_sql::ir::RowExpr { args, names, explicit_cast: false, join_alias: None, version: None };
+            nt.arg = BoundExpr::new(ExprKind::Row(Box::new(row)), nt.arg.ty);
+        }
+    }
+    e.for_each_child_mut(&mut |child| expand_values_whole_row_null_tests(range_table, child));
+}
+
 /// Leaf scan for range entry `rt_index` (1-based) of `sel.range_table`.
 pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index: u32, extras: &ScanExtras) -> Result<LogicalScan> {
     let entry = entry_at(entries, rt_index)?;
@@ -608,6 +645,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let env = st.ctx.env;
             // A sequence (`SELECT * FROM seq`) is a one-row virtual relation: last_value, log_cnt, is_called.
             if env.snapshot().relation(*oid).is_none() && env.snapshot().sequence(*oid).is_some() {
+                if entry.access.select || !entry.access.select_cols.is_empty() {
+                    st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                        table: *oid,
+                        mode: pgarbor_catalog::model::acl_mode::SELECT,
+                        columns: entry.access.select_cols.clone(),
+                        check_as: entry.access.check_as,
+                    });
+                }
                 return Ok(LogicalScan {
                     rt_index,
                     source: ScanSource::Table {
@@ -657,6 +702,14 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
             let reader = crate::relstats::StatReader { table: *oid, check_as: entry.access.check_as, secured: has_policies, root: None };
             if !st.stat_readers.contains(&reader) {
                 st.stat_readers.push(reader);
+            }
+            if entry.access.select || !entry.access.select_cols.is_empty() {
+                st.unscanned.push(pgarbor_sql::ir::RulePrivilege {
+                    table: *oid,
+                    mode: pgarbor_catalog::model::acl_mode::SELECT,
+                    columns: entry.access.select_cols.clone(),
+                    check_as: entry.access.check_as,
+                });
             }
             ScanSource::Table {
                 table: TableRef {
@@ -1185,7 +1238,9 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
     let mut exprs: Vec<BoundExpr> = Vec::with_capacity(sel.target_list.len());
     let mut out: Vec<OutCol> = Vec::with_capacity(sel.target_list.len());
     for target in &sel.target_list {
-        let expr = simplify::simplify_expr(st, target.expr.clone())?;
+        let mut raw = target.expr.clone();
+        expand_values_whole_row_null_tests(&sel.range_table, &mut raw);
+        let expr = simplify::simplify_expr(st, raw)?;
         out.push(OutCol {
             name: target.name.clone(),
             ty: expr.type_id(),
@@ -1233,14 +1288,22 @@ fn project_targets(st: &mut PlannerState, input: LogicalPlan, sel: &BoundSelect)
 pub(crate) const PG_CLASS: u32 = 1259;
 
 /// Range-table indexes that must carry a row-id slot: the tables among the entries that the locking clauses name
-/// ([`row_marks::spread`]).
+/// ([`row_marks::spread`]), plus non-locked base tables referenced in the same query (`ROW_MARK_REFERENCE` for EPQ).
 fn rowid_range_indexes(sel: &BoundSelect, q: &BoundQuery) -> Vec<u32> {
     let is_table = |rt: &u32| {
         entry_at(&sel.range_table, *rt).is_ok_and(|e| {
             matches!(e.kind, RangeKind::Relation { oid, .. } if oid != PG_CLASS) || e.access.rls_wrapper
         })
     };
-    q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect()
+    let mut out: Vec<u32> = q.locking.iter().flat_map(|clause| clause.of.iter().copied()).filter(is_table).collect();
+    if !q.locking.is_empty() {
+        for rt in row_marks::ranges(&sel.from) {
+            if !out.contains(&rt) && is_table(&rt) {
+                out.push(rt);
+            }
+        }
+    }
+    out
 }
 
 /// Range-table indexes of the `pg_class` entries that the locking clauses name.

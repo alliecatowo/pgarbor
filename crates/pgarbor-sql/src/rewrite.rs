@@ -165,6 +165,7 @@ fn reprint(
             let query = stored_query(&stored.sql)?;
             let _casts = names.enter_stored_casts(stored);
             b.keep_virtual_columns = true;
+            b.stored_src = Some(std::sync::Arc::new(SourceMap::new(&stored.sql)));
             let bound = bind_subselect(b, &query, &[])?;
             let names: Vec<String> = rel.columns.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
             deparse_stored_viewdef(new, &bound, &names, DeparseOptions::default(), &IoConfig::default())?
@@ -841,6 +842,7 @@ pub(crate) fn bind_view_with(
     let mut b = Binder::new(&ctx, &src);
     // A definition names views and virtual generated columns; reading the view expands them.
     b.storing_definition = true;
+    b.stored_src = Some(std::sync::Arc::new(SourceMap::new(sql)));
     b.keep_virtual_columns = true;
     let bq = bind_subselect(&mut b, &query, &[])?;
     let names: Vec<String> = if old_names.is_empty() {

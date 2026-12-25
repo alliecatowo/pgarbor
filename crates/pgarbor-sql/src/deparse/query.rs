@@ -1397,6 +1397,12 @@ impl<'e> Printer<'e> {
                 return Ok((text, scope.column_name(c)));
             }
         }
+        if let ExprKind::SqlValue(crate::ir::SqlValueOp::LostColumn { rt_index, levels_up, attnum, has: Some(_), .. }) = &e.kind {
+            let c = ColumnRef { rt_index: *rt_index, levels_up: *levels_up, attnum: *attnum, pos: 0 };
+            if let Some(text) = scope.column(&c) {
+                return Ok((text, scope.column_name(&c)));
+            }
+        }
         if let Some(name) = scope.merged.iter().find(|(value, _)| value == e).map(|(_, name)| name.clone()) {
             return Ok((self.toplevel_expr(scope, e)?, Some(name)));
         }

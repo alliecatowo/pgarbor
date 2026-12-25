@@ -15,7 +15,7 @@ use super::routine::bind_called_statement;
 use super::rule_walk::walk_query;
 use super::scope::shift_levels;
 use crate::ir::{
-    BoundExpr, BoundQuery, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
+    BoundExpr, BoundQuery, BoundSelect, BoundStatement, CoercionForm, CteBody, DistinctSpec, ExprKind, FuncCallExpr, QueryBody, RangeColumn,
 };
 use crate::parser::{parse_in, parse_routine_body_in};
 use crate::source::SourceMap;
@@ -268,7 +268,7 @@ pub fn inlined_query(
         && f.config.is_empty()
         && f.args.iter().filter(|a| is_input(a.mode)).count() == call.args.len()
         && matches!(call.input_collation, 0 | oids::DEFAULT_COLLATION);
-    if !candidate || columns.iter().any(|c| c.dropped) || !may_execute(ctx, f)? {
+    if !candidate || !may_execute(ctx, f)? {
         return Ok(None);
     }
     let source = SourceMap::new(&f.body);
@@ -295,30 +295,102 @@ pub fn inlined_query(
 
 /// Convert the output of `query` to the types of `columns` (PG `check_sql_fn_retval`). `false` if that takes more than
 /// a conversion of its target list; whoever runs the call then finds what is wrong, if anything.
+///
+/// When `columns` contains dropped attributes, or when coercion is needed over `ORDER BY` / `DISTINCT`, wrap `query`
+/// in an outer `SELECT` over a `"*SELECT*"` subquery matching PG `check_sql_stmt_retval` (`upper_tlist_nontrivial`),
+/// emitting `NULL::int4` placeholders for dropped columns so attribute positions match the composite type descriptor.
 fn returns(b: &mut Binder, query: &mut BoundQuery, columns: &[RangeColumn]) -> Result<bool> {
     let types = query.output_types();
-    if types.len() != columns.len() {
+    let live_count = columns.iter().filter(|c| !c.dropped).count();
+    if types.len() != live_count {
         return Ok(false);
     }
-    if types.iter().zip(columns).all(|(ty, column)| has_type(*ty, column.ty)) {
+    let has_dropped = live_count != columns.len();
+    if !has_dropped && types.iter().zip(columns).all(|(ty, column)| has_type(*ty, column.ty)) {
         return Ok(true);
     }
     // What is sorted or compared is the value before the conversion.
     let sorted = !query.order_by.is_empty();
-    let QueryBody::Select(select) = &mut query.body else { return Ok(false) };
-    if sorted || !matches!(select.distinct, DistinctSpec::None) || select.target_list.len() != columns.len() {
+    let in_place = !has_dropped
+        && !sorted
+        && matches!(&query.body, QueryBody::Select(select) if matches!(select.distinct, DistinctSpec::None) && select.target_list.len() == columns.len());
+    if in_place {
+        let QueryBody::Select(select) = &mut query.body else { return Ok(false) };
+        for ((target, column), output) in select.target_list.iter_mut().zip(columns).zip(&mut query.output) {
+            if has_type(target.expr.ty, column.ty) {
+                continue;
+            }
+            let arg = BoundArg::new(target.expr.clone(), None);
+            let converted = coerce::try_coerce(b, &arg, column.ty, CastContext::Assignment, CoercionForm::Implicit)?;
+            let Some(converted) = converted else { return Ok(false) };
+            output.ty = converted.ty;
+            target.expr = converted;
+        }
+        return Ok(true);
+    }
+    if !matches!(&query.body, QueryBody::Select(_)) {
         return Ok(false);
     }
-    for ((target, column), output) in select.target_list.iter_mut().zip(columns).zip(&mut query.output) {
-        if has_type(target.expr.ty, column.ty) {
+    // Wrap `query` in an outer SELECT reading from subquery RTE "*SELECT*" (PG `check_sql_stmt_retval`).
+    let inner_output = query.output.clone();
+    let sub_cols: Vec<RangeColumn> = inner_output
+        .iter()
+        .map(|o| RangeColumn { name: o.name.clone(), ty: o.ty, dropped: false, mark: Default::default() })
+        .collect();
+    let mut target_list = Vec::with_capacity(columns.len());
+    let mut output = Vec::with_capacity(columns.len());
+    let mut live_idx = 0usize;
+    for col in columns {
+        if col.dropped {
+            let expr = BoundExpr::constant(pgarbor_types::Datum::Null, TypeId::INT4);
+            target_list.push(crate::ir::TargetEntry { expr, name: String::new(), junk: false, origin: None });
+            output.push(crate::ir::OutputColumn { name: col.name.clone(), ty: TypeId::INT4, origin: None });
             continue;
         }
-        let arg = BoundArg::new(target.expr.clone(), None);
-        let converted = coerce::try_coerce(b, &arg, column.ty, CastContext::Assignment, CoercionForm::Implicit)?;
-        let Some(converted) = converted else { return Ok(false) };
-        output.ty = converted.ty;
-        target.expr = converted;
+        let Some(inner_col) = inner_output.get(live_idx) else { return Ok(false) };
+        let attnum = i16::try_from(live_idx + 1).map_err(|_| PgError::internal("too many function output columns"))?;
+        live_idx += 1;
+        let var = BoundExpr::column(0, 1, attnum, inner_col.ty);
+        let expr = if has_type(inner_col.ty, col.ty) {
+            var
+        } else {
+            let arg = BoundArg::new(var, None);
+            let Some(converted) = coerce::try_coerce(b, &arg, col.ty, CastContext::Assignment, CoercionForm::Implicit)? else {
+                return Ok(false);
+            };
+            converted
+        };
+        target_list.push(crate::ir::TargetEntry { expr: expr.clone(), name: String::new(), junk: false, origin: None });
+        output.push(crate::ir::OutputColumn { name: col.name.clone(), ty: expr.ty, origin: None });
     }
+    let inner = std::mem::replace(
+        query,
+        BoundQuery {
+            ctes: Vec::new(),
+            body: QueryBody::Select(Box::new(BoundSelect::empty())),
+            output: Vec::new(),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        },
+    );
+    let mut outer_sel = BoundSelect::empty();
+    outer_sel.range_table.push(crate::ir::RangeEntry {
+        kind: crate::ir::RangeKind::Subquery { query: Box::new(inner) },
+        alias: "*SELECT*".to_string(),
+        written_alias: false,
+        columns: sub_cols,
+        lateral: false,
+        visible: true,
+        access: Default::default(),
+    });
+    outer_sel.from.push(crate::ir::FromItem::Range(1));
+    outer_sel.target_list = target_list;
+    query.body = QueryBody::Select(Box::new(outer_sel));
+    query.output = output;
     Ok(true)
 }
 
