@@ -23,7 +23,7 @@ export function pull(url) {
     head: { repo, sha: "a".repeat(40) },
   };
 }
-export async function checkReviews({ pool, team, actor, sam, id, clone }) {
+export async function checkReviews({ web, pool, team, actor, sam, id, clone }) {
   const original = process.env.PGARBOR_REVIEW_REPOS;
   process.env.PGARBOR_REVIEW_REPOS = config(team.id, actor.organizationId);
   const origin = "https://test.local";
@@ -42,7 +42,7 @@ export async function checkReviews({ pool, team, actor, sam, id, clone }) {
   }
   const call = (body, who = actor, from = origin) =>
     reviews(
-      pool,
+      web,
       team.id,
       who,
       new Request(

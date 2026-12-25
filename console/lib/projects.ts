@@ -19,12 +19,13 @@ export async function access(
   lock = false,
 ): Promise<Access | undefined> {
   const res = await db.query<Access>(
-    `
+    lock
+      ? "SELECT role FROM public.pga_locked_grant($1,$2,$3)"
+      : `
  SELECT m.role FROM "team" t
  JOIN "teamMember" tm ON tm."teamId"=t.id
  JOIN "member" m ON m."userId"=tm."userId" AND m."organizationId"=t."organizationId"
- WHERE t.id=$1 AND t."organizationId"=$2 AND tm."userId"=$3
- ${lock ? "FOR UPDATE OF t FOR SHARE OF tm,m" : ""}`,
+ WHERE t.id=$1 AND t."organizationId"=$2 AND tm."userId"=$3`,
     [team, actor.organizationId, actor.userId],
   );
   return res.rows[0];
@@ -162,10 +163,7 @@ export async function projects(
       "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,'queued')",
       [team, project, actor.userId],
     );
-    await db.query(
-      "SELECT graphile_worker.add_job('provision',json_build_object('id',$1::text),max_attempts:=3)",
-      [project],
-    );
+    await db.query("SELECT public.pga_enqueue_project($1)", [project]);
     await db.query("COMMIT");
     committed = true;
     return json({ id: project }, 202);

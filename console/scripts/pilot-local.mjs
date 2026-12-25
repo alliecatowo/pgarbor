@@ -14,6 +14,7 @@ import next from "next";
 
 export async function check({
   opts,
+  admin,
   dir,
   connectionString,
   userId,
@@ -122,7 +123,7 @@ export async function check({
     ).toBeVisible();
     const health = page.getByLabel("Team project health");
     await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
-    await opts.database.query(
+    await admin.query(
       "UPDATE pga_projects SET created_at=now()-interval '3 minutes' WHERE team=$1 AND status='queued'",
       [team.id],
     );
@@ -277,7 +278,7 @@ export async function check({
       .poll(
         async () =>
           (
-            await opts.database.query(
+            await admin.query(
               "SELECT 1 FROM pg_stat_activity WHERE application_name='pgarbor-browser-check'",
             )
           ).rowCount,
