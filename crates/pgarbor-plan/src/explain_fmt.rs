@@ -63,7 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
-use crate::explain::{HASH_OUTPUT, HAS_GROUPING_PROP};
+use crate::explain::{ATTACH_CTES_PROP, HASH_OUTPUT, HAS_GROUPING_PROP};
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_common::memcount::MemoryUse;
 use pgarbor_sql::ir::SubLinkKind;
@@ -984,6 +984,19 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+        for prop in &node.props {
+            if prop.key == ATTACH_CTES_PROP
+                && let PropValue::List(items) = &prop.value
+            {
+                for s in items {
+                    if let Ok(id) = s.parse::<usize>()
+                        && let Some(block) = self.cte_block(id)?
+                    {
+                        inits.push(block);
+                    }
+                }
+            }
+        }
         let mut ids = owned_subplan_ids(node);
         // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`),
         // those of a HashJoin's inner_keys belong to its synthetic `Hash` child, and those of a
@@ -1207,9 +1220,16 @@ impl<'a> Builder<'a> {
                 .iter()
                 .filter(|mem| {
                     !removed
-                        || scanned.iter().any(|&(lvl, rt, oid)| match rt {
-                            Some(rt) => (lvl, rt) == (m.input.level, mem.rt),
-                            None => !matches!(m.op, ModifyOp::Merge) && oid == mem.table.oid,
+                        || scanned.iter().any(|(lvl, rt, oid, alias)| match rt {
+                            Some(rt) => (*lvl, *rt) == (m.input.level, mem.rt),
+                            // `setrefs::finalize` clears `node.vars`, so `rt` is `None` during
+                            // post-finalization rendering; match MERGE target partitions by
+                            // `(oid, alias)` so a source scan of the same partition OID (`pt1`)
+                            // does not retain a pruned target (`partition_prune:4802`).
+                            None if matches!(m.op, ModifyOp::Merge) => {
+                                *oid == mem.table.oid && alias == &mem.table.alias
+                            }
+                            None => *oid == mem.table.oid,
                         })
                 })
                 .map(|mem| &mem.table);
@@ -1240,7 +1260,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<&NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
-        props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP);
+        props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP && p.key != ATTACH_CTES_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {
@@ -2240,19 +2260,19 @@ fn yaml_scalar(v: &Val) -> String {
 // ---------------------------------------------------------------------------------------------
 
 /// The tables that the scans under `node` read, and whether an `Append` there lost children when the plan started.
-fn scans_below(node: &PlanNode, scans: &mut Vec<(u32, Option<u32>, pgarbor_common::Oid)>, removed: &mut bool) {
-    // Match `(level, rt)` when the scan exposes a range entry so a MERGE source scan of the same
-    // partition leaf does not keep a pruned target partition in `Merge on <part>`. Fall back to
-    // table OID when the scan returns no column vars (e.g. a DELETE target scan).
-    let table_oid = match &node.kind {
-        NodeKind::SeqScan(scan) => Some(scan.table.oid),
-        NodeKind::IndexScan(scan) => Some(scan.table.oid),
-        NodeKind::BitmapHeapScan(scan) => Some(scan.table.oid),
+fn scans_below(node: &PlanNode, scans: &mut Vec<(u32, Option<u32>, pgarbor_common::Oid, String)>, removed: &mut bool) {
+    // Match `(level, rt)` when the scan exposes a range entry (pre-setrefs), or `(oid, alias)`
+    // after `setrefs::finalize` clears `node.vars`, so a MERGE source scan of the same partition
+    // leaf does not keep a pruned target partition in `Merge on <part>` (`partition_prune:4802`).
+    let table_info = match &node.kind {
+        NodeKind::SeqScan(scan) => Some((scan.table.oid, scan.table.alias.clone())),
+        NodeKind::IndexScan(scan) => Some((scan.table.oid, scan.table.alias.clone())),
+        NodeKind::BitmapHeapScan(scan) => Some((scan.table.oid, scan.table.alias.clone())),
         _ => None,
     };
-    if let Some(oid) = table_oid {
+    if let Some((oid, alias)) = table_info {
         let rt = crate::explain_names::scanned_table(node).map(|(_, rt)| rt);
-        scans.push((node.level, rt, oid));
+        scans.push((node.level, rt, oid, alias));
     }
     *removed |= matches!(&node.kind, NodeKind::Append(a) if a.removed > 0);
     for child in node.children() {
@@ -3290,5 +3310,124 @@ mod string_list_tests {
             let p_init2 = kept_in_subquery.find("InitPlan 1").expect("InitPlan 1");
             assert!(p_sq2 < p_init2, "level={sq_level}: expected OFFSET 0 InitPlan 1 inside Subquery Scan:\n{kept_in_subquery}");
         }
+    }
+
+    #[test]
+    fn merge_keeps_unpruned_target_partition_after_setrefs_clears_vars() {
+        use crate::plan::{
+            AppendNode, ChangedMember, JoinType, MergeSpec, ModifyOp, ModifyTableNode, ModifyTarget, NestedLoopNode,
+            NodeKind, SeqScan,
+        };
+        use pgarbor_catalog::model::RelKind;
+
+        let part1_target = plain_node(NodeKind::SeqScan(SeqScan {
+            table: table_ref(201, "part_abc_1", "part_abc_1"),
+            filter: None,
+            with_rowid: true,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        let target_append = plain_node(NodeKind::Append(AppendNode {
+            children: vec![part1_target],
+            merge: Vec::new(),
+            rels: Vec::new(),
+            prune: None,
+            removed: 1,
+            partitionwise: false,
+        }));
+        let part1_src = plain_node(NodeKind::SeqScan(SeqScan {
+            table: table_ref(201, "part_abc_1", "pt1"),
+            filter: None,
+            with_rowid: true,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        let join = plain_node(NodeKind::NestedLoop(Box::new(NestedLoopNode {
+            join_type: JoinType::Inner,
+            inner_unique: false,
+            outer: target_append,
+            inner: part1_src,
+            qual: None,
+            inner_params: Vec::new(),
+        })));
+        let target = ModifyTarget {
+            table: table_ref(200, "part_abc", "part_abc"),
+            rt: 1,
+            members: vec![
+                ChangedMember { rt: 4, table: table_ref(201, "part_abc_1", "part_abc_1") },
+                ChangedMember { rt: 5, table: table_ref(202, "part_abc_2", "part_abc_2") },
+            ],
+            meta: target_meta(200, "part_abc", RelKind::PartitionedTable),
+            checks: Vec::new(),
+            wco: Vec::new(),
+        };
+        let mt = plain_node(NodeKind::ModifyTable(Box::new(ModifyTableNode {
+            op: ModifyOp::Merge,
+            target,
+            input: join,
+            rowid_slot: Some(0),
+            insert: None,
+            update: None,
+            returning: Vec::new(),
+            returning_extra_from: None,
+            target_system: Vec::new(),
+            returning_system: Vec::new(),
+            returning_versions: false,
+            returning_routed_system: false,
+            returning_routed_old_system: false,
+            merge: Some(MergeSpec {
+                source_marker_slot: 1,
+                target_slots: Vec::new(),
+                on_condition: None,
+                actions: Vec::new(),
+            }),
+        })));
+        let text = super::render(&plan_of(mt, Vec::new()), &text_opts(), &super::ExplainSession::default())
+            .expect("render")
+            .join("\n");
+        assert!(text.contains("Merge on part_abc_1"), "expected live partition:\n{text}");
+        assert!(!text.contains("Merge on part_abc_2"), "unexpected pruned partition:\n{text}");
+    }
+
+    #[test]
+    fn attach_ctes_prop_attaches_cte_to_subquery_child_and_hides_marker() {
+        use crate::explain::ATTACH_CTES_PROP;
+        use crate::plan::{CteBodyPlan, CteDef, NodeKind, ProjectNode, Prop, PropValue, SeqScan, ShownProject};
+
+        let mut inner = plain_node(NodeKind::SeqScan(SeqScan {
+            table: table_ref(100, "int8_tbl", "i8"),
+            filter: None,
+            with_rowid: false,
+            system: Vec::new(),
+            needed: Vec::new(),
+            sample: None,
+            tid: None,
+        }));
+        inner.props.push(Prop { key: ATTACH_CTES_PROP.into(), value: PropValue::List(vec!["0".into()]) });
+        let mut sq = plain_node(NodeKind::Project(Box::new(ProjectNode {
+            input: inner,
+            exprs: Vec::new(),
+            scan: None,
+            shown: Some(ShownProject::Subquery { alias: "ss".into() }),
+        })));
+        sq.vars.clear();
+        let mut plan = plan_of(sq, Vec::new());
+        plan.ctes = vec![CteDef {
+            id: 0,
+            name: "t_cte".into(),
+            body: CteBodyPlan::Query(result_leaf()),
+            columns: Vec::new(),
+            materialize: true,
+        }];
+        let text = super::render(&plan, &text_opts(), &super::ExplainSession::default()).expect("render").join("\n");
+        let p_ss = text.find("Subquery Scan on ss").expect("ss");
+        let p_i8 = text.find("->  Seq Scan on int8_tbl i8").expect("i8");
+        let p_cte = text.find("CTE t_cte").expect("CTE t_cte");
+        assert!(p_ss < p_i8 && p_i8 < p_cte, "expected CTE t_cte under i8:\n{text}");
+        assert!(!text.contains(ATTACH_CTES_PROP), "internal marker leaked:\n{text}");
     }
 }
