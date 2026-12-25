@@ -27,6 +27,12 @@ ORDER BY sold DESC;
 
 **New branch** creates a named copy-on-write branch from your current branch and switches to it. Switching and comparing open fresh sessions. Commit or roll back first. Row comparisons require matching columns and types and at most 500 rows per table. A changed row appears as a removal and an addition. Duplicate counts matter and row order does not.
 
+## Share a query
+
+Choose **Open in playground** above to review the genre query, then **Load into editor** and **Run SQL**. To share your own example, choose **Share SQL** beside the copy icon and review the entire editor before choosing **Copy link**.
+
+Anyone with the URL can read the SQL, including comments and literal values. Remove sensitive information first. The link holds up to 4,096 UTF-8 bytes in the URL fragment. It includes no database file, results or branch history. Open it in a new tab to start from the original festival data. Include any setup statements your example needs.
+
 ## Take the database offline
 
 Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private. Choose **Files → Open a trusted .pga file** and **Replace workspace** to reopen it on main. [Verify a branch with the CLI](/docs/platform/).

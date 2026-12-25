@@ -43,6 +43,63 @@ try {
     await page.keyboard.press("Control+Enter");
     await expect(result.locator("td").first()).toHaveText("287");
     await expect(editor).toContainText("SELECT 1/0;");
+    if (url.pathname.replace(/\/$/, "") === "/demo") {
+      await button("Examples").click();
+      await page.getByRole("menuitem", { name: "Blank query" }).click();
+      await editor.click();
+      const sql =
+        "-- café 🌲\nUPDATE shows SET price = price + 1 WHERE id = 2 RETURNING price;";
+      await page.keyboard.insertText(sql);
+      await button("Share SQL").click();
+      const link = await page.getByLabel("SQL link").inputValue();
+      expect(link).toBe(
+        url.origin + "/demo#sql=v1." + Buffer.from(sql).toString("base64url"),
+      );
+      await page.evaluate(() =>
+        Object.defineProperty(navigator, "clipboard", {
+          value: {
+            writeText: async (value) => {
+              window.copied = value;
+            },
+          },
+        }),
+      );
+      await button("Copy link").click();
+      await expect.poll(() => page.evaluate(() => window.copied)).toBe(link);
+
+      const reader = await browser.newPage({
+        viewport: { width, height: 740 },
+      });
+      const requests = [];
+      reader.on("request", (request) => requests.push(request.url()));
+      await reader.goto(link);
+      const modal = reader.getByRole("dialog");
+      await expect(modal.locator("pre")).toHaveText(sql);
+      await expect(reader.locator(".results")).toContainText("72675", {
+        timeout: 60000,
+      });
+      expect(
+        await modal.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
+      await modal.getByText("Load into editor").click();
+      await expect(reader.locator(".cm-content")).toContainText("café 🌲");
+      await expect(reader.locator(".results tbody tr")).toHaveCount(0);
+      await expect(reader).toHaveURL(url.origin + "/demo");
+      await reader.getByRole("button", { name: "Run SQL" }).click();
+      await expect(reader.locator(".results td").first()).toHaveText("36");
+      expect(
+        requests.some((value) => value.includes(link.split("#")[1].slice(7))),
+      ).toBe(false);
+      await reader.goto(url.origin + "/demo#sql=v1._w");
+      await expect(modal).toContainText("Invalid SQL link");
+      await modal.getByText("Keep editor").click();
+      await expect(reader.locator(".results td").first()).toHaveText("36");
+      await reader.close();
+      console.log(
+        width,
+        "SQL link review, explicit execution and invalid link passed",
+      );
+    }
     if (width === 1370 && process.argv[3]) {
       const lab = await browser.newPage();
       await lab.goto(new URL("demo/", process.argv[3]).href);

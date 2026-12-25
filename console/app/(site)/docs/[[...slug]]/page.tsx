@@ -5,6 +5,7 @@ import gfm from "remark-gfm";
 import slugify from "rehype-slug";
 import docs from "@/docs.json";
 import { Frame, repo } from "../../frame";
+import { sqlPath } from "@/lib/sql-link";
 import { Snippet } from "../../interactions";
 
 type Props = { params: Promise<{ slug?: string[] }> };
@@ -47,9 +48,17 @@ export default async function Guide(props: Props) {
                 const code = node?.children[0];
                 const child =
                   code?.type === "element" ? code.children[0] : code;
+                const text =
+                  child?.type === "text" ? child.value.trimEnd() : "";
+                const festival =
+                  doc.slug === "playground" &&
+                  code?.type === "element" &&
+                  Array.isArray(code.properties.className) &&
+                  code.properties.className.includes("language-sql");
                 return (
                   <Snippet
-                    text={child?.type === "text" ? child.value.trimEnd() : ""}
+                    text={text}
+                    demo={festival ? sqlPath(text) : undefined}
                   />
                 );
               },
