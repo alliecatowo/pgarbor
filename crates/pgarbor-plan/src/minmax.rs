@@ -45,7 +45,8 @@ pub(crate) fn by_index(
     transitions: f64,
     having: Option<&BoundExpr>,
 ) -> Result<Option<PlanNode>> {
-    if !a.group_exprs.is_empty() || a.grouping_sets.is_some() || a.aggrefs.is_empty() {
+    let single_empty_set = a.grouping_sets.as_ref().is_none_or(|sets| sets.len() == 1 && sets[0].is_empty());
+    if !a.group_exprs.is_empty() || !single_empty_set || a.aggrefs.is_empty() {
         return Ok(None);
     }
     let LogicalNode::Scan(scan) = &a.input.node else { return Ok(None) };
@@ -150,18 +151,40 @@ fn first_row(st: &mut PlannerState, input: &LogicalPlan, scan: &LogicalScan, arg
     let reads = scan.reads.as_ref().map(|_| ScanReads { columns: columns_of(std::slice::from_ref(arg)), ..ScanReads::default() });
     let scan = LogicalScan { quals, reads, ..scan.clone() };
     let expr = arg.clone();
-    // Every row is first in the order of a constant, so any scan of them gives it. The test of the constant is made
-    // once, above the scan (PG `build_minmax_path`, a pseudoconstant qual).
+    // Every row is first in the order of a constant (or a column equated to an outer value/constant by a
+    // qual), so any scan of them gives it. The test of non-nullness is made once above the scan for a
+    // non-null constant, or pushed into the scan filter for a column (PG `build_minmax_path`).
     if matches!(expr.kind, ExprKind::Const(ref value) if !matches!(value, Datum::Null)) {
         let test = scan.quals.iter().position(|q| matches!(&q.kind, ExprKind::NullTest(t) if t.arg == expr && !t.is_null));
         let mut rest = scan.clone();
         let Some(test) = test.map(|at| rest.quals.remove(at)) else { return Ok(None) };
         let lp = LogicalPlan { node: LogicalNode::Scan(Box::new(rest)), ..input.clone() };
-        let below = crate::planner::plan_rows(st, &lp, 0.0)?;
+        let saved = st.wanted.replace(crate::wanted::Wanted { fraction: Some(1.0), ..Default::default() });
+        let below = crate::planner::plan_rows(st, &lp, 1.0);
+        st.wanted = saved;
+        let below = below?;
         let (vars, out, est, level) = (below.vars.clone(), below.out.clone(), below.est, below.level);
         let mut gate = st.new_node(NodeKind::Filter(Box::new(FilterNode { input: below, predicate: test, gate: true })), out);
         (gate.vars, gate.est, gate.level) = (vars, est, level);
         return Ok(Some(gate));
+    }
+    let equated_to_const_or_outer = scan.quals.iter().any(|q| {
+        let ExprKind::Op(op) = &q.kind else { return false };
+        if op.op.name != "=" || op.args.len() != 2 {
+            return false;
+        }
+        let is_fixed = |e: &BoundExpr| match &e.kind {
+            ExprKind::Const(_) => true,
+            ExprKind::Column(c) => c.levels_up > 0,
+            ExprKind::OuterRef(_) => true,
+            _ => false,
+        };
+        (op.args[0] == expr && is_fixed(&op.args[1])) || (op.args[1] == expr && is_fixed(&op.args[0]))
+    });
+    if equated_to_const_or_outer {
+        let lp = LogicalPlan { node: LogicalNode::Scan(Box::new(scan.clone())), ..input.clone() };
+        let below = crate::planner::plan_rows(st, &lp, 0.0)?;
+        return Ok(Some(below));
     }
     for nulls_first in [descending, !descending] {
         let key = SortKeySpec { expr: expr.clone(), descending, nulls_first, collation: 0, using_op: None };

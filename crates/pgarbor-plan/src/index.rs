@@ -1770,10 +1770,16 @@ fn best_way<'c>(
     let mut best: Option<(u32, Cost, Way<'c>)> = None;
     let mut offer = |on: bool, cost: Cost, ordered: bool, way: Way<'c>| {
         let disabled = u32::from(!on);
-        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| match wanted.first {
-            // Only the part up to the first row counts.
-            true => disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt(),
-            false => paths::replaces((disabled, cost), (*old_disabled, *old)),
+        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| {
+            if wanted.first {
+                // Only the part up to the first row counts.
+                disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt()
+            } else if let Some(frac) = wanted.fraction {
+                let share = (frac / rows).clamp(0.0, 1.0);
+                disabled.cmp(old_disabled).then(cost.part(share).total_cmp(&old.part(share))).is_lt()
+            } else {
+                paths::replaces((disabled, cost), (*old_disabled, *old))
+            }
         };
         if (ordered || !wanted.first) && best.as_ref().is_none_or(wins) {
             best = Some((disabled, cost, way));

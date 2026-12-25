@@ -63,7 +63,7 @@
 //!     Filter: "(a = 5)"
 //! ```
 //! (note the trailing space after `Plan:`).
-use crate::explain::HASH_OUTPUT;
+use crate::explain::{HASH_OUTPUT, HAS_GROUPING_PROP};
 use pgarbor_common::iocounts::IoCounts;
 use pgarbor_common::memcount::MemoryUse;
 use pgarbor_sql::ir::SubLinkKind;
@@ -1048,7 +1048,7 @@ impl<'a> Builder<'a> {
     fn runtime_props(&self, node: &PlanNode, actual: Option<NodeActual>) -> Vec<Prop> {
         let text = self.opts.format == ExplainFormat::Text;
         let mut props = with_removed_by_filter(&node.props, actual, text);
-        props.retain(|p| p.key != HASH_OUTPUT);
+        props.retain(|p| p.key != HASH_OUTPUT && p.key != HAS_GROUPING_PROP);
         props.retain(|p| self.opts.costs || p.key != "Foreign File Size");
         if let NodeKind::Append(a) = &node.kind {
             if a.removed > 0 {

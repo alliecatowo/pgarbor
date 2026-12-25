@@ -380,6 +380,12 @@ pub(super) fn own_paren(ctx: &DeparseCtx, paren: char, out: &mut String) {
 /// A sort, group or partition key that is not a plain column (PG `get_rule_sortgroupclause`): whatever
 /// does not bring its own parentheses gets them.
 pub(super) fn sort_key(ctx: &DeparseCtx, e: &BoundExpr, out: &mut String) -> Result<()> {
+    if !matches!(e.kind, ExprKind::Column(_) | ExprKind::Const(_)) {
+        if let Some(name) = ctx.namer.merged_column(e) {
+            out.push_str(&name);
+            return Ok(());
+        }
+    }
     let parens = match &e.kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::OuterRef(_) | ExprKind::Const(_) => false,
         ExprKind::Cast(c) if !ctx.opts.pretty_paren => matches!(c.plan.steps.first(), Some(CastStep::Func { .. })),

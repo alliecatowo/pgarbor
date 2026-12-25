@@ -1191,7 +1191,15 @@ fn hypothetical_collation_check(b: &Binder, key_expr: &Expr, hyp: &BoundArg, key
         collation_name(b, hc)?,
         collation_name(b, kc)?
     );
-    let pos = super::expr::collate_keyword_pos(b.src, key_expr).or(key.pos);
+    let mut inner = key_expr;
+    while let Expr::Nested(e) = inner {
+        inner = e;
+    }
+    let pos = match inner {
+        Expr::Collate { expr, .. } => super::expr::collate_keyword_pos(b.src, expr),
+        _ => super::expr::collate_keyword_pos(b.src, key_expr),
+    }
+    .or(key.pos);
     Err(diag::with_position(PgError::new(SqlState::COLLATION_MISMATCH, msg), pos))
 }
 

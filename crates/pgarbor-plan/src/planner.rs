@@ -686,6 +686,18 @@ pub(crate) fn subquery_paths(st: &mut PlannerState, lp: &LogicalPlan, scan: &Log
         let prune = path.prune.clone().filter(|_| !parts.is_empty());
         rel.add(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, cost, &shown) });
     }
+    // PG `flatten_simple_union_all`: propagate partial paths of a simple UNION ALL subquery
+    // when no filter stays on the subquery scan so callers above can place Partial Aggregate.
+    if crate::append::is_union_all(child_lp) && shown.quals.is_empty() && child.consider_parallel {
+        rel.consider_parallel = true;
+        for path in &child.partial {
+            let order = map_ordering(&path.order, &child_lp.vars, &shown.outs);
+            let order = if goal.every_order { order } else { rel.equal.useful(&order, goal) };
+            let parts: Vec<Rc<Path>> = path.parts.iter().map(|part| Rc::new(scan_of_subquery(st, part, part.cost, &shown))).collect();
+            let prune = path.prune.clone().filter(|_| !parts.is_empty());
+            rel.add_partial(Path { order, width, rows: path.rows * share, parts, prune, ..scan_of_subquery(st, path, path.cost, &shown) });
+        }
+    }
     Ok(rel)
 }
 

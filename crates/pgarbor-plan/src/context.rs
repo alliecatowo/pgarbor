@@ -269,6 +269,9 @@ pub struct PlannerState<'a> {
     pub(crate) fixed_values: Vec<(pgarbor_sql::ir::BoundExpr, pgarbor_sql::ir::BoundExpr)>,
     /// The grouping keys of each query level, which EXPLAIN shows as the arguments of `GROUPING`.
     pub group_keys: std::collections::HashMap<u32, Vec<pgarbor_sql::ir::BoundExpr>>,
+    /// Functionally dependent output columns appended to `group_exprs` for grouping sets
+    /// (PG carries them outside `groupingSets`; EXPLAIN omits them from `Hash Key` / `Group Key`).
+    pub dependent_group_keys: std::collections::HashMap<u32, Vec<usize>>,
     /// Level ids of the query blocks currently being built (innermost last).
     pub level_stack: Vec<u32>,
     /// Level id stamped on nodes created by [`PlannerState::new_node`]; `planner::plan_logical` sets it to
@@ -367,6 +370,7 @@ impl<'a> PlannerState<'a> {
             fixed_keys: Vec::new(),
             fixed_values: Vec::new(),
             group_keys: Default::default(),
+            dependent_group_keys: Default::default(),
             level_stack: Vec::new(),
             cur_level: 0,
             scratch: HashMap::new(),

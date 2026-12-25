@@ -312,8 +312,16 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
             // The empty set takes no hash table.
             AggStrategy::Hashed if a.rollups.iter().any(|r| !r.hashed) => "MixedAggregate".to_string(),
             AggStrategy::Hashed => "HashAggregate".to_string(),
-            // Grouping without aggregates is a node of its own (PG `Group`).
-            AggStrategy::Sorted if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() => "Group".to_string(),
+            // Grouping without aggregates is a node of its own (PG `Group`), except when `GROUPING(...)`
+            // is present (PG `parse_agg.c:265` sets `p_hasAggs = true`, producing `GroupAggregate`).
+            AggStrategy::Sorted
+                if a.aggs.is_empty()
+                    && !a.group_keys.is_empty()
+                    && a.grouping_sets.is_none()
+                    && !node.props.iter().any(|p| p.key == HAS_GROUPING_PROP) =>
+            {
+                "Group".to_string()
+            }
             AggStrategy::Sorted => "GroupAggregate".to_string(),
         },
         NodeKind::WindowAgg(_) => "WindowAgg".to_string(),
@@ -688,7 +696,7 @@ fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Resu
 fn key_text(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>) -> Result<String> {
     let text = render_one(st, e, sc)?;
     let known = sc.below.iter().any(|k| k.level == sc.level && k.expr == *e);
-    Ok(match &key_expr(st, e).kind {
+    Ok(match &pgarbor_sql::predicate::strip_relabel(key_expr(st, e)).kind {
         ExprKind::Column(_) | ExprKind::InputRef(_) => text,
         // PG prints bare constant sort keys (e.g., `Sort Key: 42, 42` in Merge Append over UNION ALL).
         ExprKind::Const(_) if !text.contains(' ') && !text.contains("::") => text,
@@ -751,6 +759,70 @@ fn strip_redundant_collate(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> 
     (arg_coll != 0 && arg_coll == c.collation).then(|| inner.clone())
 }
 
+/// Derive an expression's implicit/explicit collation for EXPLAIN `COLLATE` display, preserving
+/// non-ICU code-point collations such as `"C"` (e.g. from `name` columns like `tenk1.stringu1`)
+/// that binder `collation.rs` normalizes to 0 in IR.
+fn explain_expr_collation(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> u32 {
+    use pgarbor_types::oids;
+    let type_coll = |oid| st.ctx.env.type_info(oid).map_or(0, |t| t.collation);
+    let merge = |a: (u32, bool), b: (u32, bool)| -> (u32, bool) {
+        match (a, b) {
+            ((0, _), x) | (x, (0, _)) => x,
+            ((x, true), _) => (x, true),
+            (_, (y, true)) => (y, true),
+            ((x, false), (y, false)) if x == y || y == oids::DEFAULT_COLLATION => (x, false),
+            ((oids::DEFAULT_COLLATION, false), (y, false)) => (y, false),
+            ((x, false), _) => (x, false),
+        }
+    };
+    fn walk(st: &PlannerState<'_>, level: u32, e: &BoundExpr, type_coll: &dyn Fn(u32) -> u32, merge: &dyn Fn((u32, bool), (u32, bool)) -> (u32, bool)) -> (u32, bool) {
+        let tc = type_coll(e.ty.oid);
+        if tc == 0 {
+            return (0, false);
+        }
+        match &e.kind {
+            ExprKind::Collate(c) => (c.collation, true),
+            ExprKind::Column(c) if c.levels_up == 0 => {
+                let col = column_collation(st, level, c.rt_index, c.attnum);
+                (if col != 0 { col } else { tc }, false)
+            }
+            ExprKind::Cast(c) => {
+                if e.collation != 0 {
+                    (e.collation, false)
+                } else {
+                    let inner = walk(st, level, &c.arg, type_coll, merge);
+                    if inner.0 != 0 { inner } else { (tc, false) }
+                }
+            }
+            ExprKind::FuncCall(f) => {
+                let acc = f.args.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (if e.collation != 0 { e.collation } else { tc }, false) }
+            }
+            ExprKind::Op(o) => {
+                let acc = o.args.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (if e.collation != 0 { e.collation } else { tc }, false) }
+            }
+            ExprKind::Case(c) => {
+                let mut acc = c.arms.iter().fold((0, false), |a, w| merge(a, walk(st, level, &w.result, type_coll, merge)));
+                if let Some(el) = &c.default {
+                    acc = merge(acc, walk(st, level, el, type_coll, merge));
+                }
+                if acc.0 != 0 { acc } else { (tc, false) }
+            }
+            ExprKind::Coalesce(c) => {
+                let acc = c.iter().fold((0, false), |a, x| merge(a, walk(st, level, x, type_coll, merge)));
+                if acc.0 != 0 { acc } else { (tc, false) }
+            }
+            ExprKind::NullIf(n) => {
+                let inner = walk(st, level, &n.left, type_coll, merge);
+                if inner.0 != 0 { inner } else { (tc, false) }
+            }
+            _ => (if e.collation != 0 { e.collation } else { tc }, false),
+        }
+    }
+    walk(st, level, e, &type_coll, &merge).0
+}
+
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
 fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
@@ -762,6 +834,7 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
     // A column expression does not carry the collation of its column.
     let written = match &base.kind {
         ExprKind::Column(c) if written == 0 && c.levels_up == 0 => column_collation(st, sc.level, c.rt_index, c.attnum),
+        _ if written == 0 => explain_expr_collation(st, sc.level, base),
         _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
@@ -909,7 +982,7 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
     if let Some(sets) = &a.grouping_sets {
         let render = |st: &PlannerState<'_>, set: &[usize]| -> Result<Vec<String>> {
             let mut items = Vec::with_capacity(set.len());
-            for idx in set {
+            for idx in set.iter().filter(|i| !a.dependent.contains(i)) {
                 let e = a.group_keys.get(*idx).ok_or_else(|| PgError::internal("grouping set refers to a missing key"))?;
                 items.push(key_text(st, e)?);
             }
@@ -971,6 +1044,50 @@ fn prop_text(key: &str, text: String) -> Prop {
 
 /// What [`hash_output`] leaves with the join for the node that only the printed plan has.
 pub(crate) const HASH_OUTPUT: &str = "Hash Output";
+
+/// Internal marker set on a sorted `Aggregate` node without aggrefs when `GROUPING(...)` appears
+/// in its output or a subplan referencing it, so `node_label` prints `GroupAggregate` instead of `Group`.
+pub(crate) const HAS_GROUPING_PROP: &str = "Has Grouping";
+
+fn exprs_contain_grouping(st: &PlannerState<'_>, exprs: &[BoundExpr], visited: &mut Vec<u32>) -> bool {
+    let mut found = false;
+    let mut sub_ids = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| {
+            match &x.kind {
+                ExprKind::Grouping(_) => found = true,
+                ExprKind::SubPlan(sp) => sub_ids.push(sp.plan_id),
+                _ => {}
+            }
+            !found
+        });
+        if found {
+            return true;
+        }
+    }
+    for id in sub_ids {
+        if visited.contains(&id) {
+            continue;
+        }
+        visited.push(id);
+        if let Some(def) = st.subplans.iter().find(|d| d.id == id) {
+            if node_contains_grouping(st, &def.plan, visited) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn node_contains_grouping(st: &PlannerState<'_>, node: &PlanNode, visited: &mut Vec<u32>) -> bool {
+    let mut exprs = Vec::new();
+    crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+    let owned: Vec<BoundExpr> = exprs.into_iter().cloned().chain(node.vars.iter().cloned()).collect();
+    if exprs_contain_grouping(st, &owned, visited) {
+        return true;
+    }
+    node.children().into_iter().any(|c| node_contains_grouping(st, c, visited))
+}
 
 fn prop_list(key: &str, items: Vec<String>) -> Prop {
     Prop { key: key.to_string(), value: PropValue::List(items) }
@@ -2020,7 +2137,22 @@ fn ann_shown(
         _ => true,
     };
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
-    let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
+    let mut out = if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
+        let non_agg: Vec<Known> = under.iter().filter(|k| !matches!(k.expr.kind, ExprKind::Aggref(_))).cloned().collect();
+        values_of(st, &node.vars, &non_agg, scope, &windows, &computed)?
+    } else {
+        values_of(st, &node.vars, &under, scope, &windows, &computed)?
+    };
+    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial) {
+        for known in &mut out {
+            if matches!(known.expr.kind, ExprKind::Aggref(_)) {
+                let inner_b = known.bare.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&known.bare);
+                let inner_q = known.qualified.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(&known.qualified);
+                known.bare = format!("(PARTIAL {inner_b})");
+                known.qualified = format!("(PARTIAL {inner_q})");
+            }
+        }
+    }
     // MIN and MAX answered by InitPlans: the nodes above name the outputs, as PostgreSQL does, not the aggregates.
     let mut answered: Vec<Known> = Vec::new();
     if let NodeKind::Result(r) = &node.kind {
@@ -2155,13 +2287,26 @@ fn node_props(
             },
         };
         if let Some((exprs, lvl)) = src {
+            let is_partial_agg = matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial);
+            let is_final_agg = matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final);
+            let final_below: Vec<Known>;
+            let scope_below = if is_final_agg {
+                final_below = sc_up.below.iter().filter(|k| !matches!(k.expr.kind, ExprKind::Aggref(_))).cloned().collect();
+                final_below.as_slice()
+            } else {
+                sc_up.below
+            };
             // PG `show_plan_tlist`: Vars are prefixed only when the range table has several entries.
-            let scope = Scope { level: lvl, qualify: multi_relation(st), ..sc_up };
+            let scope = Scope { level: lvl, qualify: multi_relation(st), below: scope_below, ..sc_up };
             let mut items = Vec::with_capacity(exprs.len());
             // The mask column of grouping sets is no expression of the query.
             let mask = crate::agg::grouping_mask();
             for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
-                items.push(render_with_windows(st, e, scope, windows.to_vec())?);
+                let mut text = render_with_windows(st, e, scope, windows.to_vec())?;
+                if is_partial_agg && matches!(e.kind, ExprKind::Aggref(_)) {
+                    text = format!("PARTIAL {text}");
+                }
+                items.push(text);
             }
             if !items.is_empty() {
                 props.push(prop_list("Output", items));
@@ -2295,6 +2440,13 @@ fn node_props(
         }
         NodeKind::Aggregate(a) => {
             agg_key_props(st, &mut props, a, sc_keys)?;
+            if a.aggs.is_empty() && !a.group_keys.is_empty() && a.grouping_sets.is_none() {
+                let mut visited = Vec::new();
+                let out_has = pend.output.as_ref().is_some_and(|(exprs, _)| exprs_contain_grouping(st, exprs, &mut visited));
+                if out_has || exprs_contain_grouping(st, &node.vars, &mut visited) {
+                    props.push(Prop { key: HAS_GROUPING_PROP.to_string(), value: PropValue::Bool(true) });
+                }
+            }
             // The parts below a final step hand on states, so its aggregates are not columns of its input.
             let sc_having = if a.split == AggSplit::Final { Scope { below: &[], ..sc_up } } else { sc_up };
             push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_having)?;
