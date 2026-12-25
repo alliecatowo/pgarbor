@@ -124,40 +124,19 @@ impl PlannerInfo {
 
     /// The scan of `rel`, range entry `id` or a member of it, with the conditions `more` too.
     fn scanned(&self, rel: RelId, id: u32, more: Vec<BoundExpr>) -> Result<Option<(LogicalScan, Scanned)>> {
-        self.scanned_ordered(rel, id, more, false)
-    }
-
-    fn scanned_ordered(&self, rel: RelId, id: u32, mut more: Vec<BoundExpr>, join_first: bool) -> Result<Option<(LogicalScan, Scanned)>> {
         let r = &self.rels[rel];
         if let Some(of) = &r.member {
             let Some((scan, _)) = r.child.as_ref().and_then(|c| c.members.get(&id)) else { return Ok(None) };
             let mut scan = scan.as_ref().clone();
             let mut member = of.member.as_ref().clone();
-            if join_first {
-                // PG `indxpath.c:630-660`: join clauses precede restriction clauses in `indexclauses`.
-                let base_scan = std::mem::take(&mut scan.quals);
-                let mut combined = more.clone();
-                combined.extend(base_scan);
-                scan.quals = combined;
-                let base_member = std::mem::take(&mut member.quals);
-                more.extend(base_member);
-                member.quals = more;
-            } else {
-                scan.quals.extend(more.iter().cloned());
-                member.quals.extend(more);
-            }
+            scan.quals.extend(more.iter().cloned());
+            member.quals.extend(more);
             return Ok(Some((scan, Scanned::Member(Rc::new(member)))));
         }
         let Some(entry) = self.p.entry(id) else { return Ok(None) };
         let mut plan = entry.plan.clone();
         let LogicalNode::Scan(scan) = &mut plan.node else { return Ok(None) };
-        if join_first {
-            let base = std::mem::take(&mut scan.quals);
-            more.extend(base);
-            scan.quals = more;
-        } else {
-            scan.quals.extend(more);
-        }
+        scan.quals.extend(more);
         let scan = (**scan).clone();
         Ok(Some((scan, Scanned::Table(Rc::new(plan)))))
     }
@@ -379,7 +358,8 @@ impl PlannerInfo {
         for c in &ppi_clauses {
             checks.push(self.marked(*c, id, rt, required_outer)?);
         }
-        let Some((scan, of)) = self.scanned_ordered(rel, id, checks.clone(), true)? else { return Ok(()) };
+        // PG `createplan.c:2924` (`create_seqscan_plan`): keep `baserestrictinfo` ahead of `ppi_clauses`.
+        let Some((scan, of)) = self.scanned(rel, id, checks.clone())? else { return Ok(()) };
         let ScanSource::Table { table, .. } = &scan.source else { return Ok(()) };
         let table = table.clone();
         let loops = self.get_loop_count(st, id, required_outer)?;
@@ -910,85 +890,6 @@ mod tests {
         assert!(root.redundant_with_ec_const(0, 2, Relids::one(2)));
         // Rel 1 has no base qual from that EC -> join clause 0 must NOT be dropped (equivclass:210).
         assert!(!root.redundant_with_ec_const(0, 1, Relids::one(1)));
-        Ok(())
-    }
-
-    #[test]
-    fn scanned_ordered_places_join_quals_first() -> Result<()> {
-        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
-        let _ = &env;
-        let base_qual = BoundExpr::new(
-            ExprKind::NullTest(Box::new(pgarbor_sql::ir::NullTest {
-                arg: BoundExpr::column(0, 1, 1, TypeId::INT4),
-                is_null: false,
-                row_semantics: false,
-            })),
-            TypeId::BOOL,
-        );
-        let join_qual = super::super::equivclass::operation(&env, 96, 0, BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 2, 1, TypeId::INT4))
-            .ok_or_else(|| PgError::internal("missing int4eq"))?;
-        let lp = Rc::new(LogicalPlan {
-            node: LogicalNode::Scan(Box::new(LogicalScan {
-                rt_index: 1,
-                source: ScanSource::OneRow,
-                quals: vec![base_qual.clone()],
-                policies: Vec::new(),
-                with_rowid: false,
-                system: Vec::new(),
-                reads: None,
-            })),
-            vars: Vec::new(),
-            out: Vec::new(),
-            rels: vec![1],
-            level: 0,
-        });
-        let p = Problem {
-            level: 0,
-            entries: vec![
-                None,
-                Some(Entry {
-                    plan: (*lp).clone(),
-                    quals: Vec::new(),
-                    joins: Vec::new(),
-                    nulled_by: Relids::EMPTY,
-                    reads: Vec::new(),
-                    reads_directly: Relids::EMPTY,
-                    reads_all: Relids::EMPTY,
-                    read_by: Relids::EMPTY,
-                    rows: 1.0,
-                    node: None,
-                    others: Vec::new(),
-                    partial: Vec::new(),
-                    inherits: false,
-                }),
-            ],
-            nulls: super::super::relids::NullSets::new(),
-            base: Relids::one(1),
-            outer: Relids::EMPTY,
-            specials: Vec::new(),
-            fixed: Relids::EMPTY,
-            clauses: Vec::new(),
-            domains: Vec::new(),
-            classes: Default::default(),
-            ops: Default::default(),
-            computed: Vec::new(),
-            join_scopes: Vec::new(),
-            seen: Default::default(),
-            needed: Default::default(),
-            needed_order: Vec::new(),
-            security: 0,
-            last_serial: 0,
-            waiting: [Vec::new(), Vec::new(), Vec::new()],
-            limits: (0, 0),
-            shares: None,
-            view: None,
-        };
-        let mut root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
-        let rel = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 1.0, 4.0));
-        let (ordered, _) = root.scanned_ordered(rel, 1, vec![join_qual.clone()], true)?.expect("ordered scan");
-        assert_eq!(ordered.quals, vec![join_qual.clone(), base_qual.clone()]);
-        let (default_scan, _) = root.scanned(rel, 1, vec![join_qual.clone()])?.expect("default scan");
-        assert_eq!(default_scan.quals, vec![base_qual, join_qual]);
         Ok(())
     }
 

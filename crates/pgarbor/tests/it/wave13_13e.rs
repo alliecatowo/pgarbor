@@ -184,3 +184,31 @@ fn wave13_13e_inherit_partition_join_and_join_ec_parity() {
     drop(s);
     db.close().unwrap();
 }
+
+/// `memoize:184`: `Seq Scan` keeps `baserestrictinfo` (`t1.twenty = unique1`) ahead of
+/// `ppi_clauses` (`t1.two = two`) matching PG 18.7 `createplan.c:2924`.
+#[test]
+fn memoize_184_keeps_baserestrictinfo_before_ppi_clauses() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE m10k (unique1 int, two int, twenty int);
+         INSERT INTO m10k SELECT i, i % 2, i % 20 FROM generate_series(0, 99) i;
+         ANALYZE m10k;
+         SET enable_hashjoin = off;
+         SET enable_mergejoin = off;",
+    );
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN (COSTS OFF)
+         SELECT COUNT(*), AVG(t1.twenty) FROM m10k t1 LEFT JOIN
+         LATERAL (SELECT t1.twenty AS c1, t2.unique1 AS c2, t2.two FROM m10k t2) s
+         ON t1.two = s.two
+         WHERE s.c1 = s.c2 AND t1.unique1 < 1000;",
+    );
+    assert!(
+        plan.contains("Filter: ((t1.twenty = unique1) AND (t1.two = two))"),
+        "expected baserestrictinfo before ppi_clauses in:\n{plan}"
+    );
+}
