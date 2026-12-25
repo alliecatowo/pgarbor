@@ -10,7 +10,7 @@
 //! join output (slots found structurally in the planned node's `vars`).
 use pgarbor_common::{PgError, Result};
 use pgarbor_sql::ir::{
-    Assignment, BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
+    Assignment, BoolExpr, BoolOp, BoundExpr, BoundMerge, ColumnRef, ExprKind, MergeActionKind, MergeMatchKind, Overriding,
 };
 use pgarbor_catalog::model::GeneratedKind;
 use pgarbor_types::TypeId;
@@ -186,7 +186,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
             && !extras.identity.iter().any(|(rt, _)| rt == src_rt)
             && !extras.system.iter().any(|(rt, _)| rt == src_rt)
     });
-    let quals = simplify::simplify_quals(st, simplify::split_conjuncts(m.join_condition.clone()))?;
+    // Process sub-links in the ON condition once before planning the join so `MergeSpec::on_condition`
+    // reuses the same `SubPlan` IDs as the join instead of creating duplicate sub-plans.
+    let join_quals = {
+        let qs = simplify::simplify_quals(st, simplify::split_conjuncts(m.join_condition.clone()))?;
+        subplan::process_sublinks_in(st, qs)?
+    };
+    let quals = join_quals.clone();
     // When `pull_up_merge` reduced an INNER-join source to a bare one-row placeholder with no columns or
     // PlaceHolderVars, push the inlined join condition straight onto the target scan (matching PG 18.7).
     let bare_one_row = !by_source
@@ -295,23 +301,22 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         .collect();
     let versions = [(m.target_rt, false), (m.old_rt, true), (m.new_rt, true)];
     let rows = WholeRows { target, versions: &versions, input: &in_vars };
-    let on_condition = {
-        let c = simplify::simplify_expr(st, m.join_condition.clone())?;
-        let c = subplan::process_sublinks(st, c)?;
-        Some(remap_columns(rows.spell_out(c)?, &input_map)?)
+    let on_condition = match join_quals.len() {
+        0 => None,
+        1 => match join_quals.into_iter().next() {
+            Some(c) => Some(remap_columns(rows.spell_out(c)?, &input_map)?),
+            None => None,
+        },
+        _ => {
+            let c = BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op: BoolOp::And, args: join_quals })), TypeId::BOOL);
+            Some(remap_columns(rows.spell_out(c)?, &input_map)?)
+        }
     };
     let row_sources = last_row_sources(m);
     let mut planned_rows: Vec<Option<BoundExpr>> = vec![None; row_sources.len()];
     let mut actions: Vec<MergePlanAction> = Vec::with_capacity(m.whens.len());
     for w in &m.whens {
-        let condition = match &w.condition {
-            Some(c) => {
-                let c = simplify::simplify_expr(st, c.clone())?;
-                let c = subplan::process_sublinks(st, c)?;
-                Some(remap_columns(rows.spell_out(c)?, &input_map)?)
-            }
-            None => None,
-        };
+        // PG `planner.c:981-988` preprocesses `action->targetList` before `action->qual`.
         let kind = match &w.action {
             MergeActionKind::DoNothing => MergePlanActionKind::DoNothing,
             MergeActionKind::Delete => MergePlanActionKind::Delete,
@@ -375,6 +380,14 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
                     spec: InsertSpec { columns: kept_cols, defaults, supplied_checks: Vec::new(), generated, on_conflict: None },
                 }
             }
+        };
+        let condition = match &w.condition {
+            Some(c) => {
+                let c = simplify::simplify_expr(st, c.clone())?;
+                let c = subplan::process_sublinks(st, c)?;
+                Some(remap_columns(rows.spell_out(c)?, &input_map)?)
+            }
+            None => None,
         };
         actions.push(MergePlanAction { match_kind: w.match_kind, condition, kind });
     }
@@ -452,4 +465,215 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         merge: Some(MergeSpec { source_marker_slot: marker_slot, target_slots, on_condition, actions }),
     };
     Ok(st.new_node(NodeKind::ModifyTable(Box::new(node)), out))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pgarbor_catalog::model::RelKind;
+    use pgarbor_catalog::testing;
+    use pgarbor_common::Oid;
+    use pgarbor_sql::ir::{
+        AccessNeeded, AssignTarget, BoundMergeWhen, BoundQuery, BoundSelect, ColumnMark, FromItem, OpExpr, OpRef,
+        OutputColumn, QueryBody, RangeColumn, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn, TargetEntry,
+        TargetTable,
+    };
+    use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::Datum;
+
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+
+    const INT4: Oid = 23;
+    const INT4_EQ: Oid = 96;
+    const INT4_LT: Oid = 97;
+
+    fn scalar_sublink(val: i32) -> BoundExpr {
+        let mut sel = BoundSelect::empty();
+        sel.target_list.push(TargetEntry {
+            expr: BoundExpr::new(ExprKind::Const(Datum::Int4(val)), TypeId::INT4),
+            name: "x".to_string(),
+            junk: false,
+            origin: None,
+        });
+        let query = BoundQuery {
+            ctes: Vec::new(),
+            body: QueryBody::Select(Box::new(sel)),
+            output: vec![OutputColumn { name: "x".to_string(), ty: TypeId::INT4, origin: None }],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        BoundExpr::new(
+            ExprKind::SubLink(Box::new(SubLink {
+                kind: SubLinkKind::Scalar,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                subquery: Arc::new(query),
+            })),
+            TypeId::INT4,
+        )
+    }
+
+    fn binop(name: &str, oid: Oid, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let op = OpRef {
+            op: oid,
+            proc: 0,
+            name: name.to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), TypeId::BOOL)
+    }
+
+    fn rel_entry(oid: Oid, name: &str, alias: &str) -> RangeEntry {
+        RangeEntry {
+            kind: RangeKind::Relation {
+                oid,
+                schema: "public".to_string(),
+                name: name.to_string(),
+                rel_kind: RelKind::Table,
+                only: false,
+                pseudo: None,
+                sample: None,
+            },
+            alias: alias.to_string(),
+            written_alias: true,
+            columns: vec![RangeColumn {
+                name: "a".to_string(),
+                ty: TypeId::INT4,
+                dropped: false,
+                mark: ColumnMark::Plain,
+            }],
+            lateral: false,
+            visible: true,
+            access: AccessNeeded {
+                select: true,
+                insert: false,
+                update: false,
+                delete: false,
+                select_cols: vec![1],
+                insert_cols: Vec::new(),
+                update_cols: Vec::new(),
+                check_as: None,
+                view: None,
+                rls_wrapper: false,
+                lock: false,
+            },
+        }
+    }
+
+    #[test]
+    fn merge_on_sublink_planned_once_and_action_before_condition() -> Result<()> {
+        let (env, oids) = testing::with_tables(&[("tgt", &[("a", INT4)]), ("src", &[("a", INT4)])])?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let t_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let s_a = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let merge = BoundMerge {
+            target: TargetTable {
+                oid: oids[0],
+                namespace: 2200,
+                schema: "public".to_string(),
+                name: "tgt".to_string(),
+                kind: RelKind::Table,
+                columns: vec![TargetColumn {
+                    attnum: 1,
+                    name: "a".to_string(),
+                    ty: TypeId::INT4,
+                    dropped: false,
+                    not_null: false,
+                    collation: 0,
+                    default: None,
+                    identity: None,
+                    generated: None,
+                }],
+                checks: Vec::new(),
+                wco: Vec::new(),
+                check_as: None,
+                requires: Vec::new(),
+            },
+            target_rt: 1,
+            range_table: vec![rel_entry(oids[0], "tgt", "t"), rel_entry(oids[1], "src", "s")],
+            ctes: Vec::new(),
+            source: FromItem::Range(2),
+            join_condition: BoundExpr::new(
+                ExprKind::Bool(Box::new(BoolExpr {
+                    op: BoolOp::And,
+                    args: vec![
+                        binop("=", INT4_EQ, t_a.clone(), s_a),
+                        binop("<", INT4_LT, t_a.clone(), scalar_sublink(10)),
+                    ],
+                })),
+                TypeId::BOOL,
+            ),
+            target_quals: Vec::new(),
+            whens: vec![BoundMergeWhen {
+                match_kind: MergeMatchKind::Matched,
+                condition: Some(binop("<", INT4_LT, t_a, scalar_sublink(30))),
+                action: MergeActionKind::Update {
+                    assignments: vec![Assignment {
+                        targets: vec![AssignTarget { attnum: 1, name: "a".to_string(), ty: TypeId::INT4 }],
+                        value: scalar_sublink(20),
+                    }],
+                },
+            }],
+            returning: Vec::new(),
+            action_rt: 3,
+            old_rt: 4,
+            new_rt: 5,
+        };
+        let node = plan_merge(&mut st, &merge)?;
+        // Exactly 3 sub-plans: ON (0), UPDATE action (1), WHEN condition (2) — no duplicate ON sub-plan.
+        assert_eq!(st.subplans.len(), 3, "expected 3 subplans, got {}", st.subplans.len());
+        let NodeKind::ModifyTable(mt) = node.kind else {
+            return Err(PgError::internal("expected ModifyTable"));
+        };
+        let spec = mt.merge.ok_or_else(|| PgError::internal("expected MergeSpec"))?;
+        let mut on_ids = Vec::new();
+        if let Some(on) = &spec.on_condition {
+            on.walk(&mut |e| {
+                if let ExprKind::SubPlan(sp) = &e.kind {
+                    on_ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        assert_eq!(on_ids, vec![0]);
+        let mut act_ids = Vec::new();
+        if let MergePlanActionKind::Update(u) = &spec.actions[0].kind {
+            u.assignments[0].1.walk(&mut |e| {
+                if let ExprKind::SubPlan(sp) = &e.kind {
+                    act_ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        let mut cond_ids = Vec::new();
+        if let Some(c) = &spec.actions[0].condition {
+            c.walk(&mut |e| {
+                if let ExprKind::SubPlan(sp) = &e.kind {
+                    cond_ids.push(sp.plan_id);
+                }
+                true
+            });
+        }
+        assert_eq!(act_ids, vec![1]);
+        assert_eq!(cond_ids, vec![2]);
+        Ok(())
+    }
 }
