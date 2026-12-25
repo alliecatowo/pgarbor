@@ -194,7 +194,8 @@ fn op_selectivity(o: &OpExpr) -> f64 {
         "=" => DEFAULT_EQ_SEL,
         "<>" => NOT_EQ_SEL,
         "<" | "<=" | ">" | ">=" => DEFAULT_INEQ_SEL,
-        "~~" | "!~~" | "~~*" | "!~~*" | "~" | "!~" | "~*" | "!~*" => DEFAULT_MATCH_SEL,
+        "~~" | "~~*" | "~" | "~*" => DEFAULT_MATCH_SEL,
+        "!~~" | "!~~*" | "!~" | "!~*" => 1.0 - DEFAULT_MATCH_SEL,
         _ => DEFAULT_UNK_SEL,
     }
 }
@@ -576,6 +577,13 @@ mod tests {
         assert!(close(selectivity(&opx(">", col(1), int(1)))?, 1.0 / 3.0));
         assert!(close(selectivity(&opx("<>", col(1), int(1)))?, 0.995));
         assert!(close(selectivity(&opx("~~", col(1), int(1)))?, 0.005));
+        assert!(close(selectivity(&opx("~~*", col(1), int(1)))?, 0.005));
+        assert!(close(selectivity(&opx("~", col(1), int(1)))?, 0.005));
+        assert!(close(selectivity(&opx("~*", col(1), int(1)))?, 0.005));
+        assert!(close(selectivity(&opx("!~~", col(1), int(1)))?, 0.995));
+        assert!(close(selectivity(&opx("!~~*", col(1), int(1)))?, 0.995));
+        assert!(close(selectivity(&opx("!~", col(1), int(1)))?, 0.995));
+        assert!(close(selectivity(&opx("!~*", col(1), int(1)))?, 0.995));
         assert!(close(selectivity(&opx("+", col(1), int(1)))?, 0.005));
         assert!(close(selectivity(&and(vec![opx(">", col(1), int(1)), opx("<", col(1), int(9))]))?, 0.005));
         // Reversed operands: 1 < a is a lower bound on a, so it pairs with a < 9.
