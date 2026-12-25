@@ -1,0 +1,21 @@
+groups:
+  - name: recovery
+    rules:
+      - alert: RecoveryMonitorStale
+        expr: absent(pgarbor_recovery_observed_seconds) or abs(time() - pgarbor_recovery_observed_seconds) > 45
+        for: 30s
+        labels: {severity: critical}
+        annotations:
+          summary: Recovery evidence is unavailable. Check the host monitor, scrape and clock.
+      - alert: BackupUnavailable
+        expr: pgarbor_recovery_backup_ok == 0 or pgarbor_recovery_backup_deadline_seconds <= time()
+        for: 15s
+        labels: {severity: critical}
+        annotations:
+          summary: Check backup freshness and archive integrity. Run backup-status and verify the schedule.
+      - alert: RestoreDrillOverdue
+        expr: pgarbor_recovery_restore_deadline_seconds <= time()
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: Run an isolated restore check and record the verified report on the stack host.

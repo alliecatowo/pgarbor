@@ -56,7 +56,7 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 
 One API change, one UI change, one database snapshot. In the [private Next.js pilot](console/#team-project-pilot), an organization owner enables projects for a team. The team can then pin both pull requests to a verified file. Reviewers can inspect the proposed SQL on a private copy and take the database offline.
 
-[Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot)
+[Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot) · [Track backup and restore deadlines](console/STACK.md#monitor-backups-and-restore-drills)
 
 The public console runs in your browser. Team sharing requires a private deployment. Managed subscriptions are coming soon.
 

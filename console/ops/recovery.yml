@@ -1,0 +1,24 @@
+services:
+  collector:
+    image: prom/node-exporter@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
+    command: ["--collector.disable-defaults", "--collector.textfile", "--collector.textfile.directory=/gauges", "--web.disable-exporter-metrics"]
+    read_only: true
+    volumes:
+      - ${PGARBOR_RECOVERY_GAUGES:?Set the numeric gauge directory}:/gauges:ro
+  alertmanager:
+    extends: {file: services.yml, service: alertmanager}
+  prometheus:
+    extends: {file: services.yml, service: prometheus}
+    volumes:
+      - ./recovery-prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./recovery-alerts.yml:/etc/prometheus/alerts.yml:ro
+  grafana:
+    extends: {file: services.yml, service: grafana}
+    volumes:
+      - ./recovery.json:/var/lib/pgarbor/projects.json:ro
+networks:
+  default:
+    internal: true
+  frontend: {}
+volumes:
+  notifications: {}

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { checkObjectStore } from "./archive-s3-check.mjs";
+import { health, healthy } from "./backup-health.mjs";
 import { coverage } from "../lib/coverage.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -15,6 +16,8 @@ export async function checkArchive({ env, file, download, inspect }) {
       timeout: 90000,
     }).trim();
   const op = (mode) => run(process.execPath, ["scripts/stack.mjs", mode]);
+  const metrics = () => health(file("."));
+  assert.equal(healthy(metrics()), false);
   const archive = file("archives");
   const identity = file("restore-key");
   run("age-keygen", ["-o", identity]);
@@ -27,6 +30,11 @@ export async function checkArchive({ env, file, download, inspect }) {
   assert.throws(() => op("backup-status"));
   const receipt = JSON.parse(op("backup"));
   assert.equal(receipt.recipient, recipient);
+  assert.equal(metrics().backup_ok, 1);
+  assert.equal(metrics().restored_seconds, 0);
+  assert.equal(healthy(metrics()), false);
+  const expired = health(file("."), Date.now() + 25 * 3600000);
+  assert.ok(expired.backup_deadline_seconds < expired.observed_seconds);
   assert.deepEqual(JSON.parse(op("backup-status")), receipt);
   assert.deepEqual(
     JSON.parse(await readFile(file(receipt.object + ".json"))),
@@ -128,6 +136,7 @@ export async function checkArchive({ env, file, download, inspect }) {
   }
   await writeFile(join(archive, receipt.object), "damaged");
   assert.throws(() => op("backup-status"));
+  assert.equal(metrics().backup_ok, 0);
   await inspect("Backup check failed");
   const config = file("archive.json");
   await writeFile(

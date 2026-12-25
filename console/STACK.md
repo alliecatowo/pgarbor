@@ -137,6 +137,24 @@ mise run stack backup-status
 
 The first command records the operator's assertion. It compares the archive identity, checksum, timing, project count and byte count with the latest receipt. The report has no digital signature. Accept it only from a trusted operator. A new archive needs its own check. The second command rechecks the stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
 
+## Monitor backups and restore drills
+
+Run `mise run stack backup-health` under the stack account for a local check. It prints six numeric fields and exits nonzero when backup or restore evidence is missing, invalid, failed or overdue. It reads private files, so it works while PostgreSQL is stopped. Continue scheduling `backup` and `backup-status` for the remote work. This check performs no network requests and cannot detect remote changes since the last read-back.
+
+For continuous monitoring, set a dedicated `GF_SECURITY_ADMIN_PASSWORD` through your secret manager. Run `mise run stack monitor` in a separate supervised process with the same `PGARBOR_STACK_HOME`. Open [Recovery](http://127.0.0.1:3002/d/pgarbor-recovery) as admin. Set `PGARBOR_RECOVERY_PORT` to select another loopback port. Use one monitor per stack. This is independent of the [fleet dashboard](README.md#monitor-the-private-pilot) and needs no database network or credentials.
+
+The host checks the private files every ten seconds. A read-only directory containing numeric gauges is the only stack data mounted into the exporter. The monitor runs a separate Prometheus, Grafana and Alertmanager project. External notifications are off by default. For operator delivery configure [the HTTPS webhook file](README.md#route-operator-alerts) before starting this monitor. Include the printed Compose project name when managing its containers. Test notification delivery with a disposable workspace before using it for on-call response.
+
+| Alert | Action |
+| --- | --- |
+| BackupUnavailable | Run `mise run stack backup-status`. Check archive permissions, receipt binding, disk space and writer schedule. The earlier of the current and recorded `maxAgeHours` limits applies, measured from the start of the dump. |
+| RestoreDrillOverdue | Run [a restore drill](#test-recovery-on-a-separate-host) and [record the result](#record-a-successful-restore). The default interval is seven days. Set `maxRestoreAgeHours` in `archive.json` to a whole number from 1 to 2160 to change it. |
+| RecoveryMonitorStale | Check the host process, clock, textfile collector and scrape. Treat all displayed measurements as unknown while the source is stale. Monitor the host independently for complete outages. |
+
+Recording a drill now saves `last-tested-backup.json` next to its private per-archive evidence. After upgrading, record a trusted drill for the latest backup to initialize this history. A newer backup preserves the previous drill deadline. Changing origin, issuer, recipient or archive destination requires a fresh drill. A recent drill demonstrates recovery of the tested snapshot only. Check individual files in team coverage.
+
+For an isolated alert and dashboard drill run `mise run stack monitor-check`. It uses synthetic evidence, temporary containers and no operator destination. Run `mise run stack check` for the full encrypted backup and restore exercise.
+
 ## Check team coverage
 
 In **Teams → Database projects**, owners and admins who belong to the team can expand the backup summary. Choose **Refresh projects** after an operator check. Times use UTC. Only ready projects count toward coverage.
