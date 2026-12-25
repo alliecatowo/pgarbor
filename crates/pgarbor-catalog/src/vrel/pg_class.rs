@@ -571,6 +571,9 @@ fn sequence_class_cols(seq: &Sequence) -> ClassCols {
 fn partition_bound_datum(snap: &CatalogSnapshot, env: &CatalogEnv, io: &IoConfig, rel: &Relation) -> Result<Datum> {
     let Some((parent, text)) = &rel.partition_of else { return Ok(Datum::Null) };
     let Some(parent) = snap.relation(*parent) else { return Ok(Datum::Null) };
+    if let Some(tree) = crate::nodetree::partition_bound(env, parent, text) {
+        return Ok(d::text(&tree));
+    }
     let bound = crate::partition::PartitionBound::parse(text)?;
     Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)))
 }
