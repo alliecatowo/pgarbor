@@ -271,14 +271,34 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
     // PG `select_mergejoin_clauses` disregards constant clauses, so `FULL JOIN .. ON TRUE` or `ON FALSE` is a join
     // without keys: a hash join with one bucket does it.
     let full = j.join_type == JoinType::Full;
-    // An equality of two types (`date = timestamp`) is no key here. PG merges or hashes on it, so the join runs, with
-    // the equality as a join condition of the one bucket. A merge join takes no other kind of condition beside it.
-    let mergeable = |q: &BoundExpr| match two_types(q, &j.left.rels, &j.right.rels) {
-        Some(op) => op.can_merge,
-        None => matches!(q.kind, ExprKind::Const(_)),
+    // An equality of two types (`date = timestamp`) or a user-defined merge/hash operator is no key here. PG merges or
+    // hashes on it, so the join runs with the equality as a join condition of the one bucket. A clause with the inner
+    // operand on the left requires a valid commutator (PG `joinpath.c:2371-2373, 2671-2676`).
+    let full_dir_ok = |swapped: bool| {
+        if !full || !keys.is_empty() {
+            return true;
+        }
+        let mut all_merge = true;
+        let mut any_hash = false;
+        for q in &residual {
+            match two_types_in(st, q, &j.left.rels, &j.right.rels) {
+                Some(op) => {
+                    let outer_is_left = op.left_is_first != swapped;
+                    if !outer_is_left && !op.has_commutator {
+                        all_merge = false;
+                        continue;
+                    }
+                    all_merge &= op.can_merge;
+                    any_hash |= op.can_hash;
+                }
+                None => all_merge &= matches!(q.kind, ExprKind::Const(_)),
+            }
+        }
+        all_merge || any_hash
     };
-    let hashable = |q: &BoundExpr| two_types(q, &j.left.rels, &j.right.rels).is_some_and(|op| op.can_hash);
-    if full && keys.is_empty() && !residual.iter().all(mergeable) && !residual.iter().any(hashable) {
+    let forward_ok = full_dir_ok(false);
+    let reverse_ok = full_dir_ok(true);
+    if full && keys.is_empty() && !forward_ok && !reverse_ok {
         return Err(full_join_error());
     }
     let left = planner::plan_logical(st, &left_side)?;
@@ -308,7 +328,8 @@ pub fn plan_join(st: &mut PlannerState, j: &LogicalJoin, fraction: f64) -> Resul
             (JoinType::Semi | JoinType::Anti, true) => continue,
             (jt, _) => jt,
         };
-        join_ways(st, seen, outer, inner, &quals, &residual, swapped, &mut offer)?;
+        let allow_keyless_full = if swapped { !forward_ok && reverse_ok } else { forward_ok };
+        join_ways(st, seen, outer, inner, &quals, &residual, swapped, allow_keyless_full, &mut offer)?;
     }
     let Some(way) = best else { return Err(PgError::internal("no way to join two inputs")) };
 
@@ -380,6 +401,7 @@ fn join_ways(
     quals: &[BoundExpr],
     residual: &[BoundExpr],
     swapped: bool,
+    allow_keyless_full: bool,
     offer: &mut dyn FnMut(JoinWay),
 ) -> Result<()> {
     let options = &st.ctx.options;
@@ -473,8 +495,9 @@ fn join_ways(
         }
     }
 
-    // Hash joins.
-    if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full) {
+    // Hash joins. For keyless FULL JOIN, keep the syntactic left side as outer so unmatched row order matches PG 18.7
+    // `Merge Full Join` (swapping only when a non-commutable operator requires the reversed side on the left).
+    if (nkeys > 0 && hashable(st, inner.keys)?) || (nkeys == 0 && join == JoinType::Full && allow_keyless_full) {
         let (buckets, batches) = hash_table(i.rows, i.width, hash_mem);
         let keys: Vec<Option<&BoundExpr>> = inner.keys.iter().map(Some).collect();
         let (mut bucket, joint) = join_size::joint_bucket(st, inner.plan.level, &keys, |rt| crate::narrow::scan_of(inner.plan, rt))?;
@@ -723,15 +746,36 @@ fn equi_candidate(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rel
     Ok(Some(EquiKey { left: left.clone(), right: right.clone(), op: op.op.clone() }))
 }
 
-/// The operator of `q` if it equates a value of one input with a value of another type of the other one and can merge
-/// or hash.
-pub(crate) fn two_types(q: &BoundExpr, left_rels: &[u32], right_rels: &[u32]) -> Option<&'static BuiltinOperator> {
-    let op = equality_of_two_types(q)?;
+struct TwoTypeOp {
+    can_merge: bool,
+    can_hash: bool,
+    has_commutator: bool,
+    /// `true` when the left operand of `=` reads `left_rels` and the right operand reads `right_rels`.
+    left_is_first: bool,
+}
+
+/// Look up an equality operator (builtin or user-defined) spanning `left_rels` and `right_rels` that can merge or hash.
+fn two_types_in(st: &PlannerState, q: &BoundExpr, left_rels: &[u32], right_rels: &[u32]) -> Option<TwoTypeOp> {
     let ExprKind::Op(o) = &q.kind else { return None };
     let [a, b] = o.args.as_slice() else { return None };
+    let op = st.ctx.env.operator_info(o.op.op)?;
+    if op.name != "=" || (!op.can_merge && !op.can_hash) {
+        return None;
+    }
     let (ra, rb) = (expr_relids(a), expr_relids(b));
-    let split = within(&ra, left_rels) && within(&rb, right_rels) || within(&ra, right_rels) && within(&rb, left_rels);
-    split.then_some(op)
+    let left_is_first = if within(&ra, left_rels) && within(&rb, right_rels) {
+        true
+    } else if within(&ra, right_rels) && within(&rb, left_rels) {
+        false
+    } else {
+        return None;
+    };
+    Some(TwoTypeOp {
+        can_merge: op.can_merge,
+        can_hash: op.can_hash,
+        has_commutator: op.commutator != 0,
+        left_is_first,
+    })
 }
 
 /// The operator of `q` if it is an equality of two types that can merge or hash.
@@ -1502,6 +1546,141 @@ mod tests {
             err.message,
             "FULL JOIN is only supported with merge-joinable or hash-joinable join conditions"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn keyless_full_join_on_false_keeps_syntactic_order() -> Result<()> {
+        let (env, oids) = testing::with_tables(&[
+            ("small_r", &[("a", INT4)]),
+            ("big_l", &[("a", INT4)]),
+        ])?;
+        use pgarbor_catalog::model::stats::RowsWritten;
+        let big = oids[1];
+        let written = move |t: Oid| {
+            let rows = if t == big { 10_000 } else { 2 };
+            Ok(Some(RowsWritten { rows, versions: rows }))
+        };
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: Some(Box::new(written)),
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let j = LogicalJoin {
+            join_type: JoinType::Full,
+            left: table_plan(1, oids[1], 1),
+            right: table_plan(2, oids[0], 1),
+            quals: vec![BoundExpr::bool_const(false)],
+            lateral: false,
+            above: None,
+            from_list: None,
+        };
+        let node = plan_join(&mut st, &j, 0.0)?;
+        match &node.kind {
+            NodeKind::HashJoin(h) => {
+                assert_eq!(h.join_type, JoinType::Full);
+                assert!(h.outer_keys.is_empty());
+                assert!(h.inner_keys.is_empty());
+                assert_eq!(h.outer.vars, vec![col(1, 1)]);
+                assert_eq!(h.inner.vars, vec![col(2, 1)]);
+            }
+            other => return Err(PgError::internal(format!("expected keyless HashJoin, got {other:?}"))),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn full_join_with_non_commutable_user_operator_swaps_to_valid_side() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mk_table = |name: &str, col_name: &str| CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new(col_name, TypeId::of(INT4))],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&mk_table("t1", "b")).map(|_| ()))?;
+        let (_, env) = testing::run(&mut kv, &env, |t| t.create_table(&mk_table("t2", "a")).map(|_| ()))?;
+        let int4_tn = TypeName {
+            schema: None,
+            name: "int4".to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let op_name = QName { schema: Some("public".to_string()), name: "=".to_string() };
+        let defs = vec![
+            def("procedure", Some(DefVal::Oper(QName { schema: Some("pg_catalog".to_string()), name: "int4eq".to_string() }))),
+            def("leftarg", Some(DefVal::Type { tn: int4_tn.clone(), setof: false, qname: None })),
+            def("rightarg", Some(DefVal::Type { tn: int4_tn, setof: false, qname: None })),
+            def("merges", None),
+        ];
+        let mut op_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            op_oid = t.create_operator(&op_name, &defs)?;
+            Ok(())
+        })?;
+        let t1_oid = env.snapshot().user_relations().find(|r| r.name == "t1").map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing t1"))?;
+        let t2_oid = env.snapshot().user_relations().find(|r| r.name == "t2").map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing t2"))?;
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_hashjoin: false, enable_mergejoin: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        // `t2.a = t1.b` has `t2` on the left of a non-commutable user merge operator.
+        // Distinct type OIDs keep it out of `extract_equi_keys` so `two_types_in` handles it.
+        let mut left = table_plan(1, t1_oid, 1);
+        let mut t1_col = col(1, 1);
+        t1_col.ty = TypeId::of(pgarbor_common::FIRST_NORMAL_OID + 40);
+        left.vars = vec![t1_col.clone()];
+        let j = LogicalJoin {
+            join_type: JoinType::Full,
+            left,
+            right: table_plan(2, t2_oid, 1),
+            quals: vec![binop("=", op_oid, col(2, 1), t1_col)],
+            lateral: false,
+            above: None,
+            from_list: None,
+        };
+        let node = plan_join(&mut st, &j, 0.0)?;
+        // Must NOT return 0A000; must swap so t2 (rt 2) is outer and Project restores t1 ++ t2 order.
+        match &node.kind {
+            NodeKind::Project(p) => match &p.input.kind {
+                NodeKind::HashJoin(h) => {
+                    assert_eq!(h.join_type, JoinType::Full);
+                    assert_eq!(h.outer.vars, vec![col(2, 1)]);
+                }
+                other => return Err(PgError::internal(format!("expected HashJoin under Project, got {other:?}"))),
+            },
+            other => return Err(PgError::internal(format!("expected Project restoring left++right order, got {other:?}"))),
+        }
         Ok(())
     }
 

@@ -31,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
 use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
 use pgarbor_types::{Datum, TypeId};
@@ -300,6 +300,9 @@ struct Probe {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
+    /// Keyless FULL JOIN with constant-false/null qual: emit unmatched inner rows before outer rows,
+    /// matching PG 18.7 `Merge Full Join` (`mj_ConstFalseJoin`).
+    InnerFirst,
     /// Pull outer rows and probe them.
     Probe,
     /// Outer side exhausted: emit never-matched inner rows (Right/Full).
@@ -401,6 +404,20 @@ impl HashJoinOp {
         })
     }
 
+    /// Whether this is a single-worker keyless `FULL JOIN` with a constant FALSE/NULL join filter.
+    /// PG 18.7 plans it as `Merge Full Join` (`mj_ConstFalseJoin`), which emits all unmatched inner
+    /// rows before unmatched outer rows.
+    fn keyless_inner_first(&self) -> bool {
+        self.shared.is_none()
+            && self.join_type == JoinType::Full
+            && self.outer_keys.is_empty()
+            && self.inner_keys.is_empty()
+            && matches!(
+                &self.qual,
+                Some(q) if matches!(q.kind, ExprKind::Const(Datum::Bool(false) | Datum::Null))
+            )
+    }
+
     /// Whether the join has no rows, known without one of its inputs. PostgreSQL does not read that input then.
     fn start(&mut self, ex: &mut Executor) -> Result<bool> {
         let pads_outer = matches!(self.join_type, JoinType::Left | JoinType::Full | JoinType::Anti);
@@ -413,6 +430,10 @@ impl HashJoinOp {
             }
         }
         self.build(ex)?;
+        if self.keyless_inner_first() {
+            self.phase = Phase::InnerFirst;
+            self.tail_pos = 0;
+        }
         let empty = self.data.is_empty();
         if let Some(handle) = &mut self.shared {
             handle.build_done = true;
@@ -489,6 +510,19 @@ impl RowSource for HashJoinOp {
             }
             match self.phase {
                 Phase::Done => return Ok(None),
+                Phase::InnerFirst => {
+                    while self.tail_pos < self.data.len() {
+                        let i = self.tail_pos;
+                        self.tail_pos += 1;
+                        let inner = self.data.row(i);
+                        let mut row = vec![Datum::Null; self.outer_width];
+                        row.extend(inner.iter().cloned());
+                        return Ok(Some(row));
+                    }
+                    self.phase = Phase::Probe;
+                    self.tail_pos = 0;
+                    continue;
+                }
                 Phase::Tail => {
                     while self.tail_pos < self.data.len() {
                         let i = self.tail_pos;
@@ -518,7 +552,7 @@ impl RowSource for HashJoinOp {
                         Probe { row, key, next_cand: 0, matched: false }
                     }
                     None => {
-                        if self.need_tail && !self.data.is_empty() {
+                        if self.need_tail && !self.data.is_empty() && !self.keyless_inner_first() {
                             let emit_tail = match &mut self.shared {
                                 Some(handle) => {
                                     let winner = handle.table.finish_probe(ex)?;
@@ -540,12 +574,26 @@ impl RowSource for HashJoinOp {
             // Examine the next candidate of this outer row's bucket (one per loop turn, so output
             // stays lazy and interrupts are polled between candidates). PG's `nodeHash.c` adds each
             // inner tuple at the head of its chain, so the newest inner row is the first candidate.
-            let cand = probe
-                .key
-                .as_ref()
-                .and_then(|k| self.data.bucket(k))
-                .and_then(|bucket| bucket.len().checked_sub(probe.next_cand + 1).and_then(|at| bucket.get(at)))
-                .copied();
+            // Keyless FULL JOIN stands in for PG's `Merge Full Join`: constant-false/null emits
+            // inner rows first and skips probing; otherwise walk forward in scan order.
+            let keyless_full = self.join_type == JoinType::Full && self.outer_keys.is_empty() && self.inner_keys.is_empty();
+            let cand = if self.keyless_inner_first() {
+                None
+            } else {
+                probe
+                    .key
+                    .as_ref()
+                    .and_then(|k| self.data.bucket(k))
+                    .and_then(|bucket| {
+                        let at = if keyless_full {
+                            Some(probe.next_cand)
+                        } else {
+                            bucket.len().checked_sub(probe.next_cand + 1)
+                        };
+                        at.and_then(|i| bucket.get(i))
+                    })
+                    .copied()
+            };
             match cand {
                 Some(idx) => {
                     probe.next_cand += 1;
@@ -627,7 +675,7 @@ impl RowSource for HashJoinOp {
             self.data.clear_local();
             self.inner.rescan(ex, params)?;
         }
-        self.phase = Phase::Probe;
+        self.phase = if self.keyless_inner_first() { Phase::InnerFirst } else { Phase::Probe };
         self.first_outer = None;
         self.probe = None;
         self.pending.clear();
@@ -971,6 +1019,89 @@ mod tests {
             assert_eq!(first, second);
             Ok(())
         })
+    }
+
+    #[test]
+    fn keyless_full_join_matches_pg_merge_full_join_order() -> Result<()> {
+        let nulls = || vec![Datum::Null, Datum::Null];
+        let outer = vec![int_row(Some(1), 10), int_row(Some(2), 11)];
+        let inner = vec![int_row(Some(3), 20), int_row(Some(4), 21)];
+        for q in [BoundExpr::bool_const(false), BoundExpr::null(TypeId::BOOL)] {
+            let mut op = HashJoinOp::new(
+                JoinType::Full,
+                src(outer.clone()),
+                src(inner.clone()),
+                Vec::new(),
+                Vec::new(),
+                Some(q),
+                2,
+                2,
+            )?;
+            let want = vec![
+                cat(nulls(), int_row(Some(3), 20)),
+                cat(nulls(), int_row(Some(4), 21)),
+                cat(int_row(Some(1), 10), nulls()),
+                cat(int_row(Some(2), 11), nulls()),
+            ];
+            with_executor(|ex| {
+                assert_eq!(drain(&mut op, ex)?, want);
+                assert_eq!(op.removed, 0);
+                // Rescan with unchanged epoch reuses the built table and replays inner-first order.
+                op.rescan(ex, &[])?;
+                assert_eq!(drain(&mut op, ex)?, want);
+                Ok(())
+            })?;
+        }
+        // Empty outer and empty inner edge cases with ON FALSE.
+        let mut empty_outer = HashJoinOp::new(
+            JoinType::Full,
+            src(Vec::new()),
+            src(inner.clone()),
+            Vec::new(),
+            Vec::new(),
+            Some(BoundExpr::bool_const(false)),
+            2,
+            2,
+        )?;
+        assert_eq!(
+            with_executor(|ex| drain(&mut empty_outer, ex))?,
+            vec![cat(nulls(), int_row(Some(3), 20)), cat(nulls(), int_row(Some(4), 21))]
+        );
+        let mut empty_inner = HashJoinOp::new(
+            JoinType::Full,
+            src(outer.clone()),
+            src(Vec::new()),
+            Vec::new(),
+            Vec::new(),
+            Some(BoundExpr::bool_const(false)),
+            2,
+            2,
+        )?;
+        assert_eq!(
+            with_executor(|ex| drain(&mut empty_inner, ex))?,
+            vec![cat(int_row(Some(1), 10), nulls()), cat(int_row(Some(2), 11), nulls())]
+        );
+        // ON TRUE walks the inner bucket in scan order.
+        let mut on_true = HashJoinOp::new(
+            JoinType::Full,
+            src(outer),
+            src(inner),
+            Vec::new(),
+            Vec::new(),
+            None,
+            2,
+            2,
+        )?;
+        assert_eq!(
+            with_executor(|ex| drain(&mut on_true, ex))?,
+            vec![
+                cat(int_row(Some(1), 10), int_row(Some(3), 20)),
+                cat(int_row(Some(1), 10), int_row(Some(4), 21)),
+                cat(int_row(Some(2), 11), int_row(Some(3), 20)),
+                cat(int_row(Some(2), 11), int_row(Some(4), 21)),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
