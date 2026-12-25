@@ -909,9 +909,10 @@ impl Source {
                 insert_rows(ins, &mut sel)?;
             }
             BoundStatement::Update(upd) => {
-                sel.range_table = dml_range_table(b, &upd.range_table, upd.target_rt, rel)?;
+                let (range_table, remaining) = dml_range_table(b, &upd.range_table, upd.target_rt, rel, &upd.policies)?;
+                sel.range_table = range_table;
                 sel.from = std::iter::once(FromItem::Range(upd.target_rt)).chain(upd.from.clone()).collect();
-                sel.where_ = with_policies(rel, &upd.policies, &upd.where_);
+                sel.where_ = with_policies(rel, &remaining, &upd.where_);
                 sel.target_list = old_columns(rel, upd.target_rt);
                 let first_new = sel.target_list.len();
                 for c in &rel.columns {
@@ -940,9 +941,10 @@ impl Source {
                 }
             }
             BoundStatement::Delete(del) => {
-                sel.range_table = dml_range_table(b, &del.range_table, del.target_rt, rel)?;
+                let (range_table, remaining) = dml_range_table(b, &del.range_table, del.target_rt, rel, &del.policies)?;
+                sel.range_table = range_table;
                 sel.from = std::iter::once(FromItem::Range(del.target_rt)).chain(del.using.clone()).collect();
-                sel.where_ = with_policies(rel, &del.policies, &del.where_);
+                sel.where_ = with_policies(rel, &remaining, &del.where_);
                 sel.target_list = old_columns(rel, del.target_rt);
                 sel.target_list.extend(nulls("new"));
             }
@@ -1006,7 +1008,15 @@ fn old_columns(rel: &Relation, rt: u32) -> Vec<TargetEntry> {
 }
 
 /// The range table of an UPDATE / DELETE as a query reads it: a view target is expanded.
-fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Relation) -> Result<Vec<RangeEntry>> {
+/// When a `security_barrier` view with rules sits under another `security_barrier` view, PG 18.7
+/// keeps the outer barrier quals on the inner view's subquery scan (bug #17972).
+fn dml_range_table(
+    b: &mut Binder,
+    rt: &[RangeEntry],
+    target_rt: u32,
+    rel: &Relation,
+    policies: &[BoundExpr],
+) -> Result<(Vec<RangeEntry>, Vec<BoundExpr>)> {
     let mut range_table = rt.to_vec();
     let entry = (target_rt as usize)
         .checked_sub(1)
@@ -1014,11 +1024,75 @@ fn dml_range_table(b: &mut Binder, rt: &[RangeEntry], target_rt: u32, rel: &Rela
         .ok_or_else(|| PgError::internal("DML target range entry missing"))?;
     // `privileges_of` covers what the statement needs on its target; the rows read for the rules need nothing.
     entry.access = AccessNeeded { check_as: entry.access.check_as, ..AccessNeeded::default() };
+    let mut remaining = policies.to_vec();
     if rel.kind == RelKind::View {
-        let query = super::view_dml::bind_view_query(b, rel)?;
+        let mut query = super::view_dml::bind_view_query(b, rel)?;
+        if super::ddl_view::is_security_barrier(rel) && !policies.is_empty() {
+            entry.access.view = Some(rel.oid);
+            remaining = push_policies_into_view(&mut query, target_rt, &remaining)?;
+        }
         entry.kind = RangeKind::Subquery { query: Box::new(query) };
     }
-    Ok(range_table)
+    Ok((range_table, remaining))
+}
+
+/// Push outer `security_barrier` policies into a bare single-SELECT ruled `security_barrier` view
+/// when safe (no WHERE/GROUP BY/HAVING/DISTINCT/LIMIT/OFFSET/windows/aggs/SRFs and column refs map
+/// directly to non-sublink target entries). Unpushed policies stay in the returned `Vec`.
+fn push_policies_into_view(query: &mut BoundQuery, target_rt: u32, policies: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    let can_push = query.ctes.is_empty()
+        && query.order_by.is_empty()
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && !query.limit_all
+        && query.locking.is_empty();
+    let QueryBody::Select(sel) = &mut query.body else { return Ok(policies.to_vec()) };
+    let bare = can_push
+        && sel.where_.is_none()
+        && sel.having.is_none()
+        && sel.group_by.exprs.is_empty()
+        && sel.group_by.sets.is_none()
+        && matches!(sel.distinct, crate::ir::DistinctSpec::None)
+        && sel.windows.is_empty()
+        && !sel.has_aggs
+        && !sel.has_windows
+        && !sel.has_target_srfs;
+    if !bare {
+        return Ok(policies.to_vec());
+    }
+    let visible: Vec<BoundExpr> = sel.target_list.iter().filter(|t| !t.junk).map(|t| t.expr.clone()).collect();
+    let mut remaining = Vec::new();
+    for policy in policies {
+        let mut mapped = policy.clone();
+        let mut ok = true;
+        walk_expr(&mut mapped, 0, &mut |e, depth| {
+            let ExprKind::Column(c) = &e.kind else { return Ok(false) };
+            if c.levels_up != depth {
+                return Ok(false);
+            }
+            if c.rt_index != target_rt || c.attnum < 1 {
+                ok = false;
+                return Ok(true);
+            }
+            let Some(expr) = usize::try_from(c.attnum - 1).ok().and_then(|i| visible.get(i)) else {
+                ok = false;
+                return Ok(true);
+            };
+            if expr.contains_sublink() {
+                ok = false;
+                return Ok(true);
+            }
+            *e = super::scope::shift_levels(expr.clone(), depth)?;
+            Ok(true)
+        })?;
+        if ok {
+            sel.has_sublinks |= mapped.contains_sublink();
+            sel.where_ = Some(conjoin(sel.where_.take(), mapped));
+        } else {
+            remaining.push(policy.clone());
+        }
+    }
+    Ok(remaining)
 }
 
 fn column_default(target: &TargetTable, attnum: i16, ty: pgarbor_types::TypeId) -> BoundExpr {
@@ -1150,9 +1224,10 @@ fn insert_rows(ins: &BoundInsert, sel: &mut BoundSelect) -> Result<()> {
 }
 
 /// The condition of the rows a rewritten UPDATE or DELETE of `rel` changes: `where_` behind the row security
-/// conditions. Where `rel` is a view, those are of `security_barrier` views over it, and PostgreSQL 18.7 loses them.
+/// conditions. Where `rel` is a non-`security_barrier` view, those are of `security_barrier` views over it,
+/// and PostgreSQL 18.7 loses them; a `security_barrier` view keeps them (bug #17972).
 fn with_policies(rel: &Relation, policies: &[BoundExpr], where_: &Option<BoundExpr>) -> Option<BoundExpr> {
-    let policies = if rel.kind == RelKind::View { &[] } else { policies };
+    let policies = if rel.kind == RelKind::View && !super::ddl_view::is_security_barrier(rel) { &[] } else { policies };
     policies.iter().chain(where_).cloned().fold(None, |all, q| Some(conjoin(all, q)))
 }
 
@@ -1553,4 +1628,106 @@ fn row_version_of(action: &mut BoundStatement, mut expr: BoundExpr, which: Pseud
     let is_update = matches!(action, BoundStatement::Update(_));
     let plain = matches!(&expr.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.rt_index == version_rt || is_update));
     Ok(if plain { expr } else { null_unless_row(expr, version_rt) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::model::relation::ViewDef;
+    use pgarbor_catalog::model::{Persistence, ReplicaIdentity, StoredExpr};
+    use pgarbor_types::TypeId;
+
+    fn view_rel(options: Vec<String>) -> Relation {
+        Relation {
+            oid: 20001,
+            namespace: 2200,
+            name: "v1".to_string(),
+            kind: RelKind::View,
+            owner: 10,
+            persistence: Persistence::Permanent,
+            on_commit: Default::default(),
+            columns: Vec::new(),
+            filenode: 0,
+            rowtype: 20002,
+            array_type: 0,
+            array_type_name: None,
+            options,
+            acl: None,
+            replica_identity: ReplicaIdentity::Nothing,
+            row_security: false,
+            force_row_security: false,
+            view: Some(ViewDef {
+                query: StoredExpr::new("SELECT 1"),
+                check_option: None,
+                populated: true,
+            }),
+            partition_key: None,
+            partition_of: None,
+            detach_pending: false,
+            inherits: Vec::new(),
+            of_type: None,
+            access_method: 0,
+            policies: Vec::new(),
+            rules: Vec::new(),
+            foreign: None,
+            toast: None,
+            had_subclass: false,
+            had_index: false,
+            tablespace: 0,
+            system_acls: Vec::new(),
+            had_trigger: false,
+        }
+    }
+
+    #[test]
+    fn with_policies_keeps_outer_barrier_only_for_barrier_view() {
+        let policy = BoundExpr::bool_const(true);
+        let plain = view_rel(Vec::new());
+        assert!(with_policies(&plain, std::slice::from_ref(&policy), &None).is_none());
+
+        let barrier = view_rel(vec!["security_barrier=true".to_string()]);
+        assert_eq!(with_policies(&barrier, std::slice::from_ref(&policy), &None), Some(policy));
+    }
+
+    #[test]
+    fn push_policies_into_view_pushes_bare_exists_sublink() {
+        let mut sel = BoundSelect::empty();
+        sel.target_list.push(TargetEntry {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            name: "a".to_string(),
+            junk: false,
+            origin: None,
+        });
+        let mut query = query_of(
+            QueryBody::Select(Box::new(sel)),
+            vec![OutputColumn { name: "a".to_string(), ty: TypeId::INT4, origin: None }],
+        );
+        let sub_sel = BoundSelect {
+            target_list: vec![TargetEntry {
+                expr: BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4),
+                name: "?column?".to_string(),
+                junk: false,
+                origin: None,
+            }],
+            ..BoundSelect::empty()
+        };
+        let exists = BoundExpr::new(
+            ExprKind::SubLink(Box::new(crate::ir::SubLink {
+                kind: crate::ir::SubLinkKind::Exists,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                subquery: std::sync::Arc::new(query_of(
+                    QueryBody::Select(Box::new(sub_sel)),
+                    vec![OutputColumn { name: "?column?".to_string(), ty: TypeId::INT4, origin: None }],
+                )),
+            })),
+            TypeId::BOOL,
+        );
+        let remaining = push_policies_into_view(&mut query, 1, std::slice::from_ref(&exists)).unwrap();
+        assert!(remaining.is_empty());
+        let QueryBody::Select(sel) = &query.body else { panic!("expected select") };
+        assert!(sel.has_sublinks);
+        assert_eq!(sel.where_, Some(exists));
+    }
 }
