@@ -1,12 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { randomBytes, randomUUID, createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  rm,
+  writeFile,
+  mkdir,
+  symlink,
+  rename,
+  chmod,
+} from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
+
+import { storage } from "../scripts/storage-health.mjs";
 
 const dir = await mkdtemp(join(tmpdir(), "recovery-check-"));
 const project =
@@ -31,9 +41,62 @@ const compose = (...args) =>
       timeout: 30000,
     },
   ).trim();
+const data = join(dir, "postgres");
+const wal = join(data, "pg_wal");
+const state = join(dir, "pressure-test");
+const inject = async (mode) => {
+  await writeFile(state + ".tmp", mode, { mode: 0o600 });
+  await rename(state + ".tmp", state);
+};
+async function checkStorage() {
+  const probe =
+    (free, total = 100n) =>
+    () => ({ bsize: 1n, frsize: 1024n ** 3n, blocks: total, bavail: free });
+  assert.equal(storage(dir, probe(50n)).storage_unknown, 2);
+  await mkdir(data, { mode: 0o700 });
+  await symlink(data, wal);
+  assert.equal(storage(dir, probe(50n)).storage_unknown, 1);
+  await rm(wal);
+  await mkdir(wal, { mode: 0o700 });
+  await chmod(data, 0o755);
+  assert.equal(storage(dir, probe(50n)).storage_unknown, 2);
+  await chmod(data, 0o700);
+  assert.equal(storage(dir, probe(0n, 0n)).storage_unknown, 3);
+  assert.equal(storage(dir, probe(101n)).storage_unknown, 3);
+  for (const [free, total, level] of [
+    [11n, 100n, 0],
+    [10n, 100n, 1],
+    [2n, 100n, 2],
+    [5n, 12n, 1],
+    [1n, 12n, 2],
+    [0n, 12n, 2],
+  ]) {
+    const report = storage(dir, probe(free, total));
+    assert.equal(report.storage_pressure, level);
+    assert.equal(report.wal_available_bytes, Number(free) * 1024 ** 3);
+  }
+  const real = storage(dir);
+  assert.equal(real.storage_unknown, 0);
+  assert.ok(real.data_available_bytes >= 0);
+  const result = spawnSync(
+    process.execPath,
+    ["scripts/recovery-monitor.mjs", "storage-health"],
+    { env, encoding: "utf8" },
+  );
+  assert.equal(result.status, real.storage_pressure ? 1 : 0);
+  assert.equal(JSON.parse(result.stdout).storage_unknown, 0);
+  assert.ok(!result.stdout.includes(dir));
+  await inject("normal");
+}
+await checkStorage();
 const child = spawn(
   process.execPath,
-  ["scripts/recovery-monitor.mjs", "monitor"],
+  [
+    "--import",
+    "./ops/storage-fixture.mjs",
+    "scripts/recovery-monitor.mjs",
+    "monitor",
+  ],
   { env, stdio: "inherit" },
 );
 const exited = once(child, "exit");
@@ -125,7 +188,7 @@ try {
   await wait(async () => {
     assert.deepEqual(await firing(), []);
     const { dashboard } = await get("dashboards/uid/pgarbor-recovery");
-    assert.equal(dashboard.panels.length, 4);
+    assert.equal(dashboard.panels.length, 10);
     for (const panel of dashboard.panels) {
       const { result } = await query(
         "query?query=" + encodeURIComponent(panel.targets[0].expr),
@@ -137,8 +200,31 @@ try {
         ),
       );
       assert.ok(Number(result[0].value[1]) >= 0);
+      if (panel.id >= 5)
+        assert.equal(
+          Number(result[0].value[1]),
+          panel.id % 2 ? 50 * 1024 ** 3 : 50,
+        );
     }
   });
+  for (const [mode, expected] of [
+    ["low", ["StackStorageLow"]],
+    ["critical", ["StackStorageCritical"]],
+    ["unreadable", ["StackStorageUnknown"]],
+    ["normal", []],
+  ]) {
+    await inject(mode);
+    await wait(async () => {
+      assert.deepEqual(await firing(), expected);
+      const { result } = await query(
+        "query?query=pgarbor_recovery_storage_unknown",
+      );
+      assert.equal(result[0].value[1], mode === "unreadable" ? "1" : "0");
+    });
+  }
+  console.log(
+    "Private filesystem checks, low space, critical space and missing readings passed",
+  );
   compose("stop", "collector");
   await wait(async () =>
     assert.deepEqual(await firing(), ["RecoveryMonitorStale"]),
@@ -150,7 +236,7 @@ try {
     assert.equal(result[0]?.value[1], "1");
   });
   console.log(
-    "Recovery alerts fired and cleared. All four dashboard queries returned aggregate measurements.",
+    "Recovery alerts fired and cleared. All ten dashboard queries returned aggregate measurements.",
   );
 } finally {
   if (child.exitCode === null) child.kill("SIGTERM");

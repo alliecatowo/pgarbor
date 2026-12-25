@@ -211,6 +211,336 @@
         "colorMode": "value",
         "graphMode": "none"
       }
+    },
+    {
+      "title": "Stack home · available space",
+      "id": 5,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 14,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_stack_available_bytes >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Stack home · available space",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1073741825
+              },
+              {
+                "color": "green",
+                "value": 5368709121
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "title": "Stack home · available percentage",
+      "id": 6,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 14,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_stack_available_percent >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Stack home · available percentage",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 2.01
+              },
+              {
+                "color": "green",
+                "value": 10.01
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "title": "Database · available space",
+      "id": 7,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 20,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_data_available_bytes >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Database · available space",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1073741825
+              },
+              {
+                "color": "green",
+                "value": 5368709121
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "title": "Database · available percentage",
+      "id": 8,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 20,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_data_available_percent >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Database · available percentage",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 2.01
+              },
+              {
+                "color": "green",
+                "value": 10.01
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "title": "Write-ahead log · available space",
+      "id": 9,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 26,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_wal_available_bytes >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Write-ahead log · available space",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 1073741825
+              },
+              {
+                "color": "green",
+                "value": 5368709121
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "title": "Write-ahead log · available percentage",
+      "id": 10,
+      "type": "stat",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "pgarbor"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 26,
+        "w": 12,
+        "h": 6
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "(pgarbor_recovery_wal_available_percent >= 0) and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)",
+          "legendFormat": "Write-ahead log · available percentage",
+          "instant": true,
+          "range": false
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "noValue": "Unavailable",
+          "color": {
+            "mode": "thresholds"
+          },
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 2.01
+              },
+              {
+                "color": "green",
+                "value": 10.01
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "colorMode": "value",
+        "graphMode": "none"
+      }
     }
   ]
 }

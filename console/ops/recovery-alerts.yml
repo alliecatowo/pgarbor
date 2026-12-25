@@ -19,3 +19,20 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Run an isolated restore check and record the verified report on the stack host.
+      - alert: StackStorageUnknown
+        expr: (abs(time() - pgarbor_recovery_observed_seconds) <= 45) unless (pgarbor_recovery_storage_unknown == 0 and pgarbor_recovery_storage_pressure >= 0)
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: Stack storage readings are incomplete. Check private directories and mounts with storage-health.
+      - alert: StackStorageLow
+        expr: pgarbor_recovery_storage_pressure == 1 and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)
+        for: 15s
+        labels: {severity: warning}
+        annotations:
+          summary: A stack filesystem has at most 10% or 5 GiB available. Check growth and provision more space.
+      - alert: StackStorageCritical
+        expr: pgarbor_recovery_storage_pressure == 2 and (abs(time() - pgarbor_recovery_observed_seconds) <= 45)
+        labels: {severity: critical}
+        annotations:
+          summary: A stack filesystem has at most 2% or 1 GiB available. Escalate immediately and pause new work.

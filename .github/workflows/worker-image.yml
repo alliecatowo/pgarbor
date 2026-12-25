@@ -8,6 +8,7 @@ on:
       - 'console/scripts/monitor.mjs'
       - 'console/scripts/recovery-monitor.mjs'
       - 'console/scripts/backup-health.mjs'
+      - 'console/scripts/storage-health.mjs'
       - '.mise/tasks/stack'
       - 'console/scripts/fixtures.mjs'
       - 'console/lib/fixtures.ts'

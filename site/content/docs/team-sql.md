@@ -96,6 +96,12 @@ Expand the backup summary above the projects. Match each project to its current 
 
 If the summary says the backup is overdue or failed, ask the operator to [check the archive and repeat the drill](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#test-recovery-on-a-separate-host). A project archive excludes sign-in sessions, grants and queued jobs. It cannot recover unsaved browser edits or provide a production failover.
 
+## Check storage on the private host
+
+An operator can run `mise run stack storage-health` under the stack account, even when PostgreSQL is down. The Recovery dashboard shows available bytes and percentages for the stack home, database and write-ahead log. These directories often share a volume.
+
+A backup can pass verification while the host is running out of space. The monitor warns at 10% or 5 GiB remaining and raises a critical alert at 2% or 1 GiB. An unknown reading needs investigation. Follow the [operator runbook](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#check-storage-before-a-recovery-incident) to check the affected filesystem. Alerts never pause work automatically.
+
 ## Request one project from backup
 
 Under **Teams → Database projects**, expand the backup summary and choose **Save recovery request** beside an included project. This option appears for team members with owner or admin rights when the latest archive check is current and successful. If a new build is outside the archive, ask your operator for another backup.
