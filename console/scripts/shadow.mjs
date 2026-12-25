@@ -34,6 +34,7 @@ export function shadow(report, input) {
   const dimensions = report.sql_runs
     ? [...buildDimensions, "measured_sql_ms"]
     : buildDimensions;
+  const hasCloudflare = Object.hasOwn(input ?? {}, "cloudflare");
   fields(input, [
     "organization",
     "month",
@@ -43,6 +44,7 @@ export function shadow(report, input) {
     "observed",
     "cost_cents",
     "explanations",
+    ...(hasCloudflare ? ["cloudflare"] : []),
   ]);
   if (
     input.organization !== report.organization ||
@@ -59,6 +61,30 @@ export function shadow(report, input) {
     (sum, k) => sum + amount(input.cost_cents[k]),
     0n,
   );
+  // The statement allocation is a subset of the gross cost already entered.
+  // Promotional credits affect cash only, never the plan viability tests.
+  let cash;
+  if (hasCloudflare) {
+    const allocation = input.cloudflare;
+    fields(allocation, ["cost_cents", "applied_credit_cents"]);
+    const resources = ["compute", "storage", "transfer", "shared"];
+    fields(allocation.cost_cents, resources);
+    let gross = 0n;
+    for (const resource of resources) {
+      const share = amount(allocation.cost_cents[resource]);
+      if (share > amount(input.cost_cents[resource]))
+        throw Error("Cloudflare allocation exceeds gross " + resource);
+      gross += share;
+    }
+    const credit = amount(allocation.applied_credit_cents);
+    if (credit > gross) throw Error("Credit exceeds Cloudflare allocation");
+    cash = {
+      cloudflare_gross_cents: String(gross),
+      cloudflare_credit_cents: String(credit),
+      cloudflare_net_cents: String(gross - credit),
+      allocated_monthly_cost_after_credit_cents: String(costs - credit),
+    };
+  }
   const blockers = [];
   if (!report.ended) blockers.push("open_period");
   for (const key of [
@@ -116,6 +142,7 @@ export function shadow(report, input) {
     monthly_revenue_cents: round(gross, months * 1000n),
     estimated_monthly_fee_cents: round(processor, months * 1000n),
     allocated_monthly_cost_cents: String(costs),
+    ...(hasCloudflare ? { cash } : {}),
     base: model(1n),
     double_cost: model(2n),
     blockers,

@@ -132,6 +132,48 @@ export async function checkShadow(db, evidence, historical) {
     // The annual margin rounds to 70.0% at one decimal but misses the target.
     assert.equal(below.base.margin_bps, "6998");
     assert.equal(below.base.meets_target, false);
+    assert.equal(Object.hasOwn(below, "cash"), false);
+    const cloudflare = {
+      cost_cents: { compute: "0", storage: "80", transfer: "0", shared: "5" },
+      applied_credit_cents: "70",
+    };
+    const credited = shadow(closed, { ...below.evidence, cloudflare });
+    assert.deepEqual(credited.cash, {
+      cloudflare_gross_cents: "85",
+      cloudflare_credit_cents: "70",
+      cloudflare_net_cents: "15",
+      allocated_monthly_cost_after_credit_cents: "566",
+    });
+    assert.deepEqual(credited.base, below.base);
+    assert.deepEqual(credited.double_cost, below.double_cost);
+    assert.equal(credited.amount_due_cents, "0");
+    for (const override of [
+      { applied_credit_cents: "86" },
+      { applied_credit_cents: "-1" },
+      { applied_credit_cents: 0 },
+      { cost_cents: { ...cloudflare.cost_cents, storage: "91" } },
+      { cost_cents: { ...cloudflare.cost_cents, support: "1" } },
+    ])
+      assert.throws(() =>
+        shadow(closed, {
+          ...team,
+          cloudflare: { ...cloudflare, ...override },
+        }),
+      );
+    const creditPath = join(dir, "with-credit.json");
+    evidence.cloudflare = {
+      ...cloudflare,
+      cost_cents: { ...cloudflare.cost_cents, storage: "36" },
+      applied_credit_cents: "41",
+    };
+    await save();
+    await reconcile(closed, [input, "close", creditPath]);
+    await reconcile(closed, [input, "verify", creditPath]);
+    evidence.cloudflare.applied_credit_cents = "40";
+    await save();
+    await assert.rejects(reconcile(closed, [input, "verify", creditPath]), /differs/);
+    delete evidence.cloudflare;
+    console.log("Cloudflare credits, gross margins and settlement drift passed");
     await save();
     const run = (mode) => reconcile(closed, [input, mode, output]);
     const race = await Promise.allSettled([run("close"), run("close")]);

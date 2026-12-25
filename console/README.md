@@ -357,6 +357,19 @@ Use the same read-only ledger login. Prepare an independent evidence file for **
 }
 ```
 
+**Cloudflare credits.** Enter all costs before promotional credits. Optionally add this top-level field for the share of an actual Cloudflare statement allocated to the organization. This example assigns 36 cents of storage and 5 cents of shared costs to Cloudflare.
+
+```json
+{
+  "cloudflare": {
+    "cost_cents": { "compute": "0", "storage": "36", "transfer": "0", "shared": "5" },
+    "applied_credit_cents": "30"
+  }
+}
+```
+
+The report shows 11 cents of net Cloudflare spend in `cash.cloudflare_net_cents` and 182 cents of total allocated costs after credit. Gross costs remain 212 cents for both margin scenarios. Include only credits applied for this month. Keep the unused balance and expiry in your forecast. Reconcile all organization shares to the provider statement before closing. The command checks one allocation at a time and cannot detect duplicated credits across organizations. Omit the field to reproduce older reports.
+
 If the month includes SQL admissions, also supply `observed.measured_sql_ms` as a decimal string from independent runner records. Assign the whole duration to the admission month even when the response arrives in the next month. Explain differences in timing boundaries. Include the cost in `cost_cents.compute` once alongside builds. Without admissions the ledger omits all five SQL fields and the evidence format above stays unchanged. Earlier baselines that include unpaired SQL admissions must be kept for review and cannot be verified as complete.
 
 Use `builder` or `team` with `month` or `year`. Supply unsigned whole numbers as decimal strings. Use a short internal allocation reference with letters, digits, dots, hyphens or underscores. Keep account numbers, credentials and customer data out of these files.
