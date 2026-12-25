@@ -356,6 +356,13 @@ impl CatalogEnv {
         self.stored_casts.lock().last().is_some_and(|f| f.3.iter().any(|a| a == alias))
     }
 
+    /// The alias that was written where the printer had to print `shown` in the innermost stored text.
+    pub fn stored_written_alias(&self, shown: &str) -> Option<String> {
+        let frames = self.stored_casts.lock();
+        let written = frames.last()?.3.iter().find_map(|a| a.strip_prefix(shown)?.strip_prefix('\u{1}'));
+        written.map(str::to_string)
+    }
+
     /// The columns `rel` had when the innermost stored text being re-bound was written.
     pub fn stored_shape(&self, rel: Oid) -> Option<RelShape> {
         self.stored_casts.lock().last()?.2.iter().find(|s| s.rel == rel).cloned()
@@ -394,8 +401,11 @@ impl CatalogEnv {
             .map(|old| {
                 let composite = self.snapshot().relation(old.rel).is_some_and(|r| r.kind == RelKind::CompositeType);
                 match self.shape_now(old.rel) {
-                    Some(now) if composite => RelShape { natts: old.natts, ..now },
-                    Some(now) => RelShape { function_natts: Some(old.function_natts.unwrap_or(old.natts)), ..now },
+                    Some(now) if composite => RelShape { natts: old.natts, lost: old.lost.clone(), ..now },
+                    Some(now) => {
+                        let function_natts = Some(old.function_natts.unwrap_or(old.natts));
+                        RelShape { function_natts, lost: old.lost.clone(), ..now }
+                    }
                     None => old.clone(),
                 }
             })
@@ -409,6 +419,7 @@ impl CatalogEnv {
             natts: rel.columns.iter().map(|c| c.attnum).max().unwrap_or(0),
             dropped: rel.columns.iter().filter(|c| c.dropped).map(|c| c.attnum).collect(),
             function_natts: None,
+            lost: Vec::new(),
         })
     }
 
