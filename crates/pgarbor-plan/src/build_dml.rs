@@ -201,10 +201,8 @@ pub fn plan_create_table_as(st: &mut PlannerState, ctas: &BoundCreateTableAs) ->
 
 /// Range-table names of a DML statement, registered as one query level (EXPLAIN names).
 fn level_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> {
-    entries
-        .iter()
-        .map(|e| (e.alias.clone(), e.columns.iter().map(|c| c.name.clone()).collect()))
-        .collect()
+    // Reuse `build::range_names` so `(VALUES ...) AS v(...)` keeps `"*VALUES*"(column1, ...)`.
+    build::range_names(entries)
 }
 
 /// Run `f` inside a fresh query level built from the statement's range table.
@@ -1467,5 +1465,29 @@ mod tests {
         assert_eq!(conflict_slot(&colref(1, 2), 2, 3, &[]).unwrap(), 1);
         assert_eq!(conflict_slot(&colref(2, 2), 2, 3, &[]).unwrap(), 4);
         assert!(conflict_slot(&colref(3, 1), 2, 3, &[]).is_err());
+    }
+
+    #[test]
+    fn level_names_keeps_values_alias_as_star_values() {
+        let entry = RangeEntry {
+            kind: RangeKind::Values {
+                values: pgarbor_sql::ir::BoundValues {
+                    rows: vec![vec![BoundExpr::null(TypeId::TEXT)]],
+                    types: vec![TypeId::TEXT],
+                },
+            },
+            alias: "v".to_string(),
+            columns: vec![pgarbor_sql::ir::RangeColumn {
+                name: "person".to_string(),
+                ty: TypeId::TEXT,
+                dropped: false,
+                mark: Default::default(),
+            }],
+            lateral: false,
+            visible: true,
+            written_alias: true,
+            access: pgarbor_sql::ir::AccessNeeded::default(),
+        };
+        assert_eq!(level_names(&[entry]), vec![("*VALUES*".to_string(), vec!["column1".to_string()])]);
     }
 }
