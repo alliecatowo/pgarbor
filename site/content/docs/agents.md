@@ -7,15 +7,16 @@ Give an agent a disposable database to inspect. The [plugin](https://github.com/
 
 ## Connect a file
 
-[Install the CLI](@/docs/quickstart.md) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and export its absolute path.
+[Install the CLI](@/docs/quickstart.md) and Node.js 22.12 or newer. From the repository root, create a fresh fixture and save its absolute path.
 
 ```sh
 pgarbor init sample.pga
 pgarbor exec sample.pga -c "CREATE TABLE trees(id int PRIMARY KEY, stock int); INSERT INTO trees VALUES(1, 8)"
-export PGARBOR_AGENT_DB="$PWD/sample.pga"
+mkdir -p "$HOME/.pgarbor"
+(umask 077 && set -C && printf '%s\n' "$PWD/sample.pga" > "$HOME/.pgarbor/agent-db")
 ```
 
-Start your chosen client from this shell. For Codex run
+The selector is shared by local plugin sessions for your user. If it already exists, review it before changing it. Start your chosen client from this shell. For Codex run
 
 ```sh
 codex plugin marketplace add "$PWD"
@@ -39,4 +40,4 @@ Next, ask “Use the CLI skill on sample.pga to fork rehearsal from main and add
 
 ## Troubleshooting
 
-Close writers before querying. Limit output to selected keys and columns. Calls stop at 10 seconds or 256 KiB of output. If the CLI is missing, set `PGARBOR_BIN` to its absolute path. If the client filters environment variables, set the database path explicitly in the client's MCP environment. Restart the client after changing the file.
+Close writers before querying. Limit output to selected keys and columns. Calls stop at 10 seconds or 256 KiB of output. Check that the host can find `pgarbor` on PATH. Hosts that forward `PGARBOR_AGENT_DB` use that value in preference to the selector. Restart the client after changing the file.
