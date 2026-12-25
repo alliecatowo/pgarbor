@@ -15,7 +15,10 @@ fn explain_lines(s: &mut pgarbor::Session, sql: &str) -> String {
     let mut out = Vec::new();
     for row in crate::support::rows(s, sql) {
         if let Some(d) = row.first() {
-            out.push(d.to_string());
+            match d {
+                pgarbor_types::Datum::Text(t) => out.push(t.clone()),
+                other => out.push(format!("{other:?}")),
+            }
         }
     }
     out.join("\n")
