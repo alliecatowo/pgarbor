@@ -1,0 +1,12 @@
+{
+  "builder": {
+    "product": "pgarbor_builder_v1", "month": 1200, "year": 12000,
+    "projects": 2, "previews": 5, "members": 1, "retention_days": 3,
+    "compute_hours": 30, "storage_gb": 2, "egress_gb": 2, "support_usd": 0.50
+  },
+  "team": {
+    "product": "pgarbor_team_v1", "month": 2900, "year": 29000,
+    "projects": 5, "previews": 15, "members": 5, "retention_days": 7,
+    "compute_hours": 80, "storage_gb": 5, "egress_gb": 5, "support_usd": 1.50
+  }
+}
