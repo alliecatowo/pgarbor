@@ -223,12 +223,32 @@ fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_row
             return values_of_scan(st, side.level, scan, c.attnum);
         }
     }
+    // PG `examine_variable`: consult expression-index `pg_statistic` when all columns belong to one scan.
+    let mut found = Vec::new();
+    e.collect_columns(0, &mut found);
+    if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
+        if let Some(scan) = scan_of(side, rt) {
+            if let Some(id) = stored_of(st, side.level, Some(scan))?.and_then(|rel| rel.expression_id(e)) {
+                return values_of_scan(st, side.level, scan, id);
+            }
+        }
+    }
     Ok(Values { column: None, tuples: side_rows, rows: side_rows, unique: false })
 }
 
 /// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
 /// among the `inner_rows` rows of `b`'s side instead.
 pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
+    let raw = equal_inner(a, b, semi, collation);
+    // PG 18.7 `eqjoinsel` (`selfuncs.c:2421`): semi/anti output cannot exceed the corresponding inner join estimate
+    // (`N1 * Ssemi <= N1 * N2 * Sinner`, so `Ssemi <= N2 * Sinner`).
+    match semi {
+        Some(inner_rows) => raw.min(inner_rows * equal_inner(a, b, None, collation)),
+        None => raw,
+    }
+}
+
+fn equal_inner(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
     let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
     let (nulls1, nulls2) = (a.nulls(), b.nulls());
     if let Some(inner_rows) = semi {
@@ -887,6 +907,44 @@ mod tests {
         let (n, guess) = groups(&st, &cte_scan, &[BoundExpr::column(0, 1, 1, TypeId::INT4)], 10000.0)?;
         assert_eq!(n, 10000.0);
         assert!(!guess);
+        Ok(())
+    }
+
+    #[test]
+    fn semi_join_equal_clamps_by_inner_join_bound() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (oid_l, env) = table_with_stats(&mut kv, &env, "p2_p3", &[("b", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 33.0,
+            columns: vec![ColumnStats { attnum: 1, inherited: false, null_frac: 0.0, width: 4, distinct: -1.0, slots: Vec::new() }],
+            ..RelationStats::default()
+        })?;
+        let (oid_r, env) = table_with_stats(&mut kv, &env, "p1e_p3", &[("x", TypeId::INT4)], |relation| RelationStats {
+            relation,
+            pages: 1,
+            tuples: 50.0,
+            columns: vec![ColumnStats { attnum: 1, inherited: false, null_frac: 0.0, width: 4, distinct: -1.0, slots: Vec::new() }],
+            ..RelationStats::default()
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let left = scan_plan(1, oid_l, "p2_p3", 1, Vec::new());
+        let right = scan_plan(2, oid_r, "p1e_p3", 1, Vec::new());
+        let lv = values(&st, &left, &BoundExpr::column(0, 1, 1, TypeId::INT4), 33.0)?;
+        let rv = values(&st, &right, &BoundExpr::column(0, 2, 1, TypeId::INT4), 2.0)?;
+        // PG 18.7 `selfuncs.c:2421`: `min(2/33, 2 * 1/50) = 0.04`, giving `33 * 0.04 = 1.32` -> `rows=1`.
+        let sel = equal(&lv, &rv, Some(2.0), None);
+        assert!((sel - 0.04).abs() < 1e-9, "expected 0.04, got {sel}");
+        assert_eq!(clamp_rows(33.0 * sel), 1.0);
         Ok(())
     }
 }
