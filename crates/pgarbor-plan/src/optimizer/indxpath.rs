@@ -97,7 +97,14 @@ impl PlannerInfo {
         let r = &self.rels[rel];
         let above = r.target_cost * r.rows;
         let cost = Cost { startup: node.est.startup_cost, total: node.est.total_cost + above };
-        let path = Path { cost, rescan: cost, disabled_nodes: crate::join::disabled(st, &node), parallel_safe: false, ..self.blank_path(rel, PathNode::Planned(Box::new(node))) };
+        let path = Path {
+            cost,
+            rescan: cost,
+            required_outer: r.lateral_relids,
+            disabled_nodes: crate::join::disabled(st, &node),
+            parallel_safe: false,
+            ..self.blank_path(rel, PathNode::Planned(Box::new(node)))
+        };
         add_path(&mut self.rels[rel], path);
         Ok(())
     }

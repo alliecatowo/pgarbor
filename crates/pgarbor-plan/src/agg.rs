@@ -526,6 +526,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     }
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
+    let merge_ordered = !goal.order.is_empty()
+        && goal.order.len() <= keys.len()
+        && goal.order.iter().zip(&keys).all(|(o, k)| equal.presorted(std::slice::from_ref(k), std::slice::from_ref(o)) == 1);
     let parts = Rc::new(Parts {
         level: a.input.level,
         group_exprs: a.group_exprs.clone(),
@@ -536,6 +539,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         rollups: Vec::new(),
         dependent,
         key_order: Vec::new(),
+        merge_ordered,
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
@@ -663,6 +667,7 @@ fn grouping_set_paths(
         rollups: Vec::new(),
         dependent: st.dependent_group_keys.get(&a.input.level).cloned().unwrap_or_default(),
         key_order: Vec::new(),
+        merge_ordered: false,
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -700,6 +705,7 @@ struct Parts {
     rollups: Vec<Rollup>,
     dependent: Vec<usize>,
     key_order: Vec<usize>,
+    merge_ordered: bool,
 }
 
 impl Parts {
@@ -722,7 +728,7 @@ impl Parts {
 
     fn node(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
         let node = self.node_plain(st, strategy, input)?;
-        crate::partition_agg::by_partition(st, self.level, node)
+        crate::partition_agg::by_partition(st, self.level, node, self.merge_ordered)
     }
 
     fn node_plain(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
@@ -843,6 +849,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         rollups: Vec::new(),
         dependent: Vec::new(),
         key_order: Vec::new(),
+        merge_ordered: false,
     };
     let having = parts.having(st)?;
     let extra = presorted::extra_keys(st, a, &[]);

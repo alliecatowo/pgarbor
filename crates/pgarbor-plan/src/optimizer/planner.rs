@@ -948,6 +948,8 @@ pub(crate) fn add_partial_grouping_paths(
                 rows: final_est.rows,
                 width: width as u32,
             };
+            let merge_order = if choice.is_merge { choice.merge_order.clone() } else { Vec::new() };
+            let order = if final_strategy == AggStrategy::Sorted { merge_order.clone() } else { Vec::new() };
             let plan = PartialAggPlan {
                 partial_strategy: choice.partial_strategy,
                 final_strategy,
@@ -955,9 +957,8 @@ pub(crate) fn add_partial_grouping_paths(
                 gather_est: choice.gather_est,
                 final_est: est,
                 workers: choice.workers,
-                merge_order: if choice.is_merge { choice.merge_order.clone() } else { Vec::new() },
+                merge_order,
             };
-            let order = plan.merge_order.clone();
             out.add(make_native(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, plan));
         }
     }

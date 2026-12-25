@@ -369,6 +369,12 @@ impl PlannerInfo {
         if !self.rels[rel1].is_partitioned() || !self.rels[rel2].is_partitioned() {
             return Ok(());
         }
+        // When either input is completely empty (dummy), joining partition by partition only duplicates
+        // `Result (One-Time Filter: false)` per partition; keep the single non-partitionwise join.
+        if self.rels[rel1].is_dummy() || self.rels[rel2].is_dummy() {
+            self.rels[joinrel].nparts = Some(0);
+            return Ok(());
+        }
         let Some(parts) = self.compute_partition_bounds(st, rel1, rel2, joinrel, sjinfo.0)? else {
             self.rels[joinrel].nparts = Some(0);
             return Ok(());

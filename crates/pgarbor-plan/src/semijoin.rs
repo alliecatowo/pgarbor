@@ -269,7 +269,29 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
     }
     let mut ctes = false;
     note_ctes(&mut (*link.subquery).clone(), &mut ctes)?;
-    if inner_refs.any || inner_refs.further || inner_refs.stuck || ctes {
+    // PG `convert_ANY_sublink_to_join`: allow a lateral `VALUES` list on the RHS of `IN` when all
+    // outer references resolve to `rels` at the enclosing level.
+    let lateral_values_volatile = if !exists && inner_refs.any {
+        let mut volatile = false;
+        let _ = walk_range(&mut inner.range_table.clone(), 0, &mut |e, _| {
+            volatile |= e.is_volatile_around_sublinks();
+            Ok(false)
+        });
+        volatile
+    } else {
+        false
+    };
+    let lateral_values_ok = !exists
+        && inner_refs.any
+        && !lateral_values_volatile
+        && !inner_refs.further
+        && !inner_refs.stuck
+        && !ctes
+        && !inner_refs.rels.is_empty()
+        && inner_refs.rels.iter().all(|r| rels.contains(r))
+        && !inner.range_table.is_empty()
+        && inner.range_table.iter().all(|e| matches!(e.kind, RangeKind::Values { .. }));
+    if (inner_refs.any && !lateral_values_ok) || inner_refs.further || inner_refs.stuck || ctes {
         return Ok(None);
     }
     let mut refs = Outside::default();
@@ -338,6 +360,13 @@ fn pull(st: &mut PlannerState, q: &BoundExpr, rels: &[u32], sel: &mut BoundSelec
         Ok(false)
     };
     walk_range(&mut inner.range_table, 0, &mut moved)?;
+    if lateral_values_ok {
+        for entry in &mut inner.range_table {
+            if matches!(entry.kind, RangeKind::Values { .. }) {
+                entry.lateral = true;
+            }
+        }
+    }
     for item in &mut from {
         walk_from(item, 0, &mut moved)?;
         shift_ranges(item, added);
