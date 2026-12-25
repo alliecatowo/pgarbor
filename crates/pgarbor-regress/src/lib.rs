@@ -61,8 +61,11 @@ symbols! {
     "test_fdw_handler" => Value(values::test_fdw_handler),
     "test_mblen_func" => Value(encoding::test_mblen_func),
     "test_opclass_options_func" => Value(values::nothing),
+    "test_pg_locale_apis" => Value(values::test_pg_locale_apis),
     "test_pglz_compress" => Value(values::test_pglz_compress),
     "test_pglz_decompress" => Value(values::test_pglz_decompress),
+    // PostgreSQL checks the size of its fixed path buffer; PGArbor builds paths in growable strings.
+    "test_relpath" => Value(values::nothing),
     // The planner asks no support function of a user, so a call has nothing to answer.
     "test_support_func" => Value(values::nothing),
     "test_text_to_bytea" => Value(encoding::test_text_to_bytea),
