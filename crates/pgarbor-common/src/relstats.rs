@@ -71,6 +71,61 @@ pub struct FunctionStats {
     pub self_us: i64,
 }
 
+const STATS_SHARDS: usize = 64;
+
+#[derive(Clone, Debug, Default)]
+struct ShardData {
+    relations: HashMap<(StatScope, Oid), RelStats>,
+    functions: HashMap<(StatScope, Oid), FunctionStats>,
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct StatsShard(Mutex<ShardData>);
+
+fn merge_opt_max(dst: &mut Option<i64>, src: Option<i64>) {
+    *dst = match (*dst, src) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+}
+
+fn merge_rel(dst: &mut RelStats, src: &RelStats) {
+    dst.numscans += src.numscans;
+    dst.blocks_fetched += src.blocks_fetched;
+    dst.blocks_hit += src.blocks_hit;
+    merge_opt_max(&mut dst.lastscan, src.lastscan);
+    dst.tuples_returned += src.tuples_returned;
+    dst.tuples_fetched += src.tuples_fetched;
+    dst.tuples_inserted += src.tuples_inserted;
+    dst.tuples_updated += src.tuples_updated;
+    dst.tuples_deleted += src.tuples_deleted;
+    dst.tuples_hot_updated += src.tuples_hot_updated;
+    dst.tuples_newpage_updated += src.tuples_newpage_updated;
+    dst.live_tuples += src.live_tuples;
+    dst.dead_tuples += src.dead_tuples;
+    dst.mod_since_analyze += src.mod_since_analyze;
+    dst.ins_since_vacuum += src.ins_since_vacuum;
+    merge_opt_max(&mut dst.last_vacuum, src.last_vacuum);
+    merge_opt_max(&mut dst.last_analyze, src.last_analyze);
+    dst.vacuum_count += src.vacuum_count;
+    dst.analyze_count += src.analyze_count;
+    dst.total_vacuum_us += src.total_vacuum_us;
+    dst.total_analyze_us += src.total_analyze_us;
+    merge_opt_max(&mut dst.last_autovacuum, src.last_autovacuum);
+    merge_opt_max(&mut dst.last_autoanalyze, src.last_autoanalyze);
+    dst.autovacuum_count += src.autovacuum_count;
+    dst.autoanalyze_count += src.autoanalyze_count;
+    dst.total_autovacuum_us += src.total_autovacuum_us;
+    dst.total_autoanalyze_us += src.total_autoanalyze_us;
+}
+
+fn merge_fn(dst: &mut FunctionStats, src: &FunctionStats) {
+    dst.calls += src.calls;
+    dst.total_us += src.total_us;
+    dst.self_us += src.self_us;
+}
+
 #[derive(Clone, Debug, Default)]
 struct Data {
     relations: HashMap<(StatScope, Oid), RelStats>,
@@ -80,9 +135,13 @@ struct Data {
 }
 
 /// The statistics all sessions of an engine share.
-#[derive(Debug, Default)]
+///
+/// Lock order: always `data` -> `shards[0..STATS_SHARDS]`.
+#[derive(Debug)]
 pub struct StatsStore {
     data: Mutex<Data>,
+    /// Per-backend delta shards so steady-state `TxnStats::finish` does not contend on `data`.
+    shards: Box<[StatsShard; STATS_SHARDS]>,
     server: ServerStats,
     /// What transactions waiting for `COMMIT PREPARED` changed, by identifier.
     prepared: Mutex<HashMap<(StatScope, String), Prepared>>,
@@ -90,9 +149,100 @@ pub struct StatsStore {
     autovacuum: Mutex<HashSet<i32>>,
 }
 
+impl Default for StatsStore {
+    fn default() -> StatsStore {
+        StatsStore {
+            data: Mutex::default(),
+            shards: Box::new(std::array::from_fn(|_| StatsShard::default())),
+            server: ServerStats::default(),
+            prepared: Mutex::default(),
+            autovacuum: Mutex::default(),
+        }
+    }
+}
+
 impl StatsStore {
     pub fn server(&self) -> &ServerStats {
         &self.server
+    }
+
+    fn shard(&self, pid: i32) -> &StatsShard {
+        &self.shards[(pid as usize) & (STATS_SHARDS - 1)]
+    }
+
+    fn fold_relation(&self, data: &mut Data, scope: StatScope, rel: Oid) {
+        let key = (scope, rel);
+        let mut combined = data.relations.get(&key).copied();
+        for shard in self.shards.iter() {
+            if let Some(s) = lock(&shard.0).relations.remove(&key) {
+                match &mut combined {
+                    Some(dst) => merge_rel(dst, &s),
+                    None => combined = Some(s),
+                }
+            }
+        }
+        if let Some(mut s) = combined {
+            s.live_tuples = s.live_tuples.max(0);
+            data.relations.insert(key, s);
+        }
+    }
+
+    fn read_relation_merged(&self, data: &Data, scope: StatScope, rel: Oid) -> Option<RelStats> {
+        if data.gone.contains(&(scope, false, rel)) {
+            return None;
+        }
+        let key = (scope, rel);
+        let mut combined = data.relations.get(&key).copied();
+        for shard in self.shards.iter() {
+            if let Some(s) = lock(&shard.0).relations.get(&key) {
+                match &mut combined {
+                    Some(dst) => merge_rel(dst, s),
+                    None => combined = Some(*s),
+                }
+            }
+        }
+        if let Some(s) = &mut combined {
+            s.live_tuples = s.live_tuples.max(0);
+        }
+        combined
+    }
+
+    fn read_function_merged(&self, data: &Data, scope: StatScope, oid: Oid) -> Option<FunctionStats> {
+        if data.gone.contains(&(scope, true, oid)) {
+            return None;
+        }
+        let key = (scope, oid);
+        let mut combined = data.functions.get(&key).copied();
+        for shard in self.shards.iter() {
+            if let Some(s) = lock(&shard.0).functions.get(&key) {
+                match &mut combined {
+                    Some(dst) => merge_fn(dst, s),
+                    None => combined = Some(*s),
+                }
+            }
+        }
+        combined
+    }
+
+    fn merged_data(&self, data: &Data) -> Data {
+        let mut out = data.clone();
+        for shard in self.shards.iter() {
+            let guard = lock(&shard.0);
+            for (&(scope, oid), s) in &guard.relations {
+                if !out.gone.contains(&(scope, false, oid)) {
+                    merge_rel(out.relations.entry((scope, oid)).or_default(), s);
+                }
+            }
+            for (&(scope, oid), f) in &guard.functions {
+                if !out.gone.contains(&(scope, true, oid)) {
+                    merge_fn(out.functions.entry((scope, oid)).or_default(), f);
+                }
+            }
+        }
+        for s in out.relations.values_mut() {
+            s.live_tuples = s.live_tuples.max(0);
+        }
+        out
     }
 
     /// What the backend `pid` vacuums and analyzes counts as autovacuum's while `on`.
@@ -107,16 +257,20 @@ impl StatsStore {
 
     /// What is counted of a relation now.
     pub fn relation(&self, scope: StatScope, rel: Oid) -> Option<RelStats> {
-        lock(&self.data).relations.get(&(scope, rel)).copied()
+        let data = lock(&self.data);
+        self.read_relation_merged(&data, scope, rel)
     }
 
     /// The relations with changes that no VACUUM or ANALYZE has taken in yet, by database.
     pub fn changed_relations(&self) -> HashMap<StatScope, Vec<(Oid, RelStats)>> {
-        let data = lock(&self.data);
+        let merged = {
+            let data = lock(&self.data);
+            self.merged_data(&data)
+        };
         let mut changed: HashMap<StatScope, Vec<(Oid, RelStats)>> = HashMap::new();
-        for ((scope, rel), s) in &data.relations {
+        for ((scope, rel), s) in merged.relations {
             if s.mod_since_analyze > 0 || s.dead_tuples > 0 || s.ins_since_vacuum > 0 {
-                changed.entry(*scope).or_default().push((*rel, *s));
+                changed.entry(scope).or_default().push((rel, s));
             }
         }
         changed
@@ -493,8 +647,87 @@ impl TxnStats {
     /// The end of the transaction: flush what it counted.
     pub fn finish(&self, committed: bool) {
         let pending = std::mem::take(&mut *lock(&self.pending));
-        let now = now_us();
         let mut db = crate::serverstats::DbStats::default();
+        if pending.reads.is_empty()
+            && pending.changes.is_empty()
+            && pending.maintenance.is_empty()
+            && pending.functions.is_empty()
+            && pending.dropped.is_empty()
+        {
+            self.flush_server(committed, db);
+            return;
+        }
+        let now = now_us();
+        let pid = self.backend.load(Ordering::Relaxed);
+        let needs_meta = pid == 0
+            || !pending.maintenance.is_empty()
+            || !pending.dropped.is_empty()
+            || pending.changes.values().any(|p| {
+                p.levels.iter().any(|(_, c)| c.truncated.is_some() || (committed && c.deleted > c.inserted))
+            });
+        if !needs_meta {
+            let mut shard = lock(&self.store.shard(pid).0);
+            for (rel, counter) in &pending.reads {
+                let [scans, returned, fetched, hot, newpage] = counter.load();
+                let [blocks_fetched, blocks_hit] = counter.blocks();
+                if ([scans, returned, fetched, hot, newpage], blocks_fetched) == ([0; 5], 0) {
+                    continue;
+                }
+                db.tuples_returned += returned;
+                db.tuples_fetched += fetched;
+                let s = shard.relations.entry((self.scope, *rel)).or_default();
+                s.numscans += scans;
+                s.blocks_fetched += blocks_fetched;
+                s.blocks_hit += blocks_hit;
+                s.tuples_returned += returned;
+                s.tuples_fetched += fetched;
+                s.tuples_hot_updated += hot;
+                s.tuples_newpage_updated += newpage;
+                if scans > 0 {
+                    s.lastscan = Some(now);
+                }
+            }
+            for (rel, p) in pending.changes {
+                let s = shard.relations.entry((self.scope, rel)).or_default();
+                let Aborted { inserted, updated, deleted } = p.aborted;
+                db.tuples_inserted += inserted;
+                db.tuples_updated += updated;
+                db.tuples_deleted += deleted;
+                s.tuples_inserted += inserted;
+                s.tuples_updated += updated;
+                s.tuples_deleted += deleted;
+                s.dead_tuples += inserted + updated;
+                for (_, mut c) in p.levels {
+                    if !committed {
+                        c.untruncate();
+                    }
+                    db.tuples_inserted += c.inserted;
+                    db.tuples_updated += c.updated;
+                    db.tuples_deleted += c.deleted;
+                    s.tuples_inserted += c.inserted;
+                    s.tuples_updated += c.updated;
+                    s.tuples_deleted += c.deleted;
+                    if committed {
+                        s.live_tuples += c.inserted - c.deleted;
+                        s.dead_tuples += c.updated + c.deleted;
+                        s.mod_since_analyze += c.inserted + c.updated + c.deleted;
+                    } else {
+                        s.dead_tuples += c.inserted + c.updated;
+                    }
+                    s.ins_since_vacuum += c.inserted;
+                }
+                s.ins_since_vacuum += inserted;
+            }
+            for (oid, f) in pending.functions {
+                let s = shard.functions.entry((self.scope, oid)).or_default();
+                s.calls += f.calls;
+                s.total_us += f.total_us;
+                s.self_us += f.self_us;
+            }
+            drop(shard);
+            self.flush_server(committed, db);
+            return;
+        }
         let mut data = lock(&self.store.data);
         for (rel, counter) in &pending.reads {
             let [scans, returned, fetched, hot, newpage] = counter.load();
@@ -519,6 +752,9 @@ impl TxnStats {
         for (rel, p) in pending.changes {
             if data.gone.contains(&(self.scope, false, rel)) {
                 continue;
+            }
+            if p.levels.iter().any(|(_, c)| c.truncated.is_some() || (committed && c.deleted > c.inserted)) {
+                self.store.fold_relation(&mut data, self.scope, rel);
             }
             let s = data.relations.entry((self.scope, rel)).or_default();
             let Aborted { inserted, updated, deleted } = p.aborted;
@@ -555,6 +791,7 @@ impl TxnStats {
         }
         for (rel, work) in pending.maintenance.into_iter().filter(|_| committed) {
             if !data.gone.contains(&(self.scope, false, rel)) {
+                self.store.fold_relation(&mut data, self.scope, rel);
                 work.apply(data.relations.entry((self.scope, rel)).or_default(), true);
             }
         }
@@ -569,10 +806,17 @@ impl TxnStats {
         }
         for (_, function, oid) in pending.dropped.into_iter().filter(|_| committed) {
             data.gone.insert((self.scope, function, oid));
+            let key = (self.scope, oid);
             if function {
-                data.functions.remove(&(self.scope, oid));
+                data.functions.remove(&key);
+                for shard in self.store.shards.iter() {
+                    lock(&shard.0).functions.remove(&key);
+                }
             } else {
-                data.relations.remove(&(self.scope, oid));
+                data.relations.remove(&key);
+                for shard in self.store.shards.iter() {
+                    lock(&shard.0).relations.remove(&key);
+                }
             }
         }
         drop(data);
@@ -590,16 +834,7 @@ impl TxnStats {
         } else {
             self.wrote_non_temp.store(false, Ordering::Relaxed);
         }
-        self.store.server.flush(self.scope, pid, io);
-        self.store.server.update_database(self.scope, |db| {
-            db.xact_commit += i64::from(ends && committed);
-            db.xact_rollback += i64::from(ends && !committed);
-            db.tuples_returned += tuples.tuples_returned;
-            db.tuples_fetched += tuples.tuples_fetched;
-            db.tuples_inserted += tuples.tuples_inserted;
-            db.tuples_updated += tuples.tuples_updated;
-            db.tuples_deleted += tuples.tuples_deleted;
-        });
+        self.store.server.flush_txn(self.scope, pid, io, committed, ends, tuples);
     }
 
     /// Pruning of a page freed the line pointers of `removed` dead versions (PG `heap_page_prune_opt`). Not
@@ -608,7 +843,9 @@ impl TxnStats {
         if removed == 0 || !self.counting() {
             return;
         }
-        if let Some(s) = lock(&self.store.data).relations.get_mut(&(self.scope, rel)) {
+        let mut data = lock(&self.store.data);
+        self.store.fold_relation(&mut data, self.scope, rel);
+        if let Some(s) = data.relations.get_mut(&(self.scope, rel)) {
             s.dead_tuples = (s.dead_tuples - i64::try_from(removed).unwrap_or(i64::MAX)).max(0);
         }
     }
@@ -639,7 +876,9 @@ impl TxnStats {
             lock(&self.pending).maintenance.push((rel, work));
             return;
         }
-        work.apply(lock(&self.store.data).relations.entry((self.scope, rel)).or_default(), false);
+        let mut data = lock(&self.store.data);
+        self.store.fold_relation(&mut data, self.scope, rel);
+        work.apply(data.relations.entry((self.scope, rel)).or_default(), false);
     }
 
     fn by_autovacuum(&self) -> bool {
@@ -653,14 +892,19 @@ impl TxnStats {
         consistency: Consistency,
         oid: Oid,
         seen: fn(&mut Pending) -> &mut HashMap<Oid, Option<T>>,
+        merged: fn(&StatsStore, &Data, StatScope, Oid) -> Option<T>,
         of: fn(&Data) -> &HashMap<(StatScope, Oid), T>,
     ) -> Option<T> {
         let mut pending = lock(&self.pending);
         match consistency {
-            Consistency::None => of(&lock(&self.store.data)).get(&(self.scope, oid)).copied(),
-            Consistency::Cache => *seen(&mut pending)
-                .entry(oid)
-                .or_insert_with(|| of(&lock(&self.store.data)).get(&(self.scope, oid)).copied()),
+            Consistency::None => {
+                let data = lock(&self.store.data);
+                merged(&self.store, &data, self.scope, oid)
+            }
+            Consistency::Cache => *seen(&mut pending).entry(oid).or_insert_with(|| {
+                let data = lock(&self.store.data);
+                merged(&self.store, &data, self.scope, oid)
+            }),
             Consistency::Snapshot => of(self.take_snapshot(&mut pending)).get(&(self.scope, oid)).copied(),
         }
     }
@@ -671,7 +915,8 @@ impl TxnStats {
         let seen_slru = &mut pending.seen_slru;
         let (_, data) = pending.snapshot.get_or_insert_with(|| {
             *seen_slru = Some(self.store.server.server().slru_zeroed);
-            (now_us(), Arc::new(lock(&self.store.data).clone()))
+            let data = lock(&self.store.data);
+            (now_us(), Arc::new(self.store.merged_data(&data)))
         });
         data
     }
@@ -691,11 +936,11 @@ impl TxnStats {
     }
 
     pub fn relation(&self, rel: Oid, consistency: Consistency) -> Option<RelStats> {
-        self.read(consistency, rel, |p| &mut p.seen_relations, |d| &d.relations)
+        self.read(consistency, rel, |p| &mut p.seen_relations, StatsStore::read_relation_merged, |d| &d.relations)
     }
 
     pub fn function(&self, function: Oid, consistency: Consistency) -> Option<FunctionStats> {
-        self.read(consistency, function, |p| &mut p.seen_functions, |d| &d.functions)
+        self.read(consistency, function, |p| &mut p.seen_functions, StatsStore::read_function_merged, |d| &d.functions)
     }
 
     /// Pages of a relation that this transaction alone asked for, and those found in the cache.
@@ -730,9 +975,9 @@ impl TxnStats {
     pub fn exists(&self, function: bool, oid: Oid) -> bool {
         let data = lock(&self.store.data);
         if function {
-            data.functions.contains_key(&(self.scope, oid))
+            self.store.read_function_merged(&data, self.scope, oid).is_some()
         } else {
-            data.relations.contains_key(&(self.scope, oid))
+            self.store.read_relation_merged(&data, self.scope, oid).is_some()
         }
     }
 
@@ -754,6 +999,11 @@ impl TxnStats {
         let mut data = lock(&self.store.data);
         data.relations.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = RelStats::default());
         data.functions.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = FunctionStats::default());
+        for shard in self.store.shards.iter() {
+            let mut guard = lock(&shard.0);
+            guard.relations.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = RelStats::default());
+            guard.functions.iter_mut().filter(|(k, _)| k.0 == self.scope).for_each(|(_, s)| *s = FunctionStats::default());
+        }
     }
 
     /// `pg_stat_reset_single_table_counters` / `_function_counters`.
@@ -761,9 +1011,23 @@ impl TxnStats {
         let mut data = lock(&self.store.data);
         let key = (self.scope, oid);
         if function {
-            data.functions.entry(key).and_modify(|s| *s = FunctionStats::default());
+            let had = data.functions.contains_key(&key)
+                || self.store.shards.iter().any(|s| lock(&s.0).functions.contains_key(&key));
+            if had {
+                data.functions.insert(key, FunctionStats::default());
+                for shard in self.store.shards.iter() {
+                    lock(&shard.0).functions.remove(&key);
+                }
+            }
         } else {
-            data.relations.entry(key).and_modify(|s| *s = RelStats::default());
+            let had = data.relations.contains_key(&key)
+                || self.store.shards.iter().any(|s| lock(&s.0).relations.contains_key(&key));
+            if had {
+                data.relations.insert(key, RelStats::default());
+                for shard in self.store.shards.iter() {
+                    lock(&shard.0).relations.remove(&key);
+                }
+            }
         }
         drop(data);
         let mut pending = lock(&self.pending);
@@ -778,6 +1042,7 @@ impl TxnStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     #[test]
     fn rolled_back_and_truncated_changes_count_as_postgresql_does() {
@@ -793,5 +1058,74 @@ mod tests {
         stats.finish(true);
         let s = TxnStats::new(store, scope).relation(rel, Consistency::None).unwrap_or_default();
         assert_eq!((s.tuples_inserted, s.tuples_updated, s.live_tuples, s.dead_tuples), (4, 1, 1, 0));
+    }
+
+    #[test]
+    fn sharded_finish_merges_reads_updates_deletes_and_drops() {
+        let store = Arc::new(StatsStore::default());
+        let scope = (BranchId([4; 16]), 5);
+        let rel = 16384;
+        for pid in 1000..1008 {
+            store.server().session_started(scope, pid);
+        }
+        let handles: Vec<_> = (1000..1008)
+            .map(|pid| {
+                let store = Arc::clone(&store);
+                thread::spawn(move || {
+                    for _ in 0..50 {
+                        let tx = TxnStats::new(Arc::clone(&store), scope);
+                        tx.set_backend(pid);
+                        let reads = tx.reads(rel);
+                        reads.scans.fetch_add(1, Ordering::Relaxed);
+                        reads.fetched.fetch_add(1, Ordering::Relaxed);
+                        reads.blocks_hit.fetch_add(2, Ordering::Relaxed);
+                        reads.blocks_fetched.fetch_add(2, Ordering::Relaxed);
+                        tx.changed(0, rel, 0, 1, 0);
+                        tx.finish(true);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join thread");
+        }
+        let got = store.relation(scope, rel).expect("relation stats");
+        assert_eq!(got.numscans, 400);
+        assert_eq!(got.tuples_fetched, 400);
+        assert_eq!(got.tuples_updated, 400);
+        assert_eq!(got.dead_tuples, 400);
+        assert_eq!(got.blocks_hit, 800);
+        assert!(got.lastscan.is_some());
+        assert_eq!(store.server().database(scope).tuples_updated, 400);
+        assert_eq!(store.server().database(scope).xact_commit, 400);
+
+        // Net delete folds shards and clamps live_tuples to 0.
+        let del = TxnStats::new(Arc::clone(&store), scope);
+        del.set_backend(1000);
+        del.changed(0, rel, 0, 0, 5);
+        del.finish(true);
+        let after_del = store.relation(scope, rel).expect("after delete");
+        assert_eq!(after_del.live_tuples, 0);
+        assert_eq!(after_del.tuples_deleted, 5);
+
+        // Dropping removes from both base and shards.
+        let drop_tx = TxnStats::new(Arc::clone(&store), scope);
+        drop_tx.set_backend(1001);
+        drop_tx.dropped(0, false, rel);
+        drop_tx.finish(true);
+        assert!(store.relation(scope, rel).is_none());
+        assert!(!TxnStats::new(Arc::clone(&store), scope).exists(false, rel));
+    }
+
+    #[test]
+    fn empty_finish_skips_relation_store_and_commits_db_stat() {
+        let store = Arc::new(StatsStore::default());
+        let scope = (BranchId([5; 16]), 5);
+        store.server().session_started(scope, 1000);
+        let tx = TxnStats::new(Arc::clone(&store), scope);
+        tx.set_backend(1000);
+        tx.finish(true);
+        assert_eq!(store.server().database(scope).xact_commit, 1);
+        assert!(store.changed_relations().is_empty());
     }
 }
