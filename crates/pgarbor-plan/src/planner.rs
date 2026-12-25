@@ -1126,7 +1126,12 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     }
     let is_relation = matches!(
         inner.kind,
-        NodeKind::SeqScan(_) | NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) | NodeKind::Append(_)
+        NodeKind::SeqScan(_)
+            | NodeKind::NestedLoop(_)
+            | NodeKind::HashJoin(_)
+            | NodeKind::MergeJoin(_)
+            | NodeKind::Append(_)
+            | NodeKind::CteScan(_)
     );
     if is_relation && is_const_false(std::slice::from_ref(&predicate)) {
         return Ok(dummy_result(st, child));

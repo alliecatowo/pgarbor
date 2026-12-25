@@ -185,10 +185,17 @@ fn io_row(row: &(&str, &str, &str, &str), counts: IoCounts, reset: Datum) -> Vec
             counts.syncs.saturating_sub(counts.wal_syncs),
         ),
         "wal" => (0, 0, counts.wal_records, counts.wal_bytes, 0, 0, 0, 0, counts.wal_syncs),
-        "temp relation" => {
-            let bytes = counts.read_bytes.checked_div(counts.reads + counts.local_reads).unwrap_or(0) * counts.local_reads;
-            (counts.local_reads, bytes, 0, 0, 0, 0, counts.local_hits, 0, 0)
-        }
+        "temp relation" => (
+            counts.local_reads,
+            counts.local_read_bytes,
+            counts.local_writes,
+            counts.local_write_bytes,
+            counts.local_extends,
+            counts.local_extend_bytes,
+            counts.local_hits,
+            counts.local_evictions,
+            0,
+        ),
         _ => (0, 0, 0, 0, 0, 0, 0, 0, 0),
     };
     let counted = |at: usize, value: Datum| if ops.as_bytes().get(at) == Some(&b'-') { Datum::Null } else { value };

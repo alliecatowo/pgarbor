@@ -24,9 +24,13 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
     if d.key_slots.len() != d.input.out.len() || d.key_slots.is_empty() || !runs_in_worker(cx, node) {
         return Ok(false);
     }
+    let presorted = matches!(d.strategy, DistinctStrategy::Sorted)
+        && !matches!(d.input.kind, NodeKind::Sort(_))
+        && !d.input.ordering.is_empty();
     let below = match (&d.strategy, &d.input.kind) {
         (DistinctStrategy::Hashed, _) => &d.input,
         (DistinctStrategy::Sorted, NodeKind::Sort(s)) if s.limit.is_none() && s.presorted == 0 => &s.input,
+        (DistinctStrategy::Sorted, _) if presorted => &d.input,
         _ => return Ok(false),
     };
     let Some(shared) = partial(cx, below)? else { return Ok(false) };
@@ -34,10 +38,10 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
     let worker_input = shared.cost(input.total_cost);
     let read = (input.rows / shared.divisor).max(1.0);
     let kept = est.rows.min(read).max(1.0);
-    // Hashing then sorting what is left, or sorting everything: the cheaper one.
+    // Hashing then sorting what is left, or sorting everything, or already ordered: the cheapest one.
     let hashed = worker_input + OPERATOR * columns * read + TUPLE * kept + sorting(kept);
-    let sorted = worker_input + sorting(read) + OPERATOR * columns * read;
-    let hash = cx.st.ctx.options.enable_hashagg && hashed < sorted;
+    let sorted = worker_input + if presorted { 0.0 } else { sorting(read) } + OPERATOR * columns * read;
+    let hash = !presorted && cx.st.ctx.options.enable_hashagg && hashed < sorted;
     let worker_cost = if hash { hashed } else { sorted };
     let gathered_rows = (kept * shared.divisor).min(input.rows).max(1.0);
     let merge = gathered_rows * 2.0 * OPERATOR * f64::from(shared.workers + 1).log2();
@@ -54,6 +58,7 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
     let DistinctNode { strategy, input: below, key_slots, collations } = *d;
     let keys: Vec<SortKeySpec> = match &below.kind {
         NodeKind::Sort(s) if strategy == DistinctStrategy::Sorted => s.keys.clone(),
+        _ if presorted => below.ordering.clone(),
         _ => key_slots
             .iter()
             .zip(&collations)
@@ -99,6 +104,8 @@ pub(super) fn split_distinct(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool
         let mut sorted_table = shape(sort(table), kept, worker_cost);
         sorted_table.props.push(sort_key);
         sorted_table
+    } else if presorted {
+        shape(unique(DistinctStrategy::Sorted, scan), kept, worker_cost)
     } else {
         let mut sorted_input = shape(sort(scan), read, worker_cost);
         sorted_input.props.push(sort_key);
