@@ -171,6 +171,13 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     }
     let mut source_lp = build::build_from_item(st, &m.range_table, &m.source, &extras)?;
     build::add_table_identity(&mut source_lp, &extras.identity, by_source);
+    // Drop useless one-row placeholders from pulled-up FROM-less source subqueries (e.g.
+    // `(SELECT stable_one() + 1 AS pid) q JOIN part_abc_2 pt2 ON q.pid = pt2.a`) before
+    // `with_marker` wraps `source_lp` in a `Project` that `one_row::drop_one_rows` won't enter.
+    if st.has_one_rows {
+        source_lp = crate::one_row::drop_one_rows(st, source_lp)?;
+        source_lp = pushdown::push_down_quals(st, source_lp, Vec::new())?;
+    }
     // Evaluate any PlaceHolderVars from a pulled-up nullable source before wrapping it with the marker
     // projection, so they stay below the LEFT/FULL join instead of lifting above it.
     if let Some(with_phv) = crate::placeholder::in_projections(st, &source_lp)? {
@@ -674,6 +681,113 @@ mod tests {
         }
         assert_eq!(act_ids, vec![1]);
         assert_eq!(cond_ids, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_source_inner_join_drops_one_row() -> Result<()> {
+        let (env, oids) = testing::with_tables(&[("tgt", &[("a", INT4)]), ("src", &[("a", INT4)])])?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mut q_sel = BoundSelect::empty();
+        q_sel.target_list.push(TargetEntry {
+            expr: BoundExpr::new(ExprKind::Const(Datum::Int4(2)), TypeId::INT4),
+            name: "pid".to_string(),
+            junk: false,
+            origin: None,
+        });
+        let q_query = BoundQuery {
+            ctes: Vec::new(),
+            body: QueryBody::Select(Box::new(q_sel)),
+            output: vec![OutputColumn { name: "pid".to_string(), ty: TypeId::INT4, origin: None }],
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            limit_with_ties: false,
+            limit_all: false,
+            locking: Vec::new(),
+        };
+        let q_entry = RangeEntry {
+            kind: RangeKind::Subquery { query: Box::new(q_query) },
+            alias: "q".to_string(),
+            written_alias: true,
+            columns: vec![RangeColumn {
+                name: "pid".to_string(),
+                ty: TypeId::INT4,
+                dropped: false,
+                mark: ColumnMark::Plain,
+            }],
+            lateral: false,
+            visible: true,
+            access: AccessNeeded::default(),
+        };
+        let t_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let q_pid = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let s_a = BoundExpr::column(0, 3, 1, TypeId::INT4);
+        let merge = BoundMerge {
+            target: TargetTable {
+                oid: oids[0],
+                namespace: 2200,
+                schema: "public".to_string(),
+                name: "tgt".to_string(),
+                kind: RelKind::Table,
+                columns: vec![TargetColumn {
+                    attnum: 1,
+                    name: "a".to_string(),
+                    ty: TypeId::INT4,
+                    dropped: false,
+                    not_null: false,
+                    collation: 0,
+                    default: None,
+                    identity: None,
+                    generated: None,
+                }],
+                checks: Vec::new(),
+                wco: Vec::new(),
+                check_as: None,
+                requires: Vec::new(),
+            },
+            target_rt: 1,
+            range_table: vec![rel_entry(oids[0], "tgt", "pt"), q_entry, rel_entry(oids[1], "src", "pt2")],
+            ctes: Vec::new(),
+            source: FromItem::Join(Box::new(pgarbor_sql::ir::JoinItem {
+                kind: pgarbor_sql::ir::JoinKind::Inner,
+                left: FromItem::Range(2),
+                right: FromItem::Range(3),
+                quals: Some(binop("=", INT4_EQ, q_pid, s_a)),
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            })),
+            join_condition: binop("=", INT4_EQ, t_a, BoundExpr::new(ExprKind::Const(Datum::Int4(3)), TypeId::INT4)),
+            target_quals: Vec::new(),
+            whens: vec![BoundMergeWhen {
+                match_kind: MergeMatchKind::NotMatchedByTarget,
+                condition: None,
+                action: MergeActionKind::Insert {
+                    columns: vec![1],
+                    values: vec![BoundExpr::new(ExprKind::Const(Datum::Int4(1)), TypeId::INT4)],
+                    overriding: None,
+                },
+            }],
+            returning: Vec::new(),
+            action_rt: 4,
+            old_rt: 5,
+            new_rt: 6,
+        };
+        let node = plan_merge(&mut st, &merge)?;
+        fn has_result(n: &PlanNode) -> bool {
+            matches!(n.kind, NodeKind::Result(_)) || n.children().into_iter().any(has_result)
+        }
+        assert!(!has_result(&node), "expected OneRow Result node to be dropped from MERGE source: {node:?}");
         Ok(())
     }
 }

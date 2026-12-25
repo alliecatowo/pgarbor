@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::explain_fmt::ScanCounters;
 use pgarbor_plan::plan::{JoinType, MergeJoinNode, MergeKey, PlanNode};
-use pgarbor_sql::ir::BoundExpr;
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::compare;
 use pgarbor_types::text::collate::with_collation;
@@ -46,6 +46,19 @@ struct RightEntry {
     matched: bool,
 }
 
+/// PG `check_constant_qual` for the constant-false / constant-null case: true when `qual`
+/// evaluates to constant false or NULL (including a conjunction of constants containing one).
+fn is_const_false_qual(q: &BoundExpr) -> bool {
+    match &q.kind {
+        ExprKind::Const(Datum::Bool(false) | Datum::Null) => true,
+        ExprKind::Bool(b) if b.op == BoolOp::And => {
+            b.args.iter().all(|a| matches!(&a.kind, ExprKind::Const(Datum::Bool(_) | Datum::Null)))
+                && b.args.iter().any(|a| matches!(&a.kind, ExprKind::Const(Datum::Bool(false) | Datum::Null)))
+        }
+        _ => false,
+    }
+}
+
 /// The merge join operator (owns copies of everything it needs; module docs).
 struct MergeJoinOp {
     join: JoinType,
@@ -54,6 +67,11 @@ struct MergeJoinOp {
     left_keys: Vec<MergeKey>,
     right_keys: Vec<MergeKey>,
     qual: Option<BoundExpr>,
+    /// PG `mj_ConstFalseJoin` for keyless `FULL JOIN` with constant false/NULL join qual:
+    /// emit all unmatched right rows first, then all unmatched left rows, without evaluating `qual`.
+    const_false_join: bool,
+    const_false_started: bool,
+    const_false_left: Option<Row>,
     left_width: usize,
     right_width: usize,
     /// Buffered right rows whose keys all equal `group_keys` (non-NULL keys only).
@@ -302,6 +320,48 @@ impl MergeJoinOp {
     /// One unit of progress: consume one left row, or finish.
     fn step(&mut self, ex: &mut Executor) -> Result<()> {
         ex.tick(&mut self.ticks)?;
+        if self.const_false_join {
+            // Mirror PG `ExecMergeJoin` with `mj_ConstFalseJoin`: probe outer first
+            // (`EXEC_MJ_INITIALIZE_OUTER`), then emit all unmatched inner rows (`SKIPINNER_ADVANCE`
+            // / `ENDOUTER`), then emit the buffered first outer row and any remaining outer rows
+            // (`ENDINNER`). `qual` is never evaluated, so `removed` stays 0.
+            if !self.const_false_started {
+                self.const_false_started = true;
+                match self.left.next(ex)? {
+                    Some(row) => self.const_false_left = Some(row),
+                    None => self.left_eof = true,
+                }
+                return Ok(());
+            }
+            if !self.right_eof {
+                if let Some(r) = self.pull_right(ex)? {
+                    self.emit_unmatched_right(r);
+                }
+                return Ok(());
+            }
+            if let Some(lrow) = self.const_false_left.take() {
+                let mut out = lrow;
+                out.extend(null_row(self.right_width));
+                self.queue.push_back(out);
+                return Ok(());
+            }
+            if self.left_eof {
+                self.done = true;
+                return Ok(());
+            }
+            match self.left.next(ex)? {
+                Some(lrow) => {
+                    let mut out = lrow;
+                    out.extend(null_row(self.right_width));
+                    self.queue.push_back(out);
+                }
+                None => {
+                    self.left_eof = true;
+                    self.done = true;
+                }
+            }
+            return Ok(());
+        }
         if self.left_eof {
             return self.finish(ex);
         }
@@ -344,6 +404,8 @@ impl RowSource for MergeJoinOp {
         self.right_next = None;
         self.right_eof = false;
         self.left_eof = false;
+        self.const_false_started = false;
+        self.const_false_left = None;
         self.done = false;
         self.queue.clear();
         Ok(())
@@ -365,6 +427,10 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
     }
     let left = b.child(&n.left)?;
     let right = b.rewound_child(&n.right)?;
+    let const_false_join = n.join_type == JoinType::Full
+        && n.left_keys.is_empty()
+        && n.right_keys.is_empty()
+        && n.qual.as_ref().is_some_and(is_const_false_qual);
     Ok(Box::new(MergeJoinOp {
         join: n.join_type,
         left,
@@ -372,6 +438,9 @@ pub fn build_merge_join(node: &PlanNode, n: &MergeJoinNode, b: &mut BuildCtx) ->
         left_keys: n.left_keys.clone(),
         right_keys: n.right_keys.clone(),
         qual: n.qual.clone(),
+        const_false_join,
+        const_false_started: false,
+        const_false_left: None,
         left_width: n.left.width(),
         right_width: n.right.width(),
         group: Vec::new(),
@@ -454,6 +523,9 @@ mod tests {
             left_keys: key(),
             right_keys: key(),
             qual,
+            const_false_join: false,
+            const_false_started: false,
+            const_false_left: None,
             left_width: 2,
             right_width: 2,
             group: Vec::new(),
@@ -532,6 +604,97 @@ mod tests {
             let second = drain(&mut rescan_op, ex)?;
             assert_eq!(first, second);
             assert_eq!(first, vec![int_row(Some(2), 21), int_row(None, 22)]);
+            Ok(())
+        })
+    }
+
+    fn const_false_op(left: Vec<Row>, right: Vec<Row>, qual: BoundExpr) -> MergeJoinOp {
+        let const_false_join = is_const_false_qual(&qual);
+        MergeJoinOp {
+            join: JoinType::Full,
+            left: src(left),
+            right: src(right),
+            left_keys: Vec::new(),
+            right_keys: Vec::new(),
+            qual: Some(qual),
+            const_false_join,
+            const_false_started: false,
+            const_false_left: None,
+            left_width: 2,
+            right_width: 2,
+            group: Vec::new(),
+            group_keys: Vec::new(),
+            group_valid: false,
+            right_next: None,
+            right_eof: false,
+            left_eof: false,
+            done: false,
+            queue: VecDeque::new(),
+            ticks: 0,
+            removed: 0,
+        }
+    }
+
+    #[test]
+    fn const_false_full_join_emits_right_before_left_with_zero_removed() -> Result<()> {
+        use pgarbor_sql::ir::BoolExpr;
+
+        let left = vec![int_row(Some(1), 10), int_row(Some(2), 20)];
+        let right = vec![int_row(Some(100), 1), int_row(Some(200), 2)];
+        let expected = vec![
+            vec![Datum::Null, Datum::Null, Datum::Int4(100), Datum::Int4(1)],
+            vec![Datum::Null, Datum::Null, Datum::Int4(200), Datum::Int4(2)],
+            vec![Datum::Int4(1), Datum::Int4(10), Datum::Null, Datum::Null],
+            vec![Datum::Int4(2), Datum::Int4(20), Datum::Null, Datum::Null],
+        ];
+        let and_false = BoundExpr::new(
+            ExprKind::Bool(Box::new(BoolExpr {
+                op: BoolOp::And,
+                args: vec![BoundExpr::bool_const(true), BoundExpr::bool_const(false)],
+            })),
+            TypeId::BOOL,
+        );
+        for qual in [BoundExpr::bool_const(false), BoundExpr::constant(Datum::Null, TypeId::BOOL), and_false] {
+            let mut op = const_false_op(left.clone(), right.clone(), qual);
+            assert!(op.const_false_join);
+            let got = with_executor(|ex| drain(&mut op, ex))?;
+            assert_eq!(got, expected);
+            assert_eq!(op.scan_counters().removed_by_join_filter, Some(0));
+        }
+
+        // Empty outer still emits all inner rows.
+        let mut empty_left = const_false_op(Vec::new(), right.clone(), BoundExpr::bool_const(false));
+        assert_eq!(
+            with_executor(|ex| drain(&mut empty_left, ex))?,
+            vec![
+                vec![Datum::Null, Datum::Null, Datum::Int4(100), Datum::Int4(1)],
+                vec![Datum::Null, Datum::Null, Datum::Int4(200), Datum::Int4(2)],
+            ]
+        );
+        assert_eq!(empty_left.scan_counters().removed_by_join_filter, Some(0));
+
+        // Empty inner still emits all outer rows.
+        let mut empty_right = const_false_op(left.clone(), Vec::new(), BoundExpr::bool_const(false));
+        assert_eq!(
+            with_executor(|ex| drain(&mut empty_right, ex))?,
+            vec![
+                vec![Datum::Int4(1), Datum::Int4(10), Datum::Null, Datum::Null],
+                vec![Datum::Int4(2), Datum::Int4(20), Datum::Null, Datum::Null],
+            ]
+        );
+
+        // Both empty and rescan.
+        let mut both_empty = const_false_op(Vec::new(), Vec::new(), BoundExpr::bool_const(false));
+        assert_eq!(with_executor(|ex| drain(&mut both_empty, ex))?, Vec::<Row>::new());
+
+        let mut rescan_op = const_false_op(left, right, BoundExpr::bool_const(false));
+        with_executor(|ex| {
+            let first = drain(&mut rescan_op, ex)?;
+            rescan_op.rescan(ex, &[])?;
+            let second = drain(&mut rescan_op, ex)?;
+            assert_eq!(first, expected);
+            assert_eq!(second, expected);
+            assert_eq!(rescan_op.scan_counters().removed_by_join_filter, Some(0));
             Ok(())
         })
     }
