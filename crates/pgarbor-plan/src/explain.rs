@@ -1283,7 +1283,12 @@ fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
         ann_cte_body(st, i, &mut outer, &mut visited)?;
     }
     for i in 0..n {
-        if !visited.get(i).copied().unwrap_or(true) {
+        // Dead correlated subplans pushed by discarded candidate paths (e.g. a rejected minmax
+        // InitPlan or replanned subquery) are unreachable from the final plan and have no outer
+        // parameter frame to render their OuterRefs against.
+        if !visited.get(i).copied().unwrap_or(true)
+            && st.subplans.get(i).is_some_and(|sp| sp.n_params == 0)
+        {
             ann_subplan_body(st, i, None, &mut outer, &mut visited)?;
         }
     }
@@ -2294,7 +2299,15 @@ fn node_props(
             push_filter(st, &mut props, "Filter", None, pend_all, sc_up)?;
         }
         NodeKind::Aggregate(a) => {
-            agg_key_props(st, &mut props, a, sc_keys)?;
+            // When a single partitioned table is pruned to a dummy Result (`One-Time Filter: false`),
+            // PG has no expanded child RTEs, so unqualified `Group Key: c` is printed.
+            let dummy_single = matches!(
+                &a.input.kind,
+                NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+            ) && !st.ctx.options.verbose
+                && st.range_names.iter().map(|l| l.len()).sum::<usize>() <= 1;
+            let sc_agg_keys = if dummy_single { Scope { qualify: false, ..sc_keys } } else { sc_keys };
+            agg_key_props(st, &mut props, a, sc_agg_keys)?;
             // The parts below a final step hand on states, so its aggregates are not columns of its input.
             let sc_having = if a.split == AggSplit::Final { Scope { below: &[], ..sc_up } } else { sc_up };
             push_filter(st, &mut props, "Filter", a.having.as_ref(), pend_all, sc_having)?;

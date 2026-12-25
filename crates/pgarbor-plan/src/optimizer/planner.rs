@@ -917,38 +917,47 @@ pub(crate) fn add_partial_grouping_paths(
             startup: choice.gather_est.startup_cost,
             total: choice.gather_est.total_cost,
         };
-        let final_strategy = if keys.is_empty() { AggStrategy::Plain } else { AggStrategy::Hashed };
-        let final_est = cost_agg(
-            st,
-            final_strategy,
-            false,
-            Some(&final_costs),
-            keys.len(),
-            groups,
-            a.aggrefs.len(),
-            &a.having,
-            choice.disabled,
-            gather_cost,
-            choice.gather_est.rows.max(1.0),
-            width,
-        )?;
-        let est = Estimate {
-            startup_cost: final_est.cost.startup,
-            total_cost: final_est.cost.total,
-            rows: final_est.rows,
-            width: width as u32,
+        let strategies: &[AggStrategy] = if keys.is_empty() {
+            &[AggStrategy::Plain]
+        } else if choice.is_merge {
+            &[AggStrategy::Sorted, AggStrategy::Hashed]
+        } else {
+            &[AggStrategy::Hashed]
         };
-        let plan = PartialAggPlan {
-            partial_strategy: choice.partial_strategy,
-            final_strategy,
-            partial_est: choice.partial_est,
-            gather_est: choice.gather_est,
-            final_est: est,
-            workers: choice.workers,
-            merge_order: if choice.is_merge { choice.merge_order.clone() } else { Vec::new() },
-        };
-        let order = plan.merge_order.clone();
-        out.add(make_native(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, plan));
+        for &final_strategy in strategies {
+            let final_est = cost_agg(
+                st,
+                final_strategy,
+                false,
+                Some(&final_costs),
+                keys.len(),
+                groups,
+                a.aggrefs.len(),
+                &a.having,
+                choice.disabled,
+                gather_cost,
+                choice.gather_est.rows.max(1.0),
+                width,
+            )?;
+            let est = Estimate {
+                startup_cost: final_est.cost.startup,
+                total_cost: final_est.cost.total,
+                rows: final_est.rows,
+                width: width as u32,
+            };
+            let merge_order = if choice.is_merge { choice.merge_order.clone() } else { Vec::new() };
+            let order = if final_strategy == AggStrategy::Sorted { merge_order.clone() } else { Vec::new() };
+            let plan = PartialAggPlan {
+                partial_strategy: choice.partial_strategy,
+                final_strategy,
+                partial_est: choice.partial_est,
+                gather_est: choice.gather_est,
+                final_est: est,
+                workers: choice.workers,
+                merge_order,
+            };
+            out.add(make_native(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, plan));
+        }
     }
     Ok(())
 }

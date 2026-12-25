@@ -787,6 +787,9 @@ impl<'a> Builder<'a> {
         let mut fb_inits = Vec::new();
         let mut fb_subs = Vec::new();
         for id in 0..plan.subplans.len() {
+            if plan.subplans[id].n_params > 0 {
+                continue;
+            }
             if let Some(block) = self.subplan_block(id)? {
                 if block.rel == "InitPlan" {
                     fb_inits.push(block);

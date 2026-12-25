@@ -154,7 +154,7 @@ fn table_of(node: &PlanNode) -> Option<Oid> {
 
 /// `node`, an aggregate, done partition by partition if its input is divided into partitions and
 /// `enable_partitionwise_aggregate` allows it.
-pub(crate) fn by_partition(st: &mut PlannerState, level: u32, node: PlanNode) -> Result<PlanNode> {
+pub(crate) fn by_partition(st: &mut PlannerState, level: u32, node: PlanNode, merge_ordered: bool) -> Result<PlanNode> {
     if !st.ctx.options.enable_partitionwise_aggregate {
         return Ok(node);
     }
@@ -169,13 +169,13 @@ pub(crate) fn by_partition(st: &mut PlannerState, level: u32, node: PlanNode) ->
     let shareable = !a.aggs.iter().flat_map(|c| &c.args).chain(&a.having).any(sub_query);
     if shareable && !a.group_keys.is_empty() && covers(st, &a.group_keys, tree) {
         let tree = tree.clone();
-        return full(st, node, &tree);
+        return full(st, node, &tree, merge_ordered);
     }
     split(st, node)
 }
 
 /// An Append of one aggregate for each partition of `tree`.
-fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<PlanNode> {
+fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode, merge_ordered: bool) -> Result<PlanNode> {
     let NodeKind::Aggregate(a) = &mut node.kind else { return Ok(node) };
     let sorted = matches!(a.strategy, AggStrategy::Sorted);
     let mut aggregate = a.clone();
@@ -190,14 +190,21 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
     // Nor is it pruned when the query runs (PG prunes only the Append of a table or join).
     append.rels.clear();
     append.prune = None;
-    // The input of the aggregates may be sorted further, for an aggregate with ORDER BY or DISTINCT. Their results
-    // have only the grouping keys to be merged by.
-    append.merge = merge.iter().take_while(|k| aggregate.group_keys.contains(&k.expr)).cloned().collect();
+    // The input of the aggregates may be sorted further, for an aggregate with ORDER BY or DISTINCT. Keep
+    // `append.merge` when the parent consumes the grouping order; otherwise emit plain `Append` (as PG does when a
+    // parent `Sort` re-sorts on additional keys or no ordering is needed). Sub-partitions that aggregate across
+    // children still keep `shell.merge`.
+    let sub_merge: Vec<SortKeySpec> = merge.iter().take_while(|k| aggregate.group_keys.contains(&k.expr)).cloned().collect();
+    if merge_ordered {
+        append.merge.clone_from(&sub_merge);
+    } else {
+        append.merge.clear();
+    }
     let share = 1.0 / append.children.len().max(1) as f64;
     aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
     let mut children = std::mem::take(&mut append.children);
     let mut ests = Vec::with_capacity(children.len());
-    let shell = Template { aggregate, sort, project, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge };
+    let shell = Template { aggregate, sort, project, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge: sub_merge };
     if tree.parts.iter().any(|p| !p.parts.is_empty() && !p.all_covered(st, &shell.aggregate.group_keys)) {
         for part in &tree.parts {
             shell.part(st, part, &mut children, &mut append.children, &mut ests)?;
