@@ -52,7 +52,8 @@ def publish():
         rel = path.relative_to(root)
         if path.is_symlink() or any(p.startswith(".") for p in rel.parts):
             raise ValueError("Invalid preview path")
-        if source and str(rel) not in inputs and rel.parts[0] not in {"app", "shared", "content", "public"}:
+        if (source and str(rel) not in inputs | {"docs.json", "worker", "worker/package.json"}
+                and rel.parts[0] not in {"app", "components", "lib", "public"}):
             raise ValueError("Unexpected application input")
         if path.is_file() and path.suffix not in extensions:
             raise ValueError("Unexpected preview file")
@@ -60,7 +61,11 @@ def publish():
         if not all((root / name).is_file() for name in inputs):
             raise ValueError("Incomplete Next.js source")
         work = root
-        (work / "vercel.json").write_text(json.dumps({"framework": "nextjs"}))
+        (work / "vercel.json").write_text(json.dumps({
+            "framework": "nextjs",
+            "build": {"env": {"PGARBOR_SURFACE": "site"}},
+            "env": {"PGARBOR_SURFACE": "site"},
+        }))
         flags = ["--archive=tgz"]
     else:
         if not (root / "index.html").is_file():
