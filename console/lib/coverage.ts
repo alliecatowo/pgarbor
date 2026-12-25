@@ -9,6 +9,7 @@ export type Coverage =
       started: number;
       checked: number;
       included: string[];
+      restore?: { started: number; elapsedMs: number };
     };
 
 // Only the private stack sets this path. No receipt, project inventory or storage details
@@ -51,6 +52,37 @@ export async function coverage(
       typeof ok !== "boolean"
     )
       return unknown;
+    const matches = projects
+      .filter(
+        (p) =>
+          p.status === "ready" &&
+          included.some(
+            (row) =>
+              row.team === team &&
+              row.id === p.id &&
+              row.generation === p.generation,
+          ),
+      )
+      .map((p) => p.id);
+    let restore;
+    if (ok && matches.length) {
+      try {
+        const proof = JSON.parse(
+          await readFile(path + "." + object + ".restore", "utf8"),
+        );
+        if (
+          proof.object === object &&
+          Number.isSafeInteger(proof.started) &&
+          proof.started >= verified &&
+          Number.isSafeInteger(proof.elapsedMs) &&
+          proof.elapsedMs > 0 &&
+          proof.started + proof.elapsedMs <= now
+        )
+          restore = { started: proof.started, elapsedMs: proof.elapsedMs };
+      } catch {
+        // Missing or unreadable evidence must never hide the checksum result.
+      }
+    }
     return {
       state: !ok
         ? "failed"
@@ -59,18 +91,8 @@ export async function coverage(
           : "verified",
       started,
       checked,
-      included: projects
-        .filter(
-          (p) =>
-            p.status === "ready" &&
-            included.some(
-              (row) =>
-                row.team === team &&
-                row.id === p.id &&
-                row.generation === p.generation,
-            ),
-        )
-        .map((p) => p.id),
+      included: matches,
+      ...(restore ? { restore } : {}),
     };
   } catch {
     return unknown;

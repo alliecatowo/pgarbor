@@ -242,20 +242,24 @@ try {
     env,
     file,
     download: await (await downloaded).path(),
-    inspect: async (label) => {
+    inspect: async (label, restored = false) => {
       await page.setViewportSize({ width: 390, height: 850 });
       await click("Refresh projects");
       const summary = page.locator("summary").filter({ hasText: label });
       await expect(summary).toBeVisible();
-      if (label === "Backup verified") await summary.click();
+      if ((await summary.evaluate((el) => el.parentElement.open)) === false)
+        await summary.click();
       const panel = page.locator("details").filter({ has: summary });
       await expect(panel.getByText("Last check")).toBeVisible();
       await expect(panel.getByText("Canopy", { exact: true })).toBeVisible();
       expect(
         await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
       ).toBe(true);
+      const proof = panel.getByText("Restore tested", { exact: true });
+      if (restored) await expect(proof).toBeVisible();
+      else await expect(proof).toHaveCount(0);
       await page.setViewportSize({ width: 1280, height: 900 });
-      if (label === "Backup verified") {
+      if (label === "Backup verified" && !restored) {
         await click("New project");
         await page.getByLabel("Project name").fill("After archive");
         await click("Queue project");

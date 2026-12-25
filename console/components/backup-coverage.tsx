@@ -64,6 +64,17 @@ export function BackupCoverage({
             <dd>{timestamp(report.checked)}</dd>
           </div>
         </dl>
+        {report.restore && (
+          <div className="rounded-lg border bg-background p-3">
+            <div className="font-medium">Restore tested</div>
+            <p className="mt-1 text-muted-foreground">
+              Operator recorded a successful restore of the included files.
+              Started {timestamp(report.restore.started)} ·{" "}
+              {(report.restore.elapsedMs / 1000).toFixed(1)} seconds for the
+              archive.
+            </p>
+          </div>
+        )}
         <ul className="space-y-1">
           {ready.map((project) => {
             const included = report.included.includes(project.id);
@@ -91,7 +102,9 @@ export function BackupCoverage({
             ? "Ask your operator to check the stored archive before relying on it."
             : report.state === "overdue"
               ? "This archive is older than the backup policy allows. Ask your operator to run a new backup."
-              : "The encrypted archive matched its upload checksum. Recovery requires a separate restore test."}
+              : report.restore
+                ? "The archive matched its checksum. Recovery covers project files. Sign-in and permissions require separate recovery."
+                : "The encrypted archive matched its upload checksum. Recovery requires a separate restore test."}
         </p>
       </div>
     </details>
