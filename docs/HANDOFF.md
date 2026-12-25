@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:45, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:50, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -50,16 +50,16 @@ of the worst gaps (missing `pgcrypto`, very slow serial columns) are visible in 
 
 | Measure | Result | Revision |
 |---|---|---|
-| PostgreSQL's regression files | **196 of 235** (PostgreSQL itself: 203 in the same setup) | `ecd4b23df`, with the test library, see below |
-| PostgreSQL's isolation files | **125 of 130** (PostgreSQL itself: 128) | `ecd4b23df` |
+| PostgreSQL's regression files | **199 of 235** (PostgreSQL itself: 203 in the same setup) | `2d17f9a0b`, with the test library, see below |
+| PostgreSQL's isolation files | **125 of 130** (PostgreSQL itself: 128) | `2d17f9a0b` |
 | The same for `main` | 176 of 235, 123 of 130 | `90511f270`, without the test library |
 | Differing lines in the regression files | 8,923 (before: 11,206) | |
 | Our recorded cases | 5,828 of 5,837 on Linux, 5,826 on a Mac | every landing |
 | Random queries compared with 18.7 | 3,000 queries, no wrong rows | `c802e68a9` |
 
 - **Newer than the full run.** Since then `conversion`, `create_type`, `foreign_key`, `copy2`, `alter_generic`, `select_views`,
-  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). The full run of `ecd4b23df` gave 196: these eight
-  passed, and `tsrf` broke (6 lines of plan text, being repaired). `attribute_version` and `generated_virtual` reached 0 lines after that run.
+  `vacuum_parallel` and `regex` match in single runs on the merged code (`8f2f42d4f`). The full run of `ecd4b23df` gave 196. The one of `2d17f9a0b`
+  gave 199: `attribute_version`, `generated_virtual` and `temp` are new, and `tsrf` is the only file that passed before and fails (repair in the landing queue).
 - **The test library.** Many regression files need functions from PostgreSQL's `regress.c`. We have them in Rust in
   `crates/pgarbor-regress`, behind the cargo feature `regress-library`, off by default. All numbers since `c802e68a9` were measured with it.
   Always say so next to the number.
@@ -406,21 +406,19 @@ the statements those tools send, about 15 batches, which mostly matched; the too
 
 ## 9. PostgreSQL's test files that still differ
 
-Differing lines at `ecd4b23df`, with what landed after it in brackets.
+Differing lines at `2d17f9a0b`, with engineers' later measurements in brackets.
 
 | Lines | Regression files | Mostly |
 |---|---|---|
-| 0 since then | `generated_virtual`, `attribute_version` | landed, confirmed in single runs |
-| 6 to 45 | tsrf 6, temp 12, sqljson 18 (10), opr_sanity 20, sysviews 23, privileges 27, update 30, stats 30, rowsecurity 32, create_table 42, select_distinct 43 | single causes |
-| 50 to 120 | rowtypes 57, memoize 77, create_view 81 (61), union 95, alter_table 98, returning 104, rangefuncs 110, merge 116 (110), rowtypes_alter 116 | row types, catalogs, plans |
-| 121 to 270 | misc_functions 121, equivclass 154, with 155, groupingsets 163, aggregates 169, incremental_sort 170, updatable_views 172, encoding 202, collate.icu.utf8 208, inherit 231, subselect 267 | plans, except `encoding`, `misc_functions` and `collate.icu.utf8` |
-| over 370 | join_hash 376, select_parallel 381, partition_prune 517, partition_aggregate 547, **join 1,598, partition_join 1,630** | plans |
+| 6 to 43 | tsrf 6, sqljson 10, opr_sanity 20, sysviews 23 (18), privileges 27 (5), create_table 29 (27), update 30, stats 30, rowsecurity 32, misc_functions 33, select_distinct 43 | single causes |
+| 50 to 120 | create_view 55 (29), rowtypes 57, memoize 77, union 95, alter_table 98 (89), rangefuncs 99 (92), merge 102, returning 104, rowtypes_alter 116 | row types, catalogs, plans |
+| 150 to 270 | equivclass 154, with 155, groupingsets 161, aggregates 164, incremental_sort 170, updatable_views 172, collate.icu.utf8 199, encoding 202, inherit 231, subselect 261 | plans, except `encoding` |
+| over 370 | join_hash 376, select_parallel 381, partition_prune 517, partition_aggregate 596 (was 547), **join 1,594, partition_join 1,630** | plans |
 
 **The cause for each file is in the newest comment on #188.** 382 of the 2,171 plans in these files differed at `c802e68a9`: 134 are the same plan
 with other text, 91 join method or order, 64 parallel plans, 32 sub-plans (#237).
 
 - `encoding` needs text values with bytes that are invalid in the character set. Our text is a Rust `String`, which can't hold them.
-- `temp` needs a real limit on the memory of temporary tables (`temp_buffers`) and cursors that hold pages.
 - `rowsecurity` needs stored expressions as trees (`pg_node_tree`), next to self-join removal under policies.
 - `sqljson` needs `make_sort_input_target` of `planner.c` for its last 10 lines.
 
@@ -439,23 +437,26 @@ engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip
 it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-**State on December 24 at 17:45, when the engineers were told to save and stop**
+**State on December 24 at 17:50, when the engineers were told to save and stop**
 
 | Branch | What | State | Next step |
 |---|---|---|---|
 | `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else | about 7,000 lines. **Does not compile, nothing tested** | see below |
-| `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | about 1,900 lines with a test that compares trees | finish the missing node types, land |
-| `wip/catdml-2` | after `catdml-1`, which landed: views over dropped columns, alias names, `COPY` into catalogs, error codes. **`DELETE FROM pg_class` on `parity/integration` removes the whole relation; PostgreSQL removes only the row** | about 180 lines | that repair first, then `merge` (110 lines left) and `create_view` (61) |
+| `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | about 1,900 lines with a test that compares trees. **Its landing at 17:48 failed: the merged code doesn't build** | fix the build after the merge, land |
 | `wip/server-1` | second part: replication origins, memory contexts, support functions, `temp_buffers` (`misc_functions`, `temp`) | finished part is in the landing queue | then what is left of `misc_functions` and `temp` |
 | `wip/text-7` | names in the plan of an empty result (`tsrf`, a file that passed before `ecd4b23df`) | finished, in the landing queue | then `rowtypes`, `with`, `returning`, `rangefuncs` |
-| `wip/coll-1` | `collate.icu.utf8` | about 70 lines, begun | `pg_locale_icu.c`, `varlena.c` |
 | `wip/views-3` | `updatable_views` (172 lines), `rowsecurity` (32) | not landed; its Rust tests pass. Its change of `_1` alias names measured 187 lines against 172 | merge integration, measure again, drop that change if it is still worse. Then keep duplicate conditions where view and policy conditions are first combined, and merge a single-row `VALUES` into `MERGE`. Most of the 172 lines are plan shapes. Run `barrier.sql` before landing |
 | `wip/ext-5` | extension `seg`: its own test passes | version 1.2 is missing | nobody works on it |
 
-Landed this afternoon: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `rowtype-3`, `text-6`, `cat-1` and the first part of `server-1`.
+Landed this afternoon: `horizon-1`, `prep-3`, `catdml-1`, `fast-1`, `rowtype-2`, `rowtype-3`, `text-6`, `cat-1`, `coll-1`, `catdml-2`
+and the first part of `server-1`.
 
 **What the finished engineers found, and nobody has begun:**
 
+- **`DELETE FROM pg_class`, changes of owner columns and `COPY` into catalogs are refused with 0A000.** PostgreSQL allows them; a delete must hide only the row
+  (`intra-grant-inplace`). Also open: views over a column whose type was changed by force, the rest of `merge` and `create_view`.
+- **`collate.icu.utf8` (199) is planner work, not collations:** partitionwise aggregation is not chosen (`pagg_tab3`: PostgreSQL splits it at cost 2.38 against 2.40),
+  semi-joins are not made unique first, and conditions show an extra `::text`.
 - **The catalog can't call a user's comparison function.** Partition keys with user operator classes need that for bound checks, routing and sorting (`create_table` 27 lines,
   `update` 30, part of `alter_table` 89). Don't prune partitions where it can't be called.
 - **Plans don't follow PostgreSQL's cache rules** (`plancache.c`): PL/pgSQL, SQL functions, `PREPARE` and cursors keep plans and old constants across `ALTER TYPE`, we
