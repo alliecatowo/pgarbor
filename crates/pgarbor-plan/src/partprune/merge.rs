@@ -93,7 +93,7 @@ impl PartitionBounds {
                     }
                 }
             }
-            Bounds::Hash(_) => {}
+            Bounds::Hash(_) | Bounds::Custom(_) => {}
         }
         keys
     }
@@ -117,7 +117,10 @@ impl PartitionBounds {
 
     /// Whether the bounds of `other` can be merged with these at all.
     pub(crate) fn mergeable(&self, other: &PartitionBounds) -> bool {
-        self.keys == other.keys && matches!((&self.bounds, &other.bounds), (Bounds::List(_), Bounds::List(_)) | (Bounds::Range { .. }, Bounds::Range { .. }))
+        !self.has_custom_cmp()
+            && !other.has_custom_cmp()
+            && self.keys == other.keys
+            && matches!((&self.bounds, &other.bounds), (Bounds::List(_), Bounds::List(_)) | (Bounds::Range { .. }, Bounds::Range { .. }))
     }
 
     /// Whether two parts can both have a key.
