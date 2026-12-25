@@ -44,3 +44,9 @@ Membership uses immutable issuer and subject pairs. Owners grant and revoke subj
 - Run `python ops/export.py ROOT START END` with Unix seconds for a half-open UTC interval to emit aggregate JSON Lines. Write a unique immutable file for each non-overlapping window. The [Databricks example](ops/databricks.sql) assumes you have moved these files to a governed volume. No external delivery is enabled by default.
 
 Review [the platform inventory and trust gates](../docs/PLATFORM.md) before planning a pilot.
+
+## Resolve GitHub revisions
+
+In local operator mode only, set `PGARBOR_GITHUB_REPOS` to a space-separated list of trusted repositories such as `org/web org/api` before launch. Authenticate the GitHub CLI for read access to those repositories. **Sync GitHub heads** accepts a set like `org/web#42 org/api#8`. It reads GitHub metadata, rejects open fork PRs, records exact commit IDs, and creates one database preview. It never fetches or executes application code.
+
+Sync the same set again to check for changes. An unchanged active set reuses its branch. New commits get a new branch from main. Previous revisions retain their 24-hour lifetime. If any PR closes, syncing soft-deletes the current tracked preview, so export wanted data first. Reopening creates a fresh branch. This is a manual reconciliation against sequential API reads. Revisions can change during the request. There is no webhook or background watcher. The OIDC app cannot use the operator's GitHub credentials.

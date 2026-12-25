@@ -36,3 +36,7 @@ them: [#136](https://github.com/alliecatowo/pgarbor/issues/136). It starts as so
 ### Agent tools
 
 [Local plugins](../plugins/pgarbor/) support Codex and Claude Code. [Issue #240](https://github.com/alliecatowo/pgarbor/issues/240) tracks an interactive ChatGPT app with scoped access, branch exploration, SQL results and review flows.
+
+### Platform engineering
+
+[Competitive inventory and trust gates](PLATFORM.md) · [Run the private app](../cloud/) · [Coordinate multiple GitHub PRs](../cloud/README.md#resolve-github-revisions)

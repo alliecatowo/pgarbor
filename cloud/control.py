@@ -143,3 +143,16 @@ class Workspace:
                 dest.unlink(missing_ok=True)
                 raise
         return project
+
+    def retire(self, project, name):
+        """Soft-delete one tracked branch after verifying its original identity."""
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                "SELECT branch_id FROM previews WHERE project=? AND name=? AND closed=0 AND request LIKE 'github:%'",
+                (project, name)).fetchone()
+            if not row:
+                return
+            self._verify_id(project, name, row[0])
+            self.run(project, "branch", "delete", name, "--yes", "--db", self.path(project))
+            self.db.execute("UPDATE previews SET closed=1 WHERE project=? AND name=?", (project,name))
