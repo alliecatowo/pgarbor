@@ -115,6 +115,63 @@ fn plain_source_table(st: &PlannerState, m: &BoundMerge) -> Option<u32> {
     Some(rt)
 }
 
+/// For an INNER-only MERGE (`WHEN MATCHED` only) whose source is a pure inner-join tree of plain
+/// heap tables, collect the source leaf scans and join quals so the target and source relations can
+/// be joined in one flat join problem (matching PG 18.7 `transform_MERGE_to_join`, e.g. `merge:2484`
+/// choosing `s2 JOIN (t JOIN s1)` instead of locking `t` on the outside behind a marker `Project`).
+fn inner_source_marker_rt(st: &PlannerState, m: &BoundMerge) -> Option<u32> {
+    fn first_plain_leaf(st: &PlannerState, m: &BoundMerge, item: &pgarbor_sql::ir::FromItem) -> Option<u32> {
+        match item {
+            pgarbor_sql::ir::FromItem::Range(rt) => {
+                let entry = m.range_table.get((*rt).checked_sub(1)? as usize)?;
+                let pgarbor_sql::ir::RangeKind::Relation { oid, .. } = entry.kind else { return None };
+                if oid < pgarbor_common::FIRST_NORMAL_OID || is_triggered_view(&m.range_table, *rt) {
+                    return None;
+                }
+                let snap = st.ctx.env.snapshot();
+                let rel = snap.relation(oid)?;
+                if !rel.kind.has_storage() || snap.is_partitioned(oid) || snap.inheritance_tree(oid).len() > 1 {
+                    return None;
+                }
+                Some(*rt)
+            }
+            pgarbor_sql::ir::FromItem::Join(j) if j.kind == pgarbor_sql::ir::JoinKind::Inner => {
+                let left = first_plain_leaf(st, m, &j.left)?;
+                let _ = first_plain_leaf(st, m, &j.right)?;
+                Some(left)
+            }
+            _ => None,
+        }
+    }
+    match &m.source {
+        pgarbor_sql::ir::FromItem::Join(j) if j.kind == pgarbor_sql::ir::JoinKind::Inner => {
+            first_plain_leaf(st, m, &m.source)
+        }
+        _ => None,
+    }
+}
+
+/// Flatten a pure non-lateral `Inner` `LogicalJoin` tree into leaf plans and accumulated quals.
+fn flatten_inner_join(lp: LogicalPlan, items: &mut Vec<LogicalPlan>, quals: &mut Vec<BoundExpr>) -> bool {
+    match lp.node {
+        LogicalNode::Join(j) if j.join_type == JoinType::Inner && !j.lateral => {
+            let left_ok = flatten_inner_join(j.left, items, quals);
+            let right_ok = flatten_inner_join(j.right, items, quals);
+            if left_ok && right_ok {
+                quals.extend(j.quals);
+                true
+            } else {
+                false
+            }
+        }
+        LogicalNode::Scan(_) => {
+            items.push(lp);
+            true
+        }
+        _ => false,
+    }
+}
+
 /// System columns that the join, the actions and RETURNING take from the MERGE input. RETURNING reads those
 /// of the target from the changed row.
 fn input_extras(m: &BoundMerge, source_rowid_rt: Option<u32>) -> Result<build::ScanExtras> {
@@ -150,7 +207,8 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
 
     // Target scan (with rowid) and the source (using `src.ctid` as presence marker when possible,
     // otherwise wrapped with a synthetic `true` marker column).
-    let source_rowid_rt = plain_source_table(st, m);
+    let source_rowid_rt = plain_source_table(st, m)
+        .or_else(|| (!by_source && !by_target).then(|| inner_source_marker_rt(st, m)).flatten());
     let extras = input_extras(m, source_rowid_rt)?;
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
     if is_triggered_view(&m.range_table, m.target_rt) {
@@ -188,8 +246,27 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     // Only use `src.ctid` as the source presence marker when the source scan stays unwrapped and
     // carries no computed/virtual/system/identity columns that drop `ROWID_ATTNUM`.
     let source_rowid_rt = source_rowid_rt.filter(|src_rt| {
-        matches!(&source_lp.node, LogicalNode::Scan(s) if s.with_rowid)
-            && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
+        let ok_shape = if !by_source && !by_target && matches!(&source_lp.node, LogicalNode::Join(_)) {
+            let mut cur = &source_lp;
+            fn all_inner_scans(lp: &LogicalPlan, level: u32, st: &PlannerState) -> bool {
+                match &lp.node {
+                    LogicalNode::Join(j) => {
+                        j.join_type == JoinType::Inner
+                            && !j.lateral
+                            && all_inner_scans(&j.left, level, st)
+                            && all_inner_scans(&j.right, level, st)
+                    }
+                    LogicalNode::Scan(_) => !lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt))),
+                    _ => false,
+                }
+            }
+            let _ = &mut cur;
+            all_inner_scans(&source_lp, level, st)
+        } else {
+            matches!(&source_lp.node, LogicalNode::Scan(s) if s.with_rowid)
+                && !source_lp.rels.iter().any(|rt| st.computed.contains_key(&(level, *rt)))
+        };
+        ok_shape
             && !extras.identity.iter().any(|(rt, _)| rt == src_rt)
             && !extras.system.iter().any(|(rt, _)| rt == src_rt)
     });
@@ -230,6 +307,36 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         wrapped.level = scan_level;
         wrapped.ordering = ordering;
         wrapped
+    } else if !by_source && !by_target && source_rowid_rt.is_some() && matches!(&source_lp.node, LogicalNode::Join(_)) {
+        let mut items = vec![target_lp.clone()];
+        let mut flat_quals = quals.clone();
+        let joined = if flatten_inner_join(source_lp.clone(), &mut items, &mut flat_quals) {
+            let (mut tree, rem) = crate::join::order_join_tree(st, items, flat_quals)?;
+            if !rem.is_empty() {
+                tree = pushdown::push_down_quals(st, tree, rem)?;
+            } else {
+                tree = pushdown::push_down_quals(st, tree, Vec::new())?;
+            }
+            tree
+        } else {
+            let mut vars = target_lp.vars.clone();
+            vars.extend(source_lp.vars.iter().cloned());
+            let mut out = target_lp.out.clone();
+            out.extend(source_lp.out.iter().cloned());
+            let mut rels = target_lp.rels.clone();
+            rels.extend(source_lp.rels.iter().copied());
+            rels.sort_unstable();
+            rels.dedup();
+            let j = LogicalPlan {
+                node: LogicalNode::Join(Box::new(LogicalJoin { join_type: JoinType::Inner, left: target_lp, right: source_lp, quals, lateral: false, above: None, from_list: None })),
+                vars,
+                out,
+                rels,
+                level,
+            };
+            pushdown::push_down_quals(st, j, Vec::new())?
+        };
+        planner::plan_logical(st, &joined)?
     } else {
         let source_lp = if source_rowid_rt.is_some() {
             source_lp
@@ -788,6 +895,132 @@ mod tests {
             matches!(n.kind, NodeKind::Result(_)) || n.children().into_iter().any(has_result)
         }
         assert!(!has_result(&node), "expected OneRow Result node to be dropped from MERGE source: {node:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn inner_merge_flattens_join_source_without_synthetic_marker() -> Result<()> {
+        let (env, oids) = testing::with_tables(&[
+            ("cj_target", &[("tid", INT4)]),
+            ("cj_source1", &[("sid1", INT4), ("scat", INT4)]),
+            ("cj_source2", &[("sid2", INT4)]),
+        ])?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mk_entry = |oid: Oid, name: &str, alias: &str, cols: &[&str]| RangeEntry {
+            kind: RangeKind::Relation {
+                oid,
+                schema: "public".to_string(),
+                name: name.to_string(),
+                rel_kind: RelKind::Table,
+                only: false,
+                pseudo: None,
+                sample: None,
+            },
+            alias: alias.to_string(),
+            written_alias: true,
+            columns: cols
+                .iter()
+                .map(|c| RangeColumn { name: (*c).to_string(), ty: TypeId::INT4, dropped: false, mark: ColumnMark::Plain })
+                .collect(),
+            lateral: false,
+            visible: true,
+            access: AccessNeeded {
+                select: true,
+                insert: false,
+                update: false,
+                delete: false,
+                select_cols: (1..=cols.len() as i16).collect(),
+                insert_cols: Vec::new(),
+                update_cols: Vec::new(),
+                check_as: None,
+                view: None,
+                rls_wrapper: false,
+                lock: false,
+            },
+        };
+        let t_tid = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let s2_sid2 = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let s1_sid1 = BoundExpr::column(0, 3, 1, TypeId::INT4);
+        let s1_scat = BoundExpr::column(0, 3, 2, TypeId::INT4);
+        let merge = BoundMerge {
+            target: TargetTable {
+                oid: oids[0],
+                namespace: 2200,
+                schema: "public".to_string(),
+                name: "cj_target".to_string(),
+                kind: RelKind::Table,
+                columns: vec![TargetColumn {
+                    attnum: 1,
+                    name: "tid".to_string(),
+                    ty: TypeId::INT4,
+                    dropped: false,
+                    not_null: false,
+                    collation: 0,
+                    default: None,
+                    identity: None,
+                    generated: None,
+                }],
+                checks: Vec::new(),
+                wco: Vec::new(),
+                check_as: None,
+                requires: Vec::new(),
+            },
+            target_rt: 1,
+            range_table: vec![
+                mk_entry(oids[0], "cj_target", "t", &["tid"]),
+                mk_entry(oids[2], "cj_source2", "s2", &["sid2"]),
+                mk_entry(oids[1], "cj_source1", "s1", &["sid1", "scat"]),
+            ],
+            ctes: Vec::new(),
+            source: FromItem::Join(Box::new(pgarbor_sql::ir::JoinItem {
+                kind: pgarbor_sql::ir::JoinKind::Inner,
+                left: FromItem::Range(2),
+                right: FromItem::Range(3),
+                quals: Some(BoundExpr::new(
+                    ExprKind::Bool(Box::new(BoolExpr {
+                        op: BoolOp::And,
+                        args: vec![
+                            binop("=", INT4_EQ, s1_sid1.clone(), s2_sid2),
+                            binop("=", INT4_EQ, s1_scat, BoundExpr::new(ExprKind::Const(Datum::Int4(20)), TypeId::INT4)),
+                        ],
+                    })),
+                    TypeId::BOOL,
+                )),
+                using: Vec::new(),
+                using_alias: None,
+                alias: None,
+            })),
+            join_condition: binop("=", INT4_EQ, t_tid, s1_sid1),
+            target_quals: Vec::new(),
+            whens: vec![BoundMergeWhen {
+                match_kind: MergeMatchKind::Matched,
+                condition: None,
+                action: MergeActionKind::Delete,
+            }],
+            returning: Vec::new(),
+            action_rt: 4,
+            old_rt: 5,
+            new_rt: 6,
+        };
+        let node = plan_merge(&mut st, &merge)?;
+        let NodeKind::ModifyTable(mt) = node.kind else {
+            return Err(PgError::internal("expected ModifyTable"));
+        };
+        let spec = mt.merge.ok_or_else(|| PgError::internal("expected MergeSpec"))?;
+        let marker = mt.input.vars.get(spec.source_marker_slot as usize).cloned();
+        assert!(
+            matches!(marker.as_ref().map(|e| &e.kind), Some(ExprKind::Column(c)) if c.rt_index == 2 && c.attnum == planner::ROWID_ATTNUM),
+            "expected source marker to be s2.ctid, got {marker:?}"
+        );
         Ok(())
     }
 }

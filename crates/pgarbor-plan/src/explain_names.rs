@@ -7,8 +7,7 @@ use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound};
 use crate::context::PlannerState;
 use crate::explain::each_node;
 use crate::plan::{
-    AggSplit, AggStrategy, ConflictPlanAction, CteBodyPlan, KeyEq, MergePlanActionKind, NodeKind, PlanNode,
-    ShownProject, TableRef,
+    ConflictPlanAction, CteBodyPlan, KeyEq, MergePlanActionKind, NodeKind, PlanNode, ShownProject, TableRef,
 };
 
 /// The table a leaf node reads and its range entry.
@@ -109,48 +108,6 @@ fn has_subquery_scan_for(node: &PlanNode, level: u32, rt: u32) -> bool {
         }
     }
     node.children().into_iter().any(|child| has_subquery_scan_for(child, level, rt))
-}
-
-/// If `node` is a `Gather` whose `Partial HashAggregate` over `Append` will be pushed down by
-/// `parallel::push_partial_agg_into_append` (which clears `Append::rels`), return the `Append`
-/// pointer so its root RTE does not consume the un-suffixed alias.
-fn pushed_partial_agg_append(enable_pwa: bool, node: &PlanNode) -> Option<*const PlanNode> {
-    if !enable_pwa {
-        return None;
-    }
-    let NodeKind::Gather(g) = &node.kind else { return None };
-    if g.single_copy || !g.append_aware {
-        return None;
-    }
-    let NodeKind::Aggregate(a) = &g.input.kind else { return None };
-    if a.split != AggSplit::Partial
-        || a.strategy != AggStrategy::Hashed
-        || a.group_keys.is_empty()
-        || a.grouping_sets.is_some()
-        || a.having.is_some()
-    {
-        return None;
-    }
-    let has_sub = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
-    if a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).any(has_sub) {
-        return None;
-    }
-    let input = match &a.input.kind {
-        NodeKind::Project(p)
-            if p.shown.is_none()
-                && p.scan.is_none()
-                && !p.exprs.iter().any(|e| has_sub(e) || crate::pushdown::is_volatile(e)) =>
-        {
-            &p.input
-        }
-        _ => &a.input,
-    };
-    match &input.kind {
-        NodeKind::Append(app) if app.prune.is_none() && app.merge.is_empty() && app.children.len() >= 2 => {
-            Some(std::ptr::from_ref(input))
-        }
-        _ => None,
-    }
 }
 
 /// For a sub-partition `Append` whose `rels` was cleared (e.g., `partition_agg.rs` grouping over
@@ -461,10 +418,8 @@ fn insert_ordered(buckets: &mut Vec<(u32, BTreeSet<u32>)>, level: u32, iter: imp
     }
 }
 
-struct NameCollector<'a> {
-    enable_pwa: bool,
-    range_names: &'a [Vec<(String, Vec<String>)>],
-    append_rels: &'a BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+struct NameCollector<'a, 'c> {
+    st: &'a PlannerState<'c>,
     skip_append_rels: HashSet<*const PlanNode>,
     root_level: u32,
     root_entries: BTreeSet<u32>,
@@ -486,7 +441,7 @@ enum Bucket {
     SubPlan,
 }
 
-impl<'a> NameCollector<'a> {
+impl<'a, 'c> NameCollector<'a, 'c> {
     fn record(&mut self, level: u32, shown: impl IntoIterator<Item = u32>, bucket: Bucket) {
         let mut iter = shown.into_iter().peekable();
         if iter.peek().is_none() {
@@ -503,7 +458,7 @@ impl<'a> NameCollector<'a> {
     }
 
     fn walk(&mut self, node: &PlanNode, bucket: Bucket) {
-        if let Some(app_ptr) = pushed_partial_agg_append(self.enable_pwa, node) {
+        if let Some(app_ptr) = crate::parallel::will_push_partial_agg_into_append(self.st, node) {
             self.skip_append_rels.insert(app_ptr);
         }
         if let NodeKind::BindCtes(b) = &node.kind {
@@ -518,7 +473,7 @@ impl<'a> NameCollector<'a> {
         if let NodeKind::Project(p) = &node.kind {
             if p.shown.is_none()
                 && let Some(scan) = &p.scan
-                && is_union_all_append(self.range_names, self.append_rels, &p.input)
+                && is_union_all_append(&self.st.range_names, &self.st.append_rels, &p.input)
             {
                 self.record(scan.level, [scan.rt_index], bucket);
             }
@@ -533,17 +488,27 @@ impl<'a> NameCollector<'a> {
                     } else {
                         a.rels.clone()
                     }
-                } else if let Some(parent) = intermediate_append_parent(self.append_rels, node) {
+                } else if let Some(parent) = intermediate_append_parent(&self.st.append_rels, node) {
                     vec![parent]
                 } else {
                     Vec::new()
                 }
             }
             NodeKind::ModifyTable(m) => {
-                // A partition left out when the plan started takes no name (PG names what the plan shows).
+                // PG `ExplainPreScanNode` (`explain.c:1213-1222`): add `nominalRelation`, and when
+                // `targetlist` (`RETURNING`) is non-empty, keep the first result relation even if
+                // startup pruning removed its subplan (`partition_prune:4766,4779`).
                 let (mut scanned, mut removed) = (Vec::new(), false);
                 entries_below(node, &mut scanned, &mut removed);
-                let members = m.target.members.iter().map(|m| m.rt).filter(|rt| !removed || scanned.contains(rt));
+                let first_ret = (!m.returning.is_empty())
+                    .then(|| m.target.members.first().map(|mem| mem.rt))
+                    .flatten();
+                let members = m
+                    .target
+                    .members
+                    .iter()
+                    .map(|m| m.rt)
+                    .filter(|rt| !removed || scanned.contains(rt) || first_ret == Some(*rt));
                 members.chain([m.target.rt]).collect()
             }
             _ => named_entry(node)
@@ -556,12 +521,12 @@ impl<'a> NameCollector<'a> {
         };
         self.record(level, shown, bucket);
 
-        let union_all = matches!(&node.kind, NodeKind::Append(a) if node_is_union_all_append(self.range_names, self.append_rels, node, a));
+        let union_all = matches!(&node.kind, NodeKind::Append(a) if node_is_union_all_append(&self.st.range_names, &self.st.append_rels, node, a));
         for child in node.children() {
             // In PG 18.7, flattened `UNION ALL` branches are expanded into `rtable` ahead of nested
             // relation `Append` branches (e.g. `partition_prune:2939,2986`: `ab_1..ab_9` before `ab_11..ab_13`).
             let child_bucket = match bucket {
-                Bucket::Primary if union_all && is_nested_rel_append(self.range_names, self.append_rels, child) => {
+                Bucket::Primary if union_all && is_nested_rel_append(&self.st.range_names, &self.st.append_rels, child) => {
                     Bucket::Deferred
                 }
                 Bucket::Primary if union_all => Bucket::UnionAll,
@@ -575,14 +540,11 @@ impl<'a> NameCollector<'a> {
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named in query-level (`rtable`) order, then by their place within the level.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
-    let enable_pwa = st.ctx.options.enable_partitionwise_aggregate;
     let root_level = root.level;
     let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
     let (root_entries, primary, union_all_primary, deferred, cte_entries, subplan_entries) = {
         let mut collector = NameCollector {
-            enable_pwa,
-            range_names: &st.range_names,
-            append_rels: &st.append_rels,
+            st,
             skip_append_rels: HashSet::new(),
             root_level,
             root_entries: BTreeSet::new(),
@@ -748,6 +710,54 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
             alias.clone_from(name);
         }
     });
+    // PG 18.7 `flatten_simple_union_all` reserves `"*SELECT* 1"` on the parent `UNION ALL` `Append`
+    // when its arms keep `Subquery Scan` wrappers for `WindowAgg` (`partition_prune:4955`:
+    // `Subquery Scan on "*SELECT* 1_1"` and `Subquery Scan on "*SELECT* 2"`).
+    let mut renamed_select1 = Vec::new();
+    each_node(st, root, &mut |node| {
+        let is_union_all_win = match &node.kind {
+            NodeKind::Append(a) if a.rels.is_empty() && !a.partitionwise && a.children.len() >= 2 => {
+                a.children.iter().any(|c| {
+                    matches!(&c.kind, NodeKind::Project(p) if matches!(&p.shown, Some(ShownProject::Subquery { alias }) if alias == "*SELECT* 1") && contains_window_agg(&p.input))
+                })
+            }
+            _ => false,
+        };
+        if is_union_all_win && let NodeKind::Append(a) = &mut node.kind {
+            for child in &mut a.children {
+                if let NodeKind::Project(p) = &mut child.kind
+                    && let Some(ShownProject::Subquery { alias }) = &mut p.shown
+                    && alias == "*SELECT* 1"
+                {
+                    *alias = "*SELECT* 1_1".to_string();
+                    if let Some(scan) = &p.scan {
+                        renamed_select1.push((scan.level, scan.rt_index));
+                    }
+                }
+            }
+        }
+    });
+    for (level, rt) in renamed_select1 {
+        if let Some(at) = usize::try_from(rt).ok().and_then(|r| r.checked_sub(1))
+            && let Some((name, _)) = st.range_names.get_mut(level as usize).and_then(|v| v.get_mut(at))
+            && name == "*SELECT* 1"
+        {
+            *name = "*SELECT* 1_1".to_string();
+        }
+    }
+}
+
+fn contains_window_agg(node: &PlanNode) -> bool {
+    let mut cur = node;
+    loop {
+        match &cur.kind {
+            NodeKind::WindowAgg(_) => return true,
+            NodeKind::Project(p) if p.shown.is_none() => cur = &p.input,
+            NodeKind::Filter(f) if !f.gate => cur = &f.input,
+            NodeKind::BindCtes(b) => cur = &b.input,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1113,6 +1123,136 @@ mod tests {
         assert!(inh.contains("Output: (i_1.f1), (((i_1.f2)::text || '-'::text))"), "inh:\n{inh}");
         assert!(inh.contains("Output: i_1.f1, ((i_1.f2)::text || '-'::text)"), "inh:\n{inh}");
     }
+
+    #[test]
+    fn nonpushed_full_partial_agg_keeps_parent_alias_and_returning_keeps_first_member() {
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::explain_fmt::{render, ExplainSession};
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::{ExplainFormat, ExplainOptions};
+
+        let (mut kv, mut env) = testing::bootstrapped().expect("bootstrapped");
+        for ddl in [
+            "create table pagg_u (x int, y int) partition by range (x)",
+            "create table pagg_u_p1 partition of pagg_u for values from (0) to (10) with (parallel_workers = 0)",
+            "create table pagg_u_p2 partition of pagg_u for values from (10) to (20) with (parallel_workers = 0)",
+            "create table pagg_u_p3 partition of pagg_u for values from (20) to (30) with (parallel_workers = 0)",
+            "create table p_ret (a int, b text) partition by list (a)",
+            "create table p_ret_1 partition of p_ret for values in (1)",
+            "create table p_ret_2 partition of p_ret for values in (2)",
+            "create table w_t (a int)",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("ddl");
+            env = next;
+        }
+        let explain = |sql: &str, params: Vec<(pgarbor_types::Datum, pgarbor_types::TypeId)>, verbose: bool, p_opts: &dyn Fn(&mut PlanOptions)| -> String {
+            let param_vals: Vec<pgarbor_types::Datum> = params.iter().map(|(d, _)| d.clone()).collect();
+            let param_types: Vec<pgarbor_types::TypeId> = params.iter().map(|(_, t)| *t).collect();
+            let raw = pgarbor_sql::parse_one(sql).expect("parse");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: param_types.clone(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind");
+            let mut options = PlanOptions {
+                for_explain: true,
+                verbose,
+                start_params: (!param_vals.is_empty()).then_some(param_vals),
+                ..PlanOptions::default()
+            };
+            p_opts(&mut options);
+            let ctx = PlanContext {
+                env: &env,
+                param_types,
+                param_values: None,
+                options,
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let plan = crate::plan(&bound.statement, &ctx).expect("plan");
+            let opts = ExplainOptions {
+                format: ExplainFormat::Text,
+                costs: false,
+                verbose,
+                ..ExplainOptions::default()
+            };
+            render(&plan, &opts, &ExplainSession::default()).expect("render").join("\n")
+        };
+
+        // 1. Non-pushed Partial HashAggregate keeps root RTE pagg_u so children are pagg_u_1..3.
+        let pagg = explain(
+            "select x, sum(y) from pagg_u group by x",
+            Vec::new(),
+            false,
+            &|o| {
+                o.enable_partitionwise_aggregate = true;
+                o.parallel.workers_per_gather = 2;
+                o.parallel.setup_cost = 0.0;
+                o.parallel.tuple_cost = 0.0;
+                o.parallel.min_table_scan_pages = 0.0;
+            },
+        );
+        assert!(pagg.contains("pagg_u_p1 pagg_u_1"), "pagg:\n{pagg}");
+        assert!(pagg.contains("pagg_u_p2 pagg_u_2"), "pagg:\n{pagg}");
+        assert!(pagg.contains("pagg_u_p3 pagg_u_3"), "pagg:\n{pagg}");
+
+        // 2. Pruned UPDATE ... RETURNING keeps first member p_ret_1 so p_ret_2 stays bare and all-pruned outputs p_ret_1.
+        let upd2 = explain(
+            "update p_ret set b = $2 where a = $1 returning *",
+            vec![
+                (pgarbor_types::Datum::Int4(2), pgarbor_types::TypeId::INT4),
+                (pgarbor_types::Datum::Text("x".into()), pgarbor_types::TypeId::TEXT),
+            ],
+            true,
+            &|_| {},
+        );
+        assert!(upd2.contains("Output: p_ret_1.a, p_ret_1.b"), "upd2:\n{upd2}");
+        assert!(upd2.contains("Update on public.p_ret_2\n"), "upd2:\n{upd2}");
+        assert!(upd2.contains("Seq Scan on public.p_ret_2\n"), "upd2:\n{upd2}");
+
+        let upd3 = explain(
+            "update p_ret set b = $2 where a = $1 returning *",
+            vec![
+                (pgarbor_types::Datum::Int4(3), pgarbor_types::TypeId::INT4),
+                (pgarbor_types::Datum::Text("x".into()), pgarbor_types::TypeId::TEXT),
+            ],
+            true,
+            &|_| {},
+        );
+        assert!(upd3.contains("Output: p_ret_1.a, p_ret_1.b"), "upd3:\n{upd3}");
+        assert!(upd3.contains("Subplans Removed: 2"), "upd3:\n{upd3}");
+
+        // 3. UNION ALL of WindowAgg arms keeps Subquery Scan on "*SELECT* 1_1" and "*SELECT* 2".
+        let win_u = explain(
+            "select min(a) over (partition by a order by a) from w_t union all select min(a) over (partition by a order by a) from w_t",
+            Vec::new(),
+            true,
+            &|_| {},
+        );
+        assert!(win_u.contains("Subquery Scan on \"*SELECT* 1_1\""), "win_u:\n{win_u}");
+        assert!(win_u.contains("Output: \"*SELECT* 1_1\".min"), "win_u:\n{win_u}");
+        assert!(win_u.contains("Subquery Scan on \"*SELECT* 2\""), "win_u:\n{win_u}");
+        assert!(win_u.contains("Output: \"*SELECT* 2\".min"), "win_u:\n{win_u}");
+    }
 }
 
 /// By query level and range entry of an inheritance parent: the entry whose name stands for it in the expressions of
@@ -1132,6 +1272,19 @@ pub(crate) fn stand_ins(st: &PlannerState<'_>, node: &PlanNode) -> HashMap<(u32,
             input = &p.input;
         }
         if let NodeKind::Append(a) = &input.kind {
+            if !m.returning.is_empty()
+                && let Some(first) = m.target.members.first()
+            {
+                let mut out = HashMap::new();
+                let mut rt = first.rt;
+                while let Some(rel) = st.append_rels.get(&(node.level, rt)).filter(|rel| rel.parent != rt) {
+                    rt = rel.parent;
+                    out.insert((node.level, rt), first.rt);
+                }
+                if !out.is_empty() {
+                    return out;
+                }
+            }
             return a.children.first().map(|child| collect(st, child)).unwrap_or_default();
         }
     }

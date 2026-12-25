@@ -159,7 +159,10 @@ fn explain_lines(cx: &mut ExecContext, stmt: &BoundStatement, opts: &ExplainOpti
     // runs. A generic plan explained without values for its parameters keeps everything.
     let plan = match crate::part_prune::at_start(cx, &plan) {
         Ok(pruned) => match pruned {
-            std::borrow::Cow::Owned(pruned) => pruned,
+            std::borrow::Cow::Owned(mut pruned) => {
+                renumber_after_start_prune(&plan, &mut pruned);
+                pruned
+            }
             std::borrow::Cow::Borrowed(_) => plan,
         },
         Err(_) if !opts.analyze && cx.se.params.is_empty() => plan,
@@ -337,6 +340,275 @@ fn elapsed_ms(start: Instant) -> f64 {
     start.elapsed().as_secs_f64() * 1000.0
 }
 
+/// Renumber `base_<n>` scan aliases when `part_prune::at_start` removes children from an `Append`
+/// (matching PG 18.7 running `ExplainPreScanNode` / `select_rtable_names_for_explain` after
+/// `ExecutorStart`, e.g. `partition_prune:3601,3621`).
+fn renumber_after_start_prune(before: &Plan, after: &mut Plan) {
+    use pgarbor_plan::plan::{NodeKind, PlanNode, PropValue};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn total_removed(node: &PlanNode) -> usize {
+        let own = match &node.kind {
+            NodeKind::Append(a) => a.removed,
+            _ => 0,
+        };
+        own + node.children().into_iter().map(total_removed).sum::<usize>()
+    }
+    fn tree_removed(p: &Plan) -> usize {
+        total_removed(&p.root)
+            + p.subplans.iter().map(|s| total_removed(&s.plan)).sum::<usize>()
+            + p.ctes.iter().map(|c| match &c.body {
+                pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => total_removed(n),
+                pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                    total_removed(non_recursive) + total_removed(recursive)
+                }
+            }).sum::<usize>()
+    }
+    if tree_removed(after) <= tree_removed(before) {
+        return;
+    }
+
+    fn split_numbered_alias(alias: &str) -> Option<(&str, u32)> {
+        let (base, num_str) = alias.rsplit_once('_')?;
+        if base.is_empty() || num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let n = num_str.parse::<u32>().ok()?;
+        (n >= 1).then_some((base, n))
+    }
+
+    fn collect_aliases(
+        node: &PlanNode,
+        leaves: &mut BTreeSet<String>,
+        modify_keep: &mut BTreeSet<String>,
+        fixed_prop_refs: &mut BTreeSet<String>,
+        all_prop_refs: &mut BTreeSet<String>,
+    ) {
+        match &node.kind {
+            NodeKind::SeqScan(s) => {
+                leaves.insert(s.table.alias.clone());
+            }
+            NodeKind::IndexScan(s) => {
+                leaves.insert(s.table.alias.clone());
+            }
+            NodeKind::BitmapHeapScan(s) => {
+                leaves.insert(s.table.alias.clone());
+            }
+            NodeKind::ForeignScan(s) => {
+                leaves.insert(s.table.alias.clone());
+            }
+            NodeKind::VirtualScan(s) => {
+                leaves.insert(s.table.alias.clone());
+            }
+            NodeKind::ModifyTable(m) => {
+                modify_keep.insert(m.target.table.alias.clone());
+                if !m.returning.is_empty()
+                    && let Some(first) = m.target.members.first()
+                {
+                    modify_keep.insert(first.table.alias.clone());
+                }
+            }
+            _ => {}
+        }
+        let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
+        for prop in &node.props {
+            let texts: Vec<&str> = match &prop.value {
+                PropValue::Text(t) => vec![t.as_str()],
+                PropValue::List(items) => items.iter().map(String::as_str).collect(),
+                _ => Vec::new(),
+            };
+            let merge_sort_key = is_merge_append && prop.key == "Sort Key";
+            for text in texts {
+                let bytes = text.as_bytes();
+                for (dot, ch) in text.char_indices() {
+                    if ch != '.' || dot == 0 {
+                        continue;
+                    }
+                    let mut start = dot;
+                    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_' || bytes[start - 1] == b'$') {
+                        start -= 1;
+                    }
+                    if start < dot {
+                        let ident = &text[start..dot];
+                        all_prop_refs.insert(ident.to_string());
+                        if !merge_sort_key {
+                            fixed_prop_refs.insert(ident.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        for child in node.children() {
+            collect_aliases(child, leaves, modify_keep, fixed_prop_refs, all_prop_refs);
+        }
+    }
+
+    let collect_plan = |p: &Plan| {
+        let (mut leaves, mut modify_keep, mut fixed_refs, mut all_refs) =
+            (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        collect_aliases(&p.root, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
+        for s in &p.subplans {
+            collect_aliases(&s.plan, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
+        }
+        for c in &p.ctes {
+            match &c.body {
+                pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => {
+                    collect_aliases(n, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
+                }
+                pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                    collect_aliases(non_recursive, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
+                    collect_aliases(recursive, &mut leaves, &mut modify_keep, &mut fixed_refs, &mut all_refs);
+                }
+            }
+        }
+        (leaves, modify_keep, fixed_refs, all_refs)
+    };
+
+    let (before_leaves, _, _, _) = collect_plan(before);
+    let (after_leaves, modify_keep, fixed_refs, all_refs) = collect_plan(after);
+    let mut removed_by_base: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
+    let mut removed_aliases: BTreeSet<String> = BTreeSet::new();
+    for alias in before_leaves.difference(&after_leaves) {
+        if modify_keep.contains(alias) || fixed_refs.contains(alias) {
+            continue;
+        }
+        if let Some((base, n)) = split_numbered_alias(alias) {
+            removed_by_base.entry(base.to_string()).or_default().insert(n);
+            removed_aliases.insert(alias.clone());
+        }
+    }
+    if removed_by_base.is_empty() {
+        return;
+    }
+
+    // Build a simultaneous numeric shift map for each affected base family: `new_n = n - |{r < n}|`.
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    for (base, removed_nums) in &removed_by_base {
+        let mut candidates: BTreeSet<u32> = BTreeSet::new();
+        for alias in after_leaves.iter().chain(all_refs.iter()) {
+            if removed_aliases.contains(alias) || modify_keep.contains(alias) {
+                continue;
+            }
+            if let Some((b, n)) = split_numbered_alias(alias)
+                && b == base
+            {
+                candidates.insert(n);
+            }
+        }
+        for n in candidates {
+            let shift = removed_nums.iter().filter(|&&r| r < n).count() as u32;
+            if shift > 0 {
+                let target = format!("{base}_{}", n - shift);
+                if !modify_keep.contains(&target) {
+                    renames.insert(format!("{base}_{n}"), target);
+                }
+            }
+        }
+    }
+    if renames.is_empty() && removed_aliases.is_empty() {
+        return;
+    }
+
+    fn rewrite_single_pass(s: &str, renames: &BTreeMap<String, String>, strip_removed: &BTreeSet<String>) -> String {
+        let is_ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+        let bytes = s.as_bytes();
+        let mut out = String::with_capacity(s.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if is_ident(bytes[i]) && (i == 0 || !is_ident(bytes[i - 1])) {
+                let start = i;
+                while i < bytes.len() && is_ident(bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b'.' {
+                    let ident = &s[start..i];
+                    if strip_removed.contains(ident) {
+                        i += 1;
+                        continue;
+                    }
+                    if let Some(new_ident) = renames.get(ident) {
+                        out.push_str(new_ident);
+                        out.push('.');
+                        i += 1;
+                        continue;
+                    }
+                }
+                out.push_str(&s[start..i]);
+            } else if let Some(ch) = s[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    fn apply_renames(node: &mut PlanNode, renames: &BTreeMap<String, String>, removed_aliases: &BTreeSet<String>) {
+        match &mut node.kind {
+            NodeKind::SeqScan(s) => {
+                if let Some(new_a) = renames.get(&s.table.alias) {
+                    s.table.alias.clone_from(new_a);
+                }
+            }
+            NodeKind::IndexScan(s) => {
+                if let Some(new_a) = renames.get(&s.table.alias) {
+                    s.table.alias.clone_from(new_a);
+                }
+            }
+            NodeKind::BitmapHeapScan(s) => {
+                if let Some(new_a) = renames.get(&s.table.alias) {
+                    s.table.alias.clone_from(new_a);
+                }
+            }
+            NodeKind::ForeignScan(s) => {
+                if let Some(new_a) = renames.get(&s.table.alias) {
+                    s.table.alias.clone_from(new_a);
+                }
+            }
+            NodeKind::VirtualScan(s) => {
+                if let Some(new_a) = renames.get(&s.table.alias) {
+                    s.table.alias.clone_from(new_a);
+                }
+            }
+            _ => {}
+        }
+        let is_merge_append = matches!(&node.kind, NodeKind::Append(a) if !a.merge.is_empty());
+        let empty = BTreeSet::new();
+        for prop in &mut node.props {
+            let strip = if is_merge_append && prop.key == "Sort Key" { removed_aliases } else { &empty };
+            match &mut prop.value {
+                PropValue::Text(t) => *t = rewrite_single_pass(t, renames, strip),
+                PropValue::List(items) => {
+                    for t in items {
+                        *t = rewrite_single_pass(t, renames, strip);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for child in node.children_mut() {
+            apply_renames(child, renames, removed_aliases);
+        }
+    }
+
+    apply_renames(&mut after.root, &renames, &removed_aliases);
+    for s in &mut after.subplans {
+        apply_renames(&mut s.plan, &renames, &removed_aliases);
+    }
+    for c in &mut after.ctes {
+        match &mut c.body {
+            pgarbor_plan::plan::CteBodyPlan::Query(n) | pgarbor_plan::plan::CteBodyPlan::Modify(n) => {
+                apply_renames(n, &renames, &removed_aliases);
+            }
+            pgarbor_plan::plan::CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                apply_renames(non_recursive, &renames, &removed_aliases);
+                apply_renames(recursive, &renames, &removed_aliases);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,5 +666,159 @@ mod tests {
     fn json_format_with_no_lines_is_one_empty_document_row() {
         let rows = output_rows(ExplainFormat::Json, Vec::new());
         assert_eq!(rows, vec![vec![Datum::Json(String::new())]]);
+    }
+
+    #[test]
+    fn renumber_after_start_prune_shifts_numerically_and_strips_pruned_merge_sort_key() {
+        use pgarbor_catalog::invalidation::PlanDeps;
+        use pgarbor_plan::plan::{AppendNode, NodeKind, Plan, PlanKind, PlanNode, Prop, PropValue, SeqScan, SortKeySpec, TableRef};
+
+        let mk_scan = |oid: u32, name: &str, alias: &str| {
+            PlanNode::new(
+                NodeKind::SeqScan(SeqScan {
+                    table: TableRef {
+                        oid,
+                        schema: "public".into(),
+                        name: name.into(),
+                        alias: alias.into(),
+                        ncols: 1,
+                        col_types: vec![TypeId::INT4],
+                        check_as: None,
+                        select_cols: Vec::new(),
+                        select_acl: None,
+                    },
+                    filter: None,
+                    with_rowid: false,
+                    system: Vec::new(),
+                    needed: Vec::new(),
+                    sample: None,
+                    tid: None,
+                }),
+                Vec::new(),
+            )
+        };
+        let mk_plan = |root: PlanNode| Plan {
+            kind: PlanKind::Select,
+            root,
+            subplans: Vec::new(),
+            ctes: Vec::new(),
+            output: Vec::new(),
+            param_types: Vec::new(),
+            view_access: Vec::new(),
+            depends_on_role: false,
+            deps: PlanDeps::default(),
+            unscanned: Vec::new(),
+            partitioned: Vec::new(),
+            catalog_version: Default::default(),
+        };
+        let mk_sort_prop = |text: &str| Prop { key: "Sort Key".into(), value: PropValue::List(vec![text.into()]) };
+        let merge_key = SortKeySpec {
+            expr: pgarbor_sql::ir::BoundExpr::input_ref(0, TypeId::INT4),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+
+        // Single-append compaction: stable_qual_pruning_2 -> stable_qual_pruning_1.
+        let before_simple = mk_plan(PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![
+                    mk_scan(1, "stable_qual_pruning1", "stable_qual_pruning_1"),
+                    mk_scan(2, "stable_qual_pruning2", "stable_qual_pruning_2"),
+                    mk_scan(3, "stable_qual_pruning3", "stable_qual_pruning_3"),
+                ],
+                removed: 0,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        ));
+        let mut after_simple = mk_plan(PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![mk_scan(2, "stable_qual_pruning2", "stable_qual_pruning_2")],
+                removed: 2,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        ));
+        renumber_after_start_prune(&before_simple, &mut after_simple);
+        let NodeKind::Append(a) = &after_simple.root.kind else { unreachable!() };
+        let NodeKind::SeqScan(s) = &a.children[0].kind else { unreachable!() };
+        assert_eq!(s.table.alias, "stable_qual_pruning_1");
+
+        // Multi-digit numeric shift + single-pass rewrite + pruned Merge Append Sort Key stripping.
+        let mut before_ma = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![
+                    mk_scan(11, "p_3_1", "p_11"),
+                    mk_scan(12, "p_3_2", "p_12"),
+                    mk_scan(13, "p_3_3", "p_13"),
+                ],
+                merge: vec![merge_key.clone()],
+                removed: 0,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        before_ma.props.push(mk_sort_prop("p_11.a"));
+        let before = mk_plan(PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![
+                    mk_scan(1, "p_1", "p_1"),
+                    mk_scan(2, "p_2", "p_2"),
+                    mk_scan(4, "p_3_1", "p_4"),
+                    mk_scan(5, "p_3_2", "p_5"),
+                    mk_scan(6, "p_3_3", "p_6"),
+                    mk_scan(8, "p_1", "p_8"),
+                    mk_scan(9, "p_2", "p_9"),
+                    before_ma,
+                ],
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        ));
+        let mut after_ma = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![mk_scan(12, "p_3_2", "p_12"), mk_scan(13, "p_3_3", "p_13")],
+                merge: vec![merge_key],
+                removed: 1,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        after_ma.props.push(mk_sort_prop("p_11.a"));
+        let mut after_root = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![
+                    mk_scan(2, "p_2", "p_2"),
+                    mk_scan(4, "p_3_1", "p_4"),
+                    mk_scan(5, "p_3_2", "p_5"),
+                    mk_scan(9, "p_2", "p_9"),
+                    after_ma,
+                ],
+                removed: 2,
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        after_root.props.push(Prop { key: "Output".into(), value: PropValue::List(vec!["p_7.a".into()]) });
+        let mut after = mk_plan(after_root);
+        renumber_after_start_prune(&before, &mut after);
+        assert_eq!(after.root.props[0].value, PropValue::List(vec!["p_5.a".into()]));
+        let NodeKind::Append(top) = &after.root.kind else { unreachable!() };
+        fn alias_at(n: &PlanNode) -> &str {
+            match &n.kind {
+                NodeKind::SeqScan(s) => s.table.alias.as_str(),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(alias_at(&top.children[0]), "p_1");
+        assert_eq!(alias_at(&top.children[1]), "p_3");
+        assert_eq!(alias_at(&top.children[2]), "p_4");
+        assert_eq!(alias_at(&top.children[3]), "p_6");
+        let NodeKind::Append(ma) = &top.children[4].kind else { unreachable!() };
+        assert_eq!(alias_at(&ma.children[0]), "p_8");
+        assert_eq!(alias_at(&ma.children[1]), "p_9");
+        assert_eq!(top.children[4].props[0].value, PropValue::List(vec!["a".into()]));
     }
 }

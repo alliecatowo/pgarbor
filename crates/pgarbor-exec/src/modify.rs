@@ -200,13 +200,50 @@ fn check_publications(se: &crate::context::SessionEnv, n: &ModifyTableNode) -> R
     Ok(())
 }
 
+/// Inline dedup set for `(table, rowid)` to avoid allocating a `HashSet` on single-row PK DML.
+enum SmallSeen {
+    Inline { buf: [(pgarbor_common::Oid, u64); 4], len: usize },
+    Heap(HashSet<(pgarbor_common::Oid, u64)>),
+}
+
+impl Default for SmallSeen {
+    fn default() -> Self {
+        SmallSeen::Inline { buf: [(0, 0); 4], len: 0 }
+    }
+}
+
+impl SmallSeen {
+    fn insert(&mut self, key: (pgarbor_common::Oid, u64)) -> bool {
+        match self {
+            SmallSeen::Inline { buf, len } => {
+                if buf[..*len].contains(&key) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = key;
+                    *len += 1;
+                    return true;
+                }
+                let mut set = HashSet::with_capacity(8);
+                for &k in &buf[..*len] {
+                    set.insert(k);
+                }
+                set.insert(key);
+                *self = SmallSeen::Heap(set);
+                true
+            }
+            SmallSeen::Heap(set) => set.insert(key),
+        }
+    }
+}
+
 /// A statement between its first and its last input row.
 struct Progress {
     td: Rc<TableDesc>,
     events: Vec<(TriggerEvent, Vec<i16>)>,
     input_rows: std::vec::IntoIter<Row>,
     count: u64,
-    seen: HashSet<(pgarbor_common::Oid, u64)>,
+    seen: SmallSeen,
     conflict: ConflictState,
     delete_cache: Option<dml_delete::DeleteCache>,
     ticks: u32,
@@ -547,7 +584,7 @@ impl ModifyTableOp {
                 events,
                 input_rows: Vec::new().into_iter(),
                 count,
-                seen: HashSet::new(),
+                seen: SmallSeen::default(),
                 conflict: ConflictState::default(),
                 delete_cache: None,
                 ticks: 0,
@@ -596,7 +633,7 @@ impl ModifyTableOp {
                 events,
                 input_rows: Vec::new().into_iter(),
                 count,
-                seen: HashSet::new(),
+                seen: SmallSeen::default(),
                 conflict: ConflictState::default(),
                 delete_cache: None,
                 ticks,
@@ -617,7 +654,7 @@ impl ModifyTableOp {
             events,
             input_rows: Vec::new().into_iter(),
             count: 0,
-            seen: HashSet::new(),
+            seen: SmallSeen::default(),
             conflict: ConflictState::default(),
             delete_cache,
             ticks,
@@ -1538,6 +1575,23 @@ mod tests {
         let mut row: Row = vec![Datum::Int8(1)];
         assert!(input_slot_mut(&mut row, 0).is_ok());
         assert!(input_slot_mut(&mut row, 3).is_err());
+    }
+
+    #[test]
+    fn small_seen_dedups_inline_and_across_heap_spill() {
+        let mut seen = SmallSeen::default();
+        assert!(seen.insert((10, 1)));
+        assert!(!seen.insert((10, 1)));
+        assert!(seen.insert((10, 2)));
+        assert!(seen.insert((10, 3)));
+        assert!(seen.insert((10, 4)));
+        assert!(matches!(seen, SmallSeen::Inline { len: 4, .. }));
+        assert!(!seen.insert((10, 3)));
+        assert!(seen.insert((10, 5)));
+        assert!(matches!(seen, SmallSeen::Heap(_)));
+        assert!(!seen.insert((10, 1)));
+        assert!(!seen.insert((10, 5)));
+        assert!(seen.insert((11, 1)));
     }
 }
 

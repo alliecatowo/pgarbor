@@ -373,6 +373,8 @@ pub struct Txn {
     pub(crate) prepared_gid: Option<String>,
     /// Set by commit/rollback; `Drop` releases locks only when false.
     pub(crate) finished: bool,
+    /// Set once `finish_versions` ran so `release_all` skips a redundant second `RowMarks::prune`.
+    pub(crate) versions_finished: bool,
     /// What the transaction counted for the cumulative statistics.
     pub(crate) stats: pgarbor_common::relstats::TxnStats,
 }
@@ -436,10 +438,7 @@ impl Txn {
     }
 
     pub(crate) fn prepare(engine: Arc<Engine>, session: Arc<SessionShared>, opts: &TxnOptions) -> Result<Txn> {
-        let head = engine.branch_head(&session.branch, session.database_oid)?;
-        if !head.record.is_active() {
-            return Err(pgarbor_branches::error::branch_deleted(&head.record.name, &head.record.id));
-        }
+        let (branch_name, generation) = engine.branch_info(&session.branch, session.database_oid)?;
         let id = engine.next_txn_id();
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
@@ -452,11 +451,11 @@ impl Txn {
             stats,
             engine,
             branch: session.branch,
-            branch_name: head.record.name.clone(),
+            branch_name,
             database: session.database_oid,
             session,
             id,
-            generation: head.record.generation,
+            generation,
             kind: opts.kind,
             isolation: opts.isolation,
             initial: opts.clone(),
@@ -502,6 +501,7 @@ impl Txn {
             exported_snapshots: 0,
             prepared_gid: None,
             finished: false,
+            versions_finished: false,
         })
     }
 
@@ -702,7 +702,7 @@ impl Txn {
             // A terminated session outside a transaction can do nothing more, though an embedded one stays
             // listed until its owner drops it. Workers are waited for.
             others.retain(|s| {
-                s.database_oid == oid && (s.autovacuum || !s.interrupts.is_terminating() || s.activity().txn.is_some())
+                s.database_oid == oid && (s.autovacuum || !s.interrupts.is_terminating() || s.current_txn().is_some())
             });
             let prepared = self.prepared_in_database(oid);
             if others.is_empty() && prepared == 0 || started.elapsed() >= DATABASE_USERS_WAIT {
@@ -809,8 +809,13 @@ impl Txn {
     /// PG clog lookup for `txid_status`: whether the transaction `id` was rolled back.
     /// Whether a session or a prepared transaction is running under the id `id`.
     pub fn is_running_xid(&self, id: u64) -> bool {
-        let sessions = self.engine.transaction_sessions();
-        sessions.iter().any(|s| s.activity().backend_xid.is_some_and(|x| x.0 == id))
+        let mut found = false;
+        self.engine.for_each_transaction_session(|s| {
+            if !found && s.backend_xid().is_some_and(|x| x.0 == id) {
+                found = true;
+            }
+        });
+        found
     }
     pub fn was_rolled_back(&self, id: u64) -> bool {
         self.engine.aborted.contains(id)
@@ -954,13 +959,20 @@ impl Txn {
         self.needed_by_others(self.engine.peek_next_txn_id().min(exported))
     }
 
-    fn needed_by_others(&self, newest: u64) -> u64 {
-        let sessions = self.engine.transaction_sessions();
-        let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
-        // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
-        // table's lock keeps no dead rows of another.
-        let others = others.filter(|s| !s.autovacuum);
-        others.filter_map(|s| s.oldest_needed_xid()).fold(newest, u64::min)
+    fn needed_by_others(&self, mut newest: u64) -> u64 {
+        let own_id = self.session.id;
+        let branch = self.branch;
+        let db = self.database;
+        self.engine.for_each_transaction_session(|s| {
+            // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
+            // table's lock keeps no dead rows of another.
+            if s.id != own_id && s.branch == branch && s.database_oid == db && !s.autovacuum
+                && let Some(xid) = s.oldest_needed_xid()
+            {
+                newest = newest.min(xid);
+            }
+        });
+        newest
     }
 
     /// The entries of `index` of rows that transactions with a lower id deleted are marked: a scan passes over
@@ -994,18 +1006,22 @@ impl Txn {
     /// The ids in flight for a reader of the data as of `seen`.
     fn current_xids(&self, seen: CommitSeq) -> XidSnapshot {
         let next = self.engine.peek_next_txn_id();
-        let others = self
-            .engine
-            .transaction_sessions()
-            .iter()
-            .filter(|s| s.id != self.session.id)
-            .filter_map(|s| {
-                let activity = s.activity();
-                // A commit publishes its head before it clears the id.
-                let finished = activity.xid_commit_seq.is_some_and(|seq| seq <= seen);
-                activity.backend_xid.filter(|_| !finished).map(|x| x.0)
-            })
-            .collect();
+        let own_id = self.session.id;
+        let mut others = Vec::new();
+        self.engine.for_each_transaction_session(|s| {
+            if s.id == own_id {
+                return;
+            }
+            let (backend_xid, xid_commit_seq) = s.xid_state();
+            // A commit publishes its head before it clears the id.
+            let finished = xid_commit_seq.is_some_and(|seq| seq <= seen);
+            if let Some(x) = backend_xid
+                && !finished
+                && x.0 < next
+            {
+                others.push(x.0);
+            }
+        });
         XidSnapshot::new(self.xid.map(|x| x.0), others, next)
     }
 
@@ -1270,7 +1286,11 @@ impl Txn {
     /// committed change of one of them counts.
     pub fn snapshot_matches_head(&self, keys: Option<&[&[u8]]>) -> Result<bool> {
         let Some(snapshot) = self.snapshot.as_ref() else { return Ok(true) };
-        let head = fresh_head(self)?;
+        let cur_snap = self.engine.container().snapshot();
+        if cur_snap.commit_seq() == snapshot.commit_seq {
+            return Ok(true);
+        }
+        let head = fresh_head_on(self, cur_snap)?;
         if head.snapshot.commit_seq() == snapshot.commit_seq {
             return Ok(true);
         }
@@ -1426,11 +1446,16 @@ impl Txn {
                 self.engine.speculative.key_taken(tag, self.id, token);
             }
         }
-        if self.snapshot.is_none() {
+        let snap_seq = match self.snapshot.as_ref() {
+            Some(snap) => snap.commit_seq,
+            None => return Ok(LockOutcome::Unchanged),
+        };
+        // Read the head AFTER the grant so a just-committed holder's change is visible.
+        let cur_snap = self.engine.container().snapshot();
+        if cur_snap.commit_seq() == snap_seq {
             return Ok(LockOutcome::Unchanged);
         }
-        // Read the head AFTER the grant so a just-committed holder's change is visible.
-        let head = fresh_head(self)?;
+        let head = fresh_head_on(self, cur_snap)?;
         let Some(snap) = self.snapshot.as_ref() else {
             return Ok(LockOutcome::Unchanged);
         };
@@ -1589,7 +1614,9 @@ impl Txn {
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
-        self.finish_versions(None);
+        if !self.versions_finished {
+            self.finish_versions(None);
+        }
         self.overlay.clear();
         self.guarded.clear();
         self.savepoints.clear();
@@ -1619,6 +1646,14 @@ impl Txn {
 /// Fresh branch head with the generation guard (module docs).
 fn fresh_head(txn: &Txn) -> Result<crate::engine::BranchHead> {
     let head = txn.engine.branch_head(&txn.branch, txn.database)?;
+    if !head.record.is_active() || head.record.generation != txn.generation {
+        return Err(error::branch_changed_under_transaction(&txn.branch_name));
+    }
+    Ok(head)
+}
+
+fn fresh_head_on(txn: &Txn, snapshot: pgarbor_storage::Snapshot) -> Result<crate::engine::BranchHead> {
+    let head = txn.engine.branch_head_on(snapshot, &txn.branch, txn.database)?;
     if !head.record.is_active() || head.record.generation != txn.generation {
         return Err(error::branch_changed_under_transaction(&txn.branch_name));
     }

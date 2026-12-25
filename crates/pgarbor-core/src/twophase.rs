@@ -76,23 +76,40 @@ struct Inner {
 
 /// The prepared transactions of an engine.
 #[derive(Debug, Default)]
-pub(crate) struct Prepared(Mutex<Inner>);
+pub(crate) struct Prepared {
+    inner: Mutex<Inner>,
+    has_any: std::sync::atomic::AtomicBool,
+}
 
 impl Prepared {
+    #[inline]
+    pub(crate) fn has_any(&self) -> bool {
+        self.has_any.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub(crate) fn has_restored(&self) -> bool {
+        if !self.has_any() {
+            return false;
+        }
         self.lock().held.values().flatten().any(|h| h.restored)
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     pub(crate) fn session(&self, id: SessionId) -> Option<Arc<SessionShared>> {
+        if !self.has_any() {
+            return None;
+        }
         let inner = self.lock();
         inner.held.values().flatten().find(|h| h.session.id == id).map(|h| Arc::clone(&h.session))
     }
 
     fn sessions(&self) -> Vec<Arc<SessionShared>> {
+        if !self.has_any() {
+            return Vec::new();
+        }
         self.lock().held.values().flatten().map(|h| Arc::clone(&h.session)).collect()
     }
 
@@ -206,7 +223,11 @@ impl Txn {
         let session = engine.prepared.stand_in(self.branch, &self.branch_name, self.database);
         publish(&session, &record);
         let adopted = engine.locks().adopt_locks(Some(self.session.id), session.id, self.id, &record.locks);
-        engine.prepared.lock().held.insert(gid.to_string(), Some(Held { record, session, busy: false, restored: false }));
+        {
+            let mut inner = engine.prepared.lock();
+            inner.held.insert(gid.to_string(), Some(Held { record, session, busy: false, restored: false }));
+            engine.prepared.has_any.store(true, std::sync::atomic::Ordering::Release);
+        }
         reservation.kept = true;
         self.stats.prepare(gid);
         self.finished = true;
@@ -328,7 +349,29 @@ impl Engine {
 
     /// The registered sessions and the stand-ins of prepared transactions: whoever may be running one.
     pub(crate) fn running_transactions(&self) -> HashSet<TxnId> {
-        self.transaction_sessions().iter().filter_map(|s| s.activity().txn).collect()
+        let mut running = HashSet::new();
+        self.for_each_transaction_session(|s| {
+            if let Some(txn) = s.current_txn() {
+                running.insert(txn);
+            }
+        });
+        running
+    }
+
+    /// Visit every registered session and every prepared-transaction stand-in without allocating
+    /// or sorting a `Vec<Arc<SessionShared>>`.
+    pub(crate) fn for_each_transaction_session(&self, mut f: impl FnMut(&SessionShared)) {
+        // Stand-ins first: a transaction being prepared is in one of the two lists at any time.
+        if self.prepared.has_any() {
+            let inner = self.prepared.lock();
+            for held in inner.held.values().flatten() {
+                f(&held.session);
+            }
+        }
+        let sessions = self.sessions().sessions.read().unwrap_or_else(|e| e.into_inner());
+        for session in sessions.values() {
+            f(session);
+        }
     }
 
     pub(crate) fn transaction_sessions(&self) -> Vec<Arc<SessionShared>> {
@@ -359,6 +402,7 @@ impl Engine {
         match &done {
             Ok(()) => {
                 inner.held.remove(gid);
+                self.prepared.has_any.store(inner.held.values().any(Option::is_some), std::sync::atomic::Ordering::Release);
             }
             Err(_) => {
                 if let Some(Some(held)) = inner.held.get_mut(gid) {
@@ -448,7 +492,9 @@ impl Engine {
             let next = ids.max().unwrap_or(0).saturating_add(1);
             self.next_txn.fetch_max(next, std::sync::atomic::Ordering::SeqCst);
             let held = Held { record, session, busy: false, restored: true };
-            self.prepared.lock().held.insert(gid, Some(held));
+            let mut inner = self.prepared.lock();
+            inner.held.insert(gid, Some(held));
+            self.prepared.has_any.store(true, std::sync::atomic::Ordering::Release);
         }
         Ok(())
     }
@@ -839,4 +885,37 @@ fn decode(gid: &str, bytes: &[u8]) -> Result<Record> {
         next_oid,
         conflicts,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::options::{EngineOptions, SessionRequest};
+    use pgarbor_storage::MemVfs;
+    use std::path::Path;
+
+    #[test]
+    fn for_each_transaction_session_and_prepared_has_any() {
+        let opts = EngineOptions { vfs: Some(Arc::new(MemVfs::new())), ..EngineOptions::default() };
+        let engine = Engine::create(Path::new("/twophase-unit.pga"), &opts).unwrap();
+        assert!(!engine.prepared.has_any());
+        let s1 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let s2 = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut seen_ids = Vec::new();
+        engine.for_each_transaction_session(|s| seen_ids.push(s.id));
+        assert_eq!(seen_ids.len(), 2);
+        assert!(seen_ids.contains(&s1.id()));
+        assert!(seen_ids.contains(&s2.id()));
+
+        let mut txn = engine.begin(&s1, &TxnOptions::default()).unwrap();
+        txn.begin_statement().unwrap();
+        let active_id = txn.id;
+        assert!(engine.running_transactions().contains(&active_id));
+        txn.prepare_two_phase("g1", 10, 4).unwrap();
+        assert!(engine.prepared.has_any());
+        assert!(engine.running_transactions().contains(&active_id));
+        engine.finish_prepared("g1", false).unwrap();
+        assert!(!engine.prepared.has_any());
+        assert!(!engine.running_transactions().contains(&active_id));
+    }
 }

@@ -482,7 +482,8 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
                 *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
             }
         }
-        let wrap_arm = lp.width() > 0 && ((wrap_distinct && is_distinct_arm(lp)) || (wrap_window && is_window_arm(lp)));
+        let wrap_window_arm = wrap_window && is_window_arm(lp);
+        let wrap_arm = lp.width() > 0 && ((wrap_distinct && is_distinct_arm(lp)) || wrap_window_arm);
         if wrap_arm {
             let col_names: Vec<String> = lp.out.iter().map(|c| c.name.clone()).collect();
             let sub_level = st.enter_level(vec![(format!("*SELECT* {}", idx + 1), col_names)]);
@@ -509,7 +510,7 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
                             .collect();
                         let child_level = child.level;
                         let est = child.est;
-                        let boundary = SubqueryScan { level: sub_level, rt_index: 1, width, merged: false, whole: false, copied: false };
+                        let boundary = SubqueryScan { level: sub_level, rt_index: 1, width, merged: false, whole: false, copied: wrap_window_arm };
                         let mut projection = ProjectNode::new(child, passed);
                         projection.scan = Some(Box::new(boundary));
                         let mut node = st.new_node(NodeKind::Project(Box::new(projection)), out_cols.clone());
@@ -1370,6 +1371,7 @@ mod tests {
             let NodeKind::Project(p) = &child.kind else { panic!("expected SubqueryScan Project wrapper") };
             let scan = p.scan.as_ref().expect("missing SubqueryScan metadata");
             assert!(!scan.merged);
+            assert!(scan.copied);
             let alias = &st.range_names[scan.level as usize][(scan.rt_index - 1) as usize].0;
             assert_eq!(alias, &format!("*SELECT* {}", idx + 1));
         }

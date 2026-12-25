@@ -21,7 +21,7 @@
 //!   inner_cost`.
 //! All functions are pure over their arguments.
 use pgarbor_common::{PgError, Result};
-use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr, SubLinkKind};
+use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ColumnRef, ExprKind, OpExpr};
 use pgarbor_types::{oids, Datum};
 
 use crate::context::PlannerState;
@@ -165,9 +165,8 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
         // `boolvarsel` without statistics, `function_selectivity`.
         ExprKind::Column(_) | ExprKind::Param(_) | ExprKind::Case(_) => 0.5,
         ExprKind::FuncCall(_) => 0.333_333_3,
-        // A row compared with a sub-select is one sub-plan to PG's `clause_selectivity`, which knows nothing of it.
-        ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => 0.5,
-        ExprKind::SubPlan(sub) if sub.kind == SubLinkKind::Row => 0.5,
+        // Unpulled sub-links and sub-plans fall through to PG's `clause_selectivity_ext` default (0.5).
+        ExprKind::SubLink(_) | ExprKind::SubPlan(_) => 0.5,
         _ => DEFAULT_UNK_SEL,
     }
 }
@@ -725,6 +724,29 @@ mod tests {
         let two = cost_node("values", 2.0, 16, &[])?;
         assert!(close(three.total_cost, 0.0375));
         assert!(close(two.total_cost, 0.025));
+        Ok(())
+    }
+
+    #[test]
+    fn selectivity_subplans_use_pg_default_half() -> Result<()> {
+        use pgarbor_sql::ir::{SubLinkKind, SubPlanRef};
+        for kind in [SubLinkKind::Exists, SubLinkKind::Any, SubLinkKind::All, SubLinkKind::Row, SubLinkKind::Scalar] {
+            let sub = BoundExpr::new(
+                ExprKind::SubPlan(Box::new(SubPlanRef {
+                    plan_id: 0,
+                    kind,
+                    test: None,
+                    ops: Vec::new(),
+                    eq_ops: Vec::new(),
+                    args: Vec::new(),
+                    use_hash: false,
+                })),
+                TypeId::BOOL,
+            );
+            assert!(close(selectivity(&sub)?, 0.5), "kind={kind:?}");
+            let negated = BoundExpr::not(sub);
+            assert!(close(selectivity(&negated)?, 0.5), "NOT kind={kind:?}");
+        }
         Ok(())
     }
 }

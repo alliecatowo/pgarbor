@@ -227,9 +227,9 @@ impl<'c> Path<'c> {
         let filter = scan
             .quals
             .iter()
+            .map(flatten_or)
             .filter(|q| !answered.contains(q) && !proven.contains(q))
             .filter(|q| q.volatility() != Volatility::Immutable || !implied(st.ctx.env, &proven, q))
-            .cloned()
             .collect();
         let width = cost::output_width(&out);
         let node = BitmapHeapScan {
@@ -295,9 +295,11 @@ impl Look<'_> {
             if b.op != BoolOp::Or {
                 continue;
             }
-            let arms = grouped_arms(st.ctx.env, self.table.oid, self.scan.rt_index, &b.args);
+            let mut flat = Vec::with_capacity(b.args.len());
+            flatten_or_args(&b.args, &mut flat);
+            let arms = grouped_arms(st.ctx.env, self.table.oid, self.scan.rt_index, &flat);
             // A group of similar arms is searched as one or apart, without the OR they were taken out of.
-            let grouped = arms.len() < b.args.len();
+            let grouped = arms.len() < flat.len();
             if arms.len() < 2 && !grouped {
                 continue;
             }
@@ -374,6 +376,29 @@ impl Look<'_> {
     }
 }
 
+/// Flatten nested `BoolOp::Or` expressions into one `BoolOp::Or`, matching PG's
+/// `eval_const_expressions` / `extract_restriction_or_clauses`. Keeping the flattened qual when
+/// comparing against a grouped `BitmapOr` recheck clause retains `Filter:` as PG 18.7
+/// `create_bitmap_scan_plan` does (`join.out:5354,5380,5400`).
+fn flatten_or(expr: &BoundExpr) -> BoundExpr {
+    let ExprKind::Bool(b) = &expr.kind else { return expr.clone() };
+    if b.op != BoolOp::Or {
+        return expr.clone();
+    }
+    let mut flat = Vec::with_capacity(b.args.len());
+    flatten_or_args(&b.args, &mut flat);
+    if flat.len() == b.args.len() { expr.clone() } else { BoundExpr::or_all(flat) }
+}
+
+fn flatten_or_args(args: &[BoundExpr], out: &mut Vec<BoundExpr>) {
+    for arg in args {
+        match &arg.kind {
+            ExprKind::Bool(b) if b.op == BoolOp::Or => flatten_or_args(&b.args, out),
+            _ => out.push(arg.clone()),
+        }
+    }
+}
+
 /// The arms of an OR, with those that compare one key column of a btree with a value by the same operator put together, where the first of
 /// them is (PG `group_similar_or_args`): one search finds the rows of all of them.
 fn grouped_arms(env: &CatalogEnv, table: Oid, rt: u32, arms: &[BoundExpr]) -> Vec<BoundExpr> {
@@ -444,4 +469,39 @@ fn choose_and<'c>(env: &CatalogEnv, rel: &RelEstimate, quals: &[BoundExpr], path
     let (_, chosen) = best?;
     let picked = all.into_iter().enumerate().filter(|(i, _)| chosen.contains(i)).map(|(_, (path, _))| path).collect();
     Path::all_of(rel, picked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_sql::ir::{BoolExpr, OpExpr};
+    use pgarbor_types::{Datum, TypeId};
+
+    fn eq_col(attnum: i16, val: i32) -> BoundExpr {
+        let col = BoundExpr::column(0, 1, attnum, TypeId::INT4);
+        let c = BoundExpr::constant(Datum::Int4(val), TypeId::INT4);
+        let op = OpRef { op: 96, proc: 65, name: "=".to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![col, c] })), TypeId::BOOL)
+    }
+
+    #[test]
+    fn flatten_or_flattens_nested_disjuncts_only() {
+        let a = eq_col(1, 1);
+        let b = eq_col(2, 3);
+        let c = eq_col(2, 7);
+        let nested = BoundExpr::new(
+            ExprKind::Bool(Box::new(BoolExpr {
+                op: BoolOp::Or,
+                args: vec![a.clone(), BoundExpr::or_all(vec![b.clone(), c.clone()])],
+            })),
+            TypeId::BOOL,
+        );
+        let flat = flatten_or(&nested);
+        let ExprKind::Bool(fb) = &flat.kind else { panic!("expected BoolExpr") };
+        assert_eq!(fb.op, BoolOp::Or);
+        assert_eq!(fb.args, vec![a, b, c]);
+        assert_ne!(flat, nested);
+        // Already flat OR is returned unchanged.
+        assert_eq!(flatten_or(&flat), flat);
+    }
 }

@@ -213,7 +213,9 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             let lateral_here = *lateral && lateral_ok;
             if lateral_here {
                 let outer = std::mem::replace(&mut b.scope_mut()?.in_from_subquery, true);
+                let prev_lateral = push_lateral_active_scope(b)?;
                 let result = bind_derived(b, subquery, true, alias.as_ref());
+                restore_lateral_active_scope(b, prev_lateral);
                 b.scope_mut()?.in_from_subquery = outer;
                 return result;
             }
@@ -244,9 +246,10 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
             }
             let base = b.scope()?.namespace.len();
             let outer = b.scope()?.alias_floor;
-            if alias.is_some() {
-                b.scope_mut()?.alias_floor = base;
-            }
+            // PG `parse_clause.c`: conflicts with items outside the parenthesized join are checked
+            // after the join subtree finishes binding, so a LATERAL reference inside sees ambiguity
+            // (42P09) instead of failing eagerly with duplicate alias (42712).
+            b.scope_mut()?.alias_floor = base;
             let item = bind_joined(b, table_with_joins, lateral_ok);
             b.scope_mut()?.alias_floor = outer;
             let mut item = item?;
@@ -255,6 +258,8 @@ pub fn bind_table_factor(b: &mut Binder, tf: &TableFactor, lateral_ok: bool) -> 
                 if let FromItem::Join(j) = &mut item {
                     j.alias = Some(named);
                 }
+            } else {
+                check_namespace_conflicts(b.scope()?, outer, base)?;
             }
             Ok(item)
         }
@@ -413,6 +418,67 @@ fn check_database(b: &Binder, qn: &QualName) -> Result<()> {
     if let Some(cat) = qn.catalog.as_deref() {
         if cat != b.ctx.session.database.as_str() {
             return Err(diag::cross_database_relation(&format!("{}.{}", cat, qn.display()), qn.pos));
+        }
+    }
+    Ok(())
+}
+
+/// Scratch key tracking enclosing scope indices currently binding a `LATERAL` derived table.
+pub(super) const LATERAL_ACTIVE_SCOPES: &str = "lateral_active_scopes";
+
+fn push_lateral_active_scope(b: &mut Binder) -> Result<Option<String>> {
+    let level = b.scopes.len().checked_sub(1).ok_or_else(|| PgError::internal("binder: no open query scope"))?;
+    let prev = b.scratch.get(LATERAL_ACTIVE_SCOPES).cloned();
+    let next = match &prev {
+        Some(existing) if !existing.is_empty() => format!("{existing},{level}"),
+        _ => level.to_string(),
+    };
+    b.scratch.insert(LATERAL_ACTIVE_SCOPES, next);
+    Ok(prev)
+}
+
+fn restore_lateral_active_scope(b: &mut Binder, prev: Option<String>) {
+    match prev {
+        Some(value) => {
+            b.scratch.insert(LATERAL_ACTIVE_SCOPES, value);
+        }
+        None => {
+            b.scratch.remove(LATERAL_ACTIVE_SCOPES);
+        }
+    }
+}
+
+/// PG `checkNameSpaceConflicts(pstate, namespace[outer..base], namespace[base..])` for an unaliased
+/// parenthesized join once its subtree has finished binding.
+fn check_namespace_conflicts(scope: &scope::QueryScope, outer: usize, base: usize) -> Result<()> {
+    let plain_rel = |item: &scope::NsItem| -> Option<Oid> {
+        let idx = (item.rt_index? as usize).checked_sub(1)?;
+        let entry = scope.range_table.get(idx)?;
+        if entry.written_alias || matches!(entry.kind, RangeKind::Relation { pseudo: Some(_), .. }) {
+            return None;
+        }
+        match item.view {
+            Some(view) => Some(view.oid),
+            None => entry.relation_oid(),
+        }
+    };
+    let lhs = scope.namespace.get(outer..base).unwrap_or(&[]);
+    let rhs = scope.namespace.get(base..).unwrap_or(&[]);
+    for ns1 in lhs {
+        if !ns1.rel_visible {
+            continue;
+        }
+        let Some(alias1) = ns1.alias.as_deref() else { continue };
+        let rel1 = plain_rel(ns1);
+        for ns2 in rhs {
+            if !ns2.rel_visible || ns2.alias.as_deref() != Some(alias1) {
+                continue;
+            }
+            let rel2 = plain_rel(ns2);
+            if rel1.is_some() && rel2.is_some() && rel1 != rel2 {
+                continue;
+            }
+            return Err(diag::duplicate_alias(alias1, None));
         }
     }
     Ok(())
@@ -1851,5 +1917,32 @@ mod tests {
         assert_eq!(entry.columns.len(), 1);
         assert_eq!(entry.columns[0].name, "g");
         assert_eq!(entry.columns[0].ty, TypeId::of(oids::INT4));
+    }
+
+    #[test]
+    fn nested_join_defers_outer_alias_conflict_for_lateral_ambiguity() {
+        let (_kv, env) = testing::bootstrapped().expect("bootstrap");
+        let ctx = ctx_for(&env);
+
+        for sql in [
+            "SELECT * FROM pg_catalog.pg_class x CROSS JOIN (pg_catalog.pg_type x CROSS JOIN LATERAL (SELECT x.oid) ss)",
+            "SELECT * FROM pg_catalog.pg_class x, (pg_catalog.pg_type x CROSS JOIN LATERAL (SELECT x.oid) ss)",
+        ] {
+            let raw = crate::parser::parse_one(sql).expect("parse");
+            let err = crate::binder::bind(&raw, &ctx).expect_err("ambiguous x");
+            assert_eq!(err.sqlstate.code(), "42P09", "{sql}: {err:?}");
+            assert_eq!(err.message, "table reference \"x\" is ambiguous", "{sql}");
+            assert!(err.position.is_some(), "{sql}: expected position");
+        }
+
+        for sql in [
+            "SELECT * FROM pg_catalog.pg_class x CROSS JOIN (pg_catalog.pg_type x CROSS JOIN pg_catalog.pg_proc y)",
+            "SELECT * FROM pg_catalog.pg_class x, (pg_catalog.pg_type x CROSS JOIN pg_catalog.pg_proc y)",
+        ] {
+            let raw = crate::parser::parse_one(sql).expect("parse");
+            let err = crate::binder::bind(&raw, &ctx).expect_err("duplicate x");
+            assert_eq!(err.sqlstate, SqlState::DUPLICATE_ALIAS, "{sql}: {err:?}");
+            assert_eq!(err.message, "table name \"x\" specified more than once", "{sql}");
+        }
     }
 }

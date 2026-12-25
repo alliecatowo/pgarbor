@@ -895,7 +895,7 @@ fn push_into_subquery(
                 _ => false,
             })
             && (!volatile || takes_volatile(child))
-            && goes_into(st, q, scan.1, child, None)
+            && goes_into(st, q, scan.1, child, None, false)
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
     *quals = rest;
@@ -1000,13 +1000,13 @@ fn takes_volatile(node: &LogicalPlan) -> bool {
 
 /// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.
 /// Only the columns `keys` may be read, if there is a node above that allows no others.
-fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan, keys: Option<&[u32]>) -> bool {
+fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan, keys: Option<&[u32]>, allow_outer: bool) -> bool {
     let tells_apart = || crate::same_value::tells_apart(st, q, &|c| c.levels_up == 0 && c.rt_index == rt_index);
     let project = match &node.node {
-        LogicalNode::Sort(sort) => return goes_into(st, q, rt_index, &sort.input, keys),
+        LogicalNode::Sort(sort) => return goes_into(st, q, rt_index, &sort.input, keys, allow_outer),
         LogicalNode::Distinct(distinct) => {
             let keys = if distinct.on { Some(distinct.key_slots.as_slice()) } else { keys };
-            return !tells_apart() && goes_into(st, q, rt_index, &distinct.input, keys);
+            return !tells_apart() && goes_into(st, q, rt_index, &distinct.input, keys, allow_outer);
         }
         LogicalNode::SetOp(s) => {
             let except = matches!(s.kind, LogicalSetKind::Setop(SetOpCmd::Except | SetOpCmd::ExceptAll));
@@ -1015,8 +1015,8 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
             return !except
                 && (all || !tells_apart())
                 && types(&s.left) == types(&s.right)
-                && goes_into(st, q, rt_index, &s.left, keys)
-                && goes_into(st, q, rt_index, &s.right, keys);
+                && goes_into(st, q, rt_index, &s.left, keys, allow_outer || all)
+                && goes_into(st, q, rt_index, &s.right, keys, allow_outer || all);
         }
         LogicalNode::Project(project) => project,
         _ => return false,
@@ -1048,9 +1048,13 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
     let fixed = |e: &BoundExpr| {
         let ExprKind::Column(c) = &e.kind else { return false };
         let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
-        let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return c.levels_up != MARK_LEVEL };
-        // The value of an outer row in a repeated scan.
-        c.levels_up != MARK_LEVEL
+        let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else {
+            return !(allow_outer && c.levels_up == MARK_LEVEL);
+        };
+        // PG `allpaths.c` `qual_is_pushdown_safe`: punt on lateral references (including `MARK_LEVEL`
+        // outer-row references) for non-flattened subqueries, while allowing parameterized join pushdown
+        // into flattened `UNION ALL` branches (`prepjointree.c` `flatten_simple_union_all`).
+        !(allow_outer && c.levels_up == MARK_LEVEL)
             && (c.levels_up != 0
                 || c.rt_index != rt_index
                 || value.contains_sublink()
@@ -1897,6 +1901,63 @@ mod tests {
             matches!(&st_plain.ctes[0].body, super::CteBodyPlan::Query(body) if body.ordering.is_empty()),
             "unordered plain SELECT CTE body should not expose incidental ordering"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn goes_into_refuses_lateral_mark_level_quals() -> Result<()> {
+        use pgarbor_sql::ir::{BoundExpr, ExprKind, OpExpr, OpRef};
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = plan_ctx(&env);
+        let mut st = crate::context::PlannerState::new(&ctx);
+        let mut child_scan = crate::logical::LogicalPlan {
+            node: crate::logical::LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 1,
+                source: crate::logical::ScanSource::Values { rows: vec![vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)]] },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            out: vec![crate::plan::OutCol { name: "two".to_string(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 1,
+        };
+        child_scan = crate::logical::LogicalPlan {
+            node: crate::logical::LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                input: child_scan,
+                exprs: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+                n_visible: 1,
+                has_srf: false,
+            })),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            out: vec![crate::plan::OutCol { name: "two".to_string(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 1,
+        };
+        let gt = OpRef {
+            op: 521,
+            proc: 147,
+            name: ">".to_string(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let outer_col = BoundExpr::column(crate::join::MARK_LEVEL, 1, 1, TypeId::INT4);
+        let inner_col = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let lateral_qual = BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: gt.clone(), args: vec![outer_col, inner_col.clone()] })), TypeId::BOOL);
+        let local_qual = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr { op: gt, args: vec![inner_col, BoundExpr::constant(pgarbor_types::Datum::Int4(0), TypeId::INT4)] })),
+            TypeId::BOOL,
+        );
+        assert!(!super::goes_into(&st, &lateral_qual, 2, &child_scan, None, false));
+        assert!(super::goes_into(&st, &local_qual, 2, &child_scan, None, false));
+        let mut quals = vec![lateral_qual.clone(), local_qual];
+        let restricted = super::push_into_subquery(&mut st, (0, 2), &mut quals, &child_scan)?;
+        assert!(restricted.is_some());
+        assert_eq!(quals, vec![lateral_qual], "lateral join qual must stay on Subquery Scan");
         Ok(())
     }
 }

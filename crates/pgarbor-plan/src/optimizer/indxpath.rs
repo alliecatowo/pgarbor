@@ -98,7 +98,8 @@ impl PlannerInfo {
         let ppi_clauses = if lateral.is_empty() {
             Vec::new()
         } else {
-            self.get_baserel_parampathinfo(st, id, lateral)
+            let child = self.rels[rel].member.is_some().then_some(rel);
+            self.get_baserel_parampathinfo_for(st, child, id, lateral)
         };
         let mut member_rel = member.member.as_ref().clone();
         for c in &ppi_clauses {
@@ -161,6 +162,10 @@ impl PlannerInfo {
 
     /// The conditions with the outer rows of `required_outer` that entry `id` can check (PG `get_baserel_parampathinfo`).
     pub(crate) fn get_baserel_parampathinfo(&mut self, st: &PlannerState, id: u32, required_outer: Relids) -> Vec<usize> {
+        self.get_baserel_parampathinfo_for(st, None, id, required_outer)
+    }
+
+    fn get_baserel_parampathinfo_for(&mut self, st: &PlannerState, child: Option<RelId>, id: u32, required_outer: Relids) -> Vec<usize> {
         let own = Relids::one(id);
         let known = own.or(required_outer);
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
@@ -168,7 +173,7 @@ impl PlannerInfo {
             .into_iter()
             .filter(|c| self.join_clause_is_movable_into(*c, own, known) && !self.redundant_with_ec_const(*c, id, own))
             .collect();
-        pclauses.extend(self.p.join_equalities(st, known, required_outer, own, false));
+        pclauses.extend(self.p.join_equalities_for(st, child, known, required_outer, own, false));
         pclauses.retain(|c| !self.p.unmovable_plan(*c, own));
         pclauses
     }
@@ -282,37 +287,58 @@ impl PlannerInfo {
 
     /// PG `match_eclass_clauses_to_index`, `ec_member_matches_indexcol`: the equalities of the classes with an index key of
     /// the table, or with its `ctid`.
-    fn generate_implied_equalities_for_columns(&mut self, st: &PlannerState, rel: RelId, id: u32, table: &TableRef, banned: Relids) -> Result<Vec<usize>> {
-        let env = st.ctx.env;
+    fn generate_implied_equalities_for_columns(&mut self, st: &mut PlannerState, rel: RelId, id: u32, table: &TableRef, banned: Relids) -> Result<Vec<usize>> {
         let member = self.rels[rel].member.clone();
+        let child = member.is_some().then_some(rel);
+        let rt = self.rels[rel].relid;
         let own = |e: &BoundExpr| match &member {
             Some(m) => m.member.columns.apply(e.clone()).unwrap_or_else(|_| e.clone()),
             None => e.clone(),
         };
         let ctid = |e: &BoundExpr, _: Oid, _: &Class| matches!(&strip_relabel(e).kind, ExprKind::Column(c) if c.attnum == CTID_ATTNUM);
-        let mut out = self.p.column_equalities(st, id, banned, &ctid);
-        for index in crate::system_index::indexes_of(env, table.oid) {
-            let columns = index.referenced_columns();
-            for key in index.key_columns() {
-                let family = pgarbor_catalog::index_am::opclass_family(env, key.opclass);
+        let mut out = self.p.column_equalities_for(st, child, id, banned, &ctid);
+        let index_keys: Vec<_> = {
+            let env = st.ctx.env;
+            crate::system_index::indexes_of(env, table.oid)
+                .into_iter()
+                .map(|index| {
+                    let keys: Vec<_> = index
+                        .key_columns()
+                        .iter()
+                        .map(|key| {
+                            let family = pgarbor_catalog::index_am::opclass_family(env, key.opclass);
+                            (key.column, key.expr.clone(), family)
+                        })
+                        .collect();
+                    (index.method, keys)
+                })
+                .collect()
+        };
+        for (method, keys) in index_keys {
+            for (column, stored, family) in keys {
+                // `Index::referenced_columns()` omits expression keys, so bind expression keys directly to match PG 18.7
+                // `ec_member_matches_indexcol` / `match_index_to_operand`.
+                let key_expr = match (column, stored.as_ref()) {
+                    (None, Some(stored)) => crate::bitmap::key_expr(st, stored, table.oid, rt)?,
+                    _ => None,
+                };
+                if column.is_none() && key_expr.is_none() {
+                    continue;
+                }
                 let matches = |e: &BoundExpr, _: Oid, class: &Class| {
                     // Only a btree index has to agree with the order of the class.
-                    if index.method == IndexMethod::Btree && !family.is_some_and(|f| class.families.contains(&f)) {
+                    if method == IndexMethod::Btree && !family.is_some_and(|f| class.families.contains(&f)) {
                         return false;
                     }
                     let e = own(e);
                     let e = index::strip_collate(&e);
-                    match (&e.kind, key.column) {
-                        (ExprKind::Column(c), Some(attnum)) => c.attnum == attnum,
-                        (ExprKind::Column(_), None) | (_, Some(_)) => false,
-                        _ => {
-                            let mut read = Vec::new();
-                            e.collect_columns(0, &mut read);
-                            read.iter().all(|c| columns.contains(&c.attnum))
-                        }
+                    match (&e.kind, column, key_expr.as_ref()) {
+                        (ExprKind::Column(c), Some(attnum), _) => c.attnum == attnum,
+                        (_, None, Some(idx_expr)) => strip_relabel(&e) == strip_relabel(index::strip_collate(idx_expr)),
+                        _ => false,
                     }
                 };
-                for c in self.p.column_equalities(st, id, banned, &matches) {
+                for c in self.p.column_equalities_for(st, child, id, banned, &matches) {
                     if !out.contains(&c) {
                         out.push(c);
                     }
@@ -326,11 +352,13 @@ impl PlannerInfo {
     fn get_join_index_paths(&mut self, st: &mut PlannerState, rel: RelId, id: u32, names: &Rc<Vec<SortKeySpec>>, required_outer: Relids) -> Result<()> {
         let own = Relids::one(id);
         let (lateral, rt) = (self.rels[rel].lateral_relids, self.rels[rel].relid);
-        let ppi_clauses = self.get_baserel_parampathinfo(st, id, required_outer);
+        let child = self.rels[rel].member.is_some().then_some(rel);
+        let ppi_clauses = self.get_baserel_parampathinfo_for(st, child, id, required_outer);
         let mut checks = Vec::with_capacity(ppi_clauses.len());
         for c in &ppi_clauses {
             checks.push(self.marked(*c, id, rt, required_outer)?);
         }
+        // PG `createplan.c:2924` (`create_seqscan_plan`): keep `baserestrictinfo` ahead of `ppi_clauses`.
         let Some((scan, of)) = self.scanned(rel, id, checks.clone())? else { return Ok(()) };
         let ScanSource::Table { table, .. } = &scan.source else { return Ok(()) };
         let table = table.clone();
@@ -520,7 +548,8 @@ impl PlannerInfo {
 
     /// The same way to read a table, with the conditions that more outer rows make possible as a filter.
     fn reparameterize_scan(&mut self, st: &PlannerState, path: &Path, s: &ScanPath, rel: RelId, id: u32, required_outer: Relids) -> Result<Option<Rc<Path>>> {
-        let ppi_clauses = self.get_baserel_parampathinfo(st, id, required_outer);
+        let child = self.rels[rel].member.is_some().then_some(rel);
+        let ppi_clauses = self.get_baserel_parampathinfo_for(st, child, id, required_outer);
         if ppi_clauses.iter().any(|c| self.reads_dropped_semijoin_col(id, *c, required_outer)) {
             return Ok(None);
         }
@@ -861,6 +890,166 @@ mod tests {
         assert!(root.redundant_with_ec_const(0, 2, Relids::one(2)));
         // Rel 1 has no base qual from that EC -> join clause 0 must NOT be dropped (equivclass:210).
         assert!(!root.redundant_with_ec_const(0, 1, Relids::one(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn generate_implied_equalities_for_columns_matches_expression_index() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, IndexKeySpec, IndexSpec};
+        use pgarbor_catalog::model::index::IndexMethod;
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_catalog::model::StoredExpr;
+        use pgarbor_catalog::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let tspec = CreateTableSpec {
+            namespace: 2200,
+            name: "prt1_e_test".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let mut table_oid = 0;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let tbl = t.create_table(&tspec)?.expect("table").table;
+            table_oid = tbl;
+            t.create_index(&IndexSpec {
+                table: tbl,
+                name: Some("prt1_e_test_expr_idx".to_string()),
+                method: IndexMethod::Btree,
+                user_am: 0,
+                unique: false,
+                keys: vec![IndexKeySpec {
+                    column: None,
+                    expr: Some(StoredExpr::new("((a + b) / 2)")),
+                    expr_func_name: None,
+                    expr_type: Some(TypeId::INT4),
+                    opclass: None,
+                    opclass_options: Vec::new(),
+                    collation: None,
+                    expr_collation: 0,
+                    descending: false,
+                    sort_written: false,
+                    nulls_first: None,
+                }],
+                include: Vec::new(),
+                predicate: None,
+                options: Vec::new(),
+                nulls_not_distinct: false,
+                if_not_exists: false,
+                concurrently: false,
+                only: false,
+                tablespace: None,
+            })?;
+            Ok(())
+        })?;
+        let indexes = crate::system_index::indexes_of(&env, table_oid);
+        assert_eq!(indexes.len(), 1);
+        assert!(indexes[0].referenced_columns().is_empty());
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let stored = StoredExpr::new("((a + b) / 2)");
+        let expr = crate::bitmap::key_expr(&mut st, &stored, table_oid, 1)?.expect("bound key expr");
+        let rhs = BoundExpr::column(0, 2, 2, TypeId::INT4);
+        let eq_expr = super::super::equivclass::operation(&env, 96, 0, expr.clone(), rhs.clone())
+            .ok_or_else(|| PgError::internal("missing int4eq"))?;
+
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        });
+        let mk_entry = |rt: u32| {
+            let mut plan = (*lp).clone();
+            if let LogicalNode::Scan(s) = &mut plan.node {
+                s.rt_index = rt;
+            }
+            plan.rels = vec![rt];
+            Some(Entry {
+                plan,
+                quals: Vec::new(),
+                joins: Vec::new(),
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows: 1.0,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })
+        };
+        let mut p = Problem {
+            level: 0,
+            entries: vec![None, mk_entry(1), mk_entry(2)],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: vec![Relids::one(1).with(2)],
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let c = p.condition(&st, eq_expr, Relids::one(1).with(2));
+        assert!(p.equate(&st, c, 0)?.is_none());
+        let mut root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
+        let mut r1 = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 10.0, 8.0);
+        r1.relid = 1;
+        let rel1 = root.add_rel(r1);
+        let table_ref = TableRef {
+            oid: table_oid,
+            schema: "public".to_string(),
+            name: "prt1_e_test".to_string(),
+            alias: "prt1_e_test".to_string(),
+            ncols: 2,
+            col_types: vec![TypeId::INT4, TypeId::INT4],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let matched = root.generate_implied_equalities_for_columns(&mut st, rel1, 1, &table_ref, Relids::EMPTY)?;
+        assert_eq!(matched.len(), 1);
+        assert_eq!(root.p.clauses[matched[0]].operands(), Some((&expr, &rhs)));
         Ok(())
     }
 }

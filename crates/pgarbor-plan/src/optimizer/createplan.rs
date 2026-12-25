@@ -265,14 +265,55 @@ impl PlannerInfo {
 
     /// PG `make_sort_from_pathkeys` with `label_sort_with_costsize`.
     fn make_sort_from_pathkeys(&mut self, st: &PlannerState, input: PlanNode, path: &Path, pathkeys: &[PathKey], limit_tuples: f64) -> Result<PlanNode> {
+        Ok(self.make_sort_from_pathkeys_opt(st, input, path, pathkeys, limit_tuples, false)?.0)
+    }
+
+    fn make_sort_from_pathkeys_opt(&mut self, st: &PlannerState, input: PlanNode, path: &Path, pathkeys: &[PathKey], limit_tuples: f64, materialize_keys: bool) -> Result<(PlanNode, bool)> {
         let keys = self.sort_specs(st, pathkeys, path.relids)?;
+        let (input, added) = if materialize_keys {
+            self.ensure_sort_keys_in_input(st, input, &keys)
+        } else {
+            (input, false)
+        };
         let (_, cost) = self.cost_sort(st, 0, path.cost.total, path.rows, path.width, limit_tuples);
         let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, ..estimate(path) };
         let mut node = sorted(st, input, keys, 0, est);
         if let NodeKind::Sort(sort) = &mut node.kind {
             sort.limit = (limit_tuples > 0.0).then_some(limit_tuples as u64);
         }
-        Ok(node)
+        Ok((node, added))
+    }
+
+    /// PG `prepare_sort_from_pathkeys`: add non-Var, non-volatile sort key expressions to the sort child's
+    /// targetlist (via a hidden `Project`) so `Sort` computes them once below the sort and `MergeJoin` reuses them.
+    fn ensure_sort_keys_in_input(&self, st: &PlannerState, input: PlanNode, keys: &[SortKeySpec]) -> (PlanNode, bool) {
+        let mut exprs = input.vars.clone();
+        let mut out = input.out.clone();
+        let mut added = false;
+        for k in keys {
+            let bare = match &k.expr.kind {
+                ExprKind::Collate(c) => strip_relabel(&c.arg),
+                _ => strip_relabel(&k.expr),
+            };
+            if matches!(bare.kind, ExprKind::Column(_) | ExprKind::Const(_)) || is_volatile(&k.expr) {
+                continue;
+            }
+            if exprs.iter().any(|v| v == &k.expr) {
+                continue;
+            }
+            out.push(OutCol { name: "?column?".to_string(), ty: k.expr.ty });
+            exprs.push(k.expr.clone());
+            added = true;
+        }
+        if !added {
+            return (input, false);
+        }
+        let est = input.est;
+        let vars = exprs.clone();
+        let mut proj = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(input, exprs))), out);
+        proj.vars = vars;
+        proj.est = est;
+        (proj, true)
     }
 
     /// PG `create_gather_plan`, `create_gather_merge_plan`.
@@ -537,12 +578,62 @@ impl PlannerInfo {
             // can read them. Columns inside another expression are kept by the other way of doing this.
             UniqueMethod::Hash if exprs.iter().all(|e| matches!(renamed_column(st, e.clone()).kind, ExprKind::Column(_))) => {
                 let mut group_keys: Vec<BoundExpr> = Vec::new();
-                for e in &by.same {
-                    exprs.push(self.p.in_view(e)?);
+                let mut key_raws: Vec<BoundExpr> = Vec::new();
+                for (raw, e) in by.exprs.iter().zip(exprs.into_iter()) {
+                    let key = renamed_column(st, e);
+                    if !group_keys.contains(&key) {
+                        group_keys.push(key);
+                        key_raws.push(raw.clone());
+                    }
                 }
-                for e in exprs.into_iter().map(|e| renamed_column(st, e)) {
-                    if !group_keys.contains(&e) {
-                        group_keys.push(e);
+                // `by.same` expressions are equivalent to an existing `group_key` (or constant) in the same
+                // equivalence class: project them from a hidden `Project` above `HashAggregate` instead of adding
+                // redundant (or compound) entries to `Group Key`. Fall back to `group_keys` if no provably equal
+                // same-type deterministic representative exists.
+                let mut extra_same: Vec<(BoundExpr, BoundExpr, OutCol)> = Vec::new();
+                for raw in &by.same {
+                    let same_view = self.p.in_view(raw)?;
+                    let same_var = renamed_column(st, same_view);
+                    if group_keys.contains(&same_var) || extra_same.iter().any(|(_, v, _)| v == &same_var) {
+                        continue;
+                    }
+                    let same_out = name_of(&input, &same_var);
+                    let deterministic = |coll: Oid| {
+                        coll == 0 || st.ctx.env.collation_info(coll).is_none_or(|c| c.deterministic)
+                    };
+                    let mut rep: Option<BoundExpr> = None;
+                    let same_bare = strip_relabel(raw);
+                    for (_, class) in self.p.classes.each() {
+                        if !deterministic(class.collation) {
+                            continue;
+                        }
+                        if !class.members.iter().any(|m| strip_relabel(&m.expr) == same_bare) {
+                            continue;
+                        }
+                        if let Some((idx, _)) = key_raws.iter().enumerate().find(|(i, kr)| {
+                            group_keys[*i].ty == same_var.ty
+                                && class.members.iter().any(|m| strip_relabel(&m.expr) == strip_relabel(kr))
+                        }) {
+                            rep = Some(group_keys[idx].clone());
+                            break;
+                        }
+                        if let Some(m) = class.members.iter().find(|m| {
+                            m.constant
+                                && m.domain == 0
+                                && matches!(m.expr.kind, ExprKind::Const(_))
+                                && !m.expr.is_null_const()
+                                && m.expr.ty == same_var.ty
+                        }) {
+                            rep = Some(m.expr.clone());
+                            break;
+                        }
+                    }
+                    match rep {
+                        Some(proj_expr) => extra_same.push((proj_expr, same_var, same_out)),
+                        None => {
+                            group_keys.push(same_var);
+                            key_raws.push(raw.clone());
+                        }
                     }
                 }
                 let out: Vec<OutCol> = group_keys.iter().map(|e| name_of(&input, e)).collect();
@@ -562,7 +653,22 @@ impl PlannerInfo {
                 };
                 let mut node = st.new_node(NodeKind::Aggregate(Box::new(kind)), out);
                 (node.vars, node.est) = (vars, estimate(best_path));
-                Ok(node)
+                if extra_same.is_empty() {
+                    Ok(node)
+                } else {
+                    let mut proj_exprs = node.vars.clone();
+                    let mut proj_vars = node.vars.clone();
+                    let mut proj_out = node.out.clone();
+                    for (pe, ve, oc) in extra_same {
+                        proj_exprs.push(pe);
+                        proj_vars.push(ve);
+                        proj_out.push(oc);
+                    }
+                    let est = node.est;
+                    let mut proj = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, proj_exprs))), proj_out);
+                    (proj.vars, proj.est) = (proj_vars, est);
+                    Ok(proj)
+                }
             }
             // The columns below an expression are those of some row with that value, as conditions above may read them.
             UniqueMethod::Hash | UniqueMethod::Sort => {
@@ -629,6 +735,11 @@ impl PlannerInfo {
     fn finish(&self, st: &PlannerState, kind: NodeKind, layout: (Vec<BoundExpr>, Vec<OutCol>), padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>, best_path: &Path) -> PlanNode {
         let mut node = st.new_node(kind, layout.1);
         (node.vars, node.est) = (layout.0, estimate(best_path));
+        self.finish_node(st, node, padding, above)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish_node(&self, st: &PlannerState, mut node: PlanNode, padding: Option<(Vec<BoundExpr>, Vec<OutCol>)>, above: Vec<BoundExpr>) -> PlanNode {
         if let Some((vars, out)) = padding {
             let mut exprs: Vec<BoundExpr> = node.out.iter().enumerate().map(|(i, c)| BoundExpr::input_ref(i as u32, c.ty)).collect();
             exprs.extend(out.iter().map(|c| BoundExpr::null(c.ty)));
@@ -670,19 +781,43 @@ impl PlannerInfo {
             // The rest of what a value is computed from can be the outer rows of a loop around this one.
             parts = self.p.computed_between(join.outer.relids, best_path.required_outer);
             rels.extend(parts.iter().map(|c| c.entry));
-            crate::join::rewrite_lateral_tree(st, &mut inner, 0, self.p.level, &rels, &mut params)?;
+            // Compound outer expressions whose base columns are not individually projected by `outer`
+            // (e.g. an EC expression projected from `HashAggregate`) must be passed as whole parameters.
+            let outer_exprs: Vec<BoundExpr> = outer
+                .vars
+                .iter()
+                .filter(|v| !matches!(v.kind, ExprKind::Column(_) | ExprKind::Const(_)))
+                .filter(|v| {
+                    let mut cols = Vec::new();
+                    v.collect_columns(0, &mut cols);
+                    !cols.is_empty()
+                        && cols.iter().any(|c| {
+                            !outer.vars.iter().any(|ov| {
+                                matches!(&ov.kind, ExprKind::Column(oc) if oc.levels_up == 0 && oc.rt_index == c.rt_index && oc.attnum == c.attnum)
+                            })
+                        })
+                })
+                .cloned()
+                .collect();
+            crate::join::rewrite_nestloop_params(st, &mut inner, 0, self.p.level, &rels, &outer_exprs, &mut params)?;
         }
         let there = |c: &super::placeholder::Computed| !parts.iter().any(|p| (p.entry, p.attnum) == (c.entry, c.attnum));
         let mut inner_params = Vec::with_capacity(params.len());
-        for (c, ty) in params {
-            let e = match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
-                Some(p) => self.p.spread(&p.expr, &there)?,
-                None => BoundExpr::new(ExprKind::Column(c), ty),
+        for (expr, ty) in params {
+            let e = match &expr.kind {
+                ExprKind::Column(c) => {
+                    let mapped = match parts.iter().find(|p| (p.entry, p.attnum) == (c.rt_index, c.attnum)) {
+                        Some(p) => self.p.spread(&p.expr, &there)?,
+                        None => BoundExpr::new(ExprKind::Column(*c), ty),
+                    };
+                    match &self.p.view {
+                        Some((_, child)) => child.adjust(mapped)?,
+                        None => mapped,
+                    }
+                }
+                _ => expr,
             };
-            inner_params.push(match &self.p.view {
-                Some((_, child)) => child.adjust(e)?,
-                None => e,
-            });
+            inner_params.push(e);
         }
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
@@ -751,17 +886,25 @@ impl PlannerInfo {
         let (mut outer, mut inner) = self.sides(st, join, false)?;
         let (own, above) = self.split(join, best_path.relids, &merge.mergeclauses)?;
         let (outer_keys, inner_keys, _) = self.get_switched_clauses(st, join, &merge.mergeclauses, true)?;
+        let (orig_outer_len, orig_inner_len) = (outer.vars.len(), inner.vars.len());
+        let mut added_resjunk = false;
         if !merge.outersortkeys.is_empty() {
             outer = if st.ctx.options.enable_incremental_sort && merge.outer_presorted_keys > 0 {
                 let sort = self.create_incremental_sort_path(st, &join.outer, merge.outersortkeys.clone(), merge.outer_presorted_keys, -1.0)?;
                 let keys = self.sort_specs(st, &merge.outersortkeys, join.outer.relids)?;
-                sorted(st, outer, keys, merge.outer_presorted_keys, estimate(&sort))
+                let (src, added) = self.ensure_sort_keys_in_input(st, outer, &keys);
+                added_resjunk |= added;
+                sorted(st, src, keys, merge.outer_presorted_keys, estimate(&sort))
             } else {
-                self.make_sort_from_pathkeys(st, outer, &join.outer, &merge.outersortkeys, -1.0)?
+                let (node, added) = self.make_sort_from_pathkeys_opt(st, outer, &join.outer, &merge.outersortkeys, -1.0, true)?;
+                added_resjunk |= added;
+                node
             };
         }
         if !merge.innersortkeys.is_empty() {
-            inner = self.make_sort_from_pathkeys(st, inner, &join.inner, &merge.innersortkeys, -1.0)?;
+            let (node, added) = self.make_sort_from_pathkeys_opt(st, inner, &join.inner, &merge.innersortkeys, -1.0, true)?;
+            added_resjunk |= added;
+            inner = node;
         }
         if merge.materialize_inner {
             let est = Estimate { total_cost: inner.est.total_cost + crate::cost::CPU_OPERATOR_COST * inner.est.rows, ..inner.est };
@@ -781,9 +924,40 @@ impl PlannerInfo {
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
         let qual = crate::qual_order::filter(st, own);
-        let padding = self.padding(join, best_path.relids, &outer, &inner);
+        let (outer_len, inner_len) = (outer.vars.len(), inner.vars.len());
+        let padding = self.padding(join, best_path.relids, &outer, &inner).map(|(mut vars, mut out)| {
+            let keep = match join.jointype {
+                JoinType::Anti => orig_inner_len,
+                JoinType::RightAnti => orig_outer_len,
+                _ => vars.len(),
+            };
+            vars.truncate(keep);
+            out.truncate(keep);
+            (vars, out)
+        });
         let kind = MergeJoinNode { join_type, inner_unique: join.inner_unique, left: outer, right: inner, left_keys, right_keys, qual };
-        Ok(self.finish(st, NodeKind::MergeJoin(Box::new(kind)), layout, padding, above, best_path))
+        let mut node = st.new_node(NodeKind::MergeJoin(Box::new(kind)), layout.1);
+        (node.vars, node.est) = (layout.0, estimate(best_path));
+        // Strip resjunk sort keys before `above` filters run so outer-join post-filters still re-evaluate
+        // expressions (e.g. `COALESCE(b.q1, 1) > 0`) on null-extended rows instead of reusing pre-join values.
+        if added_resjunk {
+            let kept: Vec<usize> = match join_type {
+                crate::plan::JoinType::Semi | crate::plan::JoinType::Anti => (0..orig_outer_len).collect(),
+                crate::plan::JoinType::RightSemi | crate::plan::JoinType::RightAnti => (0..orig_inner_len).collect(),
+                crate::plan::JoinType::Inner | crate::plan::JoinType::Left | crate::plan::JoinType::Right | crate::plan::JoinType::Full => {
+                    (0..orig_outer_len).chain(outer_len..outer_len + orig_inner_len).collect()
+                }
+            };
+            if kept.len() != node.vars.len() {
+                let exprs: Vec<BoundExpr> = kept.iter().map(|&i| BoundExpr::input_ref(i as u32, node.out[i].ty)).collect();
+                let proj_vars: Vec<BoundExpr> = kept.iter().map(|&i| node.vars[i].clone()).collect();
+                let proj_out: Vec<OutCol> = kept.iter().map(|&i| node.out[i].clone()).collect();
+                let est = node.est;
+                node = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), proj_out);
+                (node.vars, node.est) = (proj_vars, est);
+            }
+        }
+        Ok(self.finish_node(st, node, padding, above))
     }
 }
 
@@ -975,8 +1149,32 @@ pub(crate) fn create_limit_plan(
 mod tests {
     use super::common_key_type;
     use crate::context::{PlanContext, PlannerState};
-    use pgarbor_catalog::testing::bootstrapped;
-    use pgarbor_types::{oids, TypeId};
+    use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+    use crate::optimizer::initsplan::{Entry, Problem, UniqueBy};
+    use crate::scan_cost::Cost;
+    use crate::index::Pick;
+    use crate::optimizer::pathnodes::{Path, PathNode, PlannerInfo, RelOptInfo, RelOptKind, ScanPath, Scanned, UniqueMethod};
+    use crate::optimizer::relids::{NullSets, Relids};
+    use crate::plan::{NodeKind, OutCol, PlanNode, SeqScan, TableRef};
+    use pgarbor_catalog::testing::{bootstrapped, with_tables};
+    use pgarbor_sql::ir::{BoundExpr, ExprKind, OpExpr, OpRef};
+    use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::{oids, Datum, TypeId};
+    use std::rc::Rc;
+
+    fn col(rt: u32, attnum: i16) -> BoundExpr {
+        BoundExpr::column(0, rt, attnum, TypeId::INT4)
+    }
+
+    fn int4_op(name: &str, oid: u32, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let op = OpRef { op: oid, proc: 0, name: name.to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), TypeId::INT4)
+    }
+
+    fn int4_eq(l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let op = OpRef { op: 96, proc: 0, name: "=".to_string(), volatility: Volatility::Immutable, strict: true, collation: 0 };
+        BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op, args: vec![l, r] })), TypeId::BOOL)
+    }
 
     #[test]
     fn common_key_type_handles_builtin_widening_and_rejects_record() {
@@ -995,5 +1193,129 @@ mod tests {
         assert_eq!(common_key_type(&st, TypeId::INT8, TypeId::INT8), Some(TypeId::INT8));
         assert_eq!(common_key_type(&st, TypeId::of(oids::RECORD), TypeId::of(oids::RECORD)), None);
         assert_eq!(common_key_type(&st, TypeId::INT8, TypeId::TEXT), None);
+    }
+
+    #[test]
+    fn create_unique_plan_keeps_group_key_and_projects_compound_ec_member() -> pgarbor_common::Result<()> {
+        let (env, oids) = with_tables(&[("p2", &[("a", oids::INT4), ("b", oids::INT4)])])?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let lp = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let mut p = Problem {
+            level: 0,
+            entries: vec![None, Some(Entry {
+                plan: lp.clone(),
+                quals: Vec::new(),
+                joins: Vec::new(),
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows: 4.0,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })],
+            nulls: NullSets::new(),
+            base: Relids::one(1),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: Default::default(),
+            shares: None,
+            view: None,
+            limits: (8, 8),
+        };
+        let t1_b = col(1, 2);
+        let compound = int4_op(
+            "/",
+            526,
+            int4_op("+", 551, col(2, 1), col(2, 2)),
+            BoundExpr::constant(Datum::Int4(2), TypeId::INT4),
+        );
+        let clause = p.condition(&st, int4_eq(t1_b.clone(), compound.clone()), Relids::EMPTY);
+        let leftover = p.equate(&st, clause, 0)?;
+        assert!(leftover.is_none());
+        let mut info = PlannerInfo::new(p, Rc::new(lp.clone()), &crate::paths::Goal::default());
+        let rel = info.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 4.0, 4.0));
+        let path = Path {
+            parent: rel,
+            relids: Relids::one(1),
+            required_outer: Relids::EMPTY,
+            rows: 4.0,
+            width: 8.0,
+            cost: Cost { startup: 1.0, total: 2.0 },
+            rescan: Cost { startup: 1.0, total: 2.0 },
+            disabled_nodes: 0,
+            pathkeys: Vec::new(),
+            parallel_safe: true,
+            parallel_aware: false,
+            parallel_workers: 0,
+            ppi_clauses: Vec::new(),
+            node: PathNode::Scan(ScanPath { of: Scanned::Table(Rc::new(lp)), pick: Pick::Seq, names: Rc::new(Vec::new()), loops: None, searches: false }),
+        };
+        let table = TableRef {
+            oid: oids[0],
+            schema: "public".to_string(),
+            name: "p2".to_string(),
+            alias: "t1_5".to_string(),
+            ncols: 2,
+            col_types: vec![TypeId::INT4, TypeId::INT4],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let mut input = PlanNode::new(
+            NodeKind::SeqScan(SeqScan { table, filter: None, with_rowid: false, system: Vec::new(), needed: vec![true, true], sample: None, tid: None }),
+            vec![OutCol { name: "a".to_string(), ty: TypeId::INT4 }, OutCol { name: "b".to_string(), ty: TypeId::INT4 }],
+        );
+        input.vars = vec![col(1, 1), t1_b.clone()];
+        let by = UniqueBy { exprs: vec![t1_b.clone()], ops: vec![96], sorts: true, hashes: true, same: vec![compound.clone()] };
+        let node = info.create_unique_plan(&mut st, input, &by, UniqueMethod::Hash, &path)?;
+        let NodeKind::Project(proj) = node.kind else {
+            panic!("expected hidden Project over HashAggregate, got {:?}", node.kind);
+        };
+        assert_eq!(node.vars, vec![t1_b.clone(), compound]);
+        assert_eq!(proj.exprs, vec![t1_b.clone(), t1_b.clone()]);
+        let NodeKind::Aggregate(agg) = proj.input.kind else {
+            panic!("expected HashAggregate under Project");
+        };
+        assert_eq!(agg.group_keys, vec![t1_b]);
+        Ok(())
     }
 }

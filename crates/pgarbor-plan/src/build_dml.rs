@@ -967,10 +967,22 @@ fn dml_input(
         let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
         let mut node = planner::plan_logical(st, &lp)?;
         if no_rowid {
+            let mut extra_rowmarks: Vec<BoundExpr> = Vec::new();
+            if is_triggered_view(entries, target_rt) {
+                propagate_view_rowmarks(&mut node, &mut extra_rowmarks);
+            }
             expected.push(rowid);
             out.push(rowid_col);
+            for v in &extra_rowmarks {
+                expected.push(v.clone());
+                let name = match &v.kind {
+                    ExprKind::Column(c) if c.attnum == TABLEOID_ATTNUM => "tableoid",
+                    _ => "ctid",
+                };
+                out.push(OutCol { name: name.to_string(), ty: v.ty });
+            }
             node = project_input(st, node, expected, out);
-            return Ok((node, Vec::new()));
+            return Ok((node, extra_rowmarks));
         }
         let after = expected.split_off(ncols);
         expected.push(rowid);
@@ -1041,6 +1053,57 @@ fn dml_input(
         return Ok((project_input(st, node, expected, out), from_vars));
     }
     Ok((node, from_vars))
+}
+
+/// For an `UPDATE`/`DELETE` on an INSTEAD OF triggered view, find `ROW_MARK_REFERENCE` `ctid`
+/// and inherited `tableoid` columns exposed by the inner join inside the view subquery and wire
+/// them up through any wrapping `Project` nodes so `narrow::cut_plan` preserves them on the join
+/// and base-table scans (matching PG 18.7 `returning:787`).
+fn propagate_view_rowmarks(node: &mut PlanNode, out: &mut Vec<BoundExpr>) {
+    fn collect_and_wire(n: &mut PlanNode, out: &mut Vec<BoundExpr>) {
+        match &mut n.kind {
+            NodeKind::Project(p) => {
+                collect_and_wire(&mut p.input, out);
+                for col in out.iter() {
+                    if !n.vars.contains(col) {
+                        if let Some(slot) = p.input.vars.iter().position(|v| v == col) {
+                            let name = match &col.kind {
+                                ExprKind::Column(c) if c.attnum == TABLEOID_ATTNUM => "tableoid",
+                                _ => "ctid",
+                            };
+                            p.exprs.push(BoundExpr::input_ref(slot as u32, col.ty));
+                            n.vars.push(col.clone());
+                            n.out.push(OutCol { name: name.to_string(), ty: col.ty });
+                        }
+                    }
+                }
+            }
+            NodeKind::BindCtes(b) => collect_and_wire(&mut b.input, out),
+            NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_) => {
+                let mut found: Vec<BoundExpr> = n
+                    .vars
+                    .iter()
+                    .filter(|v| {
+                        matches!(&v.kind, ExprKind::Column(c)
+                            if c.levels_up == 0
+                                && (c.attnum == planner::ROWID_ATTNUM || c.attnum == TABLEOID_ATTNUM))
+                    })
+                    .cloned()
+                    .collect();
+                found.sort_by_key(|v| match &v.kind {
+                    ExprKind::Column(c) => (c.attnum == TABLEOID_ATTNUM, c.rt_index),
+                    _ => (true, u32::MAX),
+                });
+                for col in found {
+                    if !out.contains(&col) {
+                        out.push(col);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_and_wire(node, out);
 }
 
 /// The system columns of the target among `vars`, the input slots from `first` on.
@@ -1318,7 +1381,9 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         .collect();
     let extras = input_extras(st, &upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
     st.changed_scan = Some((st.current_level(), upd.target_rt));
-    let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
+    let res = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras);
+    st.changed_scan = None;
+    let (mut input, from_vars) = res?;
     // A constant false WHERE excludes every member, and none is opened.
     if !upd.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
         refuse_foreign_members(st, target.oid, &input, "update")?;
@@ -1365,7 +1430,11 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
         update: Some(UpdateSpec { assignments: assign_out, generated, carried }),
         returning,
         returning_extra_from: Some(ncols + 1),
-        target_system: target_system(&from_vars, ncols + 1, upd.target_rt),
+        target_system: if is_triggered_view(&upd.range_table, upd.target_rt) {
+            Vec::new()
+        } else {
+            target_system(&from_vars, ncols + 1, upd.target_rt)
+        },
         returning_system: system,
         returning_versions: upd.old_rt != 0 || upd.new_rt != 0,
         returning_routed_system: reads_routed_system(st, upd.target.oid, &upd.returning, &[upd.target_rt, upd.new_rt])?,
@@ -1400,7 +1469,9 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
     let extras = input_extras(st, &del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
     st.changed_scan = Some((st.current_level(), del.target_rt));
-    let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
+    let res = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras);
+    st.changed_scan = None;
+    let (mut input, from_vars) = res?;
     // A constant false WHERE excludes every member, and none is opened.
     if !del.where_.as_ref().is_some_and(BoundExpr::is_false_const) {
         refuse_foreign_members(st, target.oid, &input, "delete from")?;
@@ -1430,7 +1501,11 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
         update: None,
         returning,
         returning_extra_from: Some(ncols + 1),
-        target_system: target_system(&from_vars, ncols + 1, del.target_rt),
+        target_system: if is_triggered_view(&del.range_table, del.target_rt) {
+            Vec::new()
+        } else {
+            target_system(&from_vars, ncols + 1, del.target_rt)
+        },
         returning_system: system,
         returning_versions: del.old_rt != 0 || del.new_rt != 0,
         returning_routed_system: false,
@@ -1645,5 +1720,42 @@ mod tests {
         assert!(extras.identity.contains(&(2, TABLEOID_ATTNUM)));
         assert!(!extras.identity.contains(&(3, TABLEOID_ATTNUM)));
         Ok(())
+    }
+
+    #[test]
+    fn propagate_view_rowmarks_wires_join_ctid_and_tableoid_through_project() {
+        let f1 = BoundExpr::column(0, 1, 1, int4());
+        let foo_oid = BoundExpr::column(0, 1, TABLEOID_ATTNUM, TypeId::OID);
+        let foo_ctid = BoundExpr::column(0, 1, planner::ROWID_ATTNUM, TypeId::TID);
+        let j_other = BoundExpr::column(0, 2, 2, int4());
+        let j_ctid = BoundExpr::column(0, 2, planner::ROWID_ATTNUM, TypeId::TID);
+        let mut hj = PlanNode::new(
+            NodeKind::HashJoin(Box::new(crate::plan::HashJoinNode {
+                join_type: JoinType::Inner,
+                inner_unique: false,
+                outer: PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), Vec::new()),
+                inner: PlanNode::new(NodeKind::ValuesScan(ValuesScan::new(Vec::new(), None)), Vec::new()),
+                outer_keys: Vec::new(),
+                inner_keys: Vec::new(),
+                eq_ops: Vec::new(),
+                qual: None,
+                parallel: false,
+            })),
+            Vec::new(),
+        );
+        hj.vars = vec![j_other.clone(), j_ctid.clone(), f1.clone(), foo_ctid.clone(), foo_oid.clone()];
+        let mut proj = PlanNode::new(
+            NodeKind::Project(Box::new(ProjectNode::new(
+                hj,
+                vec![BoundExpr::input_ref(2, int4()), BoundExpr::input_ref(0, int4())],
+            ))),
+            vec![OutCol { name: "f1".into(), ty: int4() }, OutCol { name: "other".into(), ty: int4() }],
+        );
+        proj.vars = vec![f1, j_other];
+        let mut rowmarks = Vec::new();
+        propagate_view_rowmarks(&mut proj, &mut rowmarks);
+        assert_eq!(rowmarks, vec![foo_ctid, j_ctid, foo_oid]);
+        assert_eq!(proj.vars.len(), 5);
+        assert_eq!(proj.out.len(), 5);
     }
 }

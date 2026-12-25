@@ -240,18 +240,20 @@ impl Txn {
     pub fn alloc_slot_near(&mut self, relid: RelId, page: Range<u64>, size: u32, reserve: u32) -> Result<u64> {
         if !self.versions.storages.contains_key(&relid) {
             let block = pgarbor_common::page::block_of(page.start);
-            let (mut slot, mut freed, mut due) = alloc::place_on_page(self, relid, block, size, reserve, None)?;
-            // PG `heap_page_prune_opt` gives up on a page that is pinned elsewhere.
-            if due && self.versions.pinned.contains(&(relid, block)) {
-                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(0))?;
-                due = false;
-            }
+            // PG `heap_page_prune_opt` gives up on a page that is pinned elsewhere; pass horizon 0
+            // immediately so pinned pages do not acquire the table lock twice.
+            let initial_horizon = self.versions.pinned.contains(&(relid, block)).then_some(0);
+            let (mut slot, mut freed, due) =
+                alloc::place_on_page_or_append(self, relid, block, size, reserve, initial_horizon)?;
             if due {
                 let horizon = self.removable_before(false);
-                (slot, freed, _) = alloc::place_on_page(self, relid, block, size, reserve, Some(horizon))?;
+                (slot, freed, _) =
+                    alloc::place_on_page_or_append(self, relid, block, size, reserve, Some(horizon))?;
             }
-            self.stats.pruned(relid, freed.len());
-            self.forget_reused(relid, freed.into_iter());
+            if !freed.is_empty() {
+                self.stats.pruned(relid, freed.len());
+                self.forget_reused(relid, freed.into_iter());
+            }
             if let Some(slot) = slot {
                 self.versions.moved.insert(relid);
                 return Ok(slot);
@@ -460,6 +462,7 @@ impl Txn {
     /// The transaction ended, `seq` tells with which commit: other transactions stop seeing it as a holder of
     /// rows. Idempotent.
     pub(crate) fn finish_versions(&mut self, seq: Option<CommitSeq>) {
+        self.versions_finished = true;
         let committed = seq.is_some();
         let versions = std::mem::take(&mut self.versions);
         let marks = self.engine.row_marks();
@@ -498,14 +501,16 @@ impl Txn {
         marks.prune(|| {
             // Read first: an importer is listed before the exporter it copies is dropped.
             let imported = self.engine.exported.horizon().unwrap_or(u64::MAX);
-            let sessions = self.engine.transaction_sessions();
-            let others = sessions.iter().filter(|s| s.id != self.session.id);
-            others
-                .filter_map(|s| s.activity().txn)
-                .map(|x| x.0)
-                .min()
-                .unwrap_or(u64::MAX)
-                .min(imported)
+            let mut oldest = imported;
+            let own_id = self.session.id;
+            self.engine.for_each_transaction_session(|s| {
+                if s.id != own_id
+                    && let Some(x) = s.current_txn()
+                {
+                    oldest = oldest.min(x.0);
+                }
+            });
+            oldest
         });
     }
 }

@@ -176,5 +176,6 @@ fn non_merged_lateral_subquery_scan_is_retained() {
         "EXPLAIN (COSTS OFF) SELECT * FROM lat_t1 t1 LEFT JOIN LATERAL (SELECT t1.unique1 AS x, * FROM lat_t2 t2 ORDER BY 1) t2 ON true WHERE t1.two > t2.two",
     );
     assert!(plan.contains("->  Subquery Scan on t2\n"), "expected Subquery Scan on t2:\n{plan}");
-    assert!(plan.contains("->  Seq Scan on lat_t2 t2_1\n"), "expected inner alias t2_1:\n{plan}");
+    assert!(plan.contains("Filter: (t1.two > t2.two)\n"), "expected lateral filter on Subquery Scan:\n{plan}");
+    assert!(plan.contains("->  Seq Scan on lat_t2 t2_1"), "expected inner alias t2_1:\n{plan}");
 }

@@ -22,9 +22,9 @@ fn in_scope(s: &SessionShared, branch_filter: Option<pgarbor_common::BranchId>) 
     branch_filter.is_none_or(|b| s.branch == b)
 }
 
-/// Current transaction of a session, read under its activity mutex (no clone of the query text).
+/// Current transaction of a session, read lock-free from its atomic mirror.
 fn current_txn(s: &SessionShared) -> Option<TxnId> {
-    s.activity.lock().unwrap_or_else(|e| e.into_inner()).txn
+    s.current_txn()
 }
 
 /// `<pid>/<txn>` virtual transaction id; a session with no open transaction reports local id 0
@@ -418,9 +418,9 @@ pub fn blocking_pids(engine: &Engine, pid: SessionId) -> Result<Vec<i32>> {
 /// `pg_safe_snapshot_blocking_pids(pid)`: the sessions whose transactions keep `pid` from taking a safe
 /// snapshot.
 pub fn safe_snapshot_blocking_pids(engine: &Engine, pid: SessionId) -> Vec<i32> {
-    let Some(waiter) = engine.sessions().get(pid).and_then(|s| s.activity().txn) else { return Vec::new() };
+    let Some(waiter) = engine.sessions().get(pid).and_then(|s| s.current_txn()) else { return Vec::new() };
     let blockers = engine.ssi().safe_snapshot_blockers(waiter);
-    let blocks = |s: &SessionShared| s.activity().txn.is_some_and(|t| blockers.contains(&t));
+    let blocks = |s: &SessionShared| s.current_txn().is_some_and(|t| blockers.contains(&t));
     engine.sessions().all().into_iter().filter(|s| blocks(s)).map(|s| s.id.0).collect()
 }
 
