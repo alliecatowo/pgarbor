@@ -280,6 +280,25 @@ impl Planning<'_> {
         cost.total += self.test * cost::CPU_OPERATOR_COST * groups_in_all;
 
         let mut parts = self.parts.clone();
+        let strategy = if way.rollups.iter().any(|(_, hashed)| *hashed) {
+            AggStrategy::Hashed
+        } else if way.rollups.iter().all(|(chain, _)| chain.sets.iter().all(Vec::is_empty)) {
+            AggStrategy::Plain
+        } else {
+            AggStrategy::Sorted
+        };
+        let order = if strategy == AggStrategy::Sorted && way.rollups.len() == 1 {
+            // A single sorted rollup emits rows ordered by the shortest set (common prefix of all sets).
+            let (chain, _) = &way.rollups[0];
+            let prefix = chain.sets.last().map_or(0, Vec::len);
+            if prefix > 0 && prefix <= chain.keys.len() {
+                chain.keys[..prefix].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mut sets = Vec::new();
         parts.expected_groups = Vec::new();
         for (chain, hashed) in way.rollups {
@@ -287,18 +306,11 @@ impl Planning<'_> {
             parts.expected_groups.extend(chain.groups);
             sets.extend(chain.sets);
         }
-        let strategy = if parts.rollups.iter().any(|r| r.hashed) {
-            AggStrategy::Hashed
-        } else if sets.iter().all(Vec::is_empty) {
-            AggStrategy::Plain
-        } else {
-            AggStrategy::Sorted
-        };
         parts.grouping_sets = Some(sets);
         let parts = Rc::new(parts);
         let input = below.clone();
         let path = Path::new(st, cost, rows, self.width, move |st| parts.node(st, strategy, |st| input.build(st)));
-        out.add(Path { disabled, ..path });
+        out.add(Path { order, disabled, ..path });
         Ok(())
     }
 

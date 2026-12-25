@@ -367,6 +367,9 @@ pub fn build_aggregate(
             for set in sets {
                 set.extend(group_exprs.len()..group_exprs.len() + extra.len());
             }
+            if !extra.is_empty() {
+                st.dependent_group_keys.insert(input.level, (group_exprs.len()..group_exprs.len() + extra.len()).collect());
+            }
         }
         group_exprs.extend(extra);
     }
@@ -658,7 +661,7 @@ fn grouping_set_paths(
         having: a.having.clone(),
         expected_groups: Vec::new(),
         rollups: Vec::new(),
-        dependent: Vec::new(),
+        dependent: st.dependent_group_keys.get(&a.input.level).cloned().unwrap_or_default(),
         key_order: Vec::new(),
     };
     let work = transitions(st, a);

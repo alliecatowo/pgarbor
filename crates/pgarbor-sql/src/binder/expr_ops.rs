@@ -1132,7 +1132,9 @@ pub fn bind_any_all_array(
     let lt = resolved.left.unwrap_or(l.ty().oid);
     let op = op_ref(b, resolved.oid)?;
     let left_expr = coerce_operand(b, l, lt)?;
-    let right_expr = if elem == resolved.right {
+    let right_expr = if elem == resolved.right
+        || (resolved.right == oids::RECORD && env.type_info(elem).is_some_and(|t| t.typtype == b'c'))
+    {
         r.expr
     } else {
         let env: &dyn TypeEnv = b.env;

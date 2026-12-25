@@ -482,7 +482,7 @@ fn note_ctes(q: &mut BoundQuery, found: &mut bool) -> Result<()> {
         QueryBody::Select(s) => {
             for entry in &mut s.range_table {
                 match &mut entry.kind {
-                    RangeKind::Cte { .. } => *found = true,
+                    RangeKind::Cte { recursive_self: true, .. } => *found = true,
                     RangeKind::Subquery { query } => note_ctes(query, found)?,
                     _ => {}
                 }
