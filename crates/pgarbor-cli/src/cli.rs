@@ -92,6 +92,9 @@ pub struct ServeOpts {
     /// Client authentication method.
     #[arg(long, value_enum, default_value_t = AuthArg::Auto)]
     pub auth: AuthArg,
+    /// Require a trusted client certificate alongside a password method. Needs -c ssl_ca_file=FILE.
+    #[arg(long, value_enum)]
+    pub clientcert: Option<ClientCertArg>,
     /// Maximum number of simultaneous sessions.
     #[arg(long, default_value_t = 100)]
     pub max_connections: usize,
@@ -106,7 +109,7 @@ pub struct ServeOpts {
     /// ssl_min_protocol_version accepts TLSv1.2 (default) or TLSv1.3.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
-    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256).
+    /// Allow non-loopback `--host` (use --auth password|md5|scram-sha-256|cert).
     #[arg(long)]
     pub allow_nonloopback: bool,
     /// Append every wire message of every connection to this JSONL file (diagnostics).
@@ -136,6 +139,16 @@ pub enum AuthArg {
     /// SCRAM-SHA-256 password exchange.
     #[value(name = "scram-sha-256")]
     ScramSha256,
+    /// Require a trusted certificate matching the login role instead of a password.
+    Cert,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientCertArg {
+    /// Verify the client certificate chain.
+    VerifyCa,
+    /// Also match the certificate subject common name to the login role.
+    VerifyFull,
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]

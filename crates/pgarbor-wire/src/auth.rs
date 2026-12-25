@@ -11,6 +11,7 @@
 //! With `peer.is_local()` = Unix socket or loopback TCP:
 //! | policy | unknown role | role without verifier | role with verifier |
 //! |---|---|---|---|
+//! | `Cert` | `Cert` | `Cert` | `Cert` |
 //! | `Trust` | `Trust` | `Trust` | `Trust` |
 //! | `Auto` | `Trust` | `Trust` | by verifier type: `SCRAM-SHA-256$` -> `Scram`, `md5` + 32 hex -> `Md5` |
 //! | `Password` | `Cleartext` | `Cleartext` | `Cleartext` |
@@ -22,6 +23,8 @@
 //! no encryption`.
 //!
 //! ## Exchanges
+//! * `Cert`: require a verified client leaf with one matching CN before method selection.
+//!   Session creation still checks role existence and LOGIN.
 //! * `Trust`: send AuthenticationOk.
 //! * `Cleartext`: send `AuthenticationCleartextPassword`, flush, read ONE `p` frame (`io.poll_raw`,
 //!   timeout = remaining startup time), `frontend::parse_password`. Compare with the stored verifier:
@@ -64,6 +67,7 @@ use md5::{Digest, Md5};
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AuthMethod {
+    Cert,
     Trust,
     Cleartext,
     Md5,
@@ -83,6 +87,7 @@ pub fn choose_method(
     let md5 = verifier.is_some_and(valid_md5_verifier);
     let method = match policy {
         AuthPolicy::Trust => AuthMethod::Trust,
+        AuthPolicy::Cert => AuthMethod::Cert,
         AuthPolicy::Password => AuthMethod::Cleartext,
         AuthPolicy::Md5 => if scram { AuthMethod::Scram } else { AuthMethod::Md5 },
         AuthPolicy::ScramSha256 => AuthMethod::Scram,
@@ -146,6 +151,13 @@ pub fn authenticate(
     startup: &StartupInfo,
     deadline: std::time::Instant,
 ) -> WireResult<()> {
+    let client = shared.config.tls_identity.as_ref().and_then(|identity| identity.client_policy());
+    if (shared.config.auth == AuthPolicy::Cert && client != Some(crate::tls::ClientCert::VerifyFull))
+        || client.is_some_and(|policy| !crate::tls::permits_role(io.reader.stream(), policy, &startup.user))
+    {
+        return send_fatal(io, PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+            format!("certificate authentication failed for user \"{}\"", startup.user)));
+    }
     let role = match shared.db.role_auth_on(&shared.config.branch_ref(), &startup.user) {
         Ok(r) => r,
         Err(e) => return send_fatal(io, e),
@@ -165,6 +177,9 @@ pub fn authenticate(
     let mut authenticated = false;
     let result: WireResult<bool> = (|| {
         match method {
+            // As with trust, session creation checks role existence and LOGIN.
+            // Certificate authentication skips the password challenge.
+            AuthMethod::Cert => authenticated = true,
             AuthMethod::Trust => authenticated = !expired,
             AuthMethod::Cleartext => {
                 io.send_flush(&Backend::AuthenticationCleartextPassword)?;

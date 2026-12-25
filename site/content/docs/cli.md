@@ -27,8 +27,8 @@ The database is the positional `FILE`, else `--db`, else `$PGARBOR_DB`, else the
 ## Serving
 
 `serve` defaults to `127.0.0.1:5432`; `--port 0` picks a free port. `--auth` accepts `auto`, `trust`,
-`password`, `md5` and `scram-sha-256`. A non-loopback `--host` needs `--allow-nonloopback` and password
-authentication. Keep the listener on loopback. The default is plaintext.
+`password`, `md5`, `scram-sha-256` and `cert`. A non-loopback `--host` needs `--allow-nonloopback` and password
+or certificate authentication. Keep the listener on loopback. The default is plaintext.
 
 ## Require TLS
 
@@ -54,8 +54,41 @@ psql 'postgres://postgres@127.0.0.1:5432/postgres?sslmode=verify-full' \
 Expect `on` and `TLSv1.3`. Check the negotiated protocol with `\conninfo` in psql. For a direct handshake with a supporting client, append `&sslnegotiation=direct` to the URL. Run `mise run wire-tls` from a checkout to test both handshakes with temporary keys and a disposable database.
 
 - **Encryption is mandatory** on an enabled listener. The default minimum is TLS 1.2. A plaintext client cannot connect. Omitted paths default to `server.crt` and `server.key` in the working directory. Restart after replacing the key or certificate.
-- **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`. Client certificate authentication and SCRAM channel binding are pending.
+- **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`. SCRAM channel binding is pending.
 - **Branch leases** inherit the active server's TLS policy. A standalone `branch exec` starts its own plaintext loopback listener. TLS listeners reject `--socket-dir` and `--transcript`.
+
+## Require client certificates
+
+To require both a password and a certificate, give the role a SCRAM password and issue a client certificate with its exact role name as the subject common name (CN). For this example, create a login role named `developer`. Start the listener with a dedicated client CA.
+
+```sh
+pgarbor serve dev.pga --auth scram-sha-256 --clientcert verify-full \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt"
+```
+
+From the client, verify the server and present your own certificate. Enter the role password when prompted.
+
+```sh
+chmod 600 "$HOME/private/developer.key"
+PGSSLROOTCERT="$HOME/private/ca.crt" \
+PGSSLCERT="$HOME/private/developer.crt" \
+PGSSLKEY="$HOME/private/developer.key" \
+psql 'postgres://developer@127.0.0.1:5432/postgres?sslmode=verify-full' \
+  -c 'SELECT current_user'
+```
+
+| Listener options | What a client needs |
+| --- | --- |
+| `--auth scram-sha-256 --clientcert verify-full` | A trusted certificate with exactly one case-sensitive matching CN and the role password |
+| `--auth scram-sha-256 --clientcert verify-ca` | Any trusted client certificate and the role password |
+| `--auth cert` | A trusted certificate with exactly one matching CN. No password prompt. |
+
+Use a private CA dedicated to your database clients. With `--auth cert`, anyone who can issue certificates through that CA can act as any login role, including `postgres`. Never point `ssl_ca_file` at a general-purpose system trust store.
+
+The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Role maps, certificate revocation lists and per-host rules are pending. Restart the listener to replace the trust bundle.
 
 ## Dump and import
 

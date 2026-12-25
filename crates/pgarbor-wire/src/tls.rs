@@ -15,21 +15,36 @@ use crate::config::{ServerConfig, TlsPolicy};
 use crate::consts::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
 use crate::transport::Stream;
 
+/// All configured client certificate policies require a trusted TLS client chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClientCert {
+    /// Require a trusted chain in addition to password authentication.
+    VerifyCa,
+    /// Also require the leaf's unique subject CN to equal the database role.
+    VerifyFull,
+}
+
 #[derive(Clone)]
 pub struct Identity {
     config: Arc<rustls::ServerConfig>,
     cert: String,
     key: String,
     minimum: String,
+    client: Option<(ClientCert, String)>,
 }
 
 impl Identity {
-    pub(crate) fn settings(&self) -> [(String, String); 5] {
+    pub(crate) fn client_policy(&self) -> Option<ClientCert> {
+        self.client.as_ref().map(|(policy, _)| *policy)
+    }
+
+    pub(crate) fn settings(&self) -> [(String, String); 6] {
         [
             ("ssl".into(), "on".into()),
             ("ssl_cert_file".into(), self.cert.clone()),
             ("ssl_key_file".into(), self.key.clone()),
             ("ssl_min_protocol_version".into(), self.minimum.clone()),
+            ("ssl_ca_file".into(), self.client.as_ref().map(|(_, path)| path.clone()).unwrap_or_default()),
             ("ssl_library".into(), "rustls".into()),
         ]
     }
@@ -48,6 +63,19 @@ fn invalid(message: &str) -> PgError {
 impl ServerConfig {
     /// Load and check PEM material once, before any listener starts.
     pub fn require_tls(&mut self, cert: &Path, key: &Path, minimum: &str) -> Result<()> {
+        self.configure_tls(cert, key, minimum, None)
+    }
+
+    /// Require a client certificate signed by one of the supplied trust anchors.
+    pub fn require_mutual_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some((policy, ca)))
+    }
+
+    fn configure_tls(
+        &mut self, cert: &Path, key: &Path, minimum: &str, client: Option<(ClientCert, &Path)>,
+    ) -> Result<()> {
         self.tls = TlsPolicy::Required;
         self.tls_identity = None;
         let versions = match minimum {
@@ -73,12 +101,23 @@ impl ServerConfig {
         }
         let private_key = PrivateKeyDer::from_pem_reader(BufReader::new(file))
             .map_err(|_| invalid("expected an unencrypted PEM key in ssl_key_file"))?;
-        let mut config = rustls::ServerConfig::builder_with_provider(
-            Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
-            .map_err(|_| invalid("unsupported TLS version"))?
-            .with_no_client_auth()
-            .with_single_cert(chain, private_key)
+            .map_err(|_| invalid("unsupported TLS version"))?;
+        let builder = if let Some((_, ca)) = client {
+            let mut roots = rustls::RootCertStore::empty();
+            for item in CertificateDer::pem_file_iter(ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
+                let anchor = item.map_err(|_| invalid("invalid PEM in ssl_ca_file"))?;
+                roots.add(anchor).map_err(|_| invalid("invalid certificate in ssl_ca_file"))?;
+            }
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build().map_err(|_| invalid("ssl_ca_file must contain trusted client CA certificates"))?;
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let mut config = builder.with_single_cert(chain, private_key)
             .map_err(|_| invalid("invalid TLS certificate chain or mismatched private key"))?;
         config.alpn_protocols = vec![b"postgresql".to_vec()];
         self.tls_identity = Some(Identity {
@@ -86,9 +125,23 @@ impl ServerConfig {
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
             minimum: minimum.to_owned(),
+            client: client.map(|(policy, path)| (policy, path.to_string_lossy().into_owned())),
         });
         Ok(())
     }
+}
+
+// rustls has already checked the chain, client purpose and proof of possession.
+// Read only the verified leaf. Never use a subject string, issuer or SAN as a fallback.
+pub(crate) fn permits_role(stream: &Stream, policy: ClientCert, role: &str) -> bool {
+    let Stream::Tls { state, .. } = stream else { return false };
+    let Ok(session) = state.lock() else { return false };
+    let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) else { return false };
+    if policy == ClientCert::VerifyCa { return true; }
+    let Ok(([], certificate)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else { return false };
+    let mut names = certificate.subject().iter_common_name();
+    let Some(name) = names.next().and_then(|cn| cn.as_str().ok()) else { return false };
+    !name.is_empty() && names.next().is_none() && name == role
 }
 
 // Recompute the remaining startup budget before each blocking syscall, including
