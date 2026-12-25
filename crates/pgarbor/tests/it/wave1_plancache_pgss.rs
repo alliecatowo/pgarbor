@@ -135,7 +135,13 @@ fn plpgsql_do_loop_keeps_const_and_row_var_detects_outdated_descriptor() {
 #[test]
 fn plpgsql_debug_discard_caches_forces_replan() {
     let (_db, mut s) = connect();
-    s.simple_query("SET debug_discard_caches = 1").expect("set");
+    // Non-debug PostgreSQL 18.7 builds clamp debug_discard_caches to 0 .. 0.
+    // The replan path for debug_discard_caches > 0 is covered by unit tests in
+    // pgarbor::plancache::tests::unrelated_ddl_and_const_rowtype_alter_keep_cached_plan.
+    let err = s.simple_query("SET debug_discard_caches = 1").expect_err("range 0..0 in non-debug PG 18.7");
+    assert_eq!(err.sqlstate.code(), "22023");
+    assert_eq!(err.message, "1 is outside the valid range for parameter \"debug_discard_caches\" (0 .. 0)");
+    s.simple_query("SET debug_discard_caches = 0").expect("set 0");
     s.simple_query("CREATE TYPE rta_d AS (a int, b bytea)").expect("type");
     s.simple_query(
         "CREATE FUNCTION rta_df() RETURNS text LANGUAGE plpgsql AS $$
@@ -149,7 +155,9 @@ fn plpgsql_debug_discard_caches_forces_replan() {
     .expect("func");
     s.simple_query("SELECT rta_df()").expect("first");
     s.simple_query("ALTER TYPE rta_d ALTER ATTRIBUTE b TYPE text").expect("alter");
-    s.simple_query("SELECT rta_df()").expect("replanned cleanly with debug_discard_caches = 1");
+    let err = s.simple_query("SELECT rta_df()").expect_err("stale const with debug_discard_caches = 0");
+    assert_eq!(err.sqlstate.code(), "22P07");
+    assert_eq!(err.message, "row type of datum tuple was altered after the datum's creation");
 }
 
 #[test]

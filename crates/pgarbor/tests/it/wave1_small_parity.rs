@@ -2,15 +2,24 @@
 
 use crate::support;
 
-use pgarbor::Database;
-use support::{seen, session};
+use pgarbor::{Database, Session};
+use pgarbor_types::Datum;
+use support::{rows, session};
+
+fn explain_text(s: &mut Session, sql: &str) -> String {
+    let text = |row: Vec<Datum>| match row.into_iter().next() {
+        Some(Datum::Text(line) | Datum::Json(line)) => line.to_string(),
+        other => format!("{other:?}"),
+    };
+    rows(s, sql).into_iter().map(text).collect::<Vec<_>>().join("\n")
+}
 
 #[test]
 fn explain_json_and_yaml_put_strategy_and_partial_mode_before_parallel_aware() {
     let db = Database::in_memory().expect("create");
     let mut s = session(&db, "main");
 
-    let json = seen(&mut s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(*) FROM (SELECT 1 a) t");
+    let json = explain_text(&mut s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT count(*) FROM (SELECT 1 a) t");
     let node_type = json.find("\"Node Type\": \"Aggregate\"").expect("Node Type");
     let strategy = json.find("\"Strategy\": \"Plain\"").expect("Strategy");
     let partial_mode = json.find("\"Partial Mode\": \"Simple\"").expect("Partial Mode");
@@ -21,7 +30,7 @@ fn explain_json_and_yaml_put_strategy_and_partial_mode_before_parallel_aware() {
         "unexpected JSON key order:\n{json}"
     );
 
-    let yaml = seen(&mut s, "EXPLAIN (FORMAT YAML, COSTS OFF) SELECT count(*) FROM (SELECT 1 a) t");
+    let yaml = explain_text(&mut s, "EXPLAIN (FORMAT YAML, COSTS OFF) SELECT count(*) FROM (SELECT 1 a) t");
     let y_node_type = yaml.find("Node Type: \"Aggregate\"").expect("YAML Node Type");
     let y_strategy = yaml.find("Strategy: \"Plain\"").expect("YAML Strategy");
     let y_partial_mode = yaml.find("Partial Mode: \"Simple\"").expect("YAML Partial Mode");
@@ -35,7 +44,7 @@ fn explain_json_and_yaml_put_strategy_and_partial_mode_before_parallel_aware() {
         "unexpected YAML key order:\n{yaml}"
     );
 
-    let setop_json = seen(&mut s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT 1 INTERSECT SELECT 1");
+    let setop_json = explain_text(&mut s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT 1 INTERSECT SELECT 1");
     let s_node_type = setop_json.find("\"Node Type\": \"SetOp\"").expect("SetOp Node Type");
     let s_strategy = setop_json.find("\"Strategy\":").expect("SetOp Strategy");
     let s_parallel_aware = setop_json.find("\"Parallel Aware\": false").expect("SetOp Parallel Aware");
