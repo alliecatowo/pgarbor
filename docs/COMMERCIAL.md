@@ -47,6 +47,8 @@ Preserve prior [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) grants and 
 
 ## Reconcile the pilot
 
+The Next.js console compares these allowances in **Teams**. To update prices, change [the catalog](../cloud/plans.json), run `cd console && mise exec -- node scripts/catalog.mjs --generate`, review the public fields and reconcile the sandbox and marketing page. The platform build checks for drift in the generated console catalog. The calculator sends no inputs to Stripe.
+
 Use [monthly usage](../console/README.md#monthly-usage) to check prepared export bytes, file storage over time and successful build durations. Reconcile each project ID with the worker log and an independent download. The report only covers currently visible teams. Never use it to charge a customer.
 
 Before a shadow invoice, persist an organization-wide ledger independent of membership changes. Account for failed attempts, idle reservations, backup overhead, actual transfer and deletion. Deduplicate job deliveries, reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.

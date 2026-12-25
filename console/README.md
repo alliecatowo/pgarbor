@@ -119,7 +119,11 @@ Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a
 
 ### Monthly usage
 
-An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+
+**Capacity today** compares current measurements with proposed workspace plans. `capacity.members` counts everyone in the active organization once, including people outside your teams. `capacity.previews` counts unexpired review links in visible teams. A shared link for several repositories uses one slot. Last month's statement returns `capacity: null` because historical membership and concurrency are unavailable.
+
+The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build times suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
 
 The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
 
