@@ -51,7 +51,7 @@ The Next.js console compares these allowances in **Teams**. To update prices, ch
 
 Use [monthly usage](../console/README.md#monthly-usage) to check prepared export bytes, file storage over time and successful build durations. Reconcile each project ID with the worker log and an independent download. The report only covers currently visible teams. Never use it to charge a customer.
 
-Before a shadow invoice, persist an organization-wide ledger independent of membership changes. Account for failed attempts, idle reservations, backup overhead, actual transfer and deletion. Deduplicate job deliveries, reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
+Use the [organization ledger](../console/README.md#organization-ledger) for operator reconciliation across membership changes. It captures snapshot sizes, prepared exports and worker attempts including failed retries. Each attempt is keyed by project, job and attempt number. Check reconstructed history separately. Before a shadow invoice, account for interrupted builds, idle reservations, backup overhead, actual transfer and deletion. Reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
 
 ## Launch gates in order
 

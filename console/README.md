@@ -147,6 +147,36 @@ Build from the repo root first to refresh the WASM assets. Deploy the prepared `
 
 The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.md). New PGArbor code is covered by the [repository license](../LICENSING.md).
 
+## Organization ledger
+
+Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
+
+An operator can reconcile usage across all teams without changing memberships or granting owners access to another team's data. Use a dedicated, trusted reporting login on the control database. This role can read measurements across organizations. Keep it outside both runtime services. Grant database connection, schema usage and only the following columns to the reporting login.
+
+```sql
+GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms)
+ON public.pga_events TO pga_reader;
+```
+
+Supply its direct PostgreSQL URL as `PGARBOR_LEDGER_URL` from your secret manager. Use `sslmode=verify-full` outside loopback. Substitute the active organization ID and a UTC calendar month.
+
+```sh
+mise run platform ledger "$ORG_ID" 2026-12
+```
+
+The command returns a single JSON report. No supporting events means the command fails. Integer totals are decimal strings. The report is provisional even when `ended` is true. A transaction can still commit late. The command never freezes a month or contacts Stripe.
+
+| Measurement | Interpretation |
+| --- | --- |
+| `retained_bytes`, `byte_seconds` | Verified file payloads through the cutoff, including earlier publications. Assumes immutable retained files. No deletion path exists yet. |
+| `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
+| `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
+| `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
+| `reviews_created` | New review links during the period. Concurrency is a separate capacity measurement. |
+| `reconstructed_inputs` | Historical rows attributed using the team directory and file size at migration. Investigate nonzero values here, in `missing_sizes` or in `untimed_publications`. |
+
+The trigger stamps new events at insertion. Runtime roles can append events and cannot edit or erase them. This still trusts the producing services and database administrator. Keep operator reports private. Reconcile independently with provider records. Run `mise run platform projects recovery` to exercise retries, revocation, ledger migration, reporting and restoration. Quarantine keeps the event data and omits the live attribution trigger.
+
 ## Containerized worker
 
 Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.

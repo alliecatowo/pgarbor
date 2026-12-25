@@ -14,6 +14,7 @@ import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
 import { checkGitHubApp } from "./github-app.mjs";
 import { checkReviews } from "./reviews.mjs";
+import { checkAttempts, checkLedger } from "./ledger-check.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -249,6 +250,7 @@ try {
   const copy = { name: "Review", template: "copy", source: id };
   assert.equal((await call(copy, null, other.id)).status, 404);
   const clone = await (await call(copy)).json();
+  await checkAttempts(urls.pgarbor_worker, clone.id);
   worker("once");
   const download = await call(null, clone.id);
   assert.equal(download.status, 200);
@@ -304,6 +306,7 @@ try {
     ).rowCount,
     3,
   );
+  await checkLedger(pool, organizationId, urls, id);
   if (process.argv.includes("monitor")) {
     const { checkMonitoring } = await import("./monitor.mjs");
     await checkMonitoring({

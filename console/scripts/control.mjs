@@ -13,6 +13,7 @@ const files = [
   "005-review-deliveries",
   "006-runtime-roles",
   "007-review-migration",
+  "008-ledger",
 ];
 async function control(mode) {
   if (!["plan", "apply", "verify"].includes(mode))
@@ -116,7 +117,18 @@ async function control(mode) {
  AND has_column_privilege('pgarbor_web','public.pga_reviews','migration_sql','SELECT')
  AND NOT has_column_privilege('pgarbor_worker','public.pga_reviews','migration_sql','SELECT')
  AND NOT has_table_privilege('pgarbor_web','public.pga_events','DELETE')
- AND NOT has_table_privilege('pgarbor_worker','public.pga_events','DELETE') AS lifecycle`);
+ AND NOT has_table_privilege('pgarbor_worker','public.pga_events','DELETE') AS lifecycle,
+ EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
+         AND tgname='pga_attribute_event' AND tgenabled IN ('O','A')
+         AND tgfoid='public.pga_attribute_event()'::regprocedure)
+ AND has_column_privilege('pgarbor_worker','public.pga_events','attempt_ms','INSERT')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_events','attempt_ms','INSERT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) AS r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_events','UPDATE')
+      OR has_table_privilege(r.name,'public.pga_events','TRUNCATE')
+      OR has_table_privilege(r.name,'public.pga_events','TRIGGER')
+      OR has_column_privilege(r.name,'public.pga_events','organization_id','INSERT')
+      OR has_column_privilege(r.name,'public.pga_events','payload_bytes','INSERT')) AS ledger`);
       const failures = Object.keys(checks).filter((key) => !checks[key]);
       if (failures.length)
         throw new SetupError(
