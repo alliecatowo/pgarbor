@@ -335,10 +335,11 @@ impl Problem {
 
     fn equal_to_const(&mut self, st: &PlannerState, id: usize) -> Result<()> {
         let class = self.classes.get(id).clone();
+        // PG `equivclass.c:1295` (`generate_base_implied_equalities_const`): when an EC has
+        // only two members and one source clause, redistribute the original source clause as-is
+        // so operand order is preserved (e.g. `1 = (SubPlan 1)`, `1 = COALESCE((1))`).
         if let ([_, _], [source]) = (class.members.as_slice(), class.sources.as_slice()) {
-            if self.clauses[*source].required.len() < 2 {
-                return self.assign_known(*source);
-            }
+            return self.assign_known(*source);
         }
         let literal = |m: &&Member| matches!(m.expr.kind, ExprKind::Const(_));
         let constants = || class.members.iter().filter(|m| m.constant);
@@ -1204,6 +1205,38 @@ mod tests {
 
         let parent_out = p.join_equalities_for(&st, None, join, outer, inner, false);
         assert!(parent_out.iter().any(|c| p.clauses[*c].operands().is_some_and(|(l, r)| l == &multi || r == &multi)));
+        Ok(())
+    }
+
+    #[test]
+    fn equal_to_const_preserves_single_multi_rel_source_clause_order() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let base = Relids::one(1).with(2);
+        let mut p = blank_ec_problem(3, base);
+        let c1 = BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4);
+        let coalesce = BoundExpr::new(
+            ExprKind::Coalesce(vec![BoundExpr::column(0, 2, 1, TypeId::INT4)]),
+            TypeId::INT4,
+        );
+        let expr = operation(&env, 96, 0, c1.clone(), coalesce.clone())
+            .ok_or_else(|| pgarbor_common::PgError::internal("missing int4 ="))?;
+        let mut clause = p.condition(&st, expr, base);
+        clause.filters = true;
+        assert!(p.equate(&st, clause, 0)?.is_none());
+        p.base_equalities(&st)?;
+        let e1_joins = &p.entry(1).expect("entry 1").joins;
+        assert_eq!(e1_joins.len(), 1);
+        assert_eq!(p.clauses[e1_joins[0]].operands(), Some((&c1, &coalesce)));
         Ok(())
     }
 }
