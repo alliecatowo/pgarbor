@@ -339,7 +339,17 @@ impl Problem {
         let literal = |m: &&Member| matches!(m.expr.kind, ExprKind::Const(_));
         let constants = || class.members.iter().filter(|m| m.constant);
         let Some(constant) = constants().find(literal).or_else(|| constants().next()) else { return Ok(()) };
-        for m in class.members.iter().filter(|m| !std::ptr::eq(*m, constant)) {
+        // `pushdown` moves single-relation quals ahead of join quals before `deconstruct`, so a
+        // broken EC can hit a missing cross-type operator before deriving same-type `var = const`
+        // predicates (equivclass:165, 236) or emit a duplicate source predicate (equivclass:188).
+        // When any member lacks an equality operator with the constant, process same-type members
+        // first and then order by lowest relid to match PG 18.7's derived predicates.
+        let mut members: Vec<&Member> = class.members.iter().filter(|m| !std::ptr::eq(*m, constant)).collect();
+        let has_missing = members.iter().any(|m| self.equality(st, id, m.ty, constant.ty).is_none());
+        if has_missing {
+            members.sort_by_key(|m| (m.ty != constant.ty, m.relids.iter().next().unwrap_or(u32::MAX)));
+        }
+        for m in members {
             let Some(op) = self.equality(st, id, m.ty, constant.ty) else {
                 self.classes.change(id).broken = true;
                 break;
@@ -766,6 +776,221 @@ mod tests {
         assert_eq!(merged.members.len(), 4);
         assert!(merged.derived.iter().any(|((l, r, all), c)| (*l, *r, *all) == (2, 3, true) && Some(*c) == seeded));
         assert_eq!(p.compare(&st, 0, 96, (2, 3), true), seeded);
+        Ok(())
+    }
+
+    fn setup_int8_aliases() -> Result<(pgarbor_catalog::env::CatalogEnv, [Oid; 2], [Oid; 4])> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, OpClassItemSpec, QName};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let tn = |name: &str| TypeName {
+            schema: if name == "int8" { None } else { Some("public".to_string()) },
+            name: name.to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let qn = |name: &str| QName { schema: Some("public".to_string()), name: name.to_string() };
+        let mut a1 = 0;
+        let mut a2 = 0;
+        let mut ops = [0; 4];
+        let mk_io = |name: &str, arg: Oid, ret: Oid, body: &str| pgarbor_catalog::model::Function {
+            oid: 0,
+            name: name.to_string(),
+            namespace: 2200,
+            owner: 10,
+            kind: pgarbor_catalog::model::FuncKind::Function,
+            language: 12,
+            args: vec![pgarbor_catalog::model::FuncArg {
+                name: String::new(),
+                type_oid: arg,
+                mode: pgarbor_catalog::model::ArgMode::In,
+                default: None,
+            }],
+            ret,
+            retset: false,
+            volatility: pgarbor_catalog::model::FuncVolatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel: b's',
+            cost: 1.0,
+            rows: 0.0,
+            support: 0,
+            body: body.to_string(),
+            probin: None,
+            sql_body: None,
+            extensions: Vec::new(),
+            config: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let s1 = t.create_shell_type(&qn("int8alias1"))?;
+            let s2 = t.create_shell_type(&qn("int8alias2"))?;
+            t.create_function(&mk_io("int8alias1in", 2275, s1, "int8in"), false)?;
+            t.create_function(&mk_io("int8alias1out", s1, 2275, "int8out"), false)?;
+            t.create_function(&mk_io("int8alias2in", 2275, s2, "int8in"), false)?;
+            t.create_function(&mk_io("int8alias2out", s2, 2275, "int8out"), false)?;
+            let mk_type = |in_fn: &str, out_fn: &str| vec![
+                def("input", Some(DefVal::Oper(qn(in_fn)))),
+                def("output", Some(DefVal::Oper(qn(out_fn)))),
+                def("like", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+            ];
+            a1 = t.create_base_type(&qn("int8alias1"), &mk_type("int8alias1in", "int8alias1out"))?;
+            a2 = t.create_base_type(&qn("int8alias2"), &mk_type("int8alias2in", "int8alias2out"))?;
+            let mk_eq_fn = |name: &str, l: Oid, r: Oid| {
+                let mut f = mk_io(name, l, 16, "int8eq");
+                f.args.push(pgarbor_catalog::model::FuncArg {
+                    name: String::new(),
+                    type_oid: r,
+                    mode: pgarbor_catalog::model::ArgMode::In,
+                    default: None,
+                });
+                f
+            };
+            t.create_function(&mk_eq_fn("int8alias1eq", a1, a1), false)?;
+            t.create_function(&mk_eq_fn("int8alias2eq", a2, a2), false)?;
+            t.create_function(&mk_eq_fn("int8alias1eq", 20, a1), false)?;
+            t.create_function(&mk_eq_fn("int8alias1eq", a1, a2), false)?;
+            let mk_eq = |proc_name: &str, l: &str, r: &str| vec![
+                def("procedure", Some(DefVal::Oper(qn(proc_name)))),
+                def("leftarg", Some(DefVal::Type { tn: tn(l), setof: false, qname: None })),
+                def("rightarg", Some(DefVal::Type { tn: tn(r), setof: false, qname: None })),
+                def("merges", None),
+            ];
+            ops[0] = t.create_operator(&qn("="), &mk_eq("int8alias1eq", "int8alias1", "int8alias1"))?;
+            ops[1] = t.create_operator(&qn("="), &mk_eq("int8alias2eq", "int8alias2", "int8alias2"))?;
+            ops[2] = t.create_operator(&qn("="), &mk_eq("int8alias1eq", "int8", "int8alias1"))?;
+            ops[3] = t.create_operator(&qn("="), &mk_eq("int8alias1eq", "int8alias1", "int8alias2"))?;
+            let fam = QName { schema: Some("pg_catalog".to_string()), name: "integer_ops".to_string() };
+            let items: Vec<OpClassItemSpec> = [
+                ("int8alias1", "int8alias1"),
+                ("int8alias2", "int8alias2"),
+                ("int8", "int8alias1"),
+                ("int8alias1", "int8alias2"),
+            ]
+            .into_iter()
+            .map(|(l, r)| OpClassItemSpec::Operator {
+                number: i32::from(EQUAL),
+                op: qn("="),
+                types: Some((Some(tn(l)), Some(tn(r)))),
+                order_family: None,
+            })
+            .collect();
+            t.alter_opfamily_add(&fam, "btree", &items)?;
+            Ok(())
+        })?;
+        Ok((env, [a1, a2], ops))
+    }
+
+    #[test]
+    fn broken_const_class_derives_same_type_without_duplicating_source() -> Result<()> {
+        let (env, [a1, a2], [_op_a1_a1, _op_a2_a2, op_i8_a1, op_a1_a2]) = setup_int8_aliases()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let blank_problem = || Problem {
+            level: 0,
+            entries: (0..=2).map(|rt| Some(super::super::initsplan::Entry {
+                plan: crate::logical::LogicalPlan {
+                    node: crate::logical::LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                        rt_index: rt,
+                        source: crate::logical::ScanSource::OneRow,
+                        quals: Vec::new(),
+                        policies: Vec::new(),
+                        with_rowid: false,
+                        system: Vec::new(),
+                        reads: None,
+                    })),
+                    vars: Vec::new(),
+                    out: Vec::new(),
+                    rels: vec![rt],
+                    level: 0,
+                },
+                quals: Vec::new(),
+                joins: Vec::new(),
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows: 1.0,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })).collect(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).or(Relids::one(2)),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: vec![Relids::one(1).or(Relids::one(2))],
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (8, 8),
+            shares: None,
+            view: None,
+        };
+        let col = |rt: u32, att: i16, ty: Oid| BoundExpr::column(0, rt, att, TypeId::of(ty));
+        let binop = |op: Oid, l: BoundExpr, r: BoundExpr| -> Result<BoundExpr> {
+            operation(&env, op, 0, l, r).ok_or_else(|| pgarbor_common::PgError::internal("missing op"))
+        };
+
+        // equivclass:165 with `'42'::int8 = x1` processed before `ff = x1`:
+        // must derive `ff = '42'::int8` on rel 1.
+        let mut p165 = blank_problem();
+        let c_const = p165.condition(&st, binop(op_i8_a1, BoundExpr::constant(pgarbor_types::Datum::Int8(42), TypeId::INT8), col(2, 2, a1))?, Relids::one(2));
+        let c_join = p165.condition(&st, binop(op_i8_a1, col(1, 1, 20), col(2, 2, a1))?, Relids::one(1).or(Relids::one(2)));
+        assert!(p165.equate(&st, c_const, 0)?.is_none());
+        assert!(p165.equate(&st, c_join, 0)?.is_none());
+        p165.base_equalities(&st)?;
+        let rel1_quals: Vec<&BoundExpr> = p165.entry(1).map(|e| e.quals.iter().map(|q| &p165.clauses[*q].expr).collect()).unwrap_or_default();
+        assert_eq!(rel1_quals.len(), 1);
+        assert!(matches!(&rel1_quals[0].kind, ExprKind::Op(o) if o.args[0] == col(1, 1, 20)));
+
+        // equivclass:188 with `x1 = '42'::int8alias2` processed before `ff = x1`:
+        // must NOT duplicate `x1 = '42'::int8alias2` on rel 2.
+        let mut p188 = blank_problem();
+        let c_const = p188.condition(&st, binop(op_a1_a2, col(2, 2, a1), BoundExpr::constant(pgarbor_types::Datum::Int8(42), TypeId::of(a2)))?, Relids::one(2));
+        let c_join = p188.condition(&st, binop(op_i8_a1, col(1, 1, 20), col(2, 2, a1))?, Relids::one(1).or(Relids::one(2)));
+        assert!(p188.equate(&st, c_const, 0)?.is_none());
+        assert!(p188.equate(&st, c_join, 0)?.is_none());
+        p188.base_equalities(&st)?;
+        assert_eq!(p188.entry(2).map(|e| e.quals.len()).unwrap_or(0), 1);
+
+        // equivclass:236 with `ec1.ff = 42` and `ec1.ff = ec1.f1` processed before `ss1.x = ec1.f1`:
+        // must derive `ss1.x = 42` on rel 2.
+        let mut p236 = blank_problem();
+        let c1 = p236.condition(&st, binop(410, col(1, 1, 20), BoundExpr::constant(pgarbor_types::Datum::Int8(42), TypeId::INT8))?, Relids::one(1));
+        let c2 = p236.condition(&st, binop(op_i8_a1, col(1, 1, 20), col(1, 2, a1))?, Relids::one(1));
+        let c3 = p236.condition(&st, binop(op_i8_a1, col(2, 1, 20), col(1, 2, a1))?, Relids::one(1).or(Relids::one(2)));
+        assert!(p236.equate(&st, c1, 0)?.is_none());
+        assert!(p236.equate(&st, c2, 0)?.is_none());
+        assert!(p236.equate(&st, c3, 0)?.is_none());
+        p236.base_equalities(&st)?;
+        assert_eq!(p236.entry(2).map(|e| e.quals.len()).unwrap_or(0), 1);
         Ok(())
     }
 }

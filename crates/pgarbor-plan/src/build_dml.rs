@@ -820,7 +820,71 @@ pub(crate) fn lower_returning(
 
 /// System columns that the `read` expressions of an UPDATE or DELETE take from its input, those of its
 /// RETURNING list only for FROM items: of the target it returns the changed row.
+/// Mark base tables in `from` (excluding views, virtual catalogs, and subqueries) with PG's
+/// `ROW_MARK_REFERENCE` `ctid`, and mark inherited target / `from` base tables with `tableoid`
+/// when `from` is non-empty (matching PG 18.7 `returning:679,710`).
+fn note_from_identities(
+    st: &PlannerState,
+    entries: &[RangeEntry],
+    target_rt: u32,
+    from: &[FromItem],
+    extras: &mut build::ScanExtras,
+) {
+    if from.is_empty() {
+        return;
+    }
+    let snap = st.ctx.env.snapshot();
+    let mut note_rt = |rt: u32, is_target: bool| {
+        let Some(entry) = (rt as usize).checked_sub(1).and_then(|i| entries.get(i)) else {
+            return;
+        };
+        let RangeKind::Relation { oid, only, pseudo: None, .. } = &entry.kind else {
+            return;
+        };
+        if *oid < pgarbor_common::FIRST_NORMAL_OID {
+            return;
+        }
+        let Some(rel) = snap.relation(*oid) else {
+            return;
+        };
+        if !matches!(
+            rel.kind,
+            pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::PartitionedTable
+        ) {
+            return;
+        }
+        if !is_target && !extras.rowid.contains(&rt) {
+            extras.rowid.push(rt);
+        }
+        let inherited = !only
+            && (rel.kind == pgarbor_catalog::model::RelKind::PartitionedTable
+                || rel.had_subclass
+                || !snap.inheritance_children(*oid).is_empty());
+        if inherited && !extras.identity.contains(&(rt, TABLEOID_ATTNUM)) {
+            extras.identity.push((rt, TABLEOID_ATTNUM));
+        }
+    };
+    note_rt(target_rt, true);
+    fn walk(from: &[FromItem], f: &mut impl FnMut(u32)) {
+        for item in from {
+            match item {
+                FromItem::Range(rt) => f(*rt),
+                FromItem::Join(j) => {
+                    walk(std::slice::from_ref(&j.left), f);
+                    walk(std::slice::from_ref(&j.right), f);
+                }
+            }
+        }
+    }
+    walk(from, &mut |rt| {
+        if rt != target_rt {
+            note_rt(rt, false);
+        }
+    });
+}
+
 fn input_extras(
+    st: &PlannerState,
     entries: &[RangeEntry],
     target_rt: u32,
     from: &[FromItem],
@@ -835,6 +899,7 @@ fn input_extras(
     // The target's row is always there: only its `tableoid` takes a slot.
     extras.identity.retain(|r| *r != (target_rt, 0));
     extras.rowid.push(target_rt);
+    note_from_identities(st, entries, target_rt, from, &mut extras);
     Ok(extras)
 }
 
@@ -952,6 +1017,16 @@ fn dml_input(
     let lp = pushdown::push_down_quals(st, joined, quals)?;
     let lp = build::join_pulled(st, lp, &joins.sel, &joins.pulled, extras)?;
     let node = planner::plan_logical(st, &lp)?;
+    // Keep non-target FROM base tables' rowid slots (`ROW_MARK_REFERENCE`) alive across `project_input`
+    // so `narrow` does not drop them before EXPLAIN / EPQ.
+    for &rt in &extras.rowid {
+        if rt != target_rt {
+            let (var, _) = planner::rowid_slot(rt);
+            if node.vars.contains(&var) && !from_vars.contains(&var) {
+                from_vars.push(var);
+            }
+        }
+    }
     // The join planner may put the FROM side first: restore the layout.
     let mut expected = target_vars;
     expected.push(rowid);
@@ -1241,7 +1316,7 @@ fn plan_update_inner(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNod
     let read: Vec<&BoundExpr> = upd.policies.iter().chain(&upd.where_).chain(upd.assignments.iter().map(|a| &a.value))
         .chain(carried_reads.iter().map(|(_, e)| e))
         .collect();
-    let extras = input_extras(&upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
+    let extras = input_extras(st, &upd.range_table, upd.target_rt, &upd.from, &read, &upd.returning)?;
     st.changed_scan = Some((st.current_level(), upd.target_rt));
     let (mut input, from_vars) = dml_input(st, &upd.range_table, upd.target_rt, &upd.from, &upd.policies, upd.where_.as_ref(), &extras)?;
     // A constant false WHERE excludes every member, and none is opened.
@@ -1323,7 +1398,7 @@ fn plan_delete_inner(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNod
     st.note_relation(target.oid)?;
 
     let read: Vec<&BoundExpr> = del.policies.iter().chain(&del.where_).collect();
-    let extras = input_extras(&del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
+    let extras = input_extras(st, &del.range_table, del.target_rt, &del.using, &read, &del.returning)?;
     st.changed_scan = Some((st.current_level(), del.target_rt));
     let (mut input, from_vars) = dml_input(st, &del.range_table, del.target_rt, &del.using, &del.policies, del.where_.as_ref(), &extras)?;
     // A constant false WHERE excludes every member, and none is opened.
@@ -1489,5 +1564,86 @@ mod tests {
             access: pgarbor_sql::ir::AccessNeeded::default(),
         };
         assert_eq!(level_names(&[entry]), vec![("*VALUES*".to_string(), vec!["column1".to_string()])]);
+    }
+
+    #[test]
+    fn from_base_tables_carry_rowid_and_inherited_tableoid() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec};
+        use pgarbor_catalog::model::Persistence;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mk_table = |name: &str, inherits: Vec<Oid>| CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", int4())],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits,
+            extra: Default::default(),
+        };
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            t.create_table(&mk_table("parent_t", vec![])).map(|_| ())
+        })?;
+        let parent_oid = env
+            .snapshot()
+            .user_relations()
+            .find(|r| r.name == "parent_t")
+            .map(|r| r.oid)
+            .ok_or_else(|| PgError::internal("missing parent_t"))?;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&mk_table("child_t", vec![parent_oid])).map(|_| ()))?;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_table(&mk_table("plain_t", vec![])).map(|_| ()))?;
+        let oid_of = |name: &str| {
+            env.snapshot()
+                .user_relations()
+                .find(|r| r.name == name)
+                .map(|r| r.oid)
+                .ok_or_else(|| PgError::internal(format!("missing {name}")))
+        };
+        let parent_oid = oid_of("parent_t")?;
+        let plain_oid = oid_of("plain_t")?;
+        let rel_entry = |oid: Oid, name: &str, alias: &str| RangeEntry {
+            kind: RangeKind::Relation {
+                oid,
+                schema: "public".to_string(),
+                name: name.to_string(),
+                rel_kind: RelKind::Table,
+                only: false,
+                pseudo: None,
+                sample: None,
+            },
+            alias: alias.to_string(),
+            columns: Vec::new(),
+            lateral: false,
+            visible: true,
+            written_alias: false,
+            access: pgarbor_sql::ir::AccessNeeded::default(),
+        };
+        let entries = vec![
+            rel_entry(parent_oid, "parent_t", "p1"),
+            rel_entry(parent_oid, "parent_t", "p2"),
+            rel_entry(plain_oid, "plain_t", "j1"),
+        ];
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let extras = input_extras(&st, &entries, 1, &[FromItem::Range(2), FromItem::Range(3)], &[], &[])?;
+        assert!(extras.rowid.contains(&1));
+        assert!(extras.rowid.contains(&2));
+        assert!(extras.rowid.contains(&3));
+        assert!(extras.identity.contains(&(1, TABLEOID_ATTNUM)));
+        assert!(extras.identity.contains(&(2, TABLEOID_ATTNUM)));
+        assert!(!extras.identity.contains(&(3, TABLEOID_ATTNUM)));
+        Ok(())
     }
 }

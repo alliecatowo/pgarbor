@@ -401,10 +401,20 @@ fn distinct(node: &PlanNode) -> bool {
     }
 }
 
+/// Whether a join node guarantees at most one inner row per outer row.
+fn is_inner_unique(node: &PlanNode) -> bool {
+    match &unwrapped(node).kind {
+        NodeKind::NestedLoop(n) => n.inner_unique,
+        NodeKind::HashJoin(n) => n.inner_unique,
+        NodeKind::MergeJoin(n) => n.inner_unique,
+        _ => false,
+    }
+}
+
 impl Join {
     /// Whether running the join again reads its output slot `slot` as it was.
-    /// A side that was made to hold each row once, and whose columns the rows above do not keep, is found again as
-    /// the inner side of a semijoin is.
+    /// A side that was made to hold each row once (or proven `inner_unique` by the planner), and
+    /// whose columns the rows above do not keep, is found again as the inner side of a semijoin is.
     fn look_up_lost(&mut self, node: &PlanNode, start: usize, from: &[Option<Place>]) {
         let (outer, inner) = match (&unwrapped(node).kind, unwrapped(node).children().as_slice()) {
             (NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_), [outer, inner]) => (*outer, *inner),
@@ -421,7 +431,7 @@ impl Join {
             return;
         }
         let lost = |mut slots: std::ops::Range<usize>| slots.all(|slot| from.get(slot).is_none_or(Option::is_none));
-        let (side, flipped) = if distinct(inner) && lost(middle..middle + inner.width()) {
+        let (side, flipped) = if (distinct(inner) || is_inner_unique(node)) && lost(middle..middle + inner.width()) {
             (inner, false)
         } else if distinct(outer) && lost(start..middle) {
             (outer, true)
@@ -608,5 +618,107 @@ impl Join {
             }
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_plan::plan::{HashJoinNode, OutCol, ProjectNode, SeqScan, TableRef};
+
+    fn scan_node(name: &str, oid: Oid, with_rowid: bool) -> PlanNode {
+        let mut out = vec![OutCol { name: "a".to_string(), ty: TypeId::INT4 }];
+        if with_rowid {
+            out.push(OutCol { name: "ctid".to_string(), ty: TypeId::TID });
+        }
+        PlanNode {
+            kind: NodeKind::SeqScan(SeqScan {
+                table: TableRef {
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                    oid,
+                    schema: "public".to_string(),
+                    name: name.to_string(),
+                    alias: name.to_string(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                },
+                filter: None,
+                with_rowid,
+                system: Vec::new(),
+                needed: vec![true],
+                sample: None,
+                tid: None,
+            }),
+            out,
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        }
+    }
+
+    #[test]
+    fn hash_join_inner_unique_uses_lookup_for_lost_inner_side() {
+        let outer = scan_node("t", 16400, true);
+        let inner = scan_node("s", 16401, false);
+        let eq = pgarbor_sql::ir::OpRef {
+            op: 96,
+            proc: 65,
+            name: "=".to_string(),
+            volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let mk_join = |inner_unique: bool| PlanNode {
+            kind: NodeKind::HashJoin(Box::new(HashJoinNode {
+                join_type: JoinType::Inner,
+                inner_unique,
+                outer: outer.clone(),
+                inner: inner.clone(),
+                outer_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+                inner_keys: vec![BoundExpr::input_ref(0, TypeId::INT4)],
+                eq_ops: vec![eq.clone()],
+                qual: None,
+                parallel: false,
+            })),
+            out: vec![
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+                OutCol { name: "ctid".to_string(), ty: TypeId::TID },
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+            ],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+        let wrap = |input: PlanNode| PlanNode {
+            kind: NodeKind::Project(Box::new(ProjectNode::new(
+                input,
+                vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::input_ref(1, TypeId::TID)],
+            ))),
+            out: vec![
+                OutCol { name: "a".to_string(), ty: TypeId::INT4 },
+                OutCol { name: "ctid".to_string(), ty: TypeId::TID },
+            ],
+            est: Default::default(),
+            vars: Vec::new(),
+            ordering: Vec::new(),
+            props: Vec::new(),
+            level: 0,
+        };
+
+        let unique_recheck = Recheck::of_join(&wrap(mk_join(true)), 1);
+        assert!(matches!(
+            unique_recheck,
+            Some(Recheck::Project { ref input, .. })
+                if matches!(input.as_ref(), Recheck::Join(j) if j.lookup.as_ref().is_some_and(|l| !l.outer))
+        ));
+
+        // Without `inner_unique`, a lost non-distinct inner side cannot be looked up safely.
+        assert!(Recheck::of_join(&wrap(mk_join(false)), 1).is_none());
     }
 }
