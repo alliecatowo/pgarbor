@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
 import { usageKey } from "./usage";
 import type { RunBudget } from "@/lib/server-sql";
 import { level } from "@/lib/limits";
-import { Server, Play, LoaderCircle, RefreshCw } from "lucide-react";
+import { Server, Play, Square, LoaderCircle, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -62,15 +62,18 @@ export default function ServerSql({
       : "SELECT 42 AS answer;",
   );
   const [pending, setPending] = useState(false);
+  const [stopped, setStopped] = useState(false);
   const [error, setError] = useState("");
   const [result, setResult] = useState<Result | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const inflight = useRef<AbortController | null>(null);
+  useEffect(() => () => inflight.current?.abort(), []);
   async function run(text: string) {
     if (!budget || full || inflight.current || !text.trim()) return;
     const controller = new AbortController();
     inflight.current = controller;
     setPending(true);
+    setStopped(false);
     setError("");
     setResult(null);
     const start = performance.now();
@@ -101,7 +104,7 @@ export default function ServerSql({
       setElapsed(Math.round(performance.now() - start));
       inflight.current = null;
       setPending(false);
-      if (!controller.signal.aborted) void mutate();
+      void mutate();
       void refresh(usageKey(org, user));
       void refresh(usageKey(org, user, "previous"));
     }
@@ -113,6 +116,7 @@ export default function ServerSql({
         setOpen(open);
         if (!open) {
           inflight.current?.abort();
+          setStopped(false);
           setResult(null);
           setError("");
         }
@@ -206,23 +210,40 @@ export default function ServerSql({
           <span className="text-xs text-muted-foreground">
             8 seconds · 100 rows shown
           </span>
-          <Button
-            disabled={!budget || full || pending || !sql.trim()}
-            onClick={() => void run(sql)}
-          >
-            {pending ? (
-              <>
-                <LoaderCircle className="animate-spin" />
-                Running…
-              </>
-            ) : (
-              <>
-                <Play />
-                Run SQL
-              </>
+          <div className="flex flex-wrap items-center gap-2">
+            {pending && (
+              <Button
+                variant="outline"
+                onClick={() => {
+                  inflight.current?.abort();
+                  setStopped(true);
+                }}
+              >
+                <Square /> Stop query
+              </Button>
             )}
-          </Button>
+            <Button
+              disabled={pending || !budget || full || !sql.trim()}
+              onClick={() => void run(sql)}
+            >
+              {pending ? (
+                <>
+                  <LoaderCircle className="animate-spin" /> Running…
+                </>
+              ) : (
+                <>
+                  <Play /> Run SQL
+                </>
+              )}
+            </Button>
+          </div>
         </div>
+        {stopped && (
+          <p role="status" className="text-sm text-muted-foreground">
+            Stop requested. An accepted run still counts toward the team
+            allowance.
+          </p>
+        )}
         {error && (
           <p
             role="alert"

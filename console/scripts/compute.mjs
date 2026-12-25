@@ -20,7 +20,8 @@ try {
 
 // Only the image length reaches argv. SQL follows the binary snapshot on stdin.
 // No host directories, network, database credentials or writable root.
-async function execute(input, size) {
+async function execute(input, size, signal) {
+  signal.throwIfAborted();
   const name = "pgarbor-query-" + randomUUID();
   const args = [
     "run",
@@ -61,6 +62,16 @@ async function execute(input, size) {
     String(size),
   ];
   return new Promise((resolve, reject) => {
+    // A disconnect can race Docker's container creation. Retry removal only
+    // while this exact job is alive. Keep the slot until docker run exits.
+    let finished = false;
+    let retry;
+    const stop = () => {
+      execFile("docker", ["rm", "-f", name], { timeout: 2000 }, (error) => {
+        if (error && !finished) retry = setTimeout(stop, 250);
+      });
+    };
+    signal.addEventListener("abort", stop, { once: true });
     const child = execFile(
       "docker",
       args,
@@ -71,6 +82,9 @@ async function execute(input, size) {
         encoding: "utf8",
       },
       (error, stdout) => {
+        finished = true;
+        clearTimeout(retry);
+        signal.removeEventListener("abort", stop);
         if (error && (error.killed || typeof error.code !== "number")) {
           execFile("docker", ["rm", "-f", name], { timeout: 5000 }, () =>
             reject(Error()),
@@ -106,12 +120,16 @@ const server = createServer(async (req, res) => {
     return;
   }
   busy = true;
+  const controller = new AbortController();
+  res.once("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
   try {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const input = Buffer.concat(chunks);
     if (input.length !== total) throw Error();
-    const output = await execute(input, size);
+    const output = await execute(input, size, controller.signal);
     res.writeHead(200, { "Content-Type": "application/json" }).end(output);
   } catch {
     res.writeHead(503).end();

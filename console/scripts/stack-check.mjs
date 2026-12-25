@@ -129,7 +129,11 @@ try {
           up.pipe(res);
         },
       );
+      res.once("close", () => {
+        if (!res.writableFinished) proxy.destroy();
+      });
       proxy.on("error", () => {
+        if (res.destroyed) return;
         res.writeHead(502);
         res.end();
       });
@@ -343,6 +347,60 @@ try {
     await expect(
       dialog.getByRole("button", { name: "Run SQL", exact: true }),
     ).toBeEnabled();
+    // Observe a real sleeping process and its removal before the 8s deadline.
+    const containers = () =>
+      execFileSync(
+        "docker",
+        ["ps", "--filter", "name=pgarbor-query-", "--format", "{{.Names}}"],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+    const existing = new Set(containers());
+    const editor = dialog.getByLabel("SQL query");
+    await editor.fill("SELECT pg_sleep(7)");
+    await page.setViewportSize({ width: 390, height: 850 });
+    await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
+    await expect
+      .poll(() => containers().filter((name) => !existing.has(name)).length)
+      .toBe(1);
+    const job = containers().find((name) => !existing.has(name));
+    expect(job).toBeTruthy();
+    const busy = await query(read);
+    expect(busy.status()).toBe(429);
+    expect((await busy.json()).message).toMatch(/Runner busy/);
+    expect(containers()).toContain(job);
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await dialog.getByRole("button", { name: "Stop query" }).click();
+    await expect(dialog.getByText(/Stop requested/)).toBeVisible();
+    await expect
+      .poll(() => containers().includes(job), { timeout: 4500 })
+      .toBe(false);
+    await expect
+      .poll(
+        async () =>
+          (
+            await admin.query(
+              "SELECT count(*)::int AS failures FROM pga_events WHERE team=$1 AND project=$2 AND action='query-failed'",
+              [team, project],
+            )
+          ).rows[0].failures,
+        { timeout: 3500 },
+      )
+      .toBe(3);
+    await expect(
+      dialog.getByText("22 of 30 team runs left", { exact: true }),
+    ).toBeVisible();
+    await editor.fill("SELECT 731 AS recovered");
+    await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
+    await expect(dialog.getByText("731", { exact: true })).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    console.log(
+      "Mobile stop removed sleeping container, counted admission and freed runner",
+    );
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await monthly.getByRole("button", { name: "Refresh usage" }).click();
     await expect(monthly.getByText(/Plan fit is unknown/)).toBeVisible();
