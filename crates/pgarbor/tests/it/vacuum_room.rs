@@ -2,7 +2,7 @@
 //! snapshot, a branch or a running transaction still has.
 use crate::support::*;
 use pgarbor::{Database, OpenOptions, Session, SessionOptions};
-use pgarbor_fault::{FaultPlan, FaultVfs};
+use pgarbor_fault::{CrashMode, DiskImage, FaultPlan, FaultVfs};
 use pgarbor_types::Datum;
 use std::sync::Arc;
 
@@ -169,4 +169,131 @@ fn a_transaction_prepared_before_the_file_was_opened_keeps_its_slots() {
     add(&mut s, 20_001, 21_000);
     execute(&mut s, "COMMIT PREPARED 'two'");
     sound(&mut s, 1000 + 500 + 1000);
+}
+
+/// Every row a session sees, by a scan of the table and by one of the index, each row with its own `ctid`.
+fn seen(s: &mut Session) -> Vec<Vec<Datum>> {
+    let table = rows(s, "SELECT a, left(b, 1) FROM t ORDER BY a");
+    execute(s, "SET enable_seqscan = off");
+    let index = rows(s, "SELECT a, left(b, 1) FROM t WHERE a > 0 ORDER BY a");
+    execute(s, "RESET enable_seqscan");
+    assert!(table == index, "the index and the table differ");
+    assert_eq!(number(s, "SELECT count(DISTINCT ctid::text) FROM t"), table.len() as i64);
+    table
+}
+
+/// Delete a fifth, update a few, insert a fifth and VACUUM.
+fn churn(s: &mut Session, round: i32) {
+    execute(s, &format!("DELETE FROM t WHERE a <= {}", (round + 1) * 800));
+    execute(s, &format!("UPDATE t SET b = repeat(chr(65 + {}), 100) WHERE a % 17 = {}", round % 26, round % 17));
+    add(s, 4001 + round * 800, 4800 + round * 800);
+    execute(s, "VACUUM t");
+}
+
+fn snapshot(db: &Database) -> (Session, Vec<Vec<Datum>>) {
+    let mut s = session(db, "main");
+    execute(&mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ");
+    let rows = seen(&mut s);
+    (s, rows)
+}
+
+/// There is always a snapshot, but each VACUUM takes back the rows that were gone before the oldest one
+/// (PG `HeapTupleSatisfiesVacuumHorizon`), and each snapshot goes on seeing its own.
+#[test]
+fn overlapping_snapshots_hold_only_the_rows_they_see() {
+    let (db, _) = open();
+    let mut s = session(&db, "main");
+    let full = fill(&mut s);
+    let mut readers = vec![snapshot(&db), snapshot(&db)];
+    for round in 0..30 {
+        churn(&mut s, round);
+        for (reader, expected) in &mut readers {
+            assert!(seen(reader) == *expected, "round {round}: a snapshot sees other rows");
+        }
+        // The older one ends and another starts.
+        let (mut old, _) = readers.remove(0);
+        execute(&mut old, "COMMIT");
+        readers.push(snapshot(&db));
+        seen(&mut s);
+    }
+    let size = number(&mut s, SIZE);
+    assert!(size <= full * 2, "{full} grew to {size}");
+}
+
+/// The rows of `t` at the start, and the image of the file they are in.
+fn baseline() -> (Vec<Vec<Datum>>, DiskImage) {
+    let (db, vfs) = open();
+    let mut s = session(&db, "main");
+    fill(&mut s);
+    let rows = seen(&mut s);
+    drop(s);
+    db.close().expect("close");
+    (rows, vfs.live_image().expect("image"))
+}
+
+/// Open `image` again: the committed rows are there, and stay through VACUUM, new snapshots and new rows.
+fn recovers(image: &DiskImage, expected: &[Vec<Datum>], context: &str) {
+    let vfs = FaultVfs::from_image(image, FaultPlan::none(1));
+    let db = Database::open("/room.pga", options(&vfs)).unwrap_or_else(|e| panic!("{context}: {e:?}"));
+    let mut s = session(&db, "main");
+    assert!(seen(&mut s) == expected, "{context}: rows lost or changed");
+    let (mut reader, before) = snapshot(&db);
+    execute(&mut s, "DELETE FROM t WHERE a % 3 = 0");
+    execute(&mut s, "VACUUM t");
+    add(&mut s, 90_001, 91_500);
+    assert!(seen(&mut reader) == before, "{context}: a later snapshot sees other rows");
+    execute(&mut reader, "COMMIT");
+    execute(&mut s, "VACUUM t");
+    add(&mut s, 92_001, 93_000);
+    let kept = expected.iter().filter(|r| matches!(r.first(), Some(Datum::Int4(a)) if a % 3 != 0)).count();
+    assert_eq!(seen(&mut s).len(), kept + 2500, "{context}");
+    assert!(db.engine().branches().verify(pgarbor::VerifyLevel::Full).unwrap().is_ok(), "{context}: doctor");
+}
+
+/// The file stops taking writes at every step of a VACUUM beside open snapshots, and at the end of it and of
+/// the inserts that follow into the room it freed.
+#[test]
+fn a_crash_during_and_after_vacuum_beside_snapshots_loses_no_row() {
+    let (_, image) = baseline();
+    // Two snapshots, one older and one newer than the rows VACUUM is to take back.
+    let prepare = |plan: FaultPlan| {
+        let vfs = FaultVfs::from_image(&image, plan);
+        let db = Database::open("/room.pga", options(&vfs)).expect("open");
+        let mut s = session(&db, "main");
+        execute(&mut s, "DELETE FROM t WHERE a % 5 = 0");
+        let older = snapshot(&db);
+        execute(&mut s, "DELETE FROM t WHERE a % 5 = 1");
+        let newer = snapshot(&db);
+        execute(&mut s, "UPDATE t SET b = repeat('u', 100) WHERE a % 5 = 2");
+        let rows = seen(&mut s);
+        (vfs, db, s, [older, newer], rows)
+    };
+    let (vfs, db, mut s, readers, expected) = prepare(FaultPlan::none(1));
+    let start = vfs.controller().mutating_ops();
+    execute(&mut s, "VACUUM t");
+    let end = vfs.controller().mutating_ops();
+    assert!(end > start);
+    drop((readers, s, db));
+    for mode in [CrashMode::DropUnsynced, CrashMode::KeepUnsynced] {
+        for cut in start..end {
+            let mut plan = FaultPlan::crash_at(1, cut);
+            plan.crash_mode = mode;
+            let (vfs, _db, mut s, _readers, rows) = prepare(plan);
+            assert!(rows == expected);
+            let _ = s.simple_query("VACUUM t");
+            assert!(vfs.controller().crashed(), "cut {cut}: not reached");
+            recovers(&vfs.crash_image().expect("image"), &expected, &format!("{mode:?} cut {cut}"));
+        }
+        let mut plan = FaultPlan::none(1);
+        plan.crash_mode = mode;
+        let (vfs, _db, mut s, mut readers, _) = prepare(plan);
+        execute(&mut s, "VACUUM t");
+        add(&mut s, 50_001, 52_000);
+        for (reader, before) in &mut readers {
+            assert!(seen(reader) == *before, "a snapshot sees other rows after VACUUM and inserts");
+        }
+        let after = seen(&mut s);
+        vfs.controller().trigger_crash();
+        recovers(&vfs.crash_image().expect("image"), &after, &format!("{mode:?} after VACUUM"));
+    }
 }
