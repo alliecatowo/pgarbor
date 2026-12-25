@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { Client } from "pg";
 import { chromium, expect } from "@playwright/test";
 import { checkArchive } from "./stack-archive-check.mjs";
+import { ledger } from "./ledger.mjs";
 import { keycloak } from "./keycloak.mjs";
 
 const dir = await mkdtemp(join(tmpdir(), "stack-check-"));
@@ -203,6 +204,18 @@ try {
   });
   await admin.connect();
   try {
+    const usage = await ledger(
+      admin,
+      id.split(" · ")[1],
+      new Date().toISOString().slice(0, 7),
+    );
+    expect(usage.sql_runs).toBe("5");
+    expect(usage.failed_sql_runs).toBe("1");
+    expect(usage.unmeasured_sql_runs).toBe("0");
+    expect(Number(usage.failed_sql_ms)).toBeGreaterThan(0);
+    expect(Number(usage.measured_sql_ms)).toBeGreaterThan(
+      Number(usage.failed_sql_ms),
+    );
     const before = await allowance();
     expect(before.headers()["cache-control"]).toContain("no-store");
     expect((await before.json()).used).toBe(5);

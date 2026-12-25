@@ -52,7 +52,7 @@ case "$1" in
     # Drain the archive after reading the TOC so age authenticates every byte.
     age -d -i "$PGARBOR_IDENTITY" "$archive" |
       { pg_restore --list && cat >/dev/null; } |
-      sed '/ TRIGGER public pga_events pga_attribute_event /d' >"$work/restore.list"
+      sed -e '/ TRIGGER public pga_events pga_attribute_event /d' -e '/ TRIGGER public pga_events pga_check_query /d' >"$work/restore.list"
     db="quarantine_$(node -p 'crypto.randomUUID().replaceAll("-", "")')"
     createdb -w -T template0 --maintenance-db="$PGDATABASE" "$db"
     echo "Inspect and retire isolated database $db even if validation fails" >&2

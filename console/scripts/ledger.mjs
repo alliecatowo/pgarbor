@@ -36,14 +36,35 @@ export async function ledger(db, organization, month) {
       count(*) FILTER(WHERE action='attempt-built') AS built_attempts,
       count(*) FILTER(WHERE action='attempt-error') AS failed_attempts,
       coalesce(sum(attempt_ms),0) AS measured_attempt_ms,
-      coalesce(sum(attempt_ms) FILTER(WHERE action='attempt-error'),0) AS failed_attempt_ms
+      coalesce(sum(attempt_ms) FILTER(WHERE action='attempt-error'),0) AS failed_attempt_ms,
+      count(*) FILTER(WHERE action='query-started') AS sql_runs,
+      count(*) FILTER(WHERE action='query-started' AND q.ms IS NULL) AS unmeasured_sql_runs,
+      count(*) FILTER(WHERE q.outcome='query-failed') AS failed_sql_runs,
+      coalesce(sum(q.ms),0) AS measured_sql_ms,
+      coalesce(sum(q.ms) FILTER(WHERE q.outcome='query-failed'),0) AS failed_sql_ms
     FROM bounds b JOIN public.pga_events e
       ON e.organization_id=$1 AND e.at<b.cutoff AND (e.at>=b.start OR e.action='ready')
+    -- Assign the entire run to admission, even if it finishes after midnight.
+    LEFT JOIN (
+      SELECT query_start, query_ms AS ms, action AS outcome FROM public.pga_events
+      WHERE organization_id=$1 AND query_start IS NOT NULL
+    ) q ON e.action='query-started' AND q.query_start=e.event_id
     GROUP BY b.ended,b.cutoff,b.start
   `,
     [organization, month + "-01"],
   );
   if (!summary) throw Error("No ledger evidence");
+  // Preserve existing signed-off baselines for periods without server SQL.
+  if (summary.sql_runs === "0") {
+    for (const field of [
+      "sql_runs",
+      "unmeasured_sql_runs",
+      "failed_sql_runs",
+      "measured_sql_ms",
+      "failed_sql_ms",
+    ])
+      delete summary[field];
+  }
   return { organization, month, unit: "UTC", billable: false, ...summary };
 }
 

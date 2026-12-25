@@ -145,7 +145,10 @@ export async function serverSql(
   )
     return missing();
   // Hold a database connection only during admission and final authorization.
-  async function authorize(action: string | null) {
+  async function authorize(
+    action: string | null,
+    timing?: { start: string; ms: number },
+  ) {
     const db = await pool.connect();
     let committed = false;
     try {
@@ -189,13 +192,18 @@ export async function serverSql(
       if (!source.rowCount) return missing();
       if (action === null)
         return Response.json(await budget(db, team), { headers });
-      await db.query(
-        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,$4)",
-        [team, id, actor.userId, action],
+      const event = await db.query(
+        "INSERT INTO pga_events(team,project,actor,action,query_start,query_ms) VALUES($1,$2,$3,$4,$5,$6) RETURNING event_id",
+        [team, id, actor.userId, action, timing?.start, timing?.ms],
       );
       await db.query("COMMIT");
       committed = true;
-      return starting ? (source.rows[0].image as Buffer) : null;
+      return starting
+        ? {
+            image: source.rows[0].image as Buffer,
+            start: event.rows[0].event_id as string,
+          }
+        : null;
     } finally {
       try {
         if (!committed) await db.query("ROLLBACK");
@@ -231,8 +239,9 @@ export async function serverSql(
   if (!sql.toString().trim() || sql.includes(0))
     return reply(400, "Enter SQL.");
   const source = await authorize("query-started");
-  if (!Buffer.isBuffer(source)) return source ?? missing();
-  const response = await execute(socket, source, sql).catch(() =>
+  if (!source || source instanceof Response) return source ?? missing();
+  const began = performance.now();
+  const response = await execute(socket, source.image, sql).catch(() =>
     reply(
       503,
       "Run stopped. Check the runner or reduce query time and output.",
@@ -240,6 +249,7 @@ export async function serverSql(
   );
   const denied = await authorize(
     response.ok ? "query-finished" : "query-failed",
+    { start: source.start, ms: Math.ceil(performance.now() - began) },
   );
   return denied instanceof Response ? denied : response;
 }

@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { checkOpen, checkShadow } from "./shadow-check.mjs";
+import { shadow } from "./shadow.mjs";
 import { ledger } from "./ledger.mjs";
 import { tasks } from "../worker/provision.mjs";
 
@@ -55,7 +56,7 @@ export async function checkLedger(pool, organization, urls, id) {
 
   const pass = crypto.randomUUID();
   await pool.query(`CREATE ROLE pga_reader LOGIN PASSWORD '${pass}';
-    GRANT SELECT (organization_id,at,action,reconstructed,payload_bytes,ready_ms,attempt_ms)
+    GRANT SELECT (organization_id,at,action,reconstructed,payload_bytes,ready_ms,attempt_ms,event_id,query_ms,query_start)
     ON public.pga_events TO pga_reader`);
   const url = new URL(urls.pgarbor_web);
   url.username = "pga_reader";
@@ -107,11 +108,70 @@ export async function checkLedger(pool, organization, urls, id) {
       report.prepared_bytes,
     );
     await checkShadow(db, evidence, historical);
+    await checkSqlRuns(db, organization, id, evidence);
   } finally {
     await db.query("ROLLBACK");
     db.release();
   }
   console.log(
     "Organization ledger, deduplicated retries, reader grants, historical migration and UTC cutoff passed",
+  );
+}
+
+async function checkSqlRuns(db, organization, id, evidence) {
+  const month = "2021-01";
+  const report = () => ledger(db, organization, month);
+  const { rows: starts } = await db.query(
+    `INSERT INTO pga_events(team,project,actor,action,at)
+     SELECT team,id,'operator','query-started','2021-01-31 23:59:59+00'
+     FROM pga_projects CROSS JOIN generate_series(1,2) WHERE id=$1 RETURNING event_id`,
+    [id],
+  );
+  const finish = (start, action, ms, actor = "operator") =>
+    db.query(
+      `INSERT INTO pga_events(team,project,actor,action,at,query_start,query_ms)
+     SELECT team,id,$2,$3,'2021-02-01 00:00:01+00',$4,$5 FROM pga_projects WHERE id=$1`,
+      [id, actor, action, start, ms],
+    );
+  const first = starts[0].event_id;
+  async function reject(run, code) {
+    await db.query("SAVEPOINT invalid");
+    await assert.rejects(run, { code });
+    await db.query("ROLLBACK TO invalid");
+  }
+  await reject(() => finish(first, "query-finished", 1, "other"), "P0001");
+  await reject(() => finish(first, "query-finished", null), "P0001");
+  await reject(() => finish(first, "query-finished", -1), "23514");
+  await reject(() => finish(first, "query-started", 5), "P0001");
+  await finish(starts[1].event_id, "query-failed", 17);
+  await reject(() => finish(starts[1].event_id, "query-finished", 1), "23505");
+  const input = {
+    ...evidence,
+    month,
+    explanations: {},
+    observed: {
+      measured_attempt_ms: "0",
+      byte_seconds: "0",
+      prepared_bytes: "0",
+      measured_sql_ms: "17",
+    },
+  };
+  const pending = await report();
+  assert.equal(pending.sql_runs, "2");
+  assert.equal(pending.unmeasured_sql_runs, "1");
+  assert.deepEqual(shadow(pending, input).blockers, ["unmeasured_sql_runs"]);
+  await finish(first, "query-finished", 53);
+  const complete = await report();
+  assert.equal(complete.failed_sql_runs, "1");
+  assert.equal(complete.failed_sql_ms, "17");
+  assert.equal(complete.measured_sql_ms, "70");
+  assert.deepEqual(shadow(complete, input).blockers, [
+    "unexplained_measured_sql_ms",
+  ]);
+  input.observed.measured_sql_ms = "70";
+  assert.deepEqual(shadow(complete, input).blockers, []);
+  assert.equal((await ledger(db, organization, "2021-02")).sql_runs, undefined);
+  console.log(
+    "SQL timing, missing outcomes, duplicate protection and admission-month reconciliation passed",
   );
 }

@@ -120,7 +120,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [012](migrations/012-organization-access.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [013](migrations/013-query-ledger.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -280,10 +280,13 @@ The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.m
 
 Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
 
+Apply [013](migrations/013-query-ledger.sql) before rolling out the SQL meter and refresh the reporting grants below. An old web process can still finish requests, but its admissions lack paired timing and will block reconciliation. Drain requests before upgrading.
+
 An operator can reconcile usage across all teams without changing memberships or granting owners access to another team's data. Use a dedicated, trusted reporting login on the control database. This role can read measurements across organizations. Keep it outside both runtime services. Grant database connection, schema usage and only the following columns to the reporting login.
 
 ```sql
-GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms)
+GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms,
+              event_id, query_start, query_ms)
 ON public.pga_events TO pga_reader;
 ```
 
@@ -300,6 +303,8 @@ The command returns a single JSON report. No supporting events means the command
 | `retained_bytes`, `byte_seconds` | Verified file payloads through the cutoff, including earlier publications. Assumes immutable retained files. No deletion path exists yet. |
 | `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
 | `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
+| `sql_runs`, `failed_sql_runs`, `unmeasured_sql_runs` | Count admitted requests in their UTC start month. A missing outcome, including a crash or revoked access before completion, blocks closing. Do not infer timing from neighboring events. |
+| `measured_sql_ms` | Elapsed web-to-runner time including transfer and response processing, rounded up per request. Includes `failed_sql_ms` for errors, timeouts and busy responses. This measures elapsed time, separate from provider CPU usage. |
 | `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
 | `failed_projects` | Failed builds in the month. A project that fails again after a manual retry contributes another failure. Later success preserves the failure history. |
 | `reviews_created` | New review links during the period. Concurrency is a separate capacity measurement. |
@@ -333,6 +338,8 @@ Use the same read-only ledger login. Prepare an independent evidence file for **
   "explanations": {}
 }
 ```
+
+If the month includes SQL admissions, also supply `observed.measured_sql_ms` as a decimal string from independent runner records. Assign the whole duration to the admission month even when the response arrives in the next month. Explain differences in timing boundaries. Include the cost in `cost_cents.compute` once alongside builds. Without admissions the ledger omits all five SQL fields and the evidence format above stays unchanged. Earlier baselines that include unpaired SQL admissions must be kept for review and cannot be verified as complete.
 
 Use `builder` or `team` with `month` or `year`. Supply unsigned whole numbers as decimal strings. Use a short internal allocation reference with letters, digits, dots, hyphens or underscores. Keep account numbers, credentials and customer data out of these files.
 
