@@ -32,6 +32,8 @@ pub(crate) struct BuiltIndex {
     pub entries: u64,
     /// Average bytes of the key and INCLUDE columns.
     pub key_size: usize,
+    /// The pages of a btree that merges equal keys.
+    pub dedup_pages: Option<u32>,
 }
 
 /// Whether the statement created the index or gave an existing one new storage. PG leaves a rebuilt
@@ -134,7 +136,7 @@ pub(crate) fn record_builds(cx: &mut ExecContext, table: Oid, built: &[BuiltInde
         let pages = match b.method {
             IndexMethod::Brin => 0,
             _ if b.entries == 0 => 0,
-            _ => u32::try_from(index_pages(b.method, b.entries, b.key_size)).unwrap_or(0),
+            _ => b.dedup_pages.unwrap_or_else(|| u32::try_from(index_pages(b.method, b.entries, b.key_size)).unwrap_or(0)),
         };
         heap_space::index_built(cx, b.index, pages, missing)
     })
@@ -228,7 +230,7 @@ pub(crate) fn before_truncate(cx: &mut ExecContext, tables: &[Oid]) -> Result<()
         let empty: Vec<BuiltIndex> = snap
             .indexes_of(table)
             .iter()
-            .map(|i| BuiltIndex { index: i.oid, method: i.method, entries: 0, key_size: 0 })
+            .map(|i| BuiltIndex { index: i.oid, method: i.method, entries: 0, key_size: 0, dedup_pages: None })
             .collect();
         change(cx, table, |s| {
             forget_table_size(s);

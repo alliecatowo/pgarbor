@@ -818,15 +818,18 @@ fn push_into_subquery(
 ) -> Result<Option<LogicalPlan>> {
     let env = st.ctx.env;
     let barrier = st.barrier_scans.contains(&scan);
+    // PostgreSQL asks nothing of the columns: a condition without one, such as a volatile call on constants, goes
+    // down too. A volatile condition is kept above a sub-select that would call it another number of times.
     let movable = |q: &BoundExpr| {
-        q.any(&mut |e| matches!(e.kind, ExprKind::Column(_)))
+        let volatile = crate::cte::expr_volatile(q);
+        (volatile || q.any(&mut |e| matches!(e.kind, ExprKind::Column(_))))
             && (!barrier || qual_order::leakproof(env, q))
             && !q.any(&mut |e| match &e.kind {
                 ExprKind::SubLink(_) => true,
                 ExprKind::SubPlan(s) => !st.subplans.get(s.plan_id as usize).is_some_and(|p| p.is_initplan),
                 _ => false,
             })
-            && !crate::cte::expr_volatile(q)
+            && (!volatile || takes_volatile(child))
             && goes_into(st, q, scan.1, child, None)
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
@@ -910,6 +913,24 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
     }
     let sets = matches!(&below.node, LogicalNode::Aggregate(aggregate) if aggregate.grouping_sets.is_some());
     (!sets).then_some((project, keys))
+}
+
+/// Whether a volatile condition may go into the sub-select: no `DISTINCT`, window function or set-returning
+/// target in it (PG `check_output_expressions`, `unsafeVolatile`). Below a grouping it is left out too.
+fn takes_volatile(node: &LogicalPlan) -> bool {
+    match &node.node {
+        LogicalNode::Sort(sort) => takes_volatile(&sort.input),
+        LogicalNode::SetOp(s) => takes_volatile(&s.left) && takes_volatile(&s.right),
+        LogicalNode::Project(project) => {
+            let mut below = &project.input;
+            while let LogicalNode::Sort(sort) = &below.node {
+                below = &sort.input;
+            }
+            !project.has_srf
+                && !matches!(&below.node, LogicalNode::Window(_) | LogicalNode::Distinct(_) | LogicalNode::Aggregate(_))
+        }
+        _ => false,
+    }
 }
 
 /// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.

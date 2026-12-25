@@ -37,7 +37,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
+    btree_dedup_pages, btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
     PAGE_HEADER, PAGE_SIZE,
 };
 use pgarbor_types::Datum;
@@ -974,7 +974,7 @@ impl HeapSpace {
     }
 
     /// Pages of index `idx`, which has `entries` entries of `key_size` bytes for the live rows.
-    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize) -> Result<u32> {
+    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize, groups: Option<&[u64]>) -> Result<u32> {
         let space = IndexSpace::read(cx, idx.oid)?;
         // Whether a dead row was in a partial index is not recorded.
         let dead = match (&idx.predicate, idx.method) {
@@ -986,7 +986,11 @@ impl HeapSpace {
         } else {
             key_size
         };
-        let pages = index_pages(idx.method, entries.saturating_add(dead), key_size);
+        // The keys of dead rows are not known, so an index with dead entries counts them one by one.
+        let pages = match groups.filter(|_| dead == 0) {
+            Some(groups) => i32::try_from(btree_dedup_pages(groups.iter().copied(), key_size)).unwrap_or(i32::MAX),
+            None => index_pages(idx.method, entries.saturating_add(dead), key_size),
+        };
         Ok(space.pages.max(u32::try_from(pages).unwrap_or(0)))
     }
 }
