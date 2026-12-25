@@ -238,3 +238,23 @@ fn a_from_item_of_update_and_delete_cannot_read_the_target() {
         assert!(s.simple_query(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn a_sub_query_of_using_becomes_part_of_the_delete() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE p1 (a int PRIMARY KEY, b text)").unwrap();
+    s.simple_query("CREATE TABLE p2 (a int PRIMARY KEY, b int)").unwrap();
+    assert_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) DELETE FROM p2 USING (SELECT * FROM p1 WHERE a = 1) old WHERE p2.b = old.a",
+        &[
+            "Delete on p2",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using p1_pkey on p1",
+            "              Index Cond: (a = 1)",
+            "        ->  Seq Scan on p2",
+            "              Filter: (b = 1)",
+        ],
+    );
+}
