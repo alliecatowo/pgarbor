@@ -374,6 +374,14 @@ fn note_unshown(st: &mut PlannerState<'_>, node: &PlanNode) -> Result<()> {
     Ok(())
 }
 
+/// Whether a node of the plan counts into PG `ExplainPreScanNode`'s `rels_used`: a scan or a `ModifyTable`.
+fn reads_a_relation(node: &PlanNode) -> bool {
+    let children = node.children();
+    matches!(node.kind, NodeKind::ModifyTable(_))
+        || children.is_empty() && !matches!(node.kind, NodeKind::Result(_))
+        || children.into_iter().any(reads_a_relation)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Rendering of expressions for properties
 // ---------------------------------------------------------------------------------------------
@@ -1182,6 +1190,10 @@ struct HiddenScan {
 /// node references. Each sub-plan is annotated once, with the parameter values of its first reference.
 fn annotate_all(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<()> {
     note_unshown(st, root)?;
+    // PG `set_rtable_names` takes an empty `rels_used` for no restriction: a plan that reads nothing names all.
+    if !reads_a_relation(root) && !st.subplans.iter().any(|s| reads_a_relation(&s.plan)) {
+        st.unshown.clear();
+    }
     if matches!(&root.kind, NodeKind::ModifyTable(m) if m.op == ModifyOp::Insert && matches!(m.input.kind, NodeKind::ValuesScan(_))) {
         st.scratch.insert(INSERTS_ROWS, 1);
     }
