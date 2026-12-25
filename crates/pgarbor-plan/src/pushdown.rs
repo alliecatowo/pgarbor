@@ -545,7 +545,22 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
             }
             for q in own {
                 match pushable_ids(&q) {
-                    Some(ids) if subset(&ids, &rrels) => to_right.push(q),
+                    Some(ids) if subset(&ids, &rrels) => {
+                        // Do not prematurely push an outer LEFT JOIN's ON qual referencing only the
+                        // left side of a nested LEFT JOIN (`t1 LJ (t2 LJ t3 ON P23) ON P12`,
+                        // `join:2561`) so `optimizer/initsplan.rs` can still apply outer-join
+                        // identity 3 when `P23` is strict on `t2`.
+                        let delay_for_oj3 = join_type == JoinType::Left
+                            && matches!(&right.node, LogicalNode::Join(rj)
+                                if rj.join_type == JoinType::Left
+                                    && subset(&ids, &rj.left.rels)
+                                    && rj.quals.iter().any(|rq| not_true(rq, &rj.left.rels)));
+                        if delay_for_oj3 {
+                            keep.push(q);
+                        } else {
+                            to_right.push(q);
+                        }
+                    }
                     _ => keep.push(q),
                 }
             }
@@ -1164,6 +1179,23 @@ mod tests {
         let j = join_of(&out);
         assert!(scan_quals(&j.right).is_empty());
         assert!(j.quals.contains(&join_eq));
+        Ok(())
+    }
+
+    #[test]
+    fn left_join_on_qual_over_nested_left_join_delays_for_oj_identity_3() -> Result<()> {
+        // t1 LJ (t2 LJ t3 ON t2.f1 > 0) ON t2.f1 > 1: keep t2.f1 > 1 on the outer LEFT JOIN so
+        // `optimizer/initsplan.rs` can commute via outer-join identity 3 (`join:2561`).
+        let p23 = bin(">", col(2, 1), int(0));
+        let p12 = bin(">", col(2, 1), int(1));
+        let inner = join(JoinType::Left, scan(2), scan(3), vec![p23.clone()]);
+        let outer = join(JoinType::Left, scan(1), inner, vec![p12.clone()]);
+        let out = run_push(outer, Vec::new())?;
+        let j = join_of(&out);
+        assert_eq!(j.join_type, JoinType::Left);
+        assert!(j.quals.contains(&p12), "expected outer ON qual kept for OJ identity 3: {:?}", j.quals);
+        let inner_j = join_of(&j.right);
+        assert!(scan_quals(&inner_j.left).is_empty(), "t2 must not receive t2.f1 > 1 prematurely");
         Ok(())
     }
 }

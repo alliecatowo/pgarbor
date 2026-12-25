@@ -473,6 +473,44 @@ impl Cutter<'_, '_> {
                 for child in node.children_mut() {
                     self.root(child)?;
                 }
+                if let NodeKind::ModifyTable(m) = &mut node.kind
+                    && m.op == crate::plan::ModifyOp::Update
+                    && let Some(upd) = &m.update
+                    && m.returning.is_empty()
+                    && m.input.width() > 0
+                {
+                    // Unwrap hidden `Project` nodes placed above a dummy `Result` (`inherit:698`).
+                    let mut is_dummy = false;
+                    {
+                        let mut cur = &m.input;
+                        while let NodeKind::Project(p) = &cur.kind && p.shown.is_none() {
+                            cur = &p.input;
+                        }
+                        if let NodeKind::Result(r) = &cur.kind
+                            && r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const)
+                        {
+                            is_dummy = true;
+                        }
+                    }
+                    if is_dummy {
+                        // PG computes a dummy UPDATE input's width from its assigned expressions
+                        // plus ctid (`inherit:698`: `Output: 2, ctid` => width 10).
+                        let assign_width: f64 = upd
+                            .assignments
+                            .iter()
+                            .map(|(_, value)| self.typical(value.ty))
+                            .sum();
+                        let width = whole(assign_width + ROW_IDENTITY_WIDTH);
+                        let mut cur = &mut m.input;
+                        loop {
+                            cur.est.width = width;
+                            match &mut cur.kind {
+                                NodeKind::Project(p) if p.shown.is_none() => cur = &mut p.input,
+                                _ => break,
+                            }
+                        }
+                    }
+                }
                 (self.keep(node), mode)
             }
         };
@@ -966,6 +1004,88 @@ mod tests {
             assert_eq!(top.input.out.len(), 2);
             assert_eq!(g.input.out.len(), 2);
             assert_eq!(ps.input.out.len(), 2, "Gather Merge should keep resjunk tenthous");
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn dummy_update_result_width_uses_assignments_plus_ctid() -> Result<()> {
+        use crate::plan::{ModifyOp, ModifyTableNode, ModifyTarget, ResultNode, UpdateSpec};
+        use pgarbor_catalog::model::RelKind;
+        use std::sync::Arc;
+
+        with_state(|st| {
+            let dummy = PlanNode::new(
+                NodeKind::Result(ResultNode {
+                    exprs: vec![
+                        BoundExpr::null(TypeId::INT4),
+                        BoundExpr::null(TypeId::BPCHAR),
+                        BoundExpr::null(TypeId::TID),
+                    ],
+                    one_time_filter: Some(BoundExpr::bool_const(false)),
+                    unscanned: Vec::new(),
+                }),
+                vec![
+                    OutCol { name: "a".into(), ty: TypeId::INT4 },
+                    OutCol { name: "b".into(), ty: TypeId::BPCHAR },
+                    OutCol { name: "ctid".into(), ty: TypeId::TID },
+                ],
+            );
+            let meta = pgarbor_sql::ir::TargetTable {
+                oid: 500,
+                namespace: 2200,
+                schema: "public".into(),
+                name: "parted_tab".into(),
+                kind: RelKind::PartitionedTable,
+                columns: Vec::new(),
+                checks: Vec::new(),
+                wco: Vec::new(),
+                check_as: None,
+                requires: Vec::new(),
+            };
+            let mut root = PlanNode::new(
+                NodeKind::ModifyTable(Box::new(ModifyTableNode {
+                    op: ModifyOp::Update,
+                    target: ModifyTarget {
+                        table: TableRef {
+                            oid: 500,
+                            schema: "public".into(),
+                            name: "parted_tab".into(),
+                            alias: "parted_tab".into(),
+                            ncols: 2,
+                            col_types: vec![TypeId::INT4, TypeId::BPCHAR],
+                            select_cols: Vec::new(),
+                            select_acl: None,
+                            check_as: None,
+                        },
+                        rt: 1,
+                        members: Vec::new(),
+                        meta,
+                        checks: Vec::new(),
+                        wco: Vec::new(),
+                    },
+                    input: dummy,
+                    rowid_slot: Some(2),
+                    insert: None,
+                    update: Some(UpdateSpec {
+                        assignments: vec![(1, BoundExpr::constant(Datum::Int4(2), TypeId::INT4))],
+                        generated: Vec::new(),
+                        carried: Vec::new(),
+                    }),
+                    returning: Vec::new(),
+                    returning_extra_from: None,
+                    target_system: Vec::new(),
+                    returning_system: Vec::new(),
+                    returning_versions: false,
+                    returning_routed_system: false,
+                    returning_routed_old_system: false,
+                    merge: None,
+                })),
+                Vec::new(),
+            );
+            cut_plan(st, &mut root)?;
+            let NodeKind::ModifyTable(mt) = &root.kind else { return Err(PgError::internal("expected ModifyTable")) };
+            assert_eq!(mt.input.est.width, 10, "dummy UPDATE Result width should be 4 (int4) + 6 (ctid) = 10");
             Ok(())
         })
     }
