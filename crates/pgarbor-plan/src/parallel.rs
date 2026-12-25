@@ -421,6 +421,37 @@ fn clear_dangling_parallel_hash(node: &mut PlanNode, under_gather: bool) {
     }
 }
 
+/// Ensure native `Gather` nodes emitted before `explain::annotate_plan` (which replaces
+/// `node.props`) carry `"Workers Planned"` / `"Single Copy"`, and finalize-over-gather `Group Key`
+/// entries wrap expressions in parentheses matching PG EXPLAIN.
+fn ensure_gather_props(node: &mut PlanNode) {
+    match &mut node.kind {
+        NodeKind::Gather(g) => {
+            if !node.props.iter().any(|p| p.key == "Workers Planned") {
+                node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(g.workers)) });
+            }
+            if g.single_copy && !node.props.iter().any(|p| p.key == "Single Copy") {
+                node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
+            }
+        }
+        NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(a.input.kind, NodeKind::Gather(_)) => {
+            for prop in &mut node.props {
+                if prop.key == "Group Key" {
+                    if let PropValue::List(items) = &mut prop.value {
+                        for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
+                            *item = format!("({item})");
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    for child in node.children_mut() {
+        ensure_gather_props(child);
+    }
+}
+
 /// Add the `Gather` nodes to a finished plan.
 pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> {
     let options = &st.ctx.options;
@@ -448,19 +479,26 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
             strip_markers(&mut def.plan, true);
             if !contains_gather(&def.plan) {
                 gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
+            } else {
+                clear_dangling_parallel_hash(&mut def.plan, false);
+                ensure_gather_props(&mut def.plan);
+                gathered = true;
             }
             continue;
         }
         let (mat, handled) = materialize_deferred(cx, &mut def.plan, None);
-        if mat || handled {
+        let has_native = contains_gather(&def.plan);
+        if mat || handled || has_native {
             clear_dangling_parallel_hash(&mut def.plan, false);
-            gathered |= mat;
-        } else if !contains_gather(&def.plan) {
+            ensure_gather_props(&mut def.plan);
+            gathered |= mat || has_native;
+        } else {
             gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
         }
     }
     for def in plan.subplans.iter_mut().filter(|def| !(def.is_initplan && def.n_params == 0)) {
         strip_markers(&mut def.plan, true);
+        ensure_gather_props(&mut def.plan);
     }
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
@@ -469,19 +507,26 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         strip_markers(&mut plan.root, true);
         if !contains_gather(&plan.root) {
             gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+        } else {
+            clear_dangling_parallel_hash(&mut plan.root, false);
+            ensure_gather_props(&mut plan.root);
+            gathered = true;
         }
     } else {
         let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
-        if mat || handled {
+        let has_native = contains_gather(&plan.root);
+        if mat || handled || has_native {
             clear_dangling_parallel_hash(&mut plan.root, false);
-            gathered |= mat;
-        } else if !contains_gather(&plan.root) {
+            ensure_gather_props(&mut plan.root);
+            gathered |= mat || has_native;
+        } else {
             // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
             // (including legacy `join.rs` fallbacks and unhandled upper shapes).
             gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
         }
     }
     mark_serial(cx, &mut plan.root);
+    ensure_gather_props(&mut plan.root);
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {
         let hidden = p.debug == DebugParallel::Regress;
         let child = take(&mut plan.root);

@@ -53,7 +53,7 @@ use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
 use crate::join_size;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
-use crate::plan::{AggCall, AggStrategy, AggregateNode, Estimate, NodeKind, OutCol, PlanNode, Rollup, SortKeySpec};
+use crate::plan::{AggCall, AggSplit, AggStrategy, AggregateNode, Estimate, GatherNode, NodeKind, OutCol, PlanNode, Prop, PropValue, Rollup, SortKeySpec};
 use crate::pushdown;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
@@ -606,7 +606,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             groups,
             width,
             work,
-            |below, cost, rows, disabled, order, spec| {
+            |below, cost, rows, disabled, order, plan| {
                 let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
                 let sequence = if order.is_empty() { &keys } else { &order };
                 for key in sequence {
@@ -621,9 +621,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                 let parts = Rc::new(Parts { key_order, ..(*parts).clone() });
                 let child = below.clone();
                 let path = Path::new(st, cost, rows, width, move |st| {
-                    let mut node = parts.node_plain(st, AggStrategy::Hashed, |st| child.build(st))?;
-                    crate::parallel::attach_deferred_gather(&mut node, &spec);
-                    Ok(node)
+                    parts.node_partial(st, &plan, |st| child.build(st))
                 });
                 Path { order, disabled, safe: false, workers: 0, ..path }
             },
@@ -730,6 +728,64 @@ impl Parts {
         self.over(st, strategy, child, having)
     }
 
+    fn node_partial(
+        &self,
+        st: &mut PlannerState,
+        plan: &crate::optimizer::planner::PartialAggPlan,
+        input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>,
+    ) -> Result<PlanNode> {
+        let having = self.having(st)?;
+        let child = input(st)?;
+        let below_info = std::mem::take(&mut st.below);
+        let mut partial = self.over(st, plan.partial_strategy, child, None)?;
+        let (group_keys, aggs) = match &mut partial.kind {
+            NodeKind::Aggregate(a) => {
+                a.split = AggSplit::Partial;
+                (a.group_keys.clone(), a.aggs.clone())
+            }
+            _ => return Err(PgError::internal("partial aggregation node is not an aggregate")),
+        };
+        partial.est = plan.partial_est;
+        let (out, vars, level) = (partial.out.clone(), partial.vars.clone(), partial.level);
+        let ordering = plan.merge_order.clone();
+        let mut gathered = st.new_node(
+            NodeKind::Gather(Box::new(GatherNode {
+                input: partial,
+                workers: plan.workers,
+                single_copy: false,
+                merge: plan.merge_order.clone(),
+                hidden: false,
+                serial: below_info.serial,
+                append_aware: below_info.append_aware,
+            })),
+            out.clone(),
+        );
+        gathered.vars = vars.clone();
+        gathered.est = plan.gather_est;
+        gathered.ordering = ordering.clone();
+        gathered.level = level;
+        gathered.props = vec![Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(plan.workers)) }];
+        let final_kind = NodeKind::Aggregate(Box::new(AggregateNode {
+            split: AggSplit::Final,
+            strategy: plan.final_strategy,
+            input: gathered,
+            group_keys,
+            aggs,
+            grouping_sets: None,
+            expected_groups: self.expected_groups.clone(),
+            rollups: Vec::new(),
+            dependent: self.dependent.clone(),
+            key_order: self.key_order.clone(),
+            having,
+        }));
+        let mut final_node = st.new_node(final_kind, out);
+        final_node.vars = vars;
+        final_node.est = plan.final_est;
+        final_node.level = level;
+        final_node.ordering = if matches!(plan.final_strategy, AggStrategy::Sorted) { ordering } else { Vec::new() };
+        Ok(final_node)
+    }
+
     fn over(&self, st: &mut PlannerState, strategy: AggStrategy, child: PlanNode, having: Option<BoundExpr>) -> Result<PlanNode> {
         let input = subplan::compute_keys(st, child, self.group_exprs.iter())?;
         let mut aggs: Vec<AggCall> = Vec::with_capacity(self.aggrefs.len());
@@ -823,13 +879,11 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
                 1.0,
                 f64::from(width),
                 work,
-                |below, cost, rows, disabled, order, spec| {
+                |below, cost, rows, disabled, order, plan| {
                     let parts = Rc::new(parts.clone());
                     let child = below.clone();
                     let path = Path::new(st, cost, rows, f64::from(width), move |st| {
-                        let mut node = parts.node_plain(st, AggStrategy::Plain, |st| child.build(st))?;
-                        crate::parallel::attach_deferred_gather(&mut node, &spec);
-                        Ok(node)
+                        parts.node_partial(st, &plan, |st| child.build(st))
                     });
                     Path { order, disabled, safe: false, workers: 0, ..path }
                 },

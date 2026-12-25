@@ -239,34 +239,35 @@ impl PlannerInfo {
 
     /// PG `create_gather_plan`, `create_gather_merge_plan`.
     ///
-    /// `narrow.rs` rejects `NodeKind::Gather` before `parallel::parallelize`, and `setrefs.rs`
-    /// does not rewrite `GatherNode::merge`. Emit a deferred gather marker prop that
-    /// `parallel::parallelize` unconditionally strips and materializes after `setrefs::finalize`.
-    /// For `Gather Merge` (`!merge.is_empty()`), only emit the marker when finalized `Sort` keys
-    /// are directly available on `input` (or beneath a partial `Aggregate`).
-    fn gather(&mut self, st: &mut PlannerState, mut input: PlanNode, best_path: &Path, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>) -> PlanNode {
+    /// Emits a native `NodeKind::Gather` / `Gather Merge` node directly; `narrow.rs` and
+    /// `setrefs.rs` preserve and rewrite `GatherNode::merge`, and `parallel::parallelize`
+    /// ensures `Workers Planned` / `Single Copy` props remain after `explain::annotate_plan`.
+    fn gather(&mut self, st: &mut PlannerState, input: PlanNode, best_path: &Path, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>) -> PlanNode {
         let below = std::mem::take(&mut st.below);
+        let (out, vars, level) = (input.out.clone(), input.vars.clone(), input.level);
         let ordering = merge.clone();
-        let is_merge = !merge.is_empty();
-        if is_merge && !has_finalizable_merge_keys(&input) {
-            // Bare sorted IndexScan/MergeJoin/MergeAppend without a Sort node cannot pass
-            // finalized merge keys past setrefs::finalize; keep the serial plan node safe.
-            crate::parallel::mark_planner_handled(&mut input);
-            return input;
+        let mut props = vec![Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) }];
+        if single_copy {
+            props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
         }
-        let spec = crate::parallel::DeferredGatherSpec {
-            workers,
-            single_copy,
-            is_merge,
-            hidden: false,
-            serial: below.serial,
-            append_aware: below.append_aware,
-            est: estimate(best_path),
-            split_agg: None,
-        };
-        crate::parallel::attach_deferred_gather(&mut input, &spec);
-        input.ordering = ordering;
-        input
+        let mut node = st.new_node(
+            NodeKind::Gather(Box::new(GatherNode {
+                input,
+                workers,
+                single_copy,
+                merge,
+                hidden: false,
+                serial: below.serial,
+                append_aware: below.append_aware,
+            })),
+            out,
+        );
+        node.vars = vars;
+        node.est = estimate(best_path);
+        node.ordering = ordering;
+        node.level = level;
+        node.props = props;
+        node
     }
 
     /// The child plan of an `Append` or `Merge Append` at `parent`, sorted by its merge keys if needed and converted to
@@ -761,19 +762,6 @@ fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
 fn name_of(input: &PlanNode, e: &BoundExpr) -> OutCol {
     let known = input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i));
     known.cloned().unwrap_or_else(|| OutCol { name: "?column?".to_string(), ty: e.ty })
-}
-
-/// Whether `parallel::parallelize` can recover finalized `Gather Merge` keys from `input` after
-/// `narrow.rs` and `setrefs.rs` run (directly from `Sort::keys`, or beneath a partial `Aggregate`).
-pub(crate) fn has_finalizable_merge_keys(node: &PlanNode) -> bool {
-    match &node.kind {
-        NodeKind::Sort(_) => true,
-        NodeKind::Aggregate(a) if a.split == AggSplit::Partial => matches!(a.input.kind, NodeKind::Sort(_)),
-        NodeKind::Project(p) if p.shown.is_none() && p.exprs.len() == p.input.vars.len() && p.exprs.iter().zip(&p.input.vars).all(|(a, b)| a == b) => {
-            has_finalizable_merge_keys(&p.input)
-        }
-        _ => false,
-    }
 }
 
 /// PG `create_group_plan` (src/backend/optimizer/plan/createplan.c).

@@ -103,14 +103,27 @@ fn root_key(st: &mut PlannerState, rt: u32, root: Oid, table: Oid) -> Result<Opt
 /// Whether the grouping keys include the key of `node`, under collations that call the same values equal (PG
 /// `group_by_has_partkey`).
 fn covers(st: &PlannerState, keys: &[BoundExpr], node: &PartNode) -> bool {
-    fn bare(e: &BoundExpr) -> &BoundExpr {
+    fn bare(mut e: &BoundExpr) -> &BoundExpr {
+        loop {
+            e = match &e.kind {
+                ExprKind::Cast(cast) if cast.plan.is_noop() => &cast.arg,
+                ExprKind::Collate(c) => &c.arg,
+                _ => return e,
+            };
+        }
+    }
+    fn collation_of(e: &BoundExpr) -> Oid {
         match &e.kind {
-            ExprKind::Collate(c) => bare(&c.arg),
-            _ => e,
+            ExprKind::Collate(c) if c.collation != 0 => c.collation,
+            ExprKind::Cast(cast) if cast.plan.is_noop() => {
+                if e.collation != 0 { e.collation } else { collation_of(&cast.arg) }
+            }
+            _ => e.collation,
         }
     }
     let matches = |g: &BoundExpr, k: &BoundExpr| {
-        crate::partitionwise::same(bare(g), bare(k)) && crate::join::collations_agree(st, k.collation, g.collation)
+        crate::partitionwise::same(bare(g), bare(k))
+            && crate::join::collations_agree(st, collation_of(k), collation_of(g))
     };
     node.key.as_ref().is_some_and(|key| key.iter().all(|k| keys.iter().any(|g| matches(g, k))))
 }
@@ -166,7 +179,7 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
     let NodeKind::Aggregate(a) = &mut node.kind else { return Ok(node) };
     let sorted = matches!(a.strategy, AggStrategy::Sorted);
     let mut aggregate = a.clone();
-    let (mut append, sort) = take_append(a)?;
+    let (mut append, sort, project) = take_append(a)?;
     // The groups of different partitions are apart: in order only where the children are merged.
     let merge = match &sort {
         _ if !sorted => Vec::new(),
@@ -184,7 +197,7 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
     aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
     let mut children = std::mem::take(&mut append.children);
     let mut ests = Vec::with_capacity(children.len());
-    let shell = Template { aggregate, sort, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge };
+    let shell = Template { aggregate, sort, project, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge };
     if tree.parts.iter().any(|p| !p.parts.is_empty() && !p.all_covered(st, &shell.aggregate.group_keys)) {
         for part in &tree.parts {
             shell.part(st, part, &mut children, &mut append.children, &mut ests)?;
@@ -206,13 +219,25 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode) -> Result<Pl
 struct Template {
     aggregate: Box<AggregateNode>,
     sort: Option<PlanNode>,
+    project: Option<PlanNode>,
     node: PlanNode,
     share: f64,
     merge: Vec<SortKeySpec>,
 }
 
 impl Template {
+    fn projected(&self, child: PlanNode) -> PlanNode {
+        let Some(shell) = &self.project else { return child };
+        let mut proj = shell.clone();
+        proj.est = Estimate { rows: child.est.rows, startup_cost: child.est.startup_cost, total_cost: child.est.total_cost, width: proj.est.width };
+        if let NodeKind::Project(p) = &mut proj.kind {
+            p.input = child;
+        }
+        proj
+    }
+
     fn sorted(&self, child: PlanNode) -> PlanNode {
+        let child = self.projected(child);
         let Some(shell) = &self.sort else { return child };
         let mut sorted = shell.clone();
         sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
@@ -300,11 +325,21 @@ impl Template {
     }
 }
 
-/// Take the Append and the sort over it, if any, from below `a`.
-fn take_append(a: &mut AggregateNode) -> Result<(AppendNode, Option<PlanNode>)> {
+/// Whether a hidden `Project` between an aggregate/sort and an `Append` can be pushed down to each partition.
+fn pushable_project(node: &PlanNode) -> bool {
+    let NodeKind::Project(p) = &node.kind else { return false };
+    p.shown.is_none()
+        && p.scan.is_none()
+        && !p.exprs.iter().any(|e| {
+            e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_))) || crate::pushdown::is_volatile(e)
+        })
+}
+
+/// Take the Append, and the sort and hidden projection over it if any, from below `a`.
+fn take_append(a: &mut AggregateNode) -> Result<(AppendNode, Option<PlanNode>, Option<PlanNode>)> {
     let mut input = std::mem::replace(&mut a.input, empty());
     // A sort below the aggregate is done for each partition.
-    let shell = match input.kind {
+    let sort_shell = match input.kind {
         NodeKind::Sort(mut s) => {
             let below = std::mem::replace(&mut s.input, empty());
             let shell = PlanNode { kind: NodeKind::Sort(s), ..input };
@@ -316,15 +351,36 @@ fn take_append(a: &mut AggregateNode) -> Result<(AppendNode, Option<PlanNode>)> 
             None
         }
     };
+    let proj_shell = if pushable_project(&input) {
+        match input.kind {
+            NodeKind::Project(mut p) => {
+                let below = std::mem::replace(&mut p.input, empty());
+                let shell = PlanNode { kind: NodeKind::Project(p), ..input };
+                input = below;
+                Some(shell)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
     let NodeKind::Append(append) = input.kind else { return Err(PgError::internal("a partitioned scan is not an Append")) };
-    Ok((append, shell))
+    Ok((append, sort_shell, proj_shell))
 }
 
-/// The Append of partitions below an aggregate, with or without a sort over it.
+/// The Append of partitions below an aggregate, with or without a sort and/or hidden projection over it.
 fn partitions(a: &AggregateNode) -> Option<(&AppendNode, Option<&Vec<SortKeySpec>>)> {
     let (input, sort) = match &a.input.kind {
         NodeKind::Sort(s) if s.limit.is_none() => (&s.input, Some(&s.keys)),
         _ => (&a.input, None),
+    };
+    let input = if pushable_project(input) {
+        match &input.kind {
+            NodeKind::Project(p) => &p.input,
+            _ => input,
+        }
+    } else {
+        input
     };
     match &input.kind {
         NodeKind::Append(append) => Some((append, sort)),
@@ -390,12 +446,16 @@ fn split(st: &mut PlannerState, mut node: PlanNode) -> Result<PlanNode> {
     let input_rows = a.input.est.rows.max(1.0);
     let whole = step(&a.input.est, a.strategy, input_rows, groups, keys, work);
     let mut parts = Vec::with_capacity(append.children.len());
+    let mut sort_ests = Vec::with_capacity(append.children.len());
     for child in &append.children {
         let rows = child.est.rows.max(1.0);
         let mut input = child.est;
         if sort.is_some() {
-            input.total_cost += 2.0 * cost::CPU_OPERATOR_COST * rows * rows.max(2.0).log2();
+            let sort_cost = 2.0 * cost::CPU_OPERATOR_COST * rows * rows.max(2.0).log2();
+            input.total_cost += sort_cost;
             input.startup_cost = input.total_cost;
+            input.total_cost += cost::CPU_OPERATOR_COST * rows;
+            sort_ests.push(input);
         }
         let part_groups = if keys == 0 { 1.0 } else { groups.min(rows) };
         let cost = step(&input, a.strategy, rows, part_groups, keys, work);
@@ -419,18 +479,36 @@ fn split(st: &mut PlannerState, mut node: PlanNode) -> Result<PlanNode> {
     }
 
     let NodeKind::Aggregate(a) = &mut node.kind else { return Ok(node) };
-    let (mut append, shell) = take_append(a)?;
+    let (mut append, shell, proj_shell) = take_append(a)?;
+    let (part_split, final_split) = if a.aggs.is_empty() {
+        (AggSplit::Simple, AggSplit::Simple)
+    } else {
+        (AggSplit::Partial, AggSplit::Final)
+    };
     let mut combine = a.clone();
     let mut one = a.clone();
-    one.split = AggSplit::Partial;
+    one.split = part_split;
     one.having = None;
+    let mut sort_est_iter = sort_ests.into_iter();
     for (child, est) in std::mem::take(&mut append.children).into_iter().zip(&parts) {
         let mut one = one.clone();
         one.expected_groups = vec![est.rows];
+        let child = match &proj_shell {
+            Some(proj) => {
+                let mut projected = proj.clone();
+                projected.est = Estimate { rows: child.est.rows, startup_cost: child.est.startup_cost, total_cost: child.est.total_cost, width: projected.est.width };
+                if let NodeKind::Project(p) = &mut projected.kind {
+                    p.input = child;
+                }
+                projected
+            }
+            None => child,
+        };
         one.input = match &shell {
             Some(shell) => {
                 let mut sorted = shell.clone();
-                sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
+                let sort_est = sort_est_iter.next().unwrap_or(child.est);
+                sorted.est = Estimate { rows: child.est.rows, startup_cost: sort_est.startup_cost, total_cost: sort_est.total_cost, width: sorted.est.width };
                 if let NodeKind::Sort(s) = &mut sorted.kind {
                     s.input = child;
                 }
@@ -452,7 +530,7 @@ fn split(st: &mut PlannerState, mut node: PlanNode) -> Result<PlanNode> {
     joined.vars = node.vars.clone();
     joined.ordering = node.ordering.clone();
     joined.est = together;
-    combine.split = AggSplit::Final;
+    combine.split = final_split;
     combine.input = joined;
     node.kind = NodeKind::Aggregate(combine);
     node.est = Estimate { startup_cost: finish.startup, total_cost: finish.total, ..node.est };

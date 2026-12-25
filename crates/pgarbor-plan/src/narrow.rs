@@ -250,7 +250,14 @@ impl Cutter<'_, '_> {
         }
         let marks = read_slots(node)?;
         let (cut, mode) = match &mut node.kind {
-            NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
+            NodeKind::Gather(n) => {
+                let mut read = Slots::of(need);
+                read.add_all(marks.own.0);
+                read.add_all(marks.input.0);
+                let cut = self.cut(&mut n.input, &read.0, Mode::Small)?;
+                renumber(&mut node.kind, &cut)?;
+                (pass(node, cut), if mode == Mode::Exact { mode } else { Mode::Projects })
+            }
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
                 let table = match &node.kind {
                     NodeKind::SeqScan(n) => &n.table,
@@ -535,7 +542,15 @@ impl Cutter<'_, '_> {
         let slots = need.iter().map(|&s| cut.slot(s)).collect::<Result<Vec<usize>>>()?;
         let bytes = |slots: &mut dyn Iterator<Item = f64>| whole(slots.sum());
         // A sort and its like return all they read.
-        let passes = matches!(node.kind, NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_));
+        let passes = matches!(
+            node.kind,
+            NodeKind::Sort(_)
+                | NodeKind::Materialize(_)
+                | NodeKind::Memoize(_)
+                | NodeKind::Limit(_)
+                | NodeKind::Distinct(_)
+                | NodeKind::Gather(_)
+        );
         node.est.width = if passes { bytes(&mut cut.widths.iter().copied()) } else { bytes(&mut slots.iter().map(|&s| cut.widths[s])) };
         let project = match mode {
             Mode::Projects | Mode::Loose => false,
