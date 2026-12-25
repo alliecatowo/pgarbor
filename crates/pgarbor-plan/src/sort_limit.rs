@@ -72,10 +72,11 @@ struct Postponed {
     has_srf: bool,
 }
 
-/// PG `make_sort_input_target`: with ORDER BY, the output columns that are no sort key and no grouping key are
-/// computed after the sort, and so after DISTINCT ON has picked its rows, when they expand sets (and no key
-/// does), when they are volatile, or when they are dear and only a part of the rows is read. The projection
-/// below then holds the input columns, the keys and the other columns.
+/// PG `make_sort_input_target`: delegates target selection and ordering to
+/// [`crate::optimizer::planner::make_sort_input_target`]. With ORDER BY, output columns that are
+/// neither sort keys nor grouping keys are computed after the sort (and after DISTINCT ON has
+/// picked its rows) when they expand sets (and no key does), are volatile, or are expensive and
+/// only a part of the rows is read.
 fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect, q: &BoundQuery) -> (LogicalPlan, Option<Postponed>) {
     // `DISTINCT` reads every column first.
     let on: &[usize] = match &sel.distinct {
@@ -98,49 +99,87 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
     let computed = |i: usize, e: &BoundExpr| !is_key(i) && !e.contains_srf() && !p.input.vars.contains(e) && !e.contains_sublink();
     let volatile = |i: usize, e: &BoundExpr| computed(i, e) && crate::cte::calls_volatile(e);
     let dear = |i: usize, e: &BoundExpr| computed(i, e) && crate::qual_order::per_row(st.ctx.env, &st.subplans, e) > 10.0;
-    let some = |f: &dyn Fn(usize, &BoundExpr) -> bool| p.exprs.iter().enumerate().any(|(i, e)| f(i, e));
-    let part_read = q.limit.is_some();
-    if !(sets || some(&volatile) || (part_read && some(&dear))) {
+    let later = |i: usize| p.exprs.get(i).is_some_and(|e| volatile(i, e) || dear(i, e) || (sets && makes_set(e) && !is_key(i)));
+    // Mark sortgroupref positions: keys, grouping expressions, and columns kept below (sublinks or
+    // already-materialized input vars) stay in the sort input target.
+    let sortgrouprefs: Vec<bool> = p
+        .exprs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| is_key(i) || p.input.vars.contains(e) || e.contains_sublink())
+        .collect();
+    let target = crate::optimizer::planner::make_sort_input_target(
+        st,
+        &p.exprs,
+        &sortgrouprefs,
+        sets,
+        q.limit.is_some(),
+        0.0,
+    );
+    if !target.needs_post_sort_projection {
         return (projected, None);
     }
-    let later = |i: usize| p.exprs.get(i).is_some_and(|e| volatile(i, e) || dear(i, e) || (sets && makes_set(e) && !is_key(i)));
     // The projection above takes what the one below has computed by its expression, so a volatile call that
     // is written twice would be computed once.
     let shared = |e: &BoundExpr| crate::cte::calls_volatile(e) && p.exprs.iter().enumerate().any(|(i, other)| !later(i) && other == e);
     if p.exprs.iter().enumerate().any(|(i, e)| later(i) && shared(e)) {
         return (projected, None);
     }
-    let mut lower = p.input.vars.clone();
-    let mut lower_out = vec![None; lower.len()];
-    // One lower slot per target: ORDER BY and DISTINCT ON naming the same target share its value, so a
-    // volatile key is computed once per row (PG `make_sort_input_target` keys on the sort group).
+    let mut lower: Vec<BoundExpr> = Vec::with_capacity(p.exprs.len().max(target.exprs.len()));
+    let mut lower_out: Vec<Option<crate::plan::OutCol>> = Vec::with_capacity(p.exprs.len().max(target.exprs.len()));
     let mut slot_for: HashMap<usize, usize> = HashMap::new();
-    let mut slot_of = |i: usize| {
+    let slot_of = |i: usize,
+                   lower: &mut Vec<BoundExpr>,
+                   lower_out: &mut Vec<Option<crate::plan::OutCol>>,
+                   slot_for: &mut HashMap<usize, usize>| {
         if let Some(&slot) = slot_for.get(&i) {
             return slot;
         }
-        lower.push(p.exprs[i].clone());
+        let expr = &p.exprs[i];
+        let dup_volatile = is_volatile(expr) && p.exprs.iter().filter(|other| *other == expr).count() > 1;
+        if !dup_volatile {
+            if let Some(existing) = lower.iter().position(|x| x == expr) {
+                slot_for.insert(i, existing);
+                return existing;
+            }
+        }
+        lower.push(expr.clone());
         lower_out.push(projected.out.get(i).cloned());
         let slot = lower.len() - 1;
         slot_for.insert(i, slot);
         slot
     };
-    // Volatile targets that are written alike each have their own value. The projection above tells them apart by
-    // their order, so they take their slots in the order of the targets.
-    for (i, e) in p.exprs.iter().enumerate() {
-        if !later(i) && is_volatile(e) && p.exprs.iter().filter(|other| *other == e).count() > 1 {
-            slot_of(i);
+    // Emit non-postponed expressions in PG `make_sort_input_target` order (target-list order,
+    // followed by Vars/Aggrefs/WindowFuncs pulled from postponed targets).
+    for expr in &target.exprs {
+        if let Some((i, _)) = p.exprs.iter().enumerate().find(|(i, e)| !later(*i) && *e == expr && !slot_for.contains_key(i)) {
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        } else if !lower.contains(expr) {
+            let out_col = p.input.vars.iter().position(|v| v == expr).and_then(|k| p.input.out.get(k).cloned());
+            lower.push(expr.clone());
+            lower_out.push(out_col);
         }
     }
-    let order_by: Vec<SortKey> = q.order_by.iter().map(|k| SortKey { target_idx: slot_of(k.target_idx), ..k.clone() }).collect();
+    // Volatile targets that are written alike each have their own value; preserve any duplicates.
+    for (i, e) in p.exprs.iter().enumerate() {
+        if !later(i) && is_volatile(e) && !slot_for.contains_key(&i) {
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
+        }
+    }
+    let order_by: Vec<SortKey> = q
+        .order_by
+        .iter()
+        .map(|k| SortKey { target_idx: slot_of(k.target_idx, &mut lower, &mut lower_out, &mut slot_for), ..k.clone() })
+        .collect();
     let distinct = match &sel.distinct {
-        DistinctSpec::On(_) => DistinctSpec::On(on.iter().map(|&i| slot_of(i)).collect()),
+        DistinctSpec::On(_) => {
+            DistinctSpec::On(on.iter().map(|&i| slot_of(i, &mut lower, &mut lower_out, &mut slot_for)).collect())
+        }
         other => other.clone(),
     };
     for (i, e) in p.exprs.iter().enumerate() {
-        // A set that is not left for later is expanded below, in step with those of the keys.
         if !later(i) && !p.input.vars.contains(e) && !e.contains_sublink() {
-            slot_of(i);
+            slot_of(i, &mut lower, &mut lower_out, &mut slot_for);
         }
     }
     let out: Vec<_> = lower
@@ -149,7 +188,7 @@ fn postpone_targets(st: &PlannerState, projected: LogicalPlan, sel: &BoundSelect
         .map(|(e, o)| o.unwrap_or_else(|| crate::plan::OutCol { name: "?column?".into(), ty: e.type_id() }))
         .collect();
     let below_has_srf = lower.iter().skip(p.input.vars.len()).any(makes_set);
-    let has_srf = p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
+    let has_srf = target.have_postponed_srfs || p.exprs.iter().enumerate().any(|(i, e)| later(i) && makes_set(e));
     let kept = Postponed { exprs: p.exprs.clone(), out: projected.out.clone(), order_by, distinct, has_srf };
     let below = LogicalProject { input: p.input.clone(), n_visible: lower.len(), exprs: lower.clone(), has_srf: below_has_srf };
     let plan = LogicalPlan {
