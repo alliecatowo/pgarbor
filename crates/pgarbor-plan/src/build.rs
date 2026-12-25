@@ -107,13 +107,23 @@ pub fn build_query(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan>
     let q = match &q.body {
         // Row locks and row identities go by the entries of the range table as they were written,
         // except table-less subqueries (PG pulls them up and evaluates their outputs as constants).
-        QueryBody::Select(sel) if q.locking.is_empty() => match pull_up::pull_up_subqueries(st, sel)? {
-            Some(sel) => {
-                pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
-                &pulled
+        QueryBody::Select(sel) if q.locking.is_empty() => {
+            let sublinked = semijoin::pull_up_subquery_sublinks(st, sel)?;
+            let sel = sublinked.as_ref().unwrap_or(sel);
+            match pull_up::pull_up_subqueries(st, sel)? {
+                Some(sel) => {
+                    pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                    &pulled
+                }
+                None => match sublinked {
+                    Some(sel) => {
+                        pulled = BoundQuery { body: QueryBody::Select(Box::new(sel)), ..q.clone() };
+                        &pulled
+                    }
+                    None => q,
+                },
             }
-            None => q,
-        },
+        }
         QueryBody::Select(sel) => {
             let locked_rts: Vec<u32> = q.locking.iter().flat_map(|c| c.of.iter().copied()).collect();
             match pull_up::pull_up_tableless_subqueries(st, sel, &locked_rts)? {

@@ -332,7 +332,7 @@ impl Cutter<'_, '_> {
                 (pass(node, cut), mode)
             }
             NodeKind::Project(_) | NodeKind::ProjectSet(_) => {
-                let shows_junk = drops_junk(node);
+                let shows_junk = drops_junk(node) || drops_junk_of_project_set(node);
                 let exprs = match &node.kind {
                     NodeKind::Project(n) => &n.exprs,
                     NodeKind::ProjectSet(n) => &n.exprs,
@@ -427,6 +427,9 @@ impl Cutter<'_, '_> {
                         Mode::Loose
                     }
                     NodeKind::Limit(_) if mode != Mode::Exact => mode,
+                    // A Materialize over a SubqueryScan preserves the scan's full row shape so
+                    // `trivial_subqueryscan` can still elide an unfiltered subquery boundary.
+                    NodeKind::Materialize(m) if matches!(&m.input.kind, NodeKind::Project(p) if p.scan.is_some()) => Mode::Loose,
                     _ => Mode::Small,
                 };
                 let input = match &mut node.kind {
@@ -615,6 +618,17 @@ impl Cutter<'_, '_> {
 
 fn pick<T: Clone>(all: &[T], slots: &[usize]) -> Vec<T> {
     slots.iter().filter_map(|&s| all.get(s).cloned()).collect()
+}
+
+/// Whether `node` only strips resjunk columns off a `ProjectSet` at the same query level
+/// (mirroring `explain::drops_junk` so resjunk sort keys stay in `ProjectSet` and `Gather Merge`).
+fn drops_junk_of_project_set(node: &PlanNode) -> bool {
+    let NodeKind::Project(p) = &node.kind else { return false };
+    matches!(p.input.kind, NodeKind::ProjectSet(_))
+        && p.scan.is_none()
+        && node.level == p.input.level
+        && p.exprs.len() < p.input.width()
+        && p.exprs.iter().enumerate().all(|(i, e)| matches!(&e.kind, ExprKind::InputRef(slot) if *slot as usize == i))
 }
 
 /// The targets that stay: those read, then those evaluated for their effects or for the rows they make.
@@ -900,6 +914,58 @@ mod tests {
             cte.vars = vec![col_t, col_seq];
             let (need, slots) = cutter.in_shown_order(&cte, &[0, 1], vec![0, 1]);
             assert_eq!((need, slots), (vec![1, 0], vec![1, 0]));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn project_over_project_set_preserves_resjunk_sort_column_in_gather() -> Result<()> {
+        with_state(|st| {
+            use crate::plan::GatherNode;
+            let two = BoundExpr::column(0, 1, 1, TypeId::INT4);
+            let tenthous = BoundExpr::column(0, 1, 2, TypeId::INT4);
+            let mut scan = PlanNode::new(
+                NodeKind::ValuesScan(ValuesScan::new(vec![vec![
+                    BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                    BoundExpr::constant(Datum::Int4(2), TypeId::INT4),
+                ]], None)),
+                vec![OutCol { name: "two".into(), ty: TypeId::INT4 }, OutCol { name: "tenthous".into(), ty: TypeId::INT4 }],
+            );
+            scan.vars = vec![two.clone(), tenthous.clone()];
+            let mut gather = PlanNode::new(
+                NodeKind::Gather(Box::new(GatherNode {
+                    input: scan,
+                    workers: 4,
+                    single_copy: false,
+                    merge: vec![crate::plan::SortKeySpec { expr: tenthous.clone(), descending: false, nulls_first: false, collation: 0, using_op: None }],
+                    hidden: false,
+                    serial: Vec::new(),
+                    append_aware: false,
+                })),
+                vec![OutCol { name: "two".into(), ty: TypeId::INT4 }, OutCol { name: "tenthous".into(), ty: TypeId::INT4 }],
+            );
+            gather.vars = vec![two.clone(), tenthous.clone()];
+            let mut ps = PlanNode::new(
+                NodeKind::ProjectSet(Box::new(ProjectSetNode {
+                    input: gather,
+                    exprs: vec![two.clone(), tenthous.clone()],
+                })),
+                vec![OutCol { name: "two".into(), ty: TypeId::INT4 }, OutCol { name: "tenthous".into(), ty: TypeId::INT4 }],
+            );
+            ps.vars = vec![two.clone(), tenthous.clone()];
+            let mut root = PlanNode::new(
+                NodeKind::Project(Box::new(ProjectNode::new(ps, vec![BoundExpr::input_ref(0, TypeId::INT4)]))),
+                vec![OutCol { name: "two".into(), ty: TypeId::INT4 }],
+            );
+            root.vars = vec![two];
+            cut_plan(st, &mut root)?;
+            let NodeKind::Project(top) = &root.kind else { return Err(PgError::internal("expected Project")) };
+            let NodeKind::ProjectSet(ps) = &top.input.kind else { return Err(PgError::internal("expected ProjectSet")) };
+            let NodeKind::Gather(g) = &ps.input.kind else { return Err(PgError::internal("expected Gather")) };
+            assert_eq!(ps.exprs.len(), 2, "ProjectSet should keep resjunk tenthous");
+            assert_eq!(top.input.out.len(), 2);
+            assert_eq!(g.input.out.len(), 2);
+            assert_eq!(ps.input.out.len(), 2, "Gather Merge should keep resjunk tenthous");
             Ok(())
         })
     }
