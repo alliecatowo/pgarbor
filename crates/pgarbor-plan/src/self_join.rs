@@ -9,14 +9,13 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
 use pgarbor_sql::binder::stored::bind_stored_expr;
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, CoercionForm, ExprKind, FromItem, JoinKind, LockingClause, NullTest, QueryBody, RangeEntry, RangeKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, CoercionForm, ExprKind, FromItem, JoinItem, JoinKind, LockingClause, NullTest, QueryBody, RangeEntry, RangeKind};
 use pgarbor_sql::source::SourceMap;
 use pgarbor_types::catalog_data::CastContext;
 
 use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
 use crate::optimizer::equivclass::may_test_null;
-use crate::pull_up::put;
 use crate::pushdown::{expr_relids, is_strict_for_rels, is_volatile};
 use crate::semijoin::{conjunction, ranges_of, PulledUp};
 use crate::simplify::split_conjuncts;
@@ -369,9 +368,48 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     Ok(!read)
 }
 
-/// `q`, or `x IS NOT NULL` for the `x = x` that joining a table to itself leaves. A constant goes to the right, so that
-/// a condition of both tables is seen to be one.
-fn tested(st: &PlannerState, mut q: BoundExpr) -> BoundExpr {
+/// Relations under `item` that may be null-extended by an outer join within `item`.
+fn nullable_rels(item: &FromItem, out: &mut Vec<u32>) {
+    let FromItem::Join(j) = item else { return };
+    nullable_rels(&j.left, out);
+    nullable_rels(&j.right, out);
+    match j.kind {
+        JoinKind::Left | JoinKind::Semi | JoinKind::Anti => ranges_of(&j.right, out),
+        JoinKind::Right => ranges_of(&j.left, out),
+        JoinKind::Full => {
+            ranges_of(&j.left, out);
+            ranges_of(&j.right, out);
+        }
+        JoinKind::Inner => {}
+    }
+}
+
+fn is_not_null_column(st: &PlannerState, range_table: &[RangeEntry], e: &BoundExpr, nullable: &[u32]) -> bool {
+    let ExprKind::Column(c) = &e.kind else { return false };
+    if c.levels_up != 0 || c.attnum <= 0 || nullable.contains(&c.rt_index) {
+        return false;
+    }
+    let Some(entry) = (c.rt_index as usize).checked_sub(1).and_then(|i| range_table.get(i)) else {
+        return false;
+    };
+    if entry.access.rls_wrapper {
+        return false;
+    }
+    let RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } = &entry.kind else {
+        return false;
+    };
+    let snapshot = st.ctx.env.snapshot();
+    let Some(rel) = snapshot.relation(*oid) else { return false };
+    if rel.kind != RelKind::Table || (!*only && !snapshot.inheritance_children(*oid).is_empty()) {
+        return false;
+    }
+    rel.columns.iter().any(|col| col.attnum == c.attnum && !col.dropped && col.not_null)
+}
+
+/// `q`, or `x IS NOT NULL` for the `x = x` that joining a table to itself leaves (omitted when `x`
+/// is a non-nullable `NOT NULL` column). A constant goes to the right, so that a condition of both
+/// tables is seen to be one.
+fn tested(st: &PlannerState, range_table: &[RangeEntry], mut q: BoundExpr, nullable: &[u32]) -> Option<BoundExpr> {
     if let ExprKind::Op(o) = &mut q.kind
         && o.op.name == "="
         && o.op.op < pgarbor_common::FIRST_NORMAL_OID
@@ -384,10 +422,13 @@ fn tested(st: &PlannerState, mut q: BoundExpr) -> BoundExpr {
     }
     match equality(&q) {
         Some((a, b)) if a.kind == b.kind && !expr_relids(a).is_empty() && !is_volatile(a) && matches!(&q.kind, ExprKind::Op(o) if may_test_null(st.ctx.env, o)) => {
+            if is_not_null_column(st, range_table, a, nullable) {
+                return None;
+            }
             let test = NullTest { arg: a.clone(), is_null: false, row_semantics: false };
-            BoundExpr::new(ExprKind::NullTest(Box::new(test)), q.ty)
+            Some(BoundExpr::new(ExprKind::NullTest(Box::new(test)), q.ty))
         }
-        _ => q,
+        _ => Some(q),
     }
 }
 
@@ -433,10 +474,10 @@ fn say_once(quals: Option<BoundExpr>, mut level: Vec<u32>, a: u32, b: u32, said:
 }
 
 /// Rewrite the conditions of one place: the tied columns are tested, and a condition is not said twice.
-fn tidy(st: &PlannerState, quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -> Option<BoundExpr> {
+fn tidy(st: &PlannerState, range_table: &[RangeEntry], quals: Option<BoundExpr>, nullable: &[u32], seen: &mut Vec<ExprKind>) -> Option<BoundExpr> {
     let mut out = Vec::new();
     for q in quals.map(split_conjuncts).unwrap_or_default() {
-        let q = tested(st, q);
+        let Some(q) = tested(st, range_table, q, nullable) else { continue };
         let repeats = matches!(&q.kind, ExprKind::Bool(b) if b.op == BoolOp::And);
         if repeats || is_volatile(&q) || !seen.contains(&q.kind) {
             seen.push(q.kind.clone());
@@ -446,17 +487,64 @@ fn tidy(st: &PlannerState, quals: Option<BoundExpr>, seen: &mut Vec<ExprKind>) -
     conjunction(out)
 }
 
-fn tidy_item(st: &PlannerState, item: &mut FromItem, seen: &mut Vec<ExprKind>) {
+fn tidy_item(st: &PlannerState, range_table: &[RangeEntry], item: &mut FromItem, seen: &mut Vec<ExprKind>) {
     let FromItem::Join(j) = item else { return };
+    let mut nullable = Vec::new();
+    nullable_rels(&j.left, &mut nullable);
+    nullable_rels(&j.right, &mut nullable);
     if j.kind == JoinKind::Inner {
-        tidy_item(st, &mut j.left, seen);
-        tidy_item(st, &mut j.right, seen);
-        j.quals = tidy(st, j.quals.take(), seen);
+        tidy_item(st, range_table, &mut j.left, seen);
+        tidy_item(st, range_table, &mut j.right, seen);
+        j.quals = tidy(st, range_table, j.quals.take(), &nullable, seen);
     } else {
         // What one side of an outer join says is not said for the other places.
-        tidy_item(st, &mut j.left, &mut Vec::new());
-        tidy_item(st, &mut j.right, &mut Vec::new());
-        j.quals = tidy(st, j.quals.take(), &mut Vec::new());
+        tidy_item(st, range_table, &mut j.left, &mut Vec::new());
+        tidy_item(st, range_table, &mut j.right, &mut Vec::new());
+        j.quals = tidy(st, range_table, j.quals.take(), &nullable, &mut Vec::new());
+    }
+}
+
+fn prepend(dst: &mut Vec<BoundExpr>, mut src: Vec<BoundExpr>) {
+    if !src.is_empty() {
+        src.append(dst);
+        *dst = src;
+    }
+}
+
+/// Remove range entry `rt` from `item`, placing orphaned lower quals before enclosing quals
+/// (PG `remove_rel_from_jointree` + `merge_quals` in `analyzejoins.c`).
+fn remove_rel_from_from(item: FromItem, rt: u32, above: &mut Vec<BoundExpr>) -> Option<FromItem> {
+    match item {
+        FromItem::Range(r) if r == rt => None,
+        FromItem::Range(_) => Some(item),
+        FromItem::Join(j) => {
+            let JoinItem { kind, left, right, quals, using, using_alias, alias } = *j;
+            let (mut of_left, mut of_right) = (Vec::new(), Vec::new());
+            let left = remove_rel_from_from(left, rt, &mut of_left);
+            let right = remove_rel_from_from(right, rt, &mut of_right);
+            let mut own: Vec<BoundExpr> = quals.map(split_conjuncts).unwrap_or_default();
+            // Outer and anti joins keep unmatched rows of the preserved side, so its hoisted quals go above.
+            let (hoist_above, mut sub_orphans) = if matches!(kind, JoinKind::Left | JoinKind::Anti) {
+                (of_left, of_right)
+            } else if kind == JoinKind::Right {
+                (of_right, of_left)
+            } else {
+                of_left.append(&mut of_right);
+                (Vec::new(), of_left)
+            };
+            prepend(above, hoist_above);
+            sub_orphans.append(&mut own);
+            own = sub_orphans;
+            match (left, right) {
+                (Some(left), Some(right)) => {
+                    Some(FromItem::Join(Box::new(JoinItem { kind, left, right, quals: conjunction(own), using, using_alias, alias })))
+                }
+                (left, right) => {
+                    prepend(above, own);
+                    left.or(right)
+                }
+            }
+        }
     }
 }
 
@@ -498,30 +586,42 @@ fn replace(st: &mut PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp]
         kept.access.select_cols.dedup();
     }
     merge_volatile(sel, a, b);
-    let mut new = Some((Vec::new(), Vec::new()));
     let mut above: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
-    sel.from = std::mem::take(&mut sel.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
+    let mut orphans = Vec::new();
+    sel.from = std::mem::take(&mut sel.from)
+        .into_iter()
+        .filter_map(|item| remove_rel_from_from(item, a, &mut orphans))
+        .collect();
+    prepend(&mut above, orphans);
+    let mut nullable = Vec::new();
+    sel.from.iter().for_each(|item| nullable_rels(item, &mut nullable));
     let mut seen = Vec::new();
-    sel.where_ = tidy(st, conjunction(above), &mut seen);
-    sel.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
-    leave_out(st, pulled, a);
+    sel.where_ = tidy(st, &sel.range_table, conjunction(above), &nullable, &mut seen);
+    sel.from.iter_mut().for_each(|item| tidy_item(st, &sel.range_table, item, &mut seen));
+    leave_out(st, &sel.range_table, pulled, a);
     Ok(())
 }
 
 /// Take `a` out of the sub-selects that joined it, its conditions staying with them.
-fn leave_out(st: &PlannerState, pulled: &mut [PulledUp], a: u32) {
+fn leave_out(st: &PlannerState, range_table: &[RangeEntry], pulled: &mut [PulledUp], a: u32) {
     for p in pulled {
         let mut ranges = Vec::new();
         p.from.iter().for_each(|item| ranges_of(item, &mut ranges));
         if ranges.contains(&a) {
-            let mut new = Some((Vec::new(), Vec::new()));
             let mut above = std::mem::take(&mut p.quals);
-            p.from = std::mem::take(&mut p.from).into_iter().filter_map(|item| put(item, a, &mut new, &mut above)).collect();
+            let mut orphans = Vec::new();
+            p.from = std::mem::take(&mut p.from)
+                .into_iter()
+                .filter_map(|item| remove_rel_from_from(item, a, &mut orphans))
+                .collect();
+            prepend(&mut above, orphans);
+            let mut nullable = Vec::new();
+            p.from.iter().for_each(|item| nullable_rels(item, &mut nullable));
             let mut seen = Vec::new();
-            p.quals = tidy(st, conjunction(above), &mut seen).map(split_conjuncts).unwrap_or_default();
-            p.from.iter_mut().for_each(|item| tidy_item(st, item, &mut seen));
+            p.quals = tidy(st, range_table, conjunction(above), &nullable, &mut seen).map(split_conjuncts).unwrap_or_default();
+            p.from.iter_mut().for_each(|item| tidy_item(st, range_table, item, &mut seen));
         }
-        leave_out(st, &mut p.below, a);
+        leave_out(st, range_table, &mut p.below, a);
     }
 }
 
@@ -804,6 +904,156 @@ mod tests {
             &env_without,
             "SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 2 = j1.a AND j1.c = 3 AND j2.a = 1 AND 3 = j2.c",
         )?);
+        Ok(())
+    }
+
+    #[test]
+    fn natural_self_join_preserves_lower_is_not_null_before_upper_qual() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
+        use pgarbor_catalog::model::relation::Persistence;
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::BoundStatement;
+        use pgarbor_types::{IoConfig, TypeId};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "sl".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![
+                    ColumnSpec::new("a", TypeId::INT4),
+                    ColumnSpec::new("b", TypeId::INT4),
+                    ColumnSpec::new("c", TypeId::INT4),
+                    ColumnSpec::new("bool_col", TypeId::BOOL),
+                ],
+                constraints: vec![ConstraintSpec::new(ConstraintSpecKind::Unique {
+                    columns: vec!["a".into(), "b".into()],
+                    include: Vec::new(),
+                    nulls_not_distinct: false,
+                })],
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            })?;
+            Ok(())
+        })?;
+
+        let sql = "SELECT 1 AS c1 FROM sl sl1 LEFT JOIN (sl AS sl2 NATURAL JOIN sl AS sl3) ON sl2.bool_col LEFT JOIN sl AS sl4 ON sl2.bool_col";
+        let raw = pgarbor_sql::parse_one(sql)?;
+        let bctx = BindContext {
+            env: &env,
+            session: BindSession { database: "postgres".into() },
+            io_config: IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let BoundStatement::Query(q) = pgarbor_sql::bind(&raw, &bctx)?.statement else {
+            return Err(pgarbor_common::PgError::internal("expected query"));
+        };
+        let sel = q.as_select().ok_or_else(|| pgarbor_common::PgError::internal("expected select"))?;
+        let pctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&pctx);
+        let mut pulled = Vec::new();
+        let rewritten = remove_self_joins(&mut st, sel, &mut pulled, &q.locking)?.expect("self join removed");
+        // Navigate outer LeftJoin -> inner LeftJoin (sl1 LEFT JOIN sl3).
+        let FromItem::Join(outer) = &rewritten.from[0] else { panic!("expected outer join") };
+        let FromItem::Join(inner) = &outer.left else { panic!("expected inner join") };
+        let quals = split_conjuncts(inner.quals.clone().expect("inner quals"));
+        assert_eq!(quals.len(), 5, "expected 4 IS NOT NULL tests + bool_col, got {quals:?}");
+        for (idx, expected_attnum) in [1i16, 2, 3, 4].into_iter().enumerate() {
+            let ExprKind::NullTest(nt) = &quals[idx].kind else {
+                panic!("qual {idx} should be NullTest, got {:?}", quals[idx]);
+            };
+            assert!(!nt.is_null);
+            assert!(matches!(&nt.arg.kind, ExprKind::Column(c) if c.attnum == expected_attnum));
+        }
+        assert!(matches!(&quals[4].kind, ExprKind::Column(c) if c.attnum == 4));
+        Ok(())
+    }
+
+    #[test]
+    fn self_join_omits_synthesized_is_not_null_for_not_null_column_only_when_not_nullable() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
+        use pgarbor_catalog::model::relation::Persistence;
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::BoundStatement;
+        use pgarbor_types::{IoConfig, TypeId};
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            let mut y = ColumnSpec::new("y", TypeId::INT4);
+            y.not_null = Some(None);
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "tbl_phv".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("x", TypeId::INT4), y],
+                constraints: vec![ConstraintSpec::new(ConstraintSpecKind::PrimaryKey {
+                    columns: vec!["y".into()],
+                    include: Vec::new(),
+                })],
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            })?;
+            Ok(())
+        })?;
+
+        let run = |sql: &str| -> Result<BoundSelect> {
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let bctx = BindContext {
+                env: &env,
+                session: BindSession { database: "postgres".into() },
+                io_config: IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let BoundStatement::Query(q) = pgarbor_sql::bind(&raw, &bctx)?.statement else {
+                return Err(pgarbor_common::PgError::internal("expected query"));
+            };
+            let sel = q.as_select().ok_or_else(|| pgarbor_common::PgError::internal("expected select"))?;
+            let pctx = crate::context::PlanContext {
+                env: &env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: crate::context::PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let mut st = PlannerState::new(&pctx);
+            let mut pulled = Vec::new();
+            Ok(remove_self_joins(&mut st, sel, &mut pulled, &q.locking)?.expect("self join removed"))
+        };
+
+        let rewritten = run("SELECT 1 FROM tbl_phv t1 JOIN tbl_phv tl JOIN tbl_phv tr ON tr.y = tl.y ON true WHERE tl.x = t1.x % 2")?;
+        let FromItem::Join(top) = &rewritten.from[0] else { panic!("expected join") };
+        assert!(
+            matches!(top.quals.as_ref().map(|q| &q.kind), None | Some(ExprKind::Const(pgarbor_types::Datum::Bool(true)))),
+            "expected NOT NULL column join qual to be omitted, got {:?}",
+            top.quals
+        );
+
+        // User-written `IS NOT NULL` is preserved.
+        let explicit = run("SELECT 1 FROM tbl_phv tl JOIN tbl_phv tr ON tr.y = tl.y WHERE tr.y IS NOT NULL")?;
+        assert!(explicit.where_.is_some(), "explicit IS NOT NULL must be kept");
         Ok(())
     }
 }
