@@ -459,3 +459,4 @@ mod encoding_conversions;
 mod typed_null_in_record;
 mod function_row_results;
 mod quick_regress_near;
+mod explain_returning_whole_row;
