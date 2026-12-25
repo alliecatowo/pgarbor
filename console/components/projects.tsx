@@ -40,6 +40,7 @@ export type ProjectList = {
   projects: Project[];
   manage: boolean;
   exportOnly?: boolean;
+  stackPaused?: boolean;
   serverSql?: boolean;
   coverage?: Coverage;
   activation?: { enabled: boolean; slots: number; used: number };
@@ -68,7 +69,7 @@ export default function Projects({
     },
     {
       refreshInterval: (d) =>
-        !d?.exportOnly && d?.projects.some((p) => p.status === "queued")
+        !d?.stackPaused && d?.projects.some((p) => p.status === "queued")
           ? 3000
           : 30000,
       shouldRetryOnError: false,
@@ -170,9 +171,13 @@ export default function Projects({
   if (activation && !activation.enabled) {
     if (data.exportOnly)
       return (
-        <p className="my-3 text-sm">
+        <div className="my-3 flex flex-wrap items-center gap-3 text-sm">
           Team activation is paused during export-only mode.
-        </p>
+          <Button size="sm" variant="outline" onClick={() => mutate()}>
+            <RefreshCw />
+            Refresh capacity
+          </Button>
+        </div>
       );
     const available = activation.used < activation.slots;
     return (
@@ -304,7 +309,9 @@ export default function Projects({
         >
           <strong>Export-only mode</strong>
           <p>
-            Project builds and server SQL are paused.{" "}
+            {data.stackPaused
+              ? "Project builds and server SQL are paused for this stack."
+              : "New builds and server SQL are paused for this organization. Accepted work can finish."}{" "}
             {data.manage
               ? "Download a ready snapshot or open it in your browser to keep working locally."
               : "Ask a team owner or administrator for an export."}

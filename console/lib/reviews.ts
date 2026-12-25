@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
-import { access, projectEnabled } from "./projects.ts";
+import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
 import { numeric, resolve, type Rule, type Pin } from "./review-github.ts";
 type Actor = { organizationId: string; userId: string };
@@ -74,6 +74,16 @@ export async function reviews(
     return missing();
   const rules = policy(team, actor.organizationId, settings);
   if (!rules.size || !(await permitted(pool, team, actor))) return missing();
+  // Skip remote work while paused. Check again under lock after GitHub returns.
+  if (
+    (
+      await pool.query(
+        "SELECT FROM public.pga_export_windows WHERE organization=$1",
+        [actor.organizationId],
+      )
+    ).rowCount
+  )
+    return missing();
   const select =
     "SELECT r.id,r.project,r.creator,r.pins,r.expires,p.name,octet_length(r.migration_sql) AS script_bytes FROM pga_reviews r JOIN pga_projects p ON p.team=r.team AND p.id=r.project WHERE r.team=$1 AND r.expires>clock_timestamp()";
   function allowed(pin: Pin) {
@@ -222,8 +232,9 @@ export async function reviews(
   const db = await pool.connect();
   let committed = false;
   try {
-    await db.query("BEGIN");
+    await db.query("BEGIN ISOLATION LEVEL READ COMMITTED");
     if (!(await permitted(db, team, actor, true))) return missing();
+    if (await organizationPaused(db, actor.organizationId)) return missing();
     const audit = (event: string) =>
       db.query(
         "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,$4)",

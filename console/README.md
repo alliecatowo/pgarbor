@@ -87,7 +87,7 @@ Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It sta
 One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
 
 1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
-2. For each customer, [prepare its database](#prepare-the-control-database) through migration 011. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+2. For each customer, [prepare its database](#prepare-the-control-database) through migration 012. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
 
 ```sh
 mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
@@ -120,7 +120,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [011](migrations/011-retry.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [012](migrations/012-organization-access.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -201,7 +201,7 @@ In **Teams**, find a failed project. Confirm the worker is healthy and you still
 
 Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
 
-**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 011. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 012. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
 
 ### Open a team snapshot in SQL
 
@@ -215,7 +215,7 @@ The link contains team and project IDs. Opening requires current team membership
 
 Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
 
-1. Apply through migration 011 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+1. Apply through migration 012 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
 2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
 
 ```sh
@@ -228,6 +228,12 @@ mise run platform database capacity "$ORG_ID" 2
 Owners can manage slots only on teams they belong to. Admins can manage projects after activation. Losing team membership revokes access without releasing the slot for everyone else. To reconcile changes, an operator can inspect `public.pga_capacity_events` in event ID order. It records changes to the allowance and slot assignments. It includes actor identifiers and is excluded from project recovery archives along with active grants. Revalidate access separately after recovery.
 
 The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of self-service slots. Keep fixed IDs identical on the web and worker. Use a single mechanism per team to avoid overlapping grants. Removing a fixed ID leaves a database activation intact. A grant allows owners to choose any team they join in that organization. Keep capacity at zero if only named teams are eligible.
+
+### Organization export windows
+
+Upgrade every web instance before using this control. For the private stack, follow [Pause one organization](STACK.md#pause-one-organization). For a separately managed deployment, select the correct tenant database with `PGARBOR_MIGRATION_URL` on the operator host and use `mise run platform database organization ORG_ID status`. Substitute `export-only` or `active` for `status` to make a change.
+
+Admissions take a shared lock on the organization until commit. An operator change waits up to ten seconds for the exclusive row lock. If it times out, check status before retrying. Repeating the same mode preserves the original start time. Inspect `public.pga_export_windows` for current windows and `public.pga_access_events` in ID order for changes. The actor is the database login. Keep operator attribution in your deployment logs if you share a migration login. These records are outside project archives. Reconcile them from your control database backup before reopening a recovered service.
 
 ### Set up a private worker
 

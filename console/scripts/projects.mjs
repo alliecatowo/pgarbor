@@ -217,13 +217,77 @@ try {
     ).rows.map((r) => r.action),
     ["capacity", "enabled", "released", "enabled", "released", "capacity"],
   );
+  const windowMode = (mode) =>
+    exec(
+      process.execPath,
+      ["scripts/control.mjs", "organization", organizationId, mode],
+      {
+        env: {
+          PATH: process.env.PATH,
+          PGARBOR_MIGRATION_URL: urls.pgarbor_owner,
+        },
+        encoding: "utf8",
+        stdio: "pipe",
+      },
+    );
   const item = { name: "Harvest", template: "orchard" };
   const pending = await call(item);
   assert.equal(pending.status, 202);
   const { id } = await pending.json();
   assert.equal((await call(item)).status, 409);
   assert.equal((await call(null, id)).status, 404);
+  assert.match(windowMode("export-only"), /access export-only/);
+  assert.match(windowMode("export-only"), /access export-only/);
+  assert.equal(
+    (await call({ name: "Blocked", template: "blank" }, null, other.id)).status,
+    409,
+  );
+  // Previously admitted work can finish.
   worker("once");
+  assert.equal((await list())[0].status, "ready");
+  assert.match(windowMode("active"), /access active/);
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT mode FROM pga_access_events WHERE organization=$1 ORDER BY id",
+        [organizationId],
+      )
+    ).rows.map((row) => row.mode),
+    ["export-only", "active"],
+  );
+  const operator = await pool.connect();
+  try {
+    await operator.query("BEGIN");
+    await operator.query(
+      "SELECT FROM public.organization WHERE id=$1 FOR UPDATE",
+      [organizationId],
+    );
+    await operator.query(
+      "INSERT INTO public.pga_export_windows(organization) VALUES ($1)",
+      [organizationId],
+    );
+    const waiting = call({ name: "Racing", template: "blank" });
+    let blocked = false;
+    for (let i = 0; i < 100; i++) {
+      const state = await operator.query(
+        "SELECT FROM pg_locks WHERE NOT granted AND locktype='transactionid' AND transactionid=pg_current_xact_id()::xid",
+      );
+      if (state.rowCount) {
+        blocked = true;
+        break;
+      }
+      await delay(20);
+    }
+    await operator.query("COMMIT");
+    assert.equal((await waiting).status, 409);
+    assert.ok(blocked);
+  } finally {
+    operator.release(true);
+  }
+  windowMode("active");
+  console.log(
+    "Organization access history, queued work and admission race passed",
+  );
   assert.equal((await list())[0].status, "ready");
   await tasks(pool).provision({ id }, {});
   assert.equal(
@@ -271,7 +335,9 @@ try {
   const clone = await (await call(copy)).json();
   await checkAttempts(urls.pgarbor_worker, clone.id);
   worker("once");
+  windowMode("export-only");
   const download = await call(null, clone.id);
+  windowMode("active");
   assert.equal(download.status, 200);
   const path = join(dir, "restored.pga");
   await writeFile(path, new Uint8Array(await download.arrayBuffer()));
@@ -289,6 +355,7 @@ try {
   );
   await checkUsage({ pool, actor, sam, id, clone, team, other });
   const checkRevocation = await checkFixture({
+    windowMode,
     pool: web,
     team,
     actor,
@@ -300,7 +367,7 @@ try {
   const { events } = await (await call()).json();
   assert.equal(events.filter((e) => e.github_run).length, 2);
   assert.ok(events.every((e) => !("actor" in e)));
-  await checkReviews({ web, pool, team, actor, sam, id, clone });
+  await checkReviews({ web, pool, team, actor, sam, id, clone, windowMode });
   await checkGitHubApp({ web, pool, team, other, actor, id, worker });
   const revokedActivity = await checkActivity({
     web,

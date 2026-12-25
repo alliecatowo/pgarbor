@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import type { Pool } from "pg";
-import { access, projectEnabled } from "./projects.ts";
+import { access, projectEnabled, organizationPaused } from "./projects.ts";
 
 const issuer = "https://token.actions.githubusercontent.com";
 const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
@@ -148,6 +148,7 @@ export async function fixture(
       true,
     );
     if (!grant || !["owner", "admin"].includes(grant.role)) return missing();
+    if (await organizationPaused(db, rule.organization)) return missing();
     const recorded = await db.query(
       `INSERT INTO pga_events(team,project,actor,action)
        SELECT $1,$2,$3,'export' WHERE NOT EXISTS (

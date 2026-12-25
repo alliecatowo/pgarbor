@@ -402,6 +402,58 @@ try {
     },
   });
 
+  const org = id.split(" · ")[1];
+  const change = (action) =>
+    execFileSync(process.execPath, [script, "organization", org, action], {
+      env,
+      encoding: "utf8",
+    });
+  expect(change("status")).toContain("access active");
+  expect(change("export-only")).toContain("access export-only");
+  expect(change("status")).toContain("access export-only");
+  await click("Refresh projects");
+  await expect(page.getByText(/paused for this organization/)).toBeVisible();
+  expect((await query(read)).status()).toBe(404);
+  await openSnapshot();
+  await page.getByLabel("Organization name").fill("Watershed");
+  await click("Create");
+  const currentId = page.getByText(/^Organization ID ·/);
+  await expect(currentId).not.toHaveText(id);
+  const otherOrg = (await currentId.innerText()).split(" · ")[1];
+  expect(otherOrg).not.toBe(org);
+  await expect(
+    page.getByText("Project access is off for this team.").first(),
+  ).toBeVisible();
+  execFileSync(process.execPath, [script, "capacity", otherOrg, "1"], {
+    env,
+    stdio: "inherit",
+  });
+  await click("Refresh capacity");
+  await click("Enable projects");
+  await click("New project");
+  await page.getByLabel("Project name").fill("Floodplain");
+  await click("Queue project");
+  await expect(link).toBeVisible({ timeout: 30000 });
+  expect((await context.request.get(url)).status()).toBe(404);
+  await click("Run on server");
+  await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
+  await expect(dialog.getByText("Honeycrisp", { exact: true })).toBeVisible({
+    timeout: 25000,
+  });
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await click("Fieldwork");
+  await expect(currentId).toHaveText(id);
+  await expect(page.getByText(/paused for this organization/)).toBeVisible();
+  expect((await (await context.request.get(url)).body()).equals(bytes)).toBe(
+    true,
+  );
+  expect(change("active")).toContain("access active");
+  await click("Refresh projects");
+  await expect(page.getByRole("button", { name: "New project" })).toBeVisible();
+  expect((await allowance()).status()).toBe(200);
+  console.log(
+    "Live organization pause, private export and independent provisioning and SQL passed",
+  );
   await openSnapshot();
   console.log(
     "Verified OIDC login, team capacity, worker, restart and persistent project",
