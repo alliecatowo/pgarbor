@@ -11,6 +11,7 @@ import {
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
+import { archiveStack } from "./stack-backup.mjs";
 import { Client } from "pg";
 import { directoryForHosts } from "../lib/tenants.ts";
 
@@ -92,7 +93,8 @@ async function main() {
     )
       throw Error();
   const mode = process.argv[2];
-  if (!["capacity", "start"].includes(mode)) throw Error();
+  if (!["capacity", "start", "backup", "backup-status"].includes(mode))
+    throw Error();
   privatePath(file("identity.json"));
   const {
     BETTER_AUTH_URL,
@@ -130,6 +132,29 @@ async function main() {
     },
   ]);
   directoryForHosts(tenants);
+  if (mode === "capacity" || mode === "backup") {
+    stage = "locate running stack on configured database port";
+    privatePath(data, true);
+    const pid = readFileSync(join(data, "postmaster.pid"), "utf8").split("\n");
+    if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
+    process.kill(Number(pid[0]), 0);
+  }
+  if (mode === "backup" || mode === "backup-status") {
+    stage =
+      mode === "backup"
+        ? "archive projects (check archive.json, running stack and storage access)"
+        : "verify the latest backup (check freshness, binding and remote digest)";
+    await archiveStack({
+      mode,
+      file,
+      privatePath,
+      origin: BETTER_AUTH_URL,
+      issuer: PGARBOR_OIDC_ISSUER,
+      dbPort,
+      connectionString: db("postgres"),
+    });
+    return;
+  }
   const control = (...args) =>
     execFileSync(process.execPath, ["scripts/control.mjs", ...args], {
       env: { ...base, PGARBOR_MIGRATION_URL: db("pgarbor_owner") },
@@ -138,8 +163,6 @@ async function main() {
     });
   if (mode === "capacity") {
     stage = "set capacity on running stack";
-    const pid = readFileSync(join(data, "postmaster.pid"), "utf8").split("\n");
-    if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
     control("capacity", ...process.argv.slice(3));
     return;

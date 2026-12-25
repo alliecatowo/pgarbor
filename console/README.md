@@ -364,6 +364,8 @@ The worker has no inbound port. The limits apply to the entire worker. This conf
 
 ## Recover private projects
 
+For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
+
 Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
 
 ### Take a snapshot
