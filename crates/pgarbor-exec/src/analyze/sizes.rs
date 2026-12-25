@@ -136,7 +136,12 @@ fn put_built(stats: &mut RelationStats, b: &BuiltIndex, origin: Origin) {
         (0, Origin::Rebuilt) => put_index(stats, b.index, 0, -1.0),
         // What `pg_class` shows for an index without a record.
         (0, Origin::Created) => stats.indexes.retain(|i| i.index != b.index),
-        _ => put_index(stats, b.index, index_pages(b.method, entries, b.key_size), entries as f32),
+        _ => {
+            let pages = b.dedup_pages
+                .and_then(|p| i32::try_from(p).ok())
+                .unwrap_or_else(|| index_pages(b.method, entries, b.key_size));
+            put_index(stats, b.index, pages, entries as f32);
+        }
     }
 }
 

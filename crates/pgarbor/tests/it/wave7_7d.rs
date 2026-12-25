@@ -1,10 +1,14 @@
 //! Wave 7 Lane 7d: PG 18.7 `encoding.sql` parity (`test_text_to_wchars`, `test_wchars_to_text`,
 //! raw-byte text handling for invalid UTF-8 and embedded NULs, and strict UTF-8 client validation).
+#[cfg(feature = "regress-library")]
 use crate::support::{execute, rows, seen, session};
+#[cfg(feature = "regress-library")]
 use pgarbor::Database;
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::text::encoding;
-use pgarbor_types::{io, registry, Datum, TypeId};
+#[cfg(feature = "regress-library")]
+use pgarbor_types::Datum;
+use pgarbor_types::{io, registry, TypeId};
 
 #[cfg(feature = "regress-library")]
 fn displayed_row(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {

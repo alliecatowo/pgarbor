@@ -35,6 +35,18 @@ impl std::fmt::Debug for CountingVfs {
 struct CountingFile {
     path: PathBuf,
     vfs: CountingVfs,
+    owns_lock: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for CountingFile {
+    fn drop(&mut self) {
+        if self.owns_lock.swap(false, Ordering::Relaxed) {
+            let mut files = self.vfs.files.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(f) = files.get_mut(&self.path) {
+                f.locked = false;
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for CountingFile {
@@ -104,10 +116,12 @@ impl FileIo for CountingFile {
             return Err(io::Error::new(io::ErrorKind::WouldBlock, "locked"));
         }
         f.locked = true;
+        self.owns_lock.store(true, Ordering::Relaxed);
         Ok(())
     }
 
     fn unlock(&self) -> io::Result<()> {
+        self.owns_lock.store(false, Ordering::Relaxed);
         let mut files = self.vfs.files.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(f) = files.get_mut(&self.path) {
             f.locked = false;
@@ -143,7 +157,11 @@ impl Vfs for CountingVfs {
                 }
             }
         }
-        Ok(Box::new(CountingFile { path: path.to_path_buf(), vfs: self.clone() }))
+        Ok(Box::new(CountingFile {
+            path: path.to_path_buf(),
+            vfs: self.clone(),
+            owns_lock: std::sync::atomic::AtomicBool::new(false),
+        }))
     }
 
     fn exists(&self, path: &Path) -> io::Result<bool> {
@@ -366,6 +384,7 @@ fn group_commit_coalesces_eight_sync_on_writers_and_preserves_sync_off_mixed_ran
     );
     drop(verify);
     db.close().unwrap();
+    drop(db);
 
     let reopened = Database::open(
         path,

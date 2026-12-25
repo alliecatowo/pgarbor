@@ -154,14 +154,12 @@ fn partition_join_fractional_merge_append_and_append() {
          CREATE INDEX fract_t0_pkey ON fract_t0 (id);
          CREATE INDEX fract_t1_pkey ON fract_t1 (id);
          ANALYZE fract_t;
-         CREATE TABLE pht1 (a int, b int, c int) PARTITION BY HASH (a);
+         CREATE TABLE pht1 (a int, b int, c text) PARTITION BY HASH (c);
          CREATE TABLE pht1_p1 PARTITION OF pht1 FOR VALUES WITH (MODULUS 3, REMAINDER 0);
          CREATE TABLE pht1_p2 PARTITION OF pht1 FOR VALUES WITH (MODULUS 3, REMAINDER 1);
          CREATE TABLE pht1_p3 PARTITION OF pht1 FOR VALUES WITH (MODULUS 3, REMAINDER 2);
-         INSERT INTO pht1 SELECT i, i, i % 100 FROM generate_series(1, 1000) i;
-         CREATE INDEX pht1_p1_c_idx ON pht1_p1 (c);
-         CREATE INDEX pht1_p2_c_idx ON pht1_p2 (c);
-         CREATE INDEX pht1_p3_c_idx ON pht1_p3 (c);
+         INSERT INTO pht1 SELECT i, i, to_char(i/50, 'FM0000') FROM generate_series(0, 599, 2) i;
+         CREATE INDEX pht1_c_idx ON pht1 (c);
          ANALYZE pht1;",
     );
     let fract = explain_lines(

@@ -1614,10 +1614,7 @@ pub(crate) fn candidates<'c>(
     }
     let mut indexes: Vec<&Index> = crate::system_index::indexes_of(env, table.oid);
     indexes.retain(|i| env.index_covers_snapshot(i));
-    // Prefer narrower indexes (fewer key columns) on exact cost ties, matching PG's smaller-index
-    // choice (e.g. `tenk1_hundred` over `tenk1_thous_tenthous` when build stats omit dedup pages),
-    // breaking remaining ties by descending OID as before.
-    indexes.sort_by_key(|i| (i.key_columns().len(), std::cmp::Reverse(i.oid)));
+    indexes.sort_by_key(|i| std::cmp::Reverse(i.oid));
     let mut out = Vec::new();
     for idx in indexes {
         if idx.key_columns().iter().any(|k| index_am::is_extension_btree(env, k.opclass)) {
@@ -2552,31 +2549,6 @@ mod tests {
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
         let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         assert!(matches!(node.kind, NodeKind::SeqScan(_)));
-        Ok(())
-    }
-
-    #[test]
-    fn candidate_sort_prefers_fewer_key_columns_before_higher_oid() -> Result<()> {
-        let (_kv, env, tbl) = fixture()?;
-        let options = PlanOptions { enable_seqscan: false, ..PlanOptions::default() };
-        let ctx = ctx_for(&env, options);
-        let mut st = PlannerState::new(&ctx);
-        let table = TableRef {
-            check_as: None,
-            select_cols: Vec::new(),
-            select_acl: None,
-            oid: tbl,
-            name: "t".into(),
-            schema: "public".into(),
-            alias: "t".into(),
-            ncols: 4,
-            col_types: vec![TypeId::INT4, TypeId::INT4, TypeId::INT4, TypeId::TEXT],
-        };
-        let scan = table_scan(tbl, Vec::new());
-        let cands = candidates(&mut st, &scan, &table, &Wanted { pick: Some(Pick::Seq), ..Wanted::default() })?;
-        let pos_narrow = cands.iter().position(|c| c.idx.name == "t_a").expect("t_a");
-        let pos_wide = cands.iter().position(|c| c.idx.name == "t_a_b").expect("t_a_b");
-        assert!(pos_narrow < pos_wide, "narrow index t_a must precede wider higher-OID index t_a_b");
         Ok(())
     }
 }

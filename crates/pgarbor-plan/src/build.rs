@@ -1580,7 +1580,7 @@ pub(crate) fn range_names(entries: &[RangeEntry]) -> Vec<(String, Vec<String>)> 
         .map(|e| {
             // PostgreSQL reads `(VALUES ...) v(x)` through a subquery whose own range entry is
             // `"*VALUES*"(column1, ...)`, and EXPLAIN shows the columns of that inner entry.
-            if matches!(e.kind, RangeKind::Values { .. }) {
+            if matches!(e.kind, RangeKind::Values { .. }) && e.alias != "*MERGE ACTION*" {
                 let columns: Vec<String> = (1..=e.columns.len()).map(|n| format!("column{n}")).collect();
                 return ("*VALUES*".to_string(), columns);
             }
