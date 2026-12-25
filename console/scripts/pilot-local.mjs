@@ -1,3 +1,4 @@
+import { keycloak } from "./keycloak.mjs";
 import { onboarding } from "./onboarding.mjs";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { sign } from "@octokit/webhooks-methods";
@@ -52,6 +53,7 @@ export async function check({
   const origin = "https://127.0.0.1:" + port;
   const rules = JSON.parse(config(team.id, organizationId));
   rules[0].installation_id = "51";
+  const provider = await keycloak(file, origin);
   const env = {
     PGARBOR_REVIEW_APP_ID: "87",
     PGARBOR_REVIEW_PRIVATE_KEY: generateKeyPairSync("rsa", {
@@ -61,8 +63,7 @@ export async function check({
     DATABASE_URL: connectionString + "?application_name=pgarbor-browser-check",
     BETTER_AUTH_SECRET: opts.secret,
     BETTER_AUTH_URL: origin,
-    GITHUB_CLIENT_ID: "fixture",
-    GITHUB_CLIENT_SECRET: "fixture",
+    ...provider.env,
     PGARBOR_PROJECT_TEAMS: team.id,
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
@@ -281,7 +282,20 @@ export async function check({
     );
     expect((await list.json()).reviews).toHaveLength(0);
     console.log("Next GitHub App review and signed closure passed");
-    await onboarding({ browser, page, test, origin, team, errors });
+    await onboarding({
+      browser,
+      page,
+      login: provider.login,
+      origin,
+      team,
+      errors,
+    });
+    const accounts = await admin.query(`
+      SELECT count(*) AS n,
+        bool_and("accessToken" IS NULL AND "refreshToken" IS NULL AND "idToken" IS NULL) AS discarded
+      FROM account WHERE "providerId"='workforce'`);
+    expect(accounts.rows).toEqual([{ n: "1", discarded: true }]);
+    console.log("Repeat login retained one account without provider tokens");
     await page.getByRole("button", { name: "Files" }).click();
     await page.getByLabel("Open a trusted .pga file").setInputFiles({
       name: "orchard.pga",
@@ -301,6 +315,7 @@ export async function check({
       "Real Next app, test identity, queued project and download passed",
     );
   } finally {
+    provider.stop();
     globalThis.fetch = original;
     await browser?.close();
     server.closeAllConnections();
