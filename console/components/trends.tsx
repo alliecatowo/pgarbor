@@ -4,20 +4,77 @@ import { useState } from "react";
 import useSWR from "swr";
 import { ChevronRight, RefreshCw } from "lucide-react";
 import { Button } from "./ui/button";
+import { outcomeLabels, type Outcome } from "@/lib/sql-outcomes";
 import type { Metrics, Trends } from "@/lib/trends";
 import type { Project } from "./projects";
 
 const labels = {
   builds: "Build outcomes",
   p95: "Worker p95",
+  outcomes: "SQL outcomes",
+  sqlP95: "SQL p95",
   exports: "Exports",
   reviews: "Review events",
 };
 type Metric = keyof typeof labels;
-const value = (m: Metrics, key: Metric) =>
-  key === "builds" ? m.ready + m.failed : m[key];
+function segments(
+  m: Metrics,
+  key: Metric,
+  outcome: Outcome,
+): [string, number][] {
+  const ok = "bg-emerald-600",
+    error = "bg-red-500",
+    disconnected = "bg-sky-500";
+  if (key === "builds")
+    return [
+      [ok, m.ready],
+      [error, m.failed],
+    ];
+  if (key === "outcomes") {
+    if (outcome === "outcomes")
+      return [
+        [ok, m.successes],
+        [error, m.sqlFailures],
+        [disconnected, m.disconnects],
+      ];
+    const color =
+      outcome === "successes"
+        ? ok
+        : outcome === "disconnects"
+          ? disconnected
+          : error;
+    return [[color, m[outcome]]];
+  }
+  return [[ok, Number(m[key] ?? 0)]];
+}
+
+function eventCategory(metric: Metric, outcome: Outcome) {
+  if (metric === "p95") return "builds";
+  if (metric === "sqlP95") return "timed";
+  return metric === "outcomes" ? outcome : metric;
+}
+
+function dayLabel(d: Metrics, metric: Metric, outcome: Outcome) {
+  if (metric === "builds") return d.ready + " ready, " + d.failed + " failed";
+  if (metric !== "outcomes") return labels[metric] + " " + display(d, metric);
+  if (outcome === "outcomes")
+    return (
+      d.successes +
+      " succeeded, " +
+      d.sqlFailures +
+      " failed, " +
+      d.disconnects +
+      " disconnected"
+    );
+  return outcomeLabels[outcome] + " " + d[outcome];
+}
+
 function display(m: Metrics, key: Metric) {
   if (key === "builds") return m.ready + " / " + m.failed;
+  if (key === "sqlP95")
+    return m.sqlP95 === null
+      ? "No data"
+      : BigInt(m.sqlP95).toLocaleString("en-US") + " ms";
   if (key === "p95")
     return m.p95 === null ? "No data" : m.p95.toLocaleString() + " ms";
   return m[key].toLocaleString();
@@ -35,6 +92,13 @@ function description(total: Metrics, key: Metric) {
           : " measured attempts (") +
         total.errors +
         " failed). Excludes queue time."
+      );
+    case "sqlP95":
+      return (
+        "95th percentile across " +
+        total.timed +
+        (total.timed === 1 ? " timed SQL success." : " timed SQL successes.") +
+        " Excludes failures and disconnects."
       );
     case "exports":
       return "Prepared files, including GitHub runs and review opens. Delivery is unconfirmed.";
@@ -60,6 +124,7 @@ export default function TeamTrends({
   }) => void;
 }) {
   const [period, setPeriod] = useState("7");
+  const [outcome, setOutcome] = useState<Outcome>("outcomes");
   const [project, setProject] = useState("");
   const [metric, setMetric] = useState<Metric>("builds");
   const params = new URLSearchParams({ days: period });
@@ -74,9 +139,13 @@ export default function TeamTrends({
     },
     { refreshInterval: 30000, shouldRetryOnError: false },
   );
+  const days = (data?.days ?? []).map((d) => ({
+    ...d,
+    bars: segments(d, metric, outcome),
+  }));
   const scale = Math.max(
     1,
-    ...(data?.days ?? []).map((m) => value(m, metric) ?? 0),
+    ...days.map((d) => d.bars.reduce((sum, [, n]) => sum + n, 0)),
   );
   return (
     <section aria-label="Team trends" className="min-w-0">
@@ -121,13 +190,13 @@ export default function TeamTrends({
         <p role="status">Loading trends…</p>
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {(Object.keys(labels) as Metric[]).map((key) => (
               <button
                 key={key}
                 onClick={() => setMetric(key)}
                 aria-pressed={metric === key}
-                className="border rounded-lg px-2 py-2 text-left text-xs hover:bg-muted aria-pressed:border-emerald-700 aria-pressed:bg-emerald-50 aria-pressed:text-emerald-900"
+                className="min-w-0 break-words border rounded-lg px-2 py-2 text-left text-xs hover:bg-muted aria-pressed:border-emerald-700 aria-pressed:bg-emerald-50 aria-pressed:text-emerald-900"
               >
                 {labels[key]}
                 <strong className="block mt-1 text-base tabular-nums">
@@ -136,22 +205,60 @@ export default function TeamTrends({
               </button>
             ))}
           </div>
-          <p className="my-3 text-xs text-muted-foreground" aria-live="polite">
-            {description(data.total, metric)}
-          </p>
+          {metric === "outcomes" ? (
+            <div
+              aria-live="polite"
+              className="my-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground"
+            >
+              <span>
+                <span className="inline-block size-2 rounded-full bg-emerald-600" />{" "}
+                {data.total.successes} succeeded
+              </span>
+              <span>
+                <span className="inline-block size-2 rounded-full bg-red-500" />{" "}
+                {data.total.sqlFailures} failed
+              </span>
+              <span>
+                <span className="inline-block size-2 rounded-full bg-sky-500" />{" "}
+                {data.total.disconnects} disconnected
+              </span>
+            </div>
+          ) : (
+            <p
+              className="my-3 text-xs text-muted-foreground"
+              aria-live="polite"
+            >
+              {description(data.total, metric)}
+            </p>
+          )}
+          {metric === "outcomes" && (
+            <label className="mb-3 flex flex-wrap items-center gap-2 text-xs">
+              Finished in UTC
+              <select
+                aria-label="SQL outcome"
+                value={outcome}
+                onChange={(e) => setOutcome(e.target.value as Outcome)}
+                className="min-w-0 flex-1 rounded-lg border p-1.5"
+              >
+                {Object.entries(outcomeLabels).map(([key, label]) => (
+                  <option key={key} value={key}>
+                    {label} ({data.total[key as Outcome]})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <ol
             aria-label="Daily totals"
             className="max-h-[40dvh] overflow-y-auto"
-            key={url + metric}
+            key={url + metric + outcome}
           >
-            {data.days.map((d, i) => {
-              const n = value(d, metric);
-              const title =
-                d.day +
-                " · " +
-                (metric === "builds"
-                  ? d.ready + " ready, " + d.failed + " failed"
-                  : labels[metric] + " " + display(d, metric));
+            {days.map((d, i) => {
+              const reading =
+                metric === "outcomes"
+                  ? d[outcome].toLocaleString()
+                  : display(d, metric);
+              const title = d.day + " · " + dayLabel(d, metric, outcome);
               return (
                 <li key={d.day}>
                   <button
@@ -161,7 +268,7 @@ export default function TeamTrends({
                       inspect({
                         project,
                         day: d.day,
-                        category: metric === "p95" ? "builds" : metric,
+                        category: eventCategory(metric, outcome),
                       })
                     }
                   >
@@ -169,27 +276,15 @@ export default function TeamTrends({
                       {i === 0 ? "Today" : d.day.slice(5)}
                     </time>
                     <span className="relative flex h-3 flex-1 overflow-hidden rounded bg-muted group-hover:bg-background">
-                      {metric === "builds" ? (
-                        <>
-                          <span
-                            className="bg-emerald-600"
-                            style={{ width: (100 * d.ready) / scale + "%" }}
-                          />
-                          <span
-                            className="bg-red-500"
-                            style={{ width: (100 * d.failed) / scale + "%" }}
-                          />
-                        </>
-                      ) : (
+                      {d.bars.map(([color, n]) => (
                         <span
-                          className="bg-emerald-600"
-                          style={{ width: (100 * (n ?? 0)) / scale + "%" }}
+                          key={color}
+                          className={color}
+                          style={{ width: (100 * n) / scale + "%" }}
                         />
-                      )}
+                      ))}
                     </span>
-                    <span className="min-w-14 text-right">
-                      {display(d, metric)}
-                    </span>
+                    <span className="min-w-14 text-right">{reading}</span>
                     <ChevronRight size={13} />
                   </button>
                 </li>

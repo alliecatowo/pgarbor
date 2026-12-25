@@ -42,6 +42,8 @@ export async function checkActivity({
     "before=abc",
     "project=1",
     "category=toString",
+    "category=busy&category=unknown",
+    "category=otherFailure",
     "day=2026-02-29",
     "run=-1",
     "day=2024-03-32",
@@ -111,6 +113,8 @@ export async function checkActivity({
     quiet.days.every((d) => d.p95 === null && d.ready === 0 && d.exports === 0),
   );
   assert.equal(quiet.total.p95, null);
+  assert.equal(quiet.total.sqlP95, null);
+  assert.equal(quiet.total.outcomes, 0);
   assert.equal(
     (await read("days=7", team.id, { ...actor, organizationId: "other" }))
       .status,
@@ -136,12 +140,58 @@ export async function checkActivity({
       FROM generate_series(1,22) i`,
       [team.id, fixture.id],
     );
+    // Mix a slow outlier, failures, a disconnect and a legacy untimed outcome.
+    // Only timed successes enter the pooled SQL percentile.
+    const starts = await db.query(
+      `INSERT INTO pga_events(team,project,actor,action,at)
+       SELECT $1,$2,'runner','query-started',date_trunc('day', now(),'UTC')-interval '145 hours'
+       FROM generate_series(1,27) RETURNING event_id`,
+      [team.id, fixture.id],
+    );
+    await db.query(
+      `INSERT INTO pga_events(team,project,actor,action,query_start,query_ms,query_failure,at)
+       SELECT $1,$2,'runner',
+         CASE WHEN i<=21 THEN 'query-finished' WHEN i=27 THEN 'query-disconnected' ELSE 'query-failed' END,
+         event_id,CASE WHEN i<=20 THEN i ELSE 900 END,
+         CASE i WHEN 22 THEN 'statement' WHEN 23 THEN 'busy' WHEN 24 THEN 'stopped' WHEN 25 THEN 'unavailable' END,
+         date_trunc('day',now(),'UTC')-CASE WHEN i=21 THEN interval '144 hours' ELSE interval '1 hour' END
+       FROM unnest($3::uuid[]) WITH ORDINALITY AS starts(event_id,i)`,
+      [team.id, fixture.id, starts.rows.map((r) => r.event_id)],
+    );
+    await db.query(
+      `INSERT INTO pga_events(team,project,actor,action,at)
+       VALUES ($1,$2,'legacy','query-finished',date_trunc('day',now(),'UTC'))`,
+      [team.id, fixture.id],
+    );
     const result = await aggregate(
       db,
       team.id,
       actor.organizationId,
       fixture.id,
       7,
+    );
+    assert.equal(result.total.outcomes, 28);
+    assert.equal(result.total.successes, 22);
+    assert.equal(result.total.timed, 21);
+    assert.equal(result.total.sqlFailures, 5);
+    assert.equal(result.total.disconnects, 1);
+    for (const key of [
+      "statement",
+      "busy",
+      "stopped",
+      "unavailable",
+      "unknown",
+    ])
+      assert.equal(result.total[key], 1);
+    assert.equal(result.total.sqlP95, "20");
+    assert.equal(result.days[1].sqlP95, "19");
+    assert.equal(result.days[6].sqlP95, "900");
+    assert.equal(result.days[0].sqlP95, null);
+    assert.equal(result.days[0].successes, 1);
+    assert.equal(
+      (await aggregate(db, team.id, actor.organizationId, clone.id, 7)).total
+        .outcomes,
+      0,
     );
     assert.equal(result.total.attempts, 21);
     assert.equal(result.total.p95, 20);

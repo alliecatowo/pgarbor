@@ -548,6 +548,51 @@ try {
     expect(
       await sqlUsage.evaluate((el) => el.scrollWidth <= el.clientWidth),
     ).toBe(true);
+    await click("Trends");
+    await dialog.getByLabel("Trend project").selectOption(project);
+    await dialog.getByRole("button", { name: /^SQL outcomes/ }).click();
+    await expect(
+      dialog.getByText("6 succeeded", { exact: true }),
+    ).toBeVisible();
+    await expect(dialog.getByText("2 failed", { exact: true })).toBeVisible();
+    await expect(
+      dialog.getByText("1 disconnected", { exact: true }),
+    ).toBeVisible();
+    const outcome = dialog.getByLabel("SQL outcome", { exact: true });
+    await outcome.selectOption("busy");
+    expect(
+      await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    const point = dialog.getByRole("button", { name: /Runner busy 1$/ });
+    const day = (await point.getAttribute("aria-label")).slice(0, 10);
+    await point.click();
+    await expect(dialog.getByLabel("Event type")).toHaveValue("busy");
+    await expect(dialog.getByLabel("UTC date")).toHaveValue(day);
+    await expect(
+      dialog.getByRole("combobox", { name: "Project", exact: true }),
+    ).toHaveValue(project);
+    await expect(dialog.getByText(/Runner busy ·/)).toBeVisible();
+    await expect(dialog.getByText(/Statement error ·/)).toHaveCount(0);
+    await click("Back to trends");
+    await expect(outcome).toHaveValue("busy");
+    await dialog.getByRole("button", { name: /^SQL p95/ }).click();
+    await expect(dialog.getByText(/6 timed SQL successes/)).toBeVisible();
+    await dialog
+      .getByRole("listitem")
+      .getByRole("button", { name: /SQL p95 .* ms$/ })
+      .first()
+      .click();
+    await expect(dialog.getByLabel("Event type")).toHaveValue("timed");
+    await expect(
+      dialog.getByText("Server SQL finished", { exact: true }).first(),
+    ).toBeVisible();
+    await expect(
+      dialog.getByText("Server SQL failed", { exact: true }),
+    ).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    console.log(
+      "SQL outcome, failure reason and timed success trends drill passed",
+    );
     await click("Activity log");
     await dialog.getByLabel("Event type").selectOption("failures");
     await expect(dialog.getByText(/Runner busy ·/)).toBeVisible();

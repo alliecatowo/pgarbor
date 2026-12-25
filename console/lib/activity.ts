@@ -19,6 +19,15 @@ const categories = {
     "query-failed",
     "query-disconnected",
   ],
+  outcomes: ["query-finished", "query-failed", "query-disconnected"],
+  successes: ["query-finished"],
+  timed: ["query-finished"],
+  sqlFailures: ["query-failed"],
+  statement: ["query-failed"],
+  busy: ["query-failed"],
+  stopped: ["query-failed"],
+  unavailable: ["query-failed"],
+  unknown: ["query-failed"],
   disconnects: ["query-disconnected"],
   failures: ["attempt-error", "failed", "query-failed"],
   exports: ["export"],
@@ -108,6 +117,10 @@ export async function activity(
       WHERE e.team=$1 AND e.organization_id=$2
         AND ($3::uuid IS NULL OR e.project=$3)
         AND ($4::text[] IS NULL OR e.action=ANY($4))
+        AND CASE WHEN $8::text='timed' THEN e.query_ms IS NOT NULL
+                 WHEN $8='unknown' THEN e.query_failure IS NULL
+                 WHEN $8 IN ('statement','busy','stopped','unavailable') THEN e.query_failure=$8
+                 ELSE true END
         AND ($5::date IS NULL OR (e.at >= ($5::date::timestamp AT TIME ZONE 'UTC')
           AND e.at < (($5::date+1)::timestamp AT TIME ZONE 'UTC')))
         AND ($6::text IS NULL OR (e.actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' AND split_part(e.actor,':',3)=$6))
@@ -123,6 +136,7 @@ export async function activity(
         day,
         run,
         before,
+        category,
       ],
     );
     const result: HistoryPage = {

@@ -40,6 +40,16 @@ SELECT sum(stock) AS total FROM varieties;
 
 The last statement returns **0**. Highlight just the SELECT and press Cmd/Ctrl+Enter. The next run returns **269** from the original snapshot. Each request has an eight-second engine limit. The console shows up to 100 rows of the final result.
 
+## Investigate SQL trends
+
+Open **Teams → Trends** and choose a project and a 7, 14 or 30 day window. Today includes only events recorded so far.
+
+1. Choose **SQL outcomes**. Green shows successes, red shows failures and blue shows client disconnects. Choose **Runner busy** in the outcome menu to isolate requests that reached a busy runner. A cap rejection never starts a run and adds no outcome.
+2. Select a day to open its matching events. Check the project and timestamps. Use **Back to trends** to keep your filters. If you see many **Statement error** events instead, check the SQL before adding runner capacity.
+3. Choose **SQL p95** to see how long successful server requests took. If the chart shows 840 ms, at least 95% of timed successes took 840 ms or less. Select a day to inspect the successful requests behind its value. Failures and disconnects have separate outcomes. **No data** means there were no timed successes.
+
+Trends use the UTC finish date. A request that starts just before midnight and finishes just after counts toward the earlier day's allowance and the later day's chart. Runs without an outcome stay out of the chart. Owners can check **Monthly usage** for unmeasured runs.
+
 ## Diagnose a failed server run
 
 Open **Activity log → Event type → Failures**. Match the project and UTC time to your request. For recent failures the event includes a reason.
