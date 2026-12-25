@@ -3,9 +3,16 @@ import { Reviews } from "./reviews";
 import useSWR, { useSWRConfig } from "swr";
 import { usageKey } from "./usage";
 import { useState } from "react";
-import { Database, Download, Plus, Copy, RefreshCw } from "lucide-react";
+import {
+  ArrowUpRight,
+  Database,
+  Download,
+  Plus,
+  Copy,
+  RefreshCw,
+} from "lucide-react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -16,7 +23,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
-type Project = {
+export type Project = {
   id: string;
   name: string;
   status: "queued" | "ready" | "failed";
@@ -24,7 +31,7 @@ type Project = {
   bytes: number | null;
   seconds: number;
 };
-type Data = {
+export type ProjectList = {
   projects: Project[];
   manage: boolean;
   activation?: { enabled: boolean; slots: number; used: number };
@@ -48,7 +55,7 @@ export default function Projects({
   const url = "/api/teams/" + encodeURIComponent(team) + "/projects";
   const [create, setCreate] = useState<Project | "new" | null>(null);
   const [saving, setSaving] = useState(false);
-  const { data, error, mutate, isValidating } = useSWR<Data | null>(
+  const { data, error, mutate, isValidating } = useSWR<ProjectList | null>(
     [url, org, user],
     async () => {
       const response = await fetch(url, { cache: "no-store" });
@@ -295,6 +302,14 @@ export default function Projects({
           {p.status === "ready" && data.manage && (
             <>
               <div className="grow" />
+              <a
+                className={buttonVariants()}
+                href={`/#snapshot=${encodeURIComponent(team)}/${p.id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open in SQL <ArrowUpRight />
+              </a>
               <Button
                 variant="outline"
                 disabled={full}

@@ -221,6 +221,86 @@ export async function check({
     expect(report.lines[0].exportBytes).toBe(
       String((await readFile(path)).length),
     );
+    const open = page.getByRole("link", { name: "Open in SQL" });
+    const snapshotPath = await open.getAttribute("href");
+    const projectId = snapshotPath.split("/").pop();
+    const work = "work-" + projectId.slice(0, 8);
+    const tab = context.waitForEvent("page");
+    await open.click();
+    const snapshot = await tab;
+    snapshot.on("pageerror", (e) => errors.push(e.message));
+    await snapshot.setViewportSize({ width: 390, height: 900 });
+    const launch = snapshot.getByRole("button", {
+      name: "Open private branch",
+    });
+    await expect(
+      snapshot.getByText(/Opening counts as one export/),
+    ).toBeVisible();
+    await snapshot.route(
+      "**/projects?download=*",
+      (route) => route.fulfill({ body: "truncated" }),
+      { times: 1 },
+    );
+    await launch.click();
+    await expect(
+      snapshot.getByRole("alert").filter({ hasText: /Snapshot size changed/ }),
+    ).toBeVisible();
+    await launch.click();
+    await expect(
+      snapshot.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible({ timeout: 20000 });
+    await expect(
+      snapshot.getByText(work, { exact: true }).first(),
+    ).toBeVisible();
+    expect(new URL(snapshot.url()).hash).toBe("");
+    await expect(open).toBeVisible();
+    const editor = snapshot.locator(".cm-content");
+    await editor.click();
+    await snapshot.keyboard.press("ControlOrMeta+a");
+    await snapshot.keyboard.insertText(
+      "CREATE TABLE local_changes (id int); INSERT INTO local_changes VALUES (42); SELECT id FROM local_changes;",
+    );
+    await snapshot.getByRole("button", { name: "Run SQL" }).click();
+    await expect(snapshot.locator(".results td").first()).toHaveText("42");
+    await snapshot.getByRole("button", { name: "Files" }).click();
+    const copy = snapshot.waitForEvent("download");
+    await snapshot.getByRole("button", { name: "Save .pga copy" }).click();
+    const saved = await (await copy).path();
+    const count = (branch) =>
+      JSON.parse(
+        execFileSync(
+          process.env.PGARBOR_BIN,
+          [
+            "--json",
+            "exec",
+            saved,
+            "-b",
+            branch,
+            "-c",
+            "SELECT count(*) FROM information_schema.tables WHERE table_name='local_changes'",
+          ],
+          { encoding: "utf8" },
+        ),
+      ).statements[0].rows;
+    expect(count(work)).toEqual([[1]]);
+    expect(count("main")).toEqual([[0]]);
+    await snapshot.goto(origin + snapshotPath);
+    await launch.click();
+    await expect(
+      snapshot.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible();
+    await snapshot.getByRole("button", { name: "Examples" }).click();
+    await expect(snapshot.getByText("Browse varieties")).toBeVisible();
+    await expect(snapshot.getByText("Browse local_changes")).toHaveCount(0);
+    await snapshot.close();
+    const exports = await admin.query(
+      "SELECT count(*)::int AS total FROM pga_events WHERE project=$1 AND action='export'",
+      [projectId],
+    );
+    expect(exports.rows[0].total).toBe(3);
+    console.log(
+      "Mobile snapshot retry, local writes, independent main, fresh reopen and export audit passed",
+    );
     await usage.getByLabel("Usage period").selectOption("previous");
     await expect(
       usage.getByText("No verified snapshots in this period."),

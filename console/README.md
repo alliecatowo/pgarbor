@@ -162,6 +162,14 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Open a team snapshot in SQL
+
+In **Teams**, find a ready project and choose **Open in SQL**. A fresh tab shows the snapshot name, size and branch. Select **Open private branch** to export the file into that tab and fork `main` into `work-<project prefix>`. The editor opens after the browser engine reads the database and creates the branch. You can also open a ready copy this way. No pull request or GitHub installation is required.
+
+Try a change, compare against `main`, then choose **Files → Save .pga copy** to keep both branches offline. To start over, open the team snapshot again from **Teams**. Local edits never update the stored snapshot. This workflow uses an existing snapshot and consumes no additional project slot. For recovery after storage loss, see [Recover private projects](#recover-private-projects).
+
+The link contains team and project IDs. Opening requires current team membership and an owner or admin role in the active organization. The server checks access again when it exports the file. Each export counts toward usage, even if a browser fails to open the bytes. Access revocation blocks future exports. People retain any files they already exported.
+
 ### Activate projects for a team
 
 Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
