@@ -31,6 +31,9 @@ pub struct Var {
     /// The composite type the value is of, with its definition when the value was assigned: the declared type
     /// of a row variable, that of the value in a record variable. `None` for an anonymous row.
     pub layout: Option<RowLayout>,
+    /// Retained `(type_oid, natts, version)` of the composite datum last assigned to this variable,
+    /// used to detect outdated descriptors on subsequent reassignment (PG `exec_move_row_from_datum`).
+    pub retained: Option<(Oid, usize, u64)>,
 }
 
 #[derive(Clone, Debug)]
@@ -250,6 +253,7 @@ impl Interp {
         let value = crate::record_check::live_values(cx, ty.oid, value);
         let var = Var {
             layout,
+            retained: None,
             name: name.to_string(),
             ty,
             rec_fields: if is_rec { None } else { rec_fields },
@@ -349,6 +353,31 @@ impl Interp {
             value => (value, from),
         };
         let mut value = crate::record_check::readable(cx, from.oid, value)?;
+        let in_stamp = match &value {
+            Datum::Record(r) => r.stamp().map(|s| (s.type_oid(), r.len(), s.version)),
+            _ => None,
+        };
+        // PG 18.7 `exec_move_row_from_datum`: assigning a newer-versioned datum into a row/record
+        // variable that retained an older descriptor for an altered attribute raises 22P07.
+        if let (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver))) = (var.retained, in_stamp) {
+            if old_oid == in_oid
+                && in_ver > old_ver
+                && cx.se.env.row_version(old_oid, old_natts).is_some_and(|now| now.version > old_ver)
+            {
+                let err = PgError::new(
+                    SqlState(*b"22P07"),
+                    "using outdated tuple descriptor when deforming row type",
+                )
+                .with_hint("See server log for additional details.");
+                match cx.se.io_ctx().config.composite_mismatch {
+                    pgarbor_types::context::CompositeMismatch::Disabled => {}
+                    pgarbor_types::context::CompositeMismatch::Warn => {
+                        cx.se.env.record_shapes().warn(err.with_severity(pgarbor_common::Severity::Warning));
+                    }
+                    _ => return Err(err),
+                }
+            }
+        }
         let layout = RowLayout::of_value(cx, &value);
         // Record and row variables hold the live attributes of a composite type only.
         if var.is_record() || var.rec_fields.is_some() {
@@ -387,6 +416,7 @@ impl Interp {
             v.ty = ty;
             v.rec_fields = fields;
             v.layout = layout;
+            v.retained = in_stamp;
             return Ok(());
         }
         if var.rec_fields.is_some() {
@@ -406,7 +436,10 @@ impl Interp {
                 }
                 _ => return Err(PgError::new(SqlState::DATATYPE_MISMATCH, "cannot assign non-composite value to a row variable")),
             };
-            self.vars.borrow_mut()[idx].value = new;
+            let mut vars = self.vars.borrow_mut();
+            let v = &mut vars[idx];
+            v.value = new;
+            v.retained = in_stamp;
             return Ok(());
         }
         let v = plfunc::coerce_value(cx, value, from, var.ty)?;

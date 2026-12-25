@@ -43,7 +43,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
-use pgarbor_catalog::{invalidation, CatalogEnv, CatalogSnapshot};
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot};
 use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_exec::error::is_catalog_retry;
 use pgarbor_exec::{open_plan, PlanStream, Row};
@@ -332,15 +332,18 @@ impl Session {
     }
 
     /// Run/continue a portal for up to `max_rows` rows (0 = unlimited) and encode the rows with the
-    /// portal's result formats.
+    /// portal's result formats. Also executes portals created by SQL `DECLARE`.
     pub(crate) fn run_portal(&mut self, portal_name: &str, max_rows: u32) -> Result<PortalOutput> {
         let mut portal = match self.portals.remove(portal_name) {
             Some(p) => p,
             None => {
+                if self.has_declared_cursor(portal_name) {
+                    return self.run_declared_portal(portal_name, max_rows);
+                }
                 return Err(PgError::new(
                     SqlState::INVALID_CURSOR_NAME,
                     format!("portal \"{portal_name}\" does not exist"),
-                ))
+                ));
             }
         };
         let result = self.advance_with_state(&mut portal, max_rows);
@@ -514,10 +517,7 @@ impl Session {
             return Ok(());
         };
         let new = env.snapshot();
-        let inv = invalidation::diff(old, new);
-        let mut deps = plan.deps.clone();
-        deps.uses_search_path = false;
-        if !invalidation::plan_is_stale(&deps, &inv, old, new) {
+        if !crate::plancache::portal_needs_replan(&plan.deps, old, new) {
             return Ok(());
         }
         let types = portal.params.types.clone();
@@ -1008,7 +1008,59 @@ impl Session {
     }
 
     pub(crate) fn name_taken(&self, name: &str) -> bool {
-        self.portals.contains(name) || cursors::exists(self.session_key(), self.cursor_txn(), name)
+        self.portals.contains(name) || self.has_declared_cursor(name)
+    }
+
+    /// True when `name` refers to an open SQL `DECLARE` / PL/pgSQL cursor portal.
+    pub(crate) fn has_declared_cursor(&self, name: &str) -> bool {
+        cursors::exists(self.session_key(), self.cursor_txn(), name)
+    }
+
+    /// Source statement text of an open SQL `DECLARE` cursor, if present.
+    pub(crate) fn declared_cursor_text(&self, name: &str) -> Option<String> {
+        let (session, txn) = (self.session_key(), self.cursor_txn());
+        cursors::with_portal(session, txn, name, |p| Ok(p.statement.clone())).ok()
+    }
+
+    /// Protocol `Execute` on a portal created by SQL `DECLARE` (`pquery.c` `PortalRunSelect`).
+    /// Shares the cursor's live position with SQL `FETCH`/`MOVE`, honors `BINARY` cursors, and
+    /// follows PG's completion rule (`atEnd` only when fewer than `max_rows` rows come back).
+    fn run_declared_portal(&mut self, name: &str, max_rows: u32) -> Result<PortalOutput> {
+        let mut notices: Vec<PgError> = std::mem::take(&mut self.pending_notices);
+        let (session, txn) = (self.session_key(), self.cursor_txn());
+        let (columns_desc, binary) = cursors::with_portal(session, txn, name, |portal| {
+            Ok((portal.columns.clone(), portal.binary))
+        })?;
+        let count = if max_rows == 0 { cursors::ALL } else { i64::from(max_rows) };
+        let (rows, processed) = if cursors::runs_query(session, txn, name)? {
+            self.set_output_left(true);
+            let fetched = self.read_on(|cx| cursors::fetch(cx, name, cursors::Direction::Forward, count, true));
+            self.set_output_left(false);
+            fetched?
+        } else {
+            cursors::fetch_kept(session, txn, name, cursors::Direction::Forward, count, true)?
+        };
+        notices.append(&mut self.pending_notices);
+        let env = self.refresh_env()?;
+        let columns = self.column_infos(&env, &columns_desc)?;
+        let formats = if binary {
+            vec![FormatCode::Binary; columns.len()]
+        } else {
+            vec![FormatCode::Text; columns.len()]
+        };
+        let cfg = guc_derive::io_config(&self.guc)?;
+        let ctx = self.io_ctx(&cfg);
+        let encoded = rows
+            .iter()
+            .map(|row| encode_row_with(&ctx, &columns, &formats, row))
+            .collect::<Result<Vec<EncodedRow>>>()?;
+        let finished = max_rows == 0 || processed < u64::from(max_rows);
+        let status = if finished {
+            PortalStatus::Complete { tag: format!("SELECT {processed}") }
+        } else {
+            PortalStatus::Suspended
+        };
+        Ok(portal_output(encoded, status, notices, Vec::new()))
     }
 
     /// Before a commit: read the rest of the cursors WITH HOLD it leaves open. Returns whether there were any.

@@ -9,8 +9,9 @@ use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
 use pgarbor_catalog::env::BindingContext;
-use pgarbor_catalog::invalidation::PlanDeps;
+use pgarbor_catalog::invalidation::{self, PlanDeps};
 use pgarbor_catalog::model::ObjClass;
+use pgarbor_catalog::{CatalogEnv, CatalogSnapshot, ResolvedSearchPath};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::plhook::{PlConflict, PlVarHook};
 use pgarbor_sql::deparse::query::statement_dependencies;
@@ -48,14 +49,74 @@ pub fn parse_cached(cx: &ExecContext, text: &str) -> Result<Rc<Vec<RawStatement>
     Ok(parsed)
 }
 
+/// Binding environment attributes that must match to reuse a cached PL/pgSQL statement.
+struct BoundEnvKey {
+    path: ResolvedSearchPath,
+    current_user: Oid,
+    session_user: Oid,
+    row_security: bool,
+    replica_role: bool,
+}
+
+impl BoundEnvKey {
+    fn of(env: &CatalogEnv) -> Self {
+        Self {
+            path: env.path().clone(),
+            current_user: env.current_user(),
+            session_user: env.session_user(),
+            row_security: env.row_security(),
+            replica_role: env.replica_role(),
+        }
+    }
+
+    fn matches(&self, env: &CatalogEnv) -> bool {
+        self.path == *env.path()
+            && self.current_user == env.current_user()
+            && self.session_user == env.session_user()
+            && self.row_security == env.row_security()
+            && self.replica_role == env.replica_role()
+    }
+}
+
+/// Cached generic plan for a PL/pgSQL statement, keeping folded composite constants and their
+/// stamps valid until a dependency recorded in `deps` changes (PG 18.7 `plancache.c`).
+struct CachedPlPlan {
+    plan: Rc<pgarbor_plan::Plan>,
+    types: Vec<TypeId>,
+    plan_role: Option<Oid>,
+    snapshot: CatalogSnapshot,
+    deps: PlanDeps,
+}
+
 /// A statement bound by an earlier execution and what that binding relied on.
 pub struct KeptStatement {
     context: BindingContext,
+    env_key: BoundEnvKey,
+    snapshot: RefCell<CatalogSnapshot>,
+    query_deps: PlanDeps,
     /// The `transform_null_equals` of the analysis.
     transform: bool,
     params: Vec<TypeId>,
     lookups: Vec<Lookup>,
     bound: Rc<BindOutput>,
+    cached_plan: RefCell<Option<CachedPlPlan>>,
+}
+
+fn discard_caches(cx: &ExecContext) -> bool {
+    cx.se
+        .guc
+        .get("debug_discard_caches")
+        .and_then(|v| v.parse::<i64>().ok())
+        .is_some_and(|n| n > 0)
+}
+
+fn merge_views(mut deps: PlanDeps, views: &[Oid]) -> PlanDeps {
+    for &view in views {
+        if !deps.relations.contains(&view) {
+            deps.relations.push(view);
+        }
+    }
+    deps
 }
 
 /// The bound statements of one function by their place in its body and text.
@@ -378,53 +439,86 @@ impl Interp {
         text: &str,
         site: usize,
         ptypes: &[TypeId],
-    ) -> Result<(Rc<BindOutput>, Rc<VarHook>)> {
+    ) -> Result<(Rc<BindOutput>, Rc<VarHook>, Option<Rc<KeptStatement>>)> {
         let (transform, first) = self.null_equals(cx, text, site, ptypes)?;
         // A bound transition table holds the rows of one firing, and its name may hide a table: such
         // a trigger function binds afresh every time.
-        let keep = self.transition_tables.is_empty();
+        let keep = self.transition_tables.is_empty() && !discard_caches(cx);
         let kept = self.statements(cx);
-        if first.is_some() {
+        if first.is_some() || !keep {
             if let Some(m) = kept.bound.borrow_mut().get_mut(&site) {
                 m.remove(text);
             }
         }
         let earlier = keep.then(|| kept.bound.borrow().get(&site).and_then(|m| m.get(text)).cloned()).flatten();
         if let Some(k) = earlier {
-            if cx.se.env.binds_like(&k.context) && k.transform == transform && k.params == ptypes {
+            let env = &cx.se.env;
+            let same_env = env.binds_like(&k.context)
+                || (k.env_key.matches(env) && {
+                    let new_snap = env.snapshot();
+                    let old_snap = k.snapshot.borrow().clone();
+                    let inv = invalidation::diff(&old_snap, new_snap);
+                    // Use the cached plan's PG 18.7 dependency set when available so folded
+                    // composite `Const` values survive `ALTER TYPE`/`ALTER TABLE` like PG.
+                    let stale = match k.cached_plan.borrow().as_ref() {
+                        Some(cp) => invalidation::plan_is_stale(&cp.deps, &inv, &old_snap, new_snap),
+                        None => invalidation::plan_is_stale(&k.query_deps, &inv, &old_snap, new_snap),
+                    };
+                    if !stale {
+                        *k.snapshot.borrow_mut() = new_snap.clone();
+                    }
+                    !stale
+                });
+            if same_env && k.transform == transform && k.params == ptypes {
                 let hook = self.make_hook();
                 if hook.replay(&k.lookups) {
                     spi::lock_views(cx, &k.bound)?;
-                    return Ok((Rc::clone(&k.bound), hook));
+                    return Ok((Rc::clone(&k.bound), hook, Some(k)));
                 }
             }
         }
         let hook = self.make_hook();
         let dynhook: Rc<dyn PlVarHook> = hook.clone();
         let (bound, other_branch) = spi::analyze_tracking_branches(cx, raw, ptypes, dynhook, transform)?;
+        let query_deps = if first.is_some() || (keep && bound.statement.is_plannable() && !other_branch) {
+            Some(plan_deps(cx, &bound)?)
+        } else {
+            None
+        };
         // An analysis that failed is done afresh, under the setting of that time.
         if let Some((key, search_path)) = first {
+            let deps = match &query_deps {
+                Some(d) => d.clone(),
+                None => plan_deps(cx, &bound)?,
+            };
             let analysis = PlAnalysis {
                 search_path,
                 transform_null_equals: transform,
                 snapshot: cx.se.env.snapshot().clone(),
-                deps: plan_deps(cx, &bound)?,
+                deps,
             };
             cx.se.services.plpgsql_analyzed(key, analysis);
         }
         let bound = Rc::new(bound);
-        if keep && bound.statement.is_plannable() && !other_branch {
+        let stored = if keep && bound.statement.is_plannable() && !other_branch {
             let statement = Rc::new(KeptStatement {
                 context: cx.se.env.binding_context(),
+                env_key: BoundEnvKey::of(&cx.se.env),
+                snapshot: RefCell::new(cx.se.env.snapshot().clone()),
+                query_deps: query_deps.unwrap_or_default(),
                 transform,
                 params: ptypes.to_vec(),
                 lookups: hook.lookups.take(),
                 bound: Rc::clone(&bound),
+                cached_plan: RefCell::new(None),
             });
-            kept.bound.borrow_mut().entry(site).or_default().insert(text.to_string(), statement);
-        }
+            kept.bound.borrow_mut().entry(site).or_default().insert(text.to_string(), Rc::clone(&statement));
+            Some(statement)
+        } else {
+            None
+        };
         spi::lock_views(cx, &bound)?;
-        Ok((bound, hook))
+        Ok((bound, hook, stored))
     }
 
     /// The `transform_null_equals` to analyse a statement of the body under. PG analyses it once per
@@ -557,7 +651,7 @@ impl Interp {
         check: &dyn Fn(&BoundStatement) -> Result<()>,
     ) -> Result<(SpiResult, bool)> {
         let (ptypes, pvalues) = self.param_values();
-        let (bound, hook) = self.bind_kept(cx, raw, text, site, &ptypes).map_err(|e| decorate(e, true))?;
+        let (bound, hook, kept_stmt) = self.bind_kept(cx, raw, text, site, &ptypes).map_err(|e| decorate(e, true))?;
         // A transaction statement is refused before it runs, so the error carries no `SQL statement` line.
         if matches!(&bound.statement, BoundStatement::Transaction(t) if !matches!(t, TransactionStmt::SetTransaction(_))) {
             return Err(spi::unsupported_transaction_command());
@@ -582,9 +676,55 @@ impl Interp {
         let folded = (!simple).then_some(values.as_slice());
         let explain = self.opens_explain(&bound.statement);
         let labelled = |e: PgError, add: bool| if explain && e.position.is_none() { e } else { decorate(e, add) };
-        let plan = spi::plan_custom(cx, &bound.statement, &types, folded).map_err(|e| labelled(e, true))?;
-        self.announce_opening(cx, plan.as_ref());
-        let r = spi::execute_bound(cx, &bound.statement, plan.as_ref(), &types, &values);
+        // Cache generic plans (no variable values folded) so folded composite constants keep their
+        // original attribute stamps across unrelated/rowtype ALTERs per PG 18.7 plancache.c.
+        let cacheable = kept_stmt.is_some() && !explain && !discard_caches(cx) && (simple || values.is_empty());
+        let reused_plan = if cacheable {
+            kept_stmt.as_ref().and_then(|k| {
+                let mut slot = k.cached_plan.borrow_mut();
+                let cp = slot.as_mut()?;
+                let role_ok = cp.plan_role.is_none_or(|r| r == cx.se.env.current_user());
+                let new_snap = cx.se.env.snapshot();
+                let stats_same = cp.snapshot.data().stats_stamp == new_snap.data().stats_stamp;
+                let inv = invalidation::diff(&cp.snapshot, new_snap);
+                let valid = role_ok
+                    && stats_same
+                    && cp.types == types
+                    && !invalidation::plan_is_stale(&cp.deps, &inv, &cp.snapshot, new_snap);
+                if valid {
+                    cp.snapshot = new_snap.clone();
+                    Some(Rc::clone(&cp.plan))
+                } else {
+                    *slot = None;
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        let plan = match reused_plan {
+            Some(p) => Some(p),
+            None => {
+                let built = spi::plan_custom(cx, &bound.statement, &types, folded)
+                    .map_err(|e| labelled(e, true))?
+                    .map(Rc::new);
+                if cacheable {
+                    if let (Some(k), Some(p)) = (kept_stmt.as_ref(), built.as_ref()) {
+                        let deps = merge_views(p.deps.clone(), &bound.views);
+                        *k.cached_plan.borrow_mut() = Some(CachedPlPlan {
+                            plan: Rc::clone(p),
+                            types: types.clone(),
+                            plan_role: p.depends_on_role.then(|| cx.se.env.current_user()),
+                            snapshot: cx.se.env.snapshot().clone(),
+                            deps,
+                        });
+                    }
+                }
+                built
+            }
+        };
+        self.announce_opening(cx, plan.as_deref());
+        let r = spi::execute_bound(cx, &bound.statement, plan.as_deref(), &types, &values);
         cx.stmt.for_cursor = false;
         let r = r.map_err(|e| labelled(e, false || !simple))?;
         Ok((r, simple))
@@ -748,7 +888,7 @@ impl Interp {
             return Err(decorate(PgError::new(SqlState::SYNTAX_ERROR, "cannot insert multiple commands into a prepared statement")));
         };
         let (ptypes, _) = self.param_values();
-        let (bound, hook) = self.bind_kept(cx, raw, text, sql.offset, &ptypes).map_err(&decorate)?;
+        let (bound, hook, _) = self.bind_kept(cx, raw, text, sql.offset, &ptypes).map_err(&decorate)?;
         let BoundStatement::Call(call) = &bound.statement else {
             return Err(PgError::internal("CALL target is not a CALL statement"));
         };
