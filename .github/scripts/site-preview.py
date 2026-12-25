@@ -71,8 +71,11 @@ elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] =
     obsolete = list(previous())
     deployment = publish()
     latest = live()
-    if latest["state"] == "closed" or latest["head"]["sha"] != env["HEAD_REV"]:
+    if latest["state"] == "closed":
         obsolete.append(deployment["id"])
+    elif latest["head"]["sha"] != env["HEAD_REV"]:
+        # Keep the last usable preview until a newer build actually succeeds.
+        obsolete = [deployment["id"]]
     else:
         url = deployment["url"]
         if not url.startswith("https://"):
