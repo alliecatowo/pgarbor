@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+#MISE description="Stage clean Next.js deployment sources after mise run site"
+set -euo pipefail
+mkdir -p target
+out="$(mktemp -d "$PWD/target/product-XXXXXXXX")"
+cd console
+git archive HEAD -- app components lib public/arbor.png worker/package.json package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json next.config.ts | tar -x -C "$out"
+cp docs.json "$out/"
+cp public/console.png "$out/public/"
+mkdir -p "$out/public/runtime/demo/pkg"
+cp public/runtime/{engine,festival}.js "$out/public/runtime/"
+cp public/runtime/demo/pkg/{pgarbor_wasm.js,pgarbor_wasm_bg.wasm} "$out/public/runtime/demo/pkg/"
+echo "$out"
