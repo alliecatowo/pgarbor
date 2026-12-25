@@ -36,8 +36,8 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   cd console
   pnpm install --frozen-lockfile
   if [[ "$1" == projects ]]; then
-    if [[ "${2:-}" == monitor ]]; then
-      exec pnpm run projects monitor
+    if [[ "${2:-}" == monitor || "${2:-}" == identity ]]; then
+      exec pnpm run projects "$2"
     fi
     if [[ "${2:-}" == browser ]]; then
       (cd .. && mise run wasm)

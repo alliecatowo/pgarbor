@@ -11,6 +11,7 @@ import { betterAuth } from "better-auth";
 import { getMigrations } from "better-auth/db/migration";
 import { directory } from "../lib/directory.mjs";
 import { projects } from "../lib/projects.ts";
+import { checkFixture } from "./fixtures.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -254,6 +255,18 @@ try {
     [[269]],
   );
   await checkUsage({ pool, actor, sam, id, clone, team, other });
+  const checkRevocation = await checkFixture({
+    pool,
+    team,
+    actor,
+    id,
+    clone,
+    dir,
+    run,
+  });
+  const { events } = await (await call()).json();
+  assert.equal(events.filter((e) => e.github_run).length, 2);
+  assert.ok(events.every((e) => !("actor" in e)));
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
@@ -266,6 +279,7 @@ try {
     body: { organizationId, teamId: team.id, userId },
   });
   assert.equal((await call(null, id)).status, 404);
+  await checkRevocation();
   assert.deepEqual((await usage(pool, actor, "current")).lines, []);
   worker("once");
   assert.equal(

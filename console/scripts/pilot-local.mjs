@@ -107,6 +107,13 @@ export async function check({
       /[1-9].* KiB/,
     ]);
     await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
+    await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.getByRole("button", { name: "Copy CI URL" }).click();
+    const endpoint = await page.evaluate(() => navigator.clipboard.readText());
+    expect(
+      endpoint.startsWith(origin + "/api/teams/" + team.id + "/fixtures/"),
+    ).toBe(true);
+    expect((await context.request.post(endpoint)).status()).toBe(404);
     const downloaded = page.waitForEvent("download");
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();

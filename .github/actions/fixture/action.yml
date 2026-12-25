@@ -1,0 +1,18 @@
+name: PGArbor fixture
+description: Verify an approved database on a trusted runner and fork the reviewed revision
+inputs:
+  endpoint:
+    description: Exact HTTPS fixture URL approved by the PGArbor operator
+    required: true
+outputs:
+  database:
+    description: Absolute path to the temporary PGArbor database
+  branch:
+    description: Local branch for this review
+  revision:
+    description: Exact commit associated with the branch
+runs:
+  using: node24
+  main: main.mjs
+  post: post.mjs
+  post-if: always()

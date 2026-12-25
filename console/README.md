@@ -50,6 +50,10 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
 
+### GitHub Actions
+
+Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a fixture. Your operator must explicitly authorize the repository, protected workflow and environment before any run can use it. [Set up a disposable CI database](../.github/actions/fixture/README.md). Prepared downloads count toward usage and appear under Recent activity with the GitHub run ID.
+
 ### Monthly usage
 
 An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.

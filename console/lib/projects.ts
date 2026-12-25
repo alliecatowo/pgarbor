@@ -99,7 +99,9 @@ export async function projects(
         [team],
       );
       const events = await db.query(
-        "SELECT project,action,at FROM pga_events WHERE team=$1 ORDER BY at DESC LIMIT 12",
+        `SELECT project,action,at,
+          CASE WHEN actor ~ '^github:[0-9]+:[0-9]+:[0-9]+$' THEN split_part(actor,':',3) END AS github_run
+         FROM pga_events WHERE team=$1 ORDER BY at DESC LIMIT 12`,
         [team],
       );
       return json({ projects: rows, events: events.rows, manage });
