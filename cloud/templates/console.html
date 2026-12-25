@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PGArbor · {{ g.name or 'Teams' }}</title>
+<link rel="stylesheet" href="{{ url_for('static',filename='console.css') }}">
+{% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+<header><a href="/">⑂ &nbsp; PGArbor</a><span>{{ 'Local operator' if local else 'OIDC session' }} · Private preview</span>
+{% if not local %}<form action="/logout" method="post">{{ csrf() }}<button>Log out</button></form>{% endif %}</header>
+<main>
+<aside><h3>Workspaces</h3>
+{% for id,name,role in teams %}<a href="/teams/{{ id }}" {% if id==g.team %}aria-current="page"{% endif %}>{{ name }}<small>{{ role }}</small></a>{% endfor %}
+{% if can_create %}<form action="/teams" method="post">{{ csrf() }}<label>Team name<input name="name" maxlength="60" required placeholder="Maple Labs"></label><button>＋ Create team</button></form>{% endif %}
+</aside>
+<article>
+{% if not g.team %}
+<h1>Review a database change.</h1><p>Create a team or select one to manage its projects and previews. Only use disposable data.</p>
+{% else %}
+<h1>{{ g.name }}</h1><p>Team plan rehearsal · 24-hour previews · Disposable data only</p>
+<div class="tiles">
+<section><h3>Projects</h3><strong>{{ projects|length }}</strong> / 5</section>
+<section><h3>Preview slots</h3><strong>{{ previews|length }}</strong> / 15</section>
+<section><h3>Members</h3><strong>{{ members|length }}</strong></section>
+</div>
+<section>
+<div class="row"><h2>Environments</h2>
+{% if g.role!='viewer' %}<form action="{{ request.path }}/project" method="post">{{ csrf() }}<button>＋ New project</button></form>{% endif %}</div>
+{% for project in projects %}
+<details open><summary>⑂ &nbsp; Project {{ project[:10] }} · main</summary>
+{% for pid,branch,expiry in previews if pid==project %}
+<div class="row branch"><div><b>{{ refs.get(branch,'Unlinked') }}</b><code>{{ branch }}</code><small>{{ (((expiry-now)/3600)|round(1)|string + ' h left') if expiry>now else 'Expired' }}</small></div>
+{% if g.role=='owner' and expiry>now %}
+<form action="{{ request.path }}/recover" method="post">{{ csrf() }}<input type="hidden" name="project" value="{{ pid }}"><input type="hidden" name="branch" value="{{ branch }}"><button>Restore to new project</button></form>
+{% endif %}</div>
+{% endfor %}
+{% if g.role!='viewer' %}
+<form class="row" action="{{ request.path }}/preview" method="post">{{ csrf() }}
+<input type="hidden" name="project" value="{{ project }}">
+<label>Related pull requests<input name="refs" placeholder="org/api#7 org/web#8" maxlength="1800" required></label>
+<label>Revision<input name="revision" placeholder="cafe123" maxlength="64" required></label><button>Fork preview</button></form>
+{% endif %}
+</details>
+{% else %}<p>Create a project to provision a real PGArbor file. Add repository references to group related changes. Code stays in your repositories.</p>{% endfor %}
+{% if g.role=='owner' and previews %}<form action="{{ request.path }}/expire" method="post">{{ csrf() }}<button>Retire expired branches</button></form>{% endif %}
+</section>
+<section><h2>Operation latency</h2>
+{% if events %}
+<p>Last {{ events|length }} operations · peak {{ peak }} ms · failures in red</p>
+<div class="chart">{% for at,actor,action,outcome,ms in events|reverse %}
+<meter min="0" max="{{ peak }}" value="{{ ms }}" class="{{ outcome }}" title="{{ action }} · {{ ms }} ms · {{ outcome }}">{{ ms }} ms</meter>
+{% endfor %}</div>
+{% if events[0][3]=='error' %}<p role="alert">The last action failed. Check limits, branch state, and input values before retrying.</p>{% endif %}
+<details open><summary>Activity · UTC</summary>
+{% for at,actor,action,outcome,ms in events %}
+<div class="row event"><time>{{ at }}</time><span>{{ actor }}</span><b>{{ action }}</b><span class="{{ outcome }}">{{ outcome }}</span>{{ ms }} ms</div>
+{% endfor %}</details>
+{% else %}<p>Start an operation to record its duration and outcome.</p>{% endif %}
+</section>
+<section><h2>Team access</h2>
+{% for subject,role in members %}<p>{{ subject }} · {{ role }}</p>{% endfor %}
+{% if g.role=='owner' %}
+<form class="row" method="post" action="{{ request.path }}/grant">{{ csrf() }}
+<label>Identity provider subject<input name="subject" maxlength="255" required></label>
+<label>Access<select name="role"><option>viewer</option><option>editor</option><option>revoke</option></select></label>
+<button>Update access</button></form>
+{% endif %}</section>
+{% endif %}
+</article>
+</main>
+</html>

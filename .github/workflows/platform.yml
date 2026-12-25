@@ -1,0 +1,24 @@
+name: Platform rehearsal
+on:
+  pull_request:
+    paths:
+      - 'cloud/**'
+      - 'plugins/pgarbor/**'
+      - '.github/workflows/platform.yml'
+permissions:
+  contents: read
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          pipx install uv==0.13.7
+          cargo build --locked -p pgarbor-cli
+          export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+          node plugins/pgarbor/test.mjs
+          cd cloud
+          uv run --locked python -m unittest discover -v

@@ -1,0 +1,38 @@
+*{box-sizing:border-box}
+body{margin:0;color:#173f32;background:#f5f7f2;font:15px/1.45 system-ui,sans-serif}
+header,.row,main,.tiles{display:flex;gap:18px;justify-content:space-between;align-items:center}
+header{padding:16px 5vw;background:#103b30;color:#f0ffcb;font-size:13px}
+header a{font-size:21px;letter-spacing:-1px;font-weight:700;margin-right:auto}
+a{color:inherit;text-decoration:none}
+main{max-width:1240px;margin:0 auto;align-items:start;padding:40px 4%;gap:5%}
+aside{width:210px;flex-shrink:0}
+aside a,section{display:block;background:white;border:1px solid #dae4db;border-radius:14px;padding:22px;margin-bottom:18px}
+aside a{padding:12px}
+aside a[aria-current]{background:#ddf3c7;border-color:#a5cb85}
+aside form{margin-top:28px}
+article,.tiles>*{flex:1;min-width:0}
+h1,h2,h3{margin:0;letter-spacing:-.04em}
+h1{font-size:clamp(30px,4vw,44px)}
+h2{font-size:21px}
+h3{font:600 12px monospace;letter-spacing:.09em;text-transform:uppercase;margin-bottom:12px}
+strong{font-size:34px;letter-spacing:-1.5px}
+p,small,label{color:#526c60}
+small,code{display:block;margin:4px 0}
+p{margin:8px 0 20px}
+label{font-size:13px}
+input,button,select{display:block;padding:10px 13px;font:inherit;border-radius:8px;border:1px solid #c8d5ca;background:white;color:inherit;margin-top:6px;width:100%}
+button,summary{cursor:pointer;font-weight:600}
+button{color:white;background:#136344;font-size:14px;border-color:transparent;width:auto}
+button:hover{background:#0b462f}
+form.row{align-items:end;margin:16px 0}
+form.row label{flex:1;min-width:0}
+details,.event{border-top:1px solid #e5ebe5;padding:14px 0;margin-top:12px}
+.branch{padding:12px;background:#f2f6ef;border-radius:10px;margin:12px 0}
+.event{font:12px monospace;margin:8px 0 0;padding:8px 0}
+.error,[role=alert]{color:#b04325}
+.chart{display:flex;gap:5px;height:96px;align-items:end;border-bottom:1px solid #bdccc1}
+meter{writing-mode:vertical-lr;direction:rtl;height:100%;flex:1;max-width:38px;accent-color:#239b59}
+meter::-webkit-meter-optimum-value{background:#239b59}
+meter.error::-webkit-meter-optimum-value{background:#b04325}
+article,aside,.row>*{overflow-wrap:anywhere}
+@media(max-width:850px){main,.row{display:block}aside{width:100%;margin-bottom:30px}section{padding:14px}.tiles{gap:6px}.tiles section{padding:10px}strong{font-size:24px}header span{max-width:130px}.row>*{margin-right:8px}}

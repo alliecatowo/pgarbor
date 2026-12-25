@@ -50,8 +50,14 @@ with sync_playwright() as playwright:
     page.locator(".snippet button").first.click()
     expect(page.locator(".snippet button").first).to_have_text("Copied")
     assert "pgarbor dashboard start" in page.evaluate("navigator.clipboard.readText()")
+    page.goto(base + "pricing/")
+    expect(page.locator(".plans")).to_contain_text("Coming soon")
+    expect(page.locator(".monthly:visible strong")).to_have_text(["$12", "$29"])
+    page.locator("#annual").check()
+    expect(page.locator(".yearly:visible strong")).to_have_text(["$120", "$290"])
+    expect(page.locator(".monthly:visible")).to_have_count(0)
     page.set_viewport_size({"width": 375, "height": 812})
-    for path in ["", "demo/", "docs/", "docs/dashboard/", "docs/quickstart/", "docs/cli/",
+    for path in ["", "pricing/", "docs/agents/", "demo/", "docs/", "docs/dashboard/", "docs/quickstart/", "docs/cli/",
                  "docs/branching/", "docs/embedding/", "docs/playground/", "docs/compatibility/"]:
         assert page.goto(base + path).ok, path
         if not path:
