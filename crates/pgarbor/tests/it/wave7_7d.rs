@@ -8,7 +8,8 @@ use pgarbor_types::{io, registry, Datum, TypeId};
 
 #[cfg(feature = "regress-library")]
 fn displayed_row(s: &mut pgarbor::Session, sql: &str) -> Vec<String> {
-    let io_ctx = pgarbor_types::context::IoCtx::new(registry::builtin_env(), &IoConfig::default());
+    let cfg = IoConfig::default();
+    let io_ctx = pgarbor_types::context::IoCtx::new(registry::builtin_env(), &cfg);
     rows(s, sql)
         .into_iter()
         .next()
@@ -186,7 +187,8 @@ fn encoding_regress_invalid_utf8_nul_and_mblen() {
 
 #[test]
 fn strict_utf8_client_input_stays_enforced() {
-    let io_ctx = pgarbor_types::context::IoCtx::new(registry::builtin_env(), &IoConfig::default());
+    let cfg = IoConfig::default();
+    let io_ctx = pgarbor_types::context::IoCtx::new(registry::builtin_env(), &cfg);
     assert_eq!(
         io::input(&io_ctx, TypeId::TEXT, "a\0b").unwrap_err().message,
         "invalid byte sequence for encoding \"UTF8\": 0x00"
