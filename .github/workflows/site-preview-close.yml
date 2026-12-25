@@ -1,0 +1,13 @@
+name: Site preview closed
+run-name: ${{ github.event.number }}
+on:
+  pull_request:
+    branches: [main]
+    types: [closed]
+    paths: ['site/**']
+permissions: {}
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: echo "Preview cleanup requested"
