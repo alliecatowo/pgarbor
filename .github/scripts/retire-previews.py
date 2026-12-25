@@ -40,14 +40,15 @@ def candidates(items, get_pr):
         groups[int(number)].append(row)
     for number, rows in groups.items():
         pr = get_pr(number)
+        snapshot = (pr["state"],pr["head"]["sha"],pr.get("updated_at"))
         if pr["state"] == "closed":
-            yield from rows
+            yield from ((r,snapshot) for r in rows)
         elif pr["state"] == "open":
             current = [r for r in rows if r.get("readyState") == "READY"
                        and r["meta"]["revision"] == pr["head"]["sha"]]
             if current:
                 newest = max(current, key=lambda r: r["created"])
-                yield from (r for r in rows if r["created"] < newest["created"])
+                yield from ((r,snapshot) for r in rows if r["created"] < newest["created"])
 
 
 def get_pr(number):
@@ -59,13 +60,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
-    for item in candidates(list(deployments()), get_pr):
+    for item, snapshot in candidates(list(deployments()), get_pr):
         uid = item["uid"]
         if args.apply:
             # Recheck the deployment target immediately before deletion.
             current = vercel("/v13/deployments/" + uid)
             if (current["projectId"] != PROJECT or current.get("target") not in (None, "preview")
                     or current.get("meta", {}).get("pgarborPR") != item["meta"]["pgarborPR"]):
+                continue
+            pr = get_pr(int(item["meta"]["pgarborPR"]))
+            if (pr["state"],pr["head"]["sha"],pr.get("updated_at")) != snapshot:
                 continue
             response = vercel("/v13/deployments/" + uid, "-X", "DELETE", "--dangerously-skip-permissions")
             if response.get("state") != "DELETED":
