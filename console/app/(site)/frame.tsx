@@ -32,7 +32,7 @@ export function Frame({ children }: { children: React.ReactNode }) {
       <main>{children}</main>
       <footer className="bound">
         <b>PGArbor</b>
-        <Link href="/docs/compatibility/">Compatibility</Link>
+        <Link href="/compatibility">Compatibility</Link>
         <a href={repo + "/blob/main/LICENSING.md"}>License</a>
         <a href={repo + "/issues"}>Issues</a>
         <a href={repo + "/releases"}>Releases ↗</a>

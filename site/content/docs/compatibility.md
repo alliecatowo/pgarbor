@@ -7,7 +7,14 @@ PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfu
 
 ## Recorded cases
 
-On December 24, 2026, revision `1ab57f7d6` passed **5,828 of 5,837** cases through the embedded API or the wire server. Nine were quarantined because the reference setup could not run them as recorded. They remain open.
+[Explore individual cases](/compatibility) or [inspect the open cases](/compatibility?mode=open). Filter by a SQL feature or a test name. Every case links to the exact revision tested.
+
+| Run on December 25, 2026 | Passed | Mismatches | Quarantined |
+| --- | ---: | ---: | ---: |
+| [Linux CI](https://github.com/alliecatowo/pgarbor/actions/runs/51782262760) at `eb489a2ed` | 5,827 | 1 | 9 |
+| macOS arm64 at `eb489a2ed` | 5,826 | 2 | 9 |
+
+Both runs used the same commit and differed from the recorded math results. Linux returned a different last digit for `gamma(-0.5)`. On macOS the differences included `erf(1)`, `erfc(1)` and `tan(1)`. The harness compares exact values. A quarantine means the case could not run as recorded. It counts as open.
 
 The harness compares results with outputs recorded from PostgreSQL 18.7, including row values, column names, type identifiers, command tags and error codes. Each case must pass as a whole. The ratio measures this corpus alone.
 

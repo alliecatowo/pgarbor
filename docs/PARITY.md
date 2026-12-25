@@ -30,13 +30,12 @@ The files that still differ are listed in issue #188.
 | 2026-12-22 | `86772500` | 5,807 / 5,837 | 30 | all pass (landing gate) |
 | 2026-12-22 | `3b4ce549` | 5,810 / 5,837 | 27 | all pass (landing gate) |
 | 2026-12-24 | `1ab57f7d6` | 5,828 / 5,837 | 9 | all pass (landing gate) |
+| 2026-12-25 | [`eb489a2ed` Linux CI](https://github.com/alliecatowo/pgarbor/actions/runs/51782262760) | 5,827 / 5,837 | 10 | see linked run |
+| 2026-12-25 | `eb489a2ed` macOS arm64 | 5,826 / 5,837 | 11 | corpus only |
 
 Complete parity (100%) is not reached yet.
 
-Of the 5,837 cases, 5,828 pass, through the embedded API or over the wire against a server (those with several
-sessions, protocol steps or a restart). The other 9 are quarantined as invalid as recorded and do not run: each needs
-something that one scratch database on the reference server does not have, and the `quarantine` entry in its file says
-what. They count as open.
+Nine quarantined cases do not run. They count as open. The Linux run also reports a last-digit difference for gamma in `doc-functions-math.special-functions-erf-gamma`. The macOS run differs on erf and erfc in that case and on tan in `doc-functions-math.trig-radian-and-hyperbolic`. Both runs used the same revision. [Explore the report](https://pgarbor.vercel.app/compatibility) or regenerate from a clean checkout with `mise run compatibility`. No expected output is rewritten.
 
 ## How work lands
 

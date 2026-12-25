@@ -1,23 +1,81 @@
-# PGArbor web platform
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { chromium, expect } from "@playwright/test";
+import { readFileSync } from "node:fs";
+const base = new URL(process.argv[2] || "http://127.0.0.1:8149");
+const docs = JSON.parse(readFileSync("docs.json", "utf8"));
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
+try {
+  for (const width of [320, 1360]) {
+    const page = await browser.newPage({
+      baseURL: base.href,
+      viewport: { width, height: 920 },
+    });
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    const layout = async () =>
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth),
+      ).toBe(width);
+    await page.goto("/");
+    await expect(page.locator("h1")).toContainText("Branch your");
+    await layout();
+    expect(
+      await page.evaluate(() =>
+        performance
+          .getEntriesByType("resource")
+          .some(({ name }) => name.includes(".wasm")),
+      ),
+    ).toBe(false);
+    await page.getByRole("button", { name: "Search docs" }).click();
+    await page.getByLabel("Search the guides").fill("Keycloak");
+    await page.getByRole("dialog").getByRole("link").first().click();
+    await expect(page.locator("article h1")).toBeVisible();
+    for (const { title, path } of docs) {
+      const response = await page.goto(path);
+      expect(response.status(), path).toBe(200);
+      await expect(page.locator("article h1")).toHaveText(title);
+      await layout();
+    }
+    expect((await page.goto("/docs/missing-guide")).status()).toBe(404);
+    await page.goto("/compatibility");
+    await expect(
+      page.getByRole("heading", { name: "Compatibility report" }),
+    ).toBeVisible();
+    await layout();
+    const filters=page.getByRole("navigation",{name:"Filter cases"});
+    expect(await filters.evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true);
+    await page.getByRole("link",{name:"Next →",exact:true}).click();
+    await expect(page).toHaveURL(/page=2/);
+    await page.getByLabel("Search cases").fill("jsonb");
+    await page.getByRole("button", { name: "Search", exact: true }).click();
+    await expect(page).toHaveURL(/q=jsonb/);
+    await expect(page.locator("#results li").first()).toContainText(/jsonb/i);
+    await page.getByRole("link", { name: "Clear filters" }).click();
+    await page.getByRole("link", { name: /^Open\s*\d/ }).click();
+    await expect(page).toHaveURL(/mode=open/);
+    await expect(page.locator("#results li").first()).toContainText("Open");
+    await layout();
+    await page.goto("/pricing");
+    await expect(page.getByText(/PGArbor Cloud · Coming soon/)).toBeVisible();
+    await layout();
+    await page.getByRole("link", { name: "Console", exact: true }).click();
+    await expect(page.locator(".cm-content")).toBeVisible();
+    await layout();
+    expect(errors).toEqual([]);
+    await page.close();
+    console.log(
+      width,
+      "home, search, all guides, 404, pricing and console passed",
+    );
+  }
+} finally {
+  await browser.close();
+}
 
-The [Next.js app](../console/) owns the homepage, documentation, search, proposed pricing, browser SQL and private workspaces. Edit guides under [content/docs](content/docs). Keep each guide's title and weight, use root-relative links and run the browser checks. GitHub Pages preserves old links with redirects.
+## Refresh the compatibility explorer
 
-## Develop
+Run `mise run compatibility` from a clean engine checkout. The task builds the native CLI and embedded runner, compares the full corpus with the recorded PostgreSQL results and checks every case against the harness summary. It writes the public report under `console/app/(site)/compatibility/`. Keep raw ledgers in the printed output directory. The site never needs a live oracle or access to the test runner.
 
-Run `mise install` and `mise run site dev`. Open [the product site](http://127.0.0.1:8149/) or [the workspace](http://127.0.0.1:8149/console). Restart after changing Markdown to regenerate the search index. Run `mise run site-smoke` in another terminal with Chrome installed.
-
-Use `mise run platform` for a workspace at the root and `mise run stack check` to exercise the private deployment with disposable accounts. Keep tenant configuration out of the public deployment. The public playground uses a browser worker.
-
-## Deploy
-
-From a clean checkout of the reviewed commit, build and package the app. The package includes tracked source, the generated documentation index, dashboard image and browser runtime. The site environment selects the product homepage. The dedicated preview project builds the same inputs in isolation. See [preview cleanup](../docs/SITE-PREVIEWS.md).
-
-```sh
-mise run site
-source_dir="$(mise run site-package)"
-printf '%s\n' '{"framework":"nextjs","build":{"env":{"PGARBOR_SURFACE":"site"}},"env":{"PGARBOR_SURFACE":"site"}}' > "$source_dir/vercel.json"
-mise exec -- vercel deploy "$source_dir" --archive=tgz --project pgarbor --scope allie-juan-studios --prod --yes
-mise run site-smoke https://pgarbor.vercel.app
-```
-
-Keep compatibility claims aligned with [the parity tracker](../docs/PARITY.md). The [migration plan](../docs/WEB-PLATFORM.md) covers release gates and rollback.
+Review changed outcomes, update the dated comparisons in the compatibility guide and parity tracker, and run `mise run site`. A complete report can include failing cases. Do not replace reference output to improve a score.
