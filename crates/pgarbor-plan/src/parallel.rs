@@ -1261,10 +1261,107 @@ fn restore_nested_append_levels(cx: Cx<'_, '_>, node: &mut PlanNode) {
                     };
                 }
             }
+            // Match PG 18.7 `create_append_path` (`append_startup_cost_compare`) tie-breaking for
+            // equal-cost nested `Parallel Append` children with distinct uncorrelated `InitPlan`s
+            // (`partition_prune:4373`: `InitPlan 2` precedes `InitPlan 1`, keeping positional leaf
+            // scan aliases aligned with rtable order).
+            let first_est = outer.children[0].est;
+            let equal_cost = outer.children.iter().all(|c| {
+                c.est.startup_cost.total_cmp(&first_est.startup_cost).is_eq()
+                    && c.est.total_cost.total_cmp(&first_est.total_cost).is_eq()
+            });
+            if equal_cost {
+                let before_aliases: Vec<Vec<String>> = outer.children.iter().map(collect_leaf_aliases).collect();
+                outer.children.rotate_left(1);
+                for (child, target_aliases) in outer.children.iter_mut().zip(before_aliases) {
+                    let old_aliases = collect_leaf_aliases(child);
+                    if old_aliases.len() == target_aliases.len() {
+                        let pairs: Vec<(String, String)> = old_aliases
+                            .into_iter()
+                            .zip(target_aliases)
+                            .filter(|(old, new)| old != new)
+                            .collect();
+                        if !pairs.is_empty() {
+                            let mut idx = 0usize;
+                            rewrite_leaf_aliases_and_props(child, &pairs, &mut idx);
+                        }
+                    }
+                }
+            }
         }
     }
     for child in node.children_mut() {
         restore_nested_append_levels(cx, child);
+    }
+}
+
+fn collect_leaf_aliases(node: &PlanNode) -> Vec<String> {
+    let mut out = Vec::new();
+    fn walk(n: &PlanNode, out: &mut Vec<String>) {
+        match &n.kind {
+            NodeKind::SeqScan(s) => out.push(s.table.alias.clone()),
+            NodeKind::IndexScan(s) => out.push(s.table.alias.clone()),
+            NodeKind::BitmapHeapScan(s) => out.push(s.table.alias.clone()),
+            _ => {
+                for child in n.children() {
+                    walk(child, out);
+                }
+            }
+        }
+    }
+    walk(node, &mut out);
+    out
+}
+
+fn rewrite_leaf_aliases_and_props(node: &mut PlanNode, pairs: &[(String, String)], idx: &mut usize) {
+    let mut own_alias = None;
+    match &mut node.kind {
+        NodeKind::SeqScan(s) => {
+            if let Some((_, new_alias)) = pairs.get(*idx) {
+                own_alias = Some((s.table.alias.clone(), new_alias.clone()));
+                s.table.alias.clone_from(new_alias);
+            }
+            *idx += 1;
+        }
+        NodeKind::IndexScan(s) => {
+            if let Some((_, new_alias)) = pairs.get(*idx) {
+                own_alias = Some((s.table.alias.clone(), new_alias.clone()));
+                s.table.alias.clone_from(new_alias);
+            }
+            *idx += 1;
+        }
+        NodeKind::BitmapHeapScan(s) => {
+            if let Some((_, new_alias)) = pairs.get(*idx) {
+                own_alias = Some((s.table.alias.clone(), new_alias.clone()));
+                s.table.alias.clone_from(new_alias);
+            }
+            *idx += 1;
+        }
+        _ => {
+            for child in node.children_mut() {
+                rewrite_leaf_aliases_and_props(child, pairs, idx);
+            }
+        }
+    }
+    if let Some((old_alias, new_alias)) = own_alias {
+        node.props = requalify_props(&node.props, &old_alias, &new_alias);
+    } else if !pairs.is_empty() {
+        for prop in &mut node.props {
+            if !matches!(prop.key.as_str(), "Group Key" | "Output" | "Filter" | "Index Cond" | "Sort Key") {
+                continue;
+            }
+            for (old_alias, new_alias) in pairs {
+                match &mut prop.value {
+                    PropValue::Text(t) => *t = requalify_alias(t, old_alias, new_alias),
+                    PropValue::List(items) => {
+                        for t in items {
+                            *t = requalify_alias(t, old_alias, new_alias);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -1368,6 +1465,150 @@ fn partial_agg_per_row_cost(cx: Cx<'_, '_>, agg: &AggregateNode) -> f64 {
     (agg.group_keys.len() as f64 + work) * crate::cost::CPU_OPERATOR_COST
 }
 
+fn is_full_partkey_exprs(st: &PlannerState<'_>, leaf_oid: Oid, group_keys: &[BoundExpr]) -> bool {
+    if group_keys.is_empty() {
+        return false;
+    }
+    let snap = st.ctx.env.snapshot();
+    let mut root_oid = leaf_oid;
+    let mut seen = 0usize;
+    while let Some((parent, _)) = snap.relation(root_oid).and_then(|r| r.partition_of.as_ref()) {
+        if *parent == root_oid || seen > 64 {
+            break;
+        }
+        root_oid = *parent;
+        seen += 1;
+    }
+    if root_oid == leaf_oid {
+        return false;
+    }
+    let Some(rel) = snap.relation(root_oid) else { return false };
+    let Some(pk) = &rel.partition_key else { return false };
+    if pk.columns.is_empty() || pk.columns.iter().any(|&a| a <= 0) {
+        return false;
+    }
+    pk.columns.iter().all(|&attnum| {
+        group_keys.iter().any(|k| {
+            let mut e = k;
+            loop {
+                match &e.kind {
+                    ExprKind::Cast(c) if c.plan.is_noop() => e = &c.arg,
+                    ExprKind::Collate(c) => e = &c.arg,
+                    _ => break,
+                }
+            }
+            matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == attnum)
+        })
+    })
+}
+
+/// Check whether `push_partial_agg_into_append` will push `Partial HashAggregate` inside the
+/// `Append` beneath `Gather` `node` (clearing `Append::rels`). Shared with `explain_names.rs`
+/// so `name_ranges` preserves the parent RTE alias whenever `Partial HashAggregate` stays above
+/// `Parallel Append` (`partition_aggregate:1466,1500`).
+pub(crate) fn will_push_partial_agg_into_append(st: &PlannerState<'_>, node: &PlanNode) -> Option<*const PlanNode> {
+    if !st.ctx.options.enable_partitionwise_aggregate {
+        return None;
+    }
+    let NodeKind::Gather(g) = &node.kind else { return None };
+    if g.single_copy || !g.append_aware {
+        return None;
+    }
+    let cx = Cx { st, subplans: &st.subplans };
+    let (input_ptr, is_full_pw, any_nonpartial, per_row_cost, partial_rows, partial_total, app_ref) =
+        inspect_partial_agg_append(cx, &g.input)?;
+    if is_full_pw && any_nonpartial {
+        return None;
+    }
+    if any_nonpartial && !partial_agg_push_is_cheaper(cx, app_ref, g.workers, per_row_cost, partial_rows, partial_total) {
+        return None;
+    }
+    Some(input_ptr)
+}
+
+fn inspect_partial_agg_append<'a>(
+    cx: Cx<'_, '_>,
+    partial_node: &'a PlanNode,
+) -> Option<(*const PlanNode, bool, bool, f64, f64, f64, &'a crate::plan::AppendNode)> {
+    let NodeKind::Aggregate(a) = &partial_node.kind else { return None };
+    if a.split != AggSplit::Partial
+        || a.strategy != AggStrategy::Hashed
+        || a.group_keys.is_empty()
+        || a.grouping_sets.is_some()
+        || a.having.is_some()
+    {
+        return None;
+    }
+    let sub = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
+    if a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).any(sub) {
+        return None;
+    }
+    let input = match &a.input.kind {
+        NodeKind::Project(p)
+            if p.shown.is_none()
+                && p.scan.is_none()
+                && !p.exprs.iter().any(|e| sub(e) || crate::pushdown::is_volatile(e)) =>
+        {
+            &p.input
+        }
+        _ => &a.input,
+    };
+    let NodeKind::Append(app) = &input.kind else { return None };
+    if app.prune.is_some() || !app.merge.is_empty() || app.children.len() < 2 {
+        return None;
+    }
+    let first_leaf_oid = app.children.first().and_then(|c| {
+        let mut scans = Vec::new();
+        c.driving_scans(&mut scans);
+        scans.first().and_then(|s| match &s.kind {
+            NodeKind::SeqScan(ss) => Some(ss.table.oid),
+            NodeKind::IndexScan(ss) => Some(ss.table.oid),
+            NodeKind::BitmapHeapScan(ss) => Some(ss.table.oid),
+            _ => None,
+        })
+    });
+    let is_full_pw = partial_node.props.iter().any(|p| p.key == FULL_PART_AGG_PROP)
+        || first_leaf_oid.is_some_and(|oid| {
+            crate::partition_agg::is_full_partkey_grouping_prop(cx.st, oid, &partial_node.props)
+                || is_full_partkey_exprs(cx.st, oid, &a.group_keys)
+        });
+    let any_np = app.children.iter().any(|c| is_nonpartial_append_child(cx, c));
+    Some((
+        std::ptr::from_ref(input),
+        is_full_pw,
+        any_np,
+        partial_agg_per_row_cost(cx, a),
+        partial_node.est.rows,
+        partial_node.est.total_cost,
+        app,
+    ))
+}
+
+fn partial_agg_push_is_cheaper(
+    cx: Cx<'_, '_>,
+    app: &crate::plan::AppendNode,
+    workers: u32,
+    per_row_cost: f64,
+    partial_rows: f64,
+    partial_total: f64,
+) -> bool {
+    let mut nonpartial_totals = Vec::new();
+    let mut partial_sum = 0.0_f64;
+    for child in &app.children {
+        let c_total = child.est.total_cost + per_row_cost * child.est.rows.max(1.0);
+        if is_nonpartial_append_child(cx, child) {
+            nonpartial_totals.push(c_total);
+        } else {
+            partial_sum += c_total;
+        }
+    }
+    nonpartial_totals.sort_by(|a, b| b.total_cmp(a));
+    let pushed_total = crate::append::append_nonpartial_cost(&nonpartial_totals, workers.max(1))
+        + partial_sum
+        + 0.5 * crate::cost::CPU_TUPLE_COST * partial_rows.max(1.0);
+    pushed_total < partial_total
+}
+
 /// Push `Partial HashAggregate` below an `Append` directly inside `Gather [Merge]` (running after
 /// `setrefs.rs` so `Finalize` keys/aggs and `Gather.merge` are already resolved). Covers PG 18.7
 /// `partition_aggregate:1207` (sub-partitions), `1281`, `1387`, and `1424`, while keeping
@@ -1382,54 +1623,11 @@ fn push_partial_agg_into_append(cx: Cx<'_, '_>, node: &mut PlanNode) {
     if g.single_copy || !g.append_aware {
         return;
     }
-    let (can_push, is_full_pw, any_nonpartial, per_row_cost, partial_rows, partial_total) = match &g.input.kind {
-        NodeKind::Aggregate(a)
-            if a.split == AggSplit::Partial
-                && a.strategy == AggStrategy::Hashed
-                && !a.group_keys.is_empty()
-                && a.grouping_sets.is_none()
-                && a.having.is_none() =>
-        {
-            let sub = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
-            let no_sub = !a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).any(sub);
-            let input = match &a.input.kind {
-                NodeKind::Project(p)
-                    if p.shown.is_none()
-                        && p.scan.is_none()
-                        && !p.exprs.iter().any(|e| sub(e) || crate::pushdown::is_volatile(e)) =>
-                {
-                    &p.input
-                }
-                _ => &a.input,
-            };
-            let first_leaf_oid = match &input.kind {
-                NodeKind::Append(app) => app.children.first().and_then(|c| {
-                    let mut scans = Vec::new();
-                    c.driving_scans(&mut scans);
-                    scans.first().and_then(|s| match &s.kind {
-                        NodeKind::SeqScan(ss) => Some(ss.table.oid),
-                        NodeKind::IndexScan(ss) => Some(ss.table.oid),
-                        NodeKind::BitmapHeapScan(ss) => Some(ss.table.oid),
-                        _ => None,
-                    })
-                }),
-                _ => None,
-            };
-            let is_full_pw = g.input.props.iter().any(|p| p.key == FULL_PART_AGG_PROP)
-                || first_leaf_oid.is_some_and(|oid| crate::partition_agg::is_full_partkey_grouping_prop(cx.st, oid, &g.input.props));
-            let (ok_app, any_np) = match &input.kind {
-                NodeKind::Append(app) if app.prune.is_none() && app.merge.is_empty() && app.children.len() >= 2 => {
-                    (true, app.children.iter().any(|c| is_nonpartial_append_child(cx, c)))
-                }
-                _ => (false, false),
-            };
-            (no_sub && ok_app, is_full_pw, any_np, partial_agg_per_row_cost(cx, a), g.input.est.rows, g.input.est.total_cost)
-        }
-        _ => (false, false, false, 0.0, 0.0, 0.0),
-    };
-    if !can_push {
+    let Some((_, is_full_pw, any_nonpartial, per_row_cost, partial_rows, partial_total, app_ref)) =
+        inspect_partial_agg_append(cx, &g.input)
+    else {
         return;
-    }
+    };
     // PG 18.7 `planner.c:7604, 8382`: for FULL partitionwise aggregation, `create_partial_grouping_paths`
     // skips any child that has no partial path (`parallel_workers = 0`), invalidating partial
     // partitionwise grouping (`partition_aggregate:1463, 1497`).
@@ -1439,38 +1637,11 @@ fn push_partial_agg_into_append(cx: Cx<'_, '_>, node: &mut PlanNode) {
     }
     // When PARTIAL partitionwise aggregation mixes nonpartial and partial children (or all nonpartial),
     // compare parallel-aware Append cost of pushing vs keeping `Partial HashAggregate` above `Append`.
-    if any_nonpartial {
-        let app_ref = match &g.input.kind {
-            NodeKind::Aggregate(a) => match &a.input.kind {
-                NodeKind::Project(p) => match &p.input.kind {
-                    NodeKind::Append(app) => Some(app),
-                    _ => None,
-                },
-                NodeKind::Append(app) => Some(app),
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(app) = app_ref {
-            let mut nonpartial_totals = Vec::new();
-            let mut partial_sum = 0.0_f64;
-            for child in &app.children {
-                let c_total = child.est.total_cost + per_row_cost * child.est.rows.max(1.0);
-                if is_nonpartial_append_child(cx, child) {
-                    nonpartial_totals.push(c_total);
-                } else {
-                    partial_sum += c_total;
-                }
-            }
-            nonpartial_totals.sort_by(|a, b| b.total_cmp(a));
-            let pushed_total = crate::append::append_nonpartial_cost(&nonpartial_totals, g.workers.max(1))
-                + partial_sum
-                + 0.5 * crate::cost::CPU_TUPLE_COST * partial_rows.max(1.0);
-            if pushed_total >= partial_total {
-                g.input.props.retain(|p| p.key != FULL_PART_AGG_PROP);
-                return;
-            }
-        }
+    if any_nonpartial
+        && !partial_agg_push_is_cheaper(cx, app_ref, g.workers, per_row_cost, partial_rows, partial_total)
+    {
+        g.input.props.retain(|p| p.key != FULL_PART_AGG_PROP);
+        return;
     }
     let mut partial = take(&mut g.input);
     let partial_est = partial.est;
@@ -2528,8 +2699,8 @@ mod tests {
         restore_nested_append_levels(Cx { st: &st, subplans: &subplans }, &mut gnode);
         let NodeKind::Gather(g) = &gnode.kind else { panic!("expected Gather") };
         let NodeKind::Append(outer_app) = &g.input.kind else { panic!("expected outer Append") };
-        assert_eq!(outer_app.children[0].level, 1);
-        assert_eq!(outer_app.children[1].level, 2);
+        assert_eq!(outer_app.children[0].level, 2);
+        assert_eq!(outer_app.children[1].level, 1);
         Ok(())
     }
 }
