@@ -1,0 +1,54 @@
+# PGArbor commercial roadmap
+
+**Decision for the first pilot:** sell managed, disposable development databases to teams that run migrations in pull requests. A reviewer should be able to open a branch, see a change and take an independently verified file offline. The first customer should already spend time coordinating test databases. Production hosting and uptime guarantees come later.
+
+## Why customers would pay
+
+| Alternative | Why teams choose it | What to prove in a head-to-head pilot |
+|---|---|---|
+| [Neon](https://neon.com/pricing) | Managed Postgres, branching and metered compute | Can a reviewer download one branch, disconnect, and reproduce the problem with no server? Measure total time and cost for 20 reviews. |
+| [Supabase](https://supabase.com/pricing) | Integrated backend, Pro from $25/month and team controls | Sell the database review workflow to teams with existing authentication and storage. Avoid building a second backend platform. |
+| [Turso](https://turso.tech/pricing) | Embedded database developer experience | Measure migration changes needed for an existing PostgreSQL-oriented app. Document every unsupported query and difference. |
+| Local Postgres containers | Familiar behavior, no new subscription | Compare setup time, disk footprint, stale environments, support minutes and CI cost against the team's current stack. If native PostgreSQL behavior is essential, recommend that stack. |
+
+Use a matching application fixture and publish the scripts, hardware, sample size and failures. No performance claim until measured. The defensible product is reliable operations, portable artifacts and tight development workflows. Earlier open releases can still be forked.
+
+## Offers to test
+
+USD per workspace. **Coming soon**. No card collection, paid signup or current hosting commitment. These are spending limits to validate with pilots. No automatic overage billing.
+
+| Plan | Monthly / annual | Included | Customer outcome |
+|---|---:|---|---|
+| Local | $0 for qualifying use | CLI, dashboard, SDKs, local files | Develop offline and export without a subscription |
+| Builder | $12 / $120 | 1 member, 2 projects, 5 previews, 30 compute hours, 2 GB storage, 2 GB outbound, 3-day backup retention | One person can share a reproducible preview and recover a mistaken change |
+| Team | $29 / $290 | 5 members, 5 projects, 15 previews, 80 compute hours, 5 GB storage, 5 GB outbound, 7-day retention | PR automation, branch access, audit trail, spending caps and restore drills |
+| Commercial | Quote after discovery | Separate software rights and optional managed support | Negotiate redistribution, deployment, support and procurement needs explicitly |
+
+Monthly allowance reset applies to annual plans too. Meter active worker time and measured physical storage, including space retained by deleted branches. Define a compute hour against a fixed worker size before a pilot. Never multiply shared storage by logical branch count. Warn at 80%, stop additional provisioning at 100%, preserve an export window, and require a human upgrade decision. Do not promise free perpetual cloud storage.
+
+## Will it make money?
+
+Run `python3 cloud/billing.py`. Model a US domestic card at [2.9% + $0.30](https://stripe.com/pricing) plus [0.7% Billing](https://stripe.com/billing/pricing). Confirm the actual account, geography and payment mix before launch. Illustrative infrastructure costs are $0.025 per active worker hour, $0.18 per GB-month including backups, $0.08 per GB outbound and $0.35 per workspace for shared operations. Support reserve is $0.50 Builder and $1.50 Team. None of these infrastructure assumptions is a vendor quote. Replace them with billed amounts, idle capacity, restore traffic and loaded support time.
+
+| Per workspace month | Revenue | Direct costs | Contribution | Margin | Double resource and support cost |
+|---|---:|---:|---:|---:|---:|
+| Builder monthly | $12.00 | $2.85 | $9.15 | 76.2% | 61.5% |
+| Builder annual | $10.00 | $2.51 | $7.50 | 75.0% | 57.3% |
+| Team monthly | $29.00 | $6.49 | $22.51 | 77.6% | 61.1% |
+| Team annual | $24.17 | $6.05 | $18.12 | 75.0% | 55.1% |
+
+At 70% Builder and 30% Team, all monthly, weighted contribution is $13.16. At $5,000 monthly fixed operating expense, break-even is 381 paid workspaces using unrounded contributions. A three-month acquisition payback caps blended acquisition cost near $39. These calculations exclude tax, refunds, chargebacks, bad debt, credits, currency conversion and churn. They estimate contribution and a scenario for fixed-cost coverage, not profit. At $60/hour the Team support allowance buys 90 seconds per workspace per month. If measured support exceeds that budget, automate onboarding or reprice before expansion.
+
+## License boundary
+
+Adopt [PolyForm Small Business 1.0.0](https://polyformproject.org/licenses/small-business/1.0.0) prospectively for new first-party work across the engine, SDKs, tools, plugins and hosted code. Describe it as source-available. The company test includes controlled affiliates, fewer than 100 employees and contractors, and less than USD 1 million of prior-tax-year revenue adjusted from 2019 dollars using the license's CPI rule. Do not assume that all hobby, education, public-sector or nonprofit uses qualify.
+
+Preserve prior [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) grants and third-party notices. A source-available change cannot reclaim rights previously granted. Cloud subscriptions cover a service. They do not automatically extend software rights. Before selling any other license, audit contribution provenance, establish a contributor agreement that permits commercial licensing, verify rights to existing contributions and reference data, and have counsel review terms, entity ownership, trademarks and distribution. Decide separately whether to grant personal-use rights. Do not offer rights the company cannot grant.
+
+## Launch gates in order
+
+1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.
+2. **Private network pilot.** Resolve [TLS #235](https://github.com/alliecatowo/pgarbor/issues/235), isolated worker placement, fenced ownership, identity, SQL roles, per-branch revocation, audit redaction and independent review before accepting remote users. Enforce resource ceilings. Track [memory #238](https://github.com/alliecatowo/pgarbor/issues/238) and [space reclamation #234](https://github.com/alliecatowo/pgarbor/issues/234).
+3. **Recovery and correctness.** Restore an encrypted, off-worker backup onto a fresh volume. Measure loss and recovery time, stop stale writers, test billing-system failure and demonstrate export under suspension. Track [recovery #190](https://github.com/alliecatowo/pgarbor/issues/190), [upstream tests #188](https://github.com/alliecatowo/pgarbor/issues/188) and [client checks #189](https://github.com/alliecatowo/pgarbor/issues/189). Limit support to demonstrated development workflows.
+4. **Demand and economics.** Five design partners, three repeat reviews within a week, two willing to pay, one full shadow invoice cycle, realized direct margin at least 70% across a realistic mix and at least 50% under double cost. If demand fails, interview dropouts. If margin fails, reduce idle compute and tighten allowances before changing price.
+5. **Paid preview.** Require approved terms, privacy and retention policy, abuse response, tax treatment, cancellation and deletion flows, on-call ownership and reconciliation of payment retries, signed event delivery and reversals. Keep live Stripe disabled until separate authorization. Review churn, support time, conversion, gross margin and contribution every month.
