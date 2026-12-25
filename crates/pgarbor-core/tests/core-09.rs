@@ -26,6 +26,7 @@ fn sess(id: i32) -> Arc<SessionShared> {
         client_port: None,
         server_addr: None,
         server_port: None,
+        tls: None,
         backend_start_ms: 0,
         cancel_key: vec![0; 4],
         interrupts: Interrupts::new(),

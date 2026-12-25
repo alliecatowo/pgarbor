@@ -220,6 +220,67 @@ impl ServerConfig {
     }
 }
 
+// PostgreSQL reports OpenSSL cipher names and symmetric key sizes.
+fn cipher_stats(suite: rustls::CipherSuite) -> Result<(&'static str, i32)> {
+    use rustls::CipherSuite::*;
+    Ok(match suite {
+        TLS13_AES_128_GCM_SHA256 => ("TLS_AES_128_GCM_SHA256", 128),
+        TLS13_AES_256_GCM_SHA384 => ("TLS_AES_256_GCM_SHA384", 256),
+        TLS13_CHACHA20_POLY1305_SHA256 => ("TLS_CHACHA20_POLY1305_SHA256", 256),
+        TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 => ("ECDHE-RSA-AES128-GCM-SHA256", 128),
+        TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => ("ECDHE-RSA-AES256-GCM-SHA384", 256),
+        TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 => ("ECDHE-RSA-CHACHA20-POLY1305", 256),
+        TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256 => ("ECDHE-ECDSA-AES128-GCM-SHA256", 128),
+        TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 => ("ECDHE-ECDSA-AES256-GCM-SHA384", 256),
+        TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 => ("ECDHE-ECDSA-CHACHA20-POLY1305", 256),
+        _ => return Err(PgError::unimplemented("WIRE-17", "TLS cipher statistics")),
+    })
+}
+
+fn display_dn(name: &x509_parser::x509::X509Name<'_>) -> Option<String> {
+    use x509_parser::objects::{oid2abbrev, oid_registry};
+    let mut text = String::new();
+    for attr in name.iter_attributes() {
+        let Ok(label) = oid2abbrev(attr.attr_type(), oid_registry()) else { continue };
+        let Ok(value) = attr.as_str() else { continue };
+        text.push('/');
+        text.push_str(label);
+        text.push('=');
+        for c in value.chars() {
+            if c.is_control() { text.extend(c.escape_default()); } else { text.push(c); }
+        }
+        if text.len() >= 63 {
+            text.truncate(text.floor_char_boundary(63));
+            break;
+        }
+    }
+    (!text.is_empty()).then_some(text)
+}
+
+/// Capture once after authentication. Catalog scans never lock the TLS connection.
+pub(crate) fn session_stats(stream: &Stream) -> Result<Option<pgarbor_common::serverstats::TlsStats>> {
+    use pgarbor_common::serverstats::TlsStats;
+    let Stream::Tls { state, .. } = stream else { return Ok(None) };
+    let session = state.lock().map_err(|_| PgError::internal("TLS session unavailable"))?;
+    let version = match session.protocol_version() {
+        Some(rustls::ProtocolVersion::TLSv1_2) => "TLSv1.2",
+        Some(rustls::ProtocolVersion::TLSv1_3) => "TLSv1.3",
+        _ => return Err(PgError::internal("missing negotiated TLS version")),
+    };
+    let suite = session.negotiated_cipher_suite().ok_or_else(|| PgError::internal("missing negotiated TLS cipher"))?;
+    let (cipher, bits) = cipher_stats(suite.suite())?;
+    let mut stats = TlsStats { version, cipher, bits, client_dn: None, client_serial: None, issuer_dn: None };
+    if let Some(leaf) = session.peer_certificates().and_then(|chain| chain.first()) {
+        let Ok(([], cert)) = x509_parser::parse_x509_certificate(leaf.as_ref()) else {
+            return Err(PgError::internal("cannot read verified client certificate"));
+        };
+        stats.client_dn = display_dn(cert.subject());
+        stats.issuer_dn = display_dn(cert.issuer());
+        stats.client_serial = Some(cert.serial.to_string());
+    }
+    Ok(Some(stats))
+}
+
 // rustls has already checked the chain, client purpose and proof of possession.
 // Read only the verified leaf. Never use a subject string, issuer or SAN as a fallback.
 pub(crate) fn permits_role(stream: &Stream, policy: ClientCert, role: &str) -> bool {

@@ -235,6 +235,11 @@ impl Database {
         stack::deep(|| bootstrap::connect_session(self, branch, opts))
     }
 
+    /// Wire entry point. Register negotiated TLS metadata before login triggers run.
+    pub fn session_on_tls(&self, branch: &BranchRef, opts: SessionOptions, tls: pgarbor_common::serverstats::TlsStats) -> Result<Session> {
+        stack::deep(|| bootstrap::connect_client(self, branch, opts, Some(tls)))
+    }
+
     /// Like [`Database::session`] with the default branch when `branch` is `None`. The default
     /// branch is the one set with `set_default_branch`; without one, the initial branch name of the
     /// open options is used.

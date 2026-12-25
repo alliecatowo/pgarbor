@@ -34,5 +34,5 @@ Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/
 
 - Unsupported operations typically return SQLSTATE `0A000`. Look for `pgarbor-unimplemented:` in the detail.
 - Serializable conflict detection is experimental. On `40001`, retry the entire transaction and recheck business rules.
-- Keep the wire listener on loopback. [Require TLS](/docs/cli#require-tls) to test encrypted clients. You can [require client certificates](/docs/cli#require-client-certificates) and [check revocation lists](/docs/cli#revoke-a-client-certificate). Clients can [require SCRAM channel binding](/docs/cli#bind-scram-to-the-server-certificate) on supported TLS connections.
+- Keep the wire listener on loopback. [Require TLS](/docs/cli#require-tls) to test encrypted clients and [inspect active sessions](/docs/cli#inspect-live-tls-sessions) in `pg_stat_ssl`. You can [require client certificates](/docs/cli#require-client-certificates) and [check revocation lists](/docs/cli#revoke-a-client-certificate). Clients can [require SCRAM channel binding](/docs/cli#bind-scram-to-the-server-certificate) on supported TLS connections.
 - The WebAssembly database is memory-only. These suite counts do not measure the browser build.

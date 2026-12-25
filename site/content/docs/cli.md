@@ -57,6 +57,29 @@ Expect `on` and `TLSv1.3`. Check the negotiated protocol with `\conninfo` in psq
 - **Authentication is separate.** Local roles without passwords still use the default local trust behavior. Set a role password before requiring `--auth scram-sha-256`.
 - **Branch leases** inherit the active server's TLS policy. A standalone `branch exec` starts its own plaintext loopback listener. TLS listeners reject `--socket-dir` and `--transcript`.
 
+## Inspect live TLS sessions
+
+Run this in psql to check the actual handshake of the current connection.
+
+```sql
+SELECT ssl, version, cipher, bits, client_dn, client_serial, issuer_dn
+FROM pg_stat_ssl
+WHERE pid = pg_backend_pid();
+```
+
+On an encrypted connection, expect `ssl = true`, a negotiated version such as `TLSv1.3`, a cipher name and its key size. The client certificate fields stay NULL unless the client presented a certificate. Plain TCP and Unix sockets report `ssl = false` and NULL details. An embedded session has no wire connection of its own.
+
+To find clients still using plaintext, join the [PostgreSQL statistics views](https://www.postgresql.org/docs/18/monitoring-stats.html#MONITORING-PG-STAT-SSL-VIEW) on the backend PID.
+
+```sql
+SELECT a.pid, a.usename, a.application_name, a.client_port
+FROM pg_stat_ssl s
+JOIN pg_stat_activity a USING (pid)
+WHERE NOT s.ssl AND a.client_port > 0;
+```
+
+The port filter excludes local Unix sockets. Results cover the current branch and the roles whose activity you can inspect. A role with `pg_read_all_stats` can see all client connections on that branch. Certificate names are shortened to 63 bytes for display. Use the issuer and exact numeric serial to check a certificate against the CA's records.
+
 ## Bind SCRAM to the server certificate
 
 When you use a SCRAM password over TLS, PGArbor offers [SCRAM-SHA-256-PLUS](https://www.postgresql.org/docs/18/sasl-authentication.html) first if it can compute the server certificate digest. This ties the password exchange to the certificate your client saw. Keep `sslmode=verify-full` to check the issuer and hostname as well.
