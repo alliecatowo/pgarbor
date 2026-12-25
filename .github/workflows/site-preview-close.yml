@@ -4,7 +4,19 @@ on:
   pull_request:
     branches: [main]
     types: [closed]
-    paths: ['site/**']
+    paths:
+      - 'site/content/**'
+      - 'console/app/**'
+      - 'console/components/**'
+      - 'console/lib/**'
+      - 'console/public/**'
+      - 'console/runtime/**'
+      - 'console/scripts/runtime.mjs'
+      - 'console/package.json'
+      - 'console/pnpm-lock.yaml'
+      - 'console/next.config.ts'
+      - 'dashboard/console.png'
+      - '.mise/tasks/site*'
 permissions: {}
 jobs:
   notify:

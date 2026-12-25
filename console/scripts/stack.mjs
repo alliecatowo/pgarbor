@@ -73,8 +73,8 @@ function launch(bin, args, env, cwd) {
 function running() {
   if (stopping || children.some((c) => c.exited)) throw Error();
 }
-async function waitUntil(fn) {
-  for (let i = 0; i < 300; i++) {
+async function waitUntil(fn, attempts = 300) {
+  for (let i = 0; i < attempts; i++) {
     running();
     if (await fn()) return;
     await delay(100);
@@ -93,7 +93,15 @@ async function main() {
     )
       throw Error();
   const mode = process.argv[2];
-  if (!["capacity", "start", "backup", "backup-status"].includes(mode))
+  if (
+    ![
+      "capacity",
+      "start",
+      "backup",
+      "backup-status",
+      "record-restore",
+    ].includes(mode)
+  )
     throw Error();
   privatePath(file("identity.json"));
   const {
@@ -139,11 +147,17 @@ async function main() {
     if (pid[3] !== dbPort || pid[7]?.trim() !== "ready") throw Error();
     process.kill(Number(pid[0]), 0);
   }
-  if (mode === "backup" || mode === "backup-status") {
+  if (
+    mode === "backup" ||
+    mode === "backup-status" ||
+    mode === "record-restore"
+  ) {
     stage =
-      mode === "backup"
-        ? "archive projects (check archive.json, running stack and storage access)"
-        : "verify the latest backup (check freshness, binding and remote digest)";
+      mode === "record-restore"
+        ? "match a private restore report to the latest backup"
+        : mode === "backup"
+          ? "archive projects (check archive.json, running stack and storage access)"
+          : "verify the latest backup (check freshness, binding and remote digest)";
     await archiveStack({
       mode,
       file,
@@ -246,6 +260,17 @@ async function main() {
   control("apply");
   control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
   running();
+  let socket;
+  if (process.env.PGARBOR_STACK_COMPUTE === "docker") {
+    stage = "start isolated SQL runner";
+    socket = file("sql-" + randomBytes(5).toString("hex") + ".sock");
+    launch(process.execPath, ["scripts/compute.mjs"], {
+      ...base,
+      HOME: process.env.HOME,
+      PGARBOR_COMPUTE_SOCKET: socket,
+    });
+    await waitUntil(() => existsSync(socket), 1350);
+  }
   stage = "start worker and console";
   launch(process.execPath, ["worker/start.mjs", "start"], {
     ...base,
@@ -258,6 +283,7 @@ async function main() {
     {
       ...base,
       PGARBOR_TENANTS: tenants,
+      PGARBOR_COMPUTE_SOCKET: socket,
       PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,
     },

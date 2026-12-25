@@ -1,14 +1,16 @@
 # PGArbor Console
 
-[Open the console](https://pgarbor-console.vercel.app/) · [Platform plan](../docs/PLATFORM.md) · [Private worker tools](../cloud/)
+[Open the console](https://pgarbor.vercel.app/console) · [Platform plan](../docs/PLATFORM.md) · [Private worker tools](../cloud/)
 
 The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. The sandbox runs SQL locally in a dedicated worker. Each tab starts with a fresh festival database. Refreshing or resetting the page discards it. Results show up to 100 rows per statement. Comparisons cover tables of up to 500 rows each.
 
 [Run a private team workspace](STACK.md) with `mise run stack`. Test sign-in, project creation and restart with `mise run stack check`.
 
+For a ready team project, [run SQL on the private server](STACK.md#run-sql-on-the-private-server) to test a script against a disposable native copy. Choose **Open in SQL** to work with a longer-lived browser branch instead.
+
 ### Explore the festival
 
-The [playground link](https://pgarbor-console.vercel.app/?playground=festival) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](../site/static/festival.js), copied alongside the engine by `mise run platform`.
+The [playground link](https://pgarbor.vercel.app/demo) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](runtime/festival.js), copied alongside the engine by `mise run platform`.
 
 To verify the handoff from a running site, run `cd console && mise exec -- node scripts/playground.mjs http://127.0.0.1:3000 http://127.0.0.1:8149` with both apps running and the CLI built. The test downloads a file, checks both branches in the CLI and compares them in the console.
 
@@ -16,7 +18,7 @@ Run the opening query, switch to **Chart** and choose **tickets** as the value t
 
 ## Preview a migration
 
-In the [SQL editor](https://pgarbor-console.vercel.app/), select **Preview SQL**. The preview starts with your current editor text. Paste a script or select **Open .sql** to read a UTF-8 file up to 256 KiB. Use the download icon to save the script for source control. Here is a change to try on the festival data.
+In the [SQL editor](https://pgarbor.vercel.app/console), select **Preview SQL**. The preview starts with your current editor text. Paste a script or select **Open .sql** to read a UTF-8 file up to 256 KiB. Use the download icon to save the script for source control. Here is a change to try on the festival data.
 
 ```sql
 CREATE TABLE price_changes (show_id int, new_price int);
@@ -364,7 +366,7 @@ The worker has no inbound port. The limits apply to the entire worker. This conf
 
 ## Recover private projects
 
-For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
+For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). Run the [separate-host restore check](STACK.md#test-recovery-on-a-separate-host) to verify every ready image against the saved inventory. The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
 
 Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
 

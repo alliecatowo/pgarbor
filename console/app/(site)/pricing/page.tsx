@@ -1,0 +1,48 @@
+import Plans from "@/components/plans";
+import Link from "next/link";
+import { Frame } from "../frame";
+export const metadata = { title: "Pricing" };
+export default function Pricing() {
+  return (
+    <Frame>
+      <div className="bound rates">
+        <p className="kicker">PGArbor Cloud · Coming soon</p>
+        <h1>
+          Price the way
+          <br />
+          your team works.
+        </h1>
+        <p className="lede">
+          Start on your machine. Estimate a shared workspace for private
+          previews, managed compute and recovery. All prices are proposals.
+        </p>
+        <section className="local">
+          <div>
+            <b>Local · $0 for eligible use</b>
+            <p>Run the CLI, dashboard and bindings on your own hardware.</p>
+          </div>
+          <Link href="/docs/quickstart/">Install PGArbor →</Link>
+        </section>
+        <Plans />
+        <div className="prose">
+          <h2>What happens at the limit?</h2>
+          <p>
+            We plan to warn you before a cap and pause new work at the limit. No
+            automatic overages.{" "}
+            <Link href="/docs/platform/">Explore the private pilot</Link>.
+          </p>
+          <h2>Who can use the local edition?</h2>
+          <p>
+            New first-party work uses PolyForm Small Business 1.0.0. Review the
+            worker and revenue thresholds, related companies and earlier grants
+            in the{" "}
+            <a href="https://github.com/alliecatowo/pgarbor/blob/main/LICENSING.md">
+              licensing guide
+            </a>
+            . Contact the maintainers for separate terms if needed.
+          </p>
+        </div>
+      </div>
+    </Frame>
+  );
+}

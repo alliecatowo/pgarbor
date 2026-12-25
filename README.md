@@ -1,6 +1,6 @@
 <div align="center">
 
-<a href="https://pgarbor.vercel.app/"><img src="site/static/arbor.png" width="390" alt="An oak and its offshoots on three linked islands"></a>
+<a href="https://pgarbor.vercel.app/"><img src="console/public/arbor.png" width="390" alt="An oak and its offshoots on three linked islands"></a>
 
 # PGArbor
 
@@ -8,7 +8,7 @@
 
 One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compatibility in progress
 
-[**Try live SQL**](https://pgarbor-console.vercel.app/?playground=festival) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Team setup](console/#team-project-pilot) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
+[**Try live SQL**](https://pgarbor.vercel.app/demo) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Team setup](console/#team-project-pilot) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
 
 [![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver&color=197346)](https://github.com/alliecatowo/pgarbor/releases)
@@ -24,7 +24,7 @@ PGArbor is an embedded relational database. Put your app's data in a `.pga` file
 
 ## Try it in one minute
 
-[Open the browser playground](https://pgarbor-console.vercel.app/?playground=festival), choose **Examples → Raise ticket prices** on `preview`, then press **Run SQL**. Choose **Sales by stage** and run it again. Canopy rises from 72,675 to 81,550 while `main` keeps the original prices. [Compare the rows and save both branches](https://pgarbor.vercel.app/docs/playground/).
+[Open the browser playground](https://pgarbor.vercel.app/demo), choose **Examples → Raise ticket prices** on `preview`, then press **Run SQL**. Choose **Sales by stage** and run it again. Canopy rises from 72,675 to 81,550 while `main` keeps the original prices. [Compare the rows and save both branches](https://pgarbor.vercel.app/docs/playground/).
 
 For a persistent database, clone this repo and build the CLI with [mise](https://mise.jdx.dev/) and the pinned Rust toolchain. Run the example in a fresh checkout.
 
@@ -46,7 +46,7 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 
 ## Manage files from your browser
 
-[Open the web console](https://pgarbor-console.vercel.app/) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
+[Open the web console](https://pgarbor.vercel.app/console) and choose **Files**. Open a trusted local development file, try a migration on a branch and save a complete `.pga` copy. [Check both branches with the CLI](https://pgarbor.vercel.app/docs/platform/).
 
 Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.
 
@@ -56,7 +56,7 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 
 One API change, one UI change, one database snapshot. In the [private Next.js pilot](console/#team-project-pilot), an organization owner enables projects for a team. The team can then pin both pull requests to a verified file. Reviewers can inspect the proposed SQL on a private copy and take the database offline.
 
-[Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot)
+[Run SQL on the private server](console/STACK.md#run-sql-on-the-private-server) · [Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot)
 
 The public console runs in your browser. Team sharing requires a private deployment. Managed subscriptions are coming soon.
 
@@ -70,7 +70,7 @@ The public console runs in your browser. Team sharing requires a private deploym
 | `mise run stack` | Start the [private team workspace](console/STACK.md) with PostgreSQL and a worker |
 | `mise run platform` | Run the [Next.js console](console/) on loopback |
 | `mise run test` | Test the Rust workspace, Go bindings, MCP and team console |
-| `mise run site` | Assemble the Zola site, editor and WASM engine |
+| `mise run site` | Build the Next.js product site, docs and SQL workspace |
 | `mise run native` | Package and verify the CLI, Node and Python bindings |
 | `mise run pricing` | Compare the plan catalog with an authenticated Stripe sandbox |
 

@@ -1,31 +1,23 @@
-# Publishing PGArbor
+# PGArbor web platform
 
-Zola generates the [product site](https://pgarbor.vercel.app/) and the [GitHub Pages docs](https://alliecatowo.github.io/pgarbor/docs/) from the same Markdown. Pages opens the guide by default and preserves the old demo URL. Vercel serves the landing page at the root. The local console stays on the user's machine. Only its example screenshot is published.
+The [Next.js app](../console/) owns the homepage, documentation, search, proposed pricing, browser SQL and private workspaces. Edit guides under [content/docs](content/docs). Keep each guide's title and weight, use root-relative links and run the browser checks. GitHub Pages preserves old links with redirects.
 
-## Preview
+## Develop
 
-Run from the repository root. [mise](https://mise.jdx.dev/) selects the pinned Zola, Rust, Node, Python and wasm-bindgen versions.
+Run `mise install` and `mise run site dev`. Open [the product site](http://127.0.0.1:8149/) or [the workspace](http://127.0.0.1:8149/console). Restart after changing Markdown to regenerate the search index. Run `mise run site-smoke` in another terminal with Chrome installed.
 
-```sh
-mise install
-mise run site -- --base-url http://127.0.0.1:8149
-mise exec -- python3 -m http.server -b 127.0.0.1 -d site/public 8149
-```
+Use `mise run platform` for a workspace at the root and `mise run stack check` to exercise the private deployment with disposable accounts. Keep tenant configuration out of the public deployment. The public playground uses a browser worker.
 
-The build checks links, runs the WebAssembly smoke test and copies browser assets into the generated site. Zola alone omits the engine and console screenshot. Open the preview and check that raising festival ticket prices on preview leaves prices unchanged on main. Check mobile layout, docs search and code copying.
+## Deploy
 
-## Publish
-
-The Pages workflow builds on relevant changes to main. Vercel production is a separate explicit static deployment. Confirm the project and team before deploying. Only upload the generated directory.
+From a clean checkout of the reviewed commit, build and package the app. The package includes tracked source, the generated documentation index, dashboard image and browser runtime. The site environment selects the product homepage. The dedicated preview project builds the same inputs in isolation. See [preview cleanup](../docs/SITE-PREVIEWS.md).
 
 ```sh
-mise exec -- vercel project inspect pgarbor --scope allie-juan-studios --non-interactive
-mise run site -- --base-url https://pgarbor.vercel.app
-mise exec -- vercel deploy site/public --project pgarbor --scope allie-juan-studios --prod --yes
+mise run site
+source_dir="$(mise run site-package)"
+printf '%s\n' '{"framework":"nextjs","build":{"env":{"PGARBOR_SURFACE":"site"}},"env":{"PGARBOR_SURFACE":"site"}}' > "$source_dir/vercel.json"
+mise exec -- vercel deploy "$source_dir" --archive=tgz --project pgarbor --scope allie-juan-studios --prod --yes
+mise run site-smoke https://pgarbor.vercel.app
 ```
 
-Keep measured results in sync with [the parity tracker](../docs/PARITY.md). Preserve the revision and distinguish the recorded corpus from upstream test files. Geist is distributed under the [SIL Open Font License](static/geist-LICENSE.txt).
-
-## Browser regression check
-
-With Google Chrome installed, run `mise run site-smoke http://127.0.0.1:8149 chrome`. For Playwright Chromium run `mise exec -- uv run --no-project --with playwright==1.66.0 playwright install chromium` and omit the final `chrome` argument. The test creates only temporary in-browser data.
+Keep compatibility claims aligned with [the parity tracker](../docs/PARITY.md). The [migration plan](../docs/WEB-PLATFORM.md) covers release gates and rollback.

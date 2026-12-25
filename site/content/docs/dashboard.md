@@ -5,11 +5,11 @@ weight = 15
 
 Open a directory of PGArbor files in a local web console. You can create databases, inspect tables, run SQL and compare branches. The dashboard launches the CLI on your machine. Files persist after the browser closes.
 
-![The SQL editor on a branch with inventory results](../../console.png)
+![The SQL editor on a branch with inventory results](/console.png)
 
 ## Start the console
 
-With the [CLI installed](@/docs/quickstart.md) and Node.js 22.12+ on your PATH, open a terminal in a trusted directory of disposable databases and run
+With the [CLI installed](/docs/quickstart/) and Node.js 22.12+ on your PATH, open a terminal in a trusted directory of disposable databases and run
 
 ```sh
 pgarbor dashboard start

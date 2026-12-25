@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { checkObjectStore } from "./archive-s3-check.mjs";
 import { coverage } from "../lib/coverage.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -139,6 +140,7 @@ export async function checkArchive({ env, file, download, inspect }) {
     (await readdir(file("."))).some((name) => name.endsWith(".pgpass")),
     false,
   );
+  await checkObjectStore({ file, run, recipient, identity, env, inspect });
   const keys = JSON.parse(await readFile(file("keys.json")));
   assert.equal(
     run(

@@ -38,21 +38,24 @@ try {
     await editor.click();
     const statement = "SELECT 287;";
     await page.keyboard.insertText("SELECT 1/0; " + statement);
-    for (const _ of statement) await page.keyboard.press("Shift+ArrowLeft");
+    for (let i = 0; i < statement.length; i++)
+      await page.keyboard.press("Shift+ArrowLeft");
     await page.keyboard.press("Control+Enter");
     await expect(result.locator("td").first()).toHaveText("287");
     await expect(editor).toContainText("SELECT 1/0;");
     if (width === 1370 && process.argv[3]) {
       const lab = await browser.newPage();
       await lab.goto(new URL("demo/", process.argv[3]).href);
-      await expect(lab.locator("#output")).toContainText("Velvet Circuit", {
+      await expect(lab.locator(".results")).toContainText("72675", {
         timeout: 60000,
       });
-      await lab.selectOption("#sample", { label: "Raise ticket prices" });
-      await lab.click("#run");
-      await expect(lab.locator("#output")).toContainText("UPDATE 2");
+      await lab.getByRole("button", { name: "Examples" }).click();
+      await lab.getByRole("menuitem", { name: "Raise ticket prices" }).click();
+      await lab.getByRole("button", { name: "Run SQL" }).click();
+      await expect(lab.locator(".results tbody tr")).toHaveCount(2);
+      await lab.getByRole("button", { name: "Files" }).click();
       const download = lab.waitForEvent("download");
-      await lab.click("#save");
+      await lab.getByRole("button", { name: "Save .pga copy" }).click();
       const path = await (await download).path();
       const bin =
         process.env.PGARBOR_BIN ||

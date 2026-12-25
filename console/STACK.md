@@ -69,6 +69,47 @@ The backup command checks the database binding, serializes writers and creates a
 
 The status command checks the current identity, destination, recipient and age since the dump began. It reads the entire encrypted object back and compares SHA-256, so budget for storage reads and egress. An unavailable or stale backup exits nonzero. A successful read-back cannot prove the recovery key works. Run the [isolated restore procedure](README.md#recover-private-projects) regularly with the independently retained `object` and `digest`. The stack check exercises this procedure on disposable storage and compares the restored project with the browser download byte for byte.
 
+### Test recovery on a separate host
+
+Use a newly generated stack receipt from an independently protected log. The receipt includes an aggregate fingerprint of ready files captured in the same transaction snapshot as the dump. Older receipts still work with manual quarantine. An empty snapshot cannot demonstrate file recovery.
+
+Run this on an isolated recovery machine with an encrypted scratch volume. Use a trusted matching checkout and a non-root account. Supply absolute paths to a private receipt and an age identity owned by that account with mode 0600. Keep the decryption key off the writer. Set the same archive name as the writer, with a separate read-only rclone configuration. For example, from the repository root run
+
+```sh
+export PGARBOR_ARCHIVE=vault:pgarbor/studio
+export RCLONE_CONFIG="$HOME/private/rclone.conf"
+export PGARBOR_IDENTITY="$HOME/private/restore-key"
+mise run platform restore-check "$HOME/private/latest-backup.json"
+```
+
+The command initializes a temporary PostgreSQL 18.7 cluster on a private Unix socket. It ignores ambient database settings, checks the downloaded ciphertext, decrypts into quarantine and runs the native verifier over each ready file. It compares a SHA-256 inventory of ordered project IDs, team IDs, generations, byte counts and file digests with the original receipt. It stops and removes the scratch cluster before printing JSON. If startup or shutdown fails, inspect the recovery machine for a remaining cluster before retiring the scratch volume.
+
+Retain the object and digest with the execution date, project count, recovered bytes, `snapshotAgeMs` and `elapsedMs`. The first duration measures time since the snapshot when the check began. The second includes cluster startup, remote reads, verification and teardown. Neither measures full service cutover or establishes an SLA. A separate exercise must recover access control, reconcile jobs and verify application traffic. Keep the receipt itself private.
+
+### Use Cloudflare R2 for the archive
+
+Use a private bucket dedicated to one recovery boundary and [configure rclone for R2](https://developers.cloudflare.com/r2/examples/rclone/). Configure the same remote name on both hosts. Set `type = s3`, `provider = Cloudflare`, the bucket's S3 endpoint and `no_check_bucket = true` for object-scoped credentials. Use separate [bucket-scoped credentials](https://developers.cloudflare.com/r2/api/tokens/) for the writer and recovery host. Configure retention at the provider and test it before relying on the archive.
+
+Run `mise run stack backup` and `mise run stack backup-status` on the writer. Transfer the independent receipt through a trusted channel and run the recovery check above on the other machine. Confirm project counts and bytes against the original inventory. Repeat with disposable fixtures after credential rotation. The automated stack test uses an authenticated loopback S3 server. Live R2 recovery remains a deployment check.
+
+### Record a successful restore
+
+On the isolated recovery machine, save the JSON output of the drill to a fresh private file. Keep the original report and log for auditing.
+
+```sh
+umask 077
+mise run platform restore-check "$HOME/private/latest-backup.json" > "$HOME/private/drill-result.json"
+```
+
+Transfer only the successful result through an authenticated operator channel. Keep the recovery key and read-only storage credentials on the recovery machine. On the stack host, verify provenance and copy the result to a file owned by the stack operator with mode 0600. Then run
+
+```sh
+mise run stack record-restore "$HOME/private/drill-result.json"
+mise run stack backup-status
+```
+
+The first command records the operator's assertion. It compares the archive identity, checksum, timing, project count and byte count with the latest receipt. The report has no digital signature. Accept it only from a trusted operator. A new archive needs its own check. The second command rechecks the stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
+
 ## Check team coverage
 
 In **Teams → Database projects**, owners and admins who belong to the team can expand the backup summary. Choose **Refresh projects** after an operator check. Times use UTC. Only ready projects count toward coverage.
@@ -81,6 +122,36 @@ In **Teams → Database projects**, owners and admins who belong to the team can
 | Backup overdue | The archive has aged beyond the limit set when it was written. |
 | Backup check failed | A subsequent receipt or storage check failed. Investigate with the operator before relying on the copy. |
 
+Expand the summary to see **Restore tested** when an operator recorded a successful drill for this archive and at least one current team file matches. The time covers the entire archive. A failed checksum hides this result. Outside projects still require a new backup. The console exposes neither cross-team counts nor recovery credentials.
+
 The report and the encrypted dump use the same PostgreSQL snapshot. A build completed later stays outside the archive until the next backup. The console matches the team, project ID and build generation. Queued and failed jobs have no ready image to recover.
 
 The Next.js server reads local `coverage.json` and a per-archive check result from the private state directory. Protect these files with the receipts. Each team receives only the matching project IDs, timestamps and status. The console does not contact storage. Schedule `backup-status` to detect changes after upload. A green checksum alone cannot establish that decryption and restore will succeed.
+
+## Run SQL on the private server
+
+For a trusted pilot group using disposable fixtures, enable the optional runner on a dedicated host with Docker and Linux amd64 container support. Restart the stack with the following command.
+
+```sh
+PGARBOR_STACK_COMPUTE=docker mise run stack
+```
+
+The stack account needs local Docker access. The runner uses the account's default Docker configuration. It pulls the pinned [PGArbor image](scripts/compute.mjs) if absent. Keep the private directory path short enough for a Unix socket. To disable the runner, stop the stack and start it without the variable.
+
+In **Teams**, choose **Run on server** next to a ready orchard project. Try the following two statements together. Then select just the last statement and press Cmd/Ctrl+Enter.
+
+```sql
+UPDATE varieties SET stock = 0;
+SELECT sum(stock) AS total FROM varieties;
+```
+
+The first run returns zero. The second returns 269 because every run starts with the stored project. For edits you want to keep, use **Open in SQL** and save a local copy.
+
+### How a run works
+
+1. The Next.js route checks the session, origin, active organization, team membership, project access and admin or owner role. Each team has 30 admitted attempts per rolling hour. An admitted attempt counts even if the runner is busy or the SQL fails.
+2. A separate local process accepts the snapshot and SQL over a Unix socket in the stack directory. The runner allows one active job per stack. It streams inputs over stdin into a new unprivileged container. The container has no host mounts, external network or database credentials. Its writable database directory is a 32 MiB memory filesystem. Docker limits the process to one CPU, 256 MiB memory and 32 processes.
+3. The CLI runs the submitted statements on that copy. The engine gets eight seconds, with a separate 15-second Docker client deadline. Input is limited to 16 KiB of SQL. Keep the entire CLI response under 256 KiB, including earlier statements. The console displays up to 100 rows from the last statement. Use SQL limits for large results. Closing the dialog stops waiting for the response. An admitted run may finish before the container is removed.
+4. The route rechecks membership, role and project access before returning the result. **Activity → Server SQL** records requests and outcomes without SQL text or result rows. A missing outcome can indicate interrupted service or revoked access. Runner time and results are outside the current shadow invoice.
+
+This feature uses the same trusted OS account as the control stack. Docker access is privileged and the containers share a kernel. Keep this pilot private to trusted testers. Do not expose it to arbitrary tenants or use it for authoritative data. It provides disposable request-scoped compute. Persistent connections, cancellation guarantees, independent host isolation and billable metering remain open.

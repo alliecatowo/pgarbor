@@ -207,6 +207,7 @@ def compute_affected(
             or path.startswith("cloud/")
             or path.startswith("console/")
             or path.startswith("plugins/pgarbor/")
+            or path.startswith("site/content/docs/")
             or path in ("site/static/engine.js", "site/static/festival.js")
             or path in (".mise/tasks/platform", ".mise/tasks/stack")
         ):

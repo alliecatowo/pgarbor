@@ -57,4 +57,4 @@ pgarbor serve dev.pga --port 5432
 
 `serve` listens on `127.0.0.1` and prints a `postgres://` URL for your client. While it is running it
 holds the file: `pgarbor exec` on the same file fails with "in use". Reach another branch with
-[`branch exec`](@/docs/branching.md#point-a-client-at-a-branch), or stop the server.
+[`branch exec`](/docs/branching/#point-a-client-at-a-branch), or stop the server.

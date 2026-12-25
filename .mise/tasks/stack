@@ -2,10 +2,11 @@
 #MISE description="Run a private Next.js pilot with PostgreSQL and a project worker"
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 set -euo pipefail
+unset PGARBOR_SURFACE
 case "${1:-start}" in
-  capacity) cd console; exec node scripts/stack.mjs "$@" ;;
+  capacity|record-restore) cd console; exec node scripts/stack.mjs "$@" ;;
   start|check|backup|backup-status) ;;
-  *) echo 'Usage: mise run stack [start|check|backup|backup-status|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
+  *) echo 'Usage: mise run stack [start|check|backup|backup-status|record-restore ABSOLUTE_REPORT_PATH|capacity ORG_ID SLOTS]' >&2; exit 2 ;;
 esac
 export MISE_LOCKFILE=false
 tools=(postgres@18.7)
@@ -26,7 +27,7 @@ node scripts/runtime.mjs
 # Build in a fresh directory without checkout dotenv files or the public Next cache.
 build=$(mktemp -d "$PWD/../target/private-console.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
-cp -R app components lib next.config.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
+cp -R app components lib docs.json next.config.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
 mkdir "$build/worker"
 cp worker/package.json "$build/worker/"
 (

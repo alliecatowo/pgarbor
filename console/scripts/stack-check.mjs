@@ -7,6 +7,7 @@ import { createServer } from "node:https";
 import { createServer as socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Client } from "pg";
 import { chromium, expect } from "@playwright/test";
 import { checkArchive } from "./stack-archive-check.mjs";
 import { keycloak } from "./keycloak.mjs";
@@ -26,6 +27,8 @@ async function freePort() {
 }
 const env = {
   PATH: process.env.PATH,
+  HOME: process.env.HOME,
+  PGARBOR_STACK_COMPUTE: "docker",
   PGARBOR_STACK_BUILD: process.env.PGARBOR_STACK_BUILD,
   PGARBOR_BIN: process.env.PGARBOR_BIN,
   PGARBOR_STACK_HOME: dir,
@@ -42,7 +45,7 @@ async function start() {
   });
   child.stdout.pipe(process.stdout);
   await new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(Error("Startup timeout")), 65000);
+    const timer = setTimeout(() => reject(Error("Startup timeout")), 180000);
     child.on("exit", () => {
       clearTimeout(timer);
       reject(Error("Startup failed"));
@@ -139,6 +142,73 @@ try {
   const link = page.getByRole("link", { name: "Open in SQL" });
   await expect(link).toBeVisible({ timeout: 30000 });
   const href = await link.getAttribute("href");
+  await click("Run on server");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Run SQL", exact: true }).click();
+  await expect(dialog.getByText("Honeycrisp", { exact: true })).toBeVisible({
+    timeout: 25000,
+  });
+  await page.setViewportSize({ width: 390, height: 850 });
+  expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+    true,
+  );
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await page.setViewportSize({ width: 1280, height: 900 });
+  const [team, project] = href.split("#snapshot=")[1].split("/");
+  const api = origin + "/api/teams/" + team;
+  const query = (data, from = origin) =>
+    context.request.post(api + "/query?project=" + project, {
+      data,
+      headers: { origin: from, "content-type": "text/plain;charset=UTF-8" },
+    });
+  expect((await query("SELECT 1", "https://other.example.org")).status()).toBe(
+    403,
+  );
+  expect((await query("x".repeat(16385))).status()).toBe(413);
+  const read = "SELECT sum(stock) AS total FROM varieties";
+  expect(
+    (await (await query("UPDATE varieties SET stock=0; " + read)).json()).rows,
+  ).toEqual([["0"]]);
+  expect((await (await query(read)).json()).rows).toEqual([["269"]]);
+  expect((await query("SELECT * FROM missing_table")).status()).toBe(422);
+  const events = await (
+    await context.request.get(api + "/activity?category=queries")
+  ).json();
+  expect(
+    events.events.filter((e) => e.action === "query-finished"),
+  ).toHaveLength(3);
+  expect(events.events.filter((e) => e.action === "query-failed")).toHaveLength(
+    1,
+  );
+  expect(JSON.stringify(events)).not.toContain("missing_table");
+  const exact = await query("SELECT 9007199254740993::bigint AS n");
+  expect((await exact.json()).rows).toEqual([["9007199254740993"]]);
+  const keys = JSON.parse(await readFile(file("keys.json")));
+  const admin = new Client({
+    host: "127.0.0.1",
+    port: Number(env.PGARBOR_STACK_DB_PORT),
+    database: "postgres",
+    user: "pgarbor_owner",
+    password: keys.pgarbor_owner,
+  });
+  await admin.connect();
+  try {
+    await admin.query("UPDATE member SET role='member' WHERE role='owner'");
+    expect((await query(read)).status()).toBe(404);
+    await admin.query("UPDATE member SET role='owner' WHERE role='member'");
+    // Fill the disposable team's remaining budget without starting 25 extra containers.
+    await admin.query(
+      "INSERT INTO pga_events(team,project,actor,action) SELECT $1,$2,'test','query-started' FROM generate_series(1,25)",
+      [team, project],
+    );
+    expect((await query(read)).status()).toBe(429);
+  } finally {
+    await admin.end();
+  }
+
+  console.log(
+    "Isolated native SQL, discarded writes, bounded input and team activity passed",
+  );
   await stop();
   await writeFile(
     file("identity.json"),
@@ -172,20 +242,24 @@ try {
     env,
     file,
     download: await (await downloaded).path(),
-    inspect: async (label) => {
+    inspect: async (label, restored = false) => {
       await page.setViewportSize({ width: 390, height: 850 });
       await click("Refresh projects");
       const summary = page.locator("summary").filter({ hasText: label });
       await expect(summary).toBeVisible();
-      if (label === "Backup verified") await summary.click();
+      if ((await summary.evaluate((el) => el.parentElement.open)) === false)
+        await summary.click();
       const panel = page.locator("details").filter({ has: summary });
       await expect(panel.getByText("Last check")).toBeVisible();
       await expect(panel.getByText("Canopy", { exact: true })).toBeVisible();
       expect(
         await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
       ).toBe(true);
+      const proof = panel.getByText("Restore tested", { exact: true });
+      if (restored) await expect(proof).toBeVisible();
+      else await expect(proof).toHaveCount(0);
       await page.setViewportSize({ width: 1280, height: 900 });
-      if (label === "Backup verified") {
+      if (label === "Backup verified" && !restored) {
         await click("New project");
         await page.getByLabel("Project name").fill("After archive");
         await click("Queue project");

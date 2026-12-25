@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { inventory, inventoryQuery } from "./image-inventory.mjs";
 import { Client } from "pg";
 
 function publish(path, data) {
@@ -20,7 +21,8 @@ export async function archiveStack({
   dbPort,
   connectionString,
 }) {
-  if (process.argv.length !== 3) throw Error();
+  if (process.argv.length !== (mode === "record-restore" ? 4 : 3))
+    throw Error();
   const config = file("archive.json");
   privatePath(config);
   const { archive, recipient, maxAgeHours } = JSON.parse(
@@ -44,6 +46,54 @@ export async function archiveStack({
     RCLONE_CONFIG: process.env.RCLONE_CONFIG,
   };
   const latest = file("latest-backup.json");
+  // Accept evidence only through the private operator account. No browser writes.
+  if (mode === "record-restore") {
+    const report = process.argv[3];
+    if (!isAbsolute(report)) throw Error();
+    privatePath(report);
+    privatePath(latest);
+    const receipt = JSON.parse(readFileSync(latest, "utf8"));
+    const evidence = JSON.parse(readFileSync(report, "utf8"));
+    const { object, elapsedMs, snapshotAgeMs, projects, bytes, digest } =
+      evidence;
+    const started = Date.parse(evidence.started);
+    if (
+      typeof object !== "string" ||
+      !/^pgarbor-[0-9a-f-]{36}\.dump\.age$/.test(object) ||
+      receipt.origin !== origin ||
+      receipt.issuer !== issuer ||
+      receipt.archive !== archive ||
+      receipt.recipient !== recipient ||
+      receipt.object !== object ||
+      typeof digest !== "string" ||
+      !/^[0-9a-f]{64}$/.test(digest) ||
+      receipt.digest !== digest ||
+      !Number.isSafeInteger(projects) ||
+      projects < 1 ||
+      projects !== receipt.images?.count ||
+      !Number.isSafeInteger(bytes) ||
+      bytes < 1 ||
+      bytes !== receipt.images.bytes ||
+      !Number.isSafeInteger(elapsedMs) ||
+      elapsedMs < 1 ||
+      !Number.isSafeInteger(snapshotAgeMs) ||
+      snapshotAgeMs < 0 ||
+      !(
+        started >= Date.parse(receipt.verified) &&
+        started + elapsedMs <= Date.now() &&
+        started - Date.parse(receipt.started) === snapshotAgeMs
+      )
+    )
+      throw Error();
+    publish(file("coverage.json." + object + ".restore"), {
+      object,
+      started,
+      elapsedMs,
+    });
+    console.log("Recorded operator restore check");
+    return;
+  }
+
   if (mode === "backup-status") {
     privatePath(latest);
     const receipt = JSON.parse(readFileSync(latest, "utf8"));
@@ -99,7 +149,7 @@ export async function archiveStack({
     const path = file(role + ".pgpass");
     const expires = new Date(Date.now() + 5 * 60000).toISOString();
     const started = new Date().toISOString();
-    let result, included;
+    let result, included, images;
     await db.query(`BEGIN;
       CREATE ROLE ${role} LOGIN PASSWORD '${pass}' VALID UNTIL '${expires}';
       GRANT USAGE ON SCHEMA public TO ${role};
@@ -116,11 +166,13 @@ export async function archiveStack({
         const {
           rows: [{ snapshot }],
         } = await db.query("SELECT pg_export_snapshot() AS snapshot");
-        included = (
-          await db.query(
-            "SELECT id,team,generation FROM public.pga_projects WHERE status='ready'",
-          )
-        ).rows;
+        const { rows } = await db.query(inventoryQuery);
+        included = rows.map(({ id, team, generation }) => ({
+          id,
+          team,
+          generation,
+        }));
+        images = inventory(rows);
         result = execFileSync("bash", ["scripts/recovery.sh", "backup"], {
           env: {
             ...env,
@@ -161,6 +213,7 @@ export async function archiveStack({
       recipient,
       object,
       digest,
+      images,
     };
     const record = file(object + ".json");
     writeFileSync(record, JSON.stringify(receipt) + "\n", {

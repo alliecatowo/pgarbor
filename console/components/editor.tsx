@@ -1,45 +1,87 @@
-import CodeMirror, { EditorView } from "@uiw/react-codemirror";
-import { githubLight } from "@uiw/codemirror-theme-github";
-import { sql, PostgreSQL } from "@codemirror/lang-sql";
-import { useMemo } from "react";
-export default function Editor({
-  value,
-  onChange,
-  schema,
-  onRun,
-}: {
+"use client";
+
+import { useLayoutEffect, useRef } from "react";
+import { basicSetup } from "codemirror";
+import { Compartment, Transaction, Prec } from "@codemirror/state";
+import { EditorView, keymap } from "@codemirror/view";
+import { PostgreSQL, sql } from "@codemirror/lang-sql";
+
+type Props = {
   value: string;
-  onRun: (sql: string) => void;
-  onChange: (s: string) => void;
+  onRun: (query: string) => void;
+  onChange: (query: string) => void;
   schema: Record<string, string[]>;
-}) {
-  const extensions = useMemo(
-    () => [sql({ dialect: PostgreSQL, schema }), EditorView.lineWrapping],
-    [schema],
-  );
-  return (
-    <div
-      onKeyDownCapture={(e) => {
-        if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey)) return;
-        const view = EditorView.findFromDOM(e.target as HTMLElement);
-        if (!view || view.composing) return;
-        e.preventDefault();
-        e.stopPropagation();
-        const { from, to, empty } = view.state.selection.main;
-        const sql = empty
-          ? view.state.doc.toString()
-          : view.state.sliceDoc(from, to);
-        if (sql.trim()) onRun(sql);
-      }}
-    >
-      <CodeMirror
-        value={value}
-        onChange={onChange}
-        theme={githubLight}
-        extensions={extensions}
-        height="205px"
-        basicSetup={{ foldGutter: false, highlightActiveLine: false }}
-      />
-    </div>
-  );
+};
+
+const dialect = new Compartment();
+
+export default function Editor(props: Props) {
+  const parent = useRef<HTMLDivElement>(null);
+  const editor = useRef<EditorView | null>(null);
+  const latest = useRef(props);
+
+  useLayoutEffect(() => {
+    latest.current = props;
+  });
+
+  useLayoutEffect(() => {
+    if (!parent.current) return;
+    const view = new EditorView({
+      parent: parent.current,
+      doc: latest.current.value,
+      extensions: [
+        basicSetup,
+        EditorView.lineWrapping,
+        EditorView.contentAttributes.of({ "aria-label": "SQL query" }),
+        EditorView.theme({ "&": { height: "205px" } }),
+        dialect.of([]),
+        Prec.highest(
+          keymap.of(
+            ["Ctrl-Enter", "Cmd-Enter"].map((key) => ({
+              key,
+              run(current: EditorView) {
+                if (current.composing) return false;
+                const { state } = current;
+                const { from, to, empty } = state.selection.main;
+                const query = empty
+                  ? state.doc.toString()
+                  : state.sliceDoc(from, to);
+                if (query.trim()) latest.current.onRun(query);
+                return true;
+              },
+            })),
+          ),
+        ),
+        EditorView.updateListener.of(({ docChanged, state }) => {
+          if (!docChanged) return;
+          const query = state.doc.toString();
+          if (query !== latest.current.value) latest.current.onChange(query);
+        }),
+      ],
+    });
+    editor.current = view;
+    return () => {
+      editor.current = null;
+      view.destroy();
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    editor.current?.dispatch({
+      effects: dialect.reconfigure(
+        sql({ dialect: PostgreSQL, schema: props.schema }),
+      ),
+    });
+  }, [props.schema]);
+
+  useLayoutEffect(() => {
+    const view = editor.current;
+    if (!view || view.state.doc.toString() === props.value) return;
+    view.dispatch({
+      changes: { from: 0, to: view.state.doc.length, insert: props.value },
+      annotations: Transaction.addToHistory.of(false),
+    });
+  }, [props.value]);
+
+  return <div ref={parent} />;
 }
