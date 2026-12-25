@@ -669,6 +669,12 @@ pub(crate) fn table_in_worker(st: &PlannerState<'_>, table: Oid) -> (bool, Optio
     (stored, workers_option(Cx { st, subplans: &[] }, table))
 }
 
+/// Whether `node` or any descendant is a `Limit` (whose result under a `Gather` could differ
+/// across participants if each worker evaluates an uncorrelated `InitPlan` independently).
+fn contains_limit(node: &PlanNode) -> bool {
+    matches!(node.kind, NodeKind::Limit(_)) || node.children().into_iter().any(contains_limit)
+}
+
 /// Whether `e` can be computed by any participant: no sub-plan, and only parallel safe functions.
 fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
     let mut safe = true;
@@ -676,7 +682,14 @@ fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
         safe &= match &x.kind {
             ExprKind::SubLink(_) => false,
             ExprKind::SubPlan(call) => cx.subplans.iter().find(|def| def.id == call.plan_id).is_some_and(|def| {
-                def.volatility != Volatility::Volatile && runs_in_worker(cx, &def.plan)
+                if def.volatility == Volatility::Volatile {
+                    return false;
+                }
+                // PG allows workers to reference deterministic, parallel-safe uncorrelated InitPlans
+                // even when the InitPlan itself contains a Gather (e.g. `max()` via parallel agg).
+                // Limit-bearing InitPlans stay restricted until workers receive leader-computed values.
+                let allow_gather = def.is_initplan && def.n_params == 0 && !contains_limit(&def.plan);
+                runs_in_worker_mode(cx, &def.plan, allow_gather)
             }),
             _ => node_hazard(cx.st, x) == Hazard::Safe,
         };
@@ -696,6 +709,10 @@ fn correlated(e: &BoundExpr) -> bool {
 
 /// Whether a participant can run the whole subtree.
 fn runs_in_worker(cx: Cx<'_, '_>, node: &PlanNode) -> bool {
+    runs_in_worker_mode(cx, node, false)
+}
+
+fn runs_in_worker_mode(cx: Cx<'_, '_>, node: &PlanNode, allow_gather: bool) -> bool {
     let stored = |oid: Oid| {
         cx.st.ctx.env.snapshot().relation(oid).is_some_and(|r| r.kind.has_storage() && r.persistence != Persistence::Temp)
     };
@@ -704,6 +721,7 @@ fn runs_in_worker(cx: Cx<'_, '_>, node: &PlanNode) -> bool {
         NodeKind::IndexScan(s) => stored(s.table.oid),
         NodeKind::BitmapHeapScan(s) => stored(s.table.oid),
         NodeKind::Aggregate(a) => a.aggs.iter().all(|c| parallel_class(cx.st, c.agg) == b's'),
+        NodeKind::Gather(_) => allow_gather,
         NodeKind::Result(_)
         | NodeKind::BitmapIndexScan(_)
         | NodeKind::BitmapOr(_)
@@ -728,7 +746,7 @@ fn runs_in_worker(cx: Cx<'_, '_>, node: &PlanNode) -> bool {
     };
     let mut exprs = Vec::new();
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
-    kind_runs && exprs.into_iter().all(|e| safe_expr(cx, e)) && node.children().into_iter().all(|c| runs_in_worker(cx, c))
+    kind_runs && exprs.into_iter().all(|e| safe_expr(cx, e)) && node.children().into_iter().all(|c| runs_in_worker_mode(cx, c, allow_gather))
 }
 
 /// Whether the rows of the subtree can be shared out: each row of the result comes from one row of a driving scan.
@@ -1236,4 +1254,83 @@ fn merge_sorted(cx: Cx<'_, '_>, node: &mut PlanNode) -> Result<bool> {
     *node = gather(child, shared.workers, false, keys, false, p.append);
     node.est = Estimate { startup_cost: worker_cost + p.setup_cost, total_cost: total, ..est };
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::plan::{LimitNode, ResultNode, SubPlanDef};
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::{SubLinkKind, SubPlanRef};
+    use pgarbor_types::TypeId;
+
+    fn subplan_expr(plan_id: u32) -> BoundExpr {
+        BoundExpr::new(
+            ExprKind::SubPlan(Box::new(SubPlanRef {
+                plan_id,
+                kind: SubLinkKind::Scalar,
+                test: None,
+                ops: Vec::new(),
+                eq_ops: Vec::new(),
+                args: Vec::new(),
+                use_hash: false,
+            })),
+            TypeId::INT4,
+        )
+    }
+
+    fn gathered_result() -> PlanNode {
+        let input = PlanNode::new(
+            NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+            Vec::new(),
+        );
+        gather(input, 2, false, Vec::new(), false, true)
+    }
+
+    #[test]
+    fn initplan_with_gather_is_parallel_safe_only_without_limit() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let safe_def = SubPlanDef {
+            id: 0,
+            plan_num: 0,
+            kind: SubLinkKind::Scalar,
+            plan: gathered_result(),
+            n_params: 0,
+            is_initplan: true,
+            volatility: Volatility::Immutable,
+        };
+        let limited_def = SubPlanDef {
+            id: 1,
+            plan_num: 1,
+            kind: SubLinkKind::Scalar,
+            plan: PlanNode::new(
+                NodeKind::Limit(Box::new(LimitNode {
+                    input: gathered_result(),
+                    count: Some(BoundExpr::constant(pgarbor_types::Datum::Int8(1), TypeId::INT8)),
+                    offset: None,
+                    with_ties: false,
+                    ties_keys: Vec::new(),
+                })),
+                Vec::new(),
+            ),
+            n_params: 0,
+            is_initplan: true,
+            volatility: Volatility::Immutable,
+        };
+        st.subplans = vec![safe_def, limited_def];
+        assert!(is_parallel_safe(&st, &subplan_expr(0)));
+        assert!(!is_parallel_safe(&st, &subplan_expr(1)));
+        Ok(())
+    }
 }
