@@ -398,7 +398,21 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
             Ok(groups)
         }
         LogicalNode::Window(w) => logical_rows(st, &w.input),
-        LogicalNode::Project(p) => logical_rows(st, &p.input),
+        LogicalNode::Project(p) => {
+            let input = logical_rows(st, &p.input)?;
+            if p.has_srf {
+                let srfs: Vec<BoundExpr> = p
+                    .exprs
+                    .iter()
+                    .filter(|e| crate::srf_cost::makes_set(e, &p.input.vars))
+                    .cloned()
+                    .collect();
+                if !srfs.is_empty() {
+                    return Ok(crate::srf_cost::set_projection(st, &srfs, input).0.max(1.0));
+                }
+            }
+            Ok(input)
+        }
         LogicalNode::Sort(s) => logical_rows(st, &s.input),
         LogicalNode::LockRows(lr) => logical_rows(st, &lr.input),
         LogicalNode::BindCtes(b) => logical_rows(st, &b.input),
@@ -415,7 +429,12 @@ fn logical_rows(st: &PlannerState, plan: &LogicalPlan) -> Result<f64> {
         }
         LogicalNode::Distinct(d) => {
             let input = logical_rows(st, &d.input)?;
-            estimate_groups(input, d.key_slots.len())
+            let keys: Vec<BoundExpr> = d.key_slots.iter().filter_map(|&s| d.input.vars.get(s as usize).cloned()).collect();
+            if !keys.is_empty() {
+                Ok(crate::join_size::groups(st, &d.input, &keys, input)?.0)
+            } else {
+                estimate_groups(input, d.key_slots.len())
+            }
         }
         LogicalNode::SetOp(s) => {
             let l = logical_rows(st, &s.left)?;
@@ -747,6 +766,116 @@ mod tests {
             let negated = BoundExpr::not(sub);
             assert!(close(selectivity(&negated)?, 0.5), "NOT kind={kind:?}");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn logical_rows_respects_distinct_pk_and_postponed_srf() -> Result<()> {
+        use crate::logical::{LogicalDistinct, LogicalProject};
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec};
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_sql::ir::FuncCallExpr;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "b_cost".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("id", TypeId::INT4), ColumnSpec::new("c_id", TypeId::INT4)],
+            constraints: vec![ConstraintSpec {
+                name: Some("b_cost_pkey".to_string()),
+                kind: ConstraintSpecKind::PrimaryKey {
+                    columns: vec!["id".to_string()],
+                    include: Vec::new(),
+                },
+                deferrable: false,
+                initially_deferred: false,
+                period: false,
+                not_valid: false,
+                enforced: true,
+                index_options: Vec::new(),
+                index_tablespace: None,
+                child_checks: Vec::new(),
+                position: None,
+                check_system_vars: false,
+            }],
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            if let Some(created) = t.create_table(&spec)? {
+                oid = created.table;
+            }
+            Ok(())
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let id = col(1);
+        let scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(scan_of(oid, false, Vec::new()))),
+            vars: vec![id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let distinct = LogicalPlan {
+            node: LogicalNode::Distinct(Box::new(LogicalDistinct { input: scan, key_slots: vec![0], on: true })),
+            vars: vec![id.clone()],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        // PK column preserves base row estimate (2260) instead of collapsing to DEFAULT_NUM_DISTINCT (200).
+        let distinct_rows = logical_rows(&st, &distinct)?;
+        assert!(distinct_rows > 200.0, "expected PK distinct rows > 200, got {distinct_rows}");
+        let gs = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(FuncCallExpr {
+                func: 1067,
+                name: "generate_series".to_string(),
+                args: vec![int(1), int(2)],
+                variadic: false,
+                retset: true,
+                volatility: Volatility::Immutable,
+                strict: true,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::INT4,
+        );
+        let proj = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject {
+                input: distinct,
+                exprs: vec![id, gs],
+                n_visible: 2,
+                has_srf: true,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let proj_rows = logical_rows(&st, &proj)?;
+        assert!(close(proj_rows, distinct_rows * 2.0), "expected {distinct_rows} * 2, got {proj_rows}");
         Ok(())
     }
 }

@@ -688,7 +688,10 @@ fn classify(
             let text_like = |oid| matches!(oid, oids::TEXT | oids::VARCHAR);
             // Integers of another width are searched for as values of the key type, if they are known now.
             let resized = is_integer(elem_type) && is_integer(key_ty.oid) && matches!(s.right.kind, ExprKind::Const(_));
-            let comparable = elem_type == key_ty.oid || resized || (text_like(elem_type) && text_like(key_ty.oid));
+            // `name_ops` includes `name = text` (opfamily 1994); accept constant text arrays whose elements
+            // can be filtered to <= 63 bytes in `resized_array` so executor casts never truncate into false matches.
+            let name_text = key_ty.oid == oids::NAME && text_like(elem_type) && matches!(s.right.kind, ExprKind::Const(_));
+            let comparable = elem_type == key_ty.oid || resized || name_text || (text_like(elem_type) && text_like(key_ty.oid));
             if !comparable || !value_ok(&s.right, rt, allow_other_rels) {
                 return None;
             }
@@ -791,7 +794,29 @@ fn is_integer(oid: Oid) -> bool {
 /// row equals. Any other array is returned as it is.
 fn resized_array(env: &CatalogEnv, value: &BoundExpr, key: Oid) -> Option<BoundExpr> {
     let ExprKind::Const(Datum::Array(a)) = &value.kind else { return Some(value.clone()) };
-    if !is_integer(key) || element_type_of(env, value.ty.oid)? == key {
+    let elem = element_type_of(env, value.ty.oid)?;
+    // A `text` longer than NAMEDATALEN - 1 (63 bytes) cannot equal any `name`; drop it so `assign_cast`
+    // in the executor cannot truncate it into a false match.
+    if key == oids::NAME && matches!(elem, oids::TEXT | oids::VARCHAR) {
+        if a.items.iter().all(|d| matches!(d, Datum::Null) || matches!(d, Datum::Text(s) if s.len() <= 63)) {
+            return Some(value.clone());
+        }
+        let items: Vec<Datum> = a
+            .items
+            .iter()
+            .map(|d| match d {
+                Datum::Null => Some(Some(Datum::Null)),
+                Datum::Text(s) if s.len() <= 63 => Some(Some(d.clone())),
+                Datum::Text(_) => Some(None),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        return Some(BoundExpr::constant(Datum::Array(Box::new(construct(elem, items, false).ok()?)), value.ty));
+    }
+    if !is_integer(key) || elem == key {
         return Some(value.clone());
     }
     let resize = |d: &Datum| {
@@ -2882,6 +2907,64 @@ mod tests {
             filtered_list.iter().all(|c| !matches!(c.pick, Pick::Bitmap)),
             "unexpected whole-index bitmap for filtered scan with empty wanted keys: {filtered_list:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn name_any_text_array_classifies_const_and_filters_overlong_elements() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let col_name = BoundExpr::column(0, 1, 1, TypeId::of(oids::NAME));
+        let op_name_eq_text = OpRef {
+            op: 254,
+            proc: 247,
+            name: "=".to_string(),
+            volatility: Volatility::Immutable,
+            strict: true,
+            collation: 0,
+        };
+        let mk_any = |right: BoundExpr| {
+            BoundExpr::new(
+                ExprKind::ScalarArrayOp(Box::new(ScalarArrayOp {
+                    op: op_name_eq_text.clone(),
+                    use_or: true,
+                    left: col_name.clone(),
+                    right,
+                })),
+                TypeId::BOOL,
+            )
+        };
+        let key_of = |e: &BoundExpr| scan_column(e, 1).map(|(a, ty)| (KeyIdentity::Column(a), ty));
+
+        // Constant text[] is classified for `name` key (`subselect:3194`).
+        let ok_arr = construct(oids::TEXT, vec![Datum::Text("RFAAAA".into()), Datum::Text("VJAAAA".into())], false)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        let ok_const = BoundExpr::constant(Datum::Array(Box::new(ok_arr)), TypeId::of(oids::TEXT_ARRAY));
+        let info = classify(&env, &mk_any(ok_const.clone()), 1, 0, false, &key_of);
+        assert_eq!(info.as_ref().and_then(|q| q.cmp), Some(Cmp::AnyEq));
+        let kept = resized_array(&env, &ok_const, oids::NAME).ok_or_else(|| PgError::internal("missing array"))?;
+        assert_eq!(kept, ok_const);
+
+        // Overlong (>63-byte) elements are dropped so executor casts cannot truncate into false matches.
+        let overlong = "a".repeat(64);
+        let mixed_arr = construct(oids::TEXT, vec![Datum::Text(overlong), Datum::Text("ok".into()), Datum::Null], false)
+            .map_err(|e| PgError::internal(e.to_string()))?;
+        let mixed_const = BoundExpr::constant(Datum::Array(Box::new(mixed_arr)), TypeId::of(oids::TEXT_ARRAY));
+        let filtered = resized_array(&env, &mixed_const, oids::NAME).ok_or_else(|| PgError::internal("missing filtered"))?;
+        let ExprKind::Const(Datum::Array(arr)) = filtered.kind else {
+            return Err(PgError::internal("expected constant array"));
+        };
+        assert_eq!(arr.items, vec![Datum::Text("ok".into()), Datum::Null]);
+
+        // Non-constant text[] is rejected to avoid truncation hazard at runtime.
+        let non_const = BoundExpr::new(
+            ExprKind::Array(Box::new(ArrayExpr {
+                elements: vec![BoundExpr::constant(Datum::Text("RFAAAA".into()), TypeId::TEXT)],
+                elem_type: oids::TEXT,
+                multidims: false,
+            })),
+            TypeId::of(oids::TEXT_ARRAY),
+        );
+        assert!(classify(&env, &mk_any(non_const), 1, 0, false, &key_of).is_none());
         Ok(())
     }
 }
