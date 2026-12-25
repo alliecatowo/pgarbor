@@ -169,6 +169,8 @@ export async function checkShadow(db, evidence, historical) {
     await save();
     await reconcile(closed, [input, "close", creditPath]);
     await reconcile(closed, [input, "verify", creditPath]);
+    const { checkWarehouse } = await import("./warehouse-check.mjs");
+    await checkWarehouse(db, dir, closed, input, creditPath);
     evidence.cloudflare.applied_credit_cents = "40";
     await save();
     await assert.rejects(reconcile(closed, [input, "verify", creditPath]), /differs/);

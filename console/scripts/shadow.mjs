@@ -153,12 +153,15 @@ export function shadow(report, input) {
 }
 
 export async function reconcile(report, filenames) {
-  const [input, mode, output] = filenames;
+  const [input, mode, output, directory, keyFile] = filenames;
   const read = async (path) => JSON.parse(await readFile(path, "utf8"));
   const result = shadow(report, await read(input));
   if (filenames.length === 1) return result;
-  if (filenames.length !== 3 || !["close", "verify"].includes(mode))
-    throw Error("Use close or verify and a file");
+  if (
+    !(filenames.length === 5 && mode === "export") &&
+    (filenames.length !== 3 || !["close", "verify"].includes(mode))
+  )
+    throw Error("Use close, verify or export with matching arguments");
   if (result.blockers.length)
     throw Error("Resolve blockers before closing or verifying");
   const baseline = JSON.parse(JSON.stringify(result));
@@ -169,6 +172,14 @@ export async function reconcile(report, filenames) {
     });
   } else if (!isDeepStrictEqual(baseline, await read(output))) {
     throw Error("Baseline differs from current ledger, pricing or evidence");
+  }
+  if (mode === "export") {
+    const { publishMonth } = await import("./warehouse.mjs");
+    return {
+      operation: mode,
+      billable: false,
+      ...(await publishMonth(result, directory, keyFile)),
+    };
   }
   return {
     operation: mode,
