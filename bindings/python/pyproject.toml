@@ -3,7 +3,7 @@ name = "pgarbor"
 version = "0.1.0"
 description = "Pre-alpha ctypes binding for the PGArbor embedded database (requires local libpgarbor_ffi build)"
 requires-python = ">=3.9"
-license = "Apache-2.0 OR MIT"
+license = "PolyForm-Small-Business-1.0.0"
 classifiers = [
     "Development Status :: 2 - Pre-Alpha",
     "Private :: Do Not Upload",
