@@ -147,6 +147,10 @@ SELECT sum(stock) AS total FROM varieties;
 
 The first run returns zero. The second returns 269 because every run starts with the stored project. For edits you want to keep, use **Open in SQL** and save a local copy.
 
+### Team allowance
+
+The [team SQL guide](../site/content/docs/team-sql.md) explains the meter and the rolling window. Reading the allowance requires the same project access as a run. The console checks when the dialog opens, after submissions, at the next scheduled opening and every 30 seconds while visible. A reading reserves no capacity. A concurrent submission may fill the last slot. The team-limit response includes HTTP 429 and a `Retry-After` delay in seconds. A busy runner also returns 429, but that admitted request consumes a slot.
+
 ### How a run works
 
 1. The Next.js route checks the session, origin, active organization, team membership, project access and admin or owner role. Each team has 30 admitted attempts per rolling hour. An admitted attempt counts even if the runner is busy or the SQL fails.
