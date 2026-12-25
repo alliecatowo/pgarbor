@@ -35,6 +35,18 @@ jobs:
           version: 2026.11.2
           install_args: rust
           cache: false
+      - name: Cache Cargo registry and wasm32 target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/wasm32-unknown-unknown
+          key: cargo-gate-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-gate-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-gate-wasm-${{ runner.os }}-
       - run: rustup target add wasm32-unknown-unknown
       - name: Build
         run: |
@@ -64,6 +76,37 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest uv python
           cache: false
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/debug/incremental
+          key: cargo-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-gate-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-gate-${{ runner.os }}-
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-gate-${{ runner.os }}-${{ hashFiles('harness/uv.lock') }}
+          restore-keys: |
+            uv-gate-${{ runner.os }}-
+      - name: Enable fast linker (lld) when installed
+        shell: bash
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Enabled ld.lld fast linker"
+          else
+            echo "ld.lld not installed; falling back to default linker"
+          fi
       - name: Build the case runner and the test binaries
         id: build
         run: |
@@ -84,6 +127,8 @@ jobs:
         id: corpus
         timeout-minutes: 12
         working-directory: harness
+        env:
+          PGARBOR_EMBEDDED_BATCH: "1"
         run: |
           uv run --frozen python -m pgarbor_harness.runner.embedded --json \
             --binary ../target/debug/examples/embedded_case --timeout 60 \
