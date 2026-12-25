@@ -613,14 +613,10 @@ impl PlannerInfo {
     ) -> Result<Path> {
         let mut restrict_clauses = extra.restrictlist.to_vec();
         if inner.required_outer.meets(outer.relids) {
-            // The conditions that the inner side checks already.
-            let known = inner.relids.or(inner.required_outer);
-            restrict_clauses.retain(|c| {
-                let serial = self.p.clauses[*c].serial;
-                // An input does not check a condition with a sub-select referencing it ([`PlannerInfo::ppi_clauses_of`]): it stays on the join.
-                let checked = (self.join_clause_is_movable_into(*c, inner.relids, known) && !self.p.unmovable_plan(*c, inner.relids)) || inner.ppi_clauses.iter().any(|k| self.p.clauses[*k].serial == serial);
-                !checked
-            });
+            // PG 18.7 `create_nestloop_path` (`pathnode.c:2706`) / `get_param_path_clause_serials`
+            // (`relnode.c:1933`): drop only clauses whose serial is enforced inside `inner`.
+            let enforced = self.param_path_clause_serials(inner);
+            restrict_clauses.retain(|c| !enforced.contains(&self.p.clauses[*c].serial));
         }
         let (joinrestrictinfo, rows) = self.get_joinrel_parampathinfo(st, joinrel, outer, inner, extra.sjinfo, required_outer, restrict_clauses)?;
         let node = PathNode::NestLoop(JoinPath { jointype, inner_unique: extra.inner_unique, outer: Rc::clone(outer), inner: Rc::clone(inner), joinrestrictinfo });
@@ -655,6 +651,56 @@ impl PlannerInfo {
         Ok(path)
     }
 
+    /// PG 18.7 `get_param_path_clause_serials` (`relnode.c:1933`): serial numbers of all
+    /// pushed-down clauses enforced inside `path`.
+    fn param_path_clause_serials(&self, path: &Path) -> Vec<usize> {
+        if path.required_outer.is_empty() {
+            return Vec::new();
+        }
+        let push_unique = |out: &mut Vec<usize>, serial: usize| {
+            if !out.contains(&serial) {
+                out.push(serial);
+            }
+        };
+        match &path.node {
+            PathNode::NestLoop(j)
+            | PathNode::MergeJoin(MergePath { join: j, .. })
+            | PathNode::HashJoin(HashPath { join: j, .. }) => {
+                let mut out = self.param_path_clause_serials(&j.outer);
+                for s in self.param_path_clause_serials(&j.inner) {
+                    push_unique(&mut out, s);
+                }
+                for c in &j.joinrestrictinfo {
+                    push_unique(&mut out, self.p.clauses[*c].serial);
+                }
+                out
+            }
+            PathNode::Append(a) => Self::intersect_serials(&a.subpaths, |s| self.param_path_clause_serials(s)),
+            PathNode::MergeAppend(a) => Self::intersect_serials(&a.subpaths, |s| self.param_path_clause_serials(s)),
+            PathNode::Material(sub)
+            | PathNode::Memoize(MemoizePath { subpath: sub, .. })
+            | PathNode::Sort(SortPath { subpath: sub, .. })
+            | PathNode::IncrementalSort(SortPath { subpath: sub, .. })
+            | PathNode::Unique(UniquePath { subpath: sub, .. })
+            | PathNode::Gather(GatherPath { subpath: sub, .. })
+            | PathNode::GatherMerge(GatherPath { subpath: sub, .. }) => self.param_path_clause_serials(sub),
+            _ => path.ppi_clauses.iter().map(|c| self.p.clauses[*c].serial).collect(),
+        }
+    }
+
+    fn intersect_serials(subpaths: &[Rc<Path>], get: impl Fn(&Path) -> Vec<usize>) -> Vec<usize> {
+        let Some((first, rest)) = subpaths.split_first() else { return Vec::new() };
+        let mut out = get(first);
+        for sub in rest {
+            if out.is_empty() {
+                break;
+            }
+            let cur = get(sub);
+            out.retain(|s| cur.contains(s));
+        }
+        out
+    }
+
     /// PG `create_hashjoin_path`.
     pub(crate) fn create_hashjoin_path(
         &mut self,
@@ -678,5 +724,130 @@ impl PlannerInfo {
         self.final_cost_hashjoin(st, &mut path, workspace, extra)?;
         path.rescan = if workspace.numbatches <= 1.0 { Cost { startup: 0.0, total: path.cost.total - path.cost.startup } } else { path.cost };
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::logical::{LogicalNode, LogicalPlan, LogicalScan, ScanSource};
+    use crate::optimizer::initsplan::{Clause, Problem};
+    use crate::optimizer::pathnodes::{RelOptInfo, RelOptKind};
+    use pgarbor_types::TypeId;
+
+    fn mk_clause(serial: usize) -> Clause {
+        Clause {
+            expr: BoundExpr::bool_const(true),
+            relids: Relids::one(1).with(2),
+            required: Relids::one(1).with(2),
+            incompatible: Relids::EMPTY,
+            outer: Relids::EMPTY,
+            filters: false,
+            has_clone: false,
+            is_clone: false,
+            constant: false,
+            security: 0,
+            left: Relids::one(1),
+            right: Relids::one(2),
+            joins: true,
+            families: Rc::new(Vec::new()),
+            hashes: false,
+            left_class: None,
+            right_class: None,
+            made_for: None,
+            serial,
+            selectivity: None,
+        }
+    }
+
+    #[test]
+    fn param_path_clause_serials_collects_joins_wrappers_and_intersects_append() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let _ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 0,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        });
+        let p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: vec![mk_clause(10), mk_clause(20), mk_clause(30)],
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 30,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let r1 = info.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(2), 1.0, 4.0));
+        let mut p_scan1 = info.blank_path(r1, PathNode::Dummy);
+        p_scan1.required_outer = Relids::one(1);
+        p_scan1.ppi_clauses = vec![0, 1];
+        let mut p_scan2 = info.blank_path(r1, PathNode::Dummy);
+        p_scan2.required_outer = Relids::one(1);
+        p_scan2.ppi_clauses = vec![1, 2];
+        let p_scan1 = Rc::new(p_scan1);
+        let p_scan2 = Rc::new(p_scan2);
+        // Unparameterized path yields no serials.
+        let p_unparam = info.blank_path(r1, PathNode::Dummy);
+        assert!(info.param_path_clause_serials(&p_unparam).is_empty());
+        // Wrapper recurses through Material.
+        let mut mat = info.blank_path(r1, PathNode::Material(Rc::clone(&p_scan1)));
+        mat.required_outer = Relids::one(1);
+        assert_eq!(info.param_path_clause_serials(&mat), vec![10, 20]);
+        // Append intersects serials across subpaths.
+        let mut app = info.blank_path(r1, PathNode::Append(AppendPath {
+            subpaths: vec![Rc::clone(&p_scan1), Rc::clone(&p_scan2)],
+            first_partial_path: 2,
+            limit_tuples: -1.0,
+        }));
+        app.required_outer = Relids::one(1);
+        assert_eq!(info.param_path_clause_serials(&app), vec![20]);
+        // Join unions outer, inner, and joinrestrictinfo serials.
+        let mut join = info.blank_path(r1, PathNode::NestLoop(JoinPath {
+            jointype: JoinType::Inner,
+            inner_unique: false,
+            outer: p_scan1,
+            inner: p_scan2,
+            joinrestrictinfo: vec![2],
+        }));
+        join.required_outer = Relids::one(1);
+        assert_eq!(info.param_path_clause_serials(&join), vec![10, 20, 30]);
+        let _ = TypeId::INT4;
+        Ok(())
     }
 }
