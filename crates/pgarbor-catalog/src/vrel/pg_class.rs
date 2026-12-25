@@ -74,6 +74,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeEnv};
 use crate::env::CatalogEnv;
+use std::ops::ControlFlow;
 
 /// Producer for `pg_namespace`.
 #[derive(Clone, Copy, Debug)]
@@ -97,9 +98,27 @@ impl VirtualRelation for PgClass {
         relid::PG_CLASS
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
-        class_entries(snap, req).iter().map(|e| class_row(snap, ctx, e, schema)).collect()
+        for e in class_entries(snap, req) {
+            if emit(class_row(snap, ctx, &e, schema)?)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 

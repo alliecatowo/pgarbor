@@ -41,6 +41,7 @@ pub mod guc;
 pub use pgarbor_sql::lex;
 pub mod guc_def;
 pub mod guc_derive;
+pub mod guc_system;
 pub mod guc_table;
 pub mod guc_value;
 pub mod notify;

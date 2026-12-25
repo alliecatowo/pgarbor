@@ -33,6 +33,12 @@ pub trait RootResolver: Send + Sync {
         value: &[u8],
         map: &mut dyn FnMut(PageId) -> Result<PageId>,
     ) -> Result<Option<Vec<u8>>>;
+
+    /// Whether `key` is a commit-history directory entry (never counted in relation/database sizes,
+    /// retained by `compact`, `export`, `doctor`, and `reclaim`).
+    fn is_history_key(&self, _key: &[u8]) -> bool {
+        false
+    }
 }
 
 // CONTRACT

@@ -60,6 +60,7 @@ use pgarbor_types::catalog_data::{
     self, AggKind, BuiltinAggregate, BuiltinCast, BuiltinOperator, BuiltinProc, CastContext, CastMethod, OprKind,
 };
 use pgarbor_types::{registry, Datum};
+use std::ops::ControlFlow;
 
 /// `proowner` / `oprowner` / `lanowner` of every builtin object (the bootstrap superuser).
 const BOOTSTRAP_SUPERUSER: Oid = 10;
@@ -75,17 +76,31 @@ impl VirtualRelation for PgProc {
         relid::PG_PROC
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
         let nsp = req.oid_eq_on(2);
         let snap = ctx.env.snapshot();
-        let mut rows = Vec::new();
         for p in by_oid(catalog_data::PROCS, oid, |p| p.oid) {
             if name.map_or(false, |n| p.name != n) || nsp.map_or(false, |n| p.namespace != n) || snap.builtin_dropped(p.oid) {
                 continue;
             }
-            rows.push(builtin_proc_row(schema, p, snap)?);
+            if emit(builtin_proc_row(schema, p, snap)?)?.is_break() {
+                return Ok(());
+            }
         }
         let users: Vec<&Function> = match oid {
             Some(o) => snap.function(o).into_iter().collect(),
@@ -95,9 +110,11 @@ impl VirtualRelation for PgProc {
             if name.map_or(false, |n| f.name != n) || nsp.map_or(false, |n| f.namespace != n) {
                 continue;
             }
-            rows.push(user_proc_row(ctx.env, schema, f)?);
+            if emit(user_proc_row(ctx.env, schema, f)?)?.is_break() {
+                return Ok(());
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -109,15 +126,33 @@ impl VirtualRelation for PgAggregate {
     fn oid(&self) -> Oid {
         relid::PG_AGGREGATE
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
-        let mut rows = Vec::new();
         for a in by_oid(catalog_data::AGGREGATES, oid, |a| a.oid) {
-            rows.push(aggregate_row(schema, a)?);
+            if emit(aggregate_row(schema, a)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::aggregate_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::aggregate_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -129,19 +164,37 @@ impl VirtualRelation for PgOperator {
     fn oid(&self) -> Oid {
         relid::PG_OPERATOR
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let name = text_filter(req, 1);
-        let mut rows = Vec::new();
         for o in by_oid(catalog_data::OPERATORS, oid, |o| o.oid) {
             if name.map_or(false, |n| o.name != n) {
                 continue;
             }
-            rows.push(operator_row(schema, o)?);
+            if emit(operator_row(schema, o)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::operator_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::operator_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -153,20 +206,38 @@ impl VirtualRelation for PgCast {
     fn oid(&self) -> Oid {
         relid::PG_CAST
     }
-    fn scan(&self, _ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let oid = req.oid_eq_on(0);
         let source = req.oid_eq_on(1);
         let target = req.oid_eq_on(2);
-        let mut rows = Vec::new();
         for c in by_oid(catalog_data::CASTS, oid, |c| c.oid) {
             if source.map_or(false, |s| c.source != s) || target.map_or(false, |t| c.target != t) {
                 continue;
             }
-            rows.push(cast_row(schema, c)?);
+            if emit(cast_row(schema, c)?)?.is_break() {
+                return Ok(());
+            }
         }
-        rows.extend(super::pg_ext::cast_user_rows(_ctx, schema, req)?);
-        Ok(rows)
+        for row in super::pg_ext::cast_user_rows(ctx, schema, req)? {
+            if emit(row)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 

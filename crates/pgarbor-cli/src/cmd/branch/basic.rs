@@ -89,6 +89,9 @@ pub(crate) fn create_on(ctx: &mut Ctx, db: &Database, args: &BranchCreateArgs) -
             db.create_branch(&args.name, &from).map_err(CliError::from)?
         };
         let row = row_from_info(&created, None);
+        if let Some(id) = BranchId::parse(&created.id) {
+            crate::cmd::branch::dx::warn_if_heavy_branch(ctx, db, &id);
+        }
         if ctx.json {
             ctx.emit_json(&row)?;
         } else {
@@ -184,6 +187,14 @@ pub fn delete(ctx: &mut Ctx, args: &BranchDeleteArgs) -> CliResult<Exit> {
 }
 
 pub(crate) fn delete_on(ctx: &mut Ctx, db: &Database, args: &BranchDeleteArgs) -> CliResult<Exit> {
+        if !args.allow_default {
+            if let Ok(rec) = db.engine().branches().get(&pgarbor_branches::BranchRef::name(&args.name)) {
+                if db.engine().branches().is_protected(&rec.id).unwrap_or(false) {
+                    return Err(CliError::refused(format!("cannot delete protected branch \"{}\"", args.name))
+                        .with_hint(format!("unprotect it first with: pgarbor branch unprotect {}", args.name)));
+                }
+            }
+        }
         let info = db.delete_branch(&args.name, args.force).map_err(|e| {
             let mut ce = CliError::from(e);
             if ce.sqlstate.as_deref() == Some("55006") && !ce.message.ends_with("prepared transactions") { ce.hint = Some("pass --force to end those sessions".into()); }

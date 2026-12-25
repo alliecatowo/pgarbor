@@ -1,5 +1,7 @@
 //! Command implementations. One module per command; each exposes `run(ctx, args) -> CliResult<Exit>`.
 //! `mod.rs` is a frozen index, not leased.
+pub mod archive;
+pub mod backup;
 pub mod branch;
 pub mod compact;
 pub mod complete;
@@ -11,10 +13,16 @@ pub mod dump_data;
 mod dump_extras;
 mod dump_objects;
 pub mod exec;
+pub mod history;
 pub mod import;
 pub mod init;
+pub mod initdb;
 pub mod inspect;
 pub mod man;
+pub mod postgres_front;
+pub mod promote;
+pub mod restore;
+pub mod run;
 pub mod serve;
 pub mod shell;
 pub mod shell_describe;
@@ -25,6 +33,7 @@ pub mod shell_meta;
 pub mod shell_options;
 pub mod shell_send;
 pub mod shell_tools;
+pub mod standby;
 pub mod status;
 pub mod verify;
 pub mod version;

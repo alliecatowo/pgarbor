@@ -125,6 +125,57 @@ impl FileIo for OsFile {
         self.file.set_len(len)
     }
 
+    fn punch_hole(&self, offset: u64, len: u64) -> io::Result<()> {
+        self.check_writable()?;
+        if len == 0 {
+            return Ok(());
+        }
+        let _end = offset
+            .checked_add(len)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole range overflow"))?;
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::io::AsRawFd;
+            let fp_offset = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset out of range"))?;
+            let fp_length = libc::off_t::try_from(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
+            let mut arg = libc::fpunchhole_t { fp_flags: 0, reserved: 0, fp_offset, fp_length };
+            // SAFETY: valid open fd and initialized fpunchhole_t pointer for the duration of fcntl.
+            let rc = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &mut arg) };
+            if rc == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            use std::os::unix::io::AsRawFd;
+            let off = libc::off_t::try_from(offset)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole offset out of range"))?;
+            let length = libc::off_t::try_from(len)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "punch_hole length out of range"))?;
+            // SAFETY: valid open fd; FALLOC_FL_KEEP_SIZE preserves logical file size.
+            let rc = unsafe {
+                libc::fallocate(
+                    self.file.as_raw_fd(),
+                    libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+                    off,
+                    length,
+                )
+            };
+            if rc == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+        {
+            let _ = (offset, len);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "hole punching unsupported on this platform"))
+        }
+    }
+
     fn try_lock(&self, mode: LockMode) -> io::Result<()> {
         let mut held = self.held.lock().map_err(|_| io::Error::other("lock state poisoned"))?;
         if *held == Some(mode) {
@@ -215,6 +266,34 @@ impl Vfs for OsVfs {
             // KNOWN GAP: Windows has no portable directory fsync; NTFS journals metadata.
             let _ = dir;
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_punch_hole_keeps_size_and_zeros_when_supported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("punch.bin");
+        let f = OsFile::open(&path, OpenMode::CreateNew).unwrap();
+        let buf = vec![0xCDu8; 32768];
+        f.write_all_at(0, &buf).unwrap();
+        f.sync_all().unwrap();
+        match f.punch_hole(8192, 16384) {
+            Ok(()) => {
+                assert_eq!(f.len().unwrap(), 32768);
+                let mut check = vec![0xFFu8; 16384];
+                f.read_exact_at(8192, &mut check).unwrap();
+                assert!(check.iter().all(|&b| b == 0));
+                let mut head = [0u8; 16];
+                f.read_exact_at(0, &mut head).unwrap();
+                assert!(head.iter().all(|&b| b == 0xCD));
+            }
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => {}
+            Err(e) => panic!("unexpected punch_hole error: {e}"),
         }
     }
 }

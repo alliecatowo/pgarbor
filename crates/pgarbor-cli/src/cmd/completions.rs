@@ -77,7 +77,7 @@ fn bash(script: &str) -> String {
         let generic = trimmed == "COMPREPLY=($(compgen -f \"${cur}\"))";
         if generic && previous == "--db)" {
             out.push_str(&format!("{indent}_pgarbor_complete_files \"${{cur}}\"\n"));
-        } else if generic && previous == "--branch|-b)" {
+        } else if generic && matches!(previous, "--branch|-b)" | "--from)" | "--to-branch)") {
             out.push_str(&format!("{indent}COMPREPLY=($(compgen -W \"$(_pgarbor_branch_names)\" -- \"${{cur}}\"))\n"));
         } else if trimmed == "--branch)" {
             out.push_str(&format!("{indent}--branch|-b)\n"));
@@ -150,11 +150,17 @@ function __pgarbor_db_args
         end
         if test "$word" = --db
             set found 1
+        else if string match -q -- '--db=*' $word
+            echo --db
+            echo (string replace -- '--db=' '' $word)
+            return
         end
     end
 end
 
 complete -c pgarbor -l branch -s b -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
+complete -c pgarbor -l from -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
+complete -c pgarbor -l to-branch -r -f -a '(command pgarbor complete-values branches (__pgarbor_db_args) 2>/dev/null)'
 complete -c pgarbor -l db -r -f -a '(command pgarbor complete-values files (commandline -ct) 2>/dev/null)'
 "##;
 
@@ -176,8 +182,12 @@ Register-ArgumentCompleter -Native -CommandName 'pgarbor' -ScriptBlock {
     if ($wordToComplete -ne '' -and $typed.Count -gt 0) { $typed = @($typed | Select-Object -SkipLast 1) }
     $previous = if ($typed.Count -gt 0) { $typed[-1] } else { '' }
     $db = @()
-    for ($i = 1; $i -lt $typed.Count - 1; $i++) {
-        if ($typed[$i] -eq '--db') { $db = @('--db', $typed[$i + 1]) }
+    for ($i = 1; $i -lt $typed.Count; $i++) {
+        if ($typed[$i] -eq '--db' -and ($i + 1) -lt $typed.Count) {
+            $db = @('--db', $typed[$i + 1])
+        } elseif ($typed[$i].StartsWith('--db=')) {
+            $db = @('--db', $typed[$i].Substring(5))
+        }
     }
     $values = @()
     if ($previous -in '-b', '--branch', '--from', '--to-branch') {
@@ -219,14 +229,14 @@ pub fn run(ctx: &mut Ctx, a: &CompletionsArgs) -> CliResult<Exit> {
 mod tests {
     use super::*;
 
-    const BASH_STATIC: &str = "        --db)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n        --branch)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n";
+    const BASH_STATIC: &str = "        --db)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n        --branch)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n        --from)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n        --to-branch)\n                    COMPREPLY=($(compgen -f \"${cur}\"))\n                    return 0\n                    ;;\n";
 
     #[test]
     fn bash_rewrites_only_the_branch_and_db_arms() {
         let out = with_dynamic_values(ShellName::Bash, BASH_STATIC);
         assert!(out.contains("--branch|-b)\n"));
         assert!(out.contains("_pgarbor_complete_files \"${cur}\""));
-        assert!(out.contains("compgen -W \"$(_pgarbor_branch_names)\""));
+        assert_eq!(out.matches("compgen -W \"$(_pgarbor_branch_names)\"").count(), 3);
         assert!(!out.contains("compgen -f"), "{out}");
         assert!(out.contains("_pgarbor_complete_files() {"));
     }
@@ -250,8 +260,15 @@ mod tests {
             let out = with_dynamic_values(shell, "static part\n");
             assert!(out.contains("complete-values branches"), "{shell:?}");
             assert!(out.contains("complete-values files"), "{shell:?}");
+            assert!(out.contains("--db="), "{shell:?}");
             assert!(out.starts_with("static part"), "{shell:?}");
         }
+        let fish = with_dynamic_values(ShellName::Fish, "static part\n");
+        assert!(fish.contains("-l from"), "{fish}");
+        assert!(fish.contains("-l to-branch"), "{fish}");
+        let ps = with_dynamic_values(ShellName::PowerShell, "static part\n");
+        assert!(ps.contains("'--from'"), "{ps}");
+        assert!(ps.contains("'--to-branch'"), "{ps}");
     }
 
     #[test]

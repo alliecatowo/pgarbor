@@ -80,6 +80,13 @@ pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
 
     let path = paths::resolve_db(None, args.db.db.as_deref())?;
     let db = open::open_database(&path, &open::OpenSpec::existing())?;
+    if let Ok(rec) = db.engine().branches().get(&BranchRef::name(&args.name)) {
+        if db.engine().branches().dx_meta(&rec.id).map(|m| m.protected == Some(true)).unwrap_or(false) {
+            let _ = db.close();
+            return Err(CliError::refused(format!("cannot reset protected branch \"{}\"", args.name))
+                .with_hint(format!("unprotect it first with: pgarbor branch unprotect {}", args.name)));
+        }
+    }
     // One validated write: a bad target, duplicate label or busy branch leaves no snapshot behind.
     let info = db
         .reset_branch_with_recovery(&args.name, target, args.recovery_snapshot.as_deref(), args.force)
@@ -202,6 +209,31 @@ pub fn compare(ctx: &mut Ctx, args: &BranchCompareArgs) -> CliResult<Exit> {
         for diff in &report.spaces {
             for sample in &diff.samples {
                 ctx.out_line(&crate::style::key_change_line(ctx.color_out, &sample.change, &format!("{:?} {} {}", diff.space, sample.change, sample.key_hex)));
+            }
+        }
+    }
+    for extra in &report.extra_databases {
+        ctx.out_line(&format!(
+            "database oid {}: identical={}",
+            extra.db_oid,
+            if extra.identical { "yes" } else { "no" }
+        ));
+        if !extra.spaces.is_empty() {
+            let mut db_table = crate::table::Table {
+                headers: vec!["SPACE".into(), "ONLY IN a".into(), "ONLY IN b".into(), "CHANGED".into()],
+                right_align: vec![false, true, true, true],
+                ..crate::table::Table::default()
+            };
+            for diff in &extra.spaces {
+                db_table.rows.push(vec![
+                    Some(format!("{:?}", diff.space)),
+                    Some(diff.only_in_a.to_string()),
+                    Some(diff.only_in_b.to_string()),
+                    Some(diff.changed.to_string()),
+                ]);
+            }
+            for line in crate::table::render_aligned(&db_table, false)?.lines() {
+                ctx.out_line(line);
             }
         }
     }

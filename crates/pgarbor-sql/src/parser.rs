@@ -434,6 +434,8 @@ fn stage_tokens(
     let toks = pg_lexical_tokens(toks);
     let toks = unicode_escapes(toks, src)?;
     lexical_problem(&toks, src)?;
+    reject_set_placeholder(&toks, src)?;
+    reject_copy_format_json(&toks, src)?;
     if let Some(copy) = copy_stmt::parse(src, &toks, 0, toks.len() - 1)? {
         return Ok(Staged {
             parsed: Parsed::Extra(ExtraStatement::Copy(Box::new(copy))),
@@ -1515,7 +1517,7 @@ fn index_if_not_exists_needs_name(toks: &[TokenWithSpan], src: &SourceMap) -> Re
     k += 3;
     match sig.get(k) {
         Some(on) if word(k).as_deref() == Some("ON") => {
-            Err(diag::syntax_error_near("ON", src.pos_of_span(on.span.clone())))
+            Err(syntax_error::token_problem(on, src))
         }
         _ => Ok(()),
     }
@@ -1972,7 +1974,7 @@ fn recursive_view_needs_columns(toks: &[TokenWithSpan], src: &SourceMap) -> Resu
         k += 2;
     }
     if word(k).as_deref() == Some("AS") {
-        return Err(diag::syntax_error_near("AS", src.char_pos(toks[sig[k]].span.start)));
+        return Err(syntax_error::token_problem(&toks[sig[k]], src));
     }
     Ok(())
 }
@@ -2745,6 +2747,217 @@ fn single_operator_token(piece: &str) -> Option<Token> {
         [t] if *t != Token::Spaceship => Some(t.clone()),
         _ => None,
     }
+}
+
+/// Reject parameter placeholders (`$1`, ...) in positions where PostgreSQL's `SET`, `RESET`,
+/// `SHOW`, and `ALTER DATABASE|ROLE|USER ... SET` grammars forbid them, preserving exact PG 18.7
+/// `42601 syntax error at or near "$n"` and the token's position.
+fn reject_set_placeholder(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    let is_placeholder = |k: usize| matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Placeholder(_)));
+    let err = |k: usize| syntax_error::token_problem(&toks[sig[k]], src);
+
+    match word(0).as_deref() {
+        Some("RESET" | "SHOW") => {
+            if is_placeholder(1) {
+                return Err(err(1));
+            }
+        }
+        Some("SET") => {
+            let mut k = 1;
+            if matches!(word(k).as_deref(), Some("LOCAL" | "SESSION")) {
+                k += 1;
+            }
+            if word(k).as_deref() == Some("TIME") && word(k + 1).as_deref() == Some("ZONE") {
+                let mut v = k + 2;
+                if matches!(sig.get(v).map(|&i| &toks[i].token), Some(Token::Plus | Token::Minus)) {
+                    v += 1;
+                }
+                if is_placeholder(v) {
+                    return Err(err(v));
+                }
+            }
+            if word(k).as_deref() == Some("SESSION") && word(k + 1).as_deref() == Some("AUTHORIZATION")
+                && is_placeholder(k + 2)
+            {
+                return Err(err(k + 2));
+            }
+            if word(k).as_deref() == Some("ROLE") && is_placeholder(k + 1) {
+                return Err(err(k + 1));
+            }
+            if matches!(word(k).as_deref(), Some("NAMES" | "SCHEMA")) && is_placeholder(k + 1) {
+                return Err(err(k + 1));
+            }
+            if word(k).as_deref() == Some("XML") && word(k + 1).as_deref() == Some("OPTION")
+                && is_placeholder(k + 2)
+            {
+                return Err(err(k + 2));
+            }
+            if word(k).as_deref() == Some("CONSTRAINTS") {
+                for j in (k + 1)..sig.len() {
+                    if is_placeholder(j)
+                        && (matches!(word(j - 1).as_deref(), Some("ALL"))
+                            || matches!(sig.get(j - 1).map(|&i| &toks[i].token), Some(Token::Comma | Token::Word(_))))
+                    {
+                        return Err(err(j));
+                    }
+                }
+            }
+            // Check generic `SET var { = | TO } val [, val ...]`, plus `TRANSACTION ISOLATION LEVEL $n`.
+            let mut in_value_list = false;
+            for j in k..sig.len() {
+                let prev = sig[j - 1];
+                let prev_word = bare_word(&toks[prev].token);
+                let is_assign = matches!(toks[prev].token, Token::Eq)
+                    || prev_word.as_deref() == Some("TO");
+                if is_assign {
+                    in_value_list = true;
+                    if is_placeholder(j) {
+                        return Err(err(j));
+                    }
+                } else if in_value_list && matches!(toks[prev].token, Token::Comma) && is_placeholder(j) {
+                    return Err(err(j));
+                } else if prev_word.as_deref() == Some("LEVEL") && is_placeholder(j) {
+                    return Err(err(j));
+                } else if matches!(toks[prev].token, Token::SemiColon) {
+                    in_value_list = false;
+                }
+            }
+        }
+        Some("ALTER") if matches!(word(1).as_deref(), Some("DATABASE" | "ROLE" | "USER")) => {
+            if let Some(set_k) = (2..sig.len()).find(|&j| word(j).as_deref() == Some("SET")) {
+                let mut in_value_list = false;
+                for j in (set_k + 1)..sig.len() {
+                    let prev = sig[j - 1];
+                    let is_assign = matches!(toks[prev].token, Token::Eq)
+                        || bare_word(&toks[prev].token).as_deref() == Some("TO");
+                    if is_assign {
+                        in_value_list = true;
+                        if is_placeholder(j) {
+                            return Err(err(j));
+                        }
+                    } else if in_value_list && matches!(toks[prev].token, Token::Comma) && is_placeholder(j) {
+                        return Err(err(j));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// PostgreSQL 18.7 rejects unquoted `FORMAT json` (any case) in `COPY` generic option lists with
+/// `42601 syntax error at or near "FORMAT"` (preserving the exact casing of the `FORMAT` token) at
+/// that token's position. Quoted forms (`FORMAT "json"`, `FORMAT 'json'`, `"format" json`,
+/// `FORMAT (json)`) still fall through to `binder::copy` (`22023 COPY format ... not recognized`).
+fn reject_copy_format_json(toks: &[TokenWithSpan], src: &SourceMap) -> Result<()> {
+    let sig: Vec<usize> = (0..toks.len())
+        .filter(|&i| !matches!(toks[i].token, Token::Whitespace(_) | Token::EOF))
+        .collect();
+    let word = |k: usize| sig.get(k).and_then(|&i| bare_word(&toks[i].token));
+    if word(0).as_deref() != Some("COPY") {
+        return Ok(());
+    }
+    let mut k = 1;
+    if word(k).as_deref() == Some("BINARY") {
+        k += 1;
+    }
+    // Skip query source `(...)` or `qualified_name [(cols)]`.
+    if matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::LParen)) {
+        let mut depth = 0usize;
+        while let Some(&idx) = sig.get(k) {
+            match toks[idx].token {
+                Token::LParen => depth += 1,
+                Token::RParen => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        k += 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            k += 1;
+        }
+    } else {
+        if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Word(_))) {
+            return Ok(());
+        }
+        k += 1;
+        while matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::Period)) {
+            k += 2;
+        }
+        if matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::LParen)) {
+            let mut depth = 0usize;
+            while let Some(&idx) = sig.get(k) {
+                match toks[idx].token {
+                    Token::LParen => depth += 1,
+                    Token::RParen => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            k += 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                k += 1;
+            }
+        }
+    }
+    if !matches!(word(k).as_deref(), Some("FROM" | "TO")) {
+        return Ok(());
+    }
+    k += 1;
+    if word(k).as_deref() == Some("PROGRAM") {
+        k += 1;
+    }
+    // Skip target (`STDIN` / `STDOUT` / string literal).
+    if k >= sig.len() {
+        return Ok(());
+    }
+    k += 1;
+    if word(k).as_deref() == Some("WITH") {
+        k += 1;
+    }
+    if !matches!(sig.get(k).map(|&i| &toks[i].token), Some(Token::LParen)) {
+        return Ok(());
+    }
+    // Walk top-level options inside `(...)`.
+    k += 1;
+    let mut depth = 1usize;
+    let mut at_option_start = true;
+    while k < sig.len() && depth > 0 {
+        let tok = &toks[sig[k]];
+        match tok.token {
+            Token::LParen => {
+                depth += 1;
+                at_option_start = false;
+            }
+            Token::RParen => {
+                depth -= 1;
+                at_option_start = false;
+            }
+            Token::Comma if depth == 1 => {
+                at_option_start = true;
+            }
+            _ if depth == 1 && at_option_start => {
+                if word(k).as_deref() == Some("FORMAT") && word(k + 1).as_deref() == Some("JSON") {
+                    return Err(syntax_error::token_problem(tok, src));
+                }
+                at_option_start = false;
+            }
+            _ => {
+                at_option_start = false;
+            }
+        }
+        k += 1;
+    }
+    Ok(())
 }
 
 /// Tokens PostgreSQL's scanner rejects or splits differently wherever they stand: a zero-length delimited
@@ -11176,5 +11389,85 @@ mod merge_insert_default_values_tests {
         let text = "MERGE INTO t USING s ON true WHEN NOT MATCHED THEN INSERT DEFAULT VALUES WHEN NOT MATCHED THEN INSERT (a) VALUES (1)";
         let at = sqlparser::tokenizer::Location { line: 1, column: 1 };
         assert_eq!(merge_insert_overriding(text, at), vec![(None, true), (None, false)]);
+    }
+}
+
+#[cfg(test)]
+mod wave4_syntax_error_tests {
+    use super::*;
+
+    #[test]
+    fn set_placeholder_matches_pg187_error_and_position() {
+        let cases = [
+            ("SET search_path = $1", "$1", 19),
+            ("SET search_path TO $1", "$1", 20),
+            ("SET search_path = 'public', $1", "$1", 29),
+            ("SET LOCAL work_mem TO $1", "$1", 23),
+            ("SET SESSION work_mem = $1", "$1", 24),
+            ("SET TIME ZONE $1", "$1", 15),
+            ("SET TIME ZONE +$1", "$1", 16),
+            ("SET ROLE $1", "$1", 10),
+            ("SET SESSION AUTHORIZATION $1", "$1", 27),
+            ("SET foo.bar = $1", "$1", 15),
+            ("SET NAMES $1", "$1", 11),
+            ("SET SCHEMA $1", "$1", 12),
+            ("SET XML OPTION $1", "$1", 16),
+            ("RESET $1", "$1", 7),
+            ("SHOW $1", "$1", 6),
+            ("ALTER DATABASE postgres SET search_path = $1", "$1", 43),
+            ("ALTER ROLE postgres SET search_path = $1", "$1", 39),
+        ];
+        for (sql, near, pos) in cases {
+            let err = parse(sql).expect_err(sql);
+            assert_eq!(err.sqlstate.code(), "42601", "{sql}");
+            assert_eq!(err.message, format!("syntax error at or near \"{near}\""), "{sql}");
+            assert_eq!(err.position, Some(pos), "{sql}");
+        }
+        assert!(parse("UPDATE t SET a = $1").is_ok());
+    }
+
+    #[test]
+    fn copy_format_json_matches_pg187_error_case_and_position() {
+        let cases = [
+            ("COPY (SELECT 1) TO STDOUT (FORMAT json)", "FORMAT", 28),
+            ("COPY (SELECT 1) TO STDOUT (format json)", "format", 28),
+            ("COPY (SELECT 1) TO STDOUT (Format json)", "Format", 28),
+            ("COPY (SELECT 1) TO STDOUT (FORMAT JSON)", "FORMAT", 28),
+            ("COPY (SELECT 1) TO STDOUT (FORMAT text, FORMAT json)", "FORMAT", 41),
+            ("COPY t TO STDOUT (FORMAT json)", "FORMAT", 19),
+            ("COPY t FROM STDIN WITH (FORMAT json)", "FORMAT", 25),
+        ];
+        for (sql, near, pos) in cases {
+            let err = parse(sql).expect_err(sql);
+            assert_eq!(err.sqlstate.code(), "42601", "{sql}");
+            assert_eq!(err.message, format!("syntax error at or near \"{near}\""), "{sql}");
+            assert_eq!(err.position, Some(pos), "{sql}");
+        }
+        // Quoted and non-json forms still parse and reach the COPY binder (22023).
+        for sql in [
+            "COPY (SELECT 1) TO STDOUT (FORMAT \"json\")",
+            "COPY (SELECT 1) TO STDOUT (FORMAT 'json')",
+            "COPY (SELECT 1) TO STDOUT (\"format\" json)",
+            "COPY (SELECT 1) TO STDOUT (FORMAT (json))",
+            "COPY (SELECT 1) TO STDOUT (FORMAT jsonb)",
+        ] {
+            assert!(parse(sql).is_ok(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn keyword_case_is_preserved_in_index_and_recursive_view_errors() {
+        let err = parse("CREATE INDEX IF NOT EXISTS on t (a)").expect_err("index");
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "syntax error at or near \"on\"");
+        assert_eq!(err.position, Some(28));
+
+        let err = parse("CREATE INDEX IF NOT EXISTS ON t (a)").expect_err("index upper");
+        assert_eq!(err.message, "syntax error at or near \"ON\"");
+
+        let err = parse("CREATE RECURSIVE VIEW v as SELECT 1").expect_err("rec view");
+        assert_eq!(err.sqlstate.code(), "42601");
+        assert_eq!(err.message, "syntax error at or near \"as\"");
+        assert_eq!(err.position, Some(25));
     }
 }

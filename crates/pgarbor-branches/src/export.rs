@@ -34,13 +34,14 @@ use crate::keys;
 use crate::meta::{self, ExportOrigin, DIRECTORY_FORMAT_VERSION};
 use crate::name::validate_branch_name;
 use crate::options::{BranchRef, DetachOptions};
-use crate::record::{BranchRecord, NamedSnapshot, SnapshotKind};
+use crate::record::{BranchRecord, DatabaseRoot, NamedSnapshot, SnapshotKind};
 use crate::resolver::BranchRootResolver;
-use pgarbor_common::{BranchId, CommitSeq, DatabaseUuid, PgError, Result};
+use pgarbor_common::{BranchId, CommitSeq, DatabaseUuid, PageId, Result};
 use pgarbor_storage::format::consts::file_len_for;
 use pgarbor_storage::format::superblock::{now_unix_ms, random_db_uuid};
 use pgarbor_storage::io::{parent_dir, sibling_path};
 use pgarbor_storage::{FileIo, LockMode, OpenMode, Container, ExportBuilder, ExportOptions, OpenOptions, SyncMode, Vfs};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -116,12 +117,9 @@ pub(crate) fn remove_stale_temp(vfs: &Arc<dyn Vfs>, path: &Path) -> Result<()> {
 
 /// Copy-strategy export (module docs). Returns a report with `strategy_used = Copy`.
 pub fn export_branch(container: &Container, branch: &BranchRef, dest: &Path, opts: &DetachOptions) -> Result<DetachReport> {
-    // 1. One immutable snapshot; resolve the branch in it.
+    // 1. One immutable snapshot; resolve the branch in it. Copies every logical database root.
     let snap = container.snapshot();
     let rec = directory::resolve(&snap.directory(), branch)?;
-    if !rec.extra_databases.is_empty() {
-        return Err(PgError::unimplemented("BR-10", "exporting branches with several databases"));
-    }
     // 2. Validate the target name and the destination.
     validate_branch_name(&opts.target_name)?;
     let vfs: Arc<dyn Vfs> = Arc::clone(container.vfs());
@@ -157,6 +155,25 @@ pub fn export_branch(container: &Container, branch: &BranchRef, dest: &Path, opt
     Ok(DetachReport::from_parts(dest, StrategyUsed::Copy, None, origin, &new_rec, &published, false))
 }
 
+fn copy_tree_filtered(
+    b: &mut ExportBuilder,
+    snap: &pgarbor_storage::Snapshot,
+    root: PageId,
+    include_statistics: bool,
+) -> Result<PageId> {
+    if include_statistics || root.is_none() {
+        return b.copy_tree(snap, root);
+    }
+    let tree = snap.tree(root)?;
+    let mut iter = tree
+        .range(Bound::Unbounded, Bound::Unbounded)?
+        .filter(|entry| match entry {
+            Ok((k, _)) => !pgarbor_common::stats_keys::is_stats_key(k),
+            Err(_) => true,
+        });
+    b.build_tree(&mut iter)
+}
+
 /// Steps 4-6: build the standalone file at `tmp`. On error the builder removes its own temp;
 /// the caller removes `tmp` (which exists only if `finish` got as far as renaming).
 #[allow(clippy::too_many_arguments)]
@@ -181,12 +198,16 @@ fn write_export(
     };
     let mut b = ExportBuilder::create(Arc::clone(vfs), tmp, &eo)?;
     b.require_feature(snap.superblock().feature_flags);
-    // 5. Copy the data tree (and snapshot trees; the builder memoizes shared pages).
-    let data = b.copy_tree(snap, rec.data_root)?;
+    // 5. Copy the data tree, extra logical databases, and optional snapshot trees.
+    let data = copy_tree_filtered(&mut b, snap, rec.data_root, opts.include_statistics)?;
     let mut new_rec = BranchRecord::new_active(new_id, &opts.target_name, None, data, CommitSeq(1), now);
+    for extra in &rec.extra_databases {
+        let root = copy_tree_filtered(&mut b, snap, extra.root, opts.include_statistics)?;
+        new_rec.extra_databases.push(DatabaseRoot { db_oid: extra.db_oid, root });
+    }
     if opts.include_snapshots {
         for s in &rec.snapshots {
-            let root = b.copy_tree(snap, s.root)?;
+            let root = copy_tree_filtered(&mut b, snap, s.root, opts.include_statistics)?;
             new_rec.snapshots.push(NamedSnapshot {
                 label: s.label.clone(),
                 root,
@@ -321,6 +342,7 @@ fn verify_and_publish_inner(
             return Err(bad("exported branch has an unexpected name"));
         }
         if found.data_root != expected.data_root
+            || found.extra_databases != expected.extra_databases
             || found.snapshots.len() != expected.snapshots.len()
             || found.snapshots.iter().zip(&expected.snapshots).any(|(a, b)| a.label != b.label || a.root != b.root)
         {

@@ -36,6 +36,30 @@ impl WriteBatch {
     pub fn has_deletes(&self) -> bool {
         self.ops.values().any(|v| v.is_none())
     }
+    /// `true` when the batch is non-empty and every operation is a delete.
+    pub fn is_all_deletes(&self) -> bool {
+        !self.ops.is_empty() && self.ops.values().all(|v| v.is_none())
+    }
+    /// Add many delete keys to the batch (coalescing duplicates via the ordered map).
+    pub fn delete_many(&mut self, keys: impl IntoIterator<Item = Vec<u8>>) {
+        for key in keys {
+            self.ops.insert(key, None);
+        }
+    }
+    /// Build a delete-only batch from keys (sorted and coalesced into the ordered map).
+    pub fn from_deletes(keys: impl IntoIterator<Item = Vec<u8>>) -> WriteBatch {
+        let mut ops = BTreeMap::new();
+        for key in keys {
+            ops.insert(key, None);
+        }
+        WriteBatch { ops }
+    }
+    /// Sort and deduplicate a slice of delete keys in place so batched B+tree deletion visits
+    /// each affected leaf and subtree at most once.
+    pub fn coalesce_sorted_keys(keys: &mut Vec<Vec<u8>>) {
+        keys.sort_unstable();
+        keys.dedup();
+    }
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
         self.ops.iter().map(|(k, v)| (k.as_slice(), v.as_deref()))
     }
