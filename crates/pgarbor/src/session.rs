@@ -645,7 +645,9 @@ impl Session {
 
     pub(crate) fn clear_plan_cache(&self) {
         let key = self.plan_cache_key();
-        SESSION_PLAN_CACHES.with(|caches| {
+        // Called from `Session::drop`, which may run during thread-local destruction
+        // (e.g. `pgarbor-wasm` dropping a `Session` stored in a `thread_local!`).
+        let _ = SESSION_PLAN_CACHES.try_with(|caches| {
             caches.borrow_mut().remove(&key);
         });
     }
