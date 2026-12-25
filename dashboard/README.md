@@ -46,7 +46,7 @@ File names must start with a letter, digit or underscore and use ASCII letters, 
 
 ## Limits
 
-- Pre-alpha. Use disposable databases and a trusted single-user machine. Anyone with local access and the key can run SQL as the CLI user. SQL text is passed in process arguments. Keep secrets out of queries. Do not publish this service, proxy it or expose it to a network.
+- Pre-alpha. Use disposable databases and a trusted single-user machine. Anyone with local access and the key can run SQL as the CLI user. SQL text is passed to the CLI over stdin. Keep secrets out of queries. Do not publish this service, proxy it or expose it to a network.
 - One operation runs at a time. Close any shell or `pgarbor serve` process holding the file first. A CLI invocation opens a fresh session for each execution. Submit complete transactions together.
 - SQL is executed by `pgarbor exec`. The console accepts requests up to 64 KiB, with a 30-second execution timeout and an 8 MiB CLI output limit. Check the file before retrying writes after a failure. Use `LIMIT` for large result sets.
 - Tables groups columns returned by `information_schema.columns`, including views with visible columns. It fetches 100 rows at a time. Use SQL with an explicit unique ordering for stable pagination. The editor filters and exports the full returned result. Integers outside JavaScript's safe range are displayed and exported as strings.

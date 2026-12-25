@@ -9,7 +9,7 @@
 //!       [--auth auto|trust|password|md5|scram-sha-256] [--max-connections N] [--allow-nonloopback]
 //!       [--transcript FILE] [--read-only]
 //! shell [FILE] [target flags] [--user U] [--database D] [-c SQL] [-f FILE]
-//! exec  [FILE] [target flags] (-c SQL | -f FILE | stdin) [--continue-on-error] [--single-transaction]
+//! exec  [FILE] [target flags] (-c SQL | --command-stdin | -f FILE | stdin) [--continue-on-error] [--single-transaction]
 //! status|inspect|verify|compact|doctor [FILE]
 //! dashboard start [--dir DIR] [--port PORT]
 //! version
@@ -443,6 +443,9 @@ pub struct ExecArgs {
     /// SQL to run (like psql -c).
     #[arg(short = 'c', long, value_name = "SQL")]
     pub command: Option<String>,
+    /// Read stdin as one SQL command string, with the same transaction semantics as -c.
+    #[arg(long, conflicts_with_all = ["command", "script"])]
+    pub command_stdin: bool,
     /// Script file to run (like psql -f).
     #[arg(short = 'f', long, value_name = "FILE")]
     pub script: Option<PathBuf>,

@@ -21,7 +21,7 @@
       <div class="work">
         <div class="controls">
           <select id="sample" aria-label="Example SQL">
-            <option>Explore lineup</option><option>Raise ticket prices</option><option>Sales by stage</option>
+            <option disabled selected>Examples</option><option>Explore lineup</option><option>Raise ticket prices</option><option>Sales by stage</option>
             <option>Rank the headliners</option><option>Test rollback</option><option>Blank query</option>
           </select>
           <select id="history" aria-label="Query history"><option>History</option></select>
@@ -43,7 +43,7 @@
   </div>
   <dialog id="dialog"><form id="create">
     <h2>Fork <span id="parent"></span></h2>
-    <label>Branch name<input id="name" required maxlength="64" pattern="[a-zA-Z0-9_][a-zA-Z0-9_./\-]*" placeholder="weekend" autofocus></label>
+    <label>Branch name<input id="name" required maxlength="64" pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\/\-]*" placeholder="weekend" autofocus></label>
     <button type="button" id="cancel">Cancel</button><button class="primary">Create branch</button>
   </form></dialog>
   <p class="fine">⌘ / Ctrl + Enter runs your selection or the whole editor. Reset or reload to discard changes. <a href="{{ get_url(path="@/docs/playground.md") }}">Playground guide →</a></p>

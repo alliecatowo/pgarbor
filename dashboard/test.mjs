@@ -67,3 +67,13 @@ test('CLI round trip, fork from a snapshot, branch isolation and schema diff', a
   const error = await call('query', { sql: 'SELECT * FROM notes' }, {}, 400)
   assert.match(error.error, /42P01/)
 })
+
+test('large dashboard queries stream as one implicit transaction', async t => {
+  const { call } = await fixture(t)
+  await call('create')
+  const sql = '/*' + 'x'.repeat(40960) + '*/ SELECT 7 AS value'
+  assert.deepEqual((await call('query', { sql })).statements[0].rows, [[7]])
+  await call('query', { sql: 'CREATE TABLE demo (id int)' })
+  await call('query', { sql: 'INSERT INTO demo VALUES (1); SELECT 1/0' }, {}, 400)
+  assert.deepEqual((await call('query', { sql: 'SELECT count(*) FROM demo' })).statements[0].rows, [[0]])
+})

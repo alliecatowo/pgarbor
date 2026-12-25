@@ -33,10 +33,15 @@ function parse(raw) {
     Number.isInteger(value) && !Number.isSafeInteger(value) ? context.source : value)
 }
 
-async function command(args) {
+async function command(args, input = '') {
   let result
   try {
-    result = await run(cli, ['--json', ...args], { timeout: 30000, maxBuffer: 8 * 1024 * 1024 })
+    const pending = run(cli, ['--json', ...args], { timeout: 30000, maxBuffer: 8 * 1024 * 1024 })
+    // A child that rejects its flags can close the pipe before reading. Its exit
+    // report is authoritative, including when stdin has already been closed.
+    pending.child.stdin?.on('error', () => {})
+    pending.child.stdin?.end(input)
+    result = await pending
   } catch (error) {
     if (error.killed || error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
       throw new Error('CLI time or output limit reached. Check for committed changes before retrying.')
@@ -83,7 +88,7 @@ async function dispatch(dir, { action, file, branch, name, snapshot, sql }) {
       const text = action === 'query' ? sql : catalog
       requireValue(typeof text === 'string' && text.trim() && !text.trimStart().startsWith('\\'), 'Enter SQL to run.')
       const start = performance.now()
-      const report = await command(['exec', path, '-b', label(branch), '--command=' + text])
+      const report = await command(['exec', path, '-b', label(branch), '--command-stdin'], text)
       return { statements: report.statements, ms: Math.round(performance.now() - start) }
     }
     default: throw new Error('Unknown operation.')

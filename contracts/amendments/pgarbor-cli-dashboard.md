@@ -14,3 +14,7 @@ The foreground process prints one private URL to stdout (also with -q), or one J
 url fields under --json. Its URL fragment grants write access. Keep it out of logs. Startup failures
 use the standard error format. An occupied port exits 2. Terminating the foreground process stops
 the console. Each database operation uses a separate CLI process and session.
+
+Add `exec --command-stdin` (exclusive with `-c` and `-f`) to send a query string on stdin
+with the same implicit transaction behavior as `-c`. The console uses it for all SQL,
+including queries larger than a Windows command line. Plain stdin remains a script.

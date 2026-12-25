@@ -26,7 +26,7 @@ ROLLBACK;
 SELECT count(*) FROM sales;`, ''
 ]
 const status = el('status'), output = el('output'), branch = el('branch')
-let worker, editor, timer, active, request, schema, results, catalog, busy
+let worker, editor, timer, active, request, results, catalog, busy
 const parents = new Map(), history = []
 function add(parent, tag, text) {
   const item = document.createElement(tag)
@@ -85,7 +85,6 @@ function renderBranches() {
   if (parents.has(previous) && previous !== active) against.value = previous
 }
 function renderSchema(rows) {
-  schema = rows
   const names = [...new Set(rows.map(r => r[0]))]
   catalog = Object.fromEntries(names.map(name => [name,rows.filter(r => r[0] === name).map(r => r[1])]))
   editor.schema(catalog)
@@ -175,7 +174,10 @@ async function restart() {
 }
 branch.onchange = () => choose(branch.value)
 el('run').onclick = run
-el('sample').onchange = e => load(examples[e.target.selectedIndex])
+el('sample').onchange = e => {
+  load(examples[e.target.selectedIndex - 1])
+  e.target.selectedIndex = 0
+}
 el('history').onchange = e => {
   if (e.target.selectedIndex) load(history[e.target.selectedIndex - 1].sql)
   e.target.selectedIndex = 0
