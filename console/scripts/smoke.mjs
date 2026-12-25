@@ -15,7 +15,7 @@ try {
   const handle = app.getRequestHandler();
   await app.prepare();
   server.on("request", (req, res) => handle(req, res));
-  for (const script of ["migration", "browser", "files"]) {
+  for (const script of ["playground", "migration", "browser", "files"]) {
     const { stdout } = await promisify(execFile)(
       process.execPath,
       ["scripts/" + script + ".mjs", "http://127.0.0.1:" + port],

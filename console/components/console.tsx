@@ -6,6 +6,7 @@ import {
   useMemo,
   useSyncExternalStore,
 } from "react";
+import { festival } from "../public/runtime/festival.js";
 import dynamic from "next/dynamic";
 import Image from "next/image";
 import {
@@ -199,6 +200,10 @@ function Workspace({
         }
         return;
       }
+      if (task.start && task.fork && task.sql) {
+        const example = task.sql;
+        edit((current) => (current === starter ? example : current));
+      }
       activate(d.active);
       setError(d.error || "");
       if (d.fatal) fail(true);
@@ -220,9 +225,19 @@ function Workspace({
       show(d.results || []);
       select(Math.max(0, (d.results?.length || 1) - 1));
     };
+    if (
+      !identity &&
+      new URLSearchParams(location.search).get("playground") === "festival"
+    ) {
+      job.current = {
+        start: true,
+        fork: "preview",
+        sql: festival["Sales by stage"],
+      };
+    }
     w.postMessage(job.current);
     return () => worker.current?.terminate();
-  }, []);
+  }, [identity]);
   function replace(
     candidate: Worker,
     name: string,
@@ -452,15 +467,7 @@ function Workspace({
           </div>
           {page === "SQL editor" && (
             <>
-              <div
-                className="panel"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    run({ sql: text });
-                  }
-                }}
-              >
+              <div className="panel">
                 <div className="strip">
                   <span>
                     <TerminalSquare />
@@ -506,6 +513,14 @@ function Workspace({
                           >
                             Raise one ticket price
                           </DropdownMenuItem>
+                          {Object.entries(festival).map(([name, sql]) => (
+                            <DropdownMenuItem
+                              key={name}
+                              onClick={() => edit(sql)}
+                            >
+                              {name}
+                            </DropdownMenuItem>
+                          ))}
                         </>
                       )}
                       {tables.map((t) => (
@@ -537,6 +552,7 @@ function Workspace({
                 <Editor
                   key={revision}
                   value={text}
+                  onRun={(sql) => run({ sql })}
                   onChange={edit}
                   schema={catalog}
                 />
