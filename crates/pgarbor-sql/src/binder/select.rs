@@ -746,7 +746,9 @@ fn bind_select_in_scope(
         window::bind_window_clause(b, &sel.named_window)?;
     }
     b.scope_mut()?.aggs_allowed_here = true;
-    let mut target_list = target::bind_target_list(b, &sel.projection, ExprCtx::select_list(), keep_unknown_outputs)?;
+    // Defer resolving unknown output expressions until after WHERE/HAVING/ORDER BY/GROUP BY so
+    // parameter types are deduced consistently (PG 18.7 raises 42P08 on `SELECT $1 WHERE $1 > 0`).
+    let mut target_list = target::bind_target_list(b, &sel.projection, ExprCtx::select_list(), true)?;
     let where_ = match sel.selection.as_ref() {
         Some(e) => Some(expr::bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,

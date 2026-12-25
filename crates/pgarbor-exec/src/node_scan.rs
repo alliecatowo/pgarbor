@@ -1077,8 +1077,12 @@ impl IndexScanSource {
         self.marked = true;
         let td = Rc::clone(&self.td);
         let mut dead = 0;
-        if let Some(idx) = self.entries.and_then(|i| td.indexes.get(i)).filter(|_| counts) {
-            self.visibility(ex)?;
+        if let Some(idx) = self.entries.and_then(|i| td.indexes.get(i)).filter(|idx| counts && idx.predicate.is_none()) {
+            let need_dead_survey = matches!(self.visibility, None | Some(Visibility::NoneVisible));
+            if need_dead_survey {
+                let vis = Visibility::of_for_dead(ex, &td, self.index_oid)?;
+                self.visibility = Some(vis);
+            }
             dead = self.visibility.as_ref().map_or(Ok(0), |v| v.dead_entries(ex, idx))?;
             self.heap_fetches += dead;
         }
@@ -1092,7 +1096,12 @@ impl IndexScanSource {
     /// (`unread`) counts as read, as in PostgreSQL, which locks its page for a serializable transaction.
     fn note_entry(&mut self, ex: &mut Executor, rowid: u64, unread: bool) -> Result<()> {
         if self.entries.is_some() && ex.cx.se.options.collect_stats {
-            self.heap_fetches += u64::from(!self.visibility(ex)?.covers(rowid));
+            // Rows at or above visible_below are never all-visible; avoid a full table survey.
+            if rowid >= Visibility::visible_below(ex, &self.td) {
+                self.heap_fetches += 1;
+            } else {
+                self.heap_fetches += u64::from(!self.visibility(ex)?.covers(rowid));
+            }
         }
         if unread {
             ex.cx.txn.note_read(&rowstore::row_key(self.td.oid, rowid))?;

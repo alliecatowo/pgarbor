@@ -257,6 +257,48 @@ pub(crate) fn refresh_matview_data(cx: &mut ExecContext, relation: Oid) -> Resul
 
 /// [`populate_matview`] for `REFRESH ... CONCURRENTLY`, which also refuses new data holding two equal
 /// rows without null columns (PG `refresh_by_match_merge`).
+/// Fold a partial-index predicate using three-valued logic so constant-TRUE predicates match PG 18.7
+/// `is_usable_unique_index`, where `eval_const_expressions` drops constant TRUE to `NIL`.
+fn fold_const_bool(cx: &mut ExecContext, expr: &pgarbor_sql::ir::BoundExpr) -> Option<bool> {
+    use pgarbor_sql::ir::{BoolOp, ExprKind};
+    match &expr.kind {
+        ExprKind::Const(Datum::Bool(v)) => Some(*v),
+        ExprKind::Const(Datum::Null) => None,
+        ExprKind::Bool(b) => match b.op {
+            BoolOp::And => {
+                let mut all_true = true;
+                for arg in &b.args {
+                    match fold_const_bool(cx, arg) {
+                        Some(false) => return Some(false),
+                        Some(true) => {}
+                        None => all_true = false,
+                    }
+                }
+                all_true.then_some(true)
+            }
+            BoolOp::Or => {
+                let mut all_false = true;
+                for arg in &b.args {
+                    match fold_const_bool(cx, arg) {
+                        Some(true) => return Some(true),
+                        Some(false) => {}
+                        None => all_false = false,
+                    }
+                }
+                all_false.then_some(false)
+            }
+            BoolOp::Not => b.args.first().and_then(|a| fold_const_bool(cx, a)).map(|v| !v),
+        },
+        _ if !crate::ddl_objects::varies(expr, false) => {
+            match crate::eval::eval_standalone(cx, expr, &[]) {
+                Ok(Datum::Bool(v)) => Some(v),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn populate_matview_concurrently(cx: &mut ExecContext, relation: Oid) -> Result<u64> {
     populate(cx, relation, true).map(|(n, _)| n)
 }
@@ -357,9 +399,18 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
         // PG looks for the index to match rows by after the query has run, which may have dropped it.
         if concurrently {
             let now = tabledesc::table_desc(&*cx, relation)?;
-            let usable = now.indexes.iter().any(|i| {
-                i.unique && !i.deferrable && i.valid && i.predicate.is_none() && i.keys.iter().all(|k| k.column.is_some())
-            });
+            let mut usable = false;
+            for i in &now.indexes {
+                if i.unique
+                    && !i.deferrable
+                    && i.valid
+                    && i.keys.iter().all(|k| k.column.is_some())
+                    && i.predicate.as_ref().is_none_or(|p| fold_const_bool(cx, p) == Some(true))
+                {
+                    usable = true;
+                    break;
+                }
+            }
             if !usable {
                 let name = cx.se.env.snapshot().relation(relation).map(|r| r.name.clone()).unwrap_or_default();
                 return Err(PgError::new(
