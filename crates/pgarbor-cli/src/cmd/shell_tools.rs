@@ -341,9 +341,7 @@ pub fn watch_interval(seconds: f64) -> Result<Duration, String> {
 pub fn watch_loop(ctx: &mut Ctx, interval: Duration, mut run_once: impl FnMut(&mut Ctx) -> CliResult<bool>) -> CliResult<bool> {
     // Only Ctrl-C ends the watch; SIGTERM and SIGHUP keep their normal effect on the process.
     let _guard = signals::guard_interrupt().map_err(|e| CliError::io("could not install signal handlers", &e))?;
-    let mut run = 0u64;
     loop {
-        run += 1;
         // psql's title: the time in the C locale's `%c`, then the interval (`(every 2s)`).
         ctx.out_line(&format!("{} (every {}s)", now_text(), interval.as_secs_f64()));
         ctx.out_line("");
