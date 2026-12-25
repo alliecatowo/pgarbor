@@ -358,18 +358,17 @@ impl Interp {
         };
         let var_base = pgarbor_types::registry::base_type(&cx.se.env, var.ty.oid);
         let from_base = pgarbor_types::registry::base_type(&cx.se.env, from.oid);
-        // PG 18.7 `exec_move_row_from_datum`: assigning a newer-versioned datum into a row/record
-        // variable that retained an older descriptor for an altered attribute raises 22P07.
-        let newer_for_retained = matches!(
+        // PG 18.7 `exec_move_row_from_datum`: assigning a datum with the exact same stamped type and
+        // version already retained in `var` reuses the retained descriptor (so `heap_datum_check`
+        // passes and deforming waits until read, e.g. at RAISE). Assigning an outdated datum into an
+        // unassigned variable or one with a different retained version checks immediately.
+        let same_as_retained = matches!(
             (var.retained, in_stamp),
-            (Some((old_oid, old_natts, old_ver)), Some((in_oid, _, in_ver)))
-                if old_oid == in_oid
-                    && in_ver > old_ver
-                    && cx.se.env.row_version(old_oid, old_natts).is_some_and(|now| now.version > old_ver)
+            (Some((old_oid, old_natts, old_ver)), Some((in_oid, in_natts, in_ver)))
+                if old_oid == in_oid && old_natts == in_natts && old_ver == in_ver && var_base == old_oid
         );
-        // Defer deforming an outdated same-type datum until the variable is read (e.g. at RAISE),
-        // matching PG 18.7 where `v := r.c` copies the datum before deforming it.
-        if of_row && var_base == from_base && !newer_for_retained {
+        let _ = from_base;
+        if of_row && same_as_retained {
             if let Datum::Record(r) = &value {
                 let io = cx.se.io_ctx();
                 if matches!(
