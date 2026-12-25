@@ -120,3 +120,27 @@ class Workspace:
                 self.run(project, "branch", "delete", name, "--yes", "--db", self.path(project))
                 total += 1
         return total
+
+    def restore_copy(self, snapshot):
+        """Restore a locally generated export into a new project, never overwrite a file."""
+        import shutil
+        snapshot = Path(snapshot)
+        if snapshot.parent != self.root or snapshot.is_symlink() or not snapshot.name.startswith("export-"):
+            raise ValueError("Expected a local export")
+        project = uuid.uuid4().hex
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            if self.db.execute("SELECT count(*) FROM projects").fetchone()[0] >= self.plan["projects"]:
+                raise ValueError("Project quota reached")
+            self.db.execute("INSERT INTO projects VALUES(?)", (project,))
+            dest = self.path(project)
+            with dest.open("xb") as output:
+                try:
+                    with snapshot.open("rb") as source:
+                        shutil.copyfileobj(source, output)
+                    output.flush()
+                    self.run(project, "verify", dest)
+                except Exception:
+                    dest.unlink(missing_ok=True)
+                    raise
+        return project

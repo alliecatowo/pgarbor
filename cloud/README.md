@@ -5,7 +5,7 @@ Source-available under [PolyForm Small Business](LICENSE). No public listener, l
 ```sh
 mise exec -- cargo build --locked -p pgarbor-cli
 export PGARBOR_BIN="$PWD/target/debug/pgarbor"
-python3 -m unittest discover -s cloud -v
+(cd cloud && uv run --locked python -m unittest discover -v)
 python3 cloud/billing.py
 # Optional read-only check using an authenticated Stripe CLI in the sandbox
 python3 cloud/billing.py --check-sandbox
@@ -15,4 +15,32 @@ The integration test creates a workspace, forks a real file, isolates an update,
 
 The catalog uses PGArbor-only sandbox lookup keys. The pricing check rejects live prices and mismatched amounts, currencies or recurrence. It cannot create subscriptions or accept payments.
 
-This is a local operator library. Its caller is trusted. There is no user authentication, hostile SQL isolation, cross-machine fencing, background reaper, durable job recovery, invoice ledger, regulated-data support or export retention service. The SQLite transaction cannot roll back a CLI side effect. Reconcile files after an interrupted operation before retrying. Only project and preview counts are enforced. See [commercial launch gates](../docs/COMMERCIAL.md).
+This is a local operator library. Its caller is trusted. At the library layer there is no user authentication, hostile SQL isolation, cross-machine fencing, background reaper, durable job recovery, invoice ledger, regulated-data support or export retention service. The SQLite transaction cannot roll back a CLI side effect. Reconcile files after an interrupted operation before retrying. Only project and preview counts are enforced. See [commercial launch gates](../docs/COMMERCIAL.md).
+
+## Private web console
+
+From the repository root, set PGARBOR_BIN as above. Then run with Python 3.12+ and uv.
+
+```sh
+cd cloud
+uv run --locked python -m unittest discover -v
+uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+```
+
+Visit [the loopback console](http://127.0.0.1:8732). Local mode trusts all processes on the machine as one operator. Never expose it through a tunnel or proxy. Select a new team, add a project, enter space-separated references such as `org/web#2 org/api#7` and supply a revision. Repeating the same set and revision reuses the branch. Each new preview lasts 24 hours. Retire expired branches to reclaim slots. These references are labels. No GitHub credentials, checkout or app deployment are involved.
+
+**Restore to new project** exports the current preview, verifies the copy and restores into a separate file. This consumes a project slot. It cannot recover historical writes or a lost disk. Use a disposable workspace. Record and reconcile orphaned files after interruptions.
+
+## Identity rehearsal
+
+Omit `--local` to require OIDC. Use a separate, disposable root for each identity realm. Set OIDC_ISSUER to the exact HTTPS issuer, OIDC_CLIENT_ID, OIDC_CLIENT_SECRET, PUBLIC_ORIGIN (HTTPS origin without a path), and OIDC_TEAM_CREATORS (a JSON array of allowed subject strings). Register `PUBLIC_ORIGIN/callback` with the provider. Use a trusted, private TLS terminator preserving Host. This is a single-process development server with ephemeral session signing keys. Do not give it customer traffic. Provider configuration still requires a live sign-in test.
+
+Membership uses immutable issuer and subject pairs. Owners grant and revoke subjects, run restores and retire previews. Editors create projects and previews. Viewers see activity and membership. The five-member quota includes the owner. Team data lives under separate directories in one process. This is application-level separation only. Add isolated workers, rate limits, enforced revocation, immutable audit storage and external recovery before multi-tenant use.
+
+## Observe a rehearsal
+
+- Set PGARBOR_METRICS_TOKEN to a private random value and supply the same value via the Prometheus credentials file. No token disables access. See [scrape config](ops/prometheus.yml), [alert rules](ops/alerts.yml) and [Grafana import](ops/grafana.json). These measure control actions in one process. Counters reset on restart. Configure Alertmanager routing separately.
+- Set OTEL_SERVICE_NAME and OTEL_EXPORTER_OTLP_ENDPOINT to send action spans to an approved OTLP/HTTP collector. For Datadog configure DD_SITE and DD_API_KEY on the collector only. See [collector example](ops/collector.yml). Optional SENTRY_DSN enables generic failure messages. No automatic request capture is enabled.
+- Run `python ops/export.py ROOT START END` with Unix seconds for a half-open UTC interval to emit aggregate JSON Lines. Write a unique immutable file for each non-overlapping window. The [Databricks example](ops/databricks.sql) assumes you have moved these files to a governed volume. No external delivery is enabled by default.
+
+Review [the platform inventory and trust gates](../docs/PLATFORM.md) before planning a pilot.

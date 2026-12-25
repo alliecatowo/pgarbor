@@ -1,0 +1,25 @@
+groups:
+  - name: pgarbor
+    rules:
+      - alert: PGArborControlUnavailable
+        expr: up{job="pgarbor"} == 0 or absent(up{job="pgarbor"})
+        for: 2m
+        labels:
+          severity: page
+        annotations:
+          summary: PGArbor metrics unavailable
+          description: Check process health, scrape authentication and the private network path.
+      - alert: PGArborRestoreFailed
+        expr: sum(increase(pgarbor_operations_total{job="pgarbor",action="recover",outcome="error"}[10m])) > 0
+        labels:
+          severity: page
+        annotations:
+          summary: A recovery drill failed
+          description: Preserve original files, check quotas, reconcile exports and stop promotion.
+      - alert: PGArborControlErrors
+        expr: sum(increase(pgarbor_operations_total{job="pgarbor",outcome="error"}[5m])) >= 3
+        labels:
+          severity: warning
+        annotations:
+          summary: Repeated control failures
+          description: Check activity, capacity and CLI availability before replaying requests.

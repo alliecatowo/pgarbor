@@ -1,0 +1,375 @@
+"""Private control-plane rehearsal. Run only on a trusted development host."""
+
+import argparse
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import time
+from contextlib import closing
+from functools import wraps
+from pathlib import Path
+
+from authlib.integrations.flask_client import OAuth
+from flask import Flask, abort, g, redirect, render_template, request, session, url_for
+from flask_wtf.csrf import CSRFProtect
+from opentelemetry import trace
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+)
+
+from control import Workspace
+
+
+def app_for(root, *, local=False):
+    root = Path(root).resolve()
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    app = Flask(__name__)
+    app.config.update(
+        SECRET_KEY=secrets.token_hex(32),
+        SESSION_COOKIE_SECURE=not local,
+        SESSION_COOKIE_SAMESITE="Lax",
+        MAX_CONTENT_LENGTH=16384,
+        PERMANENT_SESSION_LIFETIME=3600,
+        TRUSTED_HOSTS=["127.0.0.1", "localhost"],
+    )
+    if not local:
+        issuer = os.environ["OIDC_ISSUER"]
+        origin = os.environ["PUBLIC_ORIGIN"]
+        if not issuer.startswith("https://") or not re.fullmatch(
+            r"https://[a-zA-Z0-9.-]+", origin
+        ):
+            raise ValueError("Configure HTTPS issuer and public origin")
+        app.config["TRUSTED_HOSTS"] = [origin[8:]]
+        app.config["CREATORS"] = {
+            json.dumps([issuer, s], separators=(",", ":"))
+            for s in json.loads(os.environ["OIDC_TEAM_CREATORS"])
+        }
+        identity = OAuth(app).register(
+            "identity",
+            client_id=os.environ["OIDC_CLIENT_ID"],
+            client_secret=os.environ["OIDC_CLIENT_SECRET"],
+            server_metadata_url=issuer.rstrip("/")
+            + "/.well-known/openid-configuration",
+            client_kwargs={"scope": "openid"},
+        )
+    CSRFProtect(app)
+    registry = CollectorRegistry()
+    operations = Counter(
+        "pgarbor_operations",
+        "Control actions",
+        ["action", "outcome"],
+        registry=registry,
+    )
+    duration = Histogram(
+        "pgarbor_action_seconds",
+        "Operator action latency",
+        ["action"],
+        registry=registry,
+    )
+    for name in ("project", "preview", "grant", "recover", "expire"):
+        for state in ("ok", "error"):
+            operations.labels(name, state)
+    tracer = trace.get_tracer("pgarbor.control")
+    with closing(sqlite3.connect(root / "teams.sqlite")) as db:
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS teams(id TEXT PRIMARY KEY, name TEXT);
+            CREATE TABLE IF NOT EXISTS members(team TEXT, principal TEXT, role TEXT, PRIMARY KEY(team,principal));
+            CREATE TABLE IF NOT EXISTS events(team TEXT, at REAL, actor TEXT, action TEXT, outcome TEXT, ms INTEGER);
+            CREATE TABLE IF NOT EXISTS environments(team TEXT, project TEXT, branch TEXT, refs TEXT,
+              PRIMARY KEY(team,project,branch));
+            CREATE INDEX IF NOT EXISTS recent ON events(team,at);
+        """)
+
+    @app.after_request
+    def harden(response):
+        response.headers.update(
+            {
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+                "Referrer-Policy": "no-referrer",
+            }
+        )
+        return response
+
+    @app.get("/metrics")
+    def metrics():
+        token = os.getenv("PGARBOR_METRICS_TOKEN")
+        if not token or not hmac.compare_digest(
+            request.headers.get("Authorization", "").encode(),
+            ("Bearer " + token).encode(),
+        ):
+            abort(403)
+        return generate_latest(registry), 200, {"Content-Type": CONTENT_TYPE_LATEST}
+
+    @app.get("/login")
+    def login():
+        if local:
+            abort(404)
+        return identity.authorize_redirect(origin + "/callback")
+
+    @app.get("/callback")
+    def callback():
+        if local:
+            abort(404)
+        claims = identity.authorize_access_token()["userinfo"]
+        if claims["iss"] != issuer or not claims["sub"]:
+            abort(403)
+        session.clear()
+        session.permanent = True
+        session["actor"] = json.dumps([issuer, claims["sub"]], separators=(",", ":"))
+        return redirect("/")
+
+    @app.post("/logout")
+    def logout():
+        session.clear()
+        return redirect("/")
+
+    @app.before_request
+    def scope():
+        if request.endpoint in {"login", "callback", "static", "metrics", "logout"}:
+            return
+        g.actor = "operator" if local else session.get("actor")
+        if not g.actor:
+            return redirect("/login")
+        g.db = sqlite3.connect(root / "teams.sqlite")
+        g.team = (request.view_args or {}).get("team")
+        if g.team:
+            member = g.db.execute(
+                "SELECT role,name FROM members JOIN teams ON id=team WHERE team=? AND principal=?",
+                (g.team, g.actor),
+            ).fetchone()
+            if not member:
+                abort(404)
+            g.role, g.name = member
+            if request.method == "POST" and (
+                g.role == "viewer"
+                or (
+                    request.endpoint in {"grant", "expire", "recover"}
+                    and g.role != "owner"
+                )
+            ):
+                abort(403)
+            g.ws = Workspace(root / g.team, "team")
+
+    @app.teardown_request
+    def cleanup(_):
+        for key in ["ws", "db"]:
+            if key in g:
+                g.pop(key).close()
+
+    @app.get("/")
+    @app.get("/teams/<team>")
+    def home(team=None):
+        teams = g.db.execute(
+            "SELECT id,name,role FROM members JOIN teams ON team=id WHERE principal=? ORDER BY name",
+            (g.actor,),
+        ).fetchall()
+        context = dict(
+            local=local,
+            teams=teams,
+            can_create=local or g.actor in app.config["CREATORS"],
+        )
+        if team:
+            projects = g.ws.db.execute("SELECT id FROM projects").fetchall()
+            refs = dict(
+                g.db.execute(
+                    "SELECT branch,refs FROM environments WHERE team=?", (team,)
+                )
+            )
+            previews = g.ws.db.execute(
+                "SELECT project,name,expires FROM previews WHERE closed=0 ORDER BY expires"
+            ).fetchall()
+            events = g.db.execute(
+                "SELECT datetime(at,'unixepoch'),actor,action,outcome,ms FROM events WHERE team=? ORDER BY at DESC LIMIT 30",
+                (team,),
+            ).fetchall()
+            context.update(
+                projects=[row[0] for row in projects],
+                refs=refs,
+                previews=previews,
+                events=events,
+                peak=max([1] + [e[4] for e in events]),
+                now=time.time(),
+                members=g.db.execute(
+                    "SELECT principal,role FROM members WHERE team=?", (team,)
+                ).fetchall(),
+            )
+        return render_template("console.html", **context)
+
+    @app.post("/teams")
+    def create():
+        if not local and g.actor not in app.config["CREATORS"]:
+            abort(403)
+        name = request.form["name"].strip()
+        if not 1 <= len(name) <= 60:
+            abort(400)
+        team = secrets.token_hex(16)
+        with g.db:
+            g.db.execute("INSERT INTO teams VALUES(?,?)", (team, name))
+            g.db.execute("INSERT INTO members VALUES(?,?,'owner')", (team, g.actor))
+        return redirect(url_for("home", team=team))
+
+    def action(path):
+        def decorate(fn):
+            @app.post("/teams/<team>/" + path)
+            @wraps(fn)
+            def handle(team):
+                start = time.monotonic()
+                outcome = "error"
+                try:
+                    with tracer.start_as_current_span(
+                        "pgarbor." + path,
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ) as span:
+                        try:
+                            fn()
+                        except Exception:
+                            span.set_status(trace.StatusCode.ERROR)
+                            raise
+                    outcome = "ok"
+                except (
+                    ValueError,
+                    KeyError,
+                    RuntimeError,
+                    sqlite3.Error,
+                    OSError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    logging.warning(
+                        "control action %s failed (%s)", path, type(exc).__name__
+                    )
+                    if os.getenv("SENTRY_DSN"):
+                        import sentry_sdk
+
+                        sentry_sdk.capture_message(
+                            "PGArbor action failed: " + path, level="error"
+                        )
+                finally:
+                    elapsed = time.monotonic() - start
+                    duration.labels(path).observe(elapsed)
+                    operations.labels(path, outcome).inc()
+                    with g.db:
+                        g.db.execute(
+                            "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                            (
+                                team,
+                                time.time(),
+                                g.actor,
+                                path,
+                                outcome,
+                                round(elapsed * 1000),
+                            ),
+                        )
+                return redirect(url_for("home", team=team))
+
+            return handle
+
+        return decorate
+
+    @action("grant")
+    def grant():
+        subject = request.form["subject"].strip()
+        role = request.form["role"]
+        if (
+            not subject
+            or len(subject) > 255
+            or role not in {"editor", "viewer", "revoke"}
+        ):
+            raise ValueError()
+        principal = (
+            subject if local else json.dumps([issuer, subject], separators=(",", ":"))
+        )
+        if principal == g.actor:
+            raise ValueError()
+        with g.db:
+            g.db.execute(
+                "DELETE FROM members WHERE team=? AND principal=?", (g.team, principal)
+            )
+            if role != "revoke":
+                if (
+                    g.db.execute(
+                        "SELECT count(*) FROM members WHERE team=?", (g.team,)
+                    ).fetchone()[0]
+                    >= g.ws.plan["members"]
+                ):
+                    raise ValueError()
+                g.db.execute(
+                    "INSERT INTO members VALUES(?,?,?)", (g.team, principal, role)
+                )
+
+    @action("project")
+    def project():
+        g.ws.create()
+
+    @action("preview")
+    def preview():
+        project = request.form["project"]
+        refs = sorted(set(request.form["refs"].strip().split()))
+        if not 1 <= len(refs) <= 10 or not all(
+            re.fullmatch(r"[\w.-]{1,60}/[\w.-]{1,100}#[1-9][0-9]{0,9}", r) for r in refs
+        ):
+            raise ValueError()
+        manifest = " ".join(refs)
+        if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", request.form["revision"]):
+            raise ValueError()
+        name = g.ws.fork(project, manifest + "@" + request.form["revision"], 86400)
+        with g.db:
+            g.db.execute(
+                "INSERT OR IGNORE INTO environments VALUES(?,?,?,?)",
+                (g.team, project, name, manifest),
+            )
+
+    @action("expire")
+    def expire():
+        g.ws.expire()
+
+    @action("recover")
+    def recover():
+        snapshot = g.ws.export(request.form["project"], request.form["branch"])
+        try:
+            g.ws.restore_copy(snapshot)
+        finally:
+            snapshot.unlink(missing_ok=True)
+
+    return app
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("root")
+    parser.add_argument(
+        "--local", action="store_true", help="Single trusted operator, no login"
+    )
+    args = parser.parse_args()
+    if os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import (
+            OTLPSpanExporter,
+        )
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import BatchSpanProcessor
+
+        provider = TracerProvider()
+        provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter()))
+        trace.set_tracer_provider(provider)
+    if os.getenv("SENTRY_DSN"):
+        import sentry_sdk
+
+        sentry_sdk.init(
+            default_integrations=False,
+            auto_enabling_integrations=False,
+            send_default_pii=False,
+        )
+    app_for(args.root, local=args.local).run(
+        host="127.0.0.1", port=8732, threaded=False
+    )
