@@ -41,7 +41,12 @@ async function budget(db: PoolClient, team: string): Promise<RunBudget> {
   };
 }
 
-function execute(socketPath: string, image: Buffer, sql: Buffer) {
+function execute(
+  socketPath: string,
+  image: Buffer,
+  sql: Buffer,
+  signal: AbortSignal,
+) {
   return new Promise<Response>((resolve, reject) => {
     const req = send(
       {
@@ -52,7 +57,7 @@ function execute(socketPath: string, image: Buffer, sql: Buffer) {
           "x-image-size": image.length,
           "content-length": image.length + sql.length,
         },
-        signal: AbortSignal.timeout(22000),
+        signal: AbortSignal.any([signal, AbortSignal.timeout(22000)]),
       },
       (res) => {
         let output = "";
@@ -238,10 +243,16 @@ export async function serverSql(
   const sql = Buffer.concat(chunks);
   if (!sql.toString().trim() || sql.includes(0))
     return reply(400, "Enter SQL.");
+  if (request.signal.aborted) return missing();
   const source = await authorize("query-started");
   if (!source || source instanceof Response) return source ?? missing();
   const began = performance.now();
-  const response = await execute(socket, source.image, sql).catch(() =>
+  const response = await execute(
+    socket,
+    source.image,
+    sql,
+    request.signal,
+  ).catch(() =>
     reply(
       503,
       "Run stopped. Check the runner or reduce query time and output.",

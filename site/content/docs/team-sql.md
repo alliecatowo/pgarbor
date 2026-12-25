@@ -40,6 +40,12 @@ SELECT sum(stock) AS total FROM varieties;
 
 The last statement returns **0**. Highlight just the SELECT and press Cmd/Ctrl+Enter. The next run returns **269** from the original snapshot. Each request has an eight-second engine limit. The console shows up to 100 rows of the final result.
 
+## Stop a server query
+
+Choose **Stop query** while the query is running. The editor keeps your SQL. Closing the dialog also requests a stop. Check **Activity → Server SQL** if you need to know whether the run finished first.
+
+An accepted attempt still uses one team slot. A run interrupted by the stop request appears as failed. A proxy can delay the disconnect, so the runner may stay busy until the query ends or times out. Wait for the runner to clear before submitting more work.
+
 ## Read the team allowance
 
 Each team shares 30 attempts across its projects in a rolling hour. An attempt becomes available again one hour after it started. The meter warns after 24 attempts. At 30, the editor pauses submission and shows the next opening in UTC. Refresh the allowance to check for changes from teammates.
