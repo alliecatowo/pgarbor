@@ -1842,6 +1842,14 @@ fn ann_shown(
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
         props.extend(hash_output(st, &h.inner, scope)?);
     }
+    // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
+    for p in node.props.iter() {
+        if (p.key == crate::parallel::DEFERRED_GATHER_PROP || p.key == crate::parallel::PLANNER_HANDLED_PROP)
+            && !props.iter().any(|existing| existing.key == p.key)
+        {
+            props.push(p.clone());
+        }
+    }
     node.props = props;
     ann_owned_subplans(st, node, &under, outer, visited)?;
     let computed = |v: &BoundExpr| match &node.kind {

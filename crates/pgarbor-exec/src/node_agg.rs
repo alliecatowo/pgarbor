@@ -1579,7 +1579,13 @@ impl RowSource for AggregateOp {
     }
 
     fn scan_counters(&self) -> ScanCounters {
-        ScanCounters { hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes), ..ScanCounters::default() }
+        let spilled = self.spill_stats.spilled;
+        ScanCounters {
+            hash_kilobytes: self.memory.as_ref().and_then(HashMemory::kilobytes),
+            hash_batches: spilled.then_some(self.spill_stats.batches),
+            hash_disk_kilobytes: spilled.then_some(self.spill_stats.disk_kilobytes),
+            ..ScanCounters::default()
+        }
     }
 }
 
