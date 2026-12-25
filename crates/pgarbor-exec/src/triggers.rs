@@ -241,6 +241,12 @@ fn call_function(
     if let Some(function) = cx.se.env.snapshot().function(trigger.function).filter(|f| f.probin.is_some()).cloned() {
         return crate::native::call_trigger(cx, &function, trigger, td, event, old, new);
     }
+    let contrib = cx.se.env.snapshot().function(trigger.function).filter(|f| crate::contrib_triggers::is_contrib(f)).cloned();
+    if let Some(function) = contrib {
+        return crate::stat_counts::call(cx, trigger.function, true, |cx| {
+            crate::contrib_triggers::call(cx, &function, trigger, td, event, old, new, updated)
+        });
+    }
     crate::stat_counts::call(cx, trigger.function, true, |cx| {
         crate::plpgsql::call_trigger(cx, trigger, td, event, old, new, tables)
     })
@@ -494,6 +500,7 @@ pub(crate) fn queue_after_statement(cx: &mut ExecContext, relation: Oid, event: 
                 old: None,
                 new: None,
                 tables,
+                updated: Vec::new(),
                 role,
                 slots: [None; 2],
             });
@@ -530,6 +537,7 @@ pub(crate) fn queue_after_row(
                 tables,
                 old: old.map(<[Datum]>::to_vec),
                 new: new.map(<[Datum]>::to_vec),
+                updated: updated.to_vec(),
                 role: cx.se.env.current_user(),
                 slots,
             });
@@ -546,6 +554,7 @@ pub(crate) fn fire_after(
     event: TriggerEvent,
     old: Option<&[Datum]>,
     new: Option<&[Datum]>,
+    updated: &[i16],
     tables: Option<usize>,
 ) -> Result<()> {
     let found = cx.se.env.snapshot().triggers_of(table).find(|t| t.oid == trigger).cloned();
@@ -560,6 +569,6 @@ pub(crate) fn fire_after(
             }
         }
     }
-    run_trigger(cx, &trigger, &td, event, old, new, &[], readable)?;
+    run_trigger(cx, &trigger, &td, event, old, new, updated, readable)?;
     Ok(())
 }
