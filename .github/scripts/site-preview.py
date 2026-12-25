@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# https://polyformproject.org/licenses/small-business/1.0.0
+"""Deploy static files only to the dedicated preview project and retire stale revisions."""
+import json
+import os
+from pathlib import Path
+import subprocess
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+env = os.environ
+number = int(env["PR"])
+project = env["VERCEL_PROJECT_ID"]
+team = env["VERCEL_ORG_ID"]
+
+
+def live():
+    return json.loads(subprocess.check_output(
+        ["gh", "api", f"repos/{env['GITHUB_REPOSITORY']}/pulls/{number}"]))
+
+
+def api(route, method="GET", **params):
+    url = "https://api.vercel.com/" + route + "?" + urlencode(dict(teamId=team, **params))
+    req = Request(url, method=method, headers={"Authorization": "Bearer " + env["VERCEL_TOKEN"]})
+    with urlopen(req, timeout=30) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def previous():
+    params = dict(projectId=project, limit=100)
+    while True:
+        page = api("v6/deployments", **params)
+        for item in page["deployments"]:
+            if item.get("target") != "production" and (item.get("meta") or {}).get("pgarborPR") == str(number):
+                yield item["uid"]
+        cursor = page.get("pagination", {}).get("next")
+        if not cursor:
+            break
+        params["until"] = cursor
+
+
+def publish():
+    root = Path(env["RUNNER_TEMP"]) / "preview"
+    # Use the Build Output API. Never execute artifact contents, even as Vercel config.
+    for path in root.rglob("*"):
+        rel = path.relative_to(root)
+        if path.is_symlink() or any(p.startswith(".") for p in rel.parts):
+            raise ValueError("Invalid preview path")
+        if path.is_file() and path.suffix not in {".js", ".css", ".html", ".png", ".svg", ".woff2", ".wasm", ".txt"}:
+            raise ValueError("Unexpected preview file")
+    if not (root / "index.html").is_file():
+        raise ValueError("Missing preview entry point")
+    work = root.parent / "upload"
+    out = work / ".vercel/output"
+    out.mkdir(parents=True)
+    (out / "config.json").write_text(json.dumps({"version": 3}))
+    root.rename(out / "static")
+    result = subprocess.check_output([
+        "npx", "--yes", "vercel@69.10.0", "deploy", "--prebuilt", "--environment", "preview", "--yes", "--project", project,
+        "--meta", f"pgarborPR={number}", "--meta", "revision=" + env["HEAD_REV"], "--json"
+    ], cwd=work, text=True)
+    data = json.loads(result)
+    return data.get("deployment", data)
+
+
+pr = live()
+if pr["state"] == "closed":
+    obsolete = list(previous())
+elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] == env["GITHUB_REPOSITORY"]
+      and pr["user"]["login"] == env["GITHUB_REPOSITORY_OWNER"] and pr["base"]["ref"] == "main"):
+    obsolete = list(previous())
+    deployment = publish()
+    latest = live()
+    if latest["state"] == "closed" or latest["head"]["sha"] != env["HEAD_REV"]:
+        obsolete.append(deployment["id"])
+    else:
+        url = deployment["url"]
+        if not url.startswith("https://"):
+            url = "https://" + url
+        with open(env["GITHUB_OUTPUT"], "a") as outputs:
+            print("url=" + url, file=outputs)
+        with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+            print(f"[Preview PR #{number}]({url})", file=summary)
+else:
+    obsolete = []
+for uid in set(obsolete):
+    api("v13/deployments/" + uid, method="DELETE")
+    print("Retired", uid)

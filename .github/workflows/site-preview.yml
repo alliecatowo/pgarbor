@@ -1,0 +1,64 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+# https://polyformproject.org/licenses/small-business/1.0.0
+name: Publish or retire site preview
+on:
+  workflow_run:
+    workflows: ['Build site preview']
+    types: [completed]
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+    paths: ['site/**']
+
+permissions: {}
+concurrency:
+  group: preview-publish-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+  cancel-in-progress: false
+jobs:
+  publish:
+    if: >-
+      github.repository == 'alliecatowo/pgarbor' &&
+      (github.event_name == 'pull_request_target' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.path == '.github/workflows/site-preview-build.yml' &&
+        github.event.workflow_run.head_repository.id == github.event.repository.id &&
+        github.event.workflow_run.pull_requests[0].number &&
+        !github.event.workflow_run.pull_requests[1]))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    environment:
+      name: site-preview
+      url: ${{ steps.sync.outputs.url }}
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      id-token: write
+    env:
+      PR: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number }}
+      HEAD_REV: ${{ github.event.workflow_run.head_sha }}
+      VERCEL_PROJECT_ID: prj_PIz1a6Mn55zShIULqgYKgVjRUs7H
+    steps:
+      # Only trusted main code runs in the credentialed job. No PR checkout or build scripts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: refs/heads/main
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: static-preview
+          path: ${{ runner.temp }}/preview
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+      - uses: vercel/authenticate-cli-action@1d60c0e74a487523ecfe0345df7d8045e187d70a
+        with:
+          team: team_aqruW6CkmRHM5opqXItzth55
+          audience: https://github.com/alliecatowo
+          policy: pol_4c60908e-3aad-4bdd-95b8-3469755d48e3
+      - id: sync
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/site-preview.py
