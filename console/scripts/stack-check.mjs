@@ -39,20 +39,44 @@ const env = {
 };
 let browser, provider, server, child;
 const script = "scripts/stack.mjs";
+let output, diagnostics;
+function serviceEvents(component, event) {
+  return diagnostics.split("\n").filter((line) => {
+    try {
+      const item = JSON.parse(line);
+      return item.component === component && item.event === event;
+    } catch {
+      return false;
+    }
+  }).length;
+}
+function checkPrivateOutput() {
+  for (const text of [output, diagnostics]) {
+    expect(text.includes("private_output_fixture")).toBe(false);
+    expect(text.includes("lee@example.org")).toBe(false);
+    expect(text.includes("postgres://")).toBe(false);
+  }
+}
 async function start(mode = "start") {
+  output = diagnostics = "";
   child = spawn(process.execPath, [script, mode], {
     env,
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
-  child.stdout.pipe(process.stdout);
+  child.stdout.on("data", (chunk) => {
+    output += chunk;
+  });
+  child.stderr.on("data", (chunk) => {
+    diagnostics += chunk;
+  });
   await new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(Error("Startup timeout")), 180000);
     child.on("exit", () => {
       clearTimeout(timer);
       reject(Error("Startup failed"));
     });
-    child.stdout.on("data", (chunk) => {
-      if (chunk.toString().includes("Private stack listening")) {
+    child.stdout.on("data", () => {
+      if (output.includes("Private stack listening")) {
         clearTimeout(timer);
         resolve();
       }
@@ -62,7 +86,10 @@ async function start(mode = "start") {
 async function stop() {
   if (!child || child.exitCode !== null || child.signalCode !== null) return;
   child.kill("SIGTERM");
-  expect((await once(child, "exit"))[0]).toBe(0);
+  expect((await once(child, "close"))[0]).toBe(0);
+  checkPrivateOutput();
+  expect(serviceEvents("web", "stopped")).toBe(1);
+  expect(serviceEvents("database", "stopped")).toBe(1);
 }
 try {
   execFileSync(
@@ -121,6 +148,18 @@ try {
     { mode: 0o600 },
   );
   await start();
+  for (const component of ["web", "database", "worker", "runner"])
+    await expect.poll(() => serviceEvents(component, "started")).toBe(1);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const response = await fetch(
+      "http://127.0.0.1:" + env.PGARBOR_STACK_PORT + "/api/output-drill",
+      { method: "POST" },
+    );
+    expect(response.status).toBe(500);
+    await response.body?.cancel();
+  }
+  await expect.poll(() => serviceEvents("web", "diagnostic")).toBe(1);
+  checkPrivateOutput();
   browser = await chromium.launch({ channel: "chrome" });
   const context = await browser.newContext({ ignoreHTTPSErrors: true });
   const page = await context.newPage();
@@ -208,6 +247,14 @@ try {
   });
   await admin.connect();
   try {
+    await admin.query(
+      "DO $$ BEGIN RAISE WARNING 'private_output_fixture'; END $$",
+    );
+    await expect.poll(() => serviceEvents("database", "diagnostic")).toBe(1);
+    checkPrivateOutput();
+    console.log(
+      "Private web and database diagnostics, lifecycle and log isolation passed",
+    );
     const usage = await ledger(
       admin,
       id.split(" · ")[1],

@@ -42,6 +42,25 @@ Replace all four example values. Use the canonical origin without a trailing sla
 - To override defaults, export `PGARBOR_STACK_HOME` (absolute private directory), `PGARBOR_STACK_PORT` (3019) or `PGARBOR_STACK_DB_PORT` (55439) consistently in both terminals. Use distinct ports per stack.
 - This pilot runs a single worker and stores team snapshots. It has no high availability, built-in scheduling, live billing or hosted SQL endpoints. For dedicated infrastructure and optional GitHub integrations see the [operator guide](README.md#team-project-pilot).
 
+### Read private runtime logs
+
+The supervisor writes one JSON object per service event to stderr. Readiness and operator commands still print human-readable results. This event means the web process wrote to stderr. It does not establish that a request failed.
+
+```json
+{"time":"2026-12-25T12:00:00.000Z","component":"web","event":"diagnostic"}
+```
+
+| Event | Operator response |
+| --- | --- |
+| `started` | Wait for the supervisor's listening message before sending traffic. |
+| `startup_output` | A process wrote to stderr before readiness. PostgreSQL normally does this. If startup fails, check the reported stage and process status. |
+| `diagnostic` | Compare the component and timestamp with [fleet monitoring](README.md#monitor-the-private-pilot) and Sentry. The supervisor emits at most one notice per component per minute. Routine output can also trigger a notice. |
+| `process_error` or `stream_error` | Check executable permissions and host resources. |
+| `unexpected_exit` | Check the exit code and signal. The supervisor stops the remaining services. Confirm database and backup health before restarting. |
+| `stopped` | The process exited during shutdown. Check the signal if shutdown took longer than expected. |
+
+The supervisor discards raw stdout and stderr from the database, worker, runner and web processes. It keeps no raw fallback file. Use team activity and provider alerts for investigation. Reproduce problems with synthetic data before collecting detailed traces. Check reverse proxy, identity provider, build, standalone process, custom database logging and hosting logs separately. Restrict log access, set a retention period and verify deletion at the destination.
+
 ### Optional server error reporting
 
 Set `PGARBOR_SENTRY_DSN` on the stack host before startup to enable [Sentry reporting and the delivery drill](README.md#report-server-errors-to-sentry). The supervisor passes it to the Next.js server only. Use a dedicated operator project for each stack. Leave the variable unset for local development.
