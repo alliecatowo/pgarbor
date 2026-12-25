@@ -640,6 +640,10 @@ jobs:
           CARGO_INCREMENTAL: "1"
           MISE_AUTO_INSTALL: "false"
         run: mise run test platform
+      - name: Verify private console bootstrap and persistent projects
+        env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run stack check
 
   tests:
     name: Tests

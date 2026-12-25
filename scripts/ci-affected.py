@@ -207,8 +207,8 @@ def compute_affected(
             or path.startswith("cloud/")
             or path.startswith("console/")
             or path.startswith("plugins/pgarbor/")
-            or path == "site/static/engine.js"
-            or path == ".mise/tasks/platform"
+            or path in ("site/static/engine.js", "site/static/festival.js")
+            or path in (".mise/tasks/platform", ".mise/tasks/stack")
         ):
             run_platform = True
         elif path.startswith("dashboard/"):

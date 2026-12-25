@@ -1,0 +1,24 @@
+{
+  "builder": {
+    "month": 1200,
+    "year": 12000,
+    "projects": 2,
+    "members": 1,
+    "previews": 5,
+    "compute_hours": 30,
+    "storage_gb": 2,
+    "egress_gb": 2,
+    "retention_days": 3
+  },
+  "team": {
+    "month": 2900,
+    "year": 29000,
+    "projects": 5,
+    "members": 5,
+    "previews": 15,
+    "compute_hours": 80,
+    "storage_gb": 5,
+    "egress_gb": 5,
+    "retention_days": 7
+  }
+}

@@ -83,7 +83,7 @@ c.close();
 ## WebAssembly
 
 The engine builds for `wasm32-unknown-unknown` with an in-memory database: no file persistence, one
-thread, and a `.wasm` of about 34 MiB. [Try the demo](@/demo.md), or
+thread, and a `.wasm` of about 34 MiB. [Try the demo](https://pgarbor-console.vercel.app/?playground=festival), or
 build it yourself:
 
 ```sh

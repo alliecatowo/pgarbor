@@ -1,8 +1,8 @@
 # PGArbor platform · delivery plan
 
-**Promise to test** — A team can reproduce a failed migration offline, review it across repositories, and rehearse recovery before promotion. The file outlives a preview and a subscription. A shared service earns its fee by keeping that workflow private, observable and recoverable.
+**Promise to test** — A team can reproduce a failed migration offline, review it across repositories, and test recovery before promotion. The file outlives a preview and a subscription. A shared service earns its fee by keeping that workflow private, observable and recoverable.
 
-**Use today** — disposable local fixtures. The [control app](../cloud/) is a private, single-process rehearsal. A successful restore on the same disk proves a copy can be opened. It says nothing about survival of disk loss. Keep authoritative production data on an established service.
+**Use today** — disposable local fixtures. The [Next.js console](../console/) runs SQL in the browser. A private deployment adds identity, team projects and review links. The [recovery drill](../console/README.md#recover-private-projects) restores snapshots into a separate cluster. Off-site durability still needs verification. Keep authoritative production data on an established service.
 
 ## Competitive inventory
 
@@ -20,11 +20,11 @@ Read against the [Neon product tour](https://neon.com/docs/introduction), [plan 
 | Web SQL, table browser and query history | Local console and browser lab | Redact results in support views, cancel expensive queries and retain access history per workspace. |
 | Monitoring, query analysis, metrics and logs | Control action chart, event list, counters and spans | Database load, lock waits, buffer hits, WAL pressure, disk headroom and query fingerprints without literal values. |
 | Datadog, Grafana and OpenTelemetry | [Private pilot monitoring](../console/README.md#monitor-the-private-pilot) with OpenTelemetry, Prometheus alerts and Grafana. Datadog collector example for the operator | Prove end-to-end delivery, backpressure and redaction with isolated tenant destinations. |
-| Organizations, membership and delegated access | [Verified invitations, organization roles, team assignments and revocation](../console/README.md#invite-and-manage-teammates), GitHub sign-in and CI workload identity | Directory sync, SAML broker, MFA policy, expiring service identities, revocation and immutable actor history. |
+| Organizations, membership and delegated access | [Verified invitations, organization roles, team assignments and revocation](../console/README.md#invite-and-manage-teammates), GitHub or [workplace OIDC sign-in](../console/README.md#workplace-sign-in-with-openid-connect) across [isolated customer domains](../console/README.md#multiple-customer-domains) and CI workload identity | Self-service issuer onboarding, directory sync, SAML broker, MFA policy, expiring service identities, revocation and immutable actor history. |
 | Private networking, IP rules and compliance | Loopback only | TLS, private endpoints, KMS envelope keys, audit retention, residency controls, deletion evidence and independent review. No certification claims. |
-| Metering, budgets, usage notifications and support | Sandbox prices and count limits | Reconcile a shadow invoice after retries, warn at 80%, enforce caps and preserve export. Establish on-call costs. |
+| Metering, budgets, usage notifications and support | Sandbox prices, [owner-managed team slots](../console/README.md#activate-projects-for-a-team) and organization usage records | Reconcile a shadow invoice after retries, warn at 80%, enforce caps and preserve export. Establish on-call costs. |
 | API, CLI, infrastructure automation and integrations | Local SDKs, CLI and MCP | Publish versioned control API and OpenAPI clients. Add Terraform reconciliation, preview checks and least-privilege tokens. |
-| Agent tooling | Read-only MCP, CLI rehearsal skill | Budget per run, revision-bound branch credentials, policy-gated changes, human approval of destructive actions and reproducible transcripts. |
+| Agent tooling | Read-only MCP, CLI skill | Budget per run, revision-bound branch credentials, policy-gated changes, human approval of destructive actions and reproducible transcripts. |
 | Identity for apps, data APIs and realtime | Control-plane login only | Keep customer application identity separate. Evaluate branch-safe auth fixtures, policy-enforced APIs and ordered change streams after isolation. |
 | Object storage, functions and AI gateway | Outside first release | Integrate existing services first. Only build a primitive after repeated customer demand and a costed isolation design. |
 | Migration, logical replication and analytics | File export and aggregate activity export | Test import, schema mapping, row counts, resumability, CDC checkpoints and reconciliation to a warehouse. |
@@ -55,7 +55,7 @@ The Octeto-inspired target is an environment per change set. Example: a web PR c
 
 ## Integration order
 
-1. **Ship with the operator.** [Run the private app](../cloud/README.md). Prometheus scrapes bounded metrics. Import Grafana panels, configure OTLP and test a synthetic Sentry failure. Keep customer SQL, subjects and project IDs out of exported signals.
+1. **Ship with the operator.** [Run the worker monitoring stack](../console/README.md#monitor-the-private-pilot). Check the Grafana panels, OTLP delivery and Prometheus alerts. Test Sentry separately before rollout. Keep customer SQL, subjects and project IDs out of exported signals.
 2. **Connect tenant destinations.** Validate credentials and ownership independently, store secrets outside the app, cap retries and buffer size, and let customers revoke delivery. Use the [Datadog collector exporter](https://docs.datadoghq.com/opentelemetry/setup/collector_exporter/) and a Grafana Cloud destination. Test partial outages without blocking database commits.
 3. **Warehouse handoff.** Land one immutable JSON file per closed UTC interval into a governed volume. Use [Databricks Auto Loader](https://docs.databricks.com/aws/en/ingestion/cloud-object-storage/auto-loader/) with explicit schema, checkpointing and duplicate-window detection. The sample aggregates operator activity only. Customer data export needs separate consent and isolation.
 4. **Collaborate.** Add GitHub, GitLab, Vercel, Slack, PagerDuty, incident webhooks and Terraform one at a time. Test installation, revocation, idempotent retries, rate limits and tenant boundaries for each. Track the [ChatGPT app](https://github.com/alliecatowo/pgarbor/issues/240) alongside CLI and MCP workflows.

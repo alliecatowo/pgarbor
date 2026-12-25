@@ -1,3 +1,6 @@
+import { capacity } from "./capacity.mjs";
+import { bindAndCheck } from "./tenant-check.mjs";
+import { keycloak } from "./keycloak.mjs";
 import { onboarding } from "./onboarding.mjs";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { sign } from "@octokit/webhooks-methods";
@@ -17,6 +20,7 @@ export async function check({
   admin,
   dir,
   connectionString,
+  migration: migrationURL,
   userId,
   organizationId,
   team,
@@ -52,6 +56,8 @@ export async function check({
   const origin = "https://127.0.0.1:" + port;
   const rules = JSON.parse(config(team.id, organizationId));
   rules[0].installation_id = "51";
+  const secondOrigin = "https://localhost:" + port;
+  const provider = await keycloak(file, origin, secondOrigin);
   const env = {
     PGARBOR_REVIEW_APP_ID: "87",
     PGARBOR_REVIEW_PRIVATE_KEY: generateKeyPairSync("rsa", {
@@ -61,15 +67,27 @@ export async function check({
     DATABASE_URL: connectionString + "?application_name=pgarbor-browser-check",
     BETTER_AUTH_SECRET: opts.secret,
     BETTER_AUTH_URL: origin,
-    GITHUB_CLIENT_ID: "fixture",
-    GITHUB_CLIENT_SECRET: "fixture",
-    PGARBOR_PROJECT_TEAMS: team.id,
+    ...provider.env,
+
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
-  Object.assign(process.env, env);
+  process.env.PGARBOR_TENANTS = JSON.stringify([
+    env,
+    {
+      ...provider.second,
+      BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+      BETTER_AUTH_URL: secondOrigin,
+      DATABASE_URL:
+        connectionString.replace(/\/postgres$/, "/forest") +
+        "?application_name=pgarbor-browser-check",
+    },
+  ]);
   const original = globalThis.fetch;
   let browser, app;
   try {
+    await bindAndCheck(migrationURL, origin, secondOrigin);
+    delete process.env.PGARBOR_PROJECT_TEAMS;
+    expect(capacity(migrationURL, organizationId, 1)).toContain("0 / 1");
     const auth = betterAuth({
       ...opts,
       baseURL: origin,
@@ -115,12 +133,40 @@ export async function check({
     page.setDefaultTimeout(9000);
     await page.goto(origin);
     await page.getByRole("button", { name: "Teams" }).click();
+    await page.setViewportSize({ width: 390, height: 900 });
+    const research = page.getByRole("group", {
+      name: "Research team",
+      exact: true,
+    });
+    const enable = research.getByRole("button", { name: "Enable projects" });
+    await enable.click();
+    await expect(research.getByText("1 / 1 team slots")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Refresh capacity" }).first(),
+    ).toBeVisible();
+    expect(
+      await research.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await research.getByRole("button", { name: "Release empty slot" }).click();
+    await enable.click();
+    await page.setViewportSize({ width: 1280, height: 900 });
     await page.getByRole("button", { name: "New project" }).click();
     await page.getByLabel("Project name").fill("Browser check");
     await page.getByRole("button", { name: "Queue project" }).click();
     await expect(
       page.getByText("Browser check", { exact: true }).first(),
     ).toBeVisible();
+    const release = await context.request.delete(
+      origin + "/api/teams/" + team.id + "/projects/activation",
+      { headers: { origin, "content-type": "application/json" } },
+    );
+    expect(release.status()).toBe(409);
+    await expect(
+      page.getByRole("button", { name: "Release empty slot" }),
+    ).toHaveCount(0);
+    console.log(
+      "Mobile slot activation, release and protection of queued projects passed",
+    );
     const health = page.getByLabel("Team project health");
     await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
     await admin.query(
@@ -129,6 +175,25 @@ export async function check({
     );
     await page.getByRole("button", { name: "Refresh projects" }).click();
     await expect(page.getByText(/has waited over two minutes/)).toBeVisible();
+    await admin.query(
+      `UPDATE member SET role='member' WHERE "userId"=$1 AND "organizationId"=$2`,
+      [userId, organizationId],
+    );
+    worker("once");
+    await admin.query(
+      `UPDATE member SET role='owner' WHERE "userId"=$1 AND "organizationId"=$2`,
+      [userId, organizationId],
+    );
+    await page.getByRole("button", { name: "Refresh projects" }).click();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await research
+      .getByRole("button", { name: "Retry build (2 left)" })
+      .click();
+    await expect(health.locator("dd")).toHaveText(["0", "1", "0", "0 KiB"]);
+    await expect(research.getByText(/has waited over two minutes/)).toHaveCount(
+      0,
+    );
+    await page.setViewportSize({ width: 1280, height: 900 });
     worker("once");
     await expect(page.getByText("ready", { exact: true }).first()).toBeVisible({
       timeout: 15000,
@@ -140,6 +205,72 @@ export async function check({
       /[1-9].* KiB/,
     ]);
     await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
+    await page.setViewportSize({ width: 320, height: 850 });
+    await research.getByRole("button", { name: "Trends", exact: true }).click();
+    const trends = page.getByRole("dialog", { name: "Team trends" });
+    await expect(
+      trends.getByRole("button", { name: /Build outcomes/ }),
+    ).toContainText("1 / 1");
+    await trends
+      .getByLabel("Trend project")
+      .selectOption({ label: "Browser check" });
+    await trends.getByLabel("Trend period").selectOption("30");
+    await expect(trends.getByRole("listitem")).toHaveCount(30);
+    expect(
+      await trends.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    await trends
+      .getByRole("button", { name: /Worker p95/ })
+      .first()
+      .click();
+    await expect(trends.getByText(/1 measured attempt/)).toBeVisible();
+    const point = trends
+      .getByRole("listitem")
+      .getByRole("button", { name: / ms$/ })
+      .first();
+    const date = (await point.getAttribute("aria-label")).slice(0, 10);
+    await point.click();
+    const drill = page.getByRole("dialog", { name: "Team activity" });
+    await expect(
+      drill
+        .getByRole("combobox", { name: "Project", exact: true })
+        .locator("option:checked"),
+    ).toHaveText("Browser check");
+    await expect(drill.getByLabel("UTC date")).toHaveValue(date);
+    await expect(drill.getByLabel("Event type")).toHaveValue("builds");
+    await expect(drill.getByText("Worker finished building")).toBeVisible();
+    await drill.getByRole("button", { name: "Back to trends" }).click();
+    await expect(trends.getByLabel("Trend period")).toHaveValue("30");
+    await page.keyboard.press("Escape");
+    console.log("Mobile team trends and filtered event drill passed");
+    await research.getByRole("button", { name: "Activity log" }).click();
+    const log = page.getByRole("dialog", { name: "Team activity" });
+    await expect(log.getByText("Snapshot ready")).toBeVisible();
+    await expect(log.getByText("Retry queued")).toBeVisible();
+    await log.getByLabel("Event type").selectOption("failures");
+    await expect(log.getByRole("listitem")).toHaveCount(1);
+    await expect(log.getByText("Build failed")).toBeVisible();
+    expect(await log.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
+    const eventDownload = page.waitForEvent("download");
+    await log.getByRole("button", { name: "Save page .jsonl" }).click();
+    const eventFile = await readFile(
+      await (await eventDownload).path(),
+      "utf8",
+    );
+    const failure = JSON.parse(eventFile);
+    expect(failure.action).toBe("failed");
+    expect(failure.name).toBe("Browser check");
+    expect(failure.actor).toBeUndefined();
+    expect(failure.id).toBeTruthy();
+    await log.getByLabel("GitHub run ID").fill("900");
+    await expect(log.getByText("No events match these filters.")).toBeVisible();
+    await log.getByRole("button", { name: "Clear filters" }).click();
+    await expect(log.getByText("Snapshot ready")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    console.log("Mobile team activity, failed build and retry timeline passed");
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy CI URL" }).click();
     const endpoint = await page.evaluate(() => navigator.clipboard.readText());
@@ -166,16 +297,100 @@ export async function check({
     const report = JSON.parse(
       await readFile(await (await statement).path(), "utf8"),
     );
+    expect(report.capacity.members).toBeGreaterThan(0);
+    expect(report.capacity.previews).toBe(0);
+    await expect(usage.getByText("Capacity today")).toBeVisible();
     expect(report.organizationId).toBe(organizationId);
     expect(report.lines).toHaveLength(1);
     expect(report.lines[0].teamId).toBe(team.id);
     expect(report.lines[0].exportBytes).toBe(
       String((await readFile(path)).length),
     );
+    const open = page.getByRole("link", { name: "Open in SQL" });
+    const snapshotPath = await open.getAttribute("href");
+    const projectId = snapshotPath.split("/").pop();
+    const work = "work-" + projectId.slice(0, 8);
+    const tab = context.waitForEvent("page");
+    await open.click();
+    const snapshot = await tab;
+    snapshot.on("pageerror", (e) => errors.push(e.message));
+    await snapshot.setViewportSize({ width: 390, height: 900 });
+    const launch = snapshot.getByRole("button", {
+      name: "Open private branch",
+    });
+    await expect(
+      snapshot.getByText(/Opening counts as one export/),
+    ).toBeVisible();
+    await snapshot.route(
+      "**/projects?download=*",
+      (route) => route.fulfill({ body: "truncated" }),
+      { times: 1 },
+    );
+    await launch.click();
+    await expect(
+      snapshot.getByRole("alert").filter({ hasText: /Snapshot size changed/ }),
+    ).toBeVisible();
+    await launch.click();
+    await expect(
+      snapshot.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible({ timeout: 20000 });
+    await expect(
+      snapshot.getByText(work, { exact: true }).first(),
+    ).toBeVisible();
+    expect(new URL(snapshot.url()).hash).toBe("");
+    await expect(open).toBeVisible();
+    const editor = snapshot.locator(".cm-content");
+    await editor.click();
+    await snapshot.keyboard.press("ControlOrMeta+a");
+    await snapshot.keyboard.insertText(
+      "CREATE TABLE local_changes (id int); INSERT INTO local_changes VALUES (42); SELECT id FROM local_changes;",
+    );
+    await snapshot.getByRole("button", { name: "Run SQL" }).click();
+    await expect(snapshot.locator(".results td").first()).toHaveText("42");
+    await snapshot.getByRole("button", { name: "Files" }).click();
+    const copy = snapshot.waitForEvent("download");
+    await snapshot.getByRole("button", { name: "Save .pga copy" }).click();
+    const saved = await (await copy).path();
+    const count = (branch) =>
+      JSON.parse(
+        execFileSync(
+          process.env.PGARBOR_BIN,
+          [
+            "--json",
+            "exec",
+            saved,
+            "-b",
+            branch,
+            "-c",
+            "SELECT count(*) FROM information_schema.tables WHERE table_name='local_changes'",
+          ],
+          { encoding: "utf8" },
+        ),
+      ).statements[0].rows;
+    expect(count(work)).toEqual([[1]]);
+    expect(count("main")).toEqual([[0]]);
+    await snapshot.goto(origin + snapshotPath);
+    await launch.click();
+    await expect(
+      snapshot.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible();
+    await snapshot.getByRole("button", { name: "Examples" }).click();
+    await expect(snapshot.getByText("Browse varieties")).toBeVisible();
+    await expect(snapshot.getByText("Browse local_changes")).toHaveCount(0);
+    await snapshot.close();
+    const exports = await admin.query(
+      "SELECT count(*)::int AS total FROM pga_events WHERE project=$1 AND action='export'",
+      [projectId],
+    );
+    expect(exports.rows[0].total).toBe(3);
+    console.log(
+      "Mobile snapshot retry, local writes, independent main, fresh reopen and export audit passed",
+    );
     await usage.getByLabel("Usage period").selectOption("previous");
     await expect(
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
+    await expect(usage.getByText("Capacity today")).toHaveCount(0);
     await page.setViewportSize({ width: 1280, height: 900 });
     await page
       .getByLabel("Pull requests", { exact: true })
@@ -193,6 +408,15 @@ export async function check({
     await page.getByRole("button", { name: "Copy link", exact: true }).click();
     const link = await page.evaluate(() => navigator.clipboard.readText());
     expect(link.startsWith(origin + "/#review=" + team.id + "/")).toBe(true);
+    await usage.getByLabel("Usage period").selectOption("current");
+    await expect(
+      usage
+        .locator("dt")
+        .filter({ hasText: "Concurrent previews" })
+        .first()
+        .locator("..")
+        .locator("dd"),
+    ).toHaveText("1 / 5");
     const review = await context.newPage();
     review.on("pageerror", (e) => errors.push(e.message));
     await review.goto(link);
@@ -268,7 +492,69 @@ export async function check({
     );
     expect((await list.json()).reviews).toHaveLength(0);
     console.log("Next GitHub App review and signed closure passed");
-    await onboarding({ browser, page, test, origin, team, errors });
+    await onboarding({
+      browser,
+      page,
+      login: provider.login,
+      origin,
+      team,
+      errors,
+    });
+    const accounts = await admin.query(`
+      SELECT count(*) AS n,
+        bool_and("accessToken" IS NULL AND "refreshToken" IS NULL AND "idToken" IS NULL) AS discarded
+      FROM account WHERE "providerId"='workforce'`);
+    expect(accounts.rows).toEqual([{ n: "1", discarded: true }]);
+    console.log("Repeat login retained one account without provider tokens");
+    const forest = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const view = await forest.newPage();
+      const login = await provider.login(view, "lee", secondOrigin);
+      expect(login.user.email).toBe("lee@example.org");
+      const first = (
+        await admin.query(
+          `SELECT "userId" FROM account WHERE "providerId"='workforce'`,
+        )
+      ).rows[0];
+      expect(login.user.id).not.toBe(first.userId);
+      await view.getByLabel("Organization name").fill("Forest");
+      await view.getByRole("button", { name: "Create", exact: true }).click();
+      await expect(
+        view.getByRole("button", { name: "Forest", exact: true }),
+      ).toBeVisible();
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/teams/" + team.id + "/projects",
+          )
+        ).status(),
+      ).toBe(404);
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/organizations/" + organizationId + "/usage",
+          )
+        ).status(),
+      ).toBe(404);
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/teams/" + team.id + "/activity",
+          )
+        ).status(),
+      ).toBe(404);
+      const [mapleList, forestList] = await Promise.all([
+        context.request.get(origin + "/api/auth/organization/list"),
+        forest.request.get(secondOrigin + "/api/auth/organization/list"),
+      ]);
+      expect((await mapleList.json()).map((o) => o.name)).toEqual(["Maple"]);
+      expect((await forestList.json()).map((o) => o.name)).toEqual(["Forest"]);
+      console.log(
+        "Two hostnames, realm-specific login, same-email isolation and separate directories passed",
+      );
+    } finally {
+      await forest.close();
+    }
     await page.getByRole("button", { name: "Files" }).click();
     await page.getByLabel("Open a trusted .pga file").setInputFiles({
       name: "orchard.pga",
@@ -288,6 +574,7 @@ export async function check({
       "Real Next app, test identity, queued project and download passed",
     );
   } finally {
+    provider.stop();
     globalThis.fetch = original;
     await browser?.close();
     server.closeAllConnections();

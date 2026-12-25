@@ -6,8 +6,13 @@ import { policy } from "./reviews.ts";
 
 const reply = (status = 204) =>
   new Response(null, { status, headers: { "Cache-Control": "no-store" } });
-export async function webhook(pool: Pool, request: Request, lookup = fetch) {
-  const secret = process.env.PGARBOR_REVIEW_WEBHOOK_SECRET;
+export async function webhook(
+  pool: Pool,
+  request: Request,
+  lookup = fetch,
+  settings: Record<string, string | undefined> = process.env,
+) {
+  const secret = settings.PGARBOR_REVIEW_WEBHOOK_SECRET;
   if (!secret || secret.length < 32) return reply(404);
   const signature = request.headers.get("x-hub-signature-256");
   const delivery = request.headers.get("x-github-delivery");
@@ -75,17 +80,19 @@ export async function webhook(pool: Pool, request: Request, lookup = fetch) {
     team: string;
     org: string;
     pins: Pin[];
+    active: boolean;
   }>(
-    `SELECT r.id,r.team,r.pins,t."organizationId" AS org
+    `SELECT r.id,r.team,r.pins,t."organizationId" AS org,
+ EXISTS(SELECT FROM public.pga_enabled_teams e WHERE e.team=r.team AND e.organization=t."organizationId") AS active
  FROM pga_reviews r JOIN "team" t ON t.id=r.team
  WHERE r.pins @> $1::jsonb AND r.expires>now()
  AND NOT EXISTS (SELECT 1 FROM pga_review_deliveries WHERE installation=$2 AND delivery=$3)`,
     [JSON.stringify([{ ...pin, sha: undefined }]), ...ids],
   );
-  const enabled = new Set(process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/));
+  const enabled = new Set(settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/));
   const matches = candidates.rows.filter((row) => {
-    if (!enabled.has(row.team)) return false;
-    const rule = policy(row.team, row.org).get(pin.repository);
+    if (!row.active && !enabled.has(row.team)) return false;
+    const rule = policy(row.team, row.org, settings).get(pin.repository);
     return (
       rule?.installation_id === installation_id &&
       rule.repository_id === pin.repository_id &&
@@ -95,7 +102,7 @@ export async function webhook(pool: Pool, request: Request, lookup = fetch) {
   if (!matches.length) return reply();
   let current;
   try {
-    current = await resolve(pin, lookup);
+    current = await resolve(pin, lookup, settings);
   } catch {
     return reply(503);
   }

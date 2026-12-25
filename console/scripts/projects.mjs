@@ -14,6 +14,9 @@ import { projects } from "../lib/projects.ts";
 import { checkFixture } from "./fixtures.mjs";
 import { checkGitHubApp } from "./github-app.mjs";
 import { checkReviews } from "./reviews.mjs";
+import { checkAttempts, checkLedger } from "./ledger-check.mjs";
+import { checkActivity } from "./activity-check.mjs";
+import { checkSlots } from "./capacity.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -197,6 +200,23 @@ try {
   const sam = { userId: regular.user.id, organizationId };
   await api.addMember({ body: { ...sam, role: "member" } });
   await api.addTeamMember({ headers, body: { ...sam, teamId: team.id } });
+  await checkSlots({
+    web,
+    actor,
+    sam,
+    team,
+    other,
+    migration: urls.pgarbor_owner,
+  });
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT action FROM pga_capacity_events WHERE organization=$1 ORDER BY id",
+        [organizationId],
+      )
+    ).rows.map((r) => r.action),
+    ["capacity", "enabled", "released", "enabled", "released", "capacity"],
+  );
   const item = { name: "Harvest", template: "orchard" };
   const pending = await call(item);
   assert.equal(pending.status, 202);
@@ -228,7 +248,7 @@ try {
     ).status,
     403,
   );
-  const post = (user, from) =>
+  const post = (user, from, details = item) =>
     projects(
       web,
       team.id,
@@ -236,7 +256,7 @@ try {
       new Request(origin, {
         method: "POST",
         headers: { origin: from, "content-type": "application/json" },
-        body: JSON.stringify(item),
+        body: JSON.stringify(details),
       }),
       origin,
     );
@@ -249,6 +269,7 @@ try {
   const copy = { name: "Review", template: "copy", source: id };
   assert.equal((await call(copy, null, other.id)).status, 404);
   const clone = await (await call(copy)).json();
+  await checkAttempts(urls.pgarbor_worker, clone.id);
   worker("once");
   const download = await call(null, clone.id);
   assert.equal(download.status, 200);
@@ -281,6 +302,17 @@ try {
   assert.ok(events.every((e) => !("actor" in e)));
   await checkReviews({ web, pool, team, actor, sam, id, clone });
   await checkGitHubApp({ web, pool, team, other, actor, id, worker });
+  const revokedActivity = await checkActivity({
+    web,
+    pool,
+    actor,
+    sam,
+    team,
+    other,
+    id,
+    clone,
+    origin,
+  });
   const pendingResults = await Promise.all(
     [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
   );
@@ -294,6 +326,7 @@ try {
   });
   assert.equal((await call(null, id)).status, 404);
   await checkRevocation();
+  await revokedActivity();
   assert.deepEqual((await usage(pool, actor, "current")).lines, []);
   worker("once");
   assert.equal(
@@ -304,6 +337,7 @@ try {
     ).rowCount,
     3,
   );
+  await checkLedger(pool, organizationId, urls, id);
   if (process.argv.includes("monitor")) {
     const { checkMonitoring } = await import("./monitor.mjs");
     await checkMonitoring({
@@ -320,12 +354,85 @@ try {
     const { drill } = await import("./recovery-check.mjs");
     await drill({ dir, image, port, password, pool, run });
   }
+  const retryId = (
+    await pool.query(
+      "SELECT id FROM pga_projects WHERE team=$1 AND status='failed' LIMIT 1",
+      [team.id],
+    )
+  ).rows[0].id;
+  const retry = { action: "retry", id: retryId, generation: 0 };
+  assert.equal((await call(retry)).status, 404);
+  await enroll(team.id);
+  assert.equal((await call(retry, null, other.id)).status, 409);
+  assert.equal((await call({ ...retry, id })).status, 409);
+  assert.equal((await call({ ...retry, generation: 2 })).status, 400);
+  assert.equal((await post(sam, origin, retry)).status, 403);
+  const race = await Promise.all([call(retry), call(retry)]);
+  assert.deepEqual(race.map((r) => r.status).sort(), [202, 409]);
+  const state = async () => (await list()).find((p) => p.id === retryId);
+  assert.equal((await state()).generation, 1);
+  await tasks(pool).provision(
+    { id: retryId },
+    { job: { id: "100000", attempts: 1, max_attempts: 3 } },
+  );
+  assert.equal((await state()).status, "queued");
+  const revoke = () =>
+    api.removeTeamMember({
+      headers,
+      body: { organizationId, teamId: team.id, userId },
+    });
+  await revoke();
+  worker("once");
+  await enroll(team.id);
+  assert.equal((await state()).status, "failed");
+  assert.equal((await call(retry)).status, 409);
+  assert.equal((await call({ ...retry, generation: 1 })).status, 202);
+  worker("once");
+  assert.equal((await state()).status, "ready");
+  // A full migration replay must preserve multiple terminal outcomes for one ID.
+  exec(process.execPath, ["scripts/control.mjs", "apply"], {
+    env: { PATH: process.env.PATH, PGARBOR_MIGRATION_URL: urls.pgarbor_owner },
+    timeout: 90000,
+  });
+  assert.equal((await state()).generation, 2);
+  assert.equal((await list()).length, 5);
+  assert.deepEqual(
+    (
+      await pool.query(
+        "SELECT action,generation FROM pga_events WHERE project=$1 AND action IN ('retry','ready','failed') ORDER BY generation,action='retry' DESC",
+        [retryId],
+      )
+    ).rows,
+    [
+      { action: "failed", generation: 0 },
+      { action: "retry", generation: 1 },
+      { action: "failed", generation: 1 },
+      { action: "retry", generation: 2 },
+      { action: "ready", generation: 2 },
+    ],
+  );
+  await revoke();
+  console.log(
+    "Full quota, concurrent retry, stale delivery, revocation and generation history passed",
+  );
   if (process.argv.includes("browser")) {
+    await pool.query("CREATE DATABASE forest OWNER pgarbor_owner");
+    exec(process.execPath, ["scripts/control.mjs", "apply"], {
+      env: {
+        PATH: process.env.PATH,
+        PGARBOR_MIGRATION_URL: urls.pgarbor_owner.replace(
+          /\/postgres$/,
+          "/forest",
+        ),
+      },
+      stdio: "inherit",
+    });
     const { check } = await import("./pilot-local.mjs");
     await check({
       opts,
       dir,
       connectionString: urls.pgarbor_web,
+      migration: urls.pgarbor_owner,
       admin: pool,
       userId,
       organizationId,

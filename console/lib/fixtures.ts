@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import type { Pool } from "pg";
-import { access } from "./projects.ts";
+import { access, projectEnabled } from "./projects.ts";
 
 const issuer = "https://token.actions.githubusercontent.com";
 const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
@@ -22,11 +22,14 @@ type Policy = {
   event: "workflow_dispatch" | "workflow_run";
   sub: string;
 };
-function ruleFor(team: string, project: string): Policy | undefined {
-  if (!process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team)) return;
+function ruleFor(
+  team: string,
+  project: string,
+  settings: Record<string, string | undefined> = process.env,
+): Policy | undefined {
   let rules;
   try {
-    rules = JSON.parse(process.env.PGARBOR_CI_FIXTURES || "[]");
+    rules = JSON.parse(settings.PGARBOR_CI_FIXTURES || "[]");
   } catch {
     return;
   }
@@ -119,9 +122,12 @@ export async function fixture(
   request: Request,
   origin: string,
   keys: JWTVerifyGetKey = github,
+  settings: Record<string, string | undefined> = process.env,
 ) {
-  const rule = ruleFor(team, project);
+  const rule = ruleFor(team, project, settings);
   if (!rule || request.method !== "POST" || !origin.startsWith("https://"))
+    return missing();
+  if (!(await projectEnabled(pool, team, rule.organization, settings)))
     return missing();
   const actor = await authenticate(request, rule, origin, keys);
   if (!actor) return missing();

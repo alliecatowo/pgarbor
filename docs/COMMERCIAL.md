@@ -47,9 +47,17 @@ Preserve prior [MIT](../LICENSE-MIT) and [Apache](../LICENSE-APACHE) grants and 
 
 ## Reconcile the pilot
 
+The Next.js console compares these allowances in **Teams**. To update prices, change [the catalog](../cloud/plans.json), run `cd console && mise exec -- node scripts/catalog.mjs --generate`, review the public fields and reconcile the sandbox and marketing page. The platform build checks for drift in the generated console catalog. The calculator sends no inputs to Stripe.
+
 Use [monthly usage](../console/README.md#monthly-usage) to check prepared export bytes, file storage over time and successful build durations. Reconcile each project ID with the worker log and an independent download. The report only covers currently visible teams. Never use it to charge a customer.
 
-Before a shadow invoice, persist an organization-wide ledger independent of membership changes. Account for failed attempts, idle reservations, backup overhead, actual transfer and deletion. Deduplicate job deliveries, reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
+Use the [organization ledger](../console/README.md#organization-ledger) for operator reconciliation across membership changes. It captures snapshot sizes, prepared exports and worker attempts including failed retries. Each attempt is keyed by project, job and attempt number. Check reconstructed history separately. Before a shadow invoice, account for interrupted builds, idle reservations, backup overhead, actual transfer and deletion. Reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
+
+### Monthly margin review
+
+[Compare a month against provider costs](../console/README.md#compare-a-month-against-provider-costs) for each pilot organization. Run the proposed plan against allocated compute, storage, transfer, operations and support. Document unit differences, save a private baseline, then verify it after provider settlement. Investigate any change. Missing a margin target is a business result to record even when the usage agrees. For the cohort, divide total contribution by total recognized revenue before rounding. Averaging organization percentages would overweight smaller plans.
+
+A passing comparison still needs a human check of allocations and price eligibility, independent retention of records and a full cycle with real design partners. The operator command has no payment capability.
 
 ## Launch gates in order
 

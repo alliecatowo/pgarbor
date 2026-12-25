@@ -1,30 +1,8 @@
+import {festival} from "./festival.js"
 const el = id => document.getElementById(id)
-const examples = [
-`SELECT a.name AS artist, s.name AS stage,
-       sh.starts_at, sh.price
-FROM shows sh
-JOIN artists a ON a.id = sh.artist_id
-JOIN stages s ON s.id = sh.stage_id
-ORDER BY sh.starts_at;`,
-`UPDATE shows SET price = price + 5
-WHERE stage_id = 1
-RETURNING id, starts_at, price;`,
-`SELECT s.name, SUM(t.tickets) AS tickets,
-       SUM(sh.price * t.tickets) AS projected_sales
-FROM sales t JOIN shows sh ON t.show_id = sh.id
-JOIN stages s ON s.id = sh.stage_id
-GROUP BY s.name ORDER BY projected_sales DESC;`,
-`SELECT a.name, SUM(t.tickets) AS sold,
-       RANK() OVER (ORDER BY SUM(t.tickets) DESC) AS rank
-FROM artists a JOIN shows sh ON a.id = sh.artist_id
-JOIN sales t ON t.show_id = sh.id
-GROUP BY a.name ORDER BY sold DESC;`,
-`BEGIN;
-DELETE FROM sales;
-SELECT count(*) FROM sales;
-ROLLBACK;
-SELECT count(*) FROM sales;`, ''
-]
+const examples = Object.values(festival)
+for (const name of Object.keys(festival)) el("sample").add(new Option(name,name))
+let idle = false
 const status = el('status'), output = el('output'), branch = el('branch')
 let worker, editor, timer, active, request, results, catalog, busy
 const parents = new Map(), history = []
@@ -38,6 +16,7 @@ function lock(value) {
   busy = value
   for (const item of document.querySelectorAll('.console button, .console select')) item.disabled = value
   el('reset').disabled = false
+  el('save').disabled = value || !idle
   el('export').disabled = value || !results?.length
   el('diff').disabled = value || !el('relation').value || !el('against').value
 }
@@ -54,7 +33,7 @@ function fail(message) {
 function send(data) {
   request = data
   lock(true)
-  output.replaceChildren()
+  if (!data.save) output.replaceChildren()
   status.textContent = data.start ? 'Loading festival database…' : 'Running…'
   timer = setTimeout(() => fail('Time limit reached.'), data.start ? 60000 : 15000)
   worker.postMessage(data)
@@ -110,6 +89,21 @@ function renderSchema(rows) {
 function render({data}) {
   clearTimeout(timer)
   if (data.fatal) return fail(data.error)
+  if (request.save) {
+    lock(false)
+    if (!data.image) {
+      status.textContent = data.error || 'Save failed'
+      return
+    }
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(new Blob([data.image], {type:'application/octet-stream'}))
+    a.download = 'festival.pga'
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000)
+    status.textContent = 'Copy prepared · Open festival.pga in Console → Files'
+    return
+  }
+  idle = data.txn === 'I'
   const source = active
   active = data.active
   if (!parents.has(active)) parents.set(active, source)
@@ -174,6 +168,7 @@ async function restart() {
 }
 branch.onchange = () => choose(branch.value)
 el('run').onclick = run
+el('save').onclick = () => { if (!busy && idle) send({save:true}) }
 el('sample').onchange = e => {
   load(examples[e.target.selectedIndex - 1])
   e.target.selectedIndex = 0

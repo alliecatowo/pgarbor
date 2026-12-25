@@ -17,6 +17,7 @@ export type Statement = {
   organizationId: string;
   start: string;
   end: string;
+  capacity: { members: number; previews: number } | null;
   lines: Line[];
 };
 
@@ -26,11 +27,13 @@ export async function usage(
   db: Pool | PoolClient,
   actor: { organizationId: string; userId: string },
   period: string,
+  settings: Record<string, string | undefined> = process.env,
 ): Promise<Statement | null> {
-  const allowed = process.env.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
-  if (!allowed?.length || !["current", "previous"].includes(period))
-    return null;
-  const { rows } = await db.query<Line & { start: string; end: string }>(
+  const allowed = settings.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
+  if (!["current", "previous"].includes(period)) return null;
+  const { rows } = await db.query<
+    Line & { members: number; previews: number; start: string; end: string }
+  >(
     `
     WITH clock AS (
       SELECT date_trunc('month', statement_timestamp() AT TIME ZONE 'UTC') AS month
@@ -41,13 +44,16 @@ export async function usage(
       FROM clock
     ), scope AS (
       SELECT t.id,t.name FROM public.team t
-      WHERE t."organizationId"=$1 AND t.id=ANY($3::text[])
+      WHERE t."organizationId"=$1 AND (t.id=ANY($3::text[]) OR EXISTS (SELECT FROM public.pga_enabled_teams e WHERE e.team=t.id AND e.organization=$1))
         AND EXISTS (SELECT FROM public.member m WHERE m."organizationId"=$1
                     AND m."userId"=$2 AND m.role='owner')
         AND EXISTS (SELECT FROM public."teamMember" tm
                     WHERE tm."teamId"=t.id AND tm."userId"=$2)
     )
-    SELECT to_char(b.start AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS start,
+    SELECT (SELECT count(*)::int FROM public.member WHERE "organizationId"=$1) AS members,
+           (SELECT count(*)::int FROM public.pga_reviews r JOIN scope s ON s.id=r.team
+            WHERE r.expires>statement_timestamp()) AS previews,
+           to_char(b.start AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS start,
            to_char(b.cutoff AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS end,t.name AS team,t.id AS "teamId",p.id AS project,p.name,
            p.finished_at >= b.start AS "builtInPeriod",
            CASE WHEN p.finished_at >= b.start THEN p.build_ms END AS "buildMs",
@@ -64,13 +70,17 @@ export async function usage(
     ) e ON true
     ORDER BY t.name,t.id,p.id
   `,
-    [actor.organizationId, actor.userId, allowed, period === "previous"],
+    [actor.organizationId, actor.userId, allowed ?? [], period === "previous"],
   );
   if (!rows.length) return null;
   return {
     organizationId: actor.organizationId,
     start: rows[0].start,
     end: rows[0].end,
+    capacity:
+      period === "current"
+        ? { members: rows[0].members, previews: rows[0].previews }
+        : null,
     lines: rows
       .filter((r) => r.project)
       .map(

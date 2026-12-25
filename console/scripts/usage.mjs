@@ -26,7 +26,18 @@ export async function checkUsage({ pool, actor, sam, id, clone, team, other }) {
       assert.equal(line.exports, line.project === clone.id ? 1 : 0);
       assert.equal(line.exportBytes, String(line.exports * line.bytes));
     }
+    await db.query(
+      `INSERT INTO pga_reviews(id,team,project,creator,pins,expires)
+       SELECT gen_random_uuid(),$1,$2,$3,'[{}]'::jsonb,now()+delta
+       FROM unnest(ARRAY[interval '1 hour',interval '-1 hour']) AS delta`,
+      [team.id, id, actor.userId],
+    );
+    assert.equal(
+      (await report()).capacity.previews,
+      current.capacity.previews + 1,
+    );
     process.env.PGARBOR_PROJECT_TEAMS = other.id;
+    assert.equal((await report()).capacity.previews, 0);
     assert.deepEqual((await report()).lines, []);
     process.env.PGARBOR_PROJECT_TEAMS = original;
     const start = current.start;
@@ -44,6 +55,7 @@ export async function checkUsage({ pool, actor, sam, id, clone, team, other }) {
       [team.id, id, actor.userId, start],
     );
     const previous = await report(actor, "previous");
+    assert.equal(previous.capacity, null);
     assert.equal(previous.end, start);
     assert.equal(previous.lines.length, 1);
     const line = previous.lines[0];

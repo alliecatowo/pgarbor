@@ -1,10 +1,21 @@
 "use client";
+import { BackupCoverage } from "./backup-coverage";
+import type { Coverage } from "@/lib/coverage";
+import ActivityLog from "./activity";
 import { Reviews } from "./reviews";
-import useSWR from "swr";
+import useSWR, { useSWRConfig } from "swr";
+import { usageKey } from "./usage";
 import { useState } from "react";
-import { Database, Download, Plus, Copy, RefreshCw } from "lucide-react";
+import {
+  ArrowUpRight,
+  Database,
+  Download,
+  Plus,
+  Copy,
+  RefreshCw,
+} from "lucide-react";
 import { toast } from "sonner";
-import { Button } from "@/components/ui/button";
+import { Button, buttonVariants } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -15,23 +26,20 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 
-type Project = {
+export type Project = {
   id: string;
   name: string;
   status: "queued" | "ready" | "failed";
   template: string;
+  generation: number;
   bytes: number | null;
   seconds: number;
 };
-type Data = {
+export type ProjectList = {
   projects: Project[];
   manage: boolean;
-  events: {
-    project: string;
-    action: string;
-    at: string;
-    github_run: string | null;
-  }[];
+  coverage?: Coverage;
+  activation?: { enabled: boolean; slots: number; used: number };
 };
 export default function Projects({
   team,
@@ -42,10 +50,11 @@ export default function Projects({
   user: string;
   org: string;
 }) {
+  const { mutate: refresh } = useSWRConfig();
   const url = "/api/teams/" + encodeURIComponent(team) + "/projects";
   const [create, setCreate] = useState<Project | "new" | null>(null);
   const [saving, setSaving] = useState(false);
-  const { data, error, mutate, isValidating } = useSWR<Data | null>(
+  const { data, error, mutate, isValidating } = useSWR<ProjectList | null>(
     [url, org, user],
     async () => {
       const response = await fetch(url, { cache: "no-store" });
@@ -60,19 +69,57 @@ export default function Projects({
       shouldRetryOnError: false,
     },
   );
-  async function submit(form: FormData) {
-    if (!create || saving) return;
-    const source = create === "new" ? undefined : create.id;
+  async function changeSlot(enabled: boolean) {
+    if (saving) return;
+    setSaving(true);
+    try {
+      const result = await fetch(url + "/activation", {
+        method: enabled ? "PUT" : "DELETE",
+        headers: { "content-type": "application/json" },
+      });
+      if (result.ok)
+        toast.success(enabled ? "Projects enabled" : "Team slot released");
+      else
+        toast.error(
+          (await result.json().catch(() => null))?.message ??
+            "Could not change project access.",
+        );
+      await Promise.all([
+        refresh(
+          (key) =>
+            Array.isArray(key) &&
+            key[1] === org &&
+            key[2] === user &&
+            typeof key[0] === "string" &&
+            key[0].endsWith("/projects"),
+        ),
+        refresh(usageKey(org, user)),
+        refresh(usageKey(org, user, "previous")),
+      ]);
+    } catch {
+      toast.error("Could not confirm project access. Refresh before retrying.");
+    } finally {
+      setSaving(false);
+    }
+  }
+  async function submit(form: FormData | Project) {
+    if (saving) return;
+    const source = create && create !== "new" ? create.id : undefined;
+    const retry = !(form instanceof FormData);
     setSaving(true);
     try {
       const response = await fetch(url, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          name: form.get("name"),
-          template: source ? "copy" : form.get("template"),
-          source,
-        }),
+        body: JSON.stringify(
+          retry
+            ? { action: "retry", id: form.id, generation: form.generation }
+            : {
+                name: form.get("name"),
+                template: source ? "copy" : form.get("template"),
+                source,
+              },
+        ),
       });
       if (!response.ok) {
         const reason = await response.json().catch(() => null);
@@ -80,7 +127,7 @@ export default function Projects({
         return;
       }
       setCreate(null);
-      toast.success("Project queued");
+      toast.success(retry ? "Retry queued" : "Project queued");
       await mutate();
     } catch {
       toast.error("Could not confirm the request. Refresh before retrying.");
@@ -98,8 +145,72 @@ export default function Projects({
         .
       </div>
     );
-  if (data === null) return <small>Project access is off for this team.</small>;
+  if (data === null)
+    return (
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <small>Project access is off for this team.</small>
+        <Button
+          variant="outline"
+          size="sm"
+          disabled={isValidating}
+          onClick={() => mutate()}
+        >
+          <RefreshCw className={isValidating ? "animate-spin" : ""} />
+          Refresh capacity
+        </Button>
+      </div>
+    );
   if (!data) return <p>Loading team projects…</p>;
+  const activation = data.activation;
+  if (activation && !activation.enabled) {
+    const available = activation.used < activation.slots;
+    return (
+      <div className="mt-4 rounded-xl border bg-muted/25 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <h3 className="flex items-center gap-2 text-sm font-semibold">
+            <Database size={16} />
+            Database projects
+          </h3>
+          <Badge variant="outline">
+            {activation.used} / {activation.slots} team slots
+          </Badge>
+        </div>
+        <div className="my-3 flex gap-1" aria-hidden="true">
+          {Array.from({ length: activation.slots }, (_, i) => (
+            <div
+              key={i}
+              className={
+                "h-1.5 flex-1 rounded-full " +
+                (i < activation.used ? "bg-emerald-600" : "bg-slate-200")
+              }
+            />
+          ))}
+        </div>
+        <p className="mb-3 max-w-xl text-sm text-muted-foreground">
+          {available
+            ? "Use one organization slot to create up to five projects for this team. You can release the slot while the team has no projects."
+            : "All team slots are in use. Release a slot from an empty team or ask your operator for more capacity."}
+        </p>
+        <Button
+          variant={available ? "default" : "outline"}
+          disabled={saving}
+          onClick={() => (available ? changeSlot(true) : mutate())}
+        >
+          {available ? (
+            <>
+              <Plus />
+              Enable projects
+            </>
+          ) : (
+            <>
+              <RefreshCw />
+              Refresh capacity
+            </>
+          )}
+        </Button>
+      </div>
+    );
+  }
   const full = data.projects.length >= 5;
   const queued = data.projects.filter((p) => p.status === "queued");
   const failed = data.projects.filter((p) => p.status === "failed");
@@ -131,6 +242,25 @@ export default function Projects({
         Private pilot · Verified .pga snapshots for offline development. The
         browser sandbox runs separately.
       </p>
+      {activation && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <Badge variant="outline">
+            {activation.used} / {activation.slots} team slots
+          </Badge>
+          {data.projects.length === 0 ? (
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={saving}
+              onClick={() => changeSlot(false)}
+            >
+              Release empty slot
+            </Button>
+          ) : (
+            <span>This team keeps its slot while it has projects.</span>
+          )}
+        </div>
+      )}
       {data.projects.length > 0 && (
         <dl
           aria-label="Team project health"
@@ -156,6 +286,9 @@ export default function Projects({
           ))}
         </dl>
       )}
+      {data.manage && data.coverage && (
+        <BackupCoverage report={data.coverage} ready={ready} />
+      )}
       {delayed && (
         <p
           role="status"
@@ -174,7 +307,9 @@ export default function Projects({
           <div className="min-w-0 break-all">
             <b>{p.name}</b>
             <small>
-              {p.template} · {p.status === "queued" ? "Waiting " : "Took "}
+              {p.template} ·{" "}
+              {p.generation > 0 && "Retry " + p.generation + " · "}
+              {p.status === "queued" ? "Waiting " : "Took "}
               {p.seconds < 1 ? "under 1s" : p.seconds + "s"}
               {p.bytes ? " · " + (p.bytes / 1024).toFixed(0) + " KiB" : ""}
             </small>
@@ -183,13 +318,39 @@ export default function Projects({
             {p.status}
           </Badge>
           {p.status === "failed" && (
-            <small>
-              Ask the operator to check the worker log and access grants.
-            </small>
+            <div className="flex flex-wrap gap-2 items-center">
+              {data.manage && p.generation < 2 ? (
+                <>
+                  <small>
+                    Check worker access first. Uses the same project slot.
+                  </small>
+                  <Button
+                    variant="outline"
+                    disabled={saving}
+                    onClick={() => void submit(p)}
+                  >
+                    <RefreshCw />
+                    Retry build ({2 - p.generation} left)
+                  </Button>
+                </>
+              ) : (
+                <small>
+                  Ask the operator to check the worker log and access grants.
+                </small>
+              )}
+            </div>
           )}
           {p.status === "ready" && data.manage && (
             <>
               <div className="grow" />
+              <a
+                className={buttonVariants()}
+                href={`/#snapshot=${encodeURIComponent(team)}/${p.id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Open in SQL <ArrowUpRight />
+              </a>
               <Button
                 variant="outline"
                 disabled={full}
@@ -229,22 +390,7 @@ export default function Projects({
           )}
         </div>
       ))}
-      {data.events.length > 0 && (
-        <details className="pt-3 border-t">
-          <summary>Recent activity</summary>
-          {data.events.map((e, i) => (
-            <div key={i} className="flex flex-wrap gap-3 mt-2 text-sm">
-              <span>{data.projects.find((p) => p.id === e.project)?.name}</span>
-              <b>
-                {e.github_run
-                  ? "GitHub export · run #" + e.github_run
-                  : e.action}
-              </b>
-              <small>{new Date(e.at).toLocaleString()}</small>
-            </div>
-          ))}
-        </details>
-      )}
+      <ActivityLog projects={data.projects} team={team} user={user} org={org} />
       {data.manage && (
         <Reviews
           team={team}

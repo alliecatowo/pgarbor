@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { chromium, expect } from "@playwright/test";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const browser = await chromium.launch({
+  channel: process.env.CHROME_CHANNEL || "chrome",
+});
+const url = new URL(process.argv[2] || "http://127.0.0.1:3000");
+url.searchParams.set("playground", "festival");
+try {
+  for (const width of [1370, 320]) {
+    const page = await browser.newPage({ viewport: { width, height: 940 } });
+    page.setDefaultTimeout(12000);
+    const button = (name) => page.getByRole("button", { name });
+    const example = async (name) => {
+      await button("Examples").click();
+      await page.getByRole("menuitem", { name, exact: true }).click();
+      await button("Run SQL").click();
+    };
+    await page.goto(url.href);
+    const result = page.locator(".results");
+    await expect(result).toContainText("72675", { timeout: 60000 });
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    await example("Raise ticket prices");
+    await expect(result.locator("tbody tr")).toHaveCount(2);
+    await example("Sales by stage");
+    await expect(result).toContainText("81550");
+    await button("Compare").click();
+    await page.locator("select[name=table]").selectOption("shows");
+    await button("Compare rows").click();
+    await expect(result.getByText("+ preview", { exact: true })).toHaveCount(2);
+    await button("Examples").click();
+    await page.getByRole("menuitem", { name: "Blank query" }).click();
+    const editor = page.locator(".cm-content");
+    await editor.click();
+    const statement = "SELECT 287;";
+    await page.keyboard.insertText("SELECT 1/0; " + statement);
+    for (const _ of statement) await page.keyboard.press("Shift+ArrowLeft");
+    await page.keyboard.press("Control+Enter");
+    await expect(result.locator("td").first()).toHaveText("287");
+    await expect(editor).toContainText("SELECT 1/0;");
+    if (width === 1370 && process.argv[3]) {
+      const lab = await browser.newPage();
+      await lab.goto(new URL("demo/", process.argv[3]).href);
+      await expect(lab.locator("#output")).toContainText("Velvet Circuit", {
+        timeout: 60000,
+      });
+      await lab.selectOption("#sample", { label: "Raise ticket prices" });
+      await lab.click("#run");
+      await expect(lab.locator("#output")).toContainText("UPDATE 2");
+      const download = lab.waitForEvent("download");
+      await lab.click("#save");
+      const path = await (await download).path();
+      const bin =
+        process.env.PGARBOR_BIN ||
+        fileURLToPath(new URL("../../target/debug/pgarbor", import.meta.url));
+      for (const [branch, expected] of [
+        ["main", 35],
+        ["preview", 40],
+      ]) {
+        const output = execFileSync(
+          bin,
+          [
+            "--json",
+            "exec",
+            path,
+            "-b",
+            branch,
+            "-c",
+            "SELECT price FROM shows WHERE id=2",
+          ],
+          { encoding: "utf8" },
+        );
+        expect(JSON.parse(output).statements[0].rows).toEqual([[expected]]);
+      }
+      await button("Files").click();
+      await page.getByLabel("Open a trusted .pga file").setInputFiles(path);
+      await button("Replace workspace").click();
+      await expect(
+        page.getByRole("heading", { name: path.split("/").pop() }),
+      ).toBeVisible();
+      await button("Compare").click();
+      await page.locator("select[name=table]").selectOption("shows");
+      await button("Compare rows").click();
+      await expect(result.getByText("+ main", { exact: true })).toHaveCount(2);
+      await lab.close();
+      console.log(
+        "Site snapshot, CLI prices and editor branch comparison passed",
+      );
+    }
+    await page.close();
+    console.log(
+      width,
+      "festival launch, stage sales, diff and selected SQL passed",
+    );
+  }
+} finally {
+  await browser.close();
+}

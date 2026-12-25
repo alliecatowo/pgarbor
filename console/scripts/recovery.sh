@@ -2,7 +2,17 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 set -euo pipefail
 umask 077
-: "${PGHOST:?}" "${PGUSER:?}" "${PGDATABASE:?}" "${PGARBOR_ARCHIVE:?}"
+: "${PGARBOR_ARCHIVE:?}"
+hash() {
+  node --input-type=commonjs -e 'process.stdin.pipe(require("node:crypto").createHash("sha256").setEncoding("hex")).pipe(process.stdout)'
+}
+if [[ "$1" == verify ]]; then
+  [[ $# == 3 && "$2" =~ ^pgarbor-[0-9a-f-]{36}\.dump\.age$ && "$3" =~ ^[0-9a-f]{64}$ ]] || exit 2
+  remote=$(rclone cat "$PGARBOR_ARCHIVE/$2" | hash)
+  [[ "$3" == "$remote" ]] || exit 1
+  exit 0
+fi
+: "${PGHOST:?}" "${PGUSER:?}" "${PGDATABASE:?}"
 [[ "$PGDATABASE" =~ ^[a-zA-Z0-9_-]+$ ]] || exit 2
 unset PGSERVICE PGHOSTADDR
 case "$PGHOST" in
@@ -13,15 +23,16 @@ export PGCONNECT_TIMEOUT=10
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 archive="$work/archive.age"
-hash() {
-  node --input-type=commonjs -e 'process.stdin.pipe(require("node:crypto").createHash("sha256").setEncoding("hex")).pipe(process.stdout)'
-}
 case "$1" in
   backup)
     [[ $# == 1 && "${PGARBOR_RECIPIENT:-}" =~ ^age1[a-z0-9]+$ ]] || exit 2
     object="pgarbor-$(node -p 'crypto.randomUUID()').dump.age"
     # Explicit allowlist. Never carry identity grants, OAuth rows or queued jobs.
-    pg_dump -w -Fc --strict-names --no-owner --no-privileges --no-large-objects \
+    snapshot=()
+    if [[ -n "${PGARBOR_DUMP_SNAPSHOT:-}" ]]; then
+      snapshot+=("--snapshot=$PGARBOR_DUMP_SNAPSHOT")
+    fi
+    pg_dump ${snapshot[@]+"${snapshot[@]}"} -w -Fc --strict-names --no-owner --no-privileges --no-large-objects \
       -t public.organization -t public.team -t public.pga_projects -t public.pga_events |
       age -r "$PGARBOR_RECIPIENT" >"$archive"
     digest=$(hash <"$archive")
@@ -36,7 +47,12 @@ case "$1" in
     [[ $# == 3 && "$2" =~ ^pgarbor-[0-9a-f-]{36}\.dump\.age$ && "$3" =~ ^[0-9a-f]{64}$ ]] || exit 2
     rclone copyto "$PGARBOR_ARCHIVE/$2" "$archive"
     [[ "$(hash <"$archive")" == "$3" ]] || { echo "Archive digest mismatch" >&2; exit 1; }
-    age -d -i "$PGARBOR_IDENTITY" "$archive" >/dev/null
+    # A table-only dump contains the trigger but omits its function. Quarantine
+    # preserves the original measurements and never installs live event writers.
+    # Drain the archive after reading the TOC so age authenticates every byte.
+    age -d -i "$PGARBOR_IDENTITY" "$archive" |
+      { pg_restore --list && cat >/dev/null; } |
+      sed '/ TRIGGER public pga_events pga_attribute_event /d' >"$work/restore.list"
     db="quarantine_$(node -p 'crypto.randomUUID().replaceAll("-", "")')"
     createdb -w -T template0 --maintenance-db="$PGDATABASE" "$db"
     echo "Inspect and retire isolated database $db even if validation fails" >&2
@@ -44,7 +60,8 @@ case "$1" in
     sql() { psql -wXqAt -v ON_ERROR_STOP=1 -c "$1"; }
     sql "REVOKE CONNECT ON DATABASE $db FROM PUBLIC"
     age -d -i "$PGARBOR_IDENTITY" "$archive" |
-      pg_restore -w --single-transaction --no-owner --no-privileges --no-tablespaces -d "$db"
+      pg_restore -w --single-transaction --no-owner --no-privileges --no-tablespaces \
+        --use-list="$work/restore.list" -d "$db"
     sql "SELECT id FROM public.pga_projects WHERE status='ready'" >"$work/ids"
     count=0
     while IFS= read -r id; do

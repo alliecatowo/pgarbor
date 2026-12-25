@@ -13,12 +13,21 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { Users, LogOut, Building2, Plus } from "lucide-react";
+import { Users, LogOut, Building2, Plus, ArrowRight } from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
 import Usage from "./usage";
 import useSWR, { useSWRConfig } from "swr";
-export default function Teams({ pilot }: { pilot: boolean }) {
+export default function Teams({
+  pilot,
+  provider,
+  retry,
+}: {
+  pilot: boolean;
+  provider: "github" | "workforce";
+  retry: boolean;
+}) {
+  const label = provider === "github" ? "GitHub" : "your organization";
   const { mutate } = useSWRConfig();
   const session = client.useSession();
   const orgs = client.useListOrganizations();
@@ -81,47 +90,88 @@ export default function Teams({ pilot }: { pilot: boolean }) {
   if (session.isPending) return <p>Checking your session…</p>;
   if (!session.data)
     return (
-      <Dialog>
-        <DialogTrigger render={<Button />}>Continue with GitHub</DialogTrigger>
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Leave this sandbox?</DialogTitle>
-            <DialogDescription>
-              GitHub sign-in will clear your queries, branches and edits in this
-              tab. To keep this session, open the console in a new tab and sign
-              in there.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex flex-wrap justify-end gap-2">
-            <DialogClose render={<Button variant="outline" />}>
-              Stay here
-            </DialogClose>
-            <Button
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  const result = await client.signIn.social({
-                    provider: "github",
-                  });
-                  if (result.error) toast.error("GitHub sign-in unavailable");
-                } catch {
-                  toast.error("Could not reach GitHub sign-in");
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              Leave and sign in
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <section className="panel p-5 sm:p-8" aria-label="Workspace sign-in">
+        <div className="mb-4 flex size-10 items-center justify-center rounded-xl bg-emerald-100 text-emerald-900">
+          <Building2 />
+        </div>
+        <h2>Open your workspace</h2>
+        <p className="mt-1 break-all text-sm font-medium text-emerald-800">
+          {window.location.host}
+        </p>
+        <p className="my-3 max-w-lg text-sm leading-relaxed text-muted-foreground">
+          Sign in to accept invitations and manage your teams.{" "}
+          {pilot &&
+            "Open shared database snapshots and review changes with your teammates."}
+        </p>
+        {retry && (
+          <p
+            className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-950"
+            role="alert"
+          >
+            Sign-in didn’t finish. Check that you chose the right account
+            {provider === "workforce" ? " and its email is verified" : ""}, then
+            try again. If this continues, contact your workspace administrator.
+          </p>
+        )}
+        <Dialog>
+          <DialogTrigger
+            render={
+              <Button className="max-w-full whitespace-normal h-auto py-2" />
+            }
+          >
+            Continue with {label}
+            <ArrowRight />
+          </DialogTrigger>
+          <DialogContent>
+            <DialogHeader>
+              <DialogTitle>Leave this sandbox?</DialogTitle>
+              <DialogDescription>
+                Signing in will clear your queries, branches and edits in this
+                tab. To keep this session, open the console in a new tab and
+                sign in there.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="flex flex-wrap justify-end gap-2">
+              <DialogClose render={<Button variant="outline" />}>
+                Stay here
+              </DialogClose>
+              <Button
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true);
+                  try {
+                    const result = await client.signIn.social({
+                      provider,
+                      callbackURL: "/?teams=open",
+                      errorCallbackURL: "/?teams=retry",
+                    });
+                    if (result.error) toast.error("Sign-in unavailable");
+                  } catch {
+                    toast.error("Could not reach the sign-in service");
+                  } finally {
+                    setBusy(false);
+                  }
+                }}
+              >
+                Leave and sign in
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
+        <p className="mt-4 text-xs text-muted-foreground">
+          Save a local copy before leaving this tab.
+        </p>
+      </section>
     );
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
-        <span className="break-all">{session.data.user.email}</span>
+        <div className="min-w-0 break-all">
+          <p className="text-xs text-muted-foreground">
+            {window.location.host}
+          </p>
+          <span>{session.data.user.email}</span>
+        </div>
         <Button variant="outline" onClick={() => client.signOut()}>
           <LogOut />
           Sign out
@@ -206,11 +256,19 @@ export default function Teams({ pilot }: { pilot: boolean }) {
             <Users />
             {active.data.name}
           </h2>
+          {role === "owner" && org && (
+            <small className="break-all">Organization ID · {org}</small>
+          )}
           {teams.error || enrolled.error ? (
             <p role="alert">Could not load team memberships.</p>
           ) : null}
           {teams.data?.map((team) => (
-            <div key={team.id} className="py-3 border-b">
+            <div
+              key={team.id}
+              role="group"
+              aria-label={team.name + " team"}
+              className="py-3 border-b"
+            >
               <div className="flex flex-wrap justify-between items-center">
                 <div className="min-w-0 break-all">
                   <b>{team.name}</b>

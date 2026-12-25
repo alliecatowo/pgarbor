@@ -4,7 +4,13 @@
 
 The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. The sandbox runs SQL locally in a dedicated worker. Each tab starts with a fresh festival database. Refreshing or resetting the page discards it. Results show up to 100 rows per statement. Comparisons cover tables of up to 500 rows each.
 
+[Run a private team workspace](STACK.md) with `mise run stack`. Test sign-in, project creation and restart with `mise run stack check`.
+
 ### Explore the festival
+
+The [playground link](https://pgarbor-console.vercel.app/?playground=festival) starts on a private `preview` branch and runs **Sales by stage**. Select **Examples → Raise ticket prices** and run it to compare changes against `main`. Cmd/Ctrl + Enter runs the selection or the entire query when no text is selected. The normal console URL starts on `main` with revenue by artist. The launcher accepts only the named festival preset. The examples come from [the shared catalog](../site/static/festival.js), copied alongside the engine by `mise run platform`.
+
+To verify the handoff from a running site, run `cd console && mise exec -- node scripts/playground.mjs http://127.0.0.1:3000 http://127.0.0.1:8149` with both apps running and the CLI built. The test downloads a file, checks both branches in the CLI and compares them in the console.
 
 Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
 
@@ -41,7 +47,7 @@ The platform CI job runs the signed-in browser drill against disposable PostgreS
 
 ## Identity setup for a private deployment
 
-Better Auth handles GitHub sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
+Better Auth handles GitHub or workplace sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
 
 Configure a dedicated managed PostgreSQL database with verified TLS for the directory. Set the following variables on the server before building and running. Keep production, preview and local credentials separate.
 
@@ -50,13 +56,69 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | BETTER_AUTH_URL | Canonical HTTPS origin of this deployment |
 | BETTER_AUTH_SECRET | Dedicated random secret of at least 32 characters |
 | DATABASE_URL | Connection URL for the pgarbor_web runtime login |
-| GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
+| GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | For GitHub login only, a GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
 The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
 
+### Workplace sign-in with OpenID Connect
+
+Choose one provider per directory. [Multiple customer domains](#multiple-customer-domains) can share a Next.js deployment. To use an existing employee directory, configure a confidential web client with authorization code flow and PKCE S256. Use the exact callback `https://your-console.example/api/auth/callback/workforce`. In the identity provider, assign this client only to intended users and configure your MFA policy. Use a separate client and database per environment.
+
+Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET` and `DATABASE_URL` before building and running the console.
+
+| Setting | Value |
+| --- | --- |
+| `PGARBOR_OIDC_ISSUER` | Exact HTTPS issuer, for example `https://id.example.org/realms/studio`. Preserve a trailing slash if the issuer includes it. |
+| `PGARBOR_OIDC_CLIENT_ID` | Client ID from the provider |
+| `PGARBOR_OIDC_CLIENT_SECRET` | Confidential client secret from the operator's secret manager |
+
+[Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
+
+In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
+
+The directory identifies a workplace account by issuer and subject. Automatic account linking is disabled. Switching issuers or moving from GitHub requires a planned directory migration and revocation of existing sessions. Disabling a person at the provider alone does not remove an existing PGArbor session. Remove organization access during offboarding. [Account write hooks](https://better-auth.com/docs/concepts/database#database-hooks) discard login tokens. Existing rows and historical backups require separate review.
+
+Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It starts a short-lived Keycloak realm and PostgreSQL on loopback, signs a teammate in twice, checks an unverified email denial, verifies token disposal and exercises team access changes. It creates no external accounts. The expected denial appears as an invalid provider account subject in the test log. Run `mise run platform build` afterward to restore the normal build settings.
+
+### Multiple customer domains
+
+One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
+
+1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
+2. For each customer, [prepare its database](#prepare-the-control-database) through migration 011. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+
+```sh
+mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
+```
+
+Binding is a release operation. The same pair can be applied again. A different pair is rejected. Both runtime roles lack permission to modify the binding. Every new web connection checks the origin and issuer using [node-postgres onConnect](https://node-postgres.com/apis/pool). Stop old instances before binding an existing database. Never reassign a directory to another customer. A domain change requires a planned migration and session revocation.
+
+3. Set the server secret `PGARBOR_TENANTS` to a JSON array of objects like this example. Substitute values in your secret manager. The application performs no variable expansion.
+
+```json
+[
+  {
+    "BETTER_AUTH_URL": "https://maple.example.org",
+    "BETTER_AUTH_SECRET": "<unique random secret of at least 32 characters>",
+    "DATABASE_URL": "postgresql://pgarbor_web:<encoded-password>@db.example.org/maple?sslmode=verify-full",
+    "PGARBOR_OIDC_ISSUER": "https://identity.example.org/realms/maple",
+    "PGARBOR_OIDC_CLIENT_ID": "maple-console",
+    "PGARBOR_OIDC_CLIENT_SECRET": "<client secret>",
+    "PGARBOR_PROJECT_TEAMS": "<space-separated team IDs>"
+  }
+]
+```
+
+4. Run `mise run platform tenants` from a trusted host with the web configuration. It checks every database binding using the runtime login and reports by array position. Check each issuer separately with a real sign-in. Rebuild and redeploy with the same configuration. Start one worker per database with its own worker login. Never pass the full tenant list to a worker.
+5. Open each domain in a fresh browser. Create organizations, enroll teams and confirm the correct invitations and snapshots appear. Use [team slots](#activate-projects-for-a-team) to let owners choose teams without redeploying. Set optional review, GitHub App and fixture settings inside the appropriate object using the existing environment variable names and string values. Register each callback and webhook on that customer's own domain.
+
+The pilot accepts up to 12 entries to bound database pools. Each server process can open three connections per customer per pool. Account for separate serverless instances. Origins, database destinations, sign-in secrets and issuers must be distinct. Use direct web URLs with only `sslmode` and optional `application_name` parameters. Invalid lists disable private routes. Multi-host mode ignores single-host settings. Leave `PGARBOR_TENANTS` unset for a single unbound directory. The web process is trusted across its configured customers. Use separate deployments when process isolation is required.
+
+`mise run platform projects browser` checks two hosts, two Keycloak realms and two PostgreSQL databases. It exercises duplicate email addresses across directories, isolated listings, host-specific project access, rejection of mismatched bindings and the original invitation and removal flow.
+
 ### Prepare the control database
 
-Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [011](migrations/011-retry.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -82,7 +144,7 @@ Verification checks the directory diff, queue revision and selected effective pe
 
 ### Invite and manage teammates
 
-Sign in with GitHub and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
+Sign in with the configured provider and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
 
 1. An owner or admin selects **Invite member**, enters the verified email shown in the recipient’s console, and chooses an optional team. The default role is member. The owner can also invite an admin.
 2. The recipient opens **Teams → Invitations → Review invitation**. Check the inviter’s address, organization slug and role before accepting. Accepting switches the active organization. Invitations expire after 48 hours. They appear in the app only. No email is sent.
@@ -96,7 +158,7 @@ Sign in with GitHub and open **Teams**. Create or select an organization. The ac
 | Create, export and review snapshots on joined teams | No | Yes | Yes |
 | View monthly usage for joined teams | No | No | Yes |
 
-Project features also require an operator-enabled team. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
+Project features also require a [team slot](#activate-projects-for-a-team) or a fixed team grant. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
 
 ## Team project pilot
 
@@ -106,10 +168,69 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Read team trends
+
+In **Teams → Trends**, choose a project or keep the whole team selected. Compare 7, 14 or 30 UTC calendar days, including today so far. The buttons show totals for the selected window. Choose a metric to see its daily values. Select a date to open the matching activity log and **Back to trends** to keep your selection.
+
+| Metric | What it measures |
+| --- | --- |
+| Build outcomes | Ready and failed builds shown side by side. A manual retry produces a separate outcome. An automatic attempt that recovers before publication adds no failed build. |
+| Worker p95 | The smallest duration covering at least 95% of measured worker attempts, including failures. The window uses all samples across days. With fewer than 20 measurements, this is the slowest attempt. A day without timed attempts shows **No data**. Queue time and unrecorded crashes are excluded. |
+| Exports | Files prepared for download, CI or review. This counts events even when the recipient disconnects. |
+| Review events | Link creation, manual retirement, expiration cleanup and retirement after a change. A single link can produce several events. |
+
+Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. These are project operations, separate from database query latency or application uptime.
+
+### Investigate project activity
+
+Open **Teams → Activity log** on an enabled team. Select a project and **Failures** to find failed builds or individual worker attempts. Switch to **Builds** to see the queue, retries and eventual publication. A successful worker attempt can still be followed by a failed publication when permissions change. Event times use UTC. Duration is the measured worker time, so a ready event and its successful attempt can show the same duration.
+
+Choose **Exports** and enter a numeric GitHub Actions run ID to find files prepared for that run. Prepared bytes measure server output, even when the client disconnects. For review link creation, retirement, expiration and stale revisions, select **PR reviews**. Use the date filter for a single UTC calendar day. Combine filters or clear them to restart at the latest event.
+
+Each page holds up to 20 events. The first refreshes every 30 seconds while open. **Older** and **Newer** navigate by event time and ID. For events with the same timestamp, ID order is stable and does not imply execution order. Late arrivals can change an earlier page. Refresh before drawing conclusions.
+
+**Save page .jsonl** downloads only the displayed events, one JSON object per line, for use with local log tools. Deduplicate by the event's `id` when combining pages. Handle the file as private team data. Saving this metadata creates no snapshot export.
+
+All current members of an enabled team can inspect its activity. Entries include project names and identifiers, worker timing, file size and GitHub run numbers where available. Actor IDs, account details, SQL and file contents are excluded. This is project history only. Directory changes and capacity decisions are separate.
+
+### Retry a failed build
+
+In **Teams**, find a failed project. Confirm the worker is healthy and you still have access. Select **Retry build** to use the original name, template, source and project slot. An owner or admin on that team can retry even when the original creator has left. The worker checks the requester’s current access before building and before publishing. An existing ready file cannot be replaced.
+
+Each project has two manual retries. Each queued build gets up to three automatic Graphile attempts. Wait for a final failure before retrying. A stalled queue needs operator attention. The activity list keeps the failure and retry events, and the queue timer restarts. After the second manual retry fails, contact the operator.
+
+**Upgrade order.** Stop all old workers, back up the control database and apply the migrations through 011. Upgrade every worker before enabling the updated console. Old jobs without a generation number refer to the original build. Older workers cannot distinguish retried jobs, so keep them stopped following the upgrade. If monitoring is enabled, reapply [the optional view](migrations/002-monitoring.sql).
+
+### Open a team snapshot in SQL
+
+In **Teams**, find a ready project and choose **Open in SQL**. A fresh tab shows the snapshot name, size and branch. Select **Open private branch** to export the file into that tab and fork `main` into `work-<project prefix>`. The editor opens after the browser engine reads the database and creates the branch. You can also open a ready copy this way. No pull request or GitHub installation is required.
+
+Try a change, compare against `main`, then choose **Files → Save .pga copy** to keep both branches offline. To start over, open the team snapshot again from **Teams**. Local edits never update the stored snapshot. This workflow uses an existing snapshot and consumes no additional project slot. For recovery after storage loss, see [Recover private projects](#recover-private-projects).
+
+The link contains team and project IDs. Opening requires current team membership and an owner or admin role in the active organization. The server checks access again when it exports the file. Each export counts toward usage, even if a browser fails to open the bytes. Access revocation blocks future exports. People retain any files they already exported.
+
+### Activate projects for a team
+
+Give an organization a small pool of team slots. An owner can move an unused slot between teams from the console. A slot covers one team with up to five projects. This private pilot limit is separate from proposed subscription pricing. No payment is collected.
+
+1. Apply through migration 011 and upgrade the web app and worker together. Start the worker against the same control database. Every organization starts with zero self-service slots.
+2. The owner opens **Teams**, selects the organization and finds its ID below the organization name. The operator checks the ID and target database. From a migration host with `PGARBOR_MIGRATION_URL`, set the total allowance to a value from zero through five.
+
+```sh
+mise run platform database capacity "$ORG_ID" 2
+```
+
+3. The owner joins the intended team and selects **Enable projects**. Choose **New project**, name it and queue a snapshot. The worker reads activation directly from PostgreSQL. Team membership, organization roles, CI fixture rules and repository approval still apply.
+4. To reassign an empty team, select **Release empty slot** and activate another team. Queued, ready and failed projects all keep a team occupied. The server also checks this rule when another person queues a project concurrently. Set capacity to zero after releasing all slots to stop further self-service activation.
+
+Owners can manage slots only on teams they belong to. Admins can manage projects after activation. Losing team membership revokes access without releasing the slot for everyone else. To reconcile changes, an operator can inspect `public.pga_capacity_events` in event ID order. It records changes to the allowance and slot assignments. It includes actor identifiers and is excluded from project recovery archives along with active grants. Revalidate access separately after recovery.
+
+The existing `PGARBOR_PROJECT_TEAMS` list grants fixed access independently of self-service slots. Keep fixed IDs identical on the web and worker. Use a single mechanism per team to avoid overlapping grants. Removing a fixed ID leaves a database activation intact. A grant allows owners to choose any team they join in that organization. Keep capacity at zero if only named teams are eligible.
+
 ### Set up a private worker
 
 1. [Prepare and verify the control database](#prepare-the-control-database). Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
-2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
+2. Sign in and create an organization and team. Choose [self-service team slots](#activate-projects-for-a-team) or supply a fixed space-separated `PGARBOR_PROJECT_TEAMS` list on both services. Rebuild and restart for environment changes. Slot changes take effect without a restart.
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
 
@@ -119,7 +240,11 @@ Choose **Copy CI URL** on a ready orchard or blank project. The URL identifies a
 
 ### Monthly usage
 
-An organization owner can open **Teams → Monthly usage** for this month or last month. The statement covers **only allowlisted teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+An organization owner can open **Teams → Monthly usage** for this month or last month. Project activity covers **only enabled teams they currently belong to** in the active organization. Membership changes affect historical visibility. Refresh after exporting a file. **Usage JSON** saves the displayed snapshot locally with organization, team and project identifiers. Treat names and usage as private.
+
+**Capacity today** compares current measurements with proposed workspace plans. `capacity.members` counts everyone in the active organization once, including people outside your teams. `capacity.previews` counts unexpired review links in visible teams. A shared link for several repositories uses one slot. Last month's statement returns `capacity: null` because historical membership and concurrency are unavailable.
+
+The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build times suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
 
 The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
 
@@ -143,13 +268,88 @@ Build from the repo root first to refresh the WASM assets. Deploy the prepared `
 
 The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.md). New PGArbor code is covered by the [repository license](../LICENSING.md).
 
+## Organization ledger
+
+Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
+
+An operator can reconcile usage across all teams without changing memberships or granting owners access to another team's data. Use a dedicated, trusted reporting login on the control database. This role can read measurements across organizations. Keep it outside both runtime services. Grant database connection, schema usage and only the following columns to the reporting login.
+
+```sql
+GRANT SELECT (organization_id, at, action, reconstructed, payload_bytes, ready_ms, attempt_ms)
+ON public.pga_events TO pga_reader;
+```
+
+Supply its direct PostgreSQL URL as `PGARBOR_LEDGER_URL` from your secret manager. Use `sslmode=verify-full` outside loopback. Substitute the active organization ID and a UTC calendar month.
+
+```sh
+mise run platform ledger "$ORG_ID" 2026-12
+```
+
+The command returns a single JSON report. No supporting events means the command fails. Integer totals are decimal strings. The report is provisional even when `ended` is true. A transaction can still commit late. The command never freezes a month or contacts Stripe.
+
+| Measurement | Interpretation |
+| --- | --- |
+| `retained_bytes`, `byte_seconds` | Verified file payloads through the cutoff, including earlier publications. Assumes immutable retained files. No deletion path exists yet. |
+| `prepared_bytes` | Snapshot bytes prepared for downloads, PR reviews and CI. Excludes SQL attachments, headers and delivery confirmation. |
+| `measured_attempt_ms` | Wall time building and verifying files, including `failed_attempt_ms`. Each project, queue job and attempt number contributes at most once. Missing worker completions, process crashes, queue delays and idle time remain unmeasured. |
+| `published_build_ms` | Successful publications only. Compare with attempt time and never add the two. A rejected job can fail before a build starts. |
+| `failed_projects` | Failed builds in the month. A project that fails again after a manual retry contributes another failure. Later success preserves the failure history. |
+| `reviews_created` | New review links during the period. Concurrency is a separate capacity measurement. |
+| `reconstructed_inputs` | Historical rows attributed using the team directory and file size at migration. Investigate nonzero values here, in `missing_sizes` or in `untimed_publications`. |
+
+The trigger stamps new events at insertion. Runtime roles can append events and cannot edit or erase them. This still trusts the producing services and database administrator. Keep operator reports private. Reconcile independently with provider records. Run `mise run platform projects recovery` to exercise retries, revocation, ledger migration, reporting and restoration. Quarantine keeps the event data and omits the live attribution trigger.
+
+### Compare a month against provider costs
+
+Use the same read-only ledger login. Prepare an independent evidence file for **one organization, one UTC month and one full-term plan**. Use absolute paths outside the checkout. These sample totals illustrate the format. Replace them with your own records.
+
+```json
+{
+  "organization": "org_example",
+  "month": "2026-11",
+  "reference": "allocation-2026-11-v1",
+  "plan": "builder",
+  "term": "month",
+  "observed": {
+    "measured_attempt_ms": "108000000",
+    "byte_seconds": "5184000000000000",
+    "prepared_bytes": "2000000000"
+  },
+  "cost_cents": {
+    "compute": "75",
+    "storage": "36",
+    "transfer": "16",
+    "shared": "35",
+    "support": "50"
+  },
+  "explanations": {}
+}
+```
+
+Use `builder` or `team` with `month` or `year`. Supply unsigned whole numbers as decimal strings. Use a short internal allocation reference with letters, digits, dots, hyphens or underscores. Keep account numbers, credentials and customer data out of these files.
+
+1. Attribute provider compute time in milliseconds, storage over time in byte-seconds and outbound bytes to the organization. Record the corresponding monthly costs in USD cents plus allocated shared operations and loaded support. Include idle time, backups and other overhead exactly once. Keep the source invoices and allocation rules separately.
+2. Compare independent totals with ledger values. Each variance is observed minus recorded. For every nonzero variance investigate the cause and add a note under the matching key, for example `"explanations": {"byte_seconds": "Backup retention included in storage allocation"}`. Unsupported explanations need human review. Reconstructed events, missing sizes, untimed publications and open periods block closing.
+3. Save a baseline after allowing time for late arrivals. Use a private directory with restricted access. The command requests mode 0600 and refuses to replace an existing path. Store the result, evidence and source revision in protected versioned storage. The local file alone provides no tamper protection.
+4. Run verification after settlement. It recomputes the report against the current ledger, evidence and price catalog. Any report change or blocker fails verification. Review differences and use a new path for an approved correction. Keep the previous version.
+
+```sh
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json"
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" close "$HOME/private/baseline.json"
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" verify "$HOME/private/baseline.json"
+```
+
+The report compares the proposed full subscription price with allocated spend. The annual model spreads one payment and its estimated fee over twelve months. It uses the [commercial assumptions](../docs/COMMERCIAL.md#will-it-make-money) of 3.6% plus 30 cents per payment. It rounds only for display. `margin_bps` uses 100 basis points per percentage point. Targets are 70% at reported costs and 50% at double allocated costs, with the payment fee held constant. A loss can still be recorded. These estimates omit taxes, churn, refunds, discounts, plan changes and proration.
+
+This is a local comparison of aggregate totals. It cannot verify the source records, determine plan eligibility, detect offsetting errors or lock a database period. No Stripe calls, customer invoices, charges or overages occur. The reported amount due is always zero.
+
 ## Containerized worker
 
 Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
 
 The **Private project worker image** workflow tests changes on pull requests. Manually running it on main publishes the tested image to `ghcr.io/alliecatowo/pgarbor:worker-<full-commit-sha>`. The image contains no configuration for a particular tenant. Use the registry digest from the workflow summary to pin deployments.
 
-For a private environment, use a dedicated internal network with access to the control database and pass only the direct database connection and allowlisted team IDs from your secret manager. Run migrations separately before starting workers. For example, with a prepared Docker network and environment variables already set, use the following command.
+For a private environment, use a dedicated internal network with access to the control database and pass only the direct database connection and any fixed team IDs from your secret manager. Run migrations separately before starting workers. For example, with a prepared Docker network and environment variables already set, use the following command.
 
 ```sh
 docker run --rm --init --platform linux/amd64 \
@@ -163,6 +363,8 @@ docker run --rm --init --platform linux/amd64 \
 The worker has no inbound port. The limits apply to the entire worker. This configuration still processes trusted templates only. It does not provide tenant isolation for arbitrary SQL.
 
 ## Recover private projects
+
+For the single-host stack, [schedule encrypted backups and monitor freshness](STACK.md#schedule-encrypted-project-backups). The `mise run stack backup` receipt supplies the object and digest for the same isolated restore procedure below.
 
 Run `mise run platform projects recovery` with Docker. Platform CI runs this drill against two disposable PostgreSQL 18.7 clusters. It compares all four tables, verifies both ready files, queries each file, and checks that a bad receipt, an unrelated identity and a damaged project all fail. The drill uses rclone's local filesystem backend. It makes no claim about a remote bucket or recovery time.
 
@@ -192,7 +394,7 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after the project migration. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 011. Reapply this optional view on upgrade to measure queue age from the latest retry. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
 4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining six project gauges with fixed labels. Snapshot storage measures file payloads only. The query scans the project table, so measure its cost before increasing pilot limits.
@@ -213,7 +415,7 @@ To propose a change, expand **Attach migration SQL** before creating the link. S
 
 The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
 
-After [database setup](#prepare-the-control-database), enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
+After [database setup](#prepare-the-control-database), enable projects for the team and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
 
 ```json
 [

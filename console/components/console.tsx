@@ -1,5 +1,12 @@
 "use client";
-import { useState, useRef, useEffect, useMemo } from "react";
+import {
+  useState,
+  useRef,
+  useEffect,
+  useMemo,
+  useSyncExternalStore,
+} from "react";
+import { festival } from "../public/runtime/festival.js";
 import dynamic from "next/dynamic";
 import Image from "next/image";
 import {
@@ -9,7 +16,6 @@ import {
   BookOpen,
   Users,
   Activity,
-  ExternalLink,
   ArrowUpRight,
   Plus,
   Play,
@@ -50,6 +56,7 @@ const Editor = dynamic(() => import("./editor"), {
   ssr: false,
   loading: () => <div className="h-[205px] p-4">Loading editor…</div>,
 });
+const Plans = dynamic(() => import("./plans"));
 const Teams = dynamic(() => import("./teams"), { ssr: false });
 const starter = `SELECT a.name AS artist, a.genre, s.price,
        SUM(t.tickets) AS tickets,
@@ -88,11 +95,15 @@ type Job = {
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const showTable = (name: string) =>
   "SELECT * FROM public." + quote(name) + " LIMIT 100;";
+const subscribeNavigation = (change: () => void) => {
+  window.addEventListener("popstate", change);
+  return () => window.removeEventListener("popstate", change);
+};
 export default function Console({
   identity,
   pilot,
 }: {
-  identity: boolean;
+  identity: "github" | "workforce" | null;
   pilot: boolean;
 }) {
   const [epoch, reset] = useState(0);
@@ -110,12 +121,22 @@ function Workspace({
   pilot,
   reset,
 }: {
-  identity: boolean;
+  identity: "github" | "workforce" | null;
   pilot: boolean;
   reset: () => void;
 }) {
   const worker = useRef<Worker | null>(null);
-  const [page, go] = useState<Page>("SQL editor");
+  const entry = useSyncExternalStore(
+    subscribeNavigation,
+    () => new URLSearchParams(location.search).get("teams"),
+    () => null,
+  );
+  const [selected, go] = useState<Page | null>(null);
+  const page =
+    selected ??
+    (identity && (entry === "open" || entry === "retry")
+      ? "Teams"
+      : "SQL editor");
   const [preview, stage] = useState<ArrayBuffer | null>(null);
   const [filename, setFilename] = useState("");
   const [revision, setRevision] = useState(0);
@@ -179,6 +200,10 @@ function Workspace({
         }
         return;
       }
+      if (task.start && task.fork && task.sql) {
+        const example = task.sql;
+        edit((current) => (current === starter ? example : current));
+      }
       activate(d.active);
       setError(d.error || "");
       if (d.fatal) fail(true);
@@ -200,9 +225,19 @@ function Workspace({
       show(d.results || []);
       select(Math.max(0, (d.results?.length || 1) - 1));
     };
+    if (
+      !identity &&
+      new URLSearchParams(location.search).get("playground") === "festival"
+    ) {
+      job.current = {
+        start: true,
+        fork: "preview",
+        sql: festival["Sales by stage"],
+      };
+    }
     w.postMessage(job.current);
     return () => worker.current?.terminate();
-  }, []);
+  }, [identity]);
   function replace(
     candidate: Worker,
     name: string,
@@ -396,7 +431,7 @@ function Workspace({
             <h2>{page}</h2>
             <div className="grow" />
             <Files
-              pilot={identity && pilot && !preview}
+              pilot={!!identity && pilot && !preview}
               disabled={branchLocked}
               save={() => run({ save: true })}
               replace={replace}
@@ -432,15 +467,7 @@ function Workspace({
           </div>
           {page === "SQL editor" && (
             <>
-              <div
-                className="panel"
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    run({ sql: text });
-                  }
-                }}
-              >
+              <div className="panel">
                 <div className="strip">
                   <span>
                     <TerminalSquare />
@@ -486,6 +513,14 @@ function Workspace({
                           >
                             Raise one ticket price
                           </DropdownMenuItem>
+                          {Object.entries(festival).map(([name, sql]) => (
+                            <DropdownMenuItem
+                              key={name}
+                              onClick={() => edit(sql)}
+                            >
+                              {name}
+                            </DropdownMenuItem>
+                          ))}
                         </>
                       )}
                       {tables.map((t) => (
@@ -517,6 +552,7 @@ function Workspace({
                 <Editor
                   key={revision}
                   value={text}
+                  onRun={(sql) => run({ sql })}
                   onChange={edit}
                   schema={catalog}
                 />
@@ -697,26 +733,13 @@ function Workspace({
           )}
           {page === "Teams" &&
             (identity ? (
-              <Teams pilot={pilot} />
+              <Teams
+                pilot={pilot}
+                provider={identity}
+                retry={entry === "retry"}
+              />
             ) : (
-              <div className="panel p-7">
-                <h2>
-                  <Users />
-                  Shared workspaces{" "}
-                  <Badge variant="secondary">Coming soon</Badge>
-                </h2>
-                <p className="my-3">
-                  Organizations and teams are private while we test hosted
-                  access. This sandbox belongs to your tab.
-                </p>
-                <a
-                  href="https://pgarbor.vercel.app/pricing/"
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  Explore plans <ExternalLink />
-                </a>
-              </div>
+              <Plans />
             ))}
         </div>
       </main>
