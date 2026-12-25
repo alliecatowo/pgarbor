@@ -118,6 +118,9 @@ pub(crate) struct Class {
     pub sources: Vec<usize>,
     /// Conditions made from it, by the two members and whether they stand for all others.
     derived: Vec<((usize, usize, bool), usize)>,
+    /// Conditions made from it for a specific child rel (PG `create_join_clause` keeps child EMs distinct so one
+    /// child's `column_equalities` does not dictate another child's operand order while sharing the parent's serial).
+    derived_child: Vec<((usize, usize, usize, bool), usize)>,
     pub relids: Relids,
     pub has_const: bool,
     /// Its families have no operator for some pair of members.
@@ -218,6 +221,7 @@ impl Problem {
                 into.sources.extend(gone.sources);
                 // PG `ec_add_derived_clauses(ec1, ec2->ec_derives_list)`: keep derived clauses, shifting member indices.
                 into.derived.extend(gone.derived.into_iter().map(|((l, r, all), c)| ((l + offset, r + offset, all), c)));
+                into.derived_child.extend(gone.derived_child.into_iter().map(|((rel, l, r, all), c)| ((rel, l + offset, r + offset, all), c)));
                 into.relids = into.relids.or(gone.relids);
                 into.has_const |= gone.has_const;
                 into.security = (into.security.0.min(gone.security.0), into.security.1.max(gone.security.1));
@@ -446,14 +450,52 @@ impl Problem {
         Some(clause)
     }
 
+    /// Child-rel variant of `compare` (PG `create_join_clause` with child EMs): caches per child `rel` so one child's
+    /// derived operand order does not leak to a sibling child, while duplicating the parent clause's `serial`.
+    fn compare_for(&mut self, st: &PlannerState, child: Option<usize>, id: usize, op: Oid, pair: (usize, usize), for_all: bool) -> Option<usize> {
+        let Some(child) = child else {
+            return self.compare(st, id, op, pair, for_all);
+        };
+        let class = self.classes.get(id);
+        let known = |k: &(usize, usize, usize, bool)| k.0 == child && k.3 == for_all && ((k.1, k.2) == pair || (k.2, k.1) == pair);
+        if let Some((_, clause)) = class.derived_child.iter().find(|(k, _)| known(k)) {
+            return Some(*clause);
+        }
+        let (a, b) = (class.members.get(pair.0)?.clone(), class.members.get(pair.1)?.clone());
+        if !for_all {
+            let is_it = |c: &Clause| c.operands().is_some_and(|(x, y)| (x == &a.expr && y == &b.expr) || (x == &b.expr && y == &a.expr));
+            if let Some(source) = class.sources.iter().find(|s| is_it(&self.clauses[**s])) {
+                return Some(*source);
+            }
+        }
+        let (collation, security) = (class.collation, class.security.0);
+        let parent_clause = self.compare(st, id, op, pair, for_all)?;
+        let parent_serial = self.clauses[parent_clause].serial;
+        let e = operation(st.ctx.env, op, collation, a.expr, b.expr)?;
+        let mut clause = self.condition(st, e, a.relids.or(b.relids));
+        clause.serial = parent_serial;
+        clause.security = security;
+        clause.made_for = for_all.then_some(id);
+        (clause.left_class, clause.right_class) = (Some(id), Some(id));
+        self.clauses.push(clause);
+        let clause = self.clauses.len() - 1;
+        self.classes.change(id).derived_child.push(((child, pair.0, pair.1, for_all), clause));
+        Some(clause)
+    }
+
     /// The equalities to check when `outer` and `inner` are joined to `join` (PG `generate_join_implied_equalities`).
     pub fn join_equalities(&mut self, st: &PlannerState, join: Relids, outer: Relids, inner: Relids, outer_join: bool) -> Vec<usize> {
+        self.join_equalities_for(st, None, join, outer, inner, outer_join)
+    }
+
+    /// Same as `join_equalities`, scoped to child `RelId` when planning an inheritance/partition member.
+    pub(crate) fn join_equalities_for(&mut self, st: &PlannerState, child: Option<usize>, join: Relids, outer: Relids, inner: Relids, outer_join: bool) -> Vec<usize> {
         let mut out = Vec::new();
         for id in self.classes.live.clone() {
             let class = self.classes.get(id);
             let touches = if outer_join { class.relids.meets(join) } else { class.relids.meets(outer) && class.relids.meets(inner) };
             if touches {
-                self.class_equalities(st, id, join, outer, inner, &mut out);
+                self.class_equalities_for(st, child, id, join, outer, inner, &mut out);
             }
         }
         out
@@ -461,12 +503,16 @@ impl Problem {
 
     /// The same for one class.
     pub fn class_equalities(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) {
+        self.class_equalities_for(st, None, id, join, outer, inner, out);
+    }
+
+    fn class_equalities_for(&mut self, st: &PlannerState, child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) {
         let class = self.classes.get(id);
         if class.has_const || class.members.len() < 2 {
             return;
         }
         let from = out.len();
-        if !class.broken && self.join_equalities_of(st, id, join, outer, inner, out).is_none() {
+        if !class.broken && self.join_equalities_of(st, child, id, join, outer, inner, out).is_none() {
             out.truncate(from);
             self.classes.change(id).broken = true;
         }
@@ -481,7 +527,7 @@ impl Problem {
     }
 
     /// `None` if there is no operator for a pair of members that has to be compared.
-    fn join_equalities_of(&mut self, st: &PlannerState, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
+    fn join_equalities_of(&mut self, st: &PlannerState, child: Option<usize>, id: usize, join: Relids, outer: Relids, inner: Relids, out: &mut Vec<usize>) -> Option<()> {
         let members: Vec<(Relids, Oid, bool)> = self.classes.get(id).members.iter().map(|m| (m.relids, m.ty, is_column(&m.expr))).collect();
         let (mut outers, mut inners, mut others) = (Vec::new(), Vec::new(), Vec::new());
         let gone = self.not_passed_on(outer).or(self.not_passed_on(inner));
@@ -490,6 +536,10 @@ impl Problem {
                 outers.push(i);
             } else if m.0.within(inner) {
                 inners.push(i);
+            } else if child.is_some() && m.0.meets(inner) {
+                // PG `equivclass.c:2918` (`add_child_rel_equivalences`): multi-rel EC members mentioning the parent
+                // rel have no child EC member, so they are not pushed into a child's parameterized scan info.
+                continue;
             } else {
                 others.push(i);
             }
@@ -510,13 +560,15 @@ impl Problem {
                 }
             }
             let (_, op, o, i) = best?;
-            out.push(self.compare(st, id, op, (o, i), true)?);
+            out.push(self.compare_for(st, child, id, op, (o, i), true)?);
         }
         if !others.is_empty() {
             others.extend(outers.first().or(inners.first()));
             for pair in others.windows(2) {
                 let op = self.equality(st, id, members[pair[0]].1, members[pair[1]].1)?;
-                out.push(self.compare(st, id, op, (pair[0], pair[1]), true)?);
+                // PG `equivclass.c:1882`: newly-computable cross-side clauses are not redundant (`parent_ec = NULL`),
+                // so reuse matching `ec_sources` clauses and preserve original operand order.
+                out.push(self.compare_for(st, child, id, op, (pair[0], pair[1]), false)?);
             }
         }
         Some(())
@@ -534,6 +586,11 @@ impl Problem {
     /// Conditions that compare an expression of `entry` for which `wanted` holds with members of other entries (PG
     /// `generate_implied_equalities_for_column`).
     pub fn column_equalities(&mut self, st: &PlannerState, entry: u32, banned: Relids, wanted: &dyn Fn(&BoundExpr, Oid, &Class) -> bool) -> Vec<usize> {
+        self.column_equalities_for(st, None, entry, banned, wanted)
+    }
+
+    /// Same as `column_equalities`, scoped to child `RelId` when planning an inheritance/partition member.
+    pub(crate) fn column_equalities_for(&mut self, st: &PlannerState, child: Option<usize>, entry: u32, banned: Relids, wanted: &dyn Fn(&BoundExpr, Oid, &Class) -> bool) -> Vec<usize> {
         let own = Relids::one(entry);
         // A column of a semijoin's right side that is inside the right side of another is in no row `entry` can join.
         let semi = || self.specials.iter().filter(|s| s.kind == super::initsplan::Kind::Semi && !s.right.has(entry));
@@ -550,7 +607,7 @@ impl Problem {
             let ty = class.members[at].ty;
             for (other, other_ty) in others {
                 if let Some(op) = self.equality(st, id, ty, other_ty) {
-                    out.extend(self.compare(st, id, op, (at, other), true));
+                    out.extend(self.compare_for(st, child, id, op, (at, other), true));
                 }
             }
             if !out.is_empty() {
@@ -991,6 +1048,162 @@ mod tests {
         assert!(p236.equate(&st, c3, 0)?.is_none());
         p236.base_equalities(&st)?;
         assert_eq!(p236.entry(2).map(|e| e.quals.len()).unwrap_or(0), 1);
+        Ok(())
+    }
+
+    fn blank_ec_problem(entries_len: usize, base: Relids) -> Problem {
+        let entries = (0..entries_len)
+            .map(|rt| {
+                Some(super::super::initsplan::Entry {
+                    plan: crate::logical::LogicalPlan {
+                        node: crate::logical::LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                            rt_index: rt as u32,
+                            source: crate::logical::ScanSource::OneRow,
+                            quals: Vec::new(),
+                            policies: Vec::new(),
+                            with_rowid: false,
+                            system: Vec::new(),
+                            reads: None,
+                        })),
+                        vars: Vec::new(),
+                        out: Vec::new(),
+                        rels: vec![rt as u32],
+                        level: 0,
+                    },
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    nulled_by: Relids::EMPTY,
+                    reads: Vec::new(),
+                    reads_directly: Relids::EMPTY,
+                    reads_all: Relids::EMPTY,
+                    read_by: Relids::EMPTY,
+                    rows: 1.0,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    inherits: false,
+                })
+            })
+            .collect();
+        Problem {
+            level: 0,
+            entries,
+            nulls: super::super::relids::NullSets::new(),
+            base,
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: vec![base],
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (8, 8),
+            shares: None,
+            view: None,
+        }
+    }
+
+    #[test]
+    fn child_compare_isolates_operand_order_and_shares_parent_serial() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let base = Relids::one(1).with(2).with(3).with(4);
+        let mut p = blank_ec_problem(5, base);
+        let col = |rt: u32, att: i16| BoundExpr::column(0, rt, att, TypeId::INT4);
+        let eq = |l: BoundExpr, r: BoundExpr| -> Result<BoundExpr> {
+            operation(&env, 96, 0, l, r).ok_or_else(|| pgarbor_common::PgError::internal("missing int4 ="))
+        };
+        let c1 = p.condition(&st, eq(col(1, 1), col(2, 1))?, Relids::one(1).with(2));
+        let c2 = p.condition(&st, eq(col(3, 1), col(4, 1))?, Relids::one(3).with(4));
+        assert!(p.equate(&st, c1, 0)?.is_none());
+        assert!(p.equate(&st, c2, 0)?.is_none());
+
+        let c_child_a = p.compare_for(&st, Some(10), 1, 96, (0, 1), true).expect("child 10 clause");
+        let c_child_b = p.compare_for(&st, Some(20), 1, 96, (1, 0), true).expect("child 20 clause");
+        assert_ne!(c_child_a, c_child_b);
+        assert_eq!(p.clauses[c_child_a].serial, p.clauses[c_child_b].serial);
+        assert_eq!(p.clauses[c_child_a].operands(), Some((&col(3, 1), &col(4, 1))));
+        assert_eq!(p.clauses[c_child_b].operands(), Some((&col(4, 1), &col(3, 1))));
+
+        let bridge = p.condition(&st, eq(col(2, 1), col(3, 1))?, Relids::one(2).with(3));
+        assert!(p.equate(&st, bridge, 0)?.is_none());
+        let merged = p.classes.get(0);
+        assert!(merged.derived_child.iter().any(|((rel, l, r, all), c)| (*rel, *l, *r, *all) == (10, 2, 3, true) && *c == c_child_a));
+        assert!(merged.derived_child.iter().any(|((rel, l, r, all), c)| (*rel, *l, *r, *all) == (20, 3, 2, true) && *c == c_child_b));
+        assert_eq!(p.compare_for(&st, Some(10), 0, 96, (2, 3), true), Some(c_child_a));
+        assert_eq!(p.compare_for(&st, Some(20), 0, 96, (3, 2), true), Some(c_child_b));
+        Ok(())
+    }
+
+    #[test]
+    fn join_equalities_for_others_reuses_source_and_child_skips_multirel_inner() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let base = Relids::one(1).with(2).with(3).with(4);
+        let mut p = blank_ec_problem(5, base);
+        let col = |rt: u32, att: i16| BoundExpr::column(0, rt, att, TypeId::INT4);
+        let eq = |l: BoundExpr, r: BoundExpr| -> Result<BoundExpr> {
+            operation(&env, 96, 0, l, r).ok_or_else(|| pgarbor_common::PgError::internal("missing int4 ="))
+        };
+        // Source clause orders col(1, 1) before col(3, 1); `others` pairing is (3, 1) and must reuse the source.
+        let c13 = p.condition(&st, eq(col(1, 1), col(3, 1))?, Relids::one(1).with(3));
+        let c12 = p.condition(&st, eq(col(1, 1), col(2, 1))?, Relids::one(1).with(2));
+        assert!(p.equate(&st, c13, 0)?.is_none());
+        assert!(p.equate(&st, c12, 0)?.is_none());
+        // Multi-rel member referencing inner rel 2 and rel 3 (models a PHV like COALESCE(t2.a, t1.b)).
+        let multi = BoundExpr::new(
+            ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr {
+                op: pgarbor_sql::ir::OpRef {
+                    op: 551,
+                    proc: 177,
+                    name: "+".to_string(),
+                    volatility: pgarbor_types::catalog_data::Volatility::Immutable,
+                    strict: true,
+                    collation: 0,
+                },
+                args: vec![col(2, 1), col(3, 1)],
+            })),
+            TypeId::INT4,
+        );
+        let c_multi = p.condition(&st, eq(col(1, 1), multi.clone())?, Relids::one(1).with(2).with(3));
+        assert!(p.equate(&st, c_multi, 0)?.is_none());
+
+        let (outer, inner) = (Relids::one(1), Relids::one(2));
+        let join = Relids::one(1).with(2).with(3);
+        let child_out = p.join_equalities_for(&st, Some(7), join, outer, inner, false);
+        assert!(child_out.iter().all(|c| p.clauses[*c].operands().is_some_and(|(l, r)| l != &multi && r != &multi)));
+        let reused = child_out.iter().find(|c| p.clauses[**c].operands() == Some((&col(1, 1), &col(3, 1))));
+        assert!(reused.is_some(), "expected source clause (1, 3) reused in original order");
+        assert_eq!(p.clauses[*reused.unwrap()].made_for, None);
+
+        let parent_out = p.join_equalities_for(&st, None, join, outer, inner, false);
+        assert!(parent_out.iter().any(|c| p.clauses[*c].operands().is_some_and(|(l, r)| l == &multi || r == &multi)));
         Ok(())
     }
 }
