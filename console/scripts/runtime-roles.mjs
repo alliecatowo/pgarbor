@@ -41,6 +41,8 @@ export async function setup(pool, port) {
   const web = new Pool({ connectionString: urls.pgarbor_web });
   try {
     for (const [service, sql] of [
+      [worker, "SELECT * FROM pga_tenant"],
+      [web, "DELETE FROM pga_tenant WHERE false"],
       [worker, "UPDATE pga_events SET payload_bytes=0 WHERE false"],
       [web, "INSERT INTO pga_events(organization_id) VALUES ('other')"],
       [web, "INSERT INTO pga_events(attempt_ms) VALUES (1)"],

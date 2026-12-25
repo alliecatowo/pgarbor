@@ -13,8 +13,12 @@ export function identityProvider(e: Settings = process.env) {
   if ([issuer, id, secret].every((v) => v === undefined))
     return e.GITHUB_CLIENT_ID && e.GITHUB_CLIENT_SECRET ? "github" : null;
   // Partial workforce configuration must never silently enable GitHub login.
-  if (!issuer || !id?.trim() || !secret?.trim() || !URL.canParse(issuer))
-    return null;
+  return id?.trim() && secret?.trim() && validIssuer(issuer)
+    ? "workforce"
+    : null;
+}
+export function validIssuer(issuer: string | undefined) {
+  if (!issuer || !URL.canParse(issuer)) return false;
   const url = new URL(issuer);
   if (
     url.protocol !== "https:" ||
@@ -24,8 +28,8 @@ export function identityProvider(e: Settings = process.env) {
     url.hash ||
     (issuer !== url.origin && issuer !== url.origin + url.pathname)
   )
-    return null;
-  return "workforce";
+    return false;
+  return true;
 }
 
 export function workforce(e: Settings = process.env) {

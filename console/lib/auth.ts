@@ -1,33 +1,40 @@
 import { betterAuth } from "better-auth";
 import { directory } from "./directory.mjs";
-import { identityProvider, workforce } from "./identity.ts";
+import { workforce } from "./identity.ts";
 import { Pool } from "pg";
-export function authReady() {
-  const e = process.env;
-  return Boolean(
-    e.BETTER_AUTH_URL?.startsWith("https://") &&
-    e.BETTER_AUTH_SECRET &&
-    e.BETTER_AUTH_SECRET.length >= 32 &&
-    e.DATABASE_URL &&
-    identityProvider(e),
-  );
-}
-let pool: Pool | undefined;
-export function controlPool() {
-  if (!authReady()) throw Error("Configure managed identity first");
-  if (pool) return pool;
-  pool = new Pool({
-    connectionString: process.env.DATABASE_URL,
+import type { Tenant } from "./tenants.ts";
+
+const pools = new Map<string, Pool>();
+export function controlPool(tenant: Tenant) {
+  const existing = pools.get(tenant.origin);
+  if (existing) return existing;
+  const pool = new Pool({
+    connectionString: tenant.database,
     max: 3,
+    onConnect: async (client) => {
+      // Compare the actual database with the configured origin and issuer.
+      // Two different connection URLs can point to the same database.
+      const { rows } = await client.query(
+        "SELECT origin,issuer FROM public.pga_tenant",
+      );
+      if (!tenant.bound && !rows.length) return;
+      if (
+        !tenant.bound ||
+        rows.length !== 1 ||
+        rows[0].origin !== tenant.origin ||
+        rows[0].issuer !== tenant.settings.PGARBOR_OIDC_ISSUER
+      )
+        throw Error("Control database tenant mismatch");
+    },
     connectionTimeoutMillis: 5000,
   });
   pool.on("error", () => console.error("Control database connection lost"));
+  pools.set(tenant.origin, pool);
   return pool;
 }
-function createAuth() {
-  if (!authReady()) throw Error("Configure managed identity first");
-  const e = process.env;
-  const oidc = identityProvider(e) === "workforce";
+function createAuth(tenant: Tenant) {
+  const e = tenant.settings;
+  const oidc = tenant.provider === "workforce";
   // The directory only needs the provider subject after sign-in.
   const discardTokens = async () => ({
     data: {
@@ -39,9 +46,9 @@ function createAuth() {
     },
   });
   return betterAuth({
-    baseURL: e.BETTER_AUTH_URL,
-    secret: e.BETTER_AUTH_SECRET,
-    database: controlPool(),
+    baseURL: tenant.origin,
+    secret: tenant.secret,
+    database: controlPool(tenant),
     account: { accountLinking: { enabled: false } },
     databaseHooks: {
       account: {
@@ -61,7 +68,12 @@ function createAuth() {
     rateLimit: { enabled: true, storage: "database" },
   });
 }
-let instance: ReturnType<typeof createAuth> | undefined;
-export function getAuth() {
-  return (instance ??= createAuth());
+const instances = new Map<string, ReturnType<typeof createAuth>>();
+export function getAuth(tenant: Tenant) {
+  let auth = instances.get(tenant.origin);
+  if (!auth) {
+    auth = createAuth(tenant);
+    instances.set(tenant.origin, auth);
+  }
+  return auth;
 }

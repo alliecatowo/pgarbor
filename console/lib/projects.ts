@@ -37,8 +37,9 @@ export async function projects(
   actor: Actor,
   request: Request,
   origin: string,
+  settings: Record<string, string | undefined> = process.env,
 ) {
-  if (!team || !process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
+  if (!team || !settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
     return missing();
   const url = new URL(request.url);
   const id = url.searchParams.get("download");

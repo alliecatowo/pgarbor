@@ -11,10 +11,14 @@ const fail = (message: string, status = 404) =>
 const missing = () =>
   fail("Review unavailable. Check your active organization and team access.");
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-export function policy(team: string, organization: string) {
+export function policy(
+  team: string,
+  organization: string,
+  settings: Record<string, string | undefined> = process.env,
+) {
   const rules = new Map<string, Rule>();
   try {
-    const config = JSON.parse(process.env.PGARBOR_REVIEW_REPOS || "[]");
+    const config = JSON.parse(settings.PGARBOR_REVIEW_REPOS || "[]");
     if (!Array.isArray(config)) return rules;
     for (const r of config) {
       if (r?.team !== team || r.organization !== organization) continue;
@@ -61,10 +65,11 @@ export async function reviews(
   request: Request,
   origin: string,
   lookup = fetch,
+  settings: Record<string, string | undefined> = process.env,
 ) {
-  if (!team || !process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
+  if (!team || !settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
     return missing();
-  const rules = policy(team, actor.organizationId);
+  const rules = policy(team, actor.organizationId, settings);
   if (!rules.size || !(await permitted(pool, team, actor))) return missing();
   const select =
     "SELECT r.id,r.project,r.creator,r.pins,r.expires,p.name,octet_length(r.migration_sql) AS script_bytes FROM pga_reviews r JOIN pga_projects p ON p.team=r.team AND p.id=r.project WHERE r.team=$1 AND r.expires>clock_timestamp()";
@@ -193,7 +198,9 @@ export async function reviews(
   let changed = false;
   if (action !== "retire") {
     try {
-      const results = await Promise.all(pins.map((p) => resolve(p, lookup)));
+      const results = await Promise.all(
+        pins.map((p) => resolve(p, lookup, settings)),
+      );
       changed = results.includes(null);
       if (changed && create)
         return fail(

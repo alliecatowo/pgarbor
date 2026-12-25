@@ -324,11 +324,23 @@ try {
     await drill({ dir, image, port, password, pool, run });
   }
   if (process.argv.includes("browser")) {
+    await pool.query("CREATE DATABASE forest OWNER pgarbor_owner");
+    exec(process.execPath, ["scripts/control.mjs", "apply"], {
+      env: {
+        PATH: process.env.PATH,
+        PGARBOR_MIGRATION_URL: urls.pgarbor_owner.replace(
+          /\/postgres$/,
+          "/forest",
+        ),
+      },
+      stdio: "inherit",
+    });
     const { check } = await import("./pilot-local.mjs");
     await check({
       opts,
       dir,
       connectionString: urls.pgarbor_web,
+      migration: urls.pgarbor_owner,
       admin: pool,
       userId,
       organizationId,

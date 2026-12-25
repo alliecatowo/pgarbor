@@ -21,10 +21,11 @@ export function numeric(value: unknown): value is string {
 async function authorization(
   pin: Rule,
   lookup: typeof fetch,
+  settings: Record<string, string | undefined> = process.env,
 ): Promise<Record<string, string>> {
   if (!pin.installation_id) return {};
-  const appId = process.env.PGARBOR_REVIEW_APP_ID;
-  const privateKey = process.env.PGARBOR_REVIEW_PRIVATE_KEY;
+  const appId = settings.PGARBOR_REVIEW_APP_ID;
+  const privateKey = settings.PGARBOR_REVIEW_PRIVATE_KEY;
   if (!numeric(appId) || !privateKey) throw Error("Review app unavailable");
   const auth = createAppAuth({
     appId,
@@ -55,7 +56,11 @@ async function authorization(
     throw Error("Unexpected installation scope");
   return { Authorization: "Bearer " + result.token };
 }
-export async function resolve(pin: Pin, request: typeof fetch) {
+export async function resolve(
+  pin: Pin,
+  request: typeof fetch,
+  settings: Record<string, string | undefined> = process.env,
+) {
   const res = await request(
     "https://api.github.com/repos/" + pin.repository + "/pulls/" + pin.number,
     {
@@ -63,7 +68,7 @@ export async function resolve(pin: Pin, request: typeof fetch) {
       cache: "no-store",
       signal: AbortSignal.timeout(4000),
       headers: {
-        ...(await authorization(pin, request)),
+        ...(await authorization(pin, request, settings)),
         "User-Agent": "PGArbor-Reviews",
         Accept: "application/vnd.github+json",
       },
