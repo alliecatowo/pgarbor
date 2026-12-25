@@ -94,7 +94,7 @@ fn pull_up_subqueries_except(st: &mut PlannerState, sel: &BoundSelect, skip_rt: 
                 false
             });
         }
-        merge(out.get_or_insert_with(|| sel.clone()), part, &place)?;
+        merge(out.get_or_insert_with(|| sel.clone()), part, &place, skip_rt.is_some())?;
     }
     if let Some(out) = &out {
         let reads = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));
@@ -437,7 +437,7 @@ pub(crate) fn pull_up_merge(st: &mut PlannerState, m: &BoundMerge) -> Result<Opt
     Ok(Some(out))
 }
 /// Put `part` in the place of a range entry of `sel`.
-fn merge(sel: &mut BoundSelect, part: Part, place: &Place) -> Result<()> {
+fn merge(sel: &mut BoundSelect, part: Part, place: &Place, keep_one_row: bool) -> Result<()> {
     let rt = place.rt;
     let Part { sel: mut sub, mut outputs, same_level } = part;
     if !same_level {
@@ -518,7 +518,7 @@ fn merge(sel: &mut BoundSelect, part: Part, place: &Place) -> Result<()> {
     let mut conditions = sub.where_.map(split_conjuncts).unwrap_or_default();
     // A sub-query without FROM has one row, which stands by itself only where a join or a value needs it.
     let alone = matches!(sel.from.as_slice(), [FromItem::Range(_)]);
-    if sub.from.is_empty() && !alone && (place.joined || !computed.is_empty()) {
+    if sub.from.is_empty() && !alone && (place.joined || !computed.is_empty() || keep_one_row) {
         members.push(one_row(sel));
         sub.from = members.iter().map(|r| FromItem::Range(*r)).collect();
     }

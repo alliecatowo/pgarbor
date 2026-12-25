@@ -152,9 +152,12 @@ pub(crate) fn paths(st: &PlannerState, inputs: &[Input], goal: &Goal, shape: Sha
             let mut sorted = Vec::with_capacity(inputs.len());
             for Input { rel, keys } in inputs {
                 let own = order.iter().filter_map(|o| goal.order.iter().position(|k| k == o).and_then(|i| keys.get(i)).cloned());
-                // Constants add nothing. Two keys that one input fills with the same value are still two keys (PG compares
-                // the pathkeys of the whole relation).
-                let own: Vec<SortKeySpec> = own.filter(|k| !rel.equal.redundant(&k.expr, &[])).collect();
+                // Constants add nothing for table partitions. For UNION ALL (PG `create_merge_append_plan`),
+                // keep literal constant keys so branches like `SELECT 42, 42, ...` sort with `Sort Key: 42, 42`.
+                let keep_const = shape.rels.is_empty();
+                let own: Vec<SortKeySpec> = own
+                    .filter(|k| (keep_const && matches!(k.expr.kind, ExprKind::Const(_))) || !rel.equal.redundant(&k.expr, &[]))
+                    .collect();
                 sorted.push(match rel.sorted(&own, *by_startup) {
                     Some(path) => Rc::clone(path),
                     None => Rc::new(crate::paths::sort(st, rel.cheapest()?, own, 0, 1.0, kept)),
@@ -343,17 +346,13 @@ pub(crate) fn append_nonpartial_cost(costs: &[f64], parallel_workers: u32) -> f6
 /// PG `pg_leftmost_one_pos32(n) + 1` worker count rule from `prepunion.c` (`generate_union_paths`) and
 /// `allpaths.c` (`add_paths_to_append_rel`).
 pub(crate) fn parallel_append_workers(partial_paths: &[Rc<Path>], enable_parallel_append: bool, max_workers: u32) -> u32 {
-    let mut workers = partial_paths.iter().map(|p| p.workers).max().unwrap_or(0);
-    if enable_parallel_append && !partial_paths.is_empty() {
-        let for_children = u32::BITS - (partial_paths.len() as u32).leading_zeros();
-        workers = workers.max(for_children).min(max_workers);
-    }
-    workers
+    let max_child = partial_paths.iter().map(|p| p.workers).max().unwrap_or(0);
+    crate::optimizer::prepunion::parallel_append_worker_count(max_child, partial_paths.len(), enable_parallel_append, max_workers)
 }
 
 fn parallel_append_workers_with_nonpartial(partial_paths: &[Rc<Path>], n_children: usize, max_workers: u32) -> u32 {
-    let for_children = if n_children == 0 { 0 } else { u32::BITS - (n_children as u32).leading_zeros() };
-    partial_paths.iter().map(|p| p.workers).max().unwrap_or(0).max(for_children).min(max_workers)
+    let max_child = partial_paths.iter().map(|p| p.workers).max().unwrap_or(0);
+    crate::optimizer::prepunion::parallel_append_worker_count(max_child, n_children, true, max_workers)
 }
 
 /// PG `accumulate_append_subpath` for parallel Append (`nonpartial_subpaths` may be present).

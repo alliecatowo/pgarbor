@@ -131,7 +131,8 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], le
 /// The inputs of a tree of `UNION`s that are done in one step (PG `plan_union_children`): `UNION ALL` below another one, and
 /// any `UNION` below one that removes duplicates.
 pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Vec<&'p LogicalPlan>) {
-    for side in [&s.left, &s.right] {
+    let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
+    for (side, other) in [(&s.left, &s.right), (&s.right, &s.left)] {
         let below = match &side.node {
             LogicalNode::SetOp(below) => Some(below),
             LogicalNode::Distinct(d) if distinct && !d.on => match &d.input.node {
@@ -140,9 +141,25 @@ pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Ve
             },
             _ => None,
         };
+        let parent_types = types(other);
         let same = |below: &&Box<LogicalSetOp>| {
-            let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
-            below.kind == LogicalSetKind::UnionAll && below.collations == s.collations && types(&below.left) == types(&s.left)
+            below.kind == LogicalSetKind::UnionAll
+                && crate::optimizer::prepunion::same_union_signature(
+                    true,
+                    !distinct,
+                    &types(&below.left),
+                    &parent_types,
+                    &below.collations,
+                    &s.collations,
+                )
+                && crate::optimizer::prepunion::same_union_signature(
+                    true,
+                    !distinct,
+                    &types(side),
+                    &parent_types,
+                    &below.collations,
+                    &s.collations,
+                )
         };
         match below.filter(same) {
             Some(below) => union_leaves(below, distinct, out),
@@ -326,14 +343,110 @@ fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: G
     // Sorting takes the columns of a record as they come; the hash table takes all types that can be compared.
     let hashes = hashes || !sorts;
     let sides = children(st, &[&s.left, &s.right], &s.collations, sorts)?;
-    let [left, right] = sides.as_slice() else { return Err(PgError::internal("a set operation without two inputs")) };
-    let (mut left, mut right) = (left, right);
+    let [left_orig, right_orig] = sides.as_slice() else { return Err(PgError::internal("a set operation without two inputs")) };
     let except = matches!(cmd, SetOpCmd::Except | SetOpCmd::ExceptAll);
-    // The input with fewer different rows first.
-    let swapped = !except && left.groups > right.groups;
-    if swapped {
-        std::mem::swap(&mut left, &mut right);
-    }
+    // Delegate capability validation, INTERSECT smaller-input swap, and strategy selection to PG `prepunion`.
+    let (l_cheapest, r_cheapest) = (left_orig.rel.cheapest()?, right_orig.rel.cheapest()?);
+    let col_types: Vec<TypeId> = s.left.out.iter().map(|c| c.ty).collect();
+    let col_collations: Vec<Oid> = s.collations.iter().copied().chain(std::iter::repeat(0)).take(col_types.len()).collect();
+    let group_clauses: Vec<crate::optimizer::prepunion::SortGroupClause> = col_types
+        .iter()
+        .map(|_| crate::optimizer::prepunion::SortGroupClause {
+            tle_sort_group_ref: 0,
+            eqop: 0,
+            sortop: u32::from(sorts),
+            nulls_first: false,
+            hashable: hashes,
+        })
+        .collect();
+    let mk_subquery = |rtindex: u32, side: &Child, cheapest: &Path| {
+        let tlist: Vec<crate::optimizer::prepunion::SetOpTargetEntry> = s
+            .left
+            .out
+            .iter()
+            .zip(&col_collations)
+            .enumerate()
+            .map(|(i, (col, &coll))| crate::optimizer::prepunion::SetOpTargetEntry {
+                expr: BoundExpr::column(0, rtindex, (i + 1) as i16, col.ty).collated(coll),
+                resno: (i + 1) as i16,
+                resname: col.name.clone(),
+                ressortgroupref: 0,
+                resjunk: false,
+            })
+            .collect();
+        let path = crate::optimizer::prepunion::SetOpPath {
+            kind: crate::optimizer::prepunion::SetOpPathKind::LeafPlaceholder { rtindex },
+            cost: cheapest.cost,
+            rows: cheapest.rows,
+            width: cheapest.width,
+            disabled_nodes: cheapest.disabled,
+            pathkeys: Vec::new(),
+            parallel_safe: cheapest.safe,
+            parallel_workers: 0,
+        };
+        crate::optimizer::prepunion::SetOpSubquery {
+            rtindex,
+            processed_tlist: tlist.clone(),
+            parse_target_list: tlist,
+            has_grouping_or_distinct: false,
+            consider_parallel: false,
+            has_lateral_refs: false,
+            limit_tuples: -1.0,
+            setop_pathkeys: (1..=col_types.len() as u32).collect(),
+            paths: vec![path.clone()],
+            partial_paths: Vec::new(),
+            cheapest_total_path: Some(path),
+            estimated_groups: Some(side.groups),
+        }
+    };
+    let subqueries = vec![
+        None,
+        Some(mk_subquery(1, left_orig, l_cheapest)),
+        Some(mk_subquery(2, right_orig, r_cheapest)),
+    ];
+    let op = crate::optimizer::prepunion::SetOperationStmt {
+        op: if except {
+            crate::optimizer::prepunion::SetOpKind::Except
+        } else {
+            crate::optimizer::prepunion::SetOpKind::Intersect
+        },
+        all: matches!(cmd, SetOpCmd::IntersectAll | SetOpCmd::ExceptAll),
+        larg: crate::optimizer::prepunion::SetOpTree::Leaf(1),
+        rarg: crate::optimizer::prepunion::SetOpTree::Leaf(2),
+        col_types,
+        col_collations,
+        group_clauses,
+    };
+    let mut prep_root = crate::optimizer::prepunion::SetOpRoot {
+        st,
+        topop: &op,
+        has_recursion: false,
+        wt_param_id: -1,
+        tuple_fraction: goal.fraction,
+        has_outer_plan_params: false,
+        query_pathkeys: Vec::new(),
+        non_recursive_path: None,
+        processed_tlist: Vec::new(),
+        subqueries,
+        plan_leaf: None,
+        coerce_expr: None,
+        estimate_groups: None,
+    };
+    let prep_rel = crate::optimizer::prepunion::plan_set_operations(&mut prep_root)?;
+    let mut probe = match prep_rel.cheapest_total_path.as_ref().map(|p| &p.kind) {
+        Some(crate::optimizer::prepunion::SetOpPathKind::SetOp { lpath, .. }) => Some(lpath.as_ref()),
+        _ => None,
+    };
+    let swapped = loop {
+        match probe.map(|p| &p.kind) {
+            Some(crate::optimizer::prepunion::SetOpPathKind::SubqueryScan { rtindex, .. }) => break *rtindex == 2,
+            Some(crate::optimizer::prepunion::SetOpPathKind::Sort { subpath, .. })
+            | Some(crate::optimizer::prepunion::SetOpPathKind::IncrementalSort { subpath, .. })
+            | Some(crate::optimizer::prepunion::SetOpPathKind::Projection { subpath, .. }) => probe = Some(subpath.as_ref()),
+            _ => break false,
+        }
+    };
+    let (left, right) = if swapped { (right_orig, left_orig) } else { (left_orig, right_orig) };
     let (l, r) = (left.rel.cheapest()?, right.rel.cheapest()?);
     let groups = left.groups;
     let rows = match cmd {

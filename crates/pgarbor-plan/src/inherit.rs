@@ -817,6 +817,7 @@ pub(crate) fn no_rows(st: &PlannerState, vars: Vec<BoundExpr>, out: Vec<OutCol>)
     let exprs: Vec<BoundExpr> = out.iter().map(|c| BoundExpr::null(c.ty)).collect();
     let mut node = st.new_node(NodeKind::Result(ResultNode { exprs, one_time_filter: Some(BoundExpr::bool_const(false)), unscanned: Vec::new() }), out);
     node.vars = vars;
+    node.est.rows = 0.0;
     node
 }
 
