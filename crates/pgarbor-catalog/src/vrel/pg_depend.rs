@@ -34,7 +34,7 @@ use crate::builtin::{self, relid, SystemRel, POSTGRES_DATABASE};
 use std::sync::OnceLock;
 use crate::depend::{self, DepEntry, DepGraph, SharedDepKind};
 use crate::env::CatalogEnv;
-use crate::model::{class_oid, DescriptionKey, DepType, ObjClass, ObjectAddress, RelKind};
+use crate::model::{class_oid, DependRow, SharedDependRow, DescriptionKey, DepType, ObjClass, ObjectAddress, RelKind};
 use crate::snapshot::CatalogSnapshot;
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use std::collections::BTreeSet;
@@ -179,7 +179,7 @@ fn builtins_by_object() -> &'static [(DescriptionKey, &'static str)] {
 }
 
 fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static SystemRel) -> Result<Vec<Row>> {
-    let graph = DepGraph::build(snapshot)?;
+    let graph = DepGraph::derived(snapshot)?;
     // A TOAST table goes with its relation, and its index with the columns it is on.
     let mut toast = Vec::new();
     for owner in snapshot.user_relations() {
@@ -190,38 +190,34 @@ fn depend_rows(snapshot: &CatalogSnapshot, req: &ScanRequest, schema: &'static S
             edge(ObjectAddress::relation(t.index), ObjectAddress::column(t.table, attnum), DepType::Auto);
         }
     }
-    let mut edges: Vec<_> = graph
+    let edges: Vec<_> = graph
         .entries()
         .iter()
         .chain(&toast)
         .filter(|e| !e.referenced.is_pinned() || e.deptype == DepType::AutoExtension)
         .filter(|e| keep(req, 1, e.dependent.oid) && keep(req, 4, e.referenced.oid))
         .collect();
-    // PG records a view's query dependencies on its `_RETURN` rule (pg_rewrite, whose OID is the view's
-    // OID), and the rule depends on the view itself (internal). Relation-level edges of a view are the former.
-    let mut found = Vec::with_capacity(edges.len());
-    for e in edges {
-        // The relation's own namespace and access method stay on the relation.
-        // A column's edge to its type stays on the column.
-        let rule_of_view = e.dependent.class == ObjClass::Relation
-            && e.dependent.sub_id == 0
-            && e.deptype == DepType::Normal
-            && !matches!(e.referenced.class, ObjClass::Namespace | ObjClass::AccessMethod)
-            && snapshot.relation(e.dependent.oid).is_some_and(|r| r.view.is_some());
-        let (classid, sub_id) = match rule_of_view {
-            true => (class_oid::PG_REWRITE, 0),
-            false => (e.dependent.class.classid(), e.dependent.sub_id),
-        };
-        found.push((classid, e.dependent.oid, sub_id, e.referenced.class.classid(), e.referenced.oid, e.referenced.sub_id, e.deptype.as_char()));
-    }
+    let mut found: Vec<DependRow> = edges.into_iter().map(|e| depend::shown_row(snapshot, e)).collect();
     for view in snapshot.user_relations().into_iter().filter(|r| r.view.is_some()) {
         if keep(req, 1, view.oid) && keep(req, 4, view.oid) {
-            found.push((class_oid::PG_REWRITE, view.oid, 0, class_oid::PG_CLASS, view.oid, 0, DepType::Internal.as_char()));
+            found.push(DependRow {
+                classid: class_oid::PG_REWRITE,
+                objid: view.oid,
+                objsubid: 0,
+                refclassid: class_oid::PG_CLASS,
+                refobjid: view.oid,
+                refobjsubid: 0,
+                deptype: DepType::Internal.as_char(),
+            });
         }
     }
-    found.sort_by_key(|f| (f.0, f.1, f.2, f.3, f.4, f.5, f.6));
+    if let Some(edits) = snapshot.depend_edits() {
+        found.retain(|row| !edits.removed.contains(row));
+        found.extend(edits.added.iter().filter(|row| keep(req, 1, row.objid) && keep(req, 4, row.refobjid)).copied());
+    }
+    found.sort();
     let mut rows = Vec::with_capacity(found.len());
-    for (classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype) in found {
+    for DependRow { classid, objid, objsubid, refclassid, refobjid, refobjsubid, deptype } in found {
         let mut b = RowBuilder::new(schema);
         b.set("classid", d::oid(classid))
             .set("objid", d::oid(objid))
@@ -410,12 +406,24 @@ fn shdepend_rows(snapshot: &CatalogSnapshot, schema: &'static SystemRel) -> Resu
     found.sort();
     found.dedup();
 
+    // Objects of the shared catalogs belong to no database.
+    let dbid = |classid| if pgarbor_common::shared_keys::SHARED_CLASSES.contains(&classid) { 0 } else { POSTGRES_DATABASE };
+    let mut found: Vec<SharedDependRow> = found
+        .into_iter()
+        .map(|(classid, objid, objsubid, refclassid, refobjid, deptype)| {
+            SharedDependRow { dbid: dbid(classid), classid, objid, objsubid, refclassid, refobjid, deptype }
+        })
+        .collect();
+    if let Some(edits) = snapshot.depend_edits() {
+        found.retain(|row| !edits.shared_removed.contains(row));
+        found.extend(edits.shared_added.iter().copied());
+        found.sort_by_key(|r| (r.classid, r.objid, r.objsubid, r.refclassid, r.refobjid, r.deptype));
+        found.dedup();
+    }
     let mut rows = Vec::with_capacity(found.len());
-    for (classid, objid, objsubid, refclassid, refobjid, deptype) in found {
+    for SharedDependRow { dbid, classid, objid, objsubid, refclassid, refobjid, deptype } in found {
         let mut b = RowBuilder::new(schema);
-        // Objects of the shared catalogs belong to no database.
-        let shared = pgarbor_common::shared_keys::SHARED_CLASSES.contains(&classid);
-        b.set("dbid", d::oid(if shared { 0 } else { POSTGRES_DATABASE }))
+        b.set("dbid", d::oid(dbid))
             .set("classid", d::oid(classid))
             .set("objid", d::oid(objid))
             .set("objsubid", d::int4(objsubid))
