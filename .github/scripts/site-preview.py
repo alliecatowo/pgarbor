@@ -65,6 +65,7 @@ def publish():
 
 
 pr = live()
+expected = pr
 if pr["state"] == "closed":
     obsolete = list(previous())
 elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] == env["GITHUB_REPOSITORY"]
@@ -72,6 +73,7 @@ elif (pr["head"]["sha"] == env["HEAD_REV"] and pr["head"]["repo"]["full_name"] =
     obsolete = list(previous())
     deployment = publish()
     latest = live()
+    expected = latest
     if latest["state"] == "closed":
         obsolete.append(deployment["id"])
     elif latest["head"]["sha"] != env["HEAD_REV"]:
@@ -91,5 +93,10 @@ for uid in set(obsolete):
     if not env.get("VERCEL_PREVIEW_RETIRE_TOKEN"):
         print("Pending operator reconciliation", uid)
         continue
+    now = live()
+    if (now["state"], now["head"]["sha"], now["updated_at"]) != (
+            expected["state"], expected["head"]["sha"], expected["updated_at"]):
+        print("PR changed, deferring retirement", uid)
+        break
     api("v13/deployments/" + uid, method="DELETE")
     print("Retired", uid)
