@@ -128,7 +128,9 @@ try {
     ).toBeVisible({ timeout: 20000 });
     await click("Branches");
     await click("Switch");
-    await expect(button("review")).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "review", exact: true }),
+    ).toBeVisible();
     await query("SELECT id FROM tickets;");
     await expect(page.locator("td").first()).toHaveText("91");
     expect(
