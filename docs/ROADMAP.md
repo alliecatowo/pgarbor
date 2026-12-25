@@ -28,3 +28,7 @@ them: [#136](https://github.com/alliecatowo/pgarbor/issues/136). It starts as so
 - A new website and documentation: [#143](https://github.com/alliecatowo/pgarbor/issues/143)
 
 [#144](https://github.com/alliecatowo/pgarbor/issues/144) tracks everything after parity.
+
+## Hosted development environments
+
+[Hosted service proposal and commit plan](HOSTED.md) explores managed preview branches for teams. The proposal leaves the local engine and dashboard open source. Hosting is still in design.

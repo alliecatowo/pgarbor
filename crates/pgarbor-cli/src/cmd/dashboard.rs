@@ -1,0 +1,59 @@
+//! Run the dashboard shipped with this binary, independent of the source checkout.
+use crate::cli::DashboardCommand;
+use crate::ctx::{CliError, CliResult, Ctx};
+use crate::exit::Exit;
+use crate::signals;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+macro_rules! asset {
+    ($name:literal) => {
+        include_str!(concat!("../../../../dashboard/", $name))
+    };
+}
+
+pub fn run(ctx: &mut Ctx, args: &DashboardCommand) -> CliResult {
+    let DashboardCommand::Start { dir, port } = args;
+    let folder = dir.clone()
+        .or_else(|| std::env::var_os("PGARBOR_DIR").map(Into::into))
+        .unwrap_or_else(|| ".".into());
+    let exe = std::env::current_exe().map_err(|e| CliError::io("locating pgarbor", &e))?;
+    let files = serde_json::json!({
+        "package.json": asset!("package.json"),
+        "package-lock.json": asset!("package-lock.json"),
+        "app.jsx": asset!("app.jsx"),
+        "index.html": asset!("index.html"),
+        "style.css": asset!("style.css"),
+        "server.mjs": asset!("server.mjs")
+    });
+    let _guard = signals::guard().map_err(|e| CliError::io("installing signal handlers", &e))?;
+    let mut child = Command::new("node")
+        .args(["--input-type=module", "--eval", asset!("launch.mjs")])
+        .env("PGARBOR_BIN", exe)
+        .env("PGARBOR_DIR", folder)
+        .env("PGARBOR_PORT", port.to_string())
+        .env("PGARBOR_OUTPUT", if ctx.json { "json" } else if ctx.quiet { "quiet" } else { "human" })
+        .stdin(Stdio::piped())
+        .spawn()
+        .map_err(|e| CliError::io("starting dashboard (requires Node.js 22.12+ and npm)", &e))?;
+    if let Some(input) = child.stdin.take() {
+        if let Err(error) = serde_json::to_writer(input, &files) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CliError::failure(format!("sending dashboard assets: {error}")));
+        }
+    }
+    let mut stopping = false;
+    loop {
+        if let Some(status) = child.try_wait().map_err(|e| CliError::io("waiting for dashboard", &e))? {
+            if stopping || signals::shutdown_requested() { return Ok(Exit::OK); }
+            return Ok(Exit(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)));
+        }
+        if signals::shutdown_requested() && !stopping {
+            // The console drains the current CLI operation before it exits.
+            stopping = true;
+            signals::send_signal(child.id(), signals::SIGTERM);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

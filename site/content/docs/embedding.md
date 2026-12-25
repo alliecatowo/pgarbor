@@ -83,7 +83,7 @@ c.close();
 ## WebAssembly
 
 The engine builds for `wasm32-unknown-unknown` with an in-memory database: no file persistence, one
-thread, and a `.wasm` of about 16 MiB. [Try the demo](https://alliecatowo.github.io/pgarbor/demo/), or
+thread, and a `.wasm` of about 34 MiB. [Try the demo](@/demo.md), or
 build it yourself:
 
 ```sh
