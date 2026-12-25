@@ -84,10 +84,10 @@ fn create_template1(db: &Database, branch: &BranchRef) -> Result<()> {
 
 /// Build a connected session (module docs).
 pub(crate) fn connect_session(db: &Database, branch: &BranchRef, opts: SessionOptions) -> Result<Session> {
-    let (mut session, _branch_id, snapshot) = attach(db, branch, opts, Login::Client)?;
+    let (mut session, _branch_id, db_snapshot) = attach(db, branch, opts, Login::Client)?;
     crate::rebuild_keys::rebuild_old_keys(db, &session).map_err(fatal)?;
-    if snapshot.event_triggers().any(|t| t.event == "login") {
-        session.run_login_triggers_in(&snapshot).map_err(fatal)?;
+    if db_snapshot.event_triggers().any(|t| t.event == "login") {
+        session.run_login_triggers_in(&db_snapshot).map_err(fatal)?;
     }
     Ok(session)
 }
@@ -225,6 +225,12 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         }
     }
 
+    let db_snapshot = if database.oid == POSTGRES_DATABASE_OID {
+        snapshot.clone()
+    } else {
+        read_catalog_of(db, &BranchRef::id(branch_id), database.oid).map_err(fatal)?.1
+    };
+
     // 5: register the backend with the engine (53300 when full).
     let request = SessionRequest {
         branch: BranchRef::id(branch_id),
@@ -258,15 +264,15 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         let built = build_session(db, handle, opts.clone(), &snapshot, &role, &database).and_then(|mut session| {
             // PG leaves them for the first temporary object; here the session would see them. It
             // waits for a schema change only when no other number is free.
-            let removed = if snapshot.namespace(temp_namespace_oid(number)).is_some() {
-                session.remove_temp_objects_in(&snapshot, avoid.contains(&number))?
+            let removed = if db_snapshot.namespace(temp_namespace_oid(number)).is_some() {
+                session.remove_temp_objects_in(&db_snapshot, avoid.contains(&number))?
             } else {
                 true
             };
             Ok((session, removed))
         });
         match built {
-            Ok((session, true)) => return Ok((session, branch_id, snapshot)),
+            Ok((session, true)) => return Ok((session, branch_id, db_snapshot)),
             Ok((mut session, false)) => {
                 let catalog = session.committed_catalog().map_err(fatal)?;
                 let limit = i32::try_from(engine.options().max_sessions).unwrap_or(i32::MAX);
@@ -638,5 +644,30 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.sqlstate.code(), "42501");
+    }
+
+    #[test]
+    fn login_event_trigger_fires_in_non_postgres_database() {
+        let db = Database::in_memory().expect("in-memory database");
+        let mut admin = connect_session(&db, &BranchRef::name("main"), SessionOptions::default()).expect("admin");
+        admin.simple_query("CREATE DATABASE login_evt_db").expect("create db");
+        drop(admin);
+
+        let opts = SessionOptions { database: "login_evt_db".into(), ..SessionOptions::default() };
+        let mut s = connect_session(&db, &BranchRef::name("main"), opts.clone()).expect("connect login_evt_db");
+        s.simple_query("CREATE TABLE login_log(who text)").expect("create table");
+        s.simple_query(
+            "CREATE FUNCTION on_login_trig_fn() RETURNS event_trigger AS $$ \
+             BEGIN INSERT INTO login_log (who) VALUES (SESSION_USER); END; \
+             $$ LANGUAGE plpgsql",
+        )
+        .expect("create fn");
+        s.simple_query("CREATE EVENT TRIGGER on_login_trig ON login EXECUTE FUNCTION on_login_trig_fn()")
+            .expect("create event trigger");
+        drop(s);
+
+        let mut s2 = connect_session(&db, &BranchRef::name("main"), opts).expect("reconnect login_evt_db");
+        let out = s2.simple_query("SELECT count(*) FROM login_log").expect("count login_log");
+        assert_eq!(format!("{:?}", out[0].result.rows()), "[[Int8(1)]]");
     }
 }
