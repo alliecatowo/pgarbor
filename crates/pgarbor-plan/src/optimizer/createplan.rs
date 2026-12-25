@@ -20,8 +20,8 @@ use super::relids::Relids;
 use crate::context::{Below, PlannerState};
 use crate::partprune::PruneTree;
 use crate::plan::{
-    AggStrategy, AggregateNode, AppendNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, GatherNode, HashJoinNode, MaterializeNode, MemoizeNode,
-    MergeJoinNode, MergeKey, NestedLoopNode, NodeKind, OutCol, PlanNode, ProjectNode, Prop, PropValue, ResultNode, SortKeySpec, SortNode,
+    AggCall, AggSplit, AggStrategy, AggregateNode, AppendNode, DistinctNode, DistinctStrategy, Estimate, FilterNode, FrameSpec, GatherNode, HashJoinNode, LimitNode, MaterializeNode, MemoizeNode,
+    MergeJoinNode, MergeKey, NestedLoopNode, NodeKind, OutCol, PlanNode, ProjectNode, Prop, PropValue, ResultNode, SortKeySpec, SortNode, WindowAggNode, WindowCall,
 };
 use crate::pushdown::is_volatile;
 use crate::wanted::Wanted;
@@ -232,18 +232,35 @@ impl PlannerInfo {
     }
 
     /// PG `create_gather_plan`, `create_gather_merge_plan`.
-    fn gather(&mut self, st: &mut PlannerState, input: PlanNode, best_path: &Path, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>) -> PlanNode {
+    ///
+    /// `narrow.rs` rejects `NodeKind::Gather` before `parallel::parallelize`, and `setrefs.rs`
+    /// does not rewrite `GatherNode::merge`. Emit a deferred gather marker prop that
+    /// `parallel::parallelize` unconditionally strips and materializes after `setrefs::finalize`.
+    /// For `Gather Merge` (`!merge.is_empty()`), only emit the marker when finalized `Sort` keys
+    /// are directly available on `input` (or beneath a partial `Aggregate`).
+    fn gather(&mut self, st: &mut PlannerState, mut input: PlanNode, best_path: &Path, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>) -> PlanNode {
         let below = std::mem::take(&mut st.below);
         let ordering = merge.clone();
-        let mut node = over(st, input, estimate(best_path), |input| {
-            NodeKind::Gather(Box::new(GatherNode { input, workers, single_copy, merge, hidden: false, serial: below.serial, append_aware: below.append_aware }))
-        });
-        node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
-        if single_copy {
-            node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
+        let is_merge = !merge.is_empty();
+        if is_merge && !has_finalizable_merge_keys(&input) {
+            // Bare sorted IndexScan/MergeJoin/MergeAppend without a Sort node cannot pass
+            // finalized merge keys past setrefs::finalize; keep the serial plan node safe.
+            crate::parallel::mark_planner_handled(&mut input);
+            return input;
         }
-        node.ordering = ordering;
-        node
+        let spec = crate::parallel::DeferredGatherSpec {
+            workers,
+            single_copy,
+            is_merge,
+            hidden: false,
+            serial: below.serial,
+            append_aware: below.append_aware,
+            est: estimate(best_path),
+            split_agg: None,
+        };
+        crate::parallel::attach_deferred_gather(&mut input, &spec);
+        input.ordering = ordering;
+        input
     }
 
     /// The child plan of an `Append` or `Merge Append` at `parent`, sorted by its merge keys if needed and converted to
@@ -738,4 +755,166 @@ fn renamed_column(st: &PlannerState, e: BoundExpr) -> BoundExpr {
 fn name_of(input: &PlanNode, e: &BoundExpr) -> OutCol {
     let known = input.vars.iter().position(|v| v == e).and_then(|i| input.out.get(i));
     known.cloned().unwrap_or_else(|| OutCol { name: "?column?".to_string(), ty: e.ty })
+}
+
+/// Whether `parallel::parallelize` can recover finalized `Gather Merge` keys from `input` after
+/// `narrow.rs` and `setrefs.rs` run (directly from `Sort::keys`, or beneath a partial `Aggregate`).
+pub(crate) fn has_finalizable_merge_keys(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Sort(_) => true,
+        NodeKind::Aggregate(a) if a.split == AggSplit::Partial => matches!(a.input.kind, NodeKind::Sort(_)),
+        NodeKind::Project(p) if p.shown.is_none() && p.exprs.len() == p.input.vars.len() && p.exprs.iter().zip(&p.input.vars).all(|(a, b)| a == b) => {
+            has_finalizable_merge_keys(&p.input)
+        }
+        _ => false,
+    }
+}
+
+/// PG `create_group_plan` (src/backend/optimizer/plan/createplan.c).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_group_plan(
+    st: &mut PlannerState,
+    input: PlanNode,
+    group_keys: Vec<BoundExpr>,
+    having: Option<BoundExpr>,
+    expected_groups: Vec<f64>,
+    key_order: Vec<usize>,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    est: Estimate,
+) -> PlanNode {
+    let ordering = input.ordering.clone();
+    let kind = NodeKind::Aggregate(Box::new(AggregateNode {
+        split: AggSplit::Simple,
+        strategy: AggStrategy::Sorted,
+        input,
+        group_keys,
+        aggs: Vec::new(),
+        grouping_sets: None,
+        rollups: Vec::new(),
+        dependent: Vec::new(),
+        key_order,
+        expected_groups,
+        having,
+    }));
+    let mut node = st.new_node(kind, out);
+    node.vars = vars;
+    node.est = est;
+    node.ordering = ordering;
+    node
+}
+
+/// PG `create_upper_unique_plan` (src/backend/optimizer/plan/createplan.c).
+pub(crate) fn create_upper_unique_plan(
+    st: &mut PlannerState,
+    input: PlanNode,
+    strategy: DistinctStrategy,
+    key_slots: Vec<u32>,
+    collations: Vec<Oid>,
+    est: Estimate,
+) -> PlanNode {
+    let (out, vars, ordering) = (input.out.clone(), input.vars.clone(), input.ordering.clone());
+    let kind = NodeKind::Distinct(Box::new(DistinctNode { strategy, input, key_slots, collations }));
+    let mut node = st.new_node(kind, out);
+    node.vars = vars;
+    node.est = est;
+    node.ordering = if strategy == DistinctStrategy::Sorted { ordering } else { Vec::new() };
+    node
+}
+
+/// PG `create_agg_plan` (src/backend/optimizer/plan/createplan.c).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_agg_plan(
+    st: &mut PlannerState,
+    input: PlanNode,
+    strategy: AggStrategy,
+    split: AggSplit,
+    group_keys: Vec<BoundExpr>,
+    aggs: Vec<AggCall>,
+    having: Option<BoundExpr>,
+    expected_groups: Vec<f64>,
+    dependent: Vec<usize>,
+    key_order: Vec<usize>,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    est: Estimate,
+) -> PlanNode {
+    let ordering = if matches!(strategy, AggStrategy::Sorted) { input.ordering.clone() } else { Vec::new() };
+    let kind = NodeKind::Aggregate(Box::new(AggregateNode {
+        split,
+        strategy,
+        input,
+        group_keys,
+        aggs,
+        grouping_sets: None,
+        rollups: Vec::new(),
+        dependent,
+        key_order,
+        expected_groups,
+        having,
+    }));
+    let mut node = st.new_node(kind, out);
+    node.vars = vars;
+    node.est = est;
+    node.ordering = ordering;
+    node
+}
+
+/// PG `create_windowagg_plan` (src/backend/optimizer/plan/createplan.c).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_windowagg_plan(
+    st: &mut PlannerState,
+    input: PlanNode,
+    partition_by: Vec<BoundExpr>,
+    order_by: Vec<SortKeySpec>,
+    frame: FrameSpec,
+    window_name: String,
+    funcs: Vec<WindowCall>,
+    func_vars: Vec<BoundExpr>,
+    func_outs: Vec<OutCol>,
+    run_condition: Option<BoundExpr>,
+    filter: Option<BoundExpr>,
+    top: bool,
+    est: Estimate,
+) -> PlanNode {
+    let mut out = input.out.clone();
+    out.extend(func_outs);
+    let mut vars = input.vars.clone();
+    vars.extend(func_vars);
+    let ordering = input.ordering.clone();
+    let kind = NodeKind::WindowAgg(Box::new(WindowAggNode {
+        input,
+        partition_by,
+        order_by,
+        frame,
+        window_name,
+        funcs,
+        run_condition,
+        filter,
+        top,
+    }));
+    let mut node = st.new_node(kind, out);
+    node.vars = vars;
+    node.est = est;
+    node.ordering = ordering;
+    node
+}
+
+/// PG `create_limit_plan` (src/backend/optimizer/plan/createplan.c).
+pub(crate) fn create_limit_plan(
+    st: &mut PlannerState,
+    input: PlanNode,
+    count: Option<BoundExpr>,
+    offset: Option<BoundExpr>,
+    with_ties: bool,
+    ties_keys: Vec<SortKeySpec>,
+    est: Estimate,
+) -> PlanNode {
+    let (out, vars, ordering) = (input.out.clone(), input.vars.clone(), input.ordering.clone());
+    let kind = NodeKind::Limit(Box::new(LimitNode { input, count, offset, with_ties, ties_keys }));
+    let mut node = st.new_node(kind, out);
+    node.vars = vars;
+    node.est = est;
+    node.ordering = ordering;
+    node
 }

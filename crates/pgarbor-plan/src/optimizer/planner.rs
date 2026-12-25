@@ -1,0 +1,1260 @@
+//! Ported from PostgreSQL 18.7's `src/backend/optimizer/plan/planner.c` under the PostgreSQL
+//! License (`THIRD_PARTY_NOTICES.md`):
+//!
+//! Portions Copyright (c) 1996-2026, PostgreSQL Global Development Group
+//! Portions Copyright (c) 1994, The Regents of the University of California
+//!
+//! Upper pathification: `apply_scanjoin_target_to_paths`, `make_sort_input_target`,
+//! `create_grouping_paths`, `create_partial_grouping_paths`, `create_distinct_paths`,
+//! `create_window_paths`, `create_ordered_paths`, and `create_limit_path`, plus
+//! `standard_planner`'s `parallelModeOK` preconditions.
+use std::rc::Rc;
+
+use pgarbor_common::Result;
+use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::Datum;
+
+use super::costsize::{cost_agg, cost_group, gather_merge_cost, get_parallel_divisor, AggClauseCosts, QualCost};
+use super::pathnodes::{PlannerInfo, RelId};
+use crate::context::PlannerState;
+use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
+use crate::logical::{LogicalAggregate, LogicalDistinct, LogicalLimit, LogicalNode, LogicalPlan, LogicalWindow};
+use crate::parallel::{self, Hazard};
+use crate::paths::{Goal, Path, Rel};
+use crate::plan::{AggStrategy, Estimate, SortKeySpec};
+use crate::relstats::clamp_rows;
+use crate::scan_cost::Cost;
+use crate::wanted::{Equal, RowCount, Share};
+
+/// Scratch flag key ensuring `parallelModeOK` is evaluated once at the statement root.
+const PARALLEL_MODE_CHECKED: &str = "optimizer.parallel_mode_checked";
+
+// ---------------------------------------------------------------------------------------------
+// Parallel-mode preconditions (PG `standard_planner`)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `standard_planner`: decide whether parallel mode is allowed for this statement before
+/// `query_planner` runs, and store it on `st.parallel_mode_ok`.
+///
+/// Mirrors the preconditions in `standard_planner` (`planner.c:393-411`) and
+/// `parallel::parallelize`:
+/// - `max_parallel_workers_per_gather > 0`
+/// - not a scrollable cursor
+/// - not inside a DML statement (`changed_scan` / `dml_rows`)
+/// - no `LockRows` or `BindCtes` (modifying/materialized CTEs) in the logical tree
+/// - no parallel-unsafe (`proparallel = 'u'`) functions anywhere in the logical tree
+pub(crate) fn init_parallel_mode_ok(st: &mut PlannerState, lp: &LogicalPlan) {
+    if st.scratch.contains_key(PARALLEL_MODE_CHECKED) {
+        return;
+    }
+    st.scratch.insert(PARALLEL_MODE_CHECKED, 1);
+    let opts = &st.ctx.options;
+    let ok = opts.parallel.workers_per_gather > 0
+        && !opts.cursor_scroll
+        && st.changed_scan.is_none()
+        && st.dml_rows.is_empty()
+        && st.ctes.is_empty()
+        && !logical_blocks_parallel(st, lp);
+    st.parallel_mode_ok = ok;
+}
+
+/// Check whether `lp` contains `LockRows`, `BindCtes`, or any parallel-unsafe function call
+/// (PG `max_parallel_hazard` != `PROPARALLEL_UNSAFE`).
+fn logical_blocks_parallel(st: &PlannerState, lp: &LogicalPlan) -> bool {
+    let unsafe_expr = |e: &BoundExpr| {
+        let mut found = false;
+        e.walk(&mut |x: &BoundExpr| {
+            found |= parallel::node_hazard(st, x) == Hazard::Unsafe;
+            !found
+        });
+        found
+    };
+    let exprs_unsafe = |exprs: &[BoundExpr]| exprs.iter().any(unsafe_expr);
+    match &lp.node {
+        LogicalNode::LockRows(_) | LogicalNode::BindCtes(_) => true,
+        LogicalNode::Scan(s) => {
+            if exprs_unsafe(&s.quals) {
+                return true;
+            }
+            match &s.source {
+                crate::logical::ScanSource::Subquery(sub) => logical_blocks_parallel(st, sub),
+                crate::logical::ScanSource::Function { funcs, .. } => funcs.iter().any(|f| unsafe_expr(&f.expr)),
+                crate::logical::ScanSource::Values { rows } => rows.iter().any(|r| exprs_unsafe(r)),
+                crate::logical::ScanSource::Sample { sample, .. } => {
+                    unsafe_expr(&sample.percent) || sample.repeatable.as_ref().is_some_and(unsafe_expr)
+                }
+                _ => false,
+            }
+        }
+        LogicalNode::Filter(f) => exprs_unsafe(&f.quals) || logical_blocks_parallel(st, &f.input),
+        LogicalNode::Project(p) => exprs_unsafe(&p.exprs) || logical_blocks_parallel(st, &p.input),
+        LogicalNode::Join(j) => {
+            exprs_unsafe(&j.quals) || logical_blocks_parallel(st, &j.left) || logical_blocks_parallel(st, &j.right)
+        }
+        LogicalNode::Aggregate(a) => {
+            exprs_unsafe(&a.group_exprs)
+                || exprs_unsafe(&a.aggrefs)
+                || exprs_unsafe(&a.having)
+                || a.aggrefs.iter().any(|e| match &e.kind {
+                    ExprKind::Aggref(ag) => parallel::function_hazard(st, ag.agg) == Hazard::Unsafe,
+                    _ => false,
+                })
+                || logical_blocks_parallel(st, &a.input)
+        }
+        LogicalNode::Window(w) => {
+            exprs_unsafe(&w.partition_by)
+                || w.order_by.iter().any(|k| unsafe_expr(&k.expr))
+                || exprs_unsafe(&w.funcs)
+                || exprs_unsafe(&w.run_condition)
+                || logical_blocks_parallel(st, &w.input)
+        }
+        LogicalNode::Sort(s) => s.keys.iter().any(|k| unsafe_expr(&k.expr)) || logical_blocks_parallel(st, &s.input),
+        LogicalNode::Limit(l) => {
+            l.count.as_ref().is_some_and(unsafe_expr)
+                || l.offset.as_ref().is_some_and(unsafe_expr)
+                || logical_blocks_parallel(st, &l.input)
+        }
+        LogicalNode::Distinct(d) => logical_blocks_parallel(st, &d.input),
+        LogicalNode::SetOp(s) => logical_blocks_parallel(st, &s.left) || logical_blocks_parallel(st, &s.right),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Scan/join target projection and gather generation
+// ---------------------------------------------------------------------------------------------
+
+/// PG `apply_scanjoin_target_to_paths` (src/backend/optimizer/plan/planner.c:8055).
+///
+/// Applies the scan/join target to both `rel.pathlist` and `rel.partial_pathlist`, then generates
+/// useful `Gather` / `Gather Merge` paths.
+///
+/// If `scanjoin_target_parallel_safe` is false, `generate_useful_gather_paths` runs *before*
+/// applying the target and `partial_pathlist` is cleared (`consider_parallel = false`).
+/// Otherwise both `pathlist` and `partial_pathlist` are projected first and
+/// `generate_useful_gather_paths` runs afterwards so workers compute the target in parallel.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_scanjoin_target_to_paths(
+    root: &mut PlannerInfo,
+    st: &PlannerState,
+    rel: RelId,
+    scanjoin_target_cost: f64,
+    scanjoin_target_width: f64,
+    scanjoin_target_parallel_safe: bool,
+    tlist_same_exprs: bool,
+) -> Result<()> {
+    pgarbor_common::stack::check()?;
+    let rel_is_partitioned = root.rels[rel].is_partitioned();
+
+    if !scanjoin_target_parallel_safe {
+        // Last opportunity to gather partial paths before the non-parallel-safe target.
+        root.generate_useful_gather_paths(st, rel, false)?;
+        root.rels[rel].partial_pathlist.clear();
+        root.rels[rel].consider_parallel = false;
+    }
+
+    if !tlist_same_exprs {
+        // Project existing non-partial paths.
+        let paths = std::mem::take(&mut root.rels[rel].pathlist);
+        for p in paths {
+            let mut next = (*p).clone();
+            next.cost.total += scanjoin_target_cost * next.rows;
+            next.width = scanjoin_target_width;
+            root.rels[rel].pathlist.push(Rc::new(next));
+        }
+        // Likewise project any partial paths.
+        let partials = std::mem::take(&mut root.rels[rel].partial_pathlist);
+        for p in partials {
+            let mut next = (*p).clone();
+            next.cost.total += scanjoin_target_cost * next.rows;
+            next.width = scanjoin_target_width;
+            root.rels[rel].partial_pathlist.push(Rc::new(next));
+        }
+    }
+
+    if rel_is_partitioned {
+        let children: Vec<RelId> = root.rels[rel].part_rels.iter().copied().flatten().collect();
+        for child_rel in children {
+            if !root.rels[child_rel].is_dummy() {
+                apply_scanjoin_target_to_paths(
+                    root,
+                    st,
+                    child_rel,
+                    scanjoin_target_cost,
+                    scanjoin_target_width,
+                    scanjoin_target_parallel_safe,
+                    tlist_same_exprs,
+                )?;
+            }
+        }
+    }
+
+    if root.rels[rel].consider_parallel && !root.rels[rel].is_other() {
+        root.generate_useful_gather_paths(st, rel, false)?;
+    }
+
+    super::pathnode::set_cheapest(&mut root.rels[rel]);
+    Ok(())
+}
+
+/// Apply `apply_scanjoin_target_to_paths` semantics to an upper [`Rel`] (projecting `paths` and
+/// `partial`, then generating `Gather` / `Gather Merge` paths when parallel-safe).
+pub(crate) fn apply_target_to_rel(
+    st: &PlannerState,
+    rel: &mut Rel,
+    target_parallel_safe: bool,
+    project_path: impl Fn(&Path) -> Path,
+) -> Result<()> {
+    if !target_parallel_safe {
+        generate_gather_paths_for_rel(st, rel, false);
+        rel.partial.clear();
+        rel.consider_parallel = false;
+    }
+    let paths = std::mem::take(&mut rel.paths);
+    for p in paths {
+        rel.add(project_path(&p));
+    }
+    let partial = std::mem::take(&mut rel.partial);
+    for p in partial {
+        rel.add_partial(project_path(&p));
+    }
+    if rel.consider_parallel && !rel.partial.is_empty() {
+        generate_gather_paths_for_rel(st, rel, false);
+    }
+    Ok(())
+}
+
+/// Build `Gather` (and `Gather Merge` when ordered and backed by a `Sort`) paths on an upper
+/// [`Rel`] from its `partial` paths (PG `generate_gather_paths`).
+pub(crate) fn generate_gather_paths_for_rel(st: &PlannerState, rel: &mut Rel, override_rows: bool) {
+    let p = &st.ctx.options.parallel;
+    if p.workers_per_gather == 0 || rel.partial.is_empty() {
+        return;
+    }
+    let cheapest_partial = rel.partial[0].clone();
+    let rows = if override_rows {
+        clamp_rows(cheapest_partial.rows * get_parallel_divisor(st, cheapest_partial.workers))
+    } else {
+        rel.paths.first().map_or_else(
+            || clamp_rows(cheapest_partial.rows * get_parallel_divisor(st, cheapest_partial.workers)),
+            |best| best.rows,
+        )
+    };
+    rel.add(make_gather_path(st, &cheapest_partial, rows, false));
+}
+
+/// Construct an unordered `Gather` [`Path`] using a deferred gather marker so `narrow.rs` and
+/// `setrefs.rs` see a plain `PlanNode` and `parallel::parallelize` materializes the `Gather`.
+fn make_gather_path(st: &PlannerState, subpath: &Rc<Path>, rows: f64, single_copy: bool) -> Path {
+    let p = &st.ctx.options.parallel;
+    let workers = subpath.workers.max(1);
+    let startup = subpath.cost.startup + p.setup_cost;
+    let total = startup + (subpath.cost.total - subpath.cost.startup) + p.tuple_cost * rows;
+    let cost = Cost { startup, total };
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: subpath.width as u32 };
+    let below = Rc::clone(subpath);
+    let order = if single_copy { subpath.order.clone() } else { Vec::new() };
+    let path = Path::new(st, cost, rows, subpath.width, move |st| {
+        let mut child = below.build(st)?;
+        let below_info = std::mem::take(&mut st.below);
+        let spec = parallel::DeferredGatherSpec {
+            workers,
+            single_copy,
+            is_merge: false,
+            hidden: false,
+            serial: below_info.serial,
+            append_aware: below_info.append_aware,
+            est,
+            split_agg: None,
+        };
+        parallel::attach_deferred_gather(&mut child, &spec);
+        Ok(child)
+    });
+    Path { disabled: subpath.disabled, order, safe: false, workers: 0, ..path }
+}
+
+/// Construct a `Gather Merge` [`Path`] over a `Sort`-backed partial [`Path`] using a deferred
+/// gather marker so `setrefs::finalize` rewrites `Sort.keys` first.
+fn make_gather_merge_path(
+    st: &PlannerState,
+    subpath: &Rc<Path>,
+    rows: f64,
+    order: Vec<SortKeySpec>,
+    has_sort_node: bool,
+) -> Option<Path> {
+    if !has_sort_node {
+        return None;
+    }
+    let workers = subpath.workers;
+    if workers == 0 {
+        return None;
+    }
+    let (disabled, cost) = gather_merge_cost(st, workers, rows, subpath.disabled, subpath.cost);
+    let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: subpath.width as u32 };
+    let below = Rc::clone(subpath);
+    let path = Path::new(st, cost, rows, subpath.width, move |st| {
+        let mut child = below.build(st)?;
+        let below_info = std::mem::take(&mut st.below);
+        let spec = parallel::DeferredGatherSpec {
+            workers,
+            single_copy: false,
+            is_merge: true,
+            hidden: false,
+            serial: below_info.serial,
+            append_aware: below_info.append_aware,
+            est,
+            split_agg: None,
+        };
+        parallel::attach_deferred_gather(&mut child, &spec);
+        Ok(child)
+    });
+    Some(Path { disabled, order, safe: false, workers: 0, ..path })
+}
+
+// ---------------------------------------------------------------------------------------------
+// make_sort_input_target (PG planner.c:6667)
+// ---------------------------------------------------------------------------------------------
+
+/// Result of [`make_sort_input_target`].
+#[derive(Clone, Debug)]
+pub(crate) struct SortInputTarget {
+    /// Expressions evaluated before sorting (non-postponable cols + Vars/Aggrefs/WindowFuncs
+    /// pulled from postponable columns).
+    pub exprs: Vec<BoundExpr>,
+    /// True when any set-returning function was postponed to above the Sort.
+    pub have_postponed_srfs: bool,
+    /// True when a post-sort projection is required (exprs differs from final target).
+    pub needs_post_sort_projection: bool,
+}
+
+/// PG `pull_var_clause` with `PVC_INCLUDE_AGGREGATES | PVC_INCLUDE_WINDOWFUNCS | PVC_INCLUDE_PLACEHOLDERS`.
+fn pull_sort_input_vars(expr: &BoundExpr, out: &mut Vec<BoundExpr>) {
+    let mut push_unique = |e: &BoundExpr| {
+        if !out.contains(e) {
+            out.push(e.clone());
+        }
+    };
+    expr.walk(&mut |node: &BoundExpr| match &node.kind {
+        ExprKind::Column(_) | ExprKind::Aggref(_) | ExprKind::WindowFunc(_) => {
+            push_unique(node);
+            false
+        }
+        ExprKind::SubLink(_) | ExprKind::SubPlan(_) => false,
+        _ => true,
+    });
+}
+
+/// PG `make_sort_input_target` (src/backend/optimizer/plan/planner.c:6667).
+///
+/// Compute the target list to be computed *below* the Sort (and Distinct, if any) step when
+/// ORDER BY is present. Postpones target columns without a `sortgroupref` when they are SRFs
+/// (and no sortgroupref column is an SRF), volatile, or expensive (`> 10 * cpu_operator_cost`)
+/// and only a subset of rows is needed (`has_limit || tuple_fraction > 0.0`).
+///
+/// Expressions pulled from postponed columns keep `Column`, `Aggref`, and `WindowFunc` nodes
+/// intact (`PVC_INCLUDE_AGGREGATES | PVC_INCLUDE_WINDOWFUNCS | PVC_INCLUDE_PLACEHOLDERS`) so
+/// a post-sort `Result` computes the volatile/expensive wrapper without recomputing aggregates
+/// or window functions (e.g. `sqljson`: `JSON_ARRAYAGG(i RETURNING text) || random()::text`).
+pub(crate) fn make_sort_input_target(
+    st: &PlannerState,
+    final_target: &[BoundExpr],
+    sortgrouprefs: &[bool],
+    has_target_srfs: bool,
+    has_limit: bool,
+    tuple_fraction: f64,
+) -> SortInputTarget {
+    let ncols = final_target.len();
+    let mut col_is_srf = vec![false; ncols];
+    let mut postpone_col = vec![false; ncols];
+    let (mut have_srf, mut have_volatile, mut have_expensive, mut have_srf_sortcols) = (false, false, false, false);
+
+    for (i, expr) in final_target.iter().enumerate() {
+        let is_sortgroup = sortgrouprefs.get(i).copied().unwrap_or(false);
+        if !is_sortgroup {
+            if has_target_srfs && expr.contains_srf() {
+                col_is_srf[i] = true;
+                have_srf = true;
+            } else if crate::cte::calls_volatile(expr) {
+                postpone_col[i] = true;
+                have_volatile = true;
+            } else {
+                let per_tuple = crate::qual_order::per_row(st.ctx.env, &st.subplans, expr) * CPU_OPERATOR_COST;
+                if per_tuple > 10.0 * CPU_OPERATOR_COST {
+                    postpone_col[i] = true;
+                    have_expensive = true;
+                }
+            }
+        } else if !have_srf_sortcols && has_target_srfs && expr.contains_srf() {
+            have_srf_sortcols = true;
+        }
+    }
+
+    let postpone_srfs = have_srf && !have_srf_sortcols;
+    if !(postpone_srfs || have_volatile || (have_expensive && (has_limit || tuple_fraction > 0.0))) {
+        return SortInputTarget {
+            exprs: final_target.to_vec(),
+            have_postponed_srfs: false,
+            needs_post_sort_projection: false,
+        };
+    }
+
+    let mut input_exprs = Vec::with_capacity(ncols);
+    let mut postponable_cols = Vec::new();
+    for (i, expr) in final_target.iter().enumerate() {
+        if postpone_col[i] || (postpone_srfs && col_is_srf[i]) {
+            postponable_cols.push(expr);
+        } else {
+            input_exprs.push(expr.clone());
+        }
+    }
+    let mut postponable_vars = Vec::new();
+    for expr in postponable_cols {
+        pull_sort_input_vars(expr, &mut postponable_vars);
+    }
+    for var in postponable_vars {
+        if !input_exprs.contains(&var) {
+            input_exprs.push(var);
+        }
+    }
+
+    SortInputTarget {
+        exprs: input_exprs,
+        have_postponed_srfs: postpone_srfs,
+        needs_post_sort_projection: true,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// make_ordered_path (PG planner.c:7862)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `make_ordered_path` (src/backend/optimizer/plan/planner.c:7862).
+///
+/// Return a path ordered by `keys` derived from `path`. Returns `None` if `path` is not already
+/// sorted and is neither `cheapest_path` nor partially presorted with `enable_incremental_sort`.
+pub(crate) fn make_ordered_path(
+    st: &PlannerState,
+    lp: &LogicalPlan,
+    input: &Rel,
+    path: &Rc<Path>,
+    cheapest_path: &Rc<Path>,
+    keys: &[SortKeySpec],
+    kept: Option<f64>,
+) -> Result<Option<Path>> {
+    let given = input.equal.presorted(&path.order, keys);
+    if given == keys.len() {
+        return Ok(Some(Path::clone(path)));
+    }
+    let given = if st.ctx.options.enable_incremental_sort { given } else { 0 };
+    if given == 0 && !Rc::ptr_eq(path, cheapest_path) {
+        return Ok(None);
+    }
+    crate::upper::sort_path(st, lp, path, keys, given, kept).map(Some)
+}
+
+// ---------------------------------------------------------------------------------------------
+// create_ordered_paths (PG planner.c:5534)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `create_ordered_paths` (src/backend/optimizer/plan/planner.c:5534).
+///
+/// Build paths emitting rows in `keys` order from both `input.paths` and `input.partial`
+/// (adding `Gather Merge` over sorted partial paths when parallel execution is allowed).
+pub(crate) fn create_ordered_paths(
+    st: &PlannerState,
+    lp: &LogicalPlan,
+    input: &Rel,
+    keys: &[SortKeySpec],
+    kept: Option<f64>,
+) -> Result<Rel> {
+    let keys = input.equal.needed(keys);
+    let mut out = input.next();
+    let cheapest = input.cheapest()?;
+    for path in &input.paths {
+        if let Some(sorted) = make_ordered_path(st, lp, input, path, cheapest, &keys, kept)? {
+            out.add(sorted);
+        }
+    }
+
+    // PG planner.c:5627: try sorting the cheapest partial path or incrementally sorting any
+    // partially presorted partial path, then wrapping in Gather Merge.
+    if input.consider_parallel && !keys.is_empty() && !input.partial.is_empty() && st.ctx.options.parallel.workers_per_gather > 0 {
+        let cheapest_partial = &input.partial[0];
+        let enable_inc = st.ctx.options.enable_incremental_sort;
+        for path in &input.partial {
+            let given = input.equal.presorted(&path.order, &keys);
+            if given == keys.len() {
+                // Already sorted partial path without a Sort node: skip bare Gather Merge because
+                // setrefs.rs does not rewrite GatherNode::merge.
+                continue;
+            }
+            let presorted = if enable_inc { given } else { 0 };
+            if !Rc::ptr_eq(path, cheapest_partial) && presorted == 0 {
+                continue;
+            }
+            let sorted = Rc::new(crate::upper::sort_path(st, lp, path, &keys, presorted, kept)?);
+            let total_rows = clamp_rows(sorted.rows * get_parallel_divisor(st, sorted.workers));
+            if let Some(gm) = make_gather_merge_path(st, &sorted, total_rows, keys.clone(), true) {
+                out.add(gm);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Grouping / aggregation (PG planner.c:4006, 7340, 7577, 7930, 8012)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `can_partial_agg` (src/backend/optimizer/plan/planner.c:8012).
+///
+/// Determines whether partial grouping and/or aggregation is possible and executor-safe.
+pub(crate) fn can_partial_agg(st: &PlannerState, a: &LogicalAggregate) -> bool {
+    if a.aggrefs.is_empty() && a.group_exprs.is_empty() {
+        return false;
+    }
+    if a.grouping_sets.is_some() {
+        return false;
+    }
+    let has_correlated = |e: &BoundExpr| {
+        let mut found = false;
+        e.walk(&mut |x: &BoundExpr| {
+            found |= matches!(&x.kind, ExprKind::SubPlan(call) if !call.args.is_empty())
+                || matches!(&x.kind, ExprKind::SubLink(_));
+            !found
+        });
+        found
+    };
+    if a.group_exprs.iter().chain(&a.aggrefs).chain(&a.having).any(has_correlated) {
+        return false;
+    }
+    if a.group_exprs.iter().any(|e| !parallel::is_parallel_safe(st, e)) {
+        return false;
+    }
+    if a.having.iter().any(|e| !parallel::is_parallel_safe(st, e)) {
+        return false;
+    }
+    for call in &a.aggrefs {
+        let ExprKind::Aggref(ag) = &call.kind else { return false };
+        if ag.agg >= 16384
+            || ag.distinct
+            || !ag.order_by.is_empty()
+            || !ag.direct_args.is_empty()
+            || !pgarbor_types::agg::combinable(&ag.name)
+            || parallel::parallel_class(st, ag.agg) != b's'
+        {
+            return false;
+        }
+        if ag.args.iter().chain(ag.filter.iter().map(|f| f.as_ref())).any(|e| !parallel::is_parallel_safe(st, e)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// PG `is_degenerate_grouping` (src/backend/optimizer/plan/planner.c:4168).
+pub(crate) fn is_degenerate_grouping(a: &LogicalAggregate) -> bool {
+    (!a.having.is_empty() || a.grouping_sets.is_some()) && a.aggrefs.is_empty() && a.group_exprs.is_empty()
+}
+
+/// PG `create_degenerate_grouping_paths` (src/backend/optimizer/plan/planner.c:4190).
+#[allow(dead_code)]
+pub(crate) fn create_degenerate_grouping_paths(
+    st: &PlannerState,
+    width: f64,
+    a: &LogicalAggregate,
+    make: impl Fn(&mut PlannerState) -> Result<crate::plan::PlanNode> + 'static,
+) -> Path {
+    let nrows = a.grouping_sets.as_ref().map_or(1, Vec::len).max(1) as f64;
+    let cost = Cost { startup: 0.0, total: CPU_TUPLE_COST * nrows };
+    Path::new(st, cost, nrows, width, make)
+}
+
+/// Metadata for a planner-chosen partial aggregation candidate (before `Finalize` and `Gather`).
+#[derive(Clone)]
+pub(crate) struct PartialAggChoice {
+    pub input: Path,
+    pub partial_strategy: AggStrategy,
+    pub partial_est: Estimate,
+    pub gather_est: Estimate,
+    pub workers: u32,
+    pub is_merge: bool,
+    pub merge_order: Vec<SortKeySpec>,
+    pub disabled: u32,
+}
+
+/// PG `gather_grouping_paths` (src/backend/optimizer/plan/planner.c:7930).
+///
+/// Chooses `Gather` (and `Gather Merge` when `Sort` sits *below* `Partial GroupAggregate`, never
+/// between `Partial` and `Gather Merge`, because `Sort` does not implement `take_partial`).
+pub(crate) fn gather_grouping_paths(
+    st: &PlannerState,
+    partials: Vec<(Path, AggStrategy, bool)>,
+) -> Vec<PartialAggChoice> {
+    let p = &st.ctx.options.parallel;
+    if partials.is_empty() || p.workers_per_gather == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(partials.len() * 2);
+    for (partial_path, partial_strategy, has_sort_below) in partials {
+        let workers = partial_path.workers;
+        if workers == 0 {
+            continue;
+        }
+        let total_groups = clamp_rows(partial_path.rows * get_parallel_divisor(st, workers));
+        let partial_est = Estimate {
+            startup_cost: partial_path.cost.startup,
+            total_cost: partial_path.cost.total,
+            rows: partial_path.rows,
+            width: partial_path.width as u32,
+        };
+        // Unordered Gather over partial aggregate.
+        let g_startup = partial_path.cost.startup + p.setup_cost;
+        let g_total = g_startup + (partial_path.cost.total - partial_path.cost.startup) + p.tuple_cost * total_groups;
+        let gather_est = Estimate {
+            startup_cost: g_startup,
+            total_cost: g_total,
+            rows: total_groups,
+            width: partial_path.width as u32,
+        };
+        out.push(PartialAggChoice {
+            input: partial_path.clone(),
+            partial_strategy,
+            partial_est,
+            gather_est,
+            workers,
+            is_merge: false,
+            merge_order: Vec::new(),
+            disabled: partial_path.disabled,
+        });
+        // Gather Merge when Sort sits below Partial GroupAggregate.
+        if has_sort_below && !partial_path.order.is_empty() {
+            let (disabled, gm_cost) = gather_merge_cost(st, workers, total_groups, partial_path.disabled, partial_path.cost);
+            let gm_est = Estimate {
+                startup_cost: gm_cost.startup,
+                total_cost: gm_cost.total,
+                rows: total_groups,
+                width: partial_path.width as u32,
+            };
+            out.push(PartialAggChoice {
+                input: partial_path.clone(),
+                partial_strategy,
+                partial_est,
+                gather_est: gm_est,
+                workers,
+                is_merge: true,
+                merge_order: partial_path.order.clone(),
+                disabled,
+            });
+        }
+    }
+    out
+}
+
+/// Build an [`AggClauseCosts`] summary from per-row aggregate transition work.
+pub(crate) fn agg_clause_costs(work: f64) -> AggClauseCosts {
+    AggClauseCosts {
+        trans_cost: QualCost { startup: 0.0, per_tuple: work * CPU_OPERATOR_COST },
+        final_cost: QualCost::default(),
+        transition_space: 0.0,
+    }
+}
+
+/// PG `create_partial_grouping_paths` (src/backend/optimizer/plan/planner.c:7577).
+///
+/// Builds partial aggregate candidates over `input.partial` (hashed, sorted, or plain) and
+/// applies [`gather_grouping_paths`] to produce gathered partial-state candidates ready for
+/// `AggSplit::Final`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn create_partial_grouping_paths(
+    st: &PlannerState,
+    a: &LogicalAggregate,
+    input: &Rel,
+    keys: &[SortKeySpec],
+    groups: f64,
+    width: f64,
+    agg_partial_costs: &AggClauseCosts,
+    can_sort: bool,
+    can_hash: bool,
+) -> Result<Vec<PartialAggChoice>> {
+    if !input.consider_parallel || input.partial.is_empty() || !can_partial_agg(st, a) {
+        return Ok(Vec::new());
+    }
+    let cheapest_partial = &input.partial[0];
+    let worker_input_rows = cheapest_partial.rows.max(1.0);
+    let divisor = get_parallel_divisor(st, cheapest_partial.workers);
+    let partial_groups = if a.group_exprs.is_empty() {
+        1.0
+    } else {
+        (groups / divisor).max(1.0).min(worker_input_rows)
+    };
+    let num_group_cols = keys.len();
+    let num_trans = a.aggrefs.len();
+    let mut partials: Vec<(Path, AggStrategy, bool)> = Vec::new();
+
+    if can_sort {
+        for path in &input.partial {
+            let given = input.equal.presorted(&path.order, keys);
+            if keys.is_empty() {
+                let est = cost_agg(
+                    st,
+                    AggStrategy::Plain,
+                    false,
+                    Some(agg_partial_costs),
+                    0,
+                    1.0,
+                    num_trans,
+                    &[],
+                    path.disabled,
+                    path.cost,
+                    path.rows.max(1.0),
+                    path.width,
+                )?;
+                let partial_path = Path {
+                    disabled: est.disabled_nodes,
+                    cost: est.cost,
+                    rows: 1.0,
+                    width,
+                    order: Vec::new(),
+                    safe: true,
+                    workers: path.workers,
+                    ..(**path).clone()
+                };
+                partials.push((partial_path, AggStrategy::Plain, false));
+            } else if given == keys.len() || Rc::ptr_eq(path, cheapest_partial) {
+                let sorted = if given == keys.len() {
+                    Path::clone(path)
+                } else {
+                    crate::upper::sort_path(
+                        st,
+                        &a.input,
+                        path,
+                        keys,
+                        if st.ctx.options.enable_incremental_sort { given } else { 0 },
+                        None,
+                    )?
+                };
+                let est = cost_agg(
+                    st,
+                    AggStrategy::Sorted,
+                    false,
+                    Some(agg_partial_costs),
+                    num_group_cols,
+                    partial_groups,
+                    num_trans,
+                    &[],
+                    sorted.disabled,
+                    sorted.cost,
+                    sorted.rows.max(1.0),
+                    sorted.width,
+                )?;
+                let has_sort = given != keys.len();
+                let partial_path = Path {
+                    disabled: est.disabled_nodes,
+                    cost: est.cost,
+                    rows: partial_groups,
+                    width,
+                    order: keys.to_vec(),
+                    safe: true,
+                    workers: path.workers,
+                    ..sorted
+                };
+                partials.push((partial_path, AggStrategy::Sorted, has_sort));
+            }
+        }
+    }
+
+    if can_hash && !keys.is_empty() {
+        let est = cost_agg(
+            st,
+            AggStrategy::Hashed,
+            false,
+            Some(agg_partial_costs),
+            num_group_cols,
+            partial_groups,
+            num_trans,
+            &[],
+            cheapest_partial.disabled,
+            cheapest_partial.cost,
+            worker_input_rows,
+            cheapest_partial.width,
+        )?;
+        let partial_path = Path {
+            disabled: est.disabled_nodes,
+            cost: est.cost,
+            rows: partial_groups,
+            width,
+            order: Vec::new(),
+            safe: true,
+            workers: cheapest_partial.workers,
+            ..(**cheapest_partial).clone()
+        };
+        partials.push((partial_path, AggStrategy::Hashed, false));
+    }
+
+    Ok(gather_grouping_paths(st, partials))
+}
+
+/// PG `create_grouping_paths` / `add_paths_to_grouping_rel` (src/backend/optimizer/plan/planner.c:4006, 7340).
+///
+/// Adds finalized parallel two-phase grouping paths (`Partial -> Gather [Merge] -> Final`)
+/// represented via a deferred split marker on `Aggregate(Simple)` so `narrow.rs` and `setrefs.rs`
+/// process a normal `AggSplit::Simple` node before `parallel::parallelize` splits it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_partial_grouping_paths(
+    st: &PlannerState,
+    a: &LogicalAggregate,
+    input: &Rel,
+    out: &mut Rel,
+    keys: &[SortKeySpec],
+    groups: f64,
+    width: f64,
+    work: f64,
+    make_deferred: impl Fn(&Path, Cost, f64, u32, Vec<SortKeySpec>, parallel::DeferredGatherSpec) -> Path,
+) -> Result<()> {
+    let can_sort = !a.group_exprs.is_empty() || keys.is_empty();
+    let can_hash = !keys.is_empty() && st.ctx.options.enable_hashagg;
+    let partial_costs = agg_clause_costs(work);
+    let final_costs = agg_clause_costs(a.aggrefs.len() as f64);
+    let choices = create_partial_grouping_paths(st, a, input, keys, groups, width, &partial_costs, can_sort, can_hash)?;
+    for choice in choices {
+        let gather_cost = Cost {
+            startup: choice.gather_est.startup_cost,
+            total: choice.gather_est.total_cost,
+        };
+        let final_strategy = if keys.is_empty() { AggStrategy::Plain } else { AggStrategy::Hashed };
+        let final_est = cost_agg(
+            st,
+            final_strategy,
+            false,
+            Some(&final_costs),
+            keys.len(),
+            groups,
+            a.aggrefs.len(),
+            &a.having,
+            choice.disabled,
+            gather_cost,
+            choice.gather_est.rows.max(1.0),
+            width,
+        )?;
+        let est = Estimate {
+            startup_cost: final_est.cost.startup,
+            total_cost: final_est.cost.total,
+            rows: final_est.rows,
+            width: width as u32,
+        };
+        let spec = parallel::DeferredGatherSpec {
+            workers: choice.workers,
+            single_copy: false,
+            is_merge: choice.is_merge,
+            hidden: false,
+            serial: Vec::new(),
+            append_aware: st.ctx.options.parallel.append,
+            est,
+            split_agg: Some(parallel::DeferredAggSplit {
+                partial_strategy: choice.partial_strategy,
+                partial_est: choice.partial_est,
+                gather_est: choice.gather_est,
+            }),
+        };
+        let order = if choice.is_merge { choice.merge_order.clone() } else { Vec::new() };
+        out.add(make_deferred(&choice.input, final_est.cost, final_est.rows, final_est.disabled_nodes, order, spec));
+    }
+    Ok(())
+}
+
+/// Helper used by `create_grouping_paths` to price serial sorted/hashed grouping paths via PG 18.7
+/// `cost_agg` / `cost_group`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cost_serial_grouping(
+    st: &PlannerState,
+    a: &LogicalAggregate,
+    strategy: AggStrategy,
+    num_group_cols: usize,
+    groups: f64,
+    work: f64,
+    having: &[BoundExpr],
+    input_disabled: u32,
+    input_cost: Cost,
+    input_rows: f64,
+    input_width: f64,
+) -> Result<super::costsize::UpperCost> {
+    if a.aggrefs.is_empty() && strategy == AggStrategy::Sorted {
+        cost_group(st, num_group_cols, groups, having, input_disabled, input_cost, input_rows)
+    } else {
+        let costs = agg_clause_costs(work);
+        cost_agg(
+            st,
+            strategy,
+            false,
+            Some(&costs),
+            num_group_cols,
+            groups,
+            a.aggrefs.len(),
+            having,
+            input_disabled,
+            input_cost,
+            input_rows,
+            input_width,
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Distinct (PG planner.c:5016, 5086, 5269)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `create_partial_distinct_paths` (src/backend/optimizer/plan/planner.c:5086).
+///
+/// Executor safety gate: `PlanNode::driving_scans` in `plan.rs` and `parallel_hash_joins` in
+/// `node_gather.rs` do not descend into `NodeKind::Distinct` or `NodeKind::Limit`, so emitting
+/// partial `Distinct` paths here would cause every worker to scan the entire input. Keep this
+/// gated off until `driving_scans` traverses `Distinct`; `parallel::distinct::split_distinct`
+/// remains active as the fallback.
+pub(crate) fn create_partial_distinct_paths(
+    _st: &PlannerState,
+    _input: &Rel,
+    _on: bool,
+) -> Option<Rel> {
+    None
+}
+
+/// PG `create_distinct_paths` (src/backend/optimizer/plan/planner.c:5016).
+pub(crate) fn create_distinct_paths(
+    st: &mut PlannerState,
+    d: &LogicalDistinct,
+    goal: Goal,
+) -> Result<Rel> {
+    // Delegate final distinct path generation to `sort_limit::distinct_paths`, keeping
+    // `create_partial_distinct_paths` gated off until `driving_scans` descends into `Distinct`.
+    let input_check = create_partial_distinct_paths(st, &Rel::new(goal.first_rows(), Rc::default()), d.on);
+    debug_assert!(input_check.is_none());
+    crate::sort_limit::distinct_paths(st, d, goal)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Window (PG planner.c:4759, 4846)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `create_window_paths` / `create_one_window_path` (src/backend/optimizer/plan/planner.c:4759).
+///
+/// Delegates to `window::window_paths` for exact WindowAggNode build closures and run conditions;
+/// `costsize::cost_windowagg` and `costsize::get_windowclause_startup_tuples` mirror PG 18.7's
+/// window cost formula.
+pub(crate) fn create_window_paths(
+    st: &mut PlannerState,
+    lp: &LogicalPlan,
+    w: &LogicalWindow,
+    goal: Goal,
+) -> Result<Rel> {
+    crate::window::window_paths(st, lp, w, goal)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Limit (PG planner.c / pathnode.c create_limit_path)
+// ---------------------------------------------------------------------------------------------
+
+/// PG `create_limit_path` (src/backend/optimizer/util/pathnode.c:4121).
+///
+/// Applies LIMIT/OFFSET costing over `input.paths` (preserving ordering, disabling parallel
+/// safety because `driving_scans` does not descend into `NodeKind::Limit`).
+pub(crate) fn create_limit_path(
+    st: &mut PlannerState,
+    l: &LogicalLimit,
+    goal: Goal,
+) -> Result<Rel> {
+    let every = |e: Option<&BoundExpr>, zero: bool| {
+        e.is_none_or(|e| e.is_null_const() || (zero && matches!(e.as_const(), Some(Datum::Int8(0) | Datum::Int4(0)))))
+    };
+    let count = l.count.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    let offset = l.offset.clone().map(|e| crate::simplify::simplify_expr(st, e)).transpose()?;
+    if every(count.as_ref(), false) && every(offset.as_ref(), true) {
+        return crate::upper::paths(st, &l.input, goal);
+    }
+    let share = Share::of_limit(count.as_ref(), offset.as_ref(), st.ctx.param_values.as_deref());
+    let below = Goal {
+        fraction: limit_part_below(&share, goal.fraction),
+        kept: share.kept().filter(|_| !l.with_ties),
+        ..Goal::default()
+    };
+    let input = crate::upper::paths(st, &l.input, below)?;
+    let shown = Rc::new((l.count.clone(), l.offset.clone(), l.with_ties, l.ties_keys.clone()));
+    input.map(|path| {
+        let (cost, rows) = share.limited(path.cost, path.rows);
+        let shown = Rc::clone(&shown);
+        let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: path.width as u32 };
+        let made = path.above(st, cost, move |st, child| {
+            let (count, offset, with_ties, ties_keys) = shown.as_ref();
+            let count = count.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?;
+            let offset = offset.clone().map(|e| crate::subplan::process_sublinks(st, e)).transpose()?;
+            Ok(super::createplan::create_limit_plan(st, child, count, offset, *with_ties, ties_keys.clone(), est))
+        });
+        Ok(Path { rows, safe: false, workers: 0, ..made })
+    })
+}
+
+/// PG `preprocess_limit`: tuple fraction requested of the child below a `LIMIT`/`OFFSET`.
+fn limit_part_below(share: &Share, fraction: f64) -> f64 {
+    const GUESS: f64 = 0.1;
+    let number = |n: Option<RowCount>| match n {
+        None => Some(0.0),
+        Some(RowCount::Known(n)) => Some(n),
+        Some(RowCount::Unknown) => None,
+    };
+    let offset = number(share.offset);
+    if share.limit.is_some() {
+        let limit = number(share.limit).zip(offset).map_or(GUESS, |(count, offset)| count + offset);
+        return match (fraction >= 1.0, limit >= 1.0) {
+            _ if fraction <= 0.0 => limit,
+            (true, true) | (false, false) => fraction.min(limit),
+            (true, false) => fraction,
+            (false, true) => limit,
+        };
+    }
+    if fraction <= 0.0 || offset == Some(0.0) {
+        return fraction;
+    }
+    let skipped = offset.unwrap_or(GUESS);
+    match (fraction >= 1.0, skipped >= 1.0) {
+        (true, true) => fraction + skipped,
+        (true, false) => skipped,
+        (false, true) => fraction,
+        (false, false) => if fraction + skipped >= 1.0 { 0.0 } else { fraction + skipped },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::logical::{LogicalLockRows, LogicalScan, ScanSource};
+    use crate::plan::OutCol;
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::{Aggref, FuncCallExpr, OpExpr, OpRef};
+    use pgarbor_types::catalog_data::{AggKind, Volatility};
+    use pgarbor_types::TypeId;
+
+    fn ctx<'a>(env: &'a pgarbor_catalog::CatalogEnv, options: PlanOptions) -> PlanContext<'a> {
+        PlanContext {
+            env,
+            param_types: Vec::new(),
+            param_values: None,
+            options,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        }
+    }
+
+    fn col(attnum: i16) -> BoundExpr {
+        BoundExpr::column(0, 1, attnum, TypeId::INT4)
+    }
+
+    fn agg_expr(agg: u32, name: &str, args: Vec<BoundExpr>, distinct: bool, star: bool) -> BoundExpr {
+        BoundExpr::new(
+            ExprKind::Aggref(Box::new(Aggref {
+                agg,
+                name: name.to_string(),
+                args,
+                direct_args: Vec::new(),
+                kind: AggKind::Normal,
+                distinct,
+                filter: None,
+                order_by: Vec::new(),
+                star,
+                variadic: false,
+                levels_up: 0,
+            })),
+            TypeId::INT8,
+        )
+    }
+
+    fn dummy_scan() -> LogicalPlan {
+        LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Values { rows: Vec::new() },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![col(1)],
+            out: vec![OutCol { name: "a".to_string(), ty: TypeId::INT4 }],
+            rels: vec![1],
+            level: 0,
+        }
+    }
+
+    #[test]
+    fn make_sort_input_target_postpones_volatile_agg_wrapper() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let c = ctx(&env, PlanOptions::default());
+        let st = PlannerState::new(&c);
+
+        // Mirrors sqljson tail: SELECT i % 2, JSON_ARRAYAGG(i) || random()::text ORDER BY count(*).
+        let group_col = col(1);
+        let json_agg = agg_expr(2803, "json_agg_strict", vec![col(1)], false, false);
+        let random_call = BoundExpr::new(
+            ExprKind::FuncCall(Box::new(FuncCallExpr {
+                func: 1598,
+                name: "random".to_string(),
+                args: Vec::new(),
+                variadic: false,
+                retset: false,
+                volatility: Volatility::Volatile,
+                strict: false,
+                is_cast_call: false,
+                sql_extract: false,
+                sql_normalize: false,
+                sql_at_time_zone: false,
+                sql_at_local: false,
+                input_collation: 0,
+                packed_arg: false,
+                identity_next: false,
+                written_args: None,
+            })),
+            TypeId::FLOAT8,
+        );
+        let wrapped = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: OpRef {
+                    op: 654,
+                    proc: 1258,
+                    name: "||".to_string(),
+                    volatility: Volatility::Immutable,
+                    strict: false,
+                    collation: 0,
+                },
+                args: vec![json_agg.clone(), random_call],
+            })),
+            TypeId::TEXT,
+        );
+        let count_star = agg_expr(2803, "count", Vec::new(), false, true);
+
+        let target = [group_col.clone(), wrapped, count_star.clone()];
+        let sortgrouprefs = [true, false, true];
+        let res = make_sort_input_target(&st, &target, &sortgrouprefs, false, false, 0.0);
+        assert!(res.needs_post_sort_projection);
+        assert!(!res.have_postponed_srfs);
+        assert_eq!(res.exprs, vec![group_col, count_star, json_agg]);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_mode_ok_respects_workers_and_hazards() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 0;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        init_parallel_mode_ok(&mut st, &dummy_scan());
+        assert!(!st.parallel_mode_ok);
+
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        init_parallel_mode_ok(&mut st, &dummy_scan());
+        assert!(st.parallel_mode_ok);
+
+        let mut st = PlannerState::new(&c);
+        let locked = LogicalPlan {
+            node: LogicalNode::LockRows(Box::new(LogicalLockRows {
+                input: dummy_scan(),
+                tables: Vec::new(),
+                barrier: false,
+            })),
+            ..dummy_scan()
+        };
+        init_parallel_mode_ok(&mut st, &locked);
+        assert!(!st.parallel_mode_ok);
+        Ok(())
+    }
+
+    #[test]
+    fn can_partial_agg_and_degenerate_grouping_checks() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        let c = ctx(&env, opts);
+        let mut st = PlannerState::new(&c);
+        st.parallel_mode_ok = true;
+
+        let ok_agg = LogicalAggregate {
+            input: dummy_scan(),
+            group_exprs: vec![col(1)],
+            grouping_sets: None,
+            aggrefs: vec![agg_expr(2803, "count", Vec::new(), false, true)],
+            having: Vec::new(),
+        };
+        assert!(can_partial_agg(&st, &ok_agg));
+        assert!(!is_degenerate_grouping(&ok_agg));
+
+        let distinct_agg = LogicalAggregate {
+            aggrefs: vec![agg_expr(2147, "count", vec![col(1)], true, false)],
+            ..ok_agg.clone()
+        };
+        assert!(!can_partial_agg(&st, &distinct_agg));
+
+        let degen = LogicalAggregate {
+            input: dummy_scan(),
+            group_exprs: Vec::new(),
+            grouping_sets: None,
+            aggrefs: Vec::new(),
+            having: vec![BoundExpr::bool_const(true)],
+        };
+        assert!(!can_partial_agg(&st, &degen));
+        assert!(is_degenerate_grouping(&degen));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_target_to_rel_respects_parallel_safety() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 0.0;
+        opts.parallel.tuple_cost = 0.0;
+        let c = ctx(&env, opts);
+        let st = PlannerState::new(&c);
+
+        let serial = Path::new(&st, Cost { startup: 0.0, total: 100.0 }, 1000.0, 8.0, |_| {
+            Err(pgarbor_common::PgError::internal("unused"))
+        });
+        let partial = Path {
+            safe: true,
+            workers: 2,
+            ..Path::new(&st, Cost { startup: 0.0, total: 40.0 }, 400.0, 8.0, |_| {
+                Err(pgarbor_common::PgError::internal("unused"))
+            })
+        };
+
+        // Parallel-safe target projects partial paths and generates Gather.
+        let mut rel = Rel::new(false, Rc::default());
+        rel.consider_parallel = true;
+        rel.add(serial.clone());
+        rel.add_partial(partial.clone());
+        apply_target_to_rel(&st, &mut rel, true, |p| Path {
+            cost: Cost { startup: p.cost.startup, total: p.cost.total + 1.0 },
+            ..p.clone()
+        })?;
+        assert!(!rel.partial.is_empty());
+        assert!(rel.consider_parallel);
+        assert!((rel.cheapest()?.cost.total - 41.0).abs() < 1e-9);
+
+        // Non-parallel-safe target emits Gather BEFORE clearing partial paths.
+        let mut rel = Rel::new(false, Rc::default());
+        rel.consider_parallel = true;
+        rel.add(serial);
+        rel.add_partial(partial);
+        apply_target_to_rel(&st, &mut rel, false, |p| Path {
+            cost: Cost { startup: p.cost.startup, total: p.cost.total + 1.0 },
+            ..p.clone()
+        })?;
+        assert!(rel.partial.is_empty());
+        assert!(!rel.consider_parallel);
+        assert!((rel.cheapest()?.cost.total - 41.0).abs() < 1e-9);
+        Ok(())
+    }
+}

@@ -108,6 +108,319 @@ impl Default for ParallelOptions {
     }
 }
 
+/// Internal prop marking a node where `optimizer/planner.rs` chose a `Gather` or `Gather Merge`
+/// node to be materialized after `narrow.rs` and `setrefs.rs` complete. Unconditionally stripped by
+/// [`parallelize`].
+pub(crate) const DEFERRED_GATHER_PROP: &str = "__pgarbor_deferred_gather";
+
+/// Internal prop marking a subtree already handled by `optimizer/planner.rs` partial-path costing
+/// so `parallel::parallelize` skips redundant post-hoc `descend()` rewrites on it. Unconditionally
+/// stripped by [`parallelize`].
+pub(crate) const PLANNER_HANDLED_PROP: &str = "__pgarbor_planner_handled";
+
+/// Planner-chosen `Gather` / `Gather Merge` metadata carried past `narrow.rs` and `setrefs.rs`.
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredGatherSpec {
+    pub workers: u32,
+    pub single_copy: bool,
+    pub is_merge: bool,
+    pub hidden: bool,
+    pub serial: Vec<usize>,
+    pub append_aware: bool,
+    pub est: Estimate,
+    /// When set on an `Aggregate(Simple)` node, split it into `Final -> Gather [Merge] -> Partial`
+    /// using the planner-chosen partial and gather estimates (so `setrefs.rs` sees `AggSplit::Simple`).
+    pub split_agg: Option<DeferredAggSplit>,
+}
+
+/// Planner-chosen partial/final aggregate split carried inside [`DeferredGatherSpec`].
+#[derive(Clone, Debug)]
+pub(crate) struct DeferredAggSplit {
+    pub partial_strategy: AggStrategy,
+    pub partial_est: Estimate,
+    pub gather_est: Estimate,
+}
+
+fn encode_f64_bits(x: f64) -> i64 {
+    x.to_bits() as i64
+}
+
+fn decode_f64_bits(bits: i64) -> f64 {
+    f64::from_bits(bits as u64)
+}
+
+fn agg_strategy_code(strategy: AggStrategy) -> i64 {
+    match strategy {
+        AggStrategy::Plain => 0,
+        AggStrategy::Sorted => 1,
+        AggStrategy::Hashed => 2,
+    }
+}
+
+fn decode_agg_strategy(code: i64) -> AggStrategy {
+    match code {
+        1 => AggStrategy::Sorted,
+        2 => AggStrategy::Hashed,
+        _ => AggStrategy::Plain,
+    }
+}
+
+/// Attach a deferred gather marker to the first node below `node` that `setrefs` will not elide.
+pub(crate) fn attach_deferred_gather(node: &mut PlanNode, spec: &DeferredGatherSpec) {
+    if let NodeKind::Project(p) = &mut node.kind {
+        let identity = p.shown.is_none()
+            && p.exprs.len() == p.input.vars.len()
+            && p.exprs.iter().zip(&p.input.vars).all(|(a, b)| a == b);
+        if identity {
+            attach_deferred_gather(&mut p.input, spec);
+            return;
+        }
+    }
+    let serial = spec.serial.iter().map(|i| i.to_string()).collect();
+    let mut fields = vec![
+        Prop { key: "workers".to_string(), value: PropValue::Int(i64::from(spec.workers)) },
+        Prop { key: "single_copy".to_string(), value: PropValue::Bool(spec.single_copy) },
+        Prop { key: "is_merge".to_string(), value: PropValue::Bool(spec.is_merge) },
+        Prop { key: "hidden".to_string(), value: PropValue::Bool(spec.hidden) },
+        Prop { key: "append_aware".to_string(), value: PropValue::Bool(spec.append_aware) },
+        Prop { key: "serial".to_string(), value: PropValue::List(serial) },
+        Prop { key: "startup".to_string(), value: PropValue::Int(encode_f64_bits(spec.est.startup_cost)) },
+        Prop { key: "total".to_string(), value: PropValue::Int(encode_f64_bits(spec.est.total_cost)) },
+        Prop { key: "rows".to_string(), value: PropValue::Int(encode_f64_bits(spec.est.rows)) },
+        Prop { key: "width".to_string(), value: PropValue::Int(i64::from(spec.est.width)) },
+    ];
+    if let Some(split) = &spec.split_agg {
+        fields.push(Prop { key: "split_partial_strategy".to_string(), value: PropValue::Int(agg_strategy_code(split.partial_strategy)) });
+        fields.push(Prop { key: "split_partial_startup".to_string(), value: PropValue::Int(encode_f64_bits(split.partial_est.startup_cost)) });
+        fields.push(Prop { key: "split_partial_total".to_string(), value: PropValue::Int(encode_f64_bits(split.partial_est.total_cost)) });
+        fields.push(Prop { key: "split_partial_rows".to_string(), value: PropValue::Int(encode_f64_bits(split.partial_est.rows)) });
+        fields.push(Prop { key: "split_partial_width".to_string(), value: PropValue::Int(i64::from(split.partial_est.width)) });
+        fields.push(Prop { key: "split_gather_startup".to_string(), value: PropValue::Int(encode_f64_bits(split.gather_est.startup_cost)) });
+        fields.push(Prop { key: "split_gather_total".to_string(), value: PropValue::Int(encode_f64_bits(split.gather_est.total_cost)) });
+        fields.push(Prop { key: "split_gather_rows".to_string(), value: PropValue::Int(encode_f64_bits(split.gather_est.rows)) });
+        fields.push(Prop { key: "split_gather_width".to_string(), value: PropValue::Int(i64::from(split.gather_est.width)) });
+    }
+    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP);
+    node.props.push(Prop { key: DEFERRED_GATHER_PROP.to_string(), value: PropValue::Group(fields) });
+}
+
+/// Mark `node` (at the first non-identity node) as already handled by `optimizer/planner.rs`.
+pub(crate) fn mark_planner_handled(node: &mut PlanNode) {
+    if let NodeKind::Project(p) = &mut node.kind {
+        let identity = p.shown.is_none()
+            && p.exprs.len() == p.input.vars.len()
+            && p.exprs.iter().zip(&p.input.vars).all(|(a, b)| a == b);
+        if identity {
+            mark_planner_handled(&mut p.input);
+            return;
+        }
+    }
+    if !node.props.iter().any(|p| p.key == PLANNER_HANDLED_PROP) {
+        node.props.push(Prop { key: PLANNER_HANDLED_PROP.to_string(), value: PropValue::Bool(true) });
+    }
+}
+
+fn take_deferred_gather(node: &mut PlanNode) -> Option<DeferredGatherSpec> {
+    let at = node.props.iter().position(|p| p.key == DEFERRED_GATHER_PROP)?;
+    let PropValue::Group(fields) = node.props.remove(at).value else { return None };
+    let get_int = |k: &str| fields.iter().find(|p| p.key == k).and_then(|p| match p.value { PropValue::Int(v) => Some(v), _ => None });
+    let get_bool = |k: &str| fields.iter().find(|p| p.key == k).and_then(|p| match p.value { PropValue::Bool(v) => Some(v), _ => None });
+    let serial = fields
+        .iter()
+        .find(|p| p.key == "serial")
+        .and_then(|p| match &p.value {
+            PropValue::List(items) => Some(items.iter().filter_map(|s| s.parse::<usize>().ok()).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let split_agg = get_int("split_partial_strategy").map(|code| DeferredAggSplit {
+        partial_strategy: decode_agg_strategy(code),
+        partial_est: Estimate {
+            startup_cost: decode_f64_bits(get_int("split_partial_startup").unwrap_or(0)),
+            total_cost: decode_f64_bits(get_int("split_partial_total").unwrap_or(0)),
+            rows: decode_f64_bits(get_int("split_partial_rows").unwrap_or(0)),
+            width: get_int("split_partial_width").unwrap_or(0).max(0) as u32,
+        },
+        gather_est: Estimate {
+            startup_cost: decode_f64_bits(get_int("split_gather_startup").unwrap_or(0)),
+            total_cost: decode_f64_bits(get_int("split_gather_total").unwrap_or(0)),
+            rows: decode_f64_bits(get_int("split_gather_rows").unwrap_or(0)),
+            width: get_int("split_gather_width").unwrap_or(0).max(0) as u32,
+        },
+    });
+    Some(DeferredGatherSpec {
+        workers: get_int("workers").unwrap_or(0).max(0) as u32,
+        single_copy: get_bool("single_copy").unwrap_or(false),
+        is_merge: get_bool("is_merge").unwrap_or(false),
+        hidden: get_bool("hidden").unwrap_or(false),
+        append_aware: get_bool("append_aware").unwrap_or(true),
+        serial,
+        est: Estimate {
+            startup_cost: decode_f64_bits(get_int("startup").unwrap_or(0)),
+            total_cost: decode_f64_bits(get_int("total").unwrap_or(0)),
+            rows: decode_f64_bits(get_int("rows").unwrap_or(0)),
+            width: get_int("width").unwrap_or(0).max(0) as u32,
+        },
+        split_agg,
+    })
+}
+
+fn strip_markers(node: &mut PlanNode, clear_parallel_hash: bool) {
+    node.props.retain(|p| p.key != DEFERRED_GATHER_PROP && p.key != PLANNER_HANDLED_PROP);
+    if clear_parallel_hash {
+        if let NodeKind::HashJoin(h) = &mut node.kind {
+            h.parallel = false;
+        }
+    }
+    for child in node.children_mut() {
+        strip_markers(child, clear_parallel_hash);
+    }
+}
+
+fn take_planner_handled(node: &mut PlanNode) -> bool {
+    let before = node.props.len();
+    node.props.retain(|p| p.key != PLANNER_HANDLED_PROP);
+    node.props.len() != before
+}
+
+fn finalize_merge_keys(node: &PlanNode, parent_agg_keys: Option<&[BoundExpr]>) -> Vec<SortKeySpec> {
+    match &node.kind {
+        NodeKind::Sort(s) => s.keys.clone(),
+        NodeKind::Aggregate(a) if a.split == AggSplit::Partial => {
+            let NodeKind::Sort(s) = &a.input.kind else { return Vec::new() };
+            let mut out = Vec::with_capacity(s.keys.len());
+            for key in &s.keys {
+                let slot = a.group_keys.iter().position(|g| g == &key.expr);
+                let expr = match (slot, parent_agg_keys) {
+                    (Some(i), Some(final_keys)) => final_keys.get(i).cloned(),
+                    (Some(i), None) => Some(BoundExpr::input_ref(i as u32, key.expr.ty)),
+                    _ => return Vec::new(),
+                };
+                match expr {
+                    Some(expr) => out.push(SortKeySpec { expr, ..key.clone() }),
+                    None => return Vec::new(),
+                }
+            }
+            out
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Apply a planner-chosen partial/final aggregate split on `node`.
+fn apply_deferred_agg_split(cx: Cx<'_, '_>, node: &mut PlanNode, spec: &DeferredGatherSpec, split: &DeferredAggSplit) -> bool {
+    let NodeKind::Aggregate(a) = &node.kind else { return false };
+    if a.split != AggSplit::Simple || a.grouping_sets.is_some() || !splittable(a) {
+        return false;
+    }
+    let sorted_partial = matches!(split.partial_strategy, AggStrategy::Sorted) && !a.group_keys.is_empty();
+    let merge = if spec.is_merge && sorted_partial {
+        match &a.input.kind {
+            NodeKind::Sort(s) if s.limit.is_none() => s.keys.clone(),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut partial_node = take(node);
+    let mut final_node = partial_node.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
+    let NodeKind::Aggregate(a) = &mut partial_node.kind else { return false };
+    let mut combine = a.clone();
+    combine.split = AggSplit::Final;
+    a.split = AggSplit::Partial;
+    a.strategy = split.partial_strategy;
+    a.having = None;
+    let mut divisor = f64::from(spec.workers.max(1));
+    if cx.st.ctx.options.parallel.leader_participation {
+        divisor += (1.0 - 0.3 * divisor).max(0.0);
+    }
+    let divisor = divisor.max(1.0);
+    per_worker(&mut a.input, divisor);
+    if let NodeKind::Sort(s) = &mut a.input.kind {
+        per_worker(&mut s.input, divisor);
+    }
+    partial_node.props.retain(|prop| prop.key != "Filter");
+    partial_node.est = split.partial_est;
+    for prop in &mut final_node.props {
+        if prop.key == "Group Key" {
+            if let PropValue::List(items) = &mut prop.value {
+                for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
+                    *item = format!("({item})");
+                }
+            }
+        }
+    }
+    let mut gathered = gather(partial_node, spec.workers.max(1), spec.single_copy, merge, spec.hidden, spec.append_aware);
+    if let NodeKind::Gather(gn) = &mut gathered.kind {
+        gn.serial = spec.serial.clone();
+    }
+    gathered.est = split.gather_est;
+    combine.input = gathered;
+    final_node.kind = NodeKind::Aggregate(combine);
+    final_node.est = spec.est;
+    *node = final_node;
+    true
+}
+
+/// Materialize deferred gather markers emitted by `optimizer/planner.rs`.
+/// Returns `(materialized_any, saw_handled)`.
+fn materialize_deferred(cx: Cx<'_, '_>, node: &mut PlanNode, parent_agg_keys: Option<&[BoundExpr]>) -> (bool, bool) {
+    let mut handled = take_planner_handled(node);
+    let mut materialized = false;
+    let own_final_keys = match &node.kind {
+        NodeKind::Aggregate(a) if a.split == AggSplit::Final => Some(a.group_keys.clone()),
+        _ => None,
+    };
+    let child_keys = own_final_keys.as_deref();
+    for child in node.children_mut() {
+        let (m, h) = materialize_deferred(cx, child, child_keys);
+        materialized |= m;
+        handled |= h;
+    }
+    if let Some(spec) = take_deferred_gather(node) {
+        if let Some(split) = &spec.split_agg {
+            if apply_deferred_agg_split(cx, node, &spec, split) {
+                materialized = true;
+                handled = true;
+            }
+        } else {
+            let merge = if spec.is_merge { finalize_merge_keys(node, parent_agg_keys) } else { Vec::new() };
+            if !spec.is_merge || !merge.is_empty() {
+                let child = take(node);
+                let mut g = gather(child, spec.workers.max(1), spec.single_copy, merge, spec.hidden, spec.append_aware);
+                if let NodeKind::Gather(gn) = &mut g.kind {
+                    gn.serial = spec.serial;
+                }
+                g.est = spec.est;
+                *node = g;
+                materialized = true;
+                handled = true;
+            }
+        }
+    }
+    (materialized, handled)
+}
+
+fn contains_gather(node: &PlanNode) -> bool {
+    matches!(node.kind, NodeKind::Gather(_)) || node.children().into_iter().any(contains_gather)
+}
+
+fn contains_distinct(node: &PlanNode) -> bool {
+    matches!(node.kind, NodeKind::Distinct(_)) || node.children().into_iter().any(contains_distinct)
+}
+
+fn clear_dangling_parallel_hash(node: &mut PlanNode, under_gather: bool) {
+    let under_gather = under_gather || matches!(node.kind, NodeKind::Gather(_));
+    if !under_gather {
+        if let NodeKind::HashJoin(h) = &mut node.kind {
+            h.parallel = false;
+        }
+    }
+    for child in node.children_mut() {
+        clear_dangling_parallel_hash(child, under_gather);
+    }
+}
+
 /// Add the `Gather` nodes to a finished plan.
 pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> {
     let options = &st.ctx.options;
@@ -120,6 +433,10 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         || plan.deps.functions.iter().any(|f| parallel_class(st, *f) == b'u')
         || unsafe_anywhere(st, plan)
     {
+        strip_markers(&mut plan.root, true);
+        for def in &mut plan.subplans {
+            strip_markers(&mut def.plan, true);
+        }
         return Ok(());
     }
     // Init plans run by themselves, so each may have workers of its own.
@@ -127,11 +444,28 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let cx = Cx { st, subplans: &subplans };
     let mut gathered = false;
     for def in plan.subplans.iter_mut().filter(|def| def.is_initplan && def.n_params == 0) {
-        gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
+        let (mat, handled) = materialize_deferred(cx, &mut def.plan, None);
+        if mat || (handled && !contains_distinct(&def.plan)) {
+            clear_dangling_parallel_hash(&mut def.plan, false);
+            gathered |= mat;
+        } else if !contains_gather(&def.plan) {
+            gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
+        }
+    }
+    for def in plan.subplans.iter_mut().filter(|def| !(def.is_initplan && def.n_params == 0)) {
+        strip_markers(&mut def.plan, true);
     }
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
-    gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+    let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
+    if mat || (handled && !contains_distinct(&plan.root)) {
+        clear_dangling_parallel_hash(&mut plan.root, false);
+        gathered |= mat;
+    } else if !contains_gather(&plan.root) {
+        // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
+        // (including `DISTINCT`, legacy `join.rs` fallbacks, and unhandled upper shapes).
+        gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+    }
     mark_serial(cx, &mut plan.root);
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {
         let hidden = p.debug == DebugParallel::Regress;
@@ -155,7 +489,7 @@ fn writes_or_locks(node: &PlanNode) -> bool {
         || node.children().into_iter().any(writes_or_locks)
 }
 
-fn parallel_class(st: &PlannerState<'_>, function: Oid) -> u8 {
+pub(crate) fn parallel_class(st: &PlannerState<'_>, function: Oid) -> u8 {
     match st.ctx.env.snapshot().function(function) {
         Some(f) if function >= 16384 => f.parallel,
         _ => builtin_parallel(function),
@@ -164,13 +498,13 @@ fn parallel_class(st: &PlannerState<'_>, function: Oid) -> u8 {
 
 /// `proparallel` as `max_parallel_hazard` ranks it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Hazard {
+pub(crate) enum Hazard {
     Safe,
     Restricted,
     Unsafe,
 }
 
-fn function_hazard(st: &PlannerState<'_>, function: Oid) -> Hazard {
+pub(crate) fn function_hazard(st: &PlannerState<'_>, function: Oid) -> Hazard {
     match parallel_class(st, function) {
         b's' => Hazard::Safe,
         b'r' => Hazard::Restricted,
@@ -189,7 +523,7 @@ fn cast_hazard(st: &PlannerState<'_>, steps: &[CastStep]) -> Hazard {
 }
 
 /// The hazard of what this node of an expression calls itself (`check_functions_in_node`), without its arguments.
-fn node_hazard(st: &PlannerState<'_>, x: &BoundExpr) -> Hazard {
+pub(crate) fn node_hazard(st: &PlannerState<'_>, x: &BoundExpr) -> Hazard {
     let op = |proc: Oid| function_hazard(st, proc);
     match &x.kind {
         ExprKind::FuncCall(f) => op(f.func),

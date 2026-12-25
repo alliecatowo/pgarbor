@@ -344,10 +344,13 @@ fn combinable(a: &AggregateNode) -> bool {
         && !a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).chain(&a.having).any(sub_query)
 }
 
-/// The sum of `estimates` with the price of passing their rows through an Append.
+/// The sum of `estimates` with the price of passing their rows through an Append (PG `cost_append`:
+/// `APPEND_CPU_COST_MULTIPLIER = 0.5`).
 fn appended(estimates: &[Estimate], width: u32, hashed: bool) -> Result<Estimate> {
-    let rows = estimates.iter().map(|e| e.rows).sum();
+    let rows: f64 = estimates.iter().map(|e| e.rows).sum();
     let mut est = cost::cost_node("append", rows, width, estimates)?;
+    // Align with PG `cost_append` (`APPEND_CPU_COST_MULTIPLIER = 0.5`, half of `CPU_TUPLE_COST`).
+    est.total_cost -= 0.5 * cost::CPU_TUPLE_COST * est.rows;
     // Hashed parts are read one after the other, so the first row comes after the first part.
     if hashed {
         est.startup_cost = estimates.first().map_or(0.0, |e| e.startup_cost);
