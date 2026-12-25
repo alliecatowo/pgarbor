@@ -19,6 +19,7 @@ const files = [
   "010-team-capacity",
   "011-retry",
   "012-organization-access",
+  "013-query-ledger",
 ];
 async function control(mode) {
   if (
@@ -141,6 +142,12 @@ async function control(mode) {
  EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
          AND tgname='pga_attribute_event' AND tgenabled IN ('O','A')
          AND tgfoid='public.pga_attribute_event()'::regprocedure)
+ AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
+   AND tgname='pga_check_query' AND tgenabled IN ('O','A'))
+ AND to_regclass('public.pga_query_outcome') IS NOT NULL
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_start','INSERT')
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_ms','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','query_ms','INSERT')
  AND has_column_privilege('pgarbor_worker','public.pga_events','attempt_ms','INSERT')
  AND NOT has_column_privilege('pgarbor_web','public.pga_events','attempt_ms','INSERT')
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) AS r(name)

@@ -3,7 +3,11 @@ import { readFile, writeFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import plans from "../../cloud/plans.json" with { type: "json" };
 
-const dimensions = ["measured_attempt_ms", "byte_seconds", "prepared_bytes"];
+const buildDimensions = [
+  "measured_attempt_ms",
+  "byte_seconds",
+  "prepared_bytes",
+];
 const categories = ["compute", "storage", "transfer", "shared", "support"];
 const fields = (obj, keys) => {
   if (
@@ -27,6 +31,9 @@ function round(n, d) {
 // Compare independent resource totals separately from actual allocated spend.
 // Contributions use thousandths of a cent until the final display rounding.
 export function shadow(report, input) {
+  const dimensions = report.sql_runs
+    ? [...buildDimensions, "measured_sql_ms"]
+    : buildDimensions;
   fields(input, [
     "organization",
     "month",
@@ -60,6 +67,8 @@ export function shadow(report, input) {
     "untimed_publications",
   ])
     if (amount(report[key])) blockers.push(key);
+  if (report.sql_runs && amount(report.unmeasured_sql_runs))
+    blockers.push("unmeasured_sql_runs");
   const variance = Object.fromEntries(
     dimensions.map((k) => [
       k,
