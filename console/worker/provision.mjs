@@ -1,0 +1,105 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { mkdtemp, readFile, writeFile, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { access } from "../lib/projects.ts";
+
+const execute = promisify(execFile);
+const fixture = `CREATE TABLE varieties (id int PRIMARY KEY, name text, stock int);
+INSERT INTO varieties VALUES (1,'Honeycrisp',120),(2,'Fuji',84),(3,'Pink Lady',65);`;
+
+async function build(row) {
+  const dir = await mkdtemp(join(tmpdir(), "pgarbor-job-"));
+  const file = join(dir, "project.pga");
+  const cli = async (...args) => {
+    const { stdout } = await execute(
+      process.env.PGARBOR_BIN || "pgarbor",
+      ["--json", ...args],
+      {
+        cwd: dir,
+        env: { HOME: dir, PATH: process.env.PATH },
+        timeout: 30000,
+        killSignal: "SIGKILL",
+        maxBuffer: 256 * 1024,
+      },
+    );
+    return JSON.parse(stdout);
+  };
+  try {
+    if (row.template === "copy") {
+      const input = join(dir, "source.pga");
+      await writeFile(input, row.source_image, { mode: 0o600, flag: "wx" });
+      await cli("verify", input);
+      await cli("branch", "export", "main", "--db", input, "--out", file);
+    } else {
+      await cli("init", file);
+      if (row.template === "orchard") await cli("exec", file, "-c", fixture);
+    }
+    await cli("verify", file);
+    if ((await stat(file)).size > 4000000) throw Error("Pilot size limit");
+    return await readFile(file);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function finish(pool, row, image) {
+  const db = await pool.connect();
+  try {
+    await db.query("BEGIN");
+    const actor = { organizationId: row.org, userId: row.creator };
+    const current = await access(db, row.team, actor, true);
+    const approved = ["admin", "owner"].includes(current?.role);
+    const status = approved && image ? "ready" : "failed";
+    const result = await db.query(
+      "UPDATE pga_projects SET status=$1,image=$2,finished_at=now() WHERE team=$3 AND id=$4 AND status='queued'",
+      [status, status === "ready" ? image : null, row.team, row.id],
+    );
+    if (result.rowCount)
+      await db.query(
+        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,'worker',$3)",
+        [row.team, row.id, status],
+      );
+    await db.query("COMMIT");
+  } catch (error) {
+    await db.query("ROLLBACK");
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+export function tasks(pool) {
+  return {
+    async provision({ id }, { job }) {
+      const {
+        rows: [row],
+      } = await pool.query(
+        `SELECT p.id,p.team,p.creator,p.template,t."organizationId" AS org,s.image AS source_image
+ FROM pga_projects p JOIN "team" t ON t.id=p.team
+ LEFT JOIN pga_projects s ON s.id=p.source AND s.team=p.team
+ WHERE p.id=$1 AND p.status='queued'`,
+        [id],
+      );
+      if (!row) return;
+      const actor = { userId: row.creator, organizationId: row.org };
+      const grant = await access(pool, row.team, actor);
+      if (
+        !["admin", "owner"].includes(grant?.role) ||
+        !process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(row.team)
+      ) {
+        await finish(pool, row, null);
+        return;
+      }
+      let image;
+      try {
+        image = await build(row);
+      } catch {
+        if (job.attempts >= job.max_attempts) await finish(pool, row, null);
+        throw Error("PGArbor file creation or verification failed");
+      }
+      await finish(pool, row, image);
+    },
+  };
+}

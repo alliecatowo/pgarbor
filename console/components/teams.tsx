@@ -15,11 +15,12 @@ import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
 import { Users, LogOut, Building2, Plus } from "lucide-react";
 import { useState } from "react";
+import Projects from "./projects";
 import useSWR from "swr";
 const client = createAuthClient({
   plugins: [organizationClient({ teams: { enabled: true } })],
 });
-export default function Teams() {
+export default function Teams({ pilot }: { pilot: boolean }) {
   const session = client.useSession();
   const orgs = client.useListOrganizations();
   const active = client.useActiveOrganization();
@@ -30,6 +31,18 @@ export default function Teams() {
     if (res.error) throw Error(res.error.message);
     return res.data;
   });
+  const user = session.data?.user.id;
+  const org = active.data?.id;
+  const enrolled = useSWR(
+    pilot && user && org ? ["enrolled", org, user] : null,
+    async () => {
+      const result = await client.organization.listUserTeams();
+      if (result.error) throw Error("Teams unavailable");
+      return result.data.map((t) => t.id);
+    },
+  );
+  const role = active.data?.members.find((m) => m.userId === user)?.role;
+  const admin = role === "owner" || role === "admin";
   const [busy, setBusy] = useState(false);
   async function submit(
     work: () => Promise<{ error: { message?: string } | null }>,
@@ -39,7 +52,12 @@ export default function Teams() {
       const result = await work();
       if (result.error) toast.error(result.error.message || "Request failed");
       else {
-        await Promise.all([orgs.refetch(), active.refetch(), teams.mutate()]);
+        await Promise.all([
+          orgs.refetch(),
+          active.refetch(),
+          teams.mutate(),
+          enrolled.mutate(),
+        ]);
       }
     } catch {
       toast.error("Identity service unavailable. Try again.");
@@ -149,10 +167,43 @@ export default function Teams() {
             <Users />
             {active.data.name}
           </h2>
+          {teams.error || enrolled.error ? (
+            <p role="alert">Could not load team memberships.</p>
+          ) : null}
           {teams.data?.map((team) => (
-            <p key={team.id} className="py-2 border-b">
-              {team.name}
-            </p>
+            <div key={team.id} className="py-3 border-b">
+              <div className="flex flex-wrap justify-between items-center">
+                <div className="min-w-0 break-all">
+                  <b>{team.name}</b>
+                  {admin && <small>Team ID · {team.id}</small>}
+                </div>
+                {pilot &&
+                  admin &&
+                  user &&
+                  org &&
+                  enrolled.data &&
+                  !enrolled.data.includes(team.id) && (
+                    <Button
+                      disabled={busy}
+                      variant="outline"
+                      onClick={() =>
+                        submit(() =>
+                          client.organization.addTeamMember({
+                            teamId: team.id,
+                            userId: user,
+                            organizationId: org,
+                          }),
+                        )
+                      }
+                    >
+                      Join team
+                    </Button>
+                  )}
+              </div>
+              {pilot && user && org && enrolled.data?.includes(team.id) && (
+                <Projects key={team.id} team={team.id} org={org} user={user} />
+              )}
+            </div>
           ))}
           <form
             className="flex gap-3 mt-4"

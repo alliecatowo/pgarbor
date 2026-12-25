@@ -96,17 +96,30 @@ type Job = {
 const quote = (s: string) => '"' + s.replaceAll('"', '""') + '"';
 const showTable = (name: string) =>
   "SELECT * FROM public." + quote(name) + " LIMIT 100;";
-export default function Console({ identity }: { identity: boolean }) {
+export default function Console({
+  identity,
+  pilot,
+}: {
+  identity: boolean;
+  pilot: boolean;
+}) {
   const [epoch, reset] = useState(0);
   return (
-    <Workspace key={epoch} identity={identity} reset={() => reset(epoch + 1)} />
+    <Workspace
+      key={epoch}
+      identity={identity}
+      pilot={pilot}
+      reset={() => reset(epoch + 1)}
+    />
   );
 }
 function Workspace({
   identity,
+  pilot,
   reset,
 }: {
   identity: boolean;
+  pilot: boolean;
   reset: () => void;
 }) {
   const worker = useRef<Worker | null>(null);
@@ -579,7 +592,7 @@ function Workspace({
           )}
           {page === "Teams" &&
             (identity ? (
-              <Teams />
+              <Teams pilot={pilot} />
             ) : (
               <div className="panel p-7">
                 <h2>
