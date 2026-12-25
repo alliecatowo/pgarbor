@@ -30,6 +30,12 @@ node scripts/runtime.mjs
 build=$(mktemp -d "$PWD/../target/private-console.XXXXXXXX")
 trap 'rm -rf "$build"' EXIT
 cp -R app components lib docs.json next.config.ts instrumentation.ts public tsconfig.json package.json pnpm-lock.yaml pnpm-workspace.yaml "$build/"
+# Only the disposable check build contains the deliberate failure route.
+if [[ "${1:-start}" == check ]]; then
+  node scripts/stack-output-check.mjs
+  mkdir -p "$build/app/api/output-drill"
+  cp scripts/stack-output-fixture.txt "$build/app/api/output-drill/route.ts"
+fi
 mkdir "$build/worker"
 cp worker/package.json "$build/worker/"
 (

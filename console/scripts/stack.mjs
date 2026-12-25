@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
-import { execFileSync, spawn } from "node:child_process";
+import { observe, controlResult } from "./stack-output.mjs";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import {
   existsSync,
@@ -37,6 +38,7 @@ const roles = [
 ];
 const children = [];
 let stopping = false;
+let ready = false;
 let stage = "check private directory and identity.json";
 const stop = () => {
   stopping = true;
@@ -52,13 +54,19 @@ function privatePath(path, directory = false) {
   )
     throw Error();
 }
-function launch(bin, args, env, cwd) {
+function launch(component, bin, args, env, cwd) {
   const child = spawn(bin, args, {
     env,
     cwd,
-    stdio: ["ignore", "inherit", "inherit"],
+    stdio: ["ignore", "ignore", "pipe"],
     detached: true,
   });
+  observe(
+    component,
+    child,
+    () => stopping,
+    () => ready,
+  );
   const done = new Promise((resolve) => {
     child.once("error", resolve);
     child.once("exit", resolve);
@@ -177,11 +185,14 @@ async function main() {
     return;
   }
   const control = (...args) =>
-    execFileSync(process.execPath, ["scripts/control.mjs", ...args], {
-      env: { ...base, PGARBOR_MIGRATION_URL: db("pgarbor_owner") },
-      stdio: "inherit",
-      timeout: 90000,
-    });
+    controlResult(
+      spawnSync(process.execPath, ["scripts/control.mjs", ...args], {
+        env: { ...base, PGARBOR_MIGRATION_URL: db("pgarbor_owner") },
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        timeout: 90000,
+      }),
+    );
   const marker = file("export-only");
   if (mode === "capacity" || mode === "organization") {
     stage = "change organization settings while projects are paused";
@@ -214,7 +225,7 @@ async function main() {
         ],
         {
           env: base,
-          stdio: ["ignore", "ignore", "inherit"],
+          stdio: "ignore",
         },
       );
     } finally {
@@ -224,6 +235,7 @@ async function main() {
   privatePath(data, true);
   stage = "start PostgreSQL";
   const postgres = launch(
+    "database",
     "postgres",
     [
       "-D",
@@ -292,7 +304,7 @@ async function main() {
   if (!exportOnly && process.env.PGARBOR_STACK_COMPUTE === "docker") {
     stage = "start isolated SQL runner";
     socket = file("sql-" + randomBytes(5).toString("hex") + ".sock");
-    launch(process.execPath, ["scripts/compute.mjs"], {
+    launch("runner", process.execPath, ["scripts/compute.mjs"], {
       ...base,
       HOME: process.env.HOME,
       PGARBOR_COMPUTE_SOCKET: socket,
@@ -301,12 +313,13 @@ async function main() {
   }
   stage = "start worker and console";
   if (!exportOnly)
-    launch(process.execPath, ["worker/start.mjs", "start"], {
+    launch("worker", process.execPath, ["worker/start.mjs", "start"], {
       ...base,
       DATABASE_URL: db("pgarbor_worker"),
       PGARBOR_BIN: process.env.PGARBOR_BIN,
     });
   launch(
+    "web",
     process.execPath,
     ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", port],
     {
@@ -326,9 +339,8 @@ async function main() {
     await res?.body?.cancel();
     return res?.ok;
   });
-  console.log(
-    "Private stack listening on 127.0.0.1:" + port + " for " + BETTER_AUTH_URL,
-  );
+  ready = true;
+  console.log("Private stack listening on 127.0.0.1:" + port);
   stage = "supervise private stack";
   while (!stopping) {
     running();
@@ -343,6 +355,7 @@ try {
     process.exitCode = 1;
   }
 } finally {
+  stopping = true;
   for (const { child, done, exited } of children.reverse()) {
     if (exited) continue;
     const database = child.spawnfile === "postgres";
