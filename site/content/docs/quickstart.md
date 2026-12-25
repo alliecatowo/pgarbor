@@ -18,7 +18,9 @@ Or work from a clone, where the repository pins the toolchain for you:
 ```sh
 git clone https://github.com/alliecatowo/pgarbor
 cd pgarbor
-cargo build -p pgarbor-cli      # binary: target/debug/pgarbor
+mise install
+mise exec -- cargo build --locked -p pgarbor-cli
+export PATH="$PWD/target/debug:$PATH"
 ```
 
 ## Create a database

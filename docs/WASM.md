@@ -7,7 +7,7 @@ INSERT, a duplicate-key error (23505) (`node demo/test-node.mjs`), and headless 
 
 ## Build requirements
 
-Use the pinned Rust toolchain and wasm-bindgen CLI version in the README. Serve
+Run `mise install` and `mise run wasm` from a checkout to install the target, build the engine and run the Node checks. Serve
 the demo from localhost or HTTPS so Web Crypto is available. The Node smoke test
 requires a Node release with global Web Crypto and exercises role creation.
 

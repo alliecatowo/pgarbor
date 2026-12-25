@@ -8,6 +8,7 @@ on:
       - 'mise.toml'
       - 'cloud/**'
       - 'plugins/pgarbor/**'
+      - 'bindings/go/**'
       - '.github/workflows/platform.yml'
 permissions:
   contents: read

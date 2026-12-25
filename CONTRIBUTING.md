@@ -12,13 +12,15 @@ small, focused pull requests with a clear description are the easiest to review.
 
 ## Development setup
 
-You need the Rust toolchain pinned in `rust-toolchain.toml` (rustup installs it automatically). [mise](https://mise.jdx.dev/) is optional.
+Use [mise](https://mise.jdx.dev/) from the repository root. It reads the Rust version from `rust-toolchain.toml` and the other development tools from `mise.toml`. Run `mise tasks` for available commands.
 
 ```sh
 git clone https://github.com/alliecatowo/pgarbor.git
 cd pgarbor
-cargo build --workspace
-cargo test --locked --workspace --no-fail-fast
+mise install
+mise exec -- cargo build --locked --workspace
+mise exec -- cargo test --locked --workspace --no-fail-fast
+mise run rehearse
 ```
 
 The compatibility harness in `harness/` compares results against a pinned PostgreSQL 18; see the README and `docs/` for how to run it. Please do not edit recorded expectations to make a case pass.

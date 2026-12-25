@@ -18,13 +18,11 @@ The useful handoff is a reproducible fixture. A reviewer should be able to downl
 
 ## Rehearse a review locally
 
-From a trusted checkout, install [uv](https://docs.astral.sh/uv/) and [mise](https://mise.jdx.dev/). Only run the operator app on a private development machine. Every local process with access to the console can act as the operator. Keep it on loopback.
+From a trusted checkout, install [mise](https://mise.jdx.dev/). Only run the operator app on a private development machine. Every local process with access to the console can act as the operator. Keep it on loopback.
 
 ```sh
-mise exec -- cargo build --locked -p pgarbor-cli
-export PGARBOR_BIN="$PWD/target/debug/pgarbor"
-cd cloud
-uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+mise install
+mise run platform
 ```
 
 Visit [the local team console](http://127.0.0.1:8732). Create a team, add a project, and enter a space-separated set of pull requests and a revision. This labels a real database fork. Choose **Restore to new project** to verify a separate copy. Observe the action times and status. The local console uses disposable files on the same machine.

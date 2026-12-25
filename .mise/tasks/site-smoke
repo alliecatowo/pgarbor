@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+#MISE description="Exercise SQL, branch isolation, pricing and mobile layouts in a browser"
+set -euo pipefail
+exec uv run --no-project --with playwright==1.66.0 python site/smoke.py "$@"
