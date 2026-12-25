@@ -319,7 +319,12 @@ export default function Projects({
         </div>
       )}
       {data.manage && data.coverage && (
-        <BackupCoverage report={data.coverage} ready={ready} />
+        <BackupCoverage
+          report={data.coverage}
+          ready={ready}
+          team={team}
+          organization={org}
+        />
       )}
       {delayed && !data.exportOnly && (
         <p

@@ -149,7 +149,15 @@ export async function checkArchive({ env, file, download, inspect }) {
     (await readdir(file("."))).some((name) => name.endsWith(".pgpass")),
     false,
   );
-  await checkObjectStore({ file, run, recipient, identity, env, inspect });
+  await checkObjectStore({
+    file,
+    run,
+    recipient,
+    identity,
+    env,
+    inspect,
+    download,
+  });
   const keys = JSON.parse(await readFile(file("keys.json")));
   assert.equal(
     run(

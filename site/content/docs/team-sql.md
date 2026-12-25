@@ -71,3 +71,11 @@ Expand the backup summary above the projects. Match each project to its current 
 - **Outside archive** means this version needs a new backup. An earlier restore test does not cover it.
 
 If the summary says the backup is overdue or failed, ask the operator to [check the archive and repeat the drill](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#test-recovery-on-a-separate-host). A project archive excludes sign-in sessions, grants and queued jobs. It cannot recover unsaved browser edits or provide a production failover.
+
+## Request one project from backup
+
+Under **Teams → Database projects**, expand the backup summary and choose **Save recovery request** beside an included project. This option appears for team members with owner or admin rights when the latest archive check is current and successful. If a new build is outside the archive, ask your operator for another backup.
+
+Send the JSON file privately to your operator. It identifies the workspace, team, project version, size and archive time. The download starts no background job. Your operator must check your current permissions and confirm a separate public delivery key with you before [recovering the project](https://github.com/alliecatowo/pgarbor/blob/main/console/STACK.md#recover-one-team-project). Keep your private key on your own machine.
+
+The result is an encrypted copy of one archived database. After verifying and decrypting the file, choose **Files → Open a trusted .pga file** in the console. Save any work in the current tab before replacing it. The shared project stays unchanged.

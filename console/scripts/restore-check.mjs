@@ -4,6 +4,11 @@ import { lstatSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { tmpdir } from "node:os";
 import { isDeepStrictEqual } from "node:util";
+import {
+  projectRequest,
+  sealProject,
+  publishProject,
+} from "./project-recovery.mjs";
 import { inventory, inventoryQuery } from "./image-inventory.mjs";
 
 process.umask(0o077);
@@ -26,10 +31,12 @@ function drill() {
     HOME,
     RCLONE_CONFIG,
   } = process.env;
-  const path = process.argv[2];
-  if (process.argv.length !== 3) throw Error();
+  const exporting = process.argv[2] === "--project";
+  const [path, requestPath, output] = process.argv.slice(exporting ? 3 : 2);
+  if (process.argv.length !== (exporting ? 6 : 3)) throw Error();
   privateFile(path);
   privateFile(identity);
+  const receipt = JSON.parse(readFileSync(path, "utf8"));
   const {
     object,
     digest,
@@ -37,7 +44,7 @@ function drill() {
     verified,
     images,
     archive: source,
-  } = JSON.parse(readFileSync(path, "utf8"));
+  } = receipt;
   const snapshotTime = Date.parse(snapshot);
   if (
     !archive ||
@@ -58,6 +65,12 @@ function drill() {
   )
     throw Error();
 
+  let selection, encrypted;
+  if (exporting) {
+    stage = "validate request, trusted recipient and output location";
+    privateFile(requestPath);
+    selection = projectRequest(requestPath, output, receipt);
+  }
   const work = mkdtempSync(join(tmpdir(), "pga-"));
   const data = join(work, "db");
   const env = {
@@ -115,19 +128,15 @@ function drill() {
     ).split(" ");
     if (!/^quarantine_[0-9a-f]{32}$/.test(database)) throw Error();
     stage = "compare project inventory with snapshot";
+    const query = (sql) =>
+      run("psql", ["-XwAt", "-v", "ON_ERROR_STOP=1", "-c", sql], {
+        PGDATABASE: database,
+      });
     const rows = JSON.parse(
-      run(
-        "psql",
-        [
-          "-XwAt",
-          "-v",
-          "ON_ERROR_STOP=1",
-          "-c",
-          "SELECT coalesce(json_agg(q ORDER BY id),'[]') FROM (" +
-            inventoryQuery +
-            ") q",
-        ],
-        { PGDATABASE: database },
+      query(
+        "SELECT coalesce(json_agg(q ORDER BY id),'[]') FROM (" +
+          inventoryQuery +
+          ") q",
       ),
     );
     if (
@@ -135,6 +144,10 @@ function drill() {
       !isDeepStrictEqual(inventory(rows), images)
     )
       throw Error();
+    if (selection) {
+      stage = "match the requested project and encrypt the recovered file";
+      encrypted = sealProject(selection, rows, query, env);
+    }
   } finally {
     // Never delete a cluster directory while a postmaster could still be running.
     if (startedCluster) {
@@ -145,6 +158,20 @@ function drill() {
     }
     if (stage !== "start isolated cluster")
       rmSync(work, { recursive: true, force: true });
+  }
+  if (selection) {
+    stage = "publish encrypted project to a new file";
+    const delivery = publishProject(selection, encrypted);
+    console.log(
+      JSON.stringify({
+        delivery,
+        object,
+        digest,
+        completed: new Date().toISOString(),
+        elapsedMs: Math.ceil(performance.now() - begin),
+      }),
+    );
+    return;
   }
   console.log(
     JSON.stringify({
