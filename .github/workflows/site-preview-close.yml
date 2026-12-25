@@ -15,6 +15,7 @@ on:
       - 'console/package.json'
       - 'console/pnpm-lock.yaml'
       - 'console/next.config.ts'
+      - 'console/instrumentation.ts'
       - 'dashboard/console.png'
       - '.mise/tasks/site*'
 permissions: {}
