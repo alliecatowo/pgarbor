@@ -1,15 +1,27 @@
 //! Targeted integration tests for Wave 5E (`select_distinct`, `stats`, `rowtypes`).
 use crate::support;
 use pgarbor::Database;
-use support::{execute, query, seen, session};
+use pgarbor_types::Datum;
+use support::{execute, rows, seen, session};
 
-fn explain(s: &mut pgarbor::Session<'_>, sql: &str) -> String {
-    query(s, sql)
-        .rows
+fn explain(s: &mut pgarbor::Session, sql: &str) -> String {
+    rows(s, sql)
         .into_iter()
-        .map(|r| r[0].as_str().unwrap_or_default().to_string())
+        .map(|r| match &r[0] {
+            Datum::Text(t) => t.clone(),
+            _ => String::new(),
+        })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn datum_i64(d: &Datum) -> i64 {
+    match d {
+        Datum::Int8(n) => *n,
+        Datum::Int4(n) => i64::from(*n),
+        Datum::Int2(n) => i64::from(*n),
+        _ => 0,
+    }
 }
 
 #[test]
@@ -50,16 +62,16 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
     let db = Database::create(&path, pgarbor::OpenOptions::default()).unwrap();
     let mut s = session(&db, "main");
     let s = &mut s;
-    let before = query(
+    let before = rows(
         s,
         "SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(extends),0), coalesce(sum(evictions),0) \
          FROM pg_stat_io WHERE context = 'normal' AND object = 'temp relation'",
     );
-    let b = &before.rows[0];
+    let b = &before[0];
     let (br, bw, be) = (
-        b[0].as_i64().unwrap_or(0),
-        b[1].as_i64().unwrap_or(0),
-        b[2].as_i64().unwrap_or(0),
+        datum_i64(&b[0]),
+        datum_i64(&b[1]),
+        datum_i64(&b[2]),
     );
     execute(s, "BEGIN");
     execute(s, "CREATE TEMPORARY TABLE test_io_local(a int, b text)");
@@ -67,31 +79,31 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
     execute(s, "COMMIT");
     execute(s, "SELECT count(*) FROM test_io_local");
     execute(s, "SELECT pg_stat_force_next_flush()");
-    let after = query(
+    let after = rows(
         s,
         "SELECT coalesce(sum(reads),0), coalesce(sum(writes),0), coalesce(sum(extends),0), \
                 coalesce(sum(write_bytes),0)::int8, coalesce(sum(extend_bytes),0)::int8 \
          FROM pg_stat_io WHERE context = 'normal' AND object = 'temp relation'",
     );
-    let a = &after.rows[0];
-    let writes = a[1].as_i64().unwrap_or(0);
-    let extends = a[2].as_i64().unwrap_or(0);
+    let a = &after[0];
+    let writes = datum_i64(&a[1]);
+    let extends = datum_i64(&a[2]);
     assert!(writes > bw, "expected real temp writes to increase: {before:?} -> {after:?}");
     assert!(extends > be, "expected real temp extends to increase: {before:?} -> {after:?}");
-    assert_eq!(a[3].as_i64().unwrap_or(0), writes * 8192);
-    assert_eq!(a[4].as_i64().unwrap_or(0), extends * 8192);
-    assert!(a[0].as_i64().unwrap_or(0) >= br, "expected temp reads >= before: {before:?} -> {after:?}");
+    assert_eq!(datum_i64(&a[3]), writes * 8192);
+    assert_eq!(datum_i64(&a[4]), extends * 8192);
+    assert!(datum_i64(&a[0]) >= br, "expected temp reads >= before: {before:?} -> {after:?}");
     // No fake checkpointer PID in pg_stat_activity.
-    let cp = query(s, "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'");
-    assert!(cp.rows.is_empty(), "must not fabricate a checkpointer PID");
+    let cp = rows(s, "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'");
+    assert!(cp.is_empty(), "must not fabricate a checkpointer PID");
     // Backend IO matches real counters for our own PID.
-    let bio = query(
+    let bio = rows(
         s,
         "SELECT writes, extends FROM pg_stat_get_backend_io(pg_backend_pid()) \
          WHERE context = 'normal' AND object = 'temp relation'",
     );
-    assert_eq!(bio.rows.len(), 1);
-    assert!(bio.rows[0][0].as_i64().unwrap_or(0) > 0);
+    assert_eq!(bio.len(), 1);
+    assert!(datum_i64(&bio[0][0]) > 0);
 }
 
 #[cfg(feature = "regress-library")]

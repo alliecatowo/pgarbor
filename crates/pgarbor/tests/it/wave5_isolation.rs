@@ -6,10 +6,18 @@
 use crate::support;
 
 use pgarbor::Database;
-use support::{execute, query, seen, session};
+use pgarbor_types::Datum;
+use support::{execute, rows, seen, session};
 
 fn explain_text(s: &mut pgarbor::Session, sql: &str) -> String {
-    query(s, sql).into_iter().map(|r| r.join("|")).collect::<Vec<_>>().join("\n")
+    rows(s, sql)
+        .into_iter()
+        .map(|r| match &r[0] {
+            Datum::Text(t) => t.clone(),
+            other => format!("{other:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
