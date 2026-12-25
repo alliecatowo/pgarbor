@@ -115,6 +115,21 @@ fn tables<'p>(
                 out.push((scan, table, nullable, quals));
                 true
             }
+            ScanSource::Sample { table, sample }
+                if !scan.with_rowid
+                    && scan.system.is_empty()
+                    && scan.policies.is_empty()
+                    && !scan.quals.iter().any(has_subquery)
+                    && !sample.exprs().any(has_subquery) =>
+            {
+                let quals = pending
+                    .iter()
+                    .copied()
+                    .filter(|q| crate::pushdown::expr_relids(q).iter().all(|r| *r == scan.rt_index))
+                    .collect();
+                out.push((scan, table, nullable, quals));
+                true
+            }
             _ => false,
         },
         _ => false,
@@ -374,6 +389,14 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
                 return Err(PgError::internal("a partitioned table without a partition"));
             };
             **scan = inherit::member_scan(st, scan, t.table, m)?;
+            if let ScanSource::Sample { sample, .. } = &mut scan.source {
+                for e in sample.exprs_mut() {
+                    match translate(e, to)? {
+                        Some(new) => *e = new,
+                        None => return Ok(false),
+                    }
+                }
+            }
             // A condition can read a value of a merged sub-query that is computed there.
             translate_all(&mut scan.quals, to)?
         }
@@ -567,17 +590,29 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
     }
     // Whose key all rows of a part have in its partition: a grouping by it can be done part by part when the
     // grouping collation agrees with the partition key collation (checked by `partition_agg::covers`).
-    for t in &found {
-        let relation = snap.relation(t.table.oid);
-        let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
-        let by_key = !t.nullable
-            && !flattened
-            && key.columns.iter().all(|a| *a > 0)
-            && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
-        let keys = by_key.then(|| {
-            t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
-        });
-        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
+    let full_join_keys = if !flattened && found.iter().all(|t| t.nullable) {
+        join_part_keys(st, lp, &found, &snap)
+    } else {
+        None
+    };
+    if let Some(coalesce_keys) = full_join_keys {
+        for (idx, t) in found.iter().enumerate() {
+            let keys = (idx == 0).then(|| coalesce_keys.clone());
+            st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
+        }
+    } else {
+        for t in &found {
+            let relation = snap.relation(t.table.oid);
+            let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
+            let by_key = !t.nullable
+                && !flattened
+                && key.columns.iter().all(|a| *a > 0)
+                && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
+            let keys = by_key.then(|| {
+                t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
+            });
+            st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
+        }
     }
     let rels: Vec<u32> = found.iter().map(|t| t.scan.rt_index).collect();
     let shape = Shape { vars: vars.clone(), out: out.clone(), rels: rels.clone(), ..Shape::default() };
@@ -653,6 +688,50 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
     }
     Ok(Some(rel))
+}
+
+/// The partition key expressions produced by join tree `lp` when every row of each split part agrees on them
+/// (PG `set_joinrel_partition_key_exprs` for FULL JOIN `COALESCE` keys).
+fn join_part_keys(
+    st: &PlannerState,
+    lp: &LogicalPlan,
+    found: &[Table],
+    snap: &pgarbor_catalog::CatalogSnapshot,
+) -> Option<Vec<BoundExpr>> {
+    match &lp.node {
+        LogicalNode::Filter(f) => join_part_keys(st, &f.input, found, snap),
+        LogicalNode::Scan(scan) => {
+            let t = found.iter().find(|t| t.scan.rt_index == scan.rt_index)?;
+            let rel = snap.relation(t.table.oid)?;
+            let key = rel.partition_key.as_ref()?;
+            if !key.columns.iter().all(|a| *a > 0) || keeps_byte_order(st.ctx.env, rel) {
+                return None;
+            }
+            Some(t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect())
+        }
+        LogicalNode::Join(j) => match j.join_type {
+            JoinType::Inner => join_part_keys(st, &j.left, found, snap).or_else(|| join_part_keys(st, &j.right, found, snap)),
+            JoinType::Left | JoinType::Anti | JoinType::Semi => join_part_keys(st, &j.left, found, snap),
+            JoinType::Right | JoinType::RightAnti | JoinType::RightSemi => join_part_keys(st, &j.right, found, snap),
+            JoinType::Full => {
+                let left = join_part_keys(st, &j.left, found, snap)?;
+                let right = join_part_keys(st, &j.right, found, snap)?;
+                if left.len() != right.len() {
+                    return None;
+                }
+                let mut out = Vec::with_capacity(left.len());
+                for (l, r) in left.into_iter().zip(right) {
+                    if l.ty != r.ty || !crate::join::collations_agree(st, l.collation, r.collation) {
+                        return None;
+                    }
+                    let (ty, coll) = (l.ty, l.collation);
+                    out.push(BoundExpr::new(ExprKind::Coalesce(vec![l, r]), ty).collated(coll));
+                }
+                Some(out)
+            }
+        },
+        _ => None,
+    }
 }
 
 /// The columns of a part and of the whole, which are the same rows.
@@ -745,5 +824,155 @@ mod tests {
             assert_eq!(found[0].3.len(), expected, "join_type={join_type:?} left");
             assert_eq!(found[1].3.len(), expected, "join_type={join_type:?} right");
         }
+    }
+
+    #[test]
+    fn tables_accepts_sample_scan_without_subquery() {
+        use pgarbor_sql::ir::{SampleMethod, TableSample};
+        let sample = TableSample {
+            method: SampleMethod::System,
+            percent: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            repeatable: Some(BoundExpr::column(0, 1, 2, TypeId::INT4)),
+        };
+        let mut right = dummy_scan(2);
+        let table = match &mut right.node {
+            LogicalNode::Scan(s) => {
+                let ScanSource::Table { table, .. } = s.source.clone() else { unreachable!() };
+                s.source = ScanSource::Sample { table: table.clone(), sample: Box::new(sample) };
+                table
+            }
+            _ => unreachable!(),
+        };
+        let _ = table;
+        let lp = LogicalPlan {
+            node: LogicalNode::Join(Box::new(LogicalJoin {
+                join_type: JoinType::Inner,
+                left: dummy_scan(1),
+                right,
+                quals: vec![eq_const(2, 7)],
+                lateral: true,
+                above: None,
+                from_list: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        };
+        let mut found = Vec::new();
+        assert!(tables(&lp, 0, false, &[], &mut found));
+        assert_eq!(found.len(), 2);
+    }
+
+    #[test]
+    fn join_part_keys_builds_coalesce_for_full_join() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
+        use pgarbor_catalog::model::{Persistence, RelKind};
+        use pgarbor_catalog::testing;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "fj1".into(),
+                owner: 10,
+                kind: RelKind::PartitionedTable,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_key: Some(PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("a".into())] }),
+                    ..CreateTableExtra::default()
+                },
+            })
+            .map(|_| ())
+        })?;
+        let p1_oid = env.snapshot().user_relations().find(|r| r.name == "fj1").expect("fj1").oid;
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "fj2".into(),
+                owner: 10,
+                kind: RelKind::PartitionedTable,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("b", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_key: Some(PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("b".into())] }),
+                    ..CreateTableExtra::default()
+                },
+            })
+            .map(|_| ())
+        })?;
+        let p2_oid = env.snapshot().user_relations().find(|r| r.name == "fj2").expect("fj2").oid;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let snap = env.snapshot().clone();
+        let make_scan = |rt: u32, oid: Oid, name: &str| LogicalScan {
+            rt_index: rt,
+            source: ScanSource::Table {
+                table: TableRef {
+                    oid,
+                    schema: "public".into(),
+                    name: name.into(),
+                    alias: name.into(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                is_virtual: false,
+            },
+            quals: Vec::new(),
+            policies: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            reads: None,
+        };
+        let s1 = make_scan(1, p1_oid, "fj1");
+        let s2 = make_scan(2, p2_oid, "fj2");
+        let (ScanSource::Table { table: t1_ref, .. }, ScanSource::Table { table: t2_ref, .. }) = (&s1.source, &s2.source) else { unreachable!() };
+        let bounds = st.partition_bounds(snap.relation(p1_oid).unwrap())?;
+        let found = vec![
+            Table { scan: &s1, table: t1_ref, keys: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)], bounds: Rc::clone(&bounds), collations: vec![0], nullable: true },
+            Table { scan: &s2, table: t2_ref, keys: vec![BoundExpr::column(0, 2, 1, TypeId::INT4)], bounds, collations: vec![0], nullable: true },
+        ];
+        let lp = LogicalPlan {
+            node: LogicalNode::Join(Box::new(LogicalJoin {
+                join_type: JoinType::Full,
+                left: LogicalPlan { node: LogicalNode::Scan(Box::new(s1.clone())), vars: Vec::new(), out: Vec::new(), rels: vec![1], level: 0 },
+                right: LogicalPlan { node: LogicalNode::Scan(Box::new(s2.clone())), vars: Vec::new(), out: Vec::new(), rels: vec![2], level: 0 },
+                quals: Vec::new(),
+                lateral: false,
+                above: None,
+                from_list: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        };
+        let keys = join_part_keys(&st, &lp, &found, &snap).expect("coalesce keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(
+            keys[0].kind,
+            ExprKind::Coalesce(vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 2, 1, TypeId::INT4)])
+        );
+        Ok(())
     }
 }

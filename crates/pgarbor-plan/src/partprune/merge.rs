@@ -258,6 +258,11 @@ impl PartitionBounds {
                 Some(y) => {
                     let mut keys = x.keys.clone();
                     keys.add(&y.keys);
+                    // PG `process_outer_partition` / `process_inner_partition` / `merge_default_partitions`:
+                    // a merged partition acts as default only if both sides are default or an outer join keeps a default side.
+                    keys.default = (x.keys.default && y.keys.default)
+                        || (x.keys.default && keep_a)
+                        || (y.keys.default && keep_b);
                     let places = x.places.iter().zip(&y.places).map(|(p, q)| p.or(*q)).collect();
                     joined.push(Part { keys, places });
                 }
@@ -283,13 +288,13 @@ mod tests {
         partition::KeyOrder { ty: TypeId::INT4, by: TypeId::INT4, collation: 0, cmp_proc: 0 }
     }
 
-    fn range_bounds(parts: Vec<pgarbor_common::Oid>, ranges: Vec<(i32, i32)>, default: Option<usize>) -> PartitionBounds {
+    fn range_bounds(parts: Vec<pgarbor_common::Oid>, ranges: Vec<(Option<usize>, i32, i32)>, default: Option<usize>) -> PartitionBounds {
         let mut bounds = Vec::new();
         let mut owners = vec![None];
-        for (idx, (lo, hi)) in ranges.into_iter().enumerate() {
+        for (owner, lo, hi) in ranges {
             bounds.push(vec![RangeDatum::Value(Datum::Int4(lo))]);
             bounds.push(vec![RangeDatum::Value(Datum::Int4(hi))]);
-            owners.push(Some(idx));
+            owners.push(owner);
             owners.push(None);
         }
         PartitionBounds { parts, default, null: None, keys: vec![int_key()], bounds: Bounds::Range { bounds, owners } }
@@ -325,7 +330,7 @@ mod tests {
     #[test]
     fn default_partition_trails_non_default_even_with_merged_ranges() -> Result<()> {
         let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
-        let like = range_bounds(vec![10, 11], vec![(200, 300)], Some(0));
+        let like = range_bounds(vec![10, 11], vec![(Some(1), 200, 300)], Some(0));
         let default_with_low_range = Part {
             keys: Keys {
                 values: Vec::new(),
@@ -347,6 +352,24 @@ mod tests {
         let side = Side { parts: vec![default_with_low_range, non_default_high], named: Keys::default() };
         let ordered = side.groups(&env, &like)?;
         assert_eq!(ordered, vec![vec![Some(1)], vec![Some(0)]]);
+        Ok(())
+    }
+
+    #[test]
+    fn inner_join_merged_default_sorts_by_matched_range_outer_keeps_default_trailing() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        // a: p0=DEFAULT, p1=[200, 300)
+        // b: p0=[100, 150), p1=[200, 300)
+        let a_bounds = range_bounds(vec![10, 11], vec![(Some(1), 200, 300)], Some(0));
+        let b_bounds = range_bounds(vec![20, 21], vec![(Some(0), 100, 150), (Some(1), 200, 300)], None);
+        let side_a = a_bounds.side(0, 2, &[0, 1]);
+        let side_b = b_bounds.side(1, 2, &[0, 1]);
+
+        let inner = a_bounds.merge_sides(&env, side_a.clone(), side_b.clone(), false, false)?.expect("inner merges");
+        assert_eq!(inner.groups(&env, &a_bounds)?, vec![vec![Some(0), Some(0)], vec![Some(1), Some(1)]]);
+
+        let left = a_bounds.merge_sides(&env, side_a, side_b, true, false)?.expect("left merges");
+        assert_eq!(left.groups(&env, &a_bounds)?, vec![vec![Some(1), Some(1)], vec![Some(0), Some(0)]]);
         Ok(())
     }
 }
