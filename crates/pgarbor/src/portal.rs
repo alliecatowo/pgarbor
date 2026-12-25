@@ -1068,11 +1068,22 @@ impl Session {
         if !cursors::has_new_holdable(self.session_key()) {
             return Ok(false);
         }
-        self.current_txn_mut()?.begin_statement()?;
-        let env = self.refresh_env()?;
-        let (held, side) = self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), cursors::hold_declared)?;
-        self.pending_notices.extend(side.notices);
-        Ok(held)
+        let mut attempt = 0;
+        let queued = self.pending_notices.len();
+        loop {
+            attempt += 1;
+            self.pending_notices.truncate(queued);
+            self.current_txn_mut()?.begin_statement()?;
+            let env = self.refresh_env()?;
+            match self.with_exec("COMMIT", &env, Vec::new(), Vec::new(), cursors::hold_declared) {
+                Ok((held, side)) => {
+                    self.pending_notices.extend(side.notices);
+                    return Ok(held);
+                }
+                Err(e) if attempt < MAX_CATALOG_ATTEMPTS && is_catalog_retry(&e) => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// SQL `FETCH` / `MOVE`.
