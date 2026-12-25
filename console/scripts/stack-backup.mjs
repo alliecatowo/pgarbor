@@ -5,6 +5,12 @@ import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { Client } from "pg";
 
+function publish(path, data) {
+  const temp = path + "." + randomBytes(12).toString("hex") + ".tmp";
+  writeFileSync(temp, JSON.stringify(data) + "\n", { flag: "wx", mode: 0o600 });
+  renameSync(temp, path);
+}
+
 export async function archiveStack({
   mode,
   file,
@@ -41,28 +47,40 @@ export async function archiveStack({
   if (mode === "backup-status") {
     privatePath(latest);
     const receipt = JSON.parse(readFileSync(latest, "utf8"));
-    const now = Date.now();
-    const started = Date.parse(receipt.started);
-    const verified = Date.parse(receipt.verified);
-    const age = now - started;
-    if (
-      receipt.origin !== origin ||
-      receipt.issuer !== issuer ||
-      receipt.archive !== archive ||
-      receipt.recipient !== recipient ||
-      !Number.isFinite(age) ||
-      !Number.isFinite(verified) ||
-      verified < started ||
-      verified > now ||
-      age < 0 ||
-      age > maxAgeHours * 3600000
-    )
+    if (!/^pgarbor-[0-9a-f-]{36}\.dump\.age$/.test(receipt.object))
       throw Error();
-    execFileSync(
-      "bash",
-      ["scripts/recovery.sh", "verify", receipt.object, receipt.digest],
-      { env, stdio: "pipe" },
-    );
+    let ok = false;
+    try {
+      const now = Date.now();
+      const started = Date.parse(receipt.started);
+      const verified = Date.parse(receipt.verified);
+      const age = now - started;
+      if (
+        receipt.origin !== origin ||
+        receipt.issuer !== issuer ||
+        receipt.archive !== archive ||
+        receipt.recipient !== recipient ||
+        !Number.isFinite(age) ||
+        !Number.isFinite(verified) ||
+        verified < started ||
+        verified > now ||
+        age < 0 ||
+        age > maxAgeHours * 3600000
+      )
+        throw Error();
+      execFileSync(
+        "bash",
+        ["scripts/recovery.sh", "verify", receipt.object, receipt.digest],
+        { env, stdio: "pipe" },
+      );
+      ok = true;
+    } finally {
+      // Each archive has its own result. A slow check cannot overwrite a newer backup.
+      publish(file("coverage.json." + receipt.object), {
+        checked: Date.now(),
+        ok,
+      });
+    }
     console.log(JSON.stringify(receipt));
     return;
   }
@@ -81,7 +99,7 @@ export async function archiveStack({
     const path = file(role + ".pgpass");
     const expires = new Date(Date.now() + 5 * 60000).toISOString();
     const started = new Date().toISOString();
-    let result;
+    let result, included;
     await db.query(`BEGIN;
       CREATE ROLE ${role} LOGIN PASSWORD '${pass}' VALID UNTIL '${expires}';
       GRANT USAGE ON SCHEMA public TO ${role};
@@ -93,9 +111,20 @@ export async function archiveStack({
         mode: 0o600,
       });
       try {
+        // The inventory and pg_dump must see the same commits, including concurrent builds.
+        await db.query("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY");
+        const {
+          rows: [{ snapshot }],
+        } = await db.query("SELECT pg_export_snapshot() AS snapshot");
+        included = (
+          await db.query(
+            "SELECT id,team,generation FROM public.pga_projects WHERE status='ready'",
+          )
+        ).rows;
         result = execFileSync("bash", ["scripts/recovery.sh", "backup"], {
           env: {
             ...env,
+            PGARBOR_DUMP_SNAPSHOT: snapshot,
             PGHOST: "127.0.0.1",
             PGUSER: role,
             PGPORT: dbPort,
@@ -106,7 +135,11 @@ export async function archiveStack({
           encoding: "utf8",
         }).trim();
       } finally {
-        unlinkSync(path);
+        try {
+          await db.query("ROLLBACK");
+        } finally {
+          unlinkSync(path);
+        }
       }
     } finally {
       await db.query(`REVOKE SELECT ON public.organization,public.team,public.pga_projects,public.pga_events FROM ${role};
@@ -119,7 +152,7 @@ export async function archiveStack({
       !/^[0-9a-f]{64}$/.test(digest)
     )
       throw Error();
-    const receipt = JSON.stringify({
+    const receipt = {
       started,
       verified: new Date().toISOString(),
       origin,
@@ -128,13 +161,27 @@ export async function archiveStack({
       recipient,
       object,
       digest,
-    });
+    };
     const record = file(object + ".json");
-    writeFileSync(record, receipt + "\n", { flag: "wx", mode: 0o600 });
-    const temp = file(role + ".tmp");
-    writeFileSync(temp, receipt + "\n", { flag: "wx", mode: 0o600 });
-    renameSync(temp, latest);
-    console.log(receipt);
+    writeFileSync(record, JSON.stringify(receipt) + "\n", {
+      flag: "wx",
+      mode: 0o600,
+    });
+    publish(file("coverage.json." + object), {
+      checked: Date.parse(receipt.verified),
+      ok: true,
+    });
+    publish(latest, receipt);
+    publish(file("coverage.json"), {
+      origin,
+      issuer,
+      object,
+      started: Date.parse(started),
+      verified: Date.parse(receipt.verified),
+      maxAgeHours,
+      included,
+    });
+    console.log(JSON.stringify(receipt));
   } finally {
     await db.end();
   }

@@ -68,3 +68,19 @@ The operator can archive a running stack without stopping the worker. Each archi
 The backup command checks the database binding, serializes writers and creates a temporary read-only login for the four tables. The password expires after five minutes. Normal completion and handled failures remove the role and passfile. After an abrupt host failure check for abandoned `pga_backup_*` roles and passfiles. A failed upload can leave an object without a receipt.
 
 The status command checks the current identity, destination, recipient and age since the dump began. It reads the entire encrypted object back and compares SHA-256, so budget for storage reads and egress. An unavailable or stale backup exits nonzero. A successful read-back cannot prove the recovery key works. Run the [isolated restore procedure](README.md#recover-private-projects) regularly with the independently retained `object` and `digest`. The stack check exercises this procedure on disposable storage and compares the restored project with the browser download byte for byte.
+
+## Check team coverage
+
+In **Teams → Database projects**, owners and admins who belong to the team can expand the backup summary. Choose **Refresh projects** after an operator check. Times use UTC. Only ready projects count toward coverage.
+
+| Console status | What it means |
+| --- | --- |
+| Backup coverage unavailable | The stack has no usable report for this origin and issuer. Run a new backup after upgrading from an older release. |
+| Backup verified | All ready projects were in the archive and its most recent recorded checksum check passed within the policy window. |
+| Partial backup | Some ready projects were missing from the archive. Expand the summary to identify them and run another backup. |
+| Backup overdue | The archive has aged beyond the limit set when it was written. |
+| Backup check failed | A subsequent receipt or storage check failed. Investigate with the operator before relying on the copy. |
+
+The report and the encrypted dump use the same PostgreSQL snapshot. A build completed later stays outside the archive until the next backup. The console matches the team, project ID and build generation. Queued and failed jobs have no ready image to recover.
+
+The Next.js server reads local `coverage.json` and a per-archive check result from the private state directory. Protect these files with the receipts. Each team receives only the matching project IDs, timestamps and status. The console does not contact storage. Schedule `backup-status` to detect changes after upload. A green checksum alone cannot establish that decryption and restore will succeed.

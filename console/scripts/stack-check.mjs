@@ -167,9 +167,44 @@ try {
     "verify",
     await (await downloaded).path(),
   ]);
-  await checkArchive({ env, file, download: await (await downloaded).path() });
+  await expect(page.getByText(/Backup coverage unavailable/)).toBeVisible();
+  await checkArchive({
+    env,
+    file,
+    download: await (await downloaded).path(),
+    inspect: async (label) => {
+      await page.setViewportSize({ width: 390, height: 850 });
+      await click("Refresh projects");
+      const summary = page.locator("summary").filter({ hasText: label });
+      await expect(summary).toBeVisible();
+      if (label === "Backup verified") await summary.click();
+      const panel = page.locator("details").filter({ has: summary });
+      await expect(panel.getByText("Last check")).toBeVisible();
+      await expect(panel.getByText("Canopy", { exact: true })).toBeVisible();
+      expect(
+        await panel.evaluate((el) => el.scrollWidth <= el.clientWidth),
+      ).toBe(true);
+      await page.setViewportSize({ width: 1280, height: 900 });
+      if (label === "Backup verified") {
+        await click("New project");
+        await page.getByLabel("Project name").fill("After archive");
+        await click("Queue project");
+        await expect(
+          page.getByText("Partial backup", { exact: true }),
+        ).toBeVisible({ timeout: 30000 });
+        await expect(page.getByText("1 of 2 included")).toBeVisible();
+        await expect(
+          page
+            .getByRole("listitem")
+            .filter({ hasText: "After archive" })
+            .getByText("Outside archive"),
+        ).toBeVisible();
+      }
+    },
+  });
+
   const tab = context.waitForEvent("page");
-  await link.click();
+  await page.locator('a[href="' + href + '"]').click();
   const snapshot = await tab;
   await snapshot.getByRole("button", { name: "Open private branch" }).click();
   await expect(

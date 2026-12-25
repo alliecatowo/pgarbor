@@ -28,7 +28,11 @@ case "$1" in
     [[ $# == 1 && "${PGARBOR_RECIPIENT:-}" =~ ^age1[a-z0-9]+$ ]] || exit 2
     object="pgarbor-$(node -p 'crypto.randomUUID()').dump.age"
     # Explicit allowlist. Never carry identity grants, OAuth rows or queued jobs.
-    pg_dump -w -Fc --strict-names --no-owner --no-privileges --no-large-objects \
+    snapshot=()
+    if [[ -n "${PGARBOR_DUMP_SNAPSHOT:-}" ]]; then
+      snapshot+=("--snapshot=$PGARBOR_DUMP_SNAPSHOT")
+    fi
+    pg_dump ${snapshot[@]+"${snapshot[@]}"} -w -Fc --strict-names --no-owner --no-privileges --no-large-objects \
       -t public.organization -t public.team -t public.pga_projects -t public.pga_events |
       age -r "$PGARBOR_RECIPIENT" >"$archive"
     digest=$(hash <"$archive")
