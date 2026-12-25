@@ -29,21 +29,95 @@ use pgarbor_common::{BranchId, KvRead, Oid, PgError, RelId, Result, SpaceId, Sql
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::ops::{Bound, Range};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+
+const ROW_SHARDS: usize = 32;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct RowShard(RwLock<HashMap<TableKey, Arc<TableEntry>>>);
+
+/// Per-table row counter state with lock-free mirrors for commit-time slot-counter checks.
+#[derive(Debug)]
+struct TableEntry {
+    /// Mirrors `RowCounters::saved` (`0` = `None`).
+    saved_slot: AtomicU64,
+    /// Mirrors `RowCounters::slot`.
+    current_slot: AtomicU64,
+    /// Mirrors `!RowCounters::gaps.is_empty()`.
+    has_gaps: AtomicBool,
+    counters: Mutex<RowCounters>,
+}
+
+impl TableEntry {
+    fn new(counters: RowCounters) -> TableEntry {
+        let saved = counters.saved.unwrap_or(0);
+        let slot = counters.slot;
+        let has_gaps = !counters.gaps.is_empty();
+        TableEntry {
+            saved_slot: AtomicU64::new(saved),
+            current_slot: AtomicU64::new(slot),
+            has_gaps: AtomicBool::new(has_gaps),
+            counters: Mutex::new(counters),
+        }
+    }
+
+    fn sync_from(&self, c: &RowCounters) {
+        let saved = c.saved.unwrap_or(0);
+        if self.saved_slot.load(Ordering::Relaxed) != saved {
+            self.saved_slot.store(saved, Ordering::Release);
+        }
+        if self.current_slot.load(Ordering::Relaxed) != c.slot {
+            self.current_slot.store(c.slot, Ordering::Release);
+        }
+        let has_gaps = !c.gaps.is_empty();
+        if self.has_gaps.load(Ordering::Relaxed) != has_gaps {
+            self.has_gaps.store(has_gaps, Ordering::Release);
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RowCounters> {
+        self.counters.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn row_shard_index(table: &TableKey) -> usize {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&table.0.0[..8]);
+    let h = u64::from_le_bytes(b)
+        ^ ((u64::from(table.1)) << 32)
+        ^ u64::from(table.2);
+    let mixed = h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    ((mixed >> 59) as usize) & (ROW_SHARDS - 1)
+}
 
 // CONTRACT
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IdAllocator {
-    /// (branch, database, relid) → next row id and slot to hand out.
-    pub(crate) rows: Mutex<HashMap<TableKey, RowCounters>>,
+    /// (branch, database, relid) → next row id and slot to hand out, sharded per table key.
+    shards: Box<[RowShard; ROW_SHARDS]>,
     /// (branch, database) → next OID to hand out.
     pub(crate) oids: Mutex<HashMap<(BranchId, Oid), Oid>>,
     /// Last storage id handed out ([`crate::rowmarks::StorageKey`]).
     storages: AtomicU64,
+    /// Fast-path guard so `storage_of` skips `installed` mutex when no table has been rewritten.
+    has_installed: AtomicBool,
     /// (branch, database, relid) → storage that holds the table's rows, if not the first. Apart from
     /// `rows`: a table gets new storage whether or not its counters were read from the tree.
     installed: Mutex<HashMap<TableKey, u64>>,
+}
+
+impl Default for IdAllocator {
+    fn default() -> IdAllocator {
+        IdAllocator {
+            shards: Box::new(std::array::from_fn(|_| RowShard::default())),
+            oids: Mutex::default(),
+            storages: AtomicU64::new(0),
+            has_installed: AtomicBool::new(false),
+            installed: Mutex::default(),
+        }
+    }
 }
 
 pub(crate) type TableKey = (BranchId, Oid, RelId);
@@ -89,13 +163,23 @@ impl IdAllocator {
 
     /// Forget every counter of `branch` (after reset/delete/restore).
     pub fn forget_branch(&self, branch: &BranchId) {
-        self.tables().retain(|k, _| k.0 != *branch);
-        self.installed().retain(|k, _| k.0 != *branch);
+        for shard in self.shards.iter() {
+            shard.0.write().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
+        }
+        {
+            let mut installed = self.installed();
+            installed.retain(|k, _| k.0 != *branch);
+            self.has_installed.store(!installed.is_empty(), Ordering::Release);
+        }
         self.oids.lock().unwrap_or_else(|e| e.into_inner()).retain(|k, _| k.0 != *branch);
     }
 
-    fn tables(&self) -> MutexGuard<'_, HashMap<TableKey, RowCounters>> {
-        self.rows.lock().unwrap_or_else(|e| e.into_inner())
+    fn shard(&self, table: &TableKey) -> &RowShard {
+        &self.shards[row_shard_index(table)]
+    }
+
+    fn get_entry(&self, table: &TableKey) -> Option<Arc<TableEntry>> {
+        self.shard(table).0.read().unwrap_or_else(|e| e.into_inner()).get(table).cloned()
     }
 
     fn installed(&self) -> MutexGuard<'_, HashMap<TableKey, u64>> {
@@ -103,6 +187,9 @@ impl IdAllocator {
     }
 
     pub(crate) fn storage_of(&self, table: &TableKey) -> u64 {
+        if !self.has_installed.load(Ordering::Acquire) {
+            return 0;
+        }
         self.installed().get(table).copied().unwrap_or(0)
     }
 
@@ -112,7 +199,11 @@ impl IdAllocator {
 
     /// The table's next slot, unless the stored counter covers it.
     pub(crate) fn unsaved_slots(&self, table: &TableKey) -> Option<u64> {
-        self.tables().get(table).filter(|c| c.saved.is_none_or(|s| s < c.slot)).map(|c| c.slot)
+        let map = self.shard(table).0.read().unwrap_or_else(|e| e.into_inner());
+        let entry = map.get(table)?;
+        let saved = entry.saved_slot.load(Ordering::Acquire);
+        let slot = entry.current_slot.load(Ordering::Acquire);
+        (saved == 0 || saved < slot).then_some(slot)
     }
 
     /// [`RowCounters::vacuum_begins`] and the slot the next version gets, at least `next`.
@@ -122,8 +213,9 @@ impl IdAllocator {
         next: u64,
         running: impl FnOnce() -> HashSet<TxnId>,
     ) -> (u64, PageSpace, Vec<Taken>) {
-        match self.tables().get_mut(table) {
-            Some(c) => {
+        match self.get_entry(table) {
+            Some(entry) => {
+                let mut c = entry.lock();
                 let (space, taken) = c.vacuum_begins(&running());
                 (next.max(c.slot), space, taken)
             }
@@ -133,7 +225,8 @@ impl IdAllocator {
 
     /// Replace the table's free slots with those VACUUM found below slot `end`, if its counters are in use.
     pub(crate) fn set_page_space(&self, table: &TableKey, mut space: PageSpace, end: u64) {
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
             // Versions written since VACUUM looked have slots from `end` on.
             space.appended_since(end, c.slot);
             // The page at the end is filled by the counter, which takes over what VACUUM found there.
@@ -145,18 +238,28 @@ impl IdAllocator {
 
     /// Versions ended by a committed transaction: `(slot, transaction, heap-only)`.
     pub(crate) fn versions_ended(&self, table: &TableKey, ended: impl Iterator<Item = (u64, u64, bool)>) {
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
             ended.for_each(|(slot, xid, heap_only)| c.space.ended(slot, xid, heap_only));
         }
     }
 
     pub(crate) fn take_gaps(&self, table: &TableKey) -> Vec<Range<u64>> {
-        self.tables().get_mut(table).map(|c| std::mem::take(&mut c.gaps)).unwrap_or_default()
+        let Some(entry) = self.get_entry(table) else { return Vec::new() };
+        if !entry.has_gaps.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let mut c = entry.lock();
+        let gaps = std::mem::take(&mut c.gaps);
+        entry.has_gaps.store(false, Ordering::Release);
+        gaps
     }
 
     pub(crate) fn slots_saved(&self, table: &TableKey, next: u64) {
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
             c.saved = Some(next);
+            entry.sync_from(&c);
         }
     }
 
@@ -164,14 +267,19 @@ impl IdAllocator {
     /// storage it replaces.
     pub(crate) fn install_storage(&self, table: &TableKey, id: u64, slot: u64) -> u64 {
         // Counters not read yet are read from the tree on first use.
-        if let Some(c) = self.tables().get_mut(table) {
+        if let Some(entry) = self.get_entry(table) {
+            let mut c = entry.lock();
             c.slot = slot;
             c.saved = None;
             c.fill = PageFill::default();
             c.space = PageSpace::default();
             c.target = Target::default();
+            entry.sync_from(&c);
         }
-        self.installed().insert(*table, id).unwrap_or(0)
+        let mut installed = self.installed();
+        let old = installed.insert(*table, id).unwrap_or(0);
+        self.has_installed.store(true, Ordering::Release);
+        old
     }
 }
 
@@ -180,9 +288,15 @@ impl IdAllocator {
 impl IdAllocator {
     /// `(table, next row id, next slot)` of the tables of one database whose counters are loaded.
     pub(crate) fn counters(&self, branch: BranchId, database: Oid) -> Vec<(RelId, u64, u64)> {
-        let tables = self.tables();
-        let of = tables.iter().filter(|(k, _)| k.0 == branch && k.1 == database);
-        of.map(|(k, c)| (k.2, c.rowid, c.slot)).collect()
+        let mut out = Vec::new();
+        for shard in self.shards.iter() {
+            let map = shard.0.read().unwrap_or_else(|e| e.into_inner());
+            for (k, entry) in map.iter().filter(|(k, _)| k.0 == branch && k.1 == database) {
+                let c = entry.lock();
+                out.push((k.2, c.rowid, c.slot));
+            }
+        }
+        out
     }
 
     pub(crate) fn next_oid_of(&self, branch: BranchId, database: Oid) -> Option<Oid> {
@@ -192,25 +306,43 @@ impl IdAllocator {
     /// Never hand out again what a prepared transaction of an earlier run may have used: its rows are not
     /// in the tree the counters are otherwise read from.
     pub(crate) fn reserve_counters(&self, head: &dyn KvRead, table: TableKey, rowid: u64, slot: u64) -> Result<()> {
-        let relid = table.2;
-        let mut tables = self.tables();
-        let c = match tables.entry(table) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(e) => {
-                let stored = match max_rowid(head, relid)? {
-                    None => 1,
-                    Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
-                };
-                let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-                e.insert(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
-            }
-        };
+        let entry = self.get_or_seed_entry(table, || {
+            let relid = table.2;
+            let stored = match max_rowid(head, relid)? {
+                None => 1,
+                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+            };
+            let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+            Ok(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
+        })?;
+        let mut c = entry.lock();
         c.rowid = c.rowid.max(rowid);
         c.slot = c.slot.max(slot);
         c.fill = PageFill::default();
         // Freed slots may be among those it took; they are found again by the next VACUUM.
         c.space = PageSpace::default();
+        entry.sync_from(&c);
         Ok(())
+    }
+
+    fn get_or_seed_entry(
+        &self,
+        table: TableKey,
+        seed: impl FnOnce() -> Result<RowCounters>,
+    ) -> Result<Arc<TableEntry>> {
+        if let Some(entry) = self.get_entry(&table) {
+            return Ok(entry);
+        }
+        // Hold the shard write lock while seeding so two sessions never seed the same counter twice.
+        let mut map = self.shard(&table).0.write().unwrap_or_else(|e| e.into_inner());
+        match map.entry(table) {
+            Entry::Occupied(e) => Ok(Arc::clone(e.get())),
+            Entry::Vacant(e) => {
+                let entry = Arc::new(TableEntry::new(seed()?));
+                e.insert(Arc::clone(&entry));
+                Ok(entry)
+            }
+        }
     }
 
     pub(crate) fn reserve_oid(&self, branch: BranchId, database: Oid, next: Oid) {
@@ -435,27 +567,30 @@ pub(crate) fn place_on_page(
 fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
     let engine = txn.engine();
     let key = (txn.branch(), txn.database(), relid);
-    // The mutex is held while seeding so two sessions never seed the same counter twice.
-    let mut map = engine.ids().tables();
-    let c = match map.entry(key) {
-        Entry::Occupied(e) => e.into_mut(),
-        Entry::Vacant(e) => {
-            let head = engine.branch_head(&key.0, key.1)?;
-            let rowid = match max_rowid(&head.tree, relid)? {
-                None => 1,
-                Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
-            };
-            let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
-            e.insert(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
-        }
+    let entry = engine.ids().get_or_seed_entry(key, || {
+        let head = engine.branch_head(&key.0, key.1)?;
+        let rowid = match max_rowid(&head.tree, relid)? {
+            None => 1,
+            Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
+        };
+        let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
+        let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
+        Ok(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
+    })?;
+    let (taken, should_prune) = {
+        let mut c = entry.lock();
+        let before = c.taken.len();
+        let taken = take(&mut c);
+        entry.sync_from(&c);
+        // Tables that are not vacuumed forget ended transactions here; run session scan outside the lock.
+        let prune = c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two();
+        (taken, prune)
     };
-    let before = c.taken.len();
-    let taken = take(c);
-    // Tables that are not vacuumed forget ended transactions here.
-    if c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two() {
+    if should_prune {
+        let snapshot_next = engine.peek_next_txn_id();
         let running = engine.running_transactions();
-        c.taken.retain(|txn, _| running.contains(txn));
+        let mut c = entry.lock();
+        c.taken.retain(|txn, _| txn.0 >= snapshot_next || running.contains(txn));
     }
     taken
 }
@@ -653,11 +788,48 @@ mod tests {
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
         let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), taken: HashMap::new(), fill: PageFill::default() };
-        a.tables().insert((b1, 1, 16384), counters(7));
-        a.tables().insert((b2, 1, 16384), counters(9));
+        let k1 = (b1, 1, 16384);
+        let k2 = (b2, 1, 16384);
+        a.shard(&k1).0.write().unwrap().insert(k1, Arc::new(TableEntry::new(counters(7))));
+        a.shard(&k2).0.write().unwrap().insert(k2, Arc::new(TableEntry::new(counters(9))));
+        a.install_storage(&k1, 10, 7);
+        assert_eq!(a.storage_of(&k1), 10);
         a.oids.lock().unwrap().insert((b1, 1), 20000);
         a.forget_branch(&b1);
-        assert_eq!(a.tables().len(), 1);
+        let total: usize = a.shards.iter().map(|s| s.0.read().unwrap().len()).sum();
+        assert_eq!(total, 1);
+        assert_eq!(a.storage_of(&k1), 0);
+        assert!(!a.has_installed.load(Ordering::Acquire));
         assert!(a.oids.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn lock_free_slot_and_gap_mirrors_stay_in_sync() {
+        let a = IdAllocator::new();
+        let key = (BranchId([3; 16]), 5, 16384);
+        assert_eq!(a.storage_of(&key), 0);
+        assert_eq!(a.unsaved_slots(&key), None);
+        assert!(a.take_gaps(&key).is_empty());
+
+        let c = RowCounters {
+            rowid: 5,
+            slot: 10,
+            saved: None,
+            space: PageSpace::default(),
+            target: Target::default(),
+            gaps: vec![2..4],
+            taken: HashMap::new(),
+            fill: PageFill::default(),
+        };
+        a.shard(&key).0.write().unwrap().insert(key, Arc::new(TableEntry::new(c)));
+        assert_eq!(a.unsaved_slots(&key), Some(10));
+        assert_eq!(a.take_gaps(&key), vec![2..4]);
+        assert!(a.take_gaps(&key).is_empty());
+
+        a.slots_saved(&key, 100);
+        assert_eq!(a.unsaved_slots(&key), None);
+        a.install_storage(&key, 42, 12);
+        assert_eq!(a.storage_of(&key), 42);
+        assert_eq!(a.unsaved_slots(&key), Some(12));
     }
 }

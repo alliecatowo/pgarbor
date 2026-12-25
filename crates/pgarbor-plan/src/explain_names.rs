@@ -1,12 +1,15 @@
 //! The names EXPLAIN gives to the tables of a plan (PG `select_rtable_names_for_explain`, `ruleutils.c`
 //! `set_rtable_names`), and which member of an inheritance tree stands for its parent in an expression.
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound};
 
 use crate::context::PlannerState;
 use crate::explain::each_node;
-use crate::plan::{AggSplit, AggStrategy, NodeKind, PlanNode, ShownProject, TableRef};
+use crate::plan::{
+    AggSplit, AggStrategy, ConflictPlanAction, CteBodyPlan, KeyEq, MergePlanActionKind, NodeKind, PlanNode,
+    ShownProject, TableRef,
+};
 
 /// The table a leaf node reads and its range entry.
 pub(crate) fn scanned_table(node: &PlanNode) -> Option<(&TableRef, u32)> {
@@ -203,27 +206,334 @@ fn collect_scanned_entries(node: &PlanNode, out: &mut Vec<(u32, u32)>) {
     }
 }
 
-/// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
-/// number. Entries are named by query level in the order the plan reaches the levels, then by their place.
-pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
-    let enable_pwa = st.ctx.options.enable_partitionwise_aggregate;
-    let append_rels = st.append_rels.clone();
-    let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
-    let mut levels: Vec<(u32, BTreeSet<u32>)> = Vec::new();
-    each_node(st, root, &mut |node| {
-        if let Some(app_ptr) = pushed_partial_agg_append(enable_pwa, node) {
-            skip_append_rels.insert(app_ptr);
+/// Collect sub-plan IDs referenced by `node`'s executable expressions (matching `explain_fmt::node_exprs`,
+/// excluding `ExprKind::Grouping::exprs` which PG never executes or visits in `ExplainPreScanNode`) and
+/// `Append::prune` init plans.
+fn owned_exec_subplan_ids(node: &PlanNode, out: &mut Vec<u32>) {
+    let mut exprs: Vec<&BoundExpr> = Vec::new();
+    match &node.kind {
+        NodeKind::Gather(_) => {}
+        NodeKind::Result(n) => {
+            exprs.extend(n.exprs.iter());
+            exprs.extend(n.one_time_filter.iter());
         }
+        NodeKind::SeqScan(n) => {
+            exprs.extend(n.sample.iter().flat_map(|s| s.exprs()));
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::IndexScan(n) => {
+            for k in &n.bounds.eq {
+                match k {
+                    KeyEq::Value(e) | KeyEq::AnyOf(e) => exprs.push(e),
+                    KeyEq::IsNull => {}
+                }
+            }
+            if let Some(r) = &n.bounds.lower {
+                exprs.push(&r.value);
+            }
+            if let Some(r) = &n.bounds.upper {
+                exprs.push(&r.value);
+            }
+            exprs.extend(n.method.iter().flat_map(|m| m.values()));
+            exprs.extend(n.index_cond.iter());
+            exprs.extend(n.method.iter().flat_map(|m| &m.order_by));
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::BitmapHeapScan(n) => {
+            exprs.extend(n.recheck.iter());
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            exprs.extend(n.probes.iter().filter_map(|p| p.test.value()));
+            exprs.extend(n.bounds.iter().flat_map(|b| b.values()));
+        }
+        NodeKind::BitmapAnd(_) | NodeKind::BitmapOr(_) => {}
+        NodeKind::ForeignScan(s) => exprs.extend(s.filter.iter()),
+        NodeKind::VirtualScan(n) => {
+            for (_, e) in &n.eq_filters {
+                exprs.push(e);
+            }
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::ValuesScan(n) => {
+            for row in &n.rows {
+                exprs.extend(row.iter());
+            }
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::FunctionScan(n) => {
+            for f in &n.funcs {
+                exprs.push(&f.expr);
+            }
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::CteScan(n) => exprs.extend(n.filter.iter()),
+        NodeKind::WorkTableScan(n) => exprs.extend(n.filter.iter()),
+        NodeKind::TransitionScan(n) => exprs.extend(n.filter.iter()),
+        NodeKind::Filter(n) => exprs.push(&n.predicate),
+        NodeKind::BindCtes(n) => exprs.extend(n.binds.iter().flat_map(|b| &b.params)),
+        NodeKind::Project(n) => exprs.extend(n.exprs.iter()),
+        NodeKind::ProjectSet(n) => exprs.extend(n.exprs.iter()),
+        NodeKind::NestedLoop(n) => {
+            exprs.extend(n.inner_params.iter());
+            exprs.extend(n.qual.iter());
+        }
+        NodeKind::HashJoin(n) => {
+            exprs.extend(n.outer_keys.iter());
+            exprs.extend(n.inner_keys.iter());
+            exprs.extend(n.qual.iter());
+        }
+        NodeKind::MergeJoin(n) => {
+            for k in n.left_keys.iter().chain(n.right_keys.iter()) {
+                exprs.push(&k.expr);
+            }
+            exprs.extend(n.qual.iter());
+        }
+        NodeKind::Aggregate(n) => {
+            exprs.extend(n.group_keys.iter());
+            for a in &n.aggs {
+                exprs.extend(a.args.iter());
+                exprs.extend(a.direct_args.iter());
+                exprs.extend(a.filter.iter());
+                for s in &a.order_by {
+                    exprs.push(&s.expr);
+                }
+            }
+            exprs.extend(n.having.iter());
+        }
+        NodeKind::WindowAgg(n) => {
+            exprs.extend(n.partition_by.iter());
+            for s in &n.order_by {
+                exprs.push(&s.expr);
+            }
+            for b in [&n.frame.start, &n.frame.end] {
+                match b {
+                    FrameBound::Preceding(e) | FrameBound::Following(e) => exprs.push(e),
+                    FrameBound::UnboundedPreceding | FrameBound::CurrentRow | FrameBound::UnboundedFollowing => {}
+                }
+            }
+            for f in &n.funcs {
+                exprs.extend(f.args.iter());
+                exprs.extend(f.filter.iter());
+            }
+            exprs.extend(n.run_condition.iter());
+            exprs.extend(n.filter.iter());
+        }
+        NodeKind::Sort(n) => {
+            for s in &n.keys {
+                exprs.push(&s.expr);
+            }
+        }
+        NodeKind::Limit(n) => {
+            exprs.extend(n.count.iter());
+            exprs.extend(n.offset.iter());
+            for s in &n.ties_keys {
+                exprs.push(&s.expr);
+            }
+        }
+        NodeKind::ModifyTable(n) => {
+            if let Some(ins) = &n.insert {
+                for (_, e) in ins.defaults.iter().chain(ins.generated.iter()) {
+                    exprs.push(e);
+                }
+                if let Some(cs) = &ins.on_conflict {
+                    if let ConflictPlanAction::DoUpdate { assignments, where_ } = &cs.action {
+                        for (_, e) in assignments {
+                            exprs.push(e);
+                        }
+                        exprs.extend(where_.iter());
+                    }
+                }
+            }
+            if let Some(upd) = &n.update {
+                for (_, e) in upd.assignments.iter().chain(upd.generated.iter()) {
+                    exprs.push(e);
+                }
+            }
+            exprs.extend(n.returning.iter());
+            if let Some(mg) = &n.merge {
+                exprs.extend(mg.on_condition.iter());
+                for action in &mg.actions {
+                    exprs.extend(action.condition.iter());
+                    match &action.kind {
+                        MergePlanActionKind::Update(u) => {
+                            for (_, e) in u.assignments.iter().chain(&u.generated) {
+                                exprs.push(e);
+                            }
+                        }
+                        MergePlanActionKind::Insert { values, spec } => {
+                            exprs.extend(values.iter());
+                            for (_, e) in spec.defaults.iter().chain(&spec.generated) {
+                                exprs.push(e);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (_, _, e) in &n.target.checks {
+                exprs.push(e);
+            }
+            exprs.extend(n.target.wco.iter().map(|w| &w.expr));
+        }
+        NodeKind::Memoize(_)
+        | NodeKind::Distinct(_)
+        | NodeKind::SetOp(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::LockRows(_) => {}
+        NodeKind::Append(n) => {
+            exprs.extend(n.merge.iter().map(|k| &k.expr));
+            if let Some(prune) = &n.prune {
+                prune.init_plans(out);
+            }
+        }
+    }
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| match &x.kind {
+            ExprKind::Grouping(_) => false,
+            ExprKind::SubPlan(sp) => {
+                out.push(sp.plan_id);
+                true
+            }
+            _ => true,
+        });
+    }
+}
+
+/// True when `node` (skipping unshown `Project` / `Filter` wrappers) is a `UNION ALL` `Append`
+/// (empty `rels` or an empty setop level range table, not partitionwise, and without an intermediate
+/// partitioned parent in `append_rels`).
+fn is_union_all_append(
+    range_names: &[Vec<(String, Vec<String>)>],
+    append_rels: &BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    mut node: &PlanNode,
+) -> bool {
+    loop {
+        match &node.kind {
+            NodeKind::Project(p) if p.shown.is_none() => node = &p.input,
+            NodeKind::Filter(f) if !f.gate => node = &f.input,
+            NodeKind::Append(a) => {
+                return node_is_union_all_append(range_names, append_rels, node, a);
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn node_is_union_all_append(
+    range_names: &[Vec<(String, Vec<String>)>],
+    append_rels: &BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    node: &PlanNode,
+    a: &crate::plan::AppendNode,
+) -> bool {
+    let empty_level = range_names.get(node.level as usize).is_some_and(Vec::is_empty);
+    (a.rels.is_empty() || empty_level)
+        && !a.partitionwise
+        && intermediate_append_parent(append_rels, node).is_none()
+}
+
+/// True when `node` (skipping unshown `Project` / `Filter` wrappers) is a relation/partition `Append`
+/// (non-empty `rels` on a non-empty level range table, or an intermediate partitioned parent in `append_rels`).
+fn is_nested_rel_append(
+    range_names: &[Vec<(String, Vec<String>)>],
+    append_rels: &BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    mut node: &PlanNode,
+) -> bool {
+    loop {
+        match &node.kind {
+            NodeKind::Project(p) if p.shown.is_none() => node = &p.input,
+            NodeKind::Filter(f) if !f.gate => node = &f.input,
+            NodeKind::Append(a) => {
+                let empty_level = range_names.get(node.level as usize).is_some_and(Vec::is_empty);
+                return (!a.rels.is_empty() && !empty_level)
+                    || intermediate_append_parent(append_rels, node).is_some();
+            }
+            _ => return false,
+        }
+    }
+}
+
+fn insert_ordered(buckets: &mut Vec<(u32, BTreeSet<u32>)>, level: u32, iter: impl Iterator<Item = u32>) {
+    if let Some((_, set)) = buckets.iter_mut().find(|(lvl, _)| *lvl == level) {
+        set.extend(iter);
+    } else {
+        buckets.push((level, iter.collect()));
+    }
+}
+
+struct NameCollector<'a> {
+    enable_pwa: bool,
+    range_names: &'a [Vec<(String, Vec<String>)>],
+    append_rels: &'a BTreeMap<(u32, u32), crate::inherit::AppendRel>,
+    skip_append_rels: HashSet<*const PlanNode>,
+    root_level: u32,
+    root_entries: BTreeSet<u32>,
+    primary: Vec<(u32, BTreeSet<u32>)>,
+    union_all_primary: BTreeMap<u32, BTreeSet<u32>>,
+    deferred: BTreeMap<u32, BTreeSet<u32>>,
+    cte_entries: Vec<(u32, BTreeSet<u32>)>,
+    subplan_entries: Vec<(u32, BTreeSet<u32>)>,
+    pending_subplans: VecDeque<u32>,
+    pending_ctes: VecDeque<u32>,
+}
+
+#[derive(Clone, Copy)]
+enum Bucket {
+    Primary,
+    UnionAll,
+    Deferred,
+    Cte,
+    SubPlan,
+}
+
+impl<'a> NameCollector<'a> {
+    fn record(&mut self, level: u32, shown: impl IntoIterator<Item = u32>, bucket: Bucket) {
+        let mut iter = shown.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        match bucket {
+            Bucket::Primary if level == self.root_level => self.root_entries.extend(iter),
+            Bucket::Primary => insert_ordered(&mut self.primary, level, iter),
+            Bucket::UnionAll => self.union_all_primary.entry(level).or_default().extend(iter),
+            Bucket::Deferred => self.deferred.entry(level).or_default().extend(iter),
+            Bucket::Cte => insert_ordered(&mut self.cte_entries, level, iter),
+            Bucket::SubPlan => insert_ordered(&mut self.subplan_entries, level, iter),
+        }
+    }
+
+    fn walk(&mut self, node: &PlanNode, bucket: Bucket) {
+        if let Some(app_ptr) = pushed_partial_agg_append(self.enable_pwa, node) {
+            self.skip_append_rels.insert(app_ptr);
+        }
+        if let NodeKind::BindCtes(b) = &node.kind {
+            self.pending_ctes.extend(b.binds.iter().map(|bind| bind.cte_id));
+        }
+        let mut subplans = Vec::new();
+        owned_exec_subplan_ids(node, &mut subplans);
+        self.pending_subplans.extend(subplans);
+
+        // PG `flatten_simple_union_all` (`prepjointree.c:3097`) keeps the outer subquery RTE as the
+        // flattened `Append`'s `apprelids`, so it consumes the base alias before the child scans.
+        if let NodeKind::Project(p) = &node.kind {
+            if p.shown.is_none()
+                && let Some(scan) = &p.scan
+                && is_union_all_append(self.range_names, self.append_rels, &p.input)
+            {
+                self.record(scan.level, [scan.rt_index], bucket);
+            }
+        }
+
         let mut level = node.level;
         let shown: Vec<u32> = match &node.kind {
             NodeKind::Append(a) => {
                 if !a.rels.is_empty() {
-                    if skip_append_rels.contains(&std::ptr::from_ref(node)) {
+                    if self.skip_append_rels.contains(&std::ptr::from_ref(node)) {
                         Vec::new()
                     } else {
                         a.rels.clone()
                     }
-                } else if let Some(parent) = intermediate_append_parent(&append_rels, node) {
+                } else if let Some(parent) = intermediate_append_parent(self.append_rels, node) {
                     vec![parent]
                 } else {
                     Vec::new()
@@ -236,26 +546,162 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 let members = m.target.members.iter().map(|m| m.rt).filter(|rt| !removed || scanned.contains(rt));
                 members.chain([m.target.rt]).collect()
             }
-            _ => named_entry(node).map(|(of, rt)| {
-                level = of;
-                rt
-            })
-            .into_iter()
-            .collect(),
+            _ => named_entry(node)
+                .map(|(of, rt)| {
+                    level = of;
+                    rt
+                })
+                .into_iter()
+                .collect(),
         };
-        if shown.is_empty() {
-            return;
+        self.record(level, shown, bucket);
+
+        let union_all = matches!(&node.kind, NodeKind::Append(a) if node_is_union_all_append(self.range_names, self.append_rels, node, a));
+        for child in node.children() {
+            // In PG 18.7, flattened `UNION ALL` branches are expanded into `rtable` ahead of nested
+            // relation `Append` branches (e.g. `partition_prune:2939,2986`: `ab_1..ab_9` before `ab_11..ab_13`).
+            let child_bucket = match bucket {
+                Bucket::Primary if union_all && is_nested_rel_append(self.range_names, self.append_rels, child) => {
+                    Bucket::Deferred
+                }
+                Bucket::Primary if union_all => Bucket::UnionAll,
+                other => other,
+            };
+            self.walk(child, child_bucket);
         }
-        match levels.iter_mut().find(|(known, _)| *known == level) {
-            Some((_, known)) => known.extend(shown),
-            None => levels.push((level, shown.into_iter().collect())),
+    }
+}
+
+/// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
+/// number. Entries are named in query-level (`rtable`) order, then by their place within the level.
+pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
+    let enable_pwa = st.ctx.options.enable_partitionwise_aggregate;
+    let root_level = root.level;
+    let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
+    let (root_entries, primary, union_all_primary, deferred, cte_entries, subplan_entries) = {
+        let mut collector = NameCollector {
+            enable_pwa,
+            range_names: &st.range_names,
+            append_rels: &st.append_rels,
+            skip_append_rels: HashSet::new(),
+            root_level,
+            root_entries: BTreeSet::new(),
+            primary: Vec::new(),
+            union_all_primary: BTreeMap::new(),
+            deferred: BTreeMap::new(),
+            cte_entries: Vec::new(),
+            subplan_entries: Vec::new(),
+            pending_subplans: VecDeque::new(),
+            pending_ctes: VecDeque::new(),
+        };
+        collector.walk(root, Bucket::Primary);
+        // Save main-query subplans so CTE bodies are drained first in FIFO order (matching PG 18.7
+        // `planner.c:568-575`: `CTE x` claims bare `returning_e2` ahead of `SubPlan 2`/`SubPlan 3`
+        // in `returning:1023`, while root-level `CTE Scan on test` stays ahead of `WorkTable Scan`).
+        let root_subplans = std::mem::take(&mut collector.pending_subplans);
+        collector.pending_ctes.extend(0..st.ctes.len() as u32);
+        let mut visited_ctes = HashSet::new();
+        let mut visited_subplans = HashSet::new();
+        loop {
+            let mut progressed = false;
+            while let Some(cte_id) = collector.pending_ctes.pop_front() {
+                let idx = cte_id as usize;
+                if !visited_ctes.insert(idx) {
+                    continue;
+                }
+                if let Some(cte) = st.ctes.get(idx) {
+                    progressed = true;
+                    match &cte.body {
+                        CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => collector.walk(n, Bucket::Cte),
+                        CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                            collector.walk(non_recursive, Bucket::Cte);
+                            collector.walk(recursive, Bucket::Cte);
+                        }
+                    }
+                }
+            }
+            while let Some(sub_id) = collector.pending_subplans.pop_front() {
+                let idx = sub_id as usize;
+                if !visited_subplans.insert(idx) {
+                    continue;
+                }
+                if let Some(sub) = st.subplans.get(idx) {
+                    progressed = true;
+                    collector.walk(&sub.plan, Bucket::Cte);
+                }
+            }
+            if !progressed {
+                break;
+            }
         }
-    });
+        // Drain main-query subplans with uncorrelated (`n_params == 0`) fallback blocks first in
+        // ascending plan-id order, then reachable root subplans in FIFO order (matching PG 18.7
+        // `planner.c:568-575`: `InitPlan 1` ahead of `InitPlan 2` in `rowsecurity_sje`, and
+        // `SubPlan 2` ahead of `SubPlan 3` in `returning:1023`), while correlated subplans referenced
+        // only inside `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
+        for (i, sub) in st.subplans.iter().enumerate() {
+            if sub.n_params == 0 {
+                collector.pending_subplans.push_back(i as u32);
+            }
+        }
+        collector.pending_subplans.extend(root_subplans);
+        loop {
+            let mut progressed = false;
+            while let Some(sub_id) = collector.pending_subplans.pop_front() {
+                let idx = sub_id as usize;
+                if !visited_subplans.insert(idx) {
+                    continue;
+                }
+                if let Some(sub) = st.subplans.get(idx) {
+                    progressed = true;
+                    collector.walk(&sub.plan, Bucket::SubPlan);
+                }
+            }
+            while let Some(cte_id) = collector.pending_ctes.pop_front() {
+                let idx = cte_id as usize;
+                if !visited_ctes.insert(idx) {
+                    continue;
+                }
+                if let Some(cte) = st.ctes.get(idx) {
+                    progressed = true;
+                    match &cte.body {
+                        CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => collector.walk(n, Bucket::Cte),
+                        CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                            collector.walk(non_recursive, Bucket::Cte);
+                            collector.walk(recursive, Bucket::Cte);
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        skip_append_rels = collector.skip_append_rels;
+        (
+            collector.root_entries,
+            collector.primary,
+            collector.union_all_primary,
+            collector.deferred,
+            collector.cte_entries,
+            collector.subplan_entries,
+        )
+    };
+    let _ = skip_append_rels;
     // How often a number was put behind each name.
     let mut names: HashMap<String, u32> = HashMap::new();
     let mut given: HashMap<(u32, u32), String> = HashMap::new();
-    for (level, entries) in levels {
+    for (level, entries) in std::iter::once((root_level, root_entries))
+        .chain(primary)
+        .chain(union_all_primary)
+        .chain(deferred)
+        .chain(cte_entries)
+        .chain(subplan_entries)
+    {
         for rt in entries {
+            if given.contains_key(&(level, rt)) {
+                continue;
+            }
             let at = usize::try_from(rt).ok().and_then(|rt| rt.checked_sub(1));
             let Some((name, _)) = at.and_then(|at| st.range_names.get_mut(level as usize)?.get_mut(at)) else { continue };
             if name.is_empty() {
@@ -477,6 +923,196 @@ mod tests {
         assert_eq!(q1.table.alias, "pagg_tab_para");
         assert_eq!(q2.table.alias, "pagg_tab_para_1");
     }
+
+    #[test]
+    fn rtable_order_grouping_union_all_and_partitioned_update_stand_ins() {
+        use crate::context::{PlanContext, PlanOptions};
+        use crate::explain_fmt::{render, ExplainSession};
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::{ExplainFormat, ExplainOptions};
+
+        let (mut kv, mut env) = testing::bootstrapped().expect("bootstrapped");
+        for ddl in [
+            "create table ec1 (f1 int4 primary key, f2 int4, ff int8)",
+            "create index ec1_expr1 on ec1 ((ff + 1))",
+            "create index ec1_expr2 on ec1 ((ff + 2 + 1))",
+            "create index ec1_expr3 on ec1 ((ff + 3 + 1))",
+            "create index ec1_expr4 on ec1 ((ff + 4))",
+            "create table gstest5 (id integer primary key, v integer)",
+            "create table ab (a int not null, b int not null) partition by list (a)",
+            "create table ab_a1 partition of ab for values in (1) partition by list (b)",
+            "create table ab_a1_b1 partition of ab_a1 for values in (1)",
+            "create table ab_a1_b2 partition of ab_a1 for values in (2)",
+            "create table ab_a1_b3 partition of ab_a1 for values in (3)",
+            "create table ab_a2 partition of ab for values in (2) partition by list (b)",
+            "create table ab_a2_b1 partition of ab_a2 for values in (1)",
+            "create table ab_a2_b2 partition of ab_a2 for values in (2)",
+            "create table ab_a2_b3 partition of ab_a2 for values in (3)",
+            "create table ab_a3 partition of ab for values in (3) partition by list (b)",
+            "create table ab_a3_b1 partition of ab_a3 for values in (1)",
+            "create table ab_a3_b2 partition of ab_a3 for values in (2)",
+            "create table ab_a3_b3 partition of ab_a3 for values in (3)",
+            "create index on ab (a)",
+            "create table xy_1 (x int, y int)",
+            "create table int4_tbl (f1 int4)",
+            "create table inhpar (f1 int primary key, f2 name) partition by range (f1)",
+            "create table inhcld1 partition of inhpar for values from (1) to (5)",
+            "create table inhcld2 partition of inhpar for values from (5) to (100)",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                pgarbor_sql::ir::BoundStatement::CreateIndex(s) => t.create_index(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("ddl");
+            env = next;
+        }
+        let explain = |sql: &str, verbose: bool, tweak: &dyn Fn(&mut PlanOptions)| -> String {
+            let raw = pgarbor_sql::parse_one(sql).expect("parse");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".into() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind");
+            let mut options = PlanOptions {
+                for_explain: true,
+                verbose,
+                ..PlanOptions::default()
+            };
+            tweak(&mut options);
+            let ctx = PlanContext {
+                env: &env,
+                param_types: Vec::new(),
+                param_values: None,
+                options,
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let plan = crate::plan(&bound.statement, &ctx).expect("plan");
+            let opts = ExplainOptions {
+                format: ExplainFormat::Text,
+                costs: false,
+                verbose,
+                ..ExplainOptions::default()
+            };
+            render(&plan, &opts, &ExplainSession::default()).expect("render").join("\n")
+        };
+
+        // 1. equivclass:307 & 369: base ec1 keeps bare alias; union children take _1.._3, _4.._6.
+        let ec307 = explain(
+            "select * from ec1, \
+             (select ff + 1 as x from (select ff + 2 as ff from ec1 union all select ff + 3 as ff from ec1) ss0 \
+              union all select ff + 4 as x from ec1) as ss1, \
+             (select ff + 1 as x from (select ff + 2 as ff from ec1 union all select ff + 3 as ff from ec1) ss0 \
+              union all select ff + 4 as x from ec1) as ss2 \
+             where ss1.x = ec1.f1 and ss1.x = ss2.x and ec1.ff = 42::int8",
+            false,
+            &|o| {
+                o.enable_hashjoin = false;
+                o.enable_nestloop = false;
+                o.enable_mergejoin = true;
+            },
+        );
+        assert!(ec307.contains("on ec1\n") || ec307.ends_with("on ec1"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr2 on ec1 ec1_1"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr3 on ec1 ec1_2"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr4 on ec1 ec1_3"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr2 on ec1 ec1_4"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr3 on ec1 ec1_5"), "ec307:\n{ec307}");
+        assert!(ec307.contains("ec1_expr4 on ec1 ec1_6"), "ec307:\n{ec307}");
+        assert!(!ec307.contains("Seq Scan on ec1 ec1_6"), "base ec1 should not be ec1_6:\n{ec307}");
+        assert!(!ec307.contains("ec1_pkey on ec1 ec1_6"), "base ec1 should not be ec1_6:\n{ec307}");
+
+        let ec369 = explain(
+            "select * from ec1, \
+             (select ff + 1 as x from (select ff + 2 as ff from ec1 union all select ff + 3 as ff from ec1) ss0 \
+              union all select ff + 4 as x from ec1) as ss1 \
+             where ss1.x = ec1.f1 and ec1.ff = 42::int8",
+            false,
+            &|o| {
+                o.enable_hashjoin = false;
+                o.enable_nestloop = false;
+                o.enable_mergejoin = true;
+            },
+        );
+        assert!(ec369.contains("on ec1 ec1_1"), "ec369:\n{ec369}");
+        assert!(ec369.contains("on ec1 ec1_2"), "ec369:\n{ec369}");
+        assert!(ec369.contains("on ec1 ec1_3"), "ec369:\n{ec369}");
+        assert!(ec369.contains("Seq Scan on ec1\n") || ec369.contains("Index Scan using ec1_pkey on ec1\n"), "ec369:\n{ec369}");
+
+        // 2. groupingsets:2405 & 2455: SubPlan 3 keeps bare t2 (GROUPING() subplans do not consume t2/t2_1).
+        let gs = explain(
+            "select grouping((select t1.v from gstest5 t2 where id = t1.id)), \
+             (select t1.v from gstest5 t2 where id = t1.id) as s \
+             from gstest5 t1 group by grouping sets(v, s) \
+             order by case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0 \
+             then (select t1.v from gstest5 t2 where id = t1.id) else null end nulls first",
+            true,
+            &|_| {},
+        );
+        assert!(gs.contains("gstest5 t2\n"), "gs:\n{gs}");
+        assert!(gs.contains("t2.id = t1.id"), "gs:\n{gs}");
+        assert!(!gs.contains("t2_2"), "gs:\n{gs}");
+
+        // 3. partition_prune:2939, 2986, 3045: outer subquery RTE claims bare ab; flattened leaves precede nested Append.
+        let pp2939 = explain(
+            "select * from (select * from ab where a = 1 union all select * from ab) ab where b = (select 1)",
+            false,
+            &|_| {},
+        );
+        assert!(pp2939.contains("ab_a1_b1 ab_11"), "pp2939:\n{pp2939}");
+        assert!(pp2939.contains("ab_a1_b2 ab_12"), "pp2939:\n{pp2939}");
+        assert!(pp2939.contains("ab_a1_b3 ab_13"), "pp2939:\n{pp2939}");
+        assert!(pp2939.contains("Seq Scan on ab_a1_b1 ab_1"), "pp2939:\n{pp2939}");
+        assert!(pp2939.contains("Seq Scan on ab_a3_b3 ab_9"), "pp2939:\n{pp2939}");
+
+        let pp2986 = explain(
+            "select * from (select * from ab where a = 1 union all (values(10,5)) union all select * from ab) ab where b = (select 1)",
+            false,
+            &|_| {},
+        );
+        assert!(pp2986.contains("ab_a1_b1 ab_11"), "pp2986:\n{pp2986}");
+        assert!(pp2986.contains("Seq Scan on ab_a1_b1 ab_1"), "pp2986:\n{pp2986}");
+        assert!(pp2986.contains("Seq Scan on ab_a3_b3 ab_9"), "pp2986:\n{pp2986}");
+
+        let pp3045 = explain(
+            "select * from (select tableoid::regclass,a,b from ab union all select tableoid::regclass,x,y from xy_1 union all select tableoid::regclass,a,b from ab) ab where a = 1 and b = (select -10)",
+            false,
+            &|o| {
+                o.enable_bitmapscan = false;
+                o.enable_indexscan = false;
+            },
+        );
+        assert!(pp3045.contains("Seq Scan on ab_a1_b1 ab_1"), "pp3045:\n{pp3045}");
+        assert!(pp3045.contains("Seq Scan on ab_a1_b3 ab_3"), "pp3045:\n{pp3045}");
+        assert!(pp3045.contains("Seq Scan on xy_1"), "pp3045:\n{pp3045}");
+        assert!(pp3045.contains("Seq Scan on ab_a1_b1 ab_4"), "pp3045:\n{pp3045}");
+        assert!(pp3045.contains("Seq Scan on ab_a1_b3 ab_6"), "pp3045:\n{pp3045}");
+
+        // 4. inherit:2088: partitioned UPDATE assignment SubPlan 1 resolves parent i to first child i_1.
+        let inh = explain(
+            "update inhpar i set (f1, f2) = (select i.f1, i.f2 || '-' from int4_tbl limit 1)",
+            true,
+            &|_| {},
+        );
+        assert!(inh.contains("Output: (i_1.f1), (((i_1.f2)::text || '-'::text))"), "inh:\n{inh}");
+        assert!(inh.contains("Output: i_1.f1, ((i_1.f2)::text || '-'::text)"), "inh:\n{inh}");
+    }
 }
 
 /// By query level and range entry of an inheritance parent: the entry whose name stands for it in the expressions of
@@ -485,6 +1121,19 @@ mod tests {
 pub(crate) fn stand_ins(st: &PlannerState<'_>, node: &PlanNode) -> HashMap<(u32, u32), u32> {
     if st.append_rels.is_empty() {
         return HashMap::new();
+    }
+    // For a partitioned `ModifyTable` (no `Result` wrapper above `Append`), PG attaches assignment
+    // sub-plans to the first partition scan, so parent RTE Vars resolve to that first child (`inherit:2088`).
+    if let NodeKind::ModifyTable(m) = &node.kind {
+        let mut input = &m.input;
+        while let NodeKind::Project(p) = &input.kind
+            && p.shown.is_none()
+        {
+            input = &p.input;
+        }
+        if let NodeKind::Append(a) = &input.kind {
+            return a.children.first().map(|child| collect(st, child)).unwrap_or_default();
+        }
     }
     collect(st, node)
 }

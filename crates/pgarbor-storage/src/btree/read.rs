@@ -3,7 +3,8 @@
 //! Reads never modify anything and work identically on snapshots, write txns and export sinks.
 //! Key order is bytewise (`<[u8] as Ord>`), i.e. memcmp order with shorter-prefix-first.
 use crate::btree::node::{
-    internal_span_key, internal_spans, leaf_spans, span_key, span_value, InternalSpan, LeafSpan, LeafValueRef,
+    internal_child_for_header, internal_header, internal_span_key, internal_spans, leaf_get_direct, leaf_spans,
+    span_key, span_value, InternalSpan, LeafSpan, LeafValueRef,
 };
 use crate::btree::overflow::read_overflow;
 use crate::error;
@@ -46,17 +47,30 @@ pub fn get(src: &dyn PageSource, root: PageId, key: &[u8]) -> Result<Option<Vec<
         if depth > MAX_DEPTH {
             return Err(too_deep(id));
         }
-        match load_node(src, id, expected)? {
-            Loaded::Leaf { page, spans } => {
-                return match spans.binary_search_by(|s| span_key(&page.payload, s).cmp(key)) {
-                    Ok(i) => Ok(Some(materialize(src, span_value(&page.payload, &spans[i]))?)),
-                    Err(_) => Ok(None),
+        let page = src.read_page(id)?;
+        match page.kind {
+            PageKind::Leaf => {
+                if let Some(x) = expected.filter(|x| *x != 0) {
+                    return Err(error::invalid_page(id, format!("expected level {x}, found 0")));
+                }
+                return match leaf_get_direct(id, &page.payload, key)? {
+                    Some(v) => Ok(Some(materialize(src, v)?)),
+                    None => Ok(None),
                 };
             }
-            Loaded::Internal { page, level, first_child, spans } => {
-                let idx = child_index(&page, &spans, key);
-                id = child_of(first_child, &spans, idx);
+            PageKind::Internal => {
+                let (level, first_child, nkeys, slots_end) = internal_header(id, &page.payload)?;
+                if let Some(x) = expected
+                    && x != level
+                {
+                    return Err(error::invalid_page(id, format!("expected level {x}, found {level}")));
+                }
+                let route = internal_child_for_header(id, &page.payload, first_child, nkeys, slots_end, key)?;
+                id = route.child;
                 expected = Some(level - 1);
+            }
+            k => {
+                return Err(error::invalid_page(id, format!("expected a b-tree node, found {} page", k.name())));
             }
         }
     }
@@ -837,5 +851,60 @@ mod tests {
         assert_eq!((k, v), (b"l".to_vec(), Vec::new()));
         // Only root + rightmost leaf (2 pages), zero overflow pages.
         assert_eq!(counted.1.into_inner(), 2);
+    }
+
+    #[test]
+    fn get_direct_enforces_depth_limit_and_corruption_checks() {
+        // Cycle of internal pages: root points to itself at level 2 (Wait: level must decrement,
+        // so build a chain of 66 internal nodes).
+        let mut st = Store::default();
+        let mut child = put_leaf(&mut st, vec![inline("a", "1")]);
+        for lvl in 1..=65u16 {
+            child = put_internal(&mut st, lvl, child, vec![("z", child)]);
+        }
+        let err = get(&st, child, b"a").unwrap_err();
+        assert_eq!(err.sqlstate, pgarbor_common::SqlState::DATA_CORRUPTED);
+        assert_eq!(err.detail.as_deref(), Some("b-tree too deep, possible cycle"));
+
+        // Leaf found where internal level 1 expected.
+        let mut st = Store::default();
+        let leaf = put_leaf(&mut st, vec![inline("a", "1")]);
+        let root = put_internal(&mut st, 2, leaf, vec![("m", leaf)]);
+        let err = get(&st, root, b"a").unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("expected level 1, found 0"));
+
+        // Truncated internal node header.
+        let bad = st.write_new(PageKind::Internal, vec![1, 0, 0]).unwrap();
+        let err = get(&st, bad, b"a").unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("truncated internal header"));
+
+        // Corrupted leaf cell on the probed path with null overflow pointer.
+        let mut bad_leaf = vec![1, 0, 0, 0, 6, 0, 1, 0, 1, 4, 0, 0, 0, b'k'];
+        bad_leaf.extend_from_slice(&0u64.to_le_bytes());
+        let bad_leaf_id = st.write_new(PageKind::Leaf, bad_leaf).unwrap();
+        let err = get(&st, bad_leaf_id, b"k").unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("cell 0 has null overflow pointer"));
+
+        // Corrupted cell out of bounds on the probed path in an internal node.
+        let mut bad_int = put_internal(&mut st, 1, leaf, vec![("m", leaf)]);
+        let mut payload = st.read_page(bad_int).unwrap().payload.clone();
+        payload[12..14].copy_from_slice(&2u16.to_le_bytes());
+        bad_int = st.write_new(PageKind::Internal, payload).unwrap();
+        let err = get(&st, bad_int, b"a").unwrap_err();
+        assert_eq!(err.detail.as_deref(), Some("cell 0 out of bounds"));
+    }
+
+    #[test]
+    fn get_direct_does_not_populate_parsed_cache() {
+        let (st, root, m, _) = build();
+        // Clear any slot collision entries for root, then confirm `get` leaves PARSED untouched
+        // for freshly read pages while returning exact values.
+        let slot = (root.0 % PARSED_SLOTS as u64) as usize;
+        PARSED.with_borrow_mut(|c| c[slot] = None);
+        for (k, v) in &m {
+            assert_eq!(get(&st, root, k).unwrap().as_ref(), Some(v));
+        }
+        let cached = PARSED.with_borrow(|c| c[slot].is_some());
+        assert!(!cached, "btree::read::get must bypass PARSED thread-local cache");
     }
 }

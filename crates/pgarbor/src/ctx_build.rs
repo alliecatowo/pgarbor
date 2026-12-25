@@ -563,8 +563,142 @@ fn columns_to_infos(env: &CatalogEnv, cols: &[ColumnDesc]) -> Result<Vec<ColumnI
     Ok(out)
 }
 
-fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsWrittenFn<'_> {
-    Box::new(move |table| txn.rows_written(table).map(|(rows, versions)| Some(RowsWritten { rows, versions })))
+/// Read-only KV/`ExecTxn` stub for plan-time immutable PL/pgSQL evaluation. Fails closed on any
+/// storage read, write, lock, sequence, or subtransaction call so a function that touches state
+/// cleanly defers to run-time execution.
+struct PlanTimeKv;
+
+fn plan_time_err() -> PgError {
+    PgError::new(
+        pgarbor_common::SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot access database state during plan-time PL/pgSQL evaluation",
+    )
+}
+
+impl pgarbor_common::KvRead for PlanTimeKv {
+    fn get(&self, _key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Err(plan_time_err())
+    }
+
+    fn scan<'a>(
+        &'a self,
+        _lower: std::ops::Bound<&[u8]>,
+        _upper: std::ops::Bound<&[u8]>,
+    ) -> Result<pgarbor_common::KvIter<'a>> {
+        Err(plan_time_err())
+    }
+}
+
+impl pgarbor_common::KvWrite for PlanTimeKv {
+    fn put(&mut self, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(plan_time_err())
+    }
+
+    fn delete(&mut self, _key: &[u8]) -> Result<bool> {
+        Err(plan_time_err())
+    }
+}
+
+impl pgarbor_exec::txn::ExecTxn for PlanTimeKv {
+    fn txn_id(&self) -> u64 { 0 }
+    fn isolation(&self) -> pgarbor_core::IsolationLevel { pgarbor_core::IsolationLevel::ReadCommitted }
+    fn is_read_only(&self) -> bool { true }
+    fn check_interrupts(&self) -> Result<()> { Ok(()) }
+    fn check_writable(&self, _command: &str) -> Result<()> { Err(plan_time_err()) }
+    fn alloc_rowids(&mut self, _relid: pgarbor_common::RelId, _n: u64) -> Result<std::ops::Range<u64>> { Err(plan_time_err()) }
+    fn alloc_slots(&mut self, _relid: pgarbor_common::RelId, _n: u64) -> Result<std::ops::Range<u64>> { Err(plan_time_err()) }
+    fn put_fresh(&mut self, _key: &[u8], _value: &[u8]) -> Result<()> { Err(plan_time_err()) }
+    fn lock_current(&mut self, _key: &[u8], _mode: pgarbor_core::LockMode, _policy: pgarbor_core::WaitPolicy) -> Result<pgarbor_exec::txn::LatestRead> { Err(plan_time_err()) }
+    fn pending_list(&mut self, _index: pgarbor_common::Oid, _change: &mut dyn FnMut(&mut pgarbor_core::PendingList)) {}
+    fn unlock_relation(&mut self, _relid: pgarbor_common::RelId, _mode: pgarbor_core::LockMode) -> Result<()> { Err(plan_time_err()) }
+    fn lock_relation_session(&mut self, _relid: pgarbor_common::RelId, _mode: pgarbor_core::LockMode) -> Result<()> { Err(plan_time_err()) }
+    fn unlock_relation_session(&mut self, _relid: pgarbor_common::RelId, _mode: pgarbor_core::LockMode) -> Result<()> { Err(plan_time_err()) }
+    fn lock_relation(&mut self, _relid: pgarbor_common::RelId, _mode: pgarbor_core::LockMode, _policy: pgarbor_core::WaitPolicy) -> Result<bool> { Err(plan_time_err()) }
+    fn ensure_rewrite_snapshot(&mut self, _tables: &[pgarbor_common::RelId]) -> Result<()> { Err(plan_time_err()) }
+    fn try_lock_ddl(&mut self, _shared_catalogs: bool) -> Result<bool> { Err(plan_time_err()) }
+    fn lock_ddl(&mut self) -> Result<()> { Err(plan_time_err()) }
+    fn create_database(&mut self, _oid: pgarbor_common::Oid, _source: pgarbor_core::txn::DatabaseSource) -> Result<()> { Err(plan_time_err()) }
+    fn other_database_session_roles(&self, _oid: pgarbor_common::Oid) -> Vec<pgarbor_common::Oid> { Vec::new() }
+    fn require_unused_database(&self, _oid: pgarbor_common::Oid, _name: &str) -> Result<()> { Err(plan_time_err()) }
+    fn committed_database(&self, _oid: pgarbor_common::Oid) -> Result<Option<Box<dyn pgarbor_common::KvRead>>> { Err(plan_time_err()) }
+    fn drop_database(&mut self, _oid: pgarbor_common::Oid, _name: &str, _force: bool) -> Result<()> { Err(plan_time_err()) }
+    fn lock_shared_ddl(&mut self) -> Result<()> { Err(plan_time_err()) }
+    fn advisory_lock(&mut self, _key: pgarbor_core::AdvisoryKey, _mode: pgarbor_core::AdvisoryMode, _scope: pgarbor_core::AdvisoryScope, _wait: bool) -> Result<bool> { Err(plan_time_err()) }
+    fn advisory_unlock(&mut self, _key: pgarbor_core::AdvisoryKey, _mode: pgarbor_core::AdvisoryMode) -> Result<pgarbor_core::UnlockResult> { Err(plan_time_err()) }
+    fn advisory_unlock_all(&mut self) -> Result<()> { Err(plan_time_err()) }
+    fn alloc_oid(&mut self, _seed: &dyn Fn(&dyn pgarbor_common::KvRead) -> Result<pgarbor_common::Oid>) -> Result<pgarbor_common::Oid> { Err(plan_time_err()) }
+    fn next_attribute_version(&mut self, _above: u64) -> Result<u64> { Err(plan_time_err()) }
+    fn seq_nextval(&mut self, _relid: pgarbor_common::RelId, _params: &pgarbor_core::SequenceParams) -> Result<i64> { Err(plan_time_err()) }
+    fn seq_setval(&mut self, _relid: pgarbor_common::RelId, _params: &pgarbor_core::SequenceParams, _value: i64, _is_called: bool) -> Result<i64> { Err(plan_time_err()) }
+    fn seq_currval(&self, _relid: pgarbor_common::RelId, _name: &str) -> Result<i64> { Err(plan_time_err()) }
+    fn seq_lastval(&self) -> Result<(pgarbor_common::RelId, i64)> { Err(plan_time_err()) }
+    fn seq_state(&self, _relid: pgarbor_common::RelId) -> Result<pgarbor_core::SequenceState> { Err(plan_time_err()) }
+    fn seq_create(&mut self, _relid: pgarbor_common::RelId, _params: &pgarbor_core::SequenceParams) -> Result<()> { Err(plan_time_err()) }
+    fn seq_restart(&mut self, _relid: pgarbor_common::RelId, _value: i64) -> Result<()> { Err(plan_time_err()) }
+    fn seq_drop(&mut self, _relid: pgarbor_common::RelId) -> Result<()> { Err(plan_time_err()) }
+    fn subxact_begin(&mut self) -> Result<usize> { Err(plan_time_err()) }
+    fn subxact_release(&mut self, _token: usize) -> Result<()> { Err(plan_time_err()) }
+    fn subxact_rollback(&mut self, _token: usize) -> Result<()> { Err(plan_time_err()) }
+}
+
+fn plpgsql_evaluator(
+    db: crate::database::Database,
+    shared: Arc<pgarbor_core::SessionShared>,
+    database_name: String,
+    env: CatalogEnv,
+    io: IoConfig,
+    rng: u128,
+    statement_ts: i64,
+    txn_ts: i64,
+) -> pgarbor_plan::context::EvalPlpgsqlFn {
+    std::rc::Rc::new(move |func_oid, args, arg_types, result_ty, collation| {
+        let f = env.snapshot().function(func_oid)?.clone();
+        if f.language != pgarbor_catalog::builtin::LANG_PLPGSQL
+            || f.kind != pgarbor_catalog::model::FuncKind::Function
+            || f.retset
+            || f.volatility != pgarbor_catalog::model::FuncVolatility::Immutable
+            || f.security_definer
+            || f.acl.is_some()
+            || !f.config.is_empty()
+            || result_ty.oid == pgarbor_types::oids::RECORD
+        {
+            return None;
+        }
+        if f.strict && args.iter().any(Datum::is_null) {
+            return Some(Datum::Null);
+        }
+        let guc = GucTable::new(false);
+        let prepared = crate::prepared::PreparedStore::default();
+        let listen = RefCell::new(crate::notify::ListenState::default());
+        let signatures = RefCell::new(HashMap::new());
+        let rng_cell = std::cell::Cell::new(rng);
+        let services = SessionServices {
+            db: &db,
+            shared: &shared,
+            prepared: &prepared,
+            listen: &listen,
+            signatures: &signatures,
+            database_name: database_name.clone(),
+            in_block: false,
+            read_only: true,
+        };
+        let se = SessionEnv::new(env.clone(), io.clone(), &guc, &services, &rng_cell, statement_ts, txn_ts);
+        let mut kv = PlanTimeKv;
+        let mut cx = ExecContext::new(&mut kv, se);
+        match pgarbor_exec::plpgsql::call_function(
+            &mut cx,
+            &f,
+            args.to_vec(),
+            arg_types.to_vec(),
+            result_ty,
+            collation,
+        ) {
+            Ok(pgarbor_exec::plfunc::CallOutput::Scalar(d)) if cx.se.take_notices().is_empty() => Some(d),
+            Ok(pgarbor_exec::plfunc::CallOutput::Scalar(_))
+            | Ok(pgarbor_exec::plfunc::CallOutput::Set(_))
+            | Err(_) => None,
+        }
+    })
 }
 
 impl Session {
@@ -838,7 +972,30 @@ impl Session {
         if self.declaring.is_some() {
             options.cursor_fraction = guc_derive::cursor_fraction(&self.guc)?;
         }
-        Ok(PlanContext { env, param_types, param_values, options, rows_written: self.txn.as_ref().map(rows_written_by), notices: Default::default(), functions: FunctionInlining::new(move || self.bind_context(env, Vec::new()).map(Into::into)) })
+        let rows_written: Option<pgarbor_plan::context::RowsWrittenFn<'a>> = match self.txn.as_ref() {
+            Some(txn) => {
+                let io = cached_io_config(&self.handle, &self.guc)?;
+                let statement_ts = self.statement_timestamp().unwrap_or_else(|_| self.txn_timestamp());
+                let txn_ts = self.txn_timestamp();
+                let eval = plpgsql_evaluator(
+                    self.db.clone(),
+                    self.handle.shared().clone(),
+                    self.database_name().to_string(),
+                    env.clone(),
+                    io,
+                    self.rng.get(),
+                    statement_ts,
+                    txn_ts,
+                );
+                let _plpgsql_guard = pgarbor_plan::context::install_plpgsql_evaluator(eval);
+                Some(Box::new(move |table| {
+                    let _keep = &_plpgsql_guard;
+                    txn.rows_written(table).map(|(rows, versions)| Some(RowsWritten { rows, versions }))
+                }))
+            }
+            None => None,
+        };
+        Ok(PlanContext { env, param_types, param_values, options, rows_written, notices: Default::default(), functions: FunctionInlining::new(move || self.bind_context(env, Vec::new()).map(Into::into)) })
     }
 
     /// Run `f` with an `ExecContext` over the live transaction (module docs). `command` names the
@@ -912,6 +1069,19 @@ impl Session {
             let mut kv = txn.kv(command);
             kv.set_no_key_update(false);
 
+            let plpgsql_guard = (command == "EXPLAIN").then(|| {
+                let eval = plpgsql_evaluator(
+                    db.clone(),
+                    handle.shared().clone(),
+                    database_name.clone(),
+                    env.clone(),
+                    io.clone(),
+                    rng.get(),
+                    statement_ts,
+                    txn_ts,
+                );
+                pgarbor_plan::context::install_plpgsql_evaluator(eval)
+            });
             let services = SessionServices {
                 db: &*db,
                 shared: handle.shared(),
@@ -955,6 +1125,7 @@ impl Session {
                 }))
             });
             let outcome = f(&mut cx);
+            drop(plpgsql_guard);
             drop(waiting);
             match &outcome {
                 Ok(_) => cx.stmt.deferred.release_level(level),

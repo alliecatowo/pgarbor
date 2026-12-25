@@ -128,6 +128,68 @@ impl Default for PlanOptions {
 /// What was written to a table so far. `None` for a table nobody counts.
 pub type RowsWrittenFn<'a> = Box<dyn Fn(Oid) -> Result<Option<RowsWritten>> + 'a>;
 
+/// Plan-time evaluator for immutable, non-SRF PL/pgSQL functions with all-constant arguments.
+/// Returns `None` cleanly on error or when the function cannot be folded at plan time.
+pub type EvalPlpgsqlFn = std::rc::Rc<dyn Fn(Oid, &[Datum], &[TypeId], TypeId, Oid) -> Option<Datum>>;
+
+thread_local! {
+    static PLPGSQL_EVAL_STACK: std::cell::RefCell<Vec<(u64, EvalPlpgsqlFn)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PLPGSQL_EVAL_NEXT_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+    static PLPGSQL_EVALUATING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII registration removing the scoped [`EvalPlpgsqlFn`] when dropped (safe across out-of-order drops).
+pub struct PlpgsqlEvalGuard {
+    id: u64,
+}
+
+impl Drop for PlpgsqlEvalGuard {
+    fn drop(&mut self) {
+        PLPGSQL_EVAL_STACK.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|(id, _)| *id == self.id) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
+/// Install a thread-local PL/pgSQL evaluator for the lifetime of the returned guard.
+/// Kept off `PlanContext` fields so existing `PlanContext { .. }` constructors remain unchanged.
+pub fn install_plpgsql_evaluator(eval: EvalPlpgsqlFn) -> PlpgsqlEvalGuard {
+    let id = PLPGSQL_EVAL_NEXT_ID.with(|next| {
+        let id = next.get();
+        next.set(id.wrapping_add(1).max(1));
+        id
+    });
+    PLPGSQL_EVAL_STACK.with(|stack| stack.borrow_mut().push((id, eval)));
+    PlpgsqlEvalGuard { id }
+}
+
+/// Invoke the active plan-time PL/pgSQL evaluator, returning `None` if none is installed,
+/// if already inside a plan-time PL/pgSQL call (re-entrancy guard), or if evaluation fails.
+pub(crate) fn try_eval_plpgsql(
+    func: Oid,
+    args: &[Datum],
+    arg_types: &[TypeId],
+    result_ty: TypeId,
+    collation: Oid,
+) -> Option<Datum> {
+    if PLPGSQL_EVALUATING.with(|flag| flag.get()) {
+        return None;
+    }
+    let eval = PLPGSQL_EVAL_STACK.with(|stack| stack.borrow().last().map(|(_, f)| std::rc::Rc::clone(f)))?;
+    struct ResetEvaluating;
+    impl Drop for ResetEvaluating {
+        fn drop(&mut self) {
+            PLPGSQL_EVALUATING.with(|flag| flag.set(false));
+        }
+    }
+    PLPGSQL_EVALUATING.with(|flag| flag.set(true));
+    let _reset = ResetEvaluating;
+    eval(func, args, arg_types, result_ty, collation)
+}
+
 /// The table sizes one plan was made with, so that the same plan can be made again.
 #[derive(Debug, Default)]
 pub struct PlannedSizes(std::cell::RefCell<HashMap<Oid, Option<RowsWritten>>>);

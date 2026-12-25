@@ -460,7 +460,11 @@ pub fn build_aggregate(
 /// The paths of a `LogicalAggregate` (module docs "Physical choice", PG `add_paths_to_grouping_rel`).
 pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &LogicalAggregate, goal: Goal) -> Result<Rel> {
     if a.group_exprs.is_empty() {
-        let node = plan_one_group(st, a, goal)?;
+        let node = if crate::optimizer::planner::is_degenerate_grouping(a) {
+            plan_degenerate_group(st, lp, a)?
+        } else {
+            plan_one_group(st, a, goal)?
+        };
         return Ok(Rel::of_node(st, node, Rc::default()));
     }
     let env: &dyn TypeEnv = st.ctx.env;
@@ -535,7 +539,11 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let wanted = if only_hashed { Vec::new() } else { keys.iter().chain(&extra).cloned().collect() };
     let input = crate::upper::paths(st, &a.input, goal.ordered(wanted, true))?;
     let input_rows = input.cheapest()?.rows.max(1.0);
-    let expected_groups = vec![join_size::groups(st, &a.input, &deciding, input_rows)?.0];
+    // Estimate groups over equivalence-class-deduplicated keys (`distinct`), matching PG 18.7
+    // `estimate_num_groups` so redundant join-equal columns (e.g. `GROUP BY t1.c, t2.c` with
+    // `t1.c = t2.c`) do not multiply cardinalities (`partition_join:1941`).
+    let distinct_exprs: Vec<BoundExpr> = distinct.iter().map(|e| (*e).clone()).collect();
+    let expected_groups = vec![join_size::groups(st, &a.input, &distinct_exprs, input_rows)?.0];
     let groups = expected_groups.iter().sum::<f64>();
     let mut rows = groups;
     let mut test = 0.0;
@@ -567,6 +575,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         key_order: Vec::new(),
         merge_ordered,
         part_key_grouped,
+        full_partitionwise,
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
@@ -843,6 +852,7 @@ fn grouping_set_paths(
         key_order: Vec::new(),
         merge_ordered: false,
         part_key_grouped: false,
+        full_partitionwise: false,
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -882,6 +892,7 @@ struct Parts {
     key_order: Vec<usize>,
     merge_ordered: bool,
     part_key_grouped: bool,
+    full_partitionwise: bool,
 }
 
 impl Parts {
@@ -931,6 +942,9 @@ impl Parts {
             _ => return Err(PgError::internal("partial aggregation node is not an aggregate")),
         };
         partial.est = plan.partial_est;
+        if self.full_partitionwise {
+            partial.props.push(Prop { key: crate::parallel::FULL_PART_AGG_PROP.to_string(), value: PropValue::Bool(true) });
+        }
         let (out, vars, level) = (partial.out.clone(), partial.vars.clone(), partial.level);
         let ordering = plan.merge_order.clone();
         let combine_template = AggregateNode {
@@ -1025,6 +1039,51 @@ impl Parts {
     }
 }
 
+/// PG 18.7 `create_degenerate_grouping_paths` (`planner.c:4190`): when there are no aggregates
+/// and no `GROUP BY` keys (only `HAVING` and/or empty grouping sets such as `GROUP BY ()`), the
+/// FROM clause is discarded and replaced by a `Result` node (or an `Append` of `N` `Result` clones
+/// for `N > 1` empty grouping sets), carrying `HAVING` as `one_time_filter` (`join:7528, 7549`).
+fn plan_degenerate_group(st: &mut PlannerState, lp: &LogicalPlan, a: &LogicalAggregate) -> Result<PlanNode> {
+    let mut having = Vec::with_capacity(a.having.len());
+    for h in &a.having {
+        having.push(subplan::process_sublinks_over(st, &lp.vars, h.clone())?);
+    }
+    let one_time_filter = crate::qual_order::filter(st, having);
+    let exprs = if a.grouping_sets.is_some() {
+        vec![BoundExpr::constant(pgarbor_types::Datum::Int8(0), TypeId::INT8)]
+    } else {
+        Vec::new()
+    };
+    let width = cost::output_width(&lp.out);
+    let single_est = Estimate { startup_cost: 0.0, total_cost: cost::CPU_TUPLE_COST, rows: 1.0, width };
+    let make_one = |st: &mut PlannerState| {
+        let mut node = st.new_node(
+            NodeKind::Result(crate::plan::ResultNode {
+                exprs: exprs.clone(),
+                one_time_filter: one_time_filter.clone(),
+                unscanned: Vec::new(),
+            }),
+            lp.out.clone(),
+        );
+        node.vars.clone_from(&lp.vars);
+        node.est = single_est;
+        node
+    };
+    let nrows = a.grouping_sets.as_ref().map_or(1, Vec::len).max(1);
+    if nrows == 1 {
+        return Ok(make_one(st));
+    }
+    let children: Vec<PlanNode> = (0..nrows).map(|_| make_one(st)).collect();
+    let ests: Vec<Estimate> = vec![single_est; nrows];
+    let mut node = st.new_node(
+        NodeKind::Append(AppendNode { children, ..AppendNode::default() }),
+        lp.out.clone(),
+    );
+    node.vars.clone_from(&lp.vars);
+    node.est = cost::cost_node("append", nrows as f64, width, &ests)?;
+    Ok(node)
+}
+
 /// An aggregation without `GROUP BY`: one row, from all rows of the cheapest input or by one index search for each
 /// aggregate.
 fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Result<PlanNode> {
@@ -1040,6 +1099,7 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         key_order: Vec::new(),
         merge_ordered: false,
         part_key_grouped: false,
+        full_partitionwise: false,
     };
     let having = parts.having(st)?;
     let extra = presorted::extra_keys(st, a, &[]);
@@ -1645,5 +1705,55 @@ mod tests {
         assert!(!supports_partial_agg(&make_agg(2335, "array_agg", record_col.clone())));
         assert!(supports_partial_agg(&make_agg(2335, "array_agg", int_col)));
         assert!(supports_partial_agg(&make_agg(2147, "count", record_col)));
+    }
+
+    #[test]
+    fn degenerate_grouping_folds_to_result_or_append_of_results() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.enter_level(names());
+
+        // `SELECT 1 FROM t GROUP BY ()` -> bare `Result` discarding `t`.
+        let mut single = select(vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)], Vec::new(), None);
+        single.has_aggs = false;
+        single.group_by.sets = Some(vec![vec![]]);
+        let lp_single = build_aggregate(&mut st, input_plan(), &single, Vec::new())?;
+        let built_single = crate::planner::plan_logical(&mut st, &lp_single)?;
+        let NodeKind::Result(res) = &built_single.kind else {
+            panic!("expected Result for GROUP BY (), got {:?}", built_single.kind);
+        };
+        assert!(res.one_time_filter.is_none());
+        assert_eq!(res.exprs.len(), 1);
+
+        // `SELECT 1 FROM t GROUP BY (), ()` -> `Append` of two `Result`s.
+        let mut multi = single.clone();
+        multi.group_by.sets = Some(vec![vec![], vec![]]);
+        let lp_multi = build_aggregate(&mut st, input_plan(), &multi, Vec::new())?;
+        let built_multi = crate::planner::plan_logical(&mut st, &lp_multi)?;
+        let NodeKind::Append(app) = &built_multi.kind else {
+            panic!("expected Append for GROUP BY (), (), got {:?}", built_multi.kind);
+        };
+        assert_eq!(app.children.len(), 2);
+        assert!(app.children.iter().all(|c| matches!(c.kind, NodeKind::Result(_))));
+
+        // `HAVING false` propagates as `one_time_filter`.
+        let mut with_having = single;
+        with_having.having = Some(BoundExpr::bool_const(false));
+        let lp_having = build_aggregate(&mut st, input_plan(), &with_having, Vec::new())?;
+        let built_having = crate::planner::plan_logical(&mut st, &lp_having)?;
+        let NodeKind::Result(res_h) = &built_having.kind else {
+            panic!("expected Result for GROUP BY () HAVING false, got {:?}", built_having.kind);
+        };
+        assert!(res_h.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+        Ok(())
     }
 }

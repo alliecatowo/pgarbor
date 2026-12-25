@@ -1453,6 +1453,57 @@ fn seq_scan_node(st: &PlannerState, scan: &LogicalScan, table: &TableRef, out: V
     Ok(n)
 }
 
+/// Scan node for `TABLESAMPLE`, costed per PG 18.7 `cost_samplescan` (`costsize.c:370`) with
+/// `system_samplescangetsamplesize` (`system.c:88`) and `bernoulli_samplescangetsamplesize`
+/// (`bernoulli.c:86`).
+fn sample_scan_node(
+    st: &PlannerState,
+    scan: &LogicalScan,
+    table: &TableRef,
+    sample: &pgarbor_sql::ir::TableSample,
+    out: Vec<OutCol>,
+    vars: Vec<BoundExpr>,
+    base: f64,
+) -> Result<PlanNode> {
+    let mut n = seq_scan_node(st, scan, table, out, vars, base)?;
+    let rel = RelEstimate::of(st, table.oid)?;
+    let (rel_pages, rel_tuples) = match &rel {
+        Some(r) => (r.pages, r.tuples),
+        None => ((base * f64::from(n.est.width) / 8192.0).max(1.0), base),
+    };
+    let samplefract = match sample.method {
+        pgarbor_sql::ir::SampleMethod::System | pgarbor_sql::ir::SampleMethod::Bernoulli => {
+            match strip_relabel(&sample.percent).kind {
+                ExprKind::Const(Datum::Float4(v)) if v.is_finite() && (0.0..=100.0).contains(&v) => f64::from(v) / 100.0,
+                ExprKind::Const(Datum::Float8(v)) if v.is_finite() && (0.0..=100.0).contains(&v) => v / 100.0,
+                _ => 0.1,
+            }
+        }
+        pgarbor_sql::ir::SampleMethod::SystemRows | pgarbor_sql::ir::SampleMethod::SystemTime => 0.1,
+    };
+    let is_bernoulli = sample.method == pgarbor_sql::ir::SampleMethod::Bernoulli;
+    // PG: SYSTEM assumes random block access (`NextSampleBlock != NULL`); BERNOULLI scans all pages sequentially.
+    let spc_page_cost = if is_bernoulli { SEQ_PAGE_COST } else { RANDOM_PAGE_COST };
+    let sample_pages = if is_bernoulli {
+        rel_pages
+    } else {
+        crate::relstats::clamp_rows(rel_pages * samplefract)
+    };
+    let sample_tuples = crate::relstats::clamp_rows(rel_tuples * samplefract);
+    let qual_per_tuple = match &rel {
+        Some(r) => scan.quals.iter().map(|q| r.per_row(q)).sum::<f64>() * cost::CPU_OPERATOR_COST,
+        None => scan.quals.len() as f64 * cost::CPU_OPERATOR_COST,
+    } + scan_cost::subplan_eval_cost(&st.subplans, &scan.quals);
+    let sel = match &rel {
+        Some(r) => r.conjunction(&scan.quals),
+        None => scan.quals.iter().fold(1.0, |acc, q| acc * cost::sel_of(q)),
+    };
+    let rows = crate::relstats::clamp_rows(sample_tuples * sel);
+    let total = spc_page_cost * sample_pages + sample_tuples * (CPU_TUPLE_COST + qual_per_tuple);
+    n.est = estimate(rows, total, n.est.width);
+    Ok(n)
+}
+
 /// Scan of the rows `search` finds by their ctid.
 fn tid_scan_node(
     st: &PlannerState,
@@ -1802,7 +1853,7 @@ enum Way<'c> {
 /// Order bitmap candidates with parameterized join paths before unparameterized restriction paths,
 /// matching PG 18.7 `indxpath.c:406` (`this_path_set = list_concat(join_paths, bitindexpaths)`),
 /// so `BitmapAnd` preserves join-index-first order when cost and selectivity tie.
-fn bitmap_candidates<'c>(all: &[Candidate<'c>]) -> Vec<Candidate<'c>> {
+fn bitmap_candidates<'c>(all: &[Candidate<'c>], has_wanted_keys: bool) -> Vec<Candidate<'c>> {
     let is_param = |c: &Candidate<'_>| {
         c.m.as_ref().is_some_and(|m| {
             m.conds.iter().any(|q| {
@@ -1812,6 +1863,15 @@ fn bitmap_candidates<'c>(all: &[Candidate<'c>]) -> Vec<Candidate<'c>> {
     };
     let mut out: Vec<Candidate<'c>> = all.iter().filter(|c| is_param(c)).cloned().collect();
     out.extend(all.iter().filter(|c| !is_param(c)).cloned());
+    // `bitmap_paths::Path::of_index` skips whole-index bitmaps when `ordering` is non-empty.
+    // Bitmap scans produce no order, so clear irrelevant index ordering when ordering was requested
+    // and this candidate does not satisfy it (e.g. `matest2_pkey` in PG 18.7 `inherit.sql`
+    // `min(1 - id)`), while keeping ordering on unordered fallback passes (`indxpath.c:752-755`).
+    for c in &mut out {
+        if has_wanted_keys && !c.ordered {
+            c.ordering.clear();
+        }
+    }
     out
 }
 
@@ -1919,11 +1979,9 @@ fn best_way<'c>(
         cost.total += tid_rows * all_sub;
         offer(options.enable_tidscan, cost, false, Way::Tid(tid));
     }
-    if wanted.loops.is_none() {
-        let mut cost = scan_cost::sequential(rel, quals);
-        cost.total += rel.tuples * all_sub;
-        offer(options.enable_seqscan, cost, false, Way::Seq);
-    }
+    let mut cost = scan_cost::sequential(rel, quals);
+    cost.total += rel.tuples * all_sub;
+    offer(options.enable_seqscan, cost, false, Way::Seq);
     for (i, c) in all.iter().enumerate() {
         let search = scan_cost::btree_search(rel, c.idx, &c.predicate, c.m.as_ref());
         let mut cost = scan_cost::index_scan(rel, &search, c.left(env, quals), c.only.is_some());
@@ -2051,7 +2109,7 @@ fn choices_of<'c>(
         out.push(Choice { order, by, narrows: true, ..plain(Pick::Direct(i), by_index, cost) });
     }
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
-    let b_all = bitmap_candidates(&all);
+    let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
     if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &b_all)? {
         let mut cost = path.heap_cost(&rel, quals);
         cost.total += crate::relstats::clamp_rows(rel.tuples * path.selectivity()) * all_sub;
@@ -2108,8 +2166,8 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     if only_index && (is_virtual || matches!(scan.source, ScanSource::Sample { .. })) {
         return Ok(None);
     }
-    if matches!(scan.source, ScanSource::Sample { .. }) {
-        return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    if let ScanSource::Sample { sample, .. } = &scan.source {
+        return sample_scan_node(st, scan, table, sample, out, vars, base).map(Some);
     }
     if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
         return Ok(Some(n));
@@ -2153,7 +2211,7 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     let way = match &rel {
         Some(rel) => {
-            let b_all = bitmap_candidates(&all);
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
             let mut bitmap = || bitmap_paths::best(st, scan, table, &vars, rel, &b_all);
             match &wanted.pick {
                 None => {
@@ -2229,7 +2287,7 @@ fn catalog_index_scan(
     let i = match &wanted.pick {
         // The search over paths has chosen.
         Some(Pick::Bitmap) => {
-            let b_all = bitmap_candidates(&all);
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
             let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             return Ok(bitmap.map(|path| path.heap_scan(st, scan, table, out.to_vec(), vars.to_vec(), &rel)));
         }
@@ -2237,7 +2295,7 @@ fn catalog_index_scan(
         Some(_) => return Ok(None),
         None => {
             all.retain(|c| c.ordered && !wanted.keys.is_empty() || c.m.as_ref().is_some_and(IndexMatch::narrows));
-            let b_all = bitmap_candidates(&all);
+            let b_all = bitmap_candidates(&all, !wanted.keys.is_empty());
             let bitmap = bitmap_paths::best(st, scan, table, vars, &rel, &b_all)?;
             if all.is_empty() && bitmap.is_none() {
                 return Ok(None);
@@ -2708,6 +2766,95 @@ mod tests {
         let scan = table_scan(tbl, vec![op("=", col(1, TypeId::INT4), int4(5))]);
         let node = choose_scan(&mut st, &scan, &Wanted::default())?;
         assert!(matches!(node.kind, NodeKind::SeqScan(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn sample_scan_costs_system_and_bernoulli() -> Result<()> {
+        use pgarbor_catalog::model::stats::RelationStats;
+        use pgarbor_sql::ir::{SampleMethod, TableSample};
+
+        let (mut kv, env, tbl) = fixture()?;
+        let mut stats = RelationStats::new(tbl);
+        stats.pages = 10;
+        stats.tuples = 100.0;
+        let (_r, env) = testing::run(&mut kv, &env, |t| t.update_stats(tbl, |s| *s = stats))?;
+        let ctx = ctx_for(&env, PlanOptions::default());
+        let mut st = PlannerState::new(&ctx);
+        let base_scan = table_scan(tbl, Vec::new());
+        let ScanSource::Table { table, .. } = base_scan.source.clone() else {
+            return Err(PgError::internal("expected table scan"));
+        };
+        let mk_sample = |method: SampleMethod, pct: f32| {
+            let sample = TableSample {
+                method,
+                percent: BoundExpr::constant(Datum::Float4(pct), TypeId::FLOAT4),
+                repeatable: None,
+            };
+            let scan = LogicalScan {
+                source: ScanSource::Sample { table: table.clone(), sample: Box::new(sample.clone()) },
+                ..base_scan.clone()
+            };
+            (scan, sample)
+        };
+        let (sys_scan, sys_sample) = mk_sample(SampleMethod::System, 10.0);
+        let sys = sample_scan_node(&st, &sys_scan, &table, &sys_sample, Vec::new(), Vec::new(), 100.0)?;
+        // PG 18.7 `cost_samplescan` for SYSTEM 10% on 10 pages / 100 rows:
+        // random_page_cost(4.0) * 1 page + cpu_tuple_cost(0.01) * 10 rows = 4.10.
+        assert!((sys.est.total_cost - 4.10).abs() < 1e-6, "got {}", sys.est.total_cost);
+        assert!((sys.est.rows - 10.0).abs() < 1e-6, "got {}", sys.est.rows);
+
+        let (bern_scan, bern_sample) = mk_sample(SampleMethod::Bernoulli, 10.0);
+        let bern = sample_scan_node(&st, &bern_scan, &table, &bern_sample, Vec::new(), Vec::new(), 100.0)?;
+        // PG 18.7 `cost_samplescan` for BERNOULLI 10% on 10 pages / 100 rows:
+        // seq_page_cost(1.0) * 10 pages + cpu_tuple_cost(0.01) * 10 rows = 10.10.
+        assert!((bern.est.total_cost - 10.10).abs() < 1e-6, "got {}", bern.est.total_cost);
+        assert!((bern.est.rows - 10.0).abs() < 1e-6, "got {}", bern.est.rows);
+
+        // Also check `choose` routes `ScanSource::Sample` through `sample_scan_node` and clamps pages/rows to 1.
+        let (tiny_scan, _) = mk_sample(SampleMethod::System, 0.0);
+        let tiny = choose_scan(&mut st, &tiny_scan, &Wanted::default())?;
+        assert!((tiny.est.total_cost - 4.01).abs() < 1e-6, "got {}", tiny.est.total_cost);
+        assert!((tiny.est.rows - 1.0).abs() < 1e-6, "got {}", tiny.est.rows);
+        Ok(())
+    }
+
+    #[test]
+    fn bitmap_candidates_clears_ordering_on_non_ordered() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let id = index_oid(&env, tbl, "t_pkey").ok_or_else(|| PgError::internal("missing t_pkey"))?;
+        let idx = env.snapshot().index(id).ok_or_else(|| PgError::internal("missing index"))?;
+        let key = SortKeySpec { expr: col(1, TypeId::INT4), descending: false, nulls_first: false, collation: 0, using_op: None };
+        let c = Candidate {
+            idx,
+            predicate: Vec::new(),
+            m: None,
+            only: None,
+            ordering: vec![key.clone()],
+            dir: ScanDirection::Forward,
+            ordered: false,
+        };
+        let ordered_c = Candidate { ordered: true, ..c.clone() };
+        let out_wanted = bitmap_candidates(&[c.clone(), ordered_c.clone()], true);
+        assert!(out_wanted[0].ordering.is_empty());
+        assert_eq!(out_wanted[1].ordering, vec![key.clone()]);
+        let out_unordered = bitmap_candidates(&[c, ordered_c], false);
+        assert_eq!(out_unordered[0].ordering, vec![key.clone()]);
+        assert_eq!(out_unordered[1].ordering, vec![key]);
+        Ok(())
+    }
+
+    #[test]
+    fn best_way_offers_seq_scan_when_loops_is_some() -> Result<()> {
+        let (_kv, env, tbl) = fixture()?;
+        let options = PlanOptions { enable_indexscan: false, enable_bitmapscan: false, ..PlanOptions::default() };
+        let ctx = ctx_for(&env, options);
+        let st = PlannerState::new(&ctx);
+        let rel = RelEstimate::of(&st, tbl)?.ok_or_else(|| PgError::internal("missing rel estimate"))?;
+        let scan = table_scan(tbl, Vec::new());
+        let wanted = Wanted { loops: Some(5.0), ..Wanted::default() };
+        let way = best_way(st.ctx.env, &st.ctx.options, &st.subplans, &scan, &wanted, &rel, &[], &[], None, Vec::new());
+        assert!(matches!(way, Some(Way::Seq)));
         Ok(())
     }
 }

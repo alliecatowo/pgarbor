@@ -13,9 +13,26 @@ use crate::session_numbers::SessionNumbers;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Lock-free atomic mirrors of hot `Activity` fields (`txn`, `backend_xid`, `xid_commit_seq`, `state`).
+/// Stored inline inside `Interrupts` (which is already private-field) so external struct literals
+/// of `SessionShared` (such as `tests/core-09.rs`) keep compiling without modification.
+#[derive(Debug, Default)]
+struct ActivityMirror {
+    /// Lock-free mirror of `activity.txn` (`0` = `None`).
+    txn_xid: AtomicU64,
+    /// Lock-free mirror of `activity.backend_xid` (`0` = `None`).
+    backend_xid: AtomicU64,
+    /// Lock-free mirror of `activity.xid_commit_seq` (`0` = `None`, `s + 1` = `Some(CommitSeq(s))`).
+    xid_commit_seq: AtomicU64,
+    /// Seqlock generation protecting consistent reads of `(backend_xid, xid_commit_seq)`.
+    xid_seq: AtomicU64,
+    /// Lock-free mirror of `activity.state`.
+    state: AtomicU8,
+}
 
 // CONTRACT
 /// Asynchronous interrupt flags of one session (PG `ProcessInterrupts`). Set from other threads
@@ -28,6 +45,7 @@ pub struct Interrupts {
     log_memory: AtomicBool,
     deadline: Mutex<Option<Instant>>,
     parent: Mutex<Option<Weak<SessionShared>>>,
+    activity_mirror: ActivityMirror,
 }
 
 impl Interrupts {
@@ -139,6 +157,24 @@ impl BackendState {
             TxnState::InProgress => BackendState::IdleInTransaction,
             TxnState::Failed => BackendState::IdleInTransactionAborted,
         }
+    }
+}
+
+fn encode_backend_state(state: BackendState) -> u8 {
+    match state {
+        BackendState::Idle => 0,
+        BackendState::Active => 1,
+        BackendState::IdleInTransaction => 2,
+        BackendState::IdleInTransactionAborted => 3,
+    }
+}
+
+fn decode_backend_state(v: u8) -> BackendState {
+    match v {
+        1 => BackendState::Active,
+        2 => BackendState::IdleInTransaction,
+        3 => BackendState::IdleInTransactionAborted,
+        _ => BackendState::Idle,
     }
 }
 
@@ -322,12 +358,73 @@ impl SessionShared {
     pub fn activity(&self) -> Activity {
         self.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
+    /// Lock-free read of the current transaction id (`activity.txn`).
+    #[inline]
+    pub fn current_txn(&self) -> Option<TxnId> {
+        match self.interrupts.activity_mirror.txn_xid.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(TxnId(id)),
+        }
+    }
+    /// Lock-free read of the assigned write transaction id (`activity.backend_xid`).
+    #[inline]
+    pub fn backend_xid(&self) -> Option<TxnId> {
+        match self.interrupts.activity_mirror.backend_xid.load(Ordering::Acquire) {
+            0 => None,
+            id => Some(TxnId(id)),
+        }
+    }
+    /// Lock-free read of `activity.state`.
+    #[inline]
+    pub fn backend_state(&self) -> BackendState {
+        decode_backend_state(self.interrupts.activity_mirror.state.load(Ordering::Acquire))
+    }
+    /// Consistent lock-free read of `(activity.backend_xid, activity.xid_commit_seq)` via seqlock.
+    pub fn xid_state(&self) -> (Option<TxnId>, Option<CommitSeq>) {
+        let m = &self.interrupts.activity_mirror;
+        for _ in 0..8 {
+            let seq1 = m.xid_seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let xid = m.backend_xid.load(Ordering::Acquire);
+            let commit_seq = m.xid_commit_seq.load(Ordering::Acquire);
+            std::sync::atomic::fence(Ordering::Acquire);
+            let seq2 = m.xid_seq.load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                let xid = (xid != 0).then_some(TxnId(xid));
+                let commit_seq = (commit_seq != 0).then(|| CommitSeq(commit_seq - 1));
+                return (xid, commit_seq);
+            }
+        }
+        let a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
+        (a.backend_xid, a.xid_commit_seq)
+    }
     /// Update activity in place.
     pub fn update_activity(&self, f: impl FnOnce(&mut Activity)) {
         let active = {
             let mut activity = self.activity.lock().unwrap_or_else(|e| e.into_inner());
             let (before, since) = (activity.state, activity.state_change_ms);
+            let (old_txn, old_xid, old_seq) = (activity.txn, activity.backend_xid, activity.xid_commit_seq);
             f(&mut activity);
+            let m = &self.interrupts.activity_mirror;
+            if activity.txn != old_txn {
+                m.txn_xid.store(activity.txn.map_or(0, |t| t.0), Ordering::Release);
+            }
+            if activity.state != before {
+                m.state.store(encode_backend_state(activity.state), Ordering::Release);
+            }
+            if activity.backend_xid != old_xid || activity.xid_commit_seq != old_seq {
+                let seq = m.xid_seq.load(Ordering::Relaxed);
+                m.xid_seq.store(seq.wrapping_add(1), Ordering::Release);
+                m.backend_xid.store(activity.backend_xid.map_or(0, |t| t.0), Ordering::Release);
+                m.xid_commit_seq.store(
+                    activity.xid_commit_seq.map_or(0, |s| s.0.saturating_add(1)),
+                    Ordering::Release,
+                );
+                m.xid_seq.store(seq.wrapping_add(2), Ordering::Release);
+            }
             // What `pg_stat_database` sums: the time in the state the session leaves.
             if before != activity.state {
                 let us = activity.state_change_ms.saturating_sub(since).saturating_mul(1000);
@@ -374,14 +471,14 @@ impl SessionShared {
             let r = running.as_ref()?;
             (r.txn, r.snapshot?, r.cursors.load(Ordering::SeqCst))
         };
-        let in_use = snapshot.whole_transaction || cursors > 0 || self.activity().state == BackendState::Active;
+        let in_use = snapshot.whole_transaction || cursors > 0 || self.backend_state() == BackendState::Active;
         in_use.then_some((txn, snapshot))
     }
 
     /// What transactions with this id or a higher one deleted, this session may still see or, when it is one of
     /// them, take back. `None` when it holds nothing back.
     pub(crate) fn oldest_needed_xid(&self) -> Option<u64> {
-        let own = self.activity().backend_xid.map(|x| x.0);
+        let own = self.backend_xid().map(|x| x.0);
         own.into_iter().chain(self.snapshot_in_use().map(|(_, s)| s.xmin)).min()
     }
     pub fn branch_name(&self) -> String {
@@ -736,6 +833,48 @@ mod tests {
         assert!(constant_time_eq(b"abcd", b"abcd"));
         assert!(!constant_time_eq(b"abcd", b"abce"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn lock_free_activity_mirrors_match_activity() {
+        let reg = SessionRegistry::new();
+        let s = reg.register(branch(), "main", &req(), 10, &[], 10).unwrap();
+        assert_eq!(s.current_txn(), None);
+        assert_eq!(s.backend_xid(), None);
+        assert_eq!(s.backend_state(), BackendState::Idle);
+        assert_eq!(s.xid_state(), (None, None));
+        assert_eq!(s.oldest_needed_xid(), None);
+
+        s.update_activity(|a| {
+            a.state = BackendState::Active;
+            a.txn = Some(TxnId(42));
+            a.backend_xid = Some(TxnId(77));
+            a.xid_commit_seq = Some(CommitSeq(0));
+        });
+        assert_eq!(s.current_txn(), Some(TxnId(42)));
+        assert_eq!(s.backend_xid(), Some(TxnId(77)));
+        assert_eq!(s.backend_state(), BackendState::Active);
+        assert_eq!(s.xid_state(), (Some(TxnId(77)), Some(CommitSeq(0))));
+        assert_eq!(s.oldest_needed_xid(), Some(77));
+
+        s.update_activity(|a| {
+            a.state = BackendState::IdleInTransaction;
+            a.xid_commit_seq = Some(CommitSeq(99));
+        });
+        assert_eq!(s.backend_state(), BackendState::IdleInTransaction);
+        assert_eq!(s.xid_state(), (Some(TxnId(77)), Some(CommitSeq(99))));
+
+        s.update_activity(|a| {
+            a.state = BackendState::Idle;
+            a.txn = None;
+            a.backend_xid = None;
+            a.xid_commit_seq = None;
+        });
+        assert_eq!(s.current_txn(), None);
+        assert_eq!(s.backend_xid(), None);
+        assert_eq!(s.backend_state(), BackendState::Idle);
+        assert_eq!(s.xid_state(), (None, None));
+        assert_eq!(s.oldest_needed_xid(), None);
     }
 }
 

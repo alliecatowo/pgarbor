@@ -45,7 +45,7 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_types::array::subscript::{self, Subscript};
 use pgarbor_types::cast::{apply_cast, CastPlan, CastStep};
-use pgarbor_catalog::model::Function;
+use pgarbor_catalog::model::{FuncKind, FuncVolatility, Function};
 use pgarbor_types::catalog_data::{builtin_operator, builtin_proc, procs_with_prosrc, Volatility};
 
 /// `pg_language.oid` of `internal`.
@@ -401,13 +401,25 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             if f.retset || f.variadic || f.volatility != Volatility::Immutable || reads_time_zone(f.func) {
                 return Ok(None);
             }
-            fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)
+            if let Some(d) = fold_call(ctx, f.func, f.input_collation, &f.args, e.ty)? {
+                return Ok(Some(d));
+            }
+            if f.func >= pgarbor_common::FIRST_NORMAL_OID {
+                return Ok(fold_plpgsql_call(ctx, f.func, f.input_collation, f.strict, &f.args, e.ty));
+            }
+            Ok(None)
         }
         ExprKind::Op(o) => {
             if o.op.volatility != Volatility::Immutable {
                 return Ok(None);
             }
-            fold_call(ctx, o.op.proc, o.op.collation, &o.args, e.ty)
+            if let Some(d) = fold_call(ctx, o.op.proc, o.op.collation, &o.args, e.ty)? {
+                return Ok(Some(d));
+            }
+            if o.op.proc >= pgarbor_common::FIRST_NORMAL_OID {
+                return Ok(fold_plpgsql_call(ctx, o.op.proc, o.op.collation, o.op.strict, &o.args, e.ty));
+            }
+            Ok(None)
         }
         ExprKind::DistinctFrom(d) => {
             if d.eq.volatility != Volatility::Immutable || d.eq.collation != 0 {
@@ -604,6 +616,42 @@ pub(crate) fn fold_call(
         with_collation(fc.env, collation, |env| h.call(&vals, &FuncCtx { env, collation, ..*fc }))
     })
     .map(Some)
+}
+
+/// Fold a call of an immutable, non-SRF PL/pgSQL function via the host-installed callback
+/// (`context::try_eval_plpgsql`). Returns `None` cleanly when no callback is installed,
+/// arguments are not all constants, metadata disqualifies folding, or execution errors.
+fn fold_plpgsql_call(
+    ctx: &PlanContext,
+    proc: Oid,
+    collation: Oid,
+    strict: bool,
+    args: &[BoundExpr],
+    result_ty: TypeId,
+) -> Option<Datum> {
+    if collation == pgarbor_types::oids::INDETERMINATE_COLLATION || result_ty.oid == pgarbor_types::oids::RECORD {
+        return None;
+    }
+    let f = ctx.env.snapshot().function(proc)?;
+    if f.language != pgarbor_catalog::builtin::LANG_PLPGSQL
+        || f.kind != FuncKind::Function
+        || f.retset
+        || f.volatility != FuncVolatility::Immutable
+        || f.security_definer
+        || f.acl.is_some()
+        || !f.config.is_empty()
+    {
+        return None;
+    }
+    let vals = const_values(args)?;
+    if strict && vals.iter().any(Datum::is_null) {
+        ctx.functions.note_folded(proc);
+        return Some(Datum::Null);
+    }
+    let arg_types: Vec<TypeId> = args.iter().map(|a| a.ty).collect();
+    let out = crate::context::try_eval_plpgsql(proc, &vals, &arg_types, result_ty, collation)?;
+    ctx.functions.note_folded(proc);
+    Some(out)
 }
 
 /// `x op ANY/ALL (array)` with constant operands (PG `ExecEvalScalarArrayOp` semantics).
@@ -1584,6 +1632,123 @@ mod tests {
         );
         let kept = simplify_with(&env, back_to_int, None)?;
         assert!(matches!(kept.kind, ExprKind::Cast(ref c) if matches!(c.arg.kind, ExprKind::CoerceToDomain(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn plpgsql_fold_respects_volatility_strict_acl_errors_and_reentrancy() -> Result<()> {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let make_env = |volatility: FuncVolatility, strict: bool, secdef: bool, has_config: bool| -> Result<(CatalogEnv, Oid)> {
+            let (mut kv, env) = testing::bootstrapped()?;
+            let mut oid = 0;
+            let f = Function {
+                oid: 0,
+                name: "f_pl".into(),
+                namespace: 2200,
+                owner: 10,
+                language: pgarbor_catalog::builtin::LANG_PLPGSQL,
+                kind: FuncKind::Function,
+                volatility,
+                strict,
+                leakproof: false,
+                security_definer: secdef,
+                parallel: b's',
+                ret: TypeId::INT4.oid,
+                retset: false,
+                cost: 100.0,
+                rows: 0.0,
+                args: vec![pgarbor_catalog::model::FuncArg {
+                    name: "i".into(),
+                    type_oid: TypeId::INT4.oid,
+                    mode: pgarbor_catalog::model::ArgMode::In,
+                    default: None,
+                }],
+                support: 0,
+                config: if has_config { vec!["search_path=public".into()] } else { Vec::new() },
+                body: "BEGIN RETURN i; END;".into(),
+                probin: None,
+                sql_body: None,
+                extensions: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+            };
+            let (_, env) = testing::run(&mut kv, &env, |t| {
+                oid = t.create_function(&f, false)?;
+                Ok(())
+            })?;
+            Ok((env, oid))
+        };
+
+        let call_expr = |oid: Oid, vol: Volatility, strict: bool, arg: BoundExpr| {
+            BoundExpr::new(
+                ExprKind::FuncCall(Box::new(FuncCallExpr {
+                    func: oid,
+                    name: "f_pl".into(),
+                    args: vec![arg],
+                    variadic: false,
+                    retset: false,
+                    volatility: vol,
+                    strict,
+                    is_cast_call: false,
+                    sql_extract: false,
+                    sql_normalize: false,
+                    sql_at_time_zone: false,
+                    sql_at_local: false,
+                    identity_next: false,
+                    input_collation: 0,
+                    packed_arg: false,
+                    written_args: None,
+                })),
+                TypeId::INT4,
+            )
+        };
+
+        let (env, oid) = make_env(FuncVolatility::Immutable, true, false, false)?;
+        let calls = Rc::new(Cell::new(0usize));
+        let calls_cb = Rc::clone(&calls);
+        let guard = crate::context::install_plpgsql_evaluator(Rc::new(move |f_oid, args, _, _, _| {
+            calls_cb.set(calls_cb.get() + 1);
+            assert_eq!(f_oid, oid);
+            // Re-entrant lookup must return None instead of recursing.
+            assert_eq!(crate::context::try_eval_plpgsql(f_oid, args, &[TypeId::INT4], TypeId::INT4, 0), None);
+            args.first().cloned()
+        }));
+
+        // Immutable with constant arg folds via callback.
+        assert_eq!(simplify_with(&env, call_expr(oid, Volatility::Immutable, true, int(7)), None)?, int(7));
+        assert_eq!(calls.get(), 1);
+        // Strict NULL constant folds without invoking callback.
+        let null_call = call_expr(oid, Volatility::Immutable, true, BoundExpr::null(TypeId::INT4));
+        assert_eq!(simplify_with(&env, null_call, None)?, BoundExpr::null(TypeId::INT4));
+        assert_eq!(calls.get(), 1);
+        // Non-constant arg does not invoke callback.
+        let col_call = call_expr(oid, Volatility::Immutable, true, col(1, TypeId::INT4));
+        assert_eq!(simplify_with(&env, col_call.clone(), None)?, col_call);
+        assert_eq!(calls.get(), 1);
+
+        // Callback returning None (e.g. error) keeps FuncCall cleanly.
+        let guard_err = crate::context::install_plpgsql_evaluator(Rc::new(|_, _, _, _, _| None));
+        let imm_call = call_expr(oid, Volatility::Immutable, true, int(9));
+        assert_eq!(simplify_with(&env, imm_call.clone(), None)?, imm_call);
+        // Drop outer guard before inner guard: out-of-order drop keeps stack intact.
+        drop(guard);
+        assert_eq!(simplify_with(&env, imm_call.clone(), None)?, imm_call);
+        drop(guard_err);
+
+        // Stable / security_definer / config functions do not invoke callback.
+        let guard2 = crate::context::install_plpgsql_evaluator(Rc::new(|_, _, _, _, _| Some(int(99).as_const().unwrap().clone())));
+        let (env_s, oid_s) = make_env(FuncVolatility::Stable, true, false, false)?;
+        let sc = call_expr(oid_s, Volatility::Stable, true, int(1));
+        assert_eq!(simplify_with(&env_s, sc.clone(), None)?, sc);
+        let (env_sd, oid_sd) = make_env(FuncVolatility::Immutable, true, true, false)?;
+        let sdc = call_expr(oid_sd, Volatility::Immutable, true, int(1));
+        assert_eq!(simplify_with(&env_sd, sdc.clone(), None)?, sdc);
+        let (env_cfg, oid_cfg) = make_env(FuncVolatility::Immutable, true, false, true)?;
+        let cfgc = call_expr(oid_cfg, Volatility::Immutable, true, int(1));
+        assert_eq!(simplify_with(&env_cfg, cfgc.clone(), None)?, cfgc);
+        drop(guard2);
         Ok(())
     }
 }

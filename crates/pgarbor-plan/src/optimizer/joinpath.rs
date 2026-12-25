@@ -19,27 +19,46 @@ use crate::logical::{LogicalNode, LogicalPlan};
 use crate::scan_cost::Cost;
 
 /// Whether `e` is volatile for Memoize purposes: unlike [`crate::pushdown::is_volatile`], an
-/// InitPlan or uncorrelated SubPlan is only volatile if its own subplan is volatile (PG
+/// InitPlan or SubPlan is only volatile if its own subplan (or its args/test) is volatile (PG
 /// `contain_volatile_functions`).
 fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
     if e.is_volatile_around_sublinks() {
         return true;
     }
     let mut bad = false;
-    e.walk(&mut |x| {
-        match &x.kind {
-            ExprKind::SubLink(_) => bad = true,
-            ExprKind::SubPlan(sp) => {
-                bad |= !sp.args.is_empty()
-                    || st
+    let mut pending = vec![e];
+    while let Some(cur) = pending.pop() {
+        cur.walk(&mut |x| {
+            if bad {
+                return false;
+            }
+            match &x.kind {
+                ExprKind::SubLink(_) => {
+                    bad = true;
+                    false
+                }
+                ExprKind::SubPlan(sp) => {
+                    if st
                         .subplans
                         .get(sp.plan_id as usize)
-                        .is_none_or(|d| d.volatility == pgarbor_types::catalog_data::Volatility::Volatile);
+                        .is_none_or(|d| d.volatility == pgarbor_types::catalog_data::Volatility::Volatile)
+                    {
+                        bad = true;
+                    } else {
+                        pending.extend(sp.args.iter());
+                        if let Some(t) = sp.test.as_deref() {
+                            pending.push(t);
+                        }
+                    }
+                    false
+                }
+                _ => true,
             }
-            _ => {}
+        });
+        if bad {
+            return true;
         }
-        !bad
-    });
+    }
     bad
 }
 
@@ -301,11 +320,34 @@ impl PlannerInfo {
         let mut path = self.create_memoize_path(st, inner_path, param_exprs.clone(), binary_mode, outer_path.rows)?;
         // PG `estimate_num_groups` caps each key's distinct count by its owning relation's filtered
         // or limited row estimate (e.g. `LIMIT 1` subquery in `join.out` 6163 or filtered `tt4` in
-        // `join.out` 6217). Recompute `rescan` with that tighter bound when available.
+        // `join.out` 6217), and uses `pg_statistic.stadistinct` even on UNIQUE columns with NULLs
+        // (e.g. `sj.a, sj.b` in `join.out` 8173). Recompute `rescan` with that tighter bound when available.
         let calls = outer_path.rows.max(1.0);
         let mut bound = 1.0f64;
         let mut tightened = false;
+        let mut same_rel: Option<(u32, f64, f64, f64)> = None; // (entry_id, tuples, rows, largest_distinct)
+        let mut all_same_rel = !param_exprs.is_empty();
         for expr in &param_exprs {
+            // For a `Computed` PHV whose expression is a non-volatile `SubPlan` (e.g. `join.out` 7055
+            // where `ss1` sits under `One-Time Filter: false`), `join_size::groups` conservatively
+            // treats any `SubPlan` as volatile and returns `calls`. Bound by the PHV's `at` rel rows.
+            if let ExprKind::Column(c) = &pgarbor_sql::predicate::strip_relabel(expr).kind
+                && c.levels_up == 0
+                && let Some(comp) = self.p.computed(super::relids::NullSets::entry(c.rt_index), c.attnum)
+                && matches!(comp.expr.kind, ExprKind::SubPlan(_))
+                && !memoize_is_volatile(st, &comp.expr)
+            {
+                let at_cap = self
+                    .find_join_rel(comp.at)
+                    .map(|r| if self.rels[r].is_dummy() { 1.0 } else { self.rels[r].rows.max(1.0) })
+                    .or_else(|| comp.at.single().and_then(|id| self.p.entry(id)).map(|e| e.rows.max(1.0)));
+                if let Some(cap) = at_cap.filter(|cap| *cap < calls) {
+                    bound *= cap;
+                    tightened = true;
+                    all_same_rel = false;
+                    continue;
+                }
+            }
             let Ok(plain) = self.p.plain(expr) else {
                 tightened = false;
                 break;
@@ -326,6 +368,52 @@ impl PlannerInfo {
                 None
             };
             let rel_cap = rel_info.map(|(rows, _)| rows);
+            // Per PG 18.7 `selfuncs.c:6314` (`get_variable_numdistinct`), recorded `stadistinct`
+            // takes precedence over `UNIQUE` (which would ignore NULLs and return `tuples`).
+            let recorded_distinct = if all_local
+                && let ExprKind::Column(c) = &pgarbor_sql::predicate::strip_relabel(&plain).kind
+                && let Some(entry_id) = base_relids.single()
+                && let Some(scan) = self.p.scan_of(entry_id)
+                && let crate::logical::ScanSource::Table { table, is_virtual: false } = &scan.source
+                && let Ok(Some(rel_est)) = crate::relstats::RelEstimate::of(st, table.oid)
+                && let Some(stats) = st.ctx.env.snapshot().relation_stats(table.oid)
+                && let Some(col_stat) = stats.column(c.attnum, false)
+                && col_stat.distinct != 0.0
+                && rel_est.tuples > 0.0
+            {
+                // Match PG `selfuncs.c:get_variable_numdistinct` (`rint(-stadistinct * ntuples)`).
+                let d = if col_stat.distinct < 0.0 {
+                    (-f64::from(col_stat.distinct) * rel_est.tuples).round_ties_even().max(1.0)
+                } else {
+                    f64::from(col_stat.distinct).min(rel_est.tuples)
+                };
+                Some((entry_id, rel_est.tuples, rel_info.map_or(rel_est.tuples, |(r, _)| r), d))
+            } else {
+                None
+            };
+            if let Some((entry_id, tuples, rows, d)) = recorded_distinct {
+                let d = if param_exprs.len() == 1 {
+                    let scaled = if rows < tuples && d > 0.0 && tuples > 0.0 {
+                        d * (1.0 - ((tuples - rows) / tuples).powf(tuples / d))
+                    } else {
+                        d
+                    };
+                    scaled.min(rows)
+                } else {
+                    d
+                };
+                bound *= d;
+                tightened = true;
+                match &mut same_rel {
+                    None => same_rel = Some((entry_id, tuples, rows, d)),
+                    Some((prev_id, _, _, largest)) if *prev_id == entry_id => {
+                        *largest = largest.max(d);
+                    }
+                    Some(_) => all_same_rel = false,
+                }
+                continue;
+            }
+            all_same_rel = false;
             // Per PG 18.7 `selfuncs.c:6415` (`get_variable_numdistinct`) + `costsize.c:2592`,
             // `SELFLAG_USED_DEFAULT` forces `ndistinct = calls` when the owning rel has >= 200 tuples.
             let small_rel = rel_info.is_some_and(|(rows, tuples)| {
@@ -348,6 +436,14 @@ impl PlannerInfo {
             }
         }
         if tightened {
+            // Apply PG `estimate_num_groups` multi-column cap when all keys come from one rel.
+            if all_same_rel && param_exprs.len() > 1 && let Some((_, tuples, rows, largest)) = same_rel {
+                let most = (tuples * 0.1).max(largest).min(tuples);
+                bound = bound.min(most);
+                if rows < tuples && bound > 0.0 {
+                    bound *= 1.0 - ((tuples - rows) / tuples).powf(tuples / bound);
+                }
+            }
             let ndistinct = bound.ceil().min(calls).max(1.0);
             let input = crate::join_cost::Input { cost: inner_path.cost, again: inner_path.rescan, rows: inner_path.rows, width: inner_path.width };
             let again = crate::join_cost::remembered(input, calls, ndistinct, st.ctx.options.hash_mem).input.again;
@@ -1103,7 +1199,8 @@ mod tests {
         };
         assert!(!memoize_is_volatile(&st, &mk(0, Vec::new())));
         assert!(memoize_is_volatile(&st, &mk(1, Vec::new())));
-        assert!(memoize_is_volatile(&st, &mk(0, vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)])));
+        assert!(!memoize_is_volatile(&st, &mk(0, vec![BoundExpr::constant(pgarbor_types::Datum::Int4(1), TypeId::INT4)])));
+        assert!(memoize_is_volatile(&st, &mk(0, vec![mk(1, Vec::new())])));
         Ok(())
     }
 
@@ -1678,6 +1775,252 @@ mod tests {
         assert!(
             mpath.rescan.total >= inner_path.cost.total,
             "large unanalyzed rel with guess=true must not lower rescan cost: {:?}",
+            mpath.rescan
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn recorded_distinct_rounds_negative_stadistinct_and_caps_computed_subplan() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, IndexKeySpec, IndexSpec};
+        use pgarbor_catalog::model::relation::Persistence;
+        use pgarbor_catalog::model::stats::{ColumnStats, RelationStats};
+        use pgarbor_catalog::model::IndexMethod;
+        use pgarbor_catalog::RelKind;
+        use pgarbor_common::PgError;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "sj_test".to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let mut tbl = None;
+        let (_r, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            tbl = t.create_table(&spec)?.map(|c| c.table);
+            Ok(())
+        })?;
+        let tbl = tbl.ok_or_else(|| PgError::internal("sj_test not created"))?;
+        let ispec = IndexSpec {
+            user_am: 0,
+            table: tbl,
+            name: Some("sj_test_a_key".to_string()),
+            unique: true,
+            nulls_not_distinct: false,
+            method: IndexMethod::Btree,
+            keys: vec![IndexKeySpec {
+                column: Some("a".to_string()),
+                expr: None,
+                expr_func_name: None,
+                expr_type: None,
+                opclass: None,
+                opclass_options: Vec::new(),
+                collation: None,
+                expr_collation: 0,
+                descending: false,
+                sort_written: false,
+                nulls_first: None,
+            }],
+            include: Vec::new(),
+            predicate: None,
+            options: Vec::new(),
+            tablespace: None,
+            if_not_exists: false,
+            concurrently: false,
+            only: false,
+        };
+        let (_r, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.create_index(&ispec).map(|_| ()))?;
+        let mut stats = RelationStats::new(tbl);
+        stats.pages = 1;
+        stats.tuples = 3.0;
+        stats.put_column(ColumnStats {
+            attnum: 1,
+            inherited: false,
+            null_frac: 1.0 / 3.0,
+            width: 4,
+            distinct: -0.666_666_7_f32,
+            slots: Vec::new(),
+        });
+        stats.put_column(ColumnStats {
+            attnum: 2,
+            inherited: false,
+            null_frac: 1.0 / 3.0,
+            width: 4,
+            distinct: -0.666_666_7_f32,
+            slots: Vec::new(),
+        });
+        let (_r, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| t.update_stats(tbl, |s| *s = stats))?;
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_memoize: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let make_plan = |rt: u32| LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: rt,
+                source: crate::logical::ScanSource::Table {
+                    table: crate::plan::TableRef {
+                        check_as: None,
+                        select_cols: Vec::new(),
+                        select_acl: None,
+                        oid: tbl,
+                        schema: "public".into(),
+                        name: "sj_test".into(),
+                        alias: "sj_test".into(),
+                        ncols: 2,
+                        col_types: vec![TypeId::INT4, TypeId::INT4],
+                    },
+                    is_virtual: false,
+                },
+                quals: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                policies: Vec::new(),
+                reads: None,
+            })),
+            rels: vec![rt],
+            out: Vec::new(),
+            vars: Vec::new(),
+            level: 0,
+        };
+        let lp = Rc::new(make_plan(1));
+        let e1 = super::super::initsplan::Entry {
+            plan: make_plan(1),
+            rows: 3.0,
+            inherits: false,
+            node: None,
+            others: Vec::new(),
+            partial: Vec::new(),
+            quals: Vec::new(),
+            joins: Vec::new(),
+            reads_directly: Relids::EMPTY,
+            reads_all: Relids::EMPTY,
+            reads: Vec::new(),
+            read_by: Relids::EMPTY,
+            nulled_by: Relids::EMPTY,
+        };
+        let e2 = super::super::initsplan::Entry {
+            plan: make_plan(2),
+            rows: 1.0,
+            inherits: false,
+            node: None,
+            others: Vec::new(),
+            partial: Vec::new(),
+            quals: Vec::new(),
+            joins: Vec::new(),
+            reads_directly: Relids::one(1),
+            reads_all: Relids::one(1),
+            reads: vec![BoundExpr::column(0, 1, 2, TypeId::INT4)],
+            read_by: Relids::EMPTY,
+            nulled_by: Relids::EMPTY,
+        };
+        let eq_a = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: OpRef { op: 96, proc: 65, name: "=".into(), volatility: pgarbor_types::catalog_data::Volatility::Immutable, strict: true, collation: 0 },
+                args: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 2, 1, TypeId::INT4)],
+            })),
+            TypeId::BOOL,
+        );
+        let c0 = Clause {
+            expr: eq_a,
+            relids: Relids::one(1).with(2),
+            required: Relids::one(1).with(2),
+            incompatible: Relids::EMPTY,
+            outer: Relids::EMPTY,
+            filters: false,
+            has_clone: false,
+            is_clone: false,
+            constant: false,
+            security: 0,
+            left: Relids::one(1),
+            right: Relids::one(2),
+            joins: true,
+            families: Rc::new(Vec::new()),
+            hashes: true,
+            left_class: None,
+            right_class: None,
+            made_for: None,
+            serial: 1,
+            selectivity: None,
+        };
+        let p = Problem {
+            level: 0,
+            entries: vec![None, Some(e1), Some(e2)],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: vec![c0],
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 1,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let r1 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(1),
+            3.0,
+            8.0,
+        ));
+        info.join_rel_hash.insert(Relids::one(1), r1);
+        let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(2),
+            1.0,
+            8.0,
+        ));
+        info.join_rel_hash.insert(Relids::one(2), r2);
+        let outer_path = info.blank_path(r1, super::super::pathnodes::PathNode::Dummy);
+        let mut inner_path = info.blank_path(r2, super::super::pathnodes::PathNode::Dummy);
+        inner_path.ppi_clauses = vec![0];
+        inner_path.required_outer = Relids::one(1);
+        inner_path.cost = Cost { startup: 0.0, total: 4.01 };
+        inner_path.rescan = Cost { startup: 0.0, total: 4.01 };
+        let inner_path = Rc::new(inner_path);
+        let sj = super::super::joinrels::init_dummy_sjinfo(Relids::one(1), Relids::one(2));
+        let extra = JoinPathExtraData {
+            restrictlist: &[0],
+            mergeclause_list: Vec::new(),
+            inner_unique: false,
+            sjinfo: &sj,
+            special: None,
+            semifactors: None,
+            param_source_rels: Relids::EMPTY,
+        };
+        let mpath = info
+            .get_memoize_path(&st, r2, r1, &inner_path, &outer_path, JoinType::Inner, &extra)?
+            .expect("expected Memoize path");
+        // `-(-0.6666667_f32 as f64) * 3.0 = 2.0000000596...` must round to `2.0`, yielding a cache hit
+        // and lowering `rescan` strictly below `4.01` (matching PG 18.7 `join.out` 8173).
+        assert!(
+            mpath.rescan.total < inner_path.cost.total,
+            "expected rounded ndistinct=2 to beat uncached 4.01, got {:?}",
             mpath.rescan
         );
         Ok(())

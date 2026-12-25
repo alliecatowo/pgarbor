@@ -208,7 +208,7 @@ fn equivclass_broken_const_and_flattened_merge_append() {
     );
     assert_eq!(p369.matches("Merge Append").count(), 1, "{p369}");
     assert!(p369.contains("Index Scan using ec1_expr2"), "{p369}");
-    assert!(p369.contains("Sort Key: (((ec1_1.ff + 3) + 1))"), "{p369}");
+    assert!(p369.contains("Sort Key: (((ec1_2.ff + 3) + 1))"), "{p369}");
     assert!(p369.contains("Index Scan using ec1_expr4"), "{p369}");
     assert!(!p369.contains("->  Result"), "{p369}");
 }

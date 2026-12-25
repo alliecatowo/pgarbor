@@ -13,8 +13,9 @@
 //! * `Plain`: no keys; consumes all input; ALWAYS emits exactly one row (aggregates over an empty
 //!   input finalize their empty state: `count` 0, `sum` NULL, ...), subject to `having`.
 //! * `Hashed`: `HashMap` from the group key bytes (`keycodec::encode_key_vec` with `KeyColumn::asc(ty)`
-//!   for every group key; NULLs form one group) to group state; output in first-appearance order
-//!   (deterministic). Consume all input first, then emit lazily.
+//!   for every group key; NULLs form one group) to group state; when `AggSplit::Simple` and every
+//!   group key has a PostgreSQL hash operator class (and no record key), emission order mirrors
+//!   PG 18.7 `TupleHashTable` (`simplehash.h` + `murmurhash32`). Consume all input first, then emit lazily.
 //! * `Sorted`: input is sorted by the keys; consecutive rows with `compare::not_distinct` keys form a
 //!   group; emit a group as soon as the next key differs (streaming). Empty input -> no rows (unless
 //!   keyless).
@@ -71,7 +72,7 @@ use crate::build::BuildCtx;
 use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
-use crate::eval_call::{call_collated, resolve_support_handle, with_collated_ctx};
+use crate::eval_call::{call_collated, call_support_proc, resolve_support_handle, with_collated_ctx};
 use crate::memory_model::hash_mem;
 use crate::runtime::{Executor, Instrumented, Row, RowSource};
 use crate::sortutil::{sort_pairs, SortKeyRt};
@@ -81,7 +82,212 @@ use crate::spill::{
 };
 
 /// Conservative default hash entry size estimate when no measured average exists yet.
-const DEFAULT_HASH_ENTRY_SIZE: f64 = 64.0;
+pub(crate) const DEFAULT_HASH_ENTRY_SIZE: f64 = 64.0;
+
+// PG 18.7 `src/include/lib/simplehash.h` constants for `TupleHashTable` ordering.
+const SH_FILLFACTOR: f64 = 0.9;
+const SH_GROW_MAX_DIB: u32 = 25;
+const SH_GROW_MAX_MOVE: u32 = 150;
+const SH_GROW_MIN_FILLFACTOR: f64 = 0.1;
+
+/// PG 18.7 `murmurhash32` (`src/include/common/hashfn.h`).
+pub(crate) fn murmurhash32(mut h: u32) -> u32 {
+    h ^= h >> 16;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xc2b2_ae35);
+    h ^= h >> 16;
+    h
+}
+
+/// PG 18.7 `hash_choose_num_buckets` (`src/backend/executor/nodeAgg.c:2058`).
+pub(crate) fn hash_choose_num_buckets(hashentrysize: f64, ngroups: f64, memory: usize) -> usize {
+    let max_nbuckets = ((memory as f64 / hashentrysize) as usize) >> 1;
+    let want = (ngroups.max(1.0) as usize).min(max_nbuckets);
+    want.max(1)
+}
+
+#[derive(Clone, Copy)]
+struct SimpleHashSlot {
+    hash: u32,
+    group: usize,
+}
+
+/// Mirrors PG 18.7 `simplehash.h` slot placement and backward iteration order so `HashAggregate`
+/// outputs groups in the exact order PG 18.7 `ScanTupleHashTable` produces.
+pub(crate) struct SimpleHashOrder {
+    initial_buckets: usize,
+    slots: Vec<Option<SimpleHashSlot>>,
+    members: usize,
+    grow_threshold: usize,
+}
+
+impl SimpleHashOrder {
+    pub(crate) fn new(nbuckets: usize) -> Self {
+        let initial_buckets = nbuckets.max(1);
+        let size = ((initial_buckets as f64 / SH_FILLFACTOR) as usize).max(2).next_power_of_two();
+        let grow_threshold = (size as f64 * SH_FILLFACTOR) as usize;
+        Self { initial_buckets, slots: vec![None; size], members: 0, grow_threshold }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        let size = ((self.initial_buckets as f64 / SH_FILLFACTOR) as usize).max(2).next_power_of_two();
+        self.slots.clear();
+        self.slots.resize(size, None);
+        self.members = 0;
+        self.grow_threshold = (size as f64 * SH_FILLFACTOR) as usize;
+    }
+
+    pub(crate) fn insert(&mut self, hash: u32, group: usize) {
+        loop {
+            if self.members >= self.grow_threshold {
+                let next = self.slots.len().saturating_mul(2);
+                self.grow(next);
+            }
+            let size = self.slots.len();
+            let mask = size - 1;
+            let mut curelem = (hash as usize) & mask;
+            let mut insertdist: u32 = 0;
+            let mut restart = false;
+
+            loop {
+                let Some(existing) = self.slots[curelem] else {
+                    self.slots[curelem] = Some(SimpleHashSlot { hash, group });
+                    self.members += 1;
+                    return;
+                };
+                let curdist = (curelem.wrapping_sub((existing.hash as usize) & mask) & mask) as u32;
+                if insertdist > curdist {
+                    let mut emptyelem = curelem;
+                    let mut emptydist: u32 = 0;
+                    loop {
+                        emptyelem = (emptyelem + 1) & mask;
+                        if self.slots[emptyelem].is_none() {
+                            break;
+                        }
+                        emptydist = emptydist.saturating_add(1);
+                        if emptydist > SH_GROW_MAX_MOVE
+                            && (self.members as f64 / size as f64) >= SH_GROW_MIN_FILLFACTOR
+                        {
+                            self.grow_threshold = 0;
+                            restart = true;
+                            break;
+                        }
+                    }
+                    if restart {
+                        break;
+                    }
+                    let mut moveelem = emptyelem;
+                    while moveelem != curelem {
+                        let prevelem = moveelem.wrapping_sub(1) & mask;
+                        self.slots[moveelem] = self.slots[prevelem];
+                        moveelem = prevelem;
+                    }
+                    self.slots[curelem] = Some(SimpleHashSlot { hash, group });
+                    self.members += 1;
+                    return;
+                }
+                curelem = (curelem + 1) & mask;
+                insertdist = insertdist.saturating_add(1);
+                if insertdist > SH_GROW_MAX_DIB
+                    && (self.members as f64 / size as f64) >= SH_GROW_MIN_FILLFACTOR
+                {
+                    self.grow_threshold = 0;
+                    restart = true;
+                    break;
+                }
+            }
+            if !restart {
+                return;
+            }
+        }
+    }
+
+    fn grow(&mut self, new_size: usize) {
+        let old = std::mem::replace(&mut self.slots, vec![None; new_size]);
+        let old_size = old.len();
+        let start = old.iter().position(Option::is_none).unwrap_or(0);
+        let mask = new_size - 1;
+        for step in 1..=old_size {
+            let idx = (start + step) & (old_size - 1);
+            let Some(slot) = old[idx] else { continue };
+            let mut curelem = (slot.hash as usize) & mask;
+            let mut insertdist: u32 = 0;
+            let mut pending = slot;
+            loop {
+                let Some(existing) = self.slots[curelem] else {
+                    self.slots[curelem] = Some(pending);
+                    break;
+                };
+                let curdist = (curelem.wrapping_sub((existing.hash as usize) & mask) & mask) as u32;
+                if insertdist > curdist {
+                    self.slots[curelem] = Some(pending);
+                    pending = existing;
+                    insertdist = curdist;
+                }
+                curelem = (curelem + 1) & mask;
+                insertdist = insertdist.saturating_add(1);
+            }
+        }
+        self.grow_threshold = (new_size as f64 * SH_FILLFACTOR) as usize;
+    }
+
+    /// PG `SH_START_ITERATE` + `SH_ITERATE`: start at the first empty bucket and walk backwards.
+    pub(crate) fn emit_order(&self) -> Vec<usize> {
+        let size = self.slots.len();
+        let mask = size - 1;
+        let Some(start) = self.slots.iter().position(Option::is_none) else {
+            return self.slots.iter().filter_map(|s| s.map(|e| e.group)).collect();
+        };
+        let mut out = Vec::with_capacity(self.members);
+        let mut cur = start.wrapping_sub(1) & mask;
+        while cur != start {
+            if let Some(slot) = self.slots[cur] {
+                out.push(slot.group);
+            }
+            cur = cur.wrapping_sub(1) & mask;
+        }
+        out
+    }
+}
+
+/// Resolve the PG hash opclass support proc (`HASHSTANDARD_PROC = 1`) for every key column of a set.
+pub(crate) fn resolve_set_hash_procs(env: &pgarbor_catalog::CatalogEnv, key_cols: &[KeyColumn]) -> Option<Vec<Oid>> {
+    use pgarbor_catalog::index_am::{support_proc, type_opclass};
+    use pgarbor_catalog::model::IndexMethod;
+    if key_cols.is_empty() || has_record_key(env, key_cols) {
+        return None;
+    }
+    key_cols
+        .iter()
+        .map(|col| {
+            let base_oid = pgarbor_types::registry::base_type(env, col.ty.oid);
+            let opclass = type_opclass(env, base_oid, IndexMethod::Hash.am_oid())?;
+            support_proc(env, opclass, 1)
+        })
+        .collect()
+}
+
+/// PG 18.7 `ExecBuildHash32FromAttrs` + `TupleHashTableHash_internal`.
+pub(crate) fn tuple_hash(ex: &mut Executor, key_cols: &[KeyColumn], hash_procs: &[Oid], vals: &[Datum]) -> Result<u32> {
+    let mut acc: u32 = 0;
+    for (i, ((col, &proc), val)) in key_cols.iter().zip(hash_procs).zip(vals).enumerate() {
+        if i > 0 {
+            acc = acc.rotate_left(1);
+        }
+        if !val.is_null() {
+            let base_oid = pgarbor_types::registry::base_type(&ex.se().env, col.ty.oid);
+            let base_ty = if base_oid == col.ty.oid { col.ty } else { TypeId::of(base_oid) };
+            let res = call_support_proc(ex, proc, std::slice::from_ref(val), &[base_ty], TypeId::INT4, col.collation)?;
+            let h = match res {
+                Datum::Int4(v) => v as u32,
+                _ => return Err(PgError::internal("hash support function did not return integer")),
+            };
+            acc = if i == 0 { h } else { acc ^ h };
+        }
+    }
+    Ok(murmurhash32(acc))
+}
 
 /// One active spilled partition set for a grouping set (PG `HashAggSpill`).
 struct HashAggSpill {
@@ -210,6 +416,8 @@ struct AggCallRt {
 struct SetDef {
     members: Vec<usize>,
     key_cols: Vec<KeyColumn>,
+    /// PG hash support procs (`HASHSTANDARD_PROC = 1`) for `key_cols`, when all columns have one.
+    hash_procs: Option<Vec<Oid>>,
     mask: i64,
     /// Input columns that are keys outside this set: they are NULL where a direct argument reads them.
     nulled: Vec<usize>,
@@ -560,6 +768,10 @@ struct SetTable {
     /// declared descriptor (`keycodec::try_encode_hash_key_vec` returned `None`).
     unkeyed: Vec<usize>,
     groups: Vec<Group>,
+    /// Tracks PG 18.7 `simplehash` slot order for emission.
+    slot_order: Option<SimpleHashOrder>,
+    /// Materialized emission order for `slot_order` when draining the set.
+    emit_order: Option<Vec<usize>>,
 }
 
 /// The aggregation operator (module docs).
@@ -627,7 +839,11 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     };
     let mut sets = Vec::with_capacity(set_lists.len());
     for members in &set_lists {
-        sets.push(make_set(members, &n.group_keys)?);
+        let mut set = make_set(members, &n.group_keys)?;
+        if n.split == AggSplit::Simple && matches!(n.strategy, AggStrategy::Hashed) {
+            set.hash_procs = resolve_set_hash_procs(&b.cx.se.env, &set.key_cols);
+        }
+        sets.push(set);
     }
     let sorted_mode = n.split == AggSplit::Simple && !grouping && matches!(n.strategy, AggStrategy::Sorted) && nkeys > 0;
     let mut calls = Vec::with_capacity(n.aggs.len());
@@ -726,7 +942,19 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
     } else {
         b.child(&n.input)?
     };
-    let tables: Vec<SetTable> = (0..sets.len()).map(|_| SetTable::default()).collect();
+    let hash_mem_limit = hash_mem(b.cx).max(64 << 10);
+    let tables: Vec<SetTable> = sets
+        .iter()
+        .enumerate()
+        .map(|(i, set)| {
+            let slot_order = set.hash_procs.as_ref().map(|_| {
+                let ngroups = n.expected_groups.get(i).copied().unwrap_or(1.0);
+                let nbuckets = hash_choose_num_buckets(DEFAULT_HASH_ENTRY_SIZE, ngroups, hash_mem_limit);
+                SimpleHashOrder::new(nbuckets)
+            });
+            SetTable { slot_order, ..SetTable::default() }
+        })
+        .collect();
     Ok(Box::new(AggregateOp {
         input,
         rollups: n.rollups.clone(),
@@ -948,7 +1176,7 @@ fn make_set(members: &[usize], keys: &[BoundExpr]) -> Result<SetDef> {
     };
     let kept: Vec<usize> = members.iter().filter_map(|&k| keys.get(k).and_then(column)).collect();
     let nulled = keys.iter().filter_map(column).filter(|slot| !kept.contains(slot)).collect();
-    Ok(SetDef { members: members.to_vec(), key_cols, mask: mask as i64, nulled })
+    Ok(SetDef { members: members.to_vec(), key_cols, hash_procs: None, mask: mask as i64, nulled })
 }
 
 /// Fresh states for every aggregate call of a new group. Direct arguments are evaluated only at
@@ -1447,6 +1675,21 @@ impl AggregateOp {
                 match key_bytes {
                     Some(bytes) => {
                         self.tables[si].index.insert(bytes, gi);
+                        if self.tables[si].slot_order.is_some()
+                            && let Some(procs) = self.sets[si].hash_procs.as_deref()
+                        {
+                            match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                                Ok(h) => {
+                                    if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                        order.insert(h, gi);
+                                    }
+                                }
+                                Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                    self.tables[si].slot_order = None;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
                     }
                     None => self.tables[si].unkeyed.push(gi),
                 }
@@ -1491,6 +1734,10 @@ impl AggregateOp {
             table.index.clear();
             table.unkeyed.clear();
             table.groups.clear();
+            if let Some(order) = table.slot_order.as_mut() {
+                order.clear();
+            }
+            table.emit_order = None;
         }
         if let Some(m) = self.memory.as_mut() {
             m.clear();
@@ -1544,6 +1791,21 @@ impl AggregateOp {
             match key_bytes {
                 Some(bytes) => {
                     self.tables[si].index.insert(bytes, gi);
+                    if self.tables[si].slot_order.is_some()
+                        && let Some(procs) = self.sets[si].hash_procs.as_deref()
+                    {
+                        match tuple_hash(ex, &self.sets[si].key_cols, procs, &member_vals) {
+                            Ok(h) => {
+                                if let Some(order) = self.tables[si].slot_order.as_mut() {
+                                    order.insert(h, gi);
+                                }
+                            }
+                            Err(e) if e.sqlstate == pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED => {
+                                self.tables[si].slot_order = None;
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
                 }
                 None => self.tables[si].unkeyed.push(gi),
             }
@@ -1575,12 +1837,28 @@ impl AggregateOp {
         loop {
             while self.emit_set < self.sets.len() {
                 let si = self.emit_set;
-                let gi = self.emit_idx;
-                if gi >= self.tables[si].groups.len() {
-                    self.emit_set += 1;
-                    self.emit_idx = 0;
-                    continue;
+                if self.emit_idx == 0 && self.tables[si].emit_order.is_none() {
+                    self.tables[si].emit_order = self.tables[si].slot_order.as_ref().map(SimpleHashOrder::emit_order);
                 }
+                let pos = self.emit_idx;
+                let gi = match &self.tables[si].emit_order {
+                    Some(order) => match order.get(pos) {
+                        Some(&g) => g,
+                        None => {
+                            self.emit_set += 1;
+                            self.emit_idx = 0;
+                            continue;
+                        }
+                    },
+                    None => {
+                        if pos >= self.tables[si].groups.len() {
+                            self.emit_set += 1;
+                            self.emit_idx = 0;
+                            continue;
+                        }
+                        pos
+                    }
+                };
                 self.emit_idx += 1;
                 let group = &mut self.tables[si].groups[gi];
                 if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
@@ -1688,6 +1966,10 @@ impl RowSource for AggregateOp {
             table.index.clear();
             table.unkeyed.clear();
             table.groups.clear();
+            if let Some(order) = table.slot_order.as_mut() {
+                order.clear();
+            }
+            table.emit_order = None;
         }
         self.queue.clear();
         self.spill_batches.clear();
@@ -2256,5 +2538,52 @@ mod tests {
             ),
             &rt_asc
         ));
+    }
+
+    #[test]
+    fn simplehash_order_matches_pg187_hash_array_union_vectors() {
+        // PG 18.7 hash_array() values for array[1,2..9].
+        let hashes: [u32; 8] = [
+            2_207_167_025, // {1,2}
+            1_044_587_730, // {1,3}
+            61_604_966,    // {1,4}
+            4_037_384_887, // {1,5}
+            1_638_713_387, // {1,6}
+            93_888_826,    // {1,7}
+            3_320_049_471, // {1,8}
+            2_745_060_633, // {1,9}
+        ];
+        let run = |count: usize, est_rows: f64| -> Vec<usize> {
+            let nbuckets = hash_choose_num_buckets(DEFAULT_HASH_ENTRY_SIZE, est_rows, 4 << 20);
+            let mut order = SimpleHashOrder::new(nbuckets);
+            for (gi, &h) in hashes.iter().take(count).enumerate() {
+                order.insert(murmurhash32(h), gi);
+            }
+            order.emit_order()
+        };
+        // union.out:550 — 4 estimated input rows, 3 distinct arrays ({1,4}, {1,2}, {1,3})
+        assert_eq!(run(3, 4.0), vec![2, 0, 1]);
+        // 5 estimated rows -> size=8: {1,2}, {1,4}, {1,3}
+        assert_eq!(run(3, 5.0), vec![0, 2, 1]);
+        // 4 distinct, 5 estimated -> {1,2}, {1,4}, {1,5}, {1,3}
+        assert_eq!(run(4, 5.0), vec![0, 2, 3, 1]);
+        // 5 distinct, 6 estimated -> {1,2}, {1,6}, {1,4}, {1,5}, {1,3}
+        assert_eq!(run(5, 6.0), vec![0, 4, 2, 3, 1]);
+        // 8 distinct, 8 estimated -> grows 8->16 on the 8th insert: {1,9},{1,2},{1,6},{1,8},{1,4},{1,5},{1,3},{1,7}
+        assert_eq!(run(8, 8.0), vec![7, 0, 4, 6, 2, 3, 1, 5]);
+    }
+
+    #[test]
+    fn simplehash_order_clear_resets_to_initial_capacity() {
+        let mut order = SimpleHashOrder::new(4);
+        assert_eq!(order.slots.len(), 4);
+        for gi in 0..8 {
+            order.insert(murmurhash32(gi as u32), gi);
+        }
+        assert!(order.slots.len() > 4);
+        order.clear();
+        assert_eq!(order.members, 0);
+        assert_eq!(order.slots.len(), 4);
+        assert!(order.emit_order().is_empty());
     }
 }

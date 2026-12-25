@@ -313,17 +313,19 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     let agrees = |k: &IndexKey, collation: Oid, op: Oid| {
         collations_agree(st, k.collation, collation) && opclass_family(st.ctx.env, k.opclass).is_some_and(|f| equality_families(st, op).contains(&f))
     };
-    let indexes = snapshot.indexes_of(oid);
-    let unique = indexes.iter().any(|i| {
+    let mut indexes = snapshot.indexes_of(oid);
+    // PG `rel->indexlist` stores indexes newest-first (descending OID). Match PG 18.7
+    // `relation_has_unique_index_ext` + `match_unique_clauses`: pick the first unique index
+    // satisfied by join equalities and/or `b`'s constant quals, then require `a` to carry the
+    // same constant quals for every non-joined key instead of falling through to another index.
+    indexes.sort_by(|x, y| y.oid.cmp(&x.oid));
+    let unique = indexes.iter().find_map(|i| {
         let keys = i.key_columns();
         if !(i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()) {
-            return false;
+            return None;
         }
-        let Some(matchers): Option<Vec<(&IndexKey, KeyMatcher)>> =
-            keys.iter().map(|k| bind_index_key(st, oid, k).map(|m| (k, m))).collect()
-        else {
-            return false;
-        };
+        let matchers: Vec<(&IndexKey, KeyMatcher)> =
+            keys.iter().map(|k| bind_index_key(st, oid, k).map(|m| (k, m))).collect::<Option<_>>()?;
         let joined: Vec<(usize, Oid, Oid)> = quals
             .iter()
             .filter_map(|q| {
@@ -337,15 +339,20 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
             .collect();
         let equated = |idx: usize, k: &IndexKey| joined.iter().any(|j| j.0 == idx && agrees(k, j.1, j.2));
         let (of_a, of_b) = (key_constants(quals, a, &matchers), key_constants(quals, b, &matchers));
-        matchers.iter().enumerate().all(|(idx, (k, _))| {
-            equated(idx, k)
-                || of_b.iter().any(|(kb, cb, vb, ob)| {
-                    *kb == idx
-                        && agrees(k, *cb, *ob)
-                        && of_a.iter().any(|(ka, ca, va, oa)| *ka == idx && ca == cb && oa == ob && va.kind == vb.kind)
-                })
-        })
-    });
+        let mut used_b: Vec<(usize, Oid, &BoundExpr, Oid)> = Vec::new();
+        for (idx, (k, _)) in matchers.iter().enumerate() {
+            if equated(idx, k) {
+                continue;
+            }
+            let Some((_, cb, vb, ob)) = of_b.iter().find(|(kb, cb, _, ob)| *kb == idx && agrees(k, *cb, *ob)) else {
+                return None;
+            };
+            used_b.push((idx, *cb, *vb, *ob));
+        }
+        Some(used_b.into_iter().all(|(idx, cb, vb, ob)| {
+            of_a.iter().any(|(ka, ca, va, oa)| *ka == idx && *ca == cb && *oa == ob && va.kind == vb.kind)
+        }))
+    }).unwrap_or(false);
     if !unique {
         return Ok(false);
     }
@@ -679,5 +686,124 @@ mod tests {
             2,
         ));
         assert!(!same_row_mark(&[lock(1, LockStrength::Update, LockWait::Block)], 1, 2));
+    }
+
+    #[test]
+    fn sj_temp_idx1_prevents_over_elimination_like_pg18() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, ConstraintSpec, ConstraintSpecKind, CreateTableSpec, IndexKeySpec, IndexSpec};
+        use pgarbor_catalog::model::relation::Persistence;
+        use pgarbor_catalog::model::IndexMethod;
+        use pgarbor_catalog::testing;
+        use pgarbor_sql::ir::BoundStatement;
+        use pgarbor_types::{IoConfig, TypeId};
+
+        let key = |name: &str| IndexKeySpec {
+            column: Some(name.to_string()),
+            expr: None,
+            expr_func_name: None,
+            expr_type: None,
+            opclass: None,
+            opclass_options: Vec::new(),
+            collation: None,
+            expr_collation: 0,
+            descending: false,
+            sort_written: false,
+            nulls_first: None,
+        };
+        let make_env = |with_composite: bool| -> Result<pgarbor_catalog::CatalogEnv> {
+            let (mut kv, env) = testing::bootstrapped()?;
+            let spec = CreateTableSpec {
+                namespace: 2200,
+                name: "sj".to_string(),
+                owner: 10,
+                kind: RelKind::Table,
+                persistence: Persistence::Permanent,
+                columns: vec![
+                    ColumnSpec::new("a", TypeId::INT4),
+                    ColumnSpec::new("b", TypeId::INT4),
+                    ColumnSpec::new("c", TypeId::INT4),
+                ],
+                constraints: vec![
+                    ConstraintSpec::new(ConstraintSpecKind::Unique { columns: vec!["a".into()], include: Vec::new(), nulls_not_distinct: false }),
+                    ConstraintSpec::new(ConstraintSpecKind::Unique { columns: vec!["c".into()], include: Vec::new(), nulls_not_distinct: false }),
+                ],
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: Default::default(),
+            };
+            let (_, env) = testing::run(&mut kv, &env, |t| {
+                let table = t.create_table(&spec)?.expect("created table").table;
+                if with_composite {
+                    let idx = IndexSpec {
+                        table,
+                        name: Some("sj_temp_idx1".to_string()),
+                        method: IndexMethod::Btree,
+                        user_am: 0,
+                        unique: true,
+                        keys: vec![key("a"), key("b"), key("c")],
+                        include: Vec::new(),
+                        predicate: None,
+                        options: Vec::new(),
+                        nulls_not_distinct: false,
+                        if_not_exists: false,
+                        concurrently: false,
+                        only: false,
+                        tablespace: None,
+                    };
+                    t.create_index(&idx)?;
+                }
+                Ok(())
+            })?;
+            Ok(env)
+        };
+
+        let try_remove = |env: &pgarbor_catalog::CatalogEnv, sql: &str| -> Result<bool> {
+            let raw = pgarbor_sql::parse_one(sql)?;
+            let bctx = BindContext {
+                env,
+                session: BindSession { database: "postgres".into() },
+                io_config: IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let BoundStatement::Query(q) = pgarbor_sql::bind(&raw, &bctx)?.statement else {
+                return Err(pgarbor_common::PgError::internal("expected query"));
+            };
+            let sel = q.as_select().ok_or_else(|| pgarbor_common::PgError::internal("expected select"))?;
+            let pctx = crate::context::PlanContext {
+                env,
+                param_types: Vec::new(),
+                param_values: None,
+                options: crate::context::PlanOptions::default(),
+                rows_written: None,
+                notices: Default::default(),
+                functions: Default::default(),
+            };
+            let mut st = PlannerState::new(&pctx);
+            let mut pulled = Vec::new();
+            Ok(remove_self_joins(&mut st, sel, &mut pulled, &q.locking)?.is_some())
+        };
+
+        let env_with = make_env(true)?;
+        // Conflicting `a` values with composite unique index sj_temp_idx1(a, b, c) checked first: keep self-join.
+        assert!(!try_remove(
+            &env_with,
+            "SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 2 = j1.a AND j1.c = 3 AND j2.a = 1 AND 3 = j2.c",
+        )?);
+        // Matching `a` and `c` values: eliminate self-join.
+        assert!(try_remove(
+            &env_with,
+            "SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND j1.a = 2 AND j1.c = 3 AND j2.a = 2 AND 3 = j2.c",
+        )?);
+
+        let env_without = make_env(false)?;
+        // Without sj_temp_idx1, sj_c_key(c) is newest and matches c = 3 on both sides: eliminate self-join.
+        assert!(try_remove(
+            &env_without,
+            "SELECT * FROM sj j1, sj j2 WHERE j1.b = j2.b AND 2 = j1.a AND j1.c = 3 AND j2.a = 1 AND 3 = j2.c",
+        )?);
+        Ok(())
     }
 }
