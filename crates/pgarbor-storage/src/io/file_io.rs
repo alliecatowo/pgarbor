@@ -45,6 +45,13 @@ pub trait FileIo: Send + Sync + fmt::Debug {
     fn sync_all(&self) -> io::Result<()>;
     fn len(&self) -> io::Result<u64>;
     fn set_len(&self, len: u64) -> io::Result<()>;
+    /// Deallocate filesystem blocks covering `[offset, offset + len)` while preserving logical
+    /// file length (`F_PUNCHHOLE` on macOS/APFS, `fallocate(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE)`
+    /// on Linux). Punched ranges read back as zeros. Implementations without support return
+    /// `io::ErrorKind::Unsupported`.
+    fn punch_hole(&self, _offset: u64, _len: u64) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "hole punching unsupported"))
+    }
     fn try_lock(&self, mode: LockMode) -> io::Result<()>;
     fn unlock(&self) -> io::Result<()>;
 
