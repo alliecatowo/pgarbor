@@ -13,6 +13,7 @@ use pgarbor_common::{BranchId, CommitSeq, KvIter, Oid, RelId, Result, SpaceId, T
 use pgarbor_storage::TreeSnapshot;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Bound;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What a relation holds for the snapshots taken before the change.
@@ -53,46 +54,120 @@ impl PartialEq for Change {
     }
 }
 
+const READER_SHARDS: usize = 64;
+
+#[repr(align(64))]
 #[derive(Debug, Default)]
-struct Inner {
-    /// Transactions with a snapshot of their own, by id, and when it was taken (0: about to be).
-    readers: HashMap<TxnId, CommitSeq>,
+struct ReaderShard(Mutex<HashMap<TxnId, CommitSeq>>);
+
+impl ReaderShard {
+    fn lock(&self) -> MutexGuard<'_, HashMap<TxnId, CommitSeq>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[derive(Debug, Default)]
+struct ChangesInner {
     /// Snapshots that outlive the statement that took them (exported or imported ones).
     kept: HashMap<TxnId, CommitSeq>,
     changes: HashMap<(BranchId, Oid, RelId), Change>,
 }
 
 /// Committed storage changes that a running transaction may have to know.
-#[derive(Debug, Default)]
-pub(crate) struct StorageChanges(Mutex<Inner>);
+///
+/// Lock order: always `changes` -> `readers[0..READER_SHARDS]`. Never lock `changes` while holding
+/// a reader shard lock.
+#[derive(Debug)]
+pub(crate) struct StorageChanges {
+    /// Transactions with a snapshot of their own, sharded by `TxnId` to eliminate global contention.
+    readers: Box<[ReaderShard; READER_SHARDS]>,
+    active_readers: AtomicUsize,
+    active_kept: AtomicUsize,
+    has_changes: AtomicBool,
+    changes: Mutex<ChangesInner>,
+}
+
+impl Default for StorageChanges {
+    fn default() -> StorageChanges {
+        StorageChanges {
+            readers: Box::new(std::array::from_fn(|_| ReaderShard::default())),
+            active_readers: AtomicUsize::new(0),
+            active_kept: AtomicUsize::new(0),
+            has_changes: AtomicBool::new(false),
+            changes: Mutex::default(),
+        }
+    }
+}
 
 impl StorageChanges {
-    fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn shard(&self, txn: TxnId) -> &ReaderShard {
+        &self.readers[(txn.0 as usize) & (READER_SHARDS - 1)]
+    }
+
+    fn changes(&self) -> MutexGuard<'_, ChangesInner> {
+        self.changes.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Before transaction `txn` takes its snapshot (`taken` = 0), and again once it has it.
     pub(crate) fn add_reader(&self, txn: TxnId, taken: CommitSeq) {
-        self.inner().readers.insert(txn, taken);
+        let mut shard = self.shard(txn).lock();
+        if shard.insert(txn, taken).is_none() {
+            self.active_readers.fetch_add(1, Ordering::SeqCst);
+        }
     }
 
     /// Transaction `txn` has to know the changes after `taken` until it ends.
     pub(crate) fn keep_since(&self, txn: TxnId, taken: CommitSeq) {
-        let mut inner = self.inner();
-        let kept = inner.kept.entry(txn).or_insert(taken);
-        *kept = (*kept).min(taken);
+        let mut inner = self.changes();
+        let entry = inner.kept.entry(txn);
+        match entry {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(taken);
+                self.active_kept.fetch_add(1, Ordering::SeqCst);
+            }
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                *e.get_mut() = (*e.get()).min(taken);
+            }
+        }
     }
 
     pub(crate) fn remove_reader(&self, txn: TxnId) {
-        let mut inner = self.inner();
-        let (read, kept) = (inner.readers.remove(&txn), inner.kept.remove(&txn));
-        if read.is_none() && kept.is_none() {
+        let removed = {
+            let mut shard = self.shard(txn).lock();
+            let removed = shard.remove(&txn).is_some();
+            if removed {
+                self.active_readers.fetch_sub(1, Ordering::SeqCst);
+            }
+            removed
+        };
+        if self.active_kept.load(Ordering::SeqCst) == 0 && !self.has_changes.load(Ordering::SeqCst) {
             return;
         }
-        match inner.readers.values().chain(inner.kept.values()).min().copied() {
+        let mut inner = self.changes();
+        let kept_removed = inner.kept.remove(&txn).is_some();
+        if kept_removed {
+            self.active_kept.fetch_sub(1, Ordering::SeqCst);
+        }
+        if (!removed && !kept_removed) || inner.changes.is_empty() {
+            return;
+        }
+        let mut oldest = inner.kept.values().min().copied();
+        if oldest != Some(CommitSeq(0)) {
+            for shard in self.readers.iter() {
+                let guard = shard.lock();
+                if let Some(m) = guard.values().min().copied() {
+                    oldest = Some(oldest.map_or(m, |cur| cur.min(m)));
+                    if oldest == Some(CommitSeq(0)) {
+                        break;
+                    }
+                }
+            }
+        }
+        match oldest {
             None => inner.changes.clear(),
             Some(oldest) => inner.changes.retain(|_, change| change.at > oldest),
         }
+        self.has_changes.store(!inner.changes.is_empty(), Ordering::SeqCst);
     }
 
     /// The commit `seq` made `changes`. Called before its table locks go, so whoever gets one sees them.
@@ -105,8 +180,14 @@ impl StorageChanges {
         changes: &[(SubXactId, RelId, StorageChange)],
         head: impl FnOnce() -> Option<(TreeSnapshot, Option<TreeSnapshot>)>,
     ) {
-        let mut inner = self.inner();
-        if inner.readers.is_empty() && inner.kept.is_empty() {
+        if changes.is_empty() {
+            return;
+        }
+        if self.active_readers.load(Ordering::SeqCst) == 0 && self.active_kept.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        let mut inner = self.changes();
+        if self.active_readers.load(Ordering::SeqCst) == 0 && inner.kept.is_empty() {
             return;
         }
         let head = changes.iter().any(|c| c.2 == StorageChange::Frozen).then(head).flatten();
@@ -114,10 +195,14 @@ impl StorageChanges {
             let tree = head.clone().filter(|_| *kind == StorageChange::Frozen);
             inner.changes.insert((branch, database, *relid), Change { at: seq, kind: kind.clone(), tree });
         }
+        self.has_changes.store(!inner.changes.is_empty(), Ordering::SeqCst);
     }
 
     pub(crate) fn since(&self, branch: BranchId, database: Oid, seq: CommitSeq) -> Changed {
-        let inner = self.inner();
+        if !self.has_changes.load(Ordering::Acquire) {
+            return Changed::new();
+        }
+        let inner = self.changes();
         let of_database = inner.changes.iter().filter(|((b, d, _), c)| *b == branch && *d == database && c.at > seq);
         of_database.map(|((_, _, relid), change)| (*relid, change.clone())).collect()
     }
@@ -312,5 +397,85 @@ impl LaterCatalog {
             1 => out.swap_remove(0),
             _ => Box::new(out.into_iter().flatten()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+
+    #[test]
+    fn sharded_storage_changes_tracks_readers_kept_and_pruning() {
+        let sc = StorageChanges::default();
+        let b = BranchId([1; 16]);
+        let db = 5;
+        let rel = 16384;
+        let ch = [(SubXactId(0), rel, StorageChange::Emptied)];
+
+        // No readers: publish records nothing and fast path stays clean.
+        sc.publish(b, db, CommitSeq(10), &ch, || None);
+        assert!(sc.since(b, db, CommitSeq(0)).is_empty());
+        assert!(!sc.has_changes.load(Ordering::Acquire));
+
+        // Reader added before commit observes the change; removed reader prunes it.
+        sc.add_reader(TxnId(1), CommitSeq(0));
+        sc.publish(b, db, CommitSeq(11), &ch, || None);
+        sc.add_reader(TxnId(1), CommitSeq(5));
+        assert!(sc.since(b, db, CommitSeq(5)).contains_key(&rel));
+        assert!(sc.since(b, db, CommitSeq(11)).is_empty());
+
+        sc.add_reader(TxnId(2), CommitSeq(12));
+        sc.remove_reader(TxnId(1));
+        // Oldest remaining reader is at 12, so change at 11 is pruned.
+        assert!(sc.since(b, db, CommitSeq(0)).is_empty());
+        assert!(!sc.has_changes.load(Ordering::Acquire));
+        sc.remove_reader(TxnId(2));
+        assert_eq!(sc.active_readers.load(Ordering::Acquire), 0);
+
+        // Kept snapshot retains changes even without a readers entry.
+        sc.keep_since(TxnId(3), CommitSeq(20));
+        sc.keep_since(TxnId(3), CommitSeq(15));
+        assert_eq!(sc.active_kept.load(Ordering::Acquire), 1);
+        sc.publish(b, db, CommitSeq(18), &ch, || None);
+        assert!(sc.since(b, db, CommitSeq(15)).contains_key(&rel));
+        sc.remove_reader(TxnId(3));
+        assert_eq!(sc.active_kept.load(Ordering::Acquire), 0);
+        assert!(!sc.has_changes.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn concurrent_add_remove_readers_leaves_clean_state() {
+        let sc = Arc::new(StorageChanges::default());
+        let b = BranchId([2; 16]);
+        let handles: Vec<_> = (0..8u64)
+            .map(|t| {
+                let sc = Arc::clone(&sc);
+                thread::spawn(move || {
+                    for i in 0..500u64 {
+                        let txn = TxnId(t * 10_000 + i + 1);
+                        sc.add_reader(txn, CommitSeq(0));
+                        sc.add_reader(txn, CommitSeq(i + 1));
+                        if i % 50 == 0 {
+                            sc.publish(
+                                b,
+                                5,
+                                CommitSeq(i + 2),
+                                &[(SubXactId(0), 100 + t as u32, StorageChange::Emptied)],
+                                || None,
+                            );
+                        }
+                        let _ = sc.since(b, 5, CommitSeq(i));
+                        sc.remove_reader(txn);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("join thread");
+        }
+        assert_eq!(sc.active_readers.load(Ordering::Acquire), 0);
+        assert_eq!(sc.active_kept.load(Ordering::Acquire), 0);
+        assert!(!sc.has_changes.load(Ordering::Acquire));
     }
 }
