@@ -1,5 +1,5 @@
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -18,8 +18,10 @@ try {
     call('tables',{branch:'main'}),call('schema_diff',{branch:'preview'}),
     query('DELETE FROM trees'),query('SELECT id FROM trees'),call('branches',{db:'elsewhere'}),
     call('tables',{branch:'--help'})].map(([method,params],id)=>JSON.stringify({jsonrpc:'2.0',method,id,params})).join('\n')+'\n';
+  mkdirSync(join(dir,'.pgarbor'));
+  writeFileSync(join(dir,'.pgarbor','agent-db'),db+'\n');
   const result=execFileSync(process.execPath,[fileURLToPath(new URL('server.mjs',import.meta.url))],
-    {input,encoding:'utf8',env:{...process.env,PGARBOR_AGENT_DB:db}}).trim().split('\n').map(x=>JSON.parse(x).result);
+    {input,encoding:'utf8',env:{...process.env,HOME:dir,PGARBOR_AGENT_DB:''}}).trim().split('\n').map(x=>JSON.parse(x).result);
   assert.equal(result[0].protocolVersion,'2025-06-18');
   assert.equal(result[1].tools.length,4);
   for(const i of [2,3,4,6]) assert.ok(!result[i].isError,result[i].content[0].text);
