@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::Result;
-use pgarbor_sql::ir::{BoundExpr, FrameBound, FrameUnits};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound, FrameUnits};
 use pgarbor_types::Datum;
 
 use super::clausesel::Partners;
@@ -198,13 +198,47 @@ impl PlannerInfo {
         Ok(subpath.cost.sorted_by_groups(size, groups))
     }
 
+    /// PG `strip_all_phvs_mutator` / `PVC_RECURSE_PLACEHOLDERS` for statistics lookup:
+    /// replace `Computed` (PlaceHolderVar) column references with their underlying expressions.
+    fn unwrap_computed(&self, expr: &BoundExpr) -> Result<BoundExpr> {
+        if self.p.computed.is_empty() {
+            return Ok(expr.clone());
+        }
+        self.unwrap_computed_depth(expr, 0)
+    }
+
+    fn unwrap_computed_depth(&self, expr: &BoundExpr, depth: usize) -> Result<BoundExpr> {
+        if depth >= 16 {
+            return Ok(expr.clone());
+        }
+        let computed = &self.p.computed;
+        let mut changed = false;
+        let out = expr.clone().transform(&mut |e: BoundExpr| {
+            if let ExprKind::Column(c) = &e.kind {
+                if c.levels_up == 0 {
+                    let entry = super::relids::NullSets::entry(c.rt_index);
+                    if let Some(comp) = computed.iter().find(|comp| comp.entry == entry && comp.attnum == c.attnum) {
+                        changed = true;
+                        return self.p.plain(&comp.expr);
+                    }
+                }
+            }
+            Ok(e)
+        })?;
+        if changed { self.unwrap_computed_depth(&out, depth + 1) } else { Ok(out) }
+    }
+
     /// PG `estimate_num_groups`, and whether that is a guess. The expressions are in the terms of the tables the query
     /// names.
     pub(crate) fn estimate_num_groups(&self, st: &PlannerState, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+        let mut unwrapped = Vec::with_capacity(exprs.len());
+        for e in exprs {
+            unwrapped.push(self.unwrap_computed(e)?);
+        }
         match &self.p.view {
-            None => join_size::groups(st, &self.from, exprs, rows),
+            None => join_size::groups(st, &self.from, &unwrapped, rows),
             Some((_, child)) => {
-                let exprs: Vec<BoundExpr> = exprs.iter().map(|e| child.adjust(e.clone())).collect::<Result<_>>()?;
+                let exprs: Vec<BoundExpr> = unwrapped.iter().map(|e| child.adjust(e.clone())).collect::<Result<_>>()?;
                 let own = |rt: u32| child.members.values().map(|(scan, _)| scan.as_ref()).find(|s| s.rt_index == rt);
                 join_size::groups_among(st, self.p.level, &|rt| own(rt).or_else(|| join_size::scan_in(&self.from, rt)), &exprs, rows)
             }
@@ -964,6 +998,76 @@ mod tests {
         let plain = cost_agg(&st, AggStrategy::Plain, false, Some(&agg), 0, 1.0, 1, &[], 0, input, 100.0, 8.0)?;
         assert_eq!(plain.rows, 1.0);
         assert_eq!(plain.cost.total, plain.cost.startup + CPU_TUPLE_COST);
+        Ok(())
+    }
+
+    #[test]
+    fn estimate_num_groups_unwraps_computed_constant_phv() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        st.computed.insert(
+            (0, 2),
+            Rc::new(crate::placeholder::Computed {
+                exprs: vec![(1, BoundExpr::constant(Datum::Int4(1), pgarbor_types::TypeId::INT4))],
+                members: vec![1],
+            }),
+        );
+        let lp = Rc::new(crate::logical::LogicalPlan {
+            node: crate::logical::LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 1,
+                source: crate::logical::ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        });
+        let mut p = super::super::initsplan::Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut visible = super::super::initsplan::Visible::default();
+        visible.insert(1, Relids::EMPTY);
+        p.meet_computed(&st, &lp, &super::super::initsplan::Visible::default(), &mut visible);
+        p.settle_computed(&visible)?;
+        let root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let phv_col = BoundExpr::column(0, 2, 1, pgarbor_types::TypeId::INT4);
+        let (groups, guess) = root.estimate_num_groups(&st, &[phv_col], 2550.0)?;
+        assert_eq!((groups, guess), (1.0, false));
         Ok(())
     }
 }

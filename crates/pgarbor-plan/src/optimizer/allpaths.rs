@@ -578,12 +578,15 @@ impl PlannerInfo {
         let ordering = self.p.known_keys(st, &node.ordering)?;
         let rows = node.est.rows.max(1.0).min(r.rows);
         let above = r.target_cost * rows;
+        // PG `set_subquery_pathlist` keeps the subquery's converted pathkeys without truncating
+        // by `right_merge_direction`, so an already-DESC-sorted subquery can feed a Merge Full
+        // Join without an extra re-sort.
         let path = Path {
             rows,
             cost: Cost { total: cost.total + above, ..cost },
             rescan: Cost { total: again.total + above, ..again },
             disabled_nodes: crate::join::disabled(st, &node),
-            pathkeys: self.truncate_useless_pathkeys(r, &ordering),
+            pathkeys: ordering,
             parallel_safe: r.consider_parallel && crate::parallel::is_node_safe(st, &node),
             required_outer,
             ppi_clauses,
@@ -939,5 +942,134 @@ pub(crate) fn conjuncts(e: &BoundExpr) -> Vec<&BoundExpr> {
     match &e.kind {
         ExprKind::Bool(b) if b.op == BoolOp::And => b.args.iter().flat_map(conjuncts).collect(),
         _ => vec![e],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::optimizer::initsplan::Problem;
+    use crate::optimizer::pathnodes::ScanPath;
+    use crate::optimizer::pathnodes::Scanned;
+    use crate::index::Pick;
+    use crate::logical::LogicalPlan;
+    use pgarbor_sql::ir::BoundExpr;
+
+    fn test_root(env: &pgarbor_catalog::env::CatalogEnv, opts: PlanOptions) -> (PlannerInfo, Rc<LogicalPlan>) {
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 0,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: Vec::new(),
+            level: 0,
+        });
+        let p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut root = PlannerInfo::new(p, Rc::clone(&lp), &Goal::default());
+        root.parallel_mode_ok = true;
+        let _ = (env, opts);
+        (root, lp)
+    }
+
+    #[test]
+    fn mixed_partial_and_nonpartial_append_builds_parallel_append() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 4;
+        opts.parallel.setup_cost = 0.0;
+        opts.parallel.tuple_cost = 0.0;
+        opts.parallel.min_table_scan_pages = 0.0;
+        opts.parallel.append = true;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts.clone(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let (mut root, lp) = test_root(&env, opts);
+        let mut parent = RelOptInfo::new(RelOptKind::BaseRel, Relids::one(1), 50.0, 20.0);
+        parent.consider_parallel = true;
+        let parent_id = root.add_rel(parent);
+        let mut children = Vec::new();
+        // Mirror a_star..f_star where c_star and d_star have parallel_workers = 0.
+        for (idx, (rows, workers)) in [(3.0, Some(1)), (4.0, Some(1)), (4.0, None), (16.0, None), (7.0, Some(1)), (16.0, Some(1))].into_iter().enumerate() {
+            let mut child = RelOptInfo::new(RelOptKind::OtherMemberRel, Relids::one(1), rows, 20.0);
+            child.consider_parallel = true;
+            child.rel_parallel_workers = Some(workers.unwrap_or(0));
+            let cid = root.add_rel(child);
+            let seq_cost = Cost { startup: 0.0, total: 1.0 + rows * 0.01 };
+            let seq = Path {
+                rows,
+                cost: seq_cost,
+                rescan: seq_cost,
+                parallel_safe: true,
+                parallel_workers: 0,
+                parallel_aware: false,
+                ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::new(Vec::new()), loops: None, pick: Pick::Seq, searches: false }))
+            };
+            add_path(&mut root.rels[cid], seq);
+            if let Some(w) = workers {
+                let p_cost = Cost { startup: 0.0, total: 1.0 + rows * 0.01 / 1.7 };
+                let pseq = Path {
+                    rows: rows / 1.7,
+                    cost: p_cost,
+                    rescan: p_cost,
+                    parallel_safe: true,
+                    parallel_workers: w,
+                    parallel_aware: true,
+                    ..root.blank_path(cid, PathNode::Scan(ScanPath { of: Scanned::Table(Rc::clone(&lp)), names: Rc::new(Vec::new()), loops: None, pick: Pick::Seq, searches: false }))
+                };
+                add_partial_path(&mut root.rels[cid], pseq);
+            }
+            set_cheapest(&mut root.rels[cid]);
+            children.push(cid);
+            let _ = (idx, BoundExpr::bool_const(true));
+        }
+        root.add_paths_to_append_rel(&st, parent_id, &children)?;
+        assert_eq!(root.rels[parent_id].partial_pathlist.len(), 1);
+        let pa = &root.rels[parent_id].partial_pathlist[0];
+        assert!(pa.parallel_aware);
+        assert_eq!(pa.parallel_workers, 3);
+        let PathNode::Append(ap) = &pa.node else { panic!("expected Append") };
+        assert_eq!(ap.first_partial_path, 2);
+        assert_eq!(ap.subpaths.len(), 6);
+        let serial = root.rels[parent_id].pathlist.first().unwrap();
+        assert!(pa.cost.total < serial.cost.total, "pa={} serial={}", pa.cost.total, serial.cost.total);
+        Ok(())
     }
 }
