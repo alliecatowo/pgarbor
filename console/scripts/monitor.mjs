@@ -8,6 +8,46 @@ import { setTimeout as delay } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { Pool } from "pg";
 
+async function checkDatadogFile() {
+  const dir = await mkdtemp(join(tmpdir(), "pga-metrics-"));
+  const file = join(dir, "key");
+  const check = (change = {}) =>
+    execFileSync(process.execPath, ["ops/check-datadog.mjs"], {
+      env: {
+        PGARBOR_DD_SITE: "datadoghq.com",
+        PGARBOR_FLEET: "pilot-test",
+        PGARBOR_DD_API_KEY_FILE: file,
+        ...change,
+      },
+      stdio: "pipe",
+    });
+  try {
+    const key = randomBytes(16).toString("hex");
+    const denied = (e) => e.status === 2 && !e.stderr.toString().includes(key);
+    for (const text of [
+      "",
+      key + "\n",
+      key + "\nother",
+      "key: " + key,
+      key + " ",
+    ]) {
+      await writeFile(file, text);
+      assert.throws(() => check(), denied);
+    }
+    await writeFile(file, key);
+    check();
+    for (const settings of [
+      { PGARBOR_DD_SITE: "another.example.org" },
+      { PGARBOR_DD_API_KEY_FILE: "relative" },
+      { PGARBOR_FLEET: "" },
+      { PGARBOR_FLEET: "team@example.org" },
+    ])
+      assert.throws(() => check(settings), denied);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
 async function checkWebhookFile() {
   const dir = await mkdtemp(join(tmpdir(), "pga-notify-"));
   const file = join(dir, "endpoint");
@@ -46,6 +86,7 @@ export async function checkMonitoring({
   worker,
 }) {
   await checkWebhookFile();
+  await checkDatadogFile();
   const name = "pilot" + randomBytes(8).toString("hex");
   const password = randomBytes(24).toString("hex");
   const admin = randomBytes(24).toString("hex");
@@ -117,6 +158,8 @@ export async function checkMonitoring({
         "-f",
         "ops/notify.yml",
         "-f",
+        "ops/datadog.yml",
+        "-f",
         "ops/monitor-test.yml",
         ...args,
       ],
@@ -128,6 +171,8 @@ export async function checkMonitoring({
           PGARBOR_METRICS_DSN: `postgres://observer:${password}@control:5432/postgres?sslmode=disable`,
           PGARBOR_CONTROL_NETWORK: name,
           PGARBOR_ALERT_WEBHOOK_FILE: process.cwd() + "/ops/test-url.txt",
+          PGARBOR_DD_API_KEY_FILE: process.cwd() + "/ops/test-datadog-key.txt",
+          PGARBOR_FLEET: "pilot-test",
           PGARBOR_GRAFANA_PORT: "0",
           GF_SECURITY_ADMIN_PASSWORD: admin,
         },
@@ -137,6 +182,17 @@ export async function checkMonitoring({
   try {
     docker("network", "connect", "--alias", "control", name, container);
     compose("up", "-d", "--wait");
+    const [relay] = JSON.parse(
+      docker("inspect", compose("ps", "-q", "datadog")),
+    );
+    assert.ok(!JSON.stringify(relay.Config.Env).includes(password));
+    assert.ok(!JSON.stringify(relay.Config.Env).includes(admin));
+    assert.ok(
+      !JSON.stringify(relay.Config.Env).includes(
+        "0123456789abcdef0123456789abcdef",
+      ),
+    );
+    assert.ok(!Object.hasOwn(relay.NetworkSettings.Networks, name));
     const address = compose("port", "grafana", "3000");
     assert.match(address, /^127\.0\.0\.1:\d+$/);
     const get = async (path) => {
@@ -242,6 +298,34 @@ export async function checkMonitoring({
       "ProjectQueueStalled",
     ])
       await delivered(alert, "firing");
+    const metrics = () =>
+      compose("logs", "--no-log-prefix", "--no-color", "intake")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+    await poll(async () => {
+      const batches = metrics();
+      assert.ok(
+        batches.some(
+          (m) =>
+            m.code === 503 &&
+            batches.some((n) => n.code === 200 && n.id === m.id),
+        ),
+        "Missing OTLP retry",
+      );
+      assert.ok(
+        batches.some(
+          (m) =>
+            m.code === 200 &&
+            m.ready === 2 &&
+            m.unpaired === 1 &&
+            m.p95 === 320,
+        ),
+        "Missing initial OTLP metrics",
+      );
+    });
+    compose("stop", "-t", "1", "intake");
+    const outage = Date.now();
     await finish(2, "query-finished", 38);
     worker("once");
     await poll(async () => {
@@ -255,6 +339,20 @@ export async function checkMonitoring({
     });
     for (const alert of ["ServerSqlOutcomeMissing", "ProjectQueueStalled"])
       await delivered(alert, "resolved");
+    await delay(Math.max(0, 11500 - (Date.now() - outage)));
+    compose("start", "intake");
+    await poll(async () => {
+      assert.ok(
+        metrics().some(
+          (m) => m.code === 200 && m.ready === 3 && m.unpaired === 0,
+        ),
+        "Missing updated OTLP metrics",
+      );
+    });
+    assert.ok(metrics().every((m) => m.code !== 400));
+    console.log(
+      "Datadog OTLP gauge allowlist, isolated credentials, retry and recovery passed",
+    );
     compose("stop", "collector");
     const stale = async () =>
       (await query("alerts")).alerts.some(

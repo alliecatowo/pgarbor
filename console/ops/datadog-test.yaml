@@ -1,0 +1,4 @@
+# Only in the isolated monitoring test.
+exporters:
+  otlp_http:
+    metrics_endpoint: http://intake:8001/v1/metrics
