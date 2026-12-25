@@ -83,7 +83,6 @@ fn wave12_12a_storage_fast_paths_and_direct_get_verify_clean() {
     let report = c.verify(&NoNestedRoots, VerifyLevel::Full).unwrap();
     assert!(report.is_ok(), "unexpected doctor issues: {:?}", report.issues);
     c.close().unwrap();
-    drop(c);
 
     let reopened = Container::open(
         &path,
@@ -103,7 +102,6 @@ fn wave12_12a_storage_fast_paths_and_direct_get_verify_clean() {
     drop(dir_tree);
     drop(snap);
     reopened.close().unwrap();
-    drop(reopened);
 }
 
 #[test]
@@ -168,5 +166,4 @@ fn wave12_12a_concurrent_8_client_updates_exact_and_durable() {
     assert_eq!(out[0].result.rows()[0][1], Datum::Int8(8 * 100));
     drop(rs);
     reopened.close().unwrap();
-    drop(reopened);
 }

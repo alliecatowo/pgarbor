@@ -7,7 +7,7 @@
 //! 3. `merge:2484,2500`: `cj_target` steps 1-4 preserve join stream order and exact row contents
 //!    (step 4 row swap is blocked by non-owned planner join ordering in `pgarbor-plan`).
 use crate::support::{execute, rows};
-use pgarbor::{Database, OpenOptions, Session};
+use pgarbor::{Database, OpenOptions, Session, SessionOptions};
 use pgarbor_types::Datum;
 
 fn text_lines(s: &mut Session, sql: &str) -> Vec<String> {
@@ -26,7 +26,7 @@ fn with_temp_db(name: &str, f: impl FnOnce(&mut Session)) {
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("test.pga");
     let db = Database::create(&path, OpenOptions::default()).expect("create db");
-    let mut s = db.session().expect("session");
+    let mut s = db.session("main", SessionOptions::default()).expect("session");
     f(&mut s);
     drop(s);
     db.close().expect("close db");
