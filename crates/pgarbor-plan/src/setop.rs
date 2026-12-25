@@ -290,6 +290,16 @@ fn is_distinct_arm(lp: &LogicalPlan) -> bool {
     }
 }
 
+fn is_window_arm(lp: &LogicalPlan) -> bool {
+    match &lp.node {
+        LogicalNode::Window(_) => true,
+        LogicalNode::Project(p) => is_window_arm(&p.input),
+        LogicalNode::Filter(f) => is_window_arm(&f.input),
+        LogicalNode::BindCtes(b) => is_window_arm(&b.input),
+        _ => false,
+    }
+}
+
 /// Push a simple outer `Project` down through a `Subquery(UnionAll)` branch so nested
 /// `SELECT expr(ss0.col) FROM (A UNION ALL B) ss0` flattens into single-level `UNION ALL`
 /// branches whose expressions (e.g. `(ff + 2) + 1`, `(ff + 3) + 1`) match expression indexes
@@ -459,6 +469,7 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     // elides it again whenever the outer query reads all columns unchanged.
     let single_rt_vars = shape.vars.iter().all(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1));
     let wrap_distinct = single_rt_vars && read.len() >= 2 && read.iter().any(|lp| is_distinct_arm(lp));
+    let wrap_window = read.len() >= 2 && read.iter().any(|lp| is_window_arm(lp));
     let mut inputs = Vec::with_capacity(read.len());
     for (idx, lp) in read.into_iter().enumerate() {
         let own = collated(lp.vars.clone(), &s.collations);
@@ -471,7 +482,8 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
                 *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
             }
         }
-        if wrap_distinct && lp.width() > 0 && is_distinct_arm(lp) {
+        let wrap_arm = lp.width() > 0 && ((wrap_distinct && is_distinct_arm(lp)) || (wrap_window && is_window_arm(lp)));
+        if wrap_arm {
             let col_names: Vec<String> = lp.out.iter().map(|c| c.name.clone()).collect();
             let sub_level = st.enter_level(vec![(format!("*SELECT* {}", idx + 1), col_names)]);
             st.leave_level();
@@ -1302,6 +1314,65 @@ mod tests {
         let mut kept = Vec::new();
         flatten_projected_union(&st, &projected, &mut kept);
         assert_eq!(kept.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn union_all_wraps_window_arms_with_select_subquery_scan() -> Result<()> {
+        use crate::logical::LogicalWindow;
+        use pgarbor_sql::ir::{FrameBound, FrameExclusion, FrameUnits};
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mk_window = || {
+            let input = leaf_plan(&["a"], &[TypeId::INT4]);
+            let vars = vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)];
+            let out = vec![OutCol { name: "min".into(), ty: TypeId::INT4 }];
+            LogicalPlan {
+                node: LogicalNode::Window(Box::new(LogicalWindow {
+                    input,
+                    name: "w1".into(),
+                    partition_by: Vec::new(),
+                    order_by: Vec::new(),
+                    units: FrameUnits::Range,
+                    start: FrameBound::UnboundedPreceding,
+                    end: FrameBound::CurrentRow,
+                    exclusion: FrameExclusion::NoOthers,
+                    frame_is_default: true,
+                    between: false,
+                    funcs: Vec::new(),
+                    run_condition: Vec::new(),
+                    top: true,
+                })),
+                vars,
+                out,
+                rels: Vec::new(),
+                level: 0,
+            }
+        };
+        let left = mk_window();
+        let right = mk_window();
+        assert!(is_window_arm(&left));
+        let union = wrap_setop(SetOpKind::Union, true, &[TypeId::INT4], &[0], left, right)?;
+        let node = crate::planner::plan_logical(&mut st, &union)?;
+        let NodeKind::Append(app) = &node.kind else { panic!("expected Append") };
+        assert_eq!(app.children.len(), 2);
+        for (idx, child) in app.children.iter().enumerate() {
+            let NodeKind::Project(p) = &child.kind else { panic!("expected SubqueryScan Project wrapper") };
+            let scan = p.scan.as_ref().expect("missing SubqueryScan metadata");
+            assert!(!scan.merged);
+            let alias = &st.range_names[scan.level as usize][(scan.rt_index - 1) as usize].0;
+            assert_eq!(alias, &format!("*SELECT* {}", idx + 1));
+        }
         Ok(())
     }
 }
