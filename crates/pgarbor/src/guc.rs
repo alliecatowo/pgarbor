@@ -195,6 +195,8 @@ pub struct GucInner {
     pub(crate) reserved_prefixes: Vec<String>,
     /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
     nondefault: Vec<usize>,
+    /// The session has accessed a temporary table.
+    temp_buffers_used: bool,
     /// Value of the last `seed` assignment the session PRNG has not applied yet.
     pending_seed: Option<f64>,
 }
@@ -377,6 +379,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
         let value = validate_value(&inner, idx, &text)?;
+        check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
     }
@@ -398,6 +401,7 @@ impl GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let value = validate_value(&inner, idx, text)?;
+        check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
@@ -647,6 +651,16 @@ impl GucTable {
     }
 }
 
+/// `check_temp_buffers` (`storage/buffer/localbuf.c`).
+fn check_temp_buffers(inner: &GucInner, idx: usize, value: &str) -> Result<()> {
+    let slot = &inner.slots[idx];
+    if !inner.temp_buffers_used || slot.def.name != "temp_buffers" || slot.value == value {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"temp_buffers\": \"{value}\""))
+        .with_detail("\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session."))
+}
+
 impl pgarbor_exec::GucAccess for GucTable {
     fn explain_settings(&self) -> Result<Vec<(String, String)>> {
         let inner = self.inner.borrow();
@@ -661,6 +675,10 @@ impl pgarbor_exec::GucAccess for GucTable {
 
     fn take_seed(&self) -> Option<f64> {
         GucTable::take_seed(self)
+    }
+
+    fn temp_buffers_used(&self) {
+        self.inner.borrow_mut().temp_buffers_used = true;
     }
 
     fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {

@@ -44,6 +44,8 @@
 //! ## ValuesScan
 //! For each row of `rows` evaluate the cell expressions over the empty row and apply `filter` over
 //! the produced row. Cells with sub-plans/volatile functions are evaluated per row, lazily.
+use crate::local_buffers::TempPin;
+use pgarbor_catalog::model::Persistence;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ops::Bound;
@@ -387,6 +389,8 @@ struct SeqScanSource {
     system: Vec<i16>,
     needed: Option<Vec<bool>>,
     sample: Option<Sampler>,
+    /// Of a temporary table: the page the scan is on.
+    pin: Option<TempPin>,
     cursor: HeapCursor,
     locked: bool,
     done: bool,
@@ -402,6 +406,9 @@ struct SeqScanSource {
 impl SeqScanSource {
     /// The row the scan makes of a stored one, unless its filter rejects that.
     fn output(&mut self, ex: &mut Executor, rowid: u64, version: &RowHeader, mut row: Row) -> Result<Option<Row>> {
+        if let Some(pin) = &mut self.pin {
+            pin.move_to(rowid)?;
+        }
         if self.with_rowid {
             row.push(tid::from_rowid(rowid)?);
         }
@@ -464,6 +471,8 @@ impl RowSource for SeqScanSource {
             self.locked = true;
             self.reads = crate::stat_counts::reads(ex, self.td.oid);
             crate::stat_counts::add(&self.reads, |c| &c.scans);
+            let temporary = ex.se().env.snapshot().relation(self.relid).is_some_and(|r| r.persistence == Persistence::Temp);
+            self.pin = temporary.then(|| TempPin::new(ex.cx, self.relid));
         }
         if let Some(sample) = &mut self.sample {
             sample.start(ex)?;
@@ -504,6 +513,7 @@ impl RowSource for SeqScanSource {
             let (rowid, version, row) = match item {
                 Some(item) => item,
                 None => {
+                    self.pin.iter_mut().for_each(TempPin::release);
                     self.done = true;
                     self.trail.iter_mut().for_each(Trail::end);
                     return Ok(None);
@@ -534,6 +544,7 @@ impl RowSource for SeqScanSource {
             sample.reset();
         }
         self.locked = false;
+        self.pin = None;
         self.done = false;
         self.last = None;
         self.started = false;
@@ -643,6 +654,7 @@ pub fn build_seq_scan(node: &PlanNode, n: &SeqScan, b: &mut BuildCtx) -> Result<
         system: n.system.clone(),
         needed,
         sample,
+        pin: None,
         cursor: {
             let mut cursor = HeapCursor::for_query(n.table.oid);
             if let Some(share) = b.participant.as_ref().and_then(|p| p.share(node)) {

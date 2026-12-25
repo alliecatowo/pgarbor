@@ -916,7 +916,7 @@ fn windowed(node: &LogicalPlan) -> Option<(&LogicalProject, Option<&[u32]>)> {
 }
 
 /// Whether a volatile condition may go into the sub-select: no `DISTINCT`, window function or set-returning
-/// target in it (PG `check_output_expressions`, `unsafeVolatile`). Below a grouping it is left out too.
+/// target in it (PG `subquery_is_pushdown_safe`, `unsafeVolatile`). A grouping takes it into its `HAVING`.
 fn takes_volatile(node: &LogicalPlan) -> bool {
     match &node.node {
         LogicalNode::Sort(sort) => takes_volatile(&sort.input),
@@ -927,7 +927,7 @@ fn takes_volatile(node: &LogicalPlan) -> bool {
                 below = &sort.input;
             }
             !project.has_srf
-                && !matches!(&below.node, LogicalNode::Window(_) | LogicalNode::Distinct(_) | LogicalNode::Aggregate(_))
+                && !matches!(&below.node, LogicalNode::Window(_) | LogicalNode::Distinct(_))
         }
         _ => false,
     }
@@ -1048,6 +1048,8 @@ fn restrict(st: &mut PlannerState, plan: &mut LogicalPlan, quals: Vec<BoundExpr>
                 // GROUPING() is evaluated by the aggregate too: its arguments are indexes, so it is not a column.
                 let keys_only = !aggregate.group_exprs.is_empty()
                     && !rest.any(&mut |e| matches!(e.kind, ExprKind::Column(_) | ExprKind::Aggref(_) | ExprKind::Grouping(_)))
+                    // PG `subquery_planner` leaves a volatile condition in `HAVING`.
+                    && !crate::cte::expr_volatile(&q)
                     && !tells_groups_apart(st, &q, &aggregate.group_exprs)?;
                 if keys_only { down.push(q) } else { having.push(q) }
             }

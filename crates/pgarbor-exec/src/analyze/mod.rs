@@ -1064,7 +1064,7 @@ fn collect(
                     stats.all_visible = i32::try_from(outcome.all_visible).unwrap_or(i32::MAX);
                     stats.visible_below = space.visible_after_vacuum();
                 }
-                let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.keeps_recent()));
+                let free = used.take().map(|used| used.free(outcome.keeps_dead(), outcome.recent_from()));
                 change = SpaceChange::Vacuumed(outcome, index_sizes, free);
             }
         }

@@ -97,6 +97,7 @@ pub mod index_maint;
 mod internal_fn;
 pub mod index_method;
 mod memory_model;
+mod local_buffers;
 pub mod memtxn;
 pub mod modify;
 pub mod partition;

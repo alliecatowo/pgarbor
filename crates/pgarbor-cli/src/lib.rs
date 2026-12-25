@@ -41,6 +41,7 @@ pub mod pset;
 pub mod printer;
 pub mod render;
 pub mod reports;
+pub mod pid_file;
 pub mod serve_registry;
 pub mod signals;
 pub mod style;

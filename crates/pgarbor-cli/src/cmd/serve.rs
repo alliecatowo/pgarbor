@@ -115,8 +115,11 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     }
     cfg.validate()
         .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.message) })?;
+    let listening = |port| crate::pid_file::Listening { port, socket_dir: opts.socket_dir.as_deref().and_then(|p| p.to_str()), host: &host };
+    let pid_file = crate::pid_file::PidFile::create(&params.target.db_path, &listening(opts.port))?;
     let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
     let addr = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
+    pid_file.ready(&listening(addr.port()))?;
     let url = server.url("postgres", "postgres");
     let socket_dir = opts.socket_dir.as_ref().map(|p| p.display().to_string());
     let mut control = None;
@@ -185,6 +188,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     if let Some(c) = control { c.stop()?; }
     server.shutdown()?;
     if !opts.no_registry { crate::serve_registry::remove_info(&params.target.db_path)?; }
+    pid_file.remove()?;
     db.close()?;
     waited?;
     if ctx.json {

@@ -23,6 +23,7 @@
 pub mod agg;
 mod append;
 mod same_value;
+mod planner_support;
 pub mod bitmap;
 mod bitmap_paths;
 mod carried;
