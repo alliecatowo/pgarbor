@@ -18,10 +18,10 @@ Use [mise](https://mise.jdx.dev/) from the repository root. It reads the Rust ve
 git clone https://github.com/alliecatowo/pgarbor.git
 cd pgarbor
 mise install
-mise exec -- cargo build --locked --workspace
-mise exec -- cargo test --locked --workspace --no-fail-fast
-mise run rehearse
+mise run test
 ```
+
+For a focused run, use `mise run test rust` or `mise run test platform`. The platform suite covers Go, MCP and the team console.
 
 The compatibility harness in `harness/` compares results against a pinned PostgreSQL 18; see the README and `docs/` for how to run it. Please do not edit recorded expectations to make a case pass.
 
