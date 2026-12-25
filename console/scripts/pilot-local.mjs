@@ -111,6 +111,31 @@ export async function check({
     await page.getByText("Download", { exact: true }).first().click();
     const path = await (await downloaded).path();
     execFileSync(process.env.PGARBOR_BIN, ["--json", "verify", path]);
+    const usage = page.getByRole("region", { name: "Monthly usage" });
+    await usage.getByRole("button", { name: "Refresh usage" }).click();
+    await expect(usage.getByText("1 of 1 measured")).toBeVisible();
+    await usage.getByText("Usage by project").click();
+    await expect(usage.getByText("Research / Browser check")).toBeVisible();
+    await page.setViewportSize({ width: 390, height: 900 });
+    await expect(usage.getByText("Usage JSON")).toBeVisible();
+    expect(await usage.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
+    const statement = page.waitForEvent("download");
+    await usage.getByText("Usage JSON").click();
+    const report = JSON.parse(
+      await readFile(await (await statement).path(), "utf8"),
+    );
+    expect(report.organizationId).toBe(organizationId);
+    expect(report.lines).toHaveLength(1);
+    expect(report.lines[0].teamId).toBe(team.id);
+    expect(report.lines[0].exportBytes).toBe(
+      String((await readFile(path)).length),
+    );
+    await usage.getByLabel("Usage period").selectOption("previous");
+    await expect(
+      usage.getByText("No verified snapshots in this period."),
+    ).toBeVisible();
     expect(errors).toEqual([]);
     console.log(
       "Real Next app, test identity, queued project and download passed",
