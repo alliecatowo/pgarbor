@@ -280,11 +280,17 @@ impl Recheck {
         match self {
             Recheck::Kept => Ok(Some(row.to_vec())),
             Recheck::KeptRows { versions, .. } => {
+                if versions.borrow().is_empty() {
+                    return Ok(Some(row.to_vec()));
+                }
+                // PostgreSQL builds the slot's descriptor at the first recheck, from the definition of then:
+                // another session's `ALTER TYPE` counts once it has committed.
+                let env = ex.cx.se.env.with_snapshot(crate::utility::latest_catalog(ex.cx)?);
                 let io = ex.cx.se.io_ctx();
                 for (ty, was) in versions.borrow().iter() {
                     // A value as the statement formed it, to be judged as any stored one is (`heap_datum_check`).
                     let formed = Record::with_stamp(vec![Datum::Null; was.natts], Stamp::new(*ty, was.version));
-                    record_version::check_fields(io.env, io.config.composite_mismatch, *ty, &formed)?;
+                    record_version::check_fields(&env, io.config.composite_mismatch, *ty, &formed)?;
                 }
                 Ok(Some(row.to_vec()))
             }
