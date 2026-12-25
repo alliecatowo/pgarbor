@@ -106,6 +106,21 @@ fn rows_written_by(txn: &pgarbor_core::txn::Txn) -> pgarbor_plan::context::RowsW
 }
 
 impl Session {
+    /// What another session asked for with `pg_log_backend_memory_contexts`.
+    pub(crate) fn log_memory_contexts(&self) {
+        let services = SessionServices {
+            db: &self.db,
+            shared: self.handle.shared(),
+            prepared: &self.prepared,
+            listen: &self.listen,
+            signatures: &self.signatures,
+            database_name: self.database_name().to_string(),
+            in_block: false,
+            read_only: true,
+        };
+        pgarbor_exec::memory_contexts::log(&services, &self.guc, self.handle.shared().id.0);
+    }
+
     /// Keep `env` as the session env, with the settings that come from the GUCs applied: a reused env
     /// may have been built before a SET of these, and the statement binds against `self.env`, so
     /// the applied copy is stored there too.
@@ -113,6 +128,7 @@ impl Session {
         let env = env
             .with_row_security(guc_derive::row_security(&self.guc)?)
             .with_replica_role(guc_derive::replica_role(&self.guc)?)
+            .with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?)
             .with_check_function_bodies(guc_derive::check_function_bodies(&self.guc)?)
             .with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?)
             .with_icu_validation_level(guc_derive::icu_validation_level(&self.guc)?)
@@ -188,7 +204,7 @@ impl Session {
                 .with_printer(std::sync::Arc::new(SqlPrinter))
                 .with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid))
                 .with_record_shapes(self.record_shapes.clone())
-                .with_reads_role_oids(self.reads_role_oids);
+                .with_reads_role_oids(self.reads_role_oids).with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?);
             self.env = Some(env.clone());
             return Ok(env);
         }
@@ -281,7 +297,7 @@ impl Session {
 
         // Step 3b: rebuild. A changed snapshot marks the prepared statements for revalidation.
         self.note_catalog_change(&snap);
-        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids);
+        let env = CatalogEnv::new(snap, &sp, user)?.with_temp_namespace(self.temp_namespace_oid(), &sp)?.with_session(session_user, database).with_row_security(row_security).with_replica_role(guc_derive::replica_role(&self.guc)?).with_check_function_bodies(check_bodies).with_standard_strings(guc_derive::standard_conforming_strings(&self.guc)?).with_escape_string_warning(guc_derive::escape_string_warning(&self.guc)?).with_plpgsql_extra_checks(xchecks_errors, xchecks_warnings).with_icu_validation_level(icu_validation).with_io_config(io).with_committed(Some(committed)).with_transaction_catalog(then, changed).with_snapshot_xids(snapshot_xids).with_indexed_later(indexed_later).with_shown_catalog(shown).with_printer(std::sync::Arc::new(SqlPrinter)).with_branch_catalogs(crate::table_at::catalogs(&self.db, &sp, self.user_oid, self.database_oid)).with_record_shapes(self.record_shapes.clone()).with_reads_role_oids(self.reads_role_oids).with_restricted_kinds(guc_derive::restricted_kinds(&self.guc)?);
         self.env = Some(env.clone());
         Ok(env)
     }

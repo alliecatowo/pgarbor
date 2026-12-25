@@ -1,6 +1,7 @@
 //! UNION / INTERSECT / EXCEPT planning (PLN-10). PG references: `optimizer/prep/prepunion.c`
 //! (`plan_set_operations`, `generate_union_paths`, `generate_nonunion_paths`, `recurse_set_operations`),
 //! `plan/createplan.c` (`create_append_plan`, `create_setop_plan`), `nodeSetOp.c`.
+//! Ported under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
 //!
 //! ## Logical build (`build_setop`)
 //! For `QueryBody::SetOp(SetOpBody { op, all, left, right, types })`:
@@ -26,7 +27,7 @@
 use std::rc::Rc;
 
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, SetOpBody, SetOpKind};
+use pgarbor_sql::ir::{BoundExpr, BoundQuery, CastExpr, CoercionForm, ExprKind, FromItem, QueryBody, RangeKind, SetOpBody, SetOpKind};
 use pgarbor_types::cast::{CastContext, CastPlan, CastStep};
 use pgarbor_types::TypeId;
 
@@ -36,7 +37,7 @@ use crate::logical::{LogicalDistinct, LogicalNode, LogicalPlan, LogicalSetKind, 
 use crate::append::{Input, Shape};
 use crate::cost::CPU_OPERATOR_COST;
 use crate::paths::{Goal, Path, Rel};
-use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, SetOpCmd, SetOpNode, SortKeySpec};
+use crate::plan::{AppendNode, NodeKind, OutCol, PlanNode, ProjectNode, SetOpCmd, SetOpNode, SortKeySpec, SubqueryScan};
 use crate::scan_cost::Cost;
 use crate::sort_limit::{has_groups, sortable};
 use crate::wanted::Equal;
@@ -52,7 +53,11 @@ pub fn build_setop(st: &mut PlannerState, body: &SetOpBody) -> Result<LogicalPla
 fn input(st: &mut PlannerState, q: &BoundQuery) -> Result<LogicalPlan> {
     let plan = build::build_query(st, q)?;
     if let QueryBody::Select(sel) = &q.body {
-        let bare = sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
+        // PG `is_safe_append_member`: do not flatten a wrapped SetOp whose outer target list computes
+        // expressions (such as a type coercion `int[] -> bigint[]`).
+        let wraps_setop_with_expr = sel.target_list.iter().any(|t| !matches!(t.expr.kind, ExprKind::Column(_)))
+            && sel.range_table.iter().any(|r| matches!(&r.kind, RangeKind::Subquery { query } if matches!(query.body, QueryBody::SetOp(_))));
+        let bare = !wraps_setop_with_expr && sel.where_.is_none() && matches!(sel.from.as_slice(), [FromItem::Range(_)]);
         st.setop_inputs.insert(plan.level, bare);
     }
     Ok(plan)
@@ -130,7 +135,8 @@ fn wrap_setop(op: SetOpKind, all: bool, types: &[TypeId], collations: &[Oid], le
 /// The inputs of a tree of `UNION`s that are done in one step (PG `plan_union_children`): `UNION ALL` below another one, and
 /// any `UNION` below one that removes duplicates.
 pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Vec<&'p LogicalPlan>) {
-    for side in [&s.left, &s.right] {
+    let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
+    for (side, other) in [(&s.left, &s.right), (&s.right, &s.left)] {
         let below = match &side.node {
             LogicalNode::SetOp(below) => Some(below),
             LogicalNode::Distinct(d) if distinct && !d.on => match &d.input.node {
@@ -139,9 +145,25 @@ pub(crate) fn union_leaves<'p>(s: &'p LogicalSetOp, distinct: bool, out: &mut Ve
             },
             _ => None,
         };
+        let parent_types = types(other);
         let same = |below: &&Box<LogicalSetOp>| {
-            let types = |lp: &LogicalPlan| lp.out.iter().map(|c| c.ty).collect::<Vec<_>>();
-            below.kind == LogicalSetKind::UnionAll && below.collations == s.collations && types(&below.left) == types(&s.left)
+            below.kind == LogicalSetKind::UnionAll
+                && crate::optimizer::prepunion::same_union_signature(
+                    true,
+                    !distinct,
+                    &types(&below.left),
+                    &parent_types,
+                    &below.collations,
+                    &s.collations,
+                )
+                && crate::optimizer::prepunion::same_union_signature(
+                    true,
+                    !distinct,
+                    &types(side),
+                    &parent_types,
+                    &below.collations,
+                    &s.collations,
+                )
         };
         match below.filter(same) {
             Some(below) => union_leaves(below, distinct, out),
@@ -170,6 +192,56 @@ pub(crate) fn children(st: &mut PlannerState, inputs: &[&LogicalPlan], collation
     Ok(out)
 }
 
+fn has_outer_refs(lp: &LogicalPlan) -> bool {
+    let mut found = false;
+    let check = |e: &BoundExpr, out: &mut bool| {
+        if !*out {
+            *out = e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up > 0));
+        }
+    };
+    match &lp.node {
+        LogicalNode::Scan(s) => {
+            s.quals.iter().for_each(|q| check(q, &mut found));
+            if let crate::logical::ScanSource::Subquery(child) = &s.source {
+                found |= has_outer_refs(child);
+            }
+        }
+        LogicalNode::Filter(f) => {
+            f.quals.iter().for_each(|q| check(q, &mut found));
+            found |= has_outer_refs(&f.input);
+        }
+        LogicalNode::Join(j) => {
+            j.quals.iter().for_each(|q| check(q, &mut found));
+            found |= has_outer_refs(&j.left) || has_outer_refs(&j.right);
+        }
+        LogicalNode::Project(p) => {
+            p.exprs.iter().for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&p.input);
+        }
+        LogicalNode::Sort(s) => {
+            s.keys.iter().for_each(|k| check(&k.expr, &mut found));
+            found |= has_outer_refs(&s.input);
+        }
+        LogicalNode::Limit(l) => {
+            l.count.iter().chain(&l.offset).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&l.input);
+        }
+        LogicalNode::Distinct(d) => found |= has_outer_refs(&d.input),
+        LogicalNode::Aggregate(a) => {
+            a.group_exprs.iter().chain(&a.aggrefs).chain(&a.having).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&a.input);
+        }
+        LogicalNode::Window(w) => {
+            w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).chain(&w.funcs).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&w.input);
+        }
+        LogicalNode::SetOp(s) => found |= has_outer_refs(&s.left) || has_outer_refs(&s.right),
+        LogicalNode::LockRows(l) => found |= has_outer_refs(&l.input),
+        LogicalNode::BindCtes(b) => found |= has_outer_refs(&b.input),
+    }
+    found
+}
+
 fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: bool) -> Result<Child> {
     let spec = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
     let columns: Vec<SortKeySpec> = collated(lp.vars.clone(), collations).into_iter().map(spec).collect();
@@ -188,6 +260,12 @@ fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: boo
             }
         }
     }
+    // PG `build_setop_child_paths`: propagate the cheapest partial path when parallel-safe and non-lateral.
+    if st.parallel_mode_ok && rel.consider_parallel && !has_outer_refs(lp) {
+        if let Some(partial) = rel.partial.first() {
+            all.add_partial(Path::clone(partial));
+        }
+    }
     let groups = match has_groups(lp) {
         true => cheapest.rows,
         false => crate::join_size::groups(st, lp, &lp.vars, cheapest.rows)?.0,
@@ -197,6 +275,16 @@ fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: boo
 
 /// The columns of a node.
 type Layout = Rc<(Vec<BoundExpr>, Vec<OutCol>)>;
+
+fn is_distinct_arm(lp: &LogicalPlan) -> bool {
+    match &lp.node {
+        LogicalNode::Distinct(d) => !d.on,
+        LogicalNode::Project(p) => is_distinct_arm(&p.input),
+        LogicalNode::Filter(f) => is_distinct_arm(&f.input),
+        LogicalNode::BindCtes(b) => is_distinct_arm(&b.input),
+        _ => false,
+    }
+}
 
 /// `UNION ALL`, whose inputs PostgreSQL treats like the members of an inheritance tree (`flatten_simple_union_all`).
 fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPlan], goal: &Goal) -> Result<Rel> {
@@ -209,8 +297,13 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
     if read.is_empty() {
         read.push(first);
     }
+    // PG `prepunion.c` (`build_setop_child_paths`): keep a `Subquery Scan on "*SELECT* N"` boundary above
+    // non-flattened `UNION ALL` arms (such as `SELECT DISTINCT`); `explain_scan` / `trivial_subqueryscan`
+    // elides it again whenever the outer query reads all columns unchanged.
+    let single_rt_vars = shape.vars.iter().all(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == 1));
+    let wrap_distinct = single_rt_vars && read.len() >= 2 && read.iter().any(|lp| is_distinct_arm(lp));
     let mut inputs = Vec::with_capacity(read.len());
-    for lp in read {
+    for (idx, lp) in read.into_iter().enumerate() {
         let own = collated(lp.vars.clone(), &s.collations);
         let key = |(slot, k): (&usize, &SortKeySpec)| own.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() });
         let keys: Vec<SortKeySpec> = slots.iter().zip(&goal.order).filter_map(key).collect();
@@ -221,9 +314,61 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
                 *path = Rc::new(Path { parts: Vec::new(), prune: None, ..Path::clone(path) });
             }
         }
+        if wrap_distinct && lp.width() > 0 && is_distinct_arm(lp) {
+            let col_names: Vec<String> = lp.out.iter().map(|c| c.name.clone()).collect();
+            let sub_level = st.enter_level(vec![(format!("*SELECT* {}", idx + 1), col_names)]);
+            st.leave_level();
+            let sub_vars: Vec<BoundExpr> = lp
+                .out
+                .iter()
+                .enumerate()
+                .map(|(i, c)| BoundExpr::column(0, 1, (i + 1) as i16, c.ty).collated(s.collations.get(i).copied().unwrap_or(0)))
+                .collect();
+            let wrapped = rel
+                .paths
+                .iter()
+                .map(|path| {
+                    let sub_vars = sub_vars.clone();
+                    let out_cols = lp.out.clone();
+                    let made = path.above(st, path.cost, move |st, child| {
+                        let width = child.width();
+                        let passed: Vec<BoundExpr> = child
+                            .vars
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| BoundExpr::input_ref(i as u32, e.ty))
+                            .collect();
+                        let child_level = child.level;
+                        let est = child.est;
+                        let boundary = SubqueryScan { level: sub_level, rt_index: 1, width, merged: false, whole: false, copied: false };
+                        let mut projection = ProjectNode::new(child, passed);
+                        projection.scan = Some(Box::new(boundary));
+                        let mut node = st.new_node(NodeKind::Project(Box::new(projection)), out_cols.clone());
+                        node.level = child_level;
+                        node.vars = sub_vars.clone();
+                        node.est = est;
+                        Ok(node)
+                    });
+                    Rc::new(made)
+                })
+                .collect();
+            rel.paths = wrapped;
+        }
         inputs.push(Input { rel, keys });
     }
-    crate::append::paths(st, &inputs, goal, shape)
+    let mut rel = crate::append::paths(st, &inputs, goal, shape)?;
+    // PG `generate_union_paths` for UNION ALL: also offer Gather over the partial/parallel Append path.
+    // Only safe when every child carries a driving scan, because `Gather`'s `serial` list indexes
+    // `driving_scans()` and would otherwise execute scanless children (e.g. `Result`) in every worker.
+    let all_have_driving = inputs.iter().all(|i| !i.rel.partial.is_empty());
+    if st.parallel_mode_ok && rel.consider_parallel && all_have_driving {
+        if let Some(papath) = rel.partial.first().cloned() {
+            if let Some(gpath) = crate::append::gather_path(st, &papath) {
+                rel.add(gpath);
+            }
+        }
+    }
+    Ok(rel)
 }
 
 /// The output columns of a set operation: those of its left input under the common collations.
@@ -260,14 +405,110 @@ fn matched_paths(st: &mut PlannerState, s: &LogicalSetOp, cmd: SetOpCmd, goal: G
     // Sorting takes the columns of a record as they come; the hash table takes all types that can be compared.
     let hashes = hashes || !sorts;
     let sides = children(st, &[&s.left, &s.right], &s.collations, sorts)?;
-    let [left, right] = sides.as_slice() else { return Err(PgError::internal("a set operation without two inputs")) };
-    let (mut left, mut right) = (left, right);
+    let [left_orig, right_orig] = sides.as_slice() else { return Err(PgError::internal("a set operation without two inputs")) };
     let except = matches!(cmd, SetOpCmd::Except | SetOpCmd::ExceptAll);
-    // The input with fewer different rows first.
-    let swapped = !except && left.groups > right.groups;
-    if swapped {
-        std::mem::swap(&mut left, &mut right);
-    }
+    // Delegate capability validation, INTERSECT smaller-input swap, and strategy selection to PG `prepunion`.
+    let (l_cheapest, r_cheapest) = (left_orig.rel.cheapest()?, right_orig.rel.cheapest()?);
+    let col_types: Vec<TypeId> = s.left.out.iter().map(|c| c.ty).collect();
+    let col_collations: Vec<Oid> = s.collations.iter().copied().chain(std::iter::repeat(0)).take(col_types.len()).collect();
+    let group_clauses: Vec<crate::optimizer::prepunion::SortGroupClause> = col_types
+        .iter()
+        .map(|_| crate::optimizer::prepunion::SortGroupClause {
+            tle_sort_group_ref: 0,
+            eqop: 0,
+            sortop: u32::from(sorts),
+            nulls_first: false,
+            hashable: hashes,
+        })
+        .collect();
+    let mk_subquery = |rtindex: u32, side: &Child, cheapest: &Path| {
+        let tlist: Vec<crate::optimizer::prepunion::SetOpTargetEntry> = s
+            .left
+            .out
+            .iter()
+            .zip(&col_collations)
+            .enumerate()
+            .map(|(i, (col, &coll))| crate::optimizer::prepunion::SetOpTargetEntry {
+                expr: BoundExpr::column(0, rtindex, (i + 1) as i16, col.ty).collated(coll),
+                resno: (i + 1) as i16,
+                resname: col.name.clone(),
+                ressortgroupref: 0,
+                resjunk: false,
+            })
+            .collect();
+        let path = crate::optimizer::prepunion::SetOpPath {
+            kind: crate::optimizer::prepunion::SetOpPathKind::LeafPlaceholder { rtindex },
+            cost: cheapest.cost,
+            rows: cheapest.rows,
+            width: cheapest.width,
+            disabled_nodes: cheapest.disabled,
+            pathkeys: Vec::new(),
+            parallel_safe: cheapest.safe,
+            parallel_workers: 0,
+        };
+        crate::optimizer::prepunion::SetOpSubquery {
+            rtindex,
+            processed_tlist: tlist.clone(),
+            parse_target_list: tlist,
+            has_grouping_or_distinct: false,
+            consider_parallel: false,
+            has_lateral_refs: false,
+            limit_tuples: -1.0,
+            setop_pathkeys: (1..=col_types.len() as u32).collect(),
+            paths: vec![path.clone()],
+            partial_paths: Vec::new(),
+            cheapest_total_path: Some(path),
+            estimated_groups: Some(side.groups),
+        }
+    };
+    let subqueries = vec![
+        None,
+        Some(mk_subquery(1, left_orig, l_cheapest)),
+        Some(mk_subquery(2, right_orig, r_cheapest)),
+    ];
+    let op = crate::optimizer::prepunion::SetOperationStmt {
+        op: if except {
+            crate::optimizer::prepunion::SetOpKind::Except
+        } else {
+            crate::optimizer::prepunion::SetOpKind::Intersect
+        },
+        all: matches!(cmd, SetOpCmd::IntersectAll | SetOpCmd::ExceptAll),
+        larg: crate::optimizer::prepunion::SetOpTree::Leaf(1),
+        rarg: crate::optimizer::prepunion::SetOpTree::Leaf(2),
+        col_types,
+        col_collations,
+        group_clauses,
+    };
+    let mut prep_root = crate::optimizer::prepunion::SetOpRoot {
+        st,
+        topop: &op,
+        has_recursion: false,
+        wt_param_id: -1,
+        tuple_fraction: goal.fraction,
+        has_outer_plan_params: false,
+        query_pathkeys: Vec::new(),
+        non_recursive_path: None,
+        processed_tlist: Vec::new(),
+        subqueries,
+        plan_leaf: None,
+        coerce_expr: None,
+        estimate_groups: None,
+    };
+    let prep_rel = crate::optimizer::prepunion::plan_set_operations(&mut prep_root)?;
+    let mut probe = match prep_rel.cheapest_total_path.as_ref().map(|p| &p.kind) {
+        Some(crate::optimizer::prepunion::SetOpPathKind::SetOp { lpath, .. }) => Some(lpath.as_ref()),
+        _ => None,
+    };
+    let swapped = loop {
+        match probe.map(|p| &p.kind) {
+            Some(crate::optimizer::prepunion::SetOpPathKind::SubqueryScan { rtindex, .. }) => break *rtindex == 2,
+            Some(crate::optimizer::prepunion::SetOpPathKind::Sort { subpath, .. })
+            | Some(crate::optimizer::prepunion::SetOpPathKind::IncrementalSort { subpath, .. })
+            | Some(crate::optimizer::prepunion::SetOpPathKind::Projection { subpath, .. }) => probe = Some(subpath.as_ref()),
+            _ => break false,
+        }
+    };
+    let (left, right) = if swapped { (right_orig, left_orig) } else { (left_orig, right_orig) };
     let (l, r) = (left.rel.cheapest()?, right.rel.cheapest()?);
     let groups = left.groups;
     let rows = match cmd {
@@ -494,7 +735,7 @@ mod tests {
 
     fn path(cost: Cost, rows: f64, width: f64) -> Rc<Path> {
         let make = Rc::new(|_: &mut PlannerState<'_>| Err(PgError::internal("not to be built")));
-        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, make })
+        Rc::new(Path { disabled: 0, cost, rows, width, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, safe: false, workers: 0, make })
     }
 
     /// PostgreSQL 18.6: `SELECT unique1 FROM tenk1 UNION ALL SELECT fivethous FROM tenk1` costs 0.29..815.29, and merging the
@@ -541,6 +782,63 @@ mod tests {
             _ => panic!("UNION ALL must plan to Append"),
         }
         assert_eq!(node.out[0].name, "a");
+        Ok(())
+    }
+
+    #[test]
+    fn has_outer_refs_detects_correlated_setop_child() {
+        let mut lp = leaf_plan(&["a"], &[TypeId::INT4]);
+        assert!(!has_outer_refs(&lp));
+        if let LogicalNode::Scan(ref mut scan) = lp.node {
+            scan.quals.push(BoundExpr::column(1, 1, 1, TypeId::INT4));
+        }
+        assert!(has_outer_refs(&lp));
+    }
+
+    #[test]
+    fn union_all_wraps_distinct_arms_with_select_subquery_scan() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let mk_distinct = |rt: u32| {
+            let mut lp = leaf_plan(&["q1", "q2"], &[TypeId::INT8, TypeId::INT8]);
+            lp.vars = vec![
+                BoundExpr::column(0, rt, 1, TypeId::INT8),
+                BoundExpr::column(0, rt, 2, TypeId::INT8),
+            ];
+            let vars = lp.vars.clone();
+            let out = lp.out.clone();
+            LogicalPlan {
+                node: LogicalNode::Distinct(Box::new(LogicalDistinct { input: lp, key_slots: vec![0, 1], on: false })),
+                vars,
+                out,
+                rels: Vec::new(),
+                level: 0,
+            }
+        };
+        let left = mk_distinct(1);
+        let right = mk_distinct(1);
+        assert!(is_distinct_arm(&left));
+        let union = wrap_setop(SetOpKind::Union, true, &[TypeId::INT8, TypeId::INT8], &[0, 0], left, right)?;
+        let node = crate::planner::plan_logical(&mut st, &union)?;
+        let NodeKind::Append(app) = &node.kind else { panic!("expected Append") };
+        assert_eq!(app.children.len(), 2);
+        for (idx, child) in app.children.iter().enumerate() {
+            let NodeKind::Project(p) = &child.kind else { panic!("expected SubqueryScan Project wrapper") };
+            let scan = p.scan.as_ref().expect("missing SubqueryScan metadata");
+            assert!(!scan.merged);
+            assert_eq!(scan.width, 2);
+            let alias = &st.range_names[scan.level as usize][(scan.rt_index - 1) as usize].0;
+            assert_eq!(alias, &format!("*SELECT* {}", idx + 1));
+        }
         Ok(())
     }
 }

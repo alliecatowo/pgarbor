@@ -1,0 +1,786 @@
+//! Drop-in `postgres` server front-end (Docker `postgres:18` entrypoint compatible).
+//!
+//! Features:
+//! * Parses PostgreSQL postmaster options (`-D`, `-c`, `-h`, `-p`, `-k`, `-N`, `-B`, `-C`,
+//!   `--config-file`, `--hba-file`, `--help`, `--version`).
+//! * Honors `PGDATA`, `POSTGRES_USER`/`_FILE`, `POSTGRES_PASSWORD`/`_FILE`, `POSTGRES_DB`/`_FILE`,
+//!   `POSTGRES_HOST_AUTH_METHOD`, `POSTGRES_INITDB_ARGS`, and `PGPORT`.
+//! * Refuses real PostgreSQL clusters (`PG_VERSION` + `base/`) and initializes first start
+//!   atomically via `pgarbor.pga.init` -> `pgarbor.pga`.
+//! * Runs `/docker-entrypoint-initdb.d/*` scripts on first start (`*.sql` via embedded API;
+//!   executable `*.sh` via system `/bin/sh`; `*.sql.gz` fails explicitly with `0A000`).
+//! * Loads `postgresql.conf`, `postgresql.auto.conf`, and `pg_hba.conf`; supports live `SIGHUP`
+//!   reload while `SIGTERM` / `SIGINT` perform graceful shutdown.
+//! * Emits PostgreSQL-compatible startup log lines including
+//!   `database system is ready to accept connections`.
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::{Path, PathBuf};
+
+use crate::ctx::{CliError, CliResult};
+use crate::exit::Exit;
+
+/// Exact PostgreSQL readiness log marker matched by healthchecks and Docker tooling.
+pub const READY_LOG_LINE: &str = "database system is ready to accept connections";
+/// Default Docker init-scripts directory.
+pub const DEFAULT_INITDB_D: &str = "/docker-entrypoint-initdb.d";
+
+static FRONT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static FRONT_RELOAD: AtomicBool = AtomicBool::new(false);
+static FRONT_LAST_SIG: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+extern "C" fn on_front_signal(sig: i32) {
+    FRONT_LAST_SIG.store(sig, Ordering::SeqCst);
+    if sig == crate::signals::SIGHUP {
+        FRONT_RELOAD.store(true, Ordering::SeqCst);
+    } else {
+        FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Install `SIGHUP` (live reload) and `SIGINT`/`SIGTERM` (graceful shutdown) handlers.
+pub fn install_front_signals() -> std::io::Result<()> {
+    FRONT_SHUTDOWN.store(false, Ordering::SeqCst);
+    FRONT_RELOAD.store(false, Ordering::SeqCst);
+    FRONT_LAST_SIG.store(0, Ordering::SeqCst);
+    #[cfg(unix)]
+    {
+        let h = on_front_signal as extern "C" fn(i32) as usize;
+        for sig in [crate::signals::SIGHUP, crate::signals::SIGINT, crate::signals::SIGTERM] {
+            // SAFETY: libc `signal`; handler touches only atomics.
+            let prev = unsafe { signal(sig, h) };
+            if prev == usize::MAX {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// True when `SIGTERM` or `SIGINT` was received.
+pub fn shutdown_requested() -> bool {
+    FRONT_SHUTDOWN.load(Ordering::SeqCst)
+}
+
+/// Atomically consume a pending `SIGHUP` reload request.
+pub fn take_reload_request() -> bool {
+    FRONT_RELOAD.swap(false, Ordering::SeqCst)
+}
+
+/// Trigger a live reload request (for tests / programmatic callers).
+pub fn request_reload() {
+    FRONT_RELOAD.store(true, Ordering::SeqCst);
+}
+
+/// Trigger a shutdown request (for tests / programmatic callers).
+pub fn request_shutdown() {
+    FRONT_SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+/// Parsed `postgres` front-end action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PostgresAction {
+    Help,
+    Version,
+    ShowConfig(String),
+    Serve(PostgresCliOpts),
+}
+
+/// Parsed `postgres` command-line options.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PostgresCliOpts {
+    pub data_dir: Option<String>,
+    pub config_file: Option<String>,
+    pub hba_file: Option<String>,
+    pub listen_addresses: Option<String>,
+    pub port: Option<u16>,
+    pub socket_dir: Option<String>,
+    pub max_connections: Option<usize>,
+    pub settings: Vec<(String, String)>,
+}
+
+/// Parse `postgres` postmaster arguments.
+pub fn parse_postgres_args(args: &[String]) -> CliResult<PostgresAction> {
+    let mut opts = PostgresCliOpts::default();
+    let mut show_param: Option<String> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--help" | "-?" => return Ok(PostgresAction::Help),
+            "--version" | "-V" => return Ok(PostgresAction::Version),
+            "-D" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -D requires an argument"))?;
+                opts.data_dir = Some(v.clone());
+            }
+            "-c" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -c requires name=value"))?;
+                let (k, val) = parse_c_setting(v)?;
+                opts.settings.push((k, val));
+            }
+            "-h" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -h requires a host"))?;
+                opts.listen_addresses = Some(v.clone());
+            }
+            "-p" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -p requires a port"))?;
+                let port: u16 = v.parse().map_err(|_| CliError::usage(format!("invalid port \"{v}\"")))?;
+                opts.port = Some(port);
+            }
+            "-k" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -k requires a socket directory"))?;
+                opts.socket_dir = Some(v.clone());
+            }
+            "-N" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -N requires a number"))?;
+                let n: usize = v.parse().map_err(|_| CliError::usage(format!("invalid max_connections \"{v}\"")))?;
+                opts.max_connections = Some(n);
+            }
+            "-B" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -B requires a buffer count"))?;
+                opts.settings.push(("shared_buffers".to_string(), v.clone()));
+            }
+            "-C" => {
+                i += 1;
+                let v = args.get(i).ok_or_else(|| CliError::usage("option -C requires a parameter name"))?;
+                show_param = Some(v.clone());
+            }
+            s if s.starts_with("--config-file=") => {
+                opts.config_file = Some(s["--config-file=".len()..].to_string());
+            }
+            s if s.starts_with("--hba-file=") => {
+                opts.hba_file = Some(s["--hba-file=".len()..].to_string());
+            }
+            s if s.starts_with("--") && s.contains('=') => {
+                let (k, val) = parse_c_setting(&s[2..])?;
+                opts.settings.push((k, val));
+            }
+            s if s.starts_with("-c") && s.len() > 2 => {
+                let (k, val) = parse_c_setting(&s[2..])?;
+                opts.settings.push((k, val));
+            }
+            s if s.starts_with("-D") && s.len() > 2 => {
+                opts.data_dir = Some(s[2..].to_string());
+            }
+            s if s.starts_with('-') => {
+                return Err(CliError::usage(format!("unrecognized postgres option \"{s}\"")));
+            }
+            other => {
+                return Err(CliError::usage(format!("unexpected argument \"{other}\"")));
+            }
+        }
+        i += 1;
+    }
+    if let Some(param) = show_param {
+        return Ok(PostgresAction::ShowConfig(param));
+    }
+    Ok(PostgresAction::Serve(opts))
+}
+
+fn parse_c_setting(raw: &str) -> CliResult<(String, String)> {
+    let Some((name, value)) = raw.split_once('=') else {
+        return Err(CliError::usage(format!("invalid -c setting \"{raw}\": expected name=value")));
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(CliError::usage(format!("invalid -c setting \"{raw}\": empty parameter name")));
+    }
+    Ok((name.to_string(), value.to_string()))
+}
+
+/// Split `POSTGRES_INITDB_ARGS` into argv tokens without invoking a shell.
+pub fn split_initdb_args(raw: &str) -> CliResult<Vec<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = raw.chars().peekable();
+    let mut in_token = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            c if c.is_whitespace() => {
+                if in_token {
+                    out.push(std::mem::take(&mut cur));
+                    in_token = false;
+                }
+            }
+            '\'' => {
+                in_token = true;
+                let mut closed = false;
+                for qc in chars.by_ref() {
+                    if qc == '\'' {
+                        closed = true;
+                        break;
+                    }
+                    cur.push(qc);
+                }
+                if !closed {
+                    return Err(CliError::usage("unterminated single quote in POSTGRES_INITDB_ARGS"));
+                }
+            }
+            '"' => {
+                in_token = true;
+                let mut closed = false;
+                while let Some(qc) = chars.next() {
+                    if qc == '"' {
+                        closed = true;
+                        break;
+                    } else if qc == '\\' {
+                        if let Some(esc) = chars.next() {
+                            cur.push(esc);
+                        } else {
+                            return Err(CliError::usage("unterminated escape in POSTGRES_INITDB_ARGS"));
+                        }
+                    } else {
+                        cur.push(qc);
+                    }
+                }
+                if !closed {
+                    return Err(CliError::usage("unterminated double quote in POSTGRES_INITDB_ARGS"));
+                }
+            }
+            other => {
+                in_token = true;
+                cur.push(other);
+            }
+        }
+    }
+    if in_token {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// Run init scripts inside `initdb_d` in lexicographical order (official Docker behavior).
+/// Returns the number of scripts executed.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_initdb_d_scripts(
+    db: &pgarbor::Database,
+    initdb_d: &Path,
+    user: &str,
+    database: &str,
+    host: &str,
+    port: u16,
+    password: Option<&str>,
+    data_dir: &Path,
+    log: &mut dyn FnMut(&str),
+) -> CliResult<usize> {
+    if !initdb_d.is_dir() {
+        return Ok(0);
+    }
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(initdb_d)
+        .map_err(|e| CliError::io(&format!("could not read \"{}\"", initdb_d.display()), &e))?
+    {
+        let entry = entry.map_err(|e| CliError::io("read initdb.d entry", &e))?;
+        let p = entry.path();
+        if p.is_file() {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+
+    let mut count = 0usize;
+    for path in paths {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.ends_with(".sql") {
+            log(&format!("LOG:  running init script {}", path.display()));
+            let sql = std::fs::read_to_string(&path)
+                .map_err(|e| CliError::io(&format!("could not read \"{}\"", path.display()), &e))?;
+            let items = crate::sql_script::split_script(&sql)?;
+            let mut session = db.connect(
+                None,
+                pgarbor::SessionOptions {
+                    user: user.to_string(),
+                    database: database.to_string(),
+                    ..Default::default()
+                },
+            )?;
+            for item in items {
+                if item.kind == crate::sql_script::ItemKind::Statement {
+                    let q = crate::sql_script::query_text(&item.text);
+                    if !q.trim().is_empty() && q.trim() != ";" {
+                        session.simple_query(&q)?;
+                    }
+                }
+            }
+            session.close();
+            count += 1;
+        } else if name.ends_with(".sql.gz") || name.ends_with(".sql.xz") || name.ends_with(".sql.zst") {
+            return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+                "INITDB-COMPRESSED",
+                format!("compressed init script \"{name}\" in {}", initdb_d.display()),
+            )));
+        } else if name.ends_with(".sh") {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let mode = std::fs::metadata(&path)
+                    .map_err(|e| CliError::io(&format!("could not stat \"{}\"", path.display()), &e))?
+                    .permissions()
+                    .mode();
+                if mode & 0o111 == 0 {
+                    log(&format!(
+                        "LOG:  skipping non-executable shell script {} (PGArbor does not source scripts in-process)",
+                        path.display()
+                    ));
+                    continue;
+                }
+                log(&format!("LOG:  executing init script {}", path.display()));
+                let mut cmd = std::process::Command::new("/bin/sh");
+                cmd.arg(&path)
+                    .env("PGHOST", host)
+                    .env("PGPORT", port.to_string())
+                    .env("PGUSER", user)
+                    .env("PGDATABASE", database)
+                    .env("PGDATA", data_dir);
+                if let Some(pw) = password {
+                    cmd.env("PGPASSWORD", pw);
+                }
+                let status = cmd.status().map_err(|e| {
+                    CliError::io(&format!("could not execute \"{}\"", path.display()), &e)
+                })?;
+                if !status.success() {
+                    return Err(CliError::new(
+                        Exit::FAILURE,
+                        format!("init script \"{}\" failed with status {status}", path.display()),
+                    ));
+                }
+                count += 1;
+            }
+            #[cfg(not(unix))]
+            {
+                log(&format!("LOG:  skipping shell init script {} on non-unix target", path.display()));
+            }
+        } else {
+            log(&format!("LOG:  ignoring {}", path.display()));
+        }
+    }
+    Ok(count)
+}
+
+/// Entry point for the drop-in `postgres` front-end.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn run_postgres(args: &[String]) -> CliResult<Exit> {
+    let action = parse_postgres_args(args)?;
+    match action {
+        PostgresAction::Help => {
+            println!("postgres is the PGArbor PostgreSQL {}-compatible server.", crate::cmd::initdb::PG_COMPAT_VERSION);
+            println!("Usage: postgres [OPTION]...");
+            println!("  -D DATADIR                 database directory");
+            println!("  -c NAME=VALUE              set run-time parameter");
+            println!("  -h HOSTNAME                host name or IP address to listen on");
+            println!("  -p PORT                    port number to listen on");
+            println!("  -k DIR                     Unix-domain socket directory");
+            println!("  -N MAX-CONNECT             maximum number of allowed connections");
+            println!("  -C NAME                    print value of run-time parameter, then exit");
+            println!("  --config-file=FILE         main configuration file");
+            println!("  --hba-file=FILE            host-based authentication file");
+            println!("  -V, --version              output version information, then exit");
+            Ok(Exit::OK)
+        }
+        PostgresAction::Version => {
+            println!("postgres (PostgreSQL) {}", crate::cmd::initdb::PG_COMPAT_VERSION);
+            Ok(Exit::OK)
+        }
+        PostgresAction::ShowConfig(param) => {
+            let table = pgarbor::GucTable::new(true);
+            let value = table.show(&param)?;
+            println!("{value}");
+            Ok(Exit::OK)
+        }
+        PostgresAction::Serve(cli) => serve_dropin(cli),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn serve_dropin(cli: PostgresCliOpts) -> CliResult<Exit> {
+    install_front_signals().map_err(|e| CliError::io("could not install signal handlers", &e))?;
+
+    let data_dir = cli
+        .data_dir
+        .clone()
+        .or_else(|| std::env::var("PGDATA").ok().filter(|s| !s.is_empty()))
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::usage("PGDATA is not set and -D was not specified"))?;
+
+    // Safety check FIRST: refuse and never touch a real PostgreSQL cluster.
+    crate::cmd::initdb::ensure_not_real_postgres_cluster(&data_dir)?;
+    if let Some(fstype) = crate::cmd::initdb::detect_network_fs(&data_dir) {
+        eprintln!(
+            "WARNING:  data directory \"{}\" appears to be on a network filesystem ({fstype})",
+            data_dir.display()
+        );
+    }
+
+    let env_lookup = |k: &str| std::env::var(k).ok();
+    let pg_user = crate::cmd::initdb::resolve_env_or_file("POSTGRES_USER", env_lookup)?
+        .unwrap_or_else(|| "postgres".to_string());
+    let pg_password = crate::cmd::initdb::resolve_env_or_file("POSTGRES_PASSWORD", env_lookup)?;
+    let pg_db = crate::cmd::initdb::resolve_env_or_file("POSTGRES_DB", env_lookup)?
+        .unwrap_or_else(|| pg_user.clone());
+    let host_auth_method = std::env::var("POSTGRES_HOST_AUTH_METHOD").ok().filter(|s| !s.is_empty());
+
+    let db_path = data_dir.join(crate::cmd::initdb::DB_FILE_NAME);
+    let first_start = !db_path.exists();
+    if first_start {
+        if pg_password.is_none() && host_auth_method.as_deref() != Some("trust") {
+            return Err(CliError::usage(
+                "Error: Database is uninitialized and superuser password is not specified. \
+                 You must specify POSTGRES_PASSWORD or POSTGRES_PASSWORD_FILE, or set POSTGRES_HOST_AUTH_METHOD=trust.",
+            ));
+        }
+        let mut init_opts = crate::cmd::initdb::InitdbOpts::new(&data_dir);
+        init_opts.superuser = pg_user.clone();
+        init_opts.password = pg_password.clone();
+        init_opts.database = pg_db.clone();
+        init_opts.auth_host = host_auth_method.clone().unwrap_or_else(|| "scram-sha-256".to_string());
+        if let Some(raw_args) = std::env::var("POSTGRES_INITDB_ARGS").ok().filter(|s| !s.is_empty()) {
+            let parsed = split_initdb_args(&raw_args)?;
+            if let crate::cmd::initdb::InitdbAction::Init(extra) = crate::cmd::initdb::parse_initdb_args(&parsed)? {
+                if extra.no_sync {
+                    init_opts.no_sync = true;
+                }
+                if let Some(a) = extra.auth {
+                    init_opts.auth_local = a.clone();
+                    init_opts.auth_host = a;
+                }
+                if let Some(a) = extra.auth_local {
+                    init_opts.auth_local = a;
+                }
+                if let Some(a) = extra.auth_host {
+                    init_opts.auth_host = a;
+                }
+            }
+        }
+        if let Some(host) = &cli.listen_addresses {
+            init_opts.listen_addresses = host.clone();
+        }
+        if let Some(port) = cli.port {
+            init_opts.port = port;
+        }
+        if let Some(max_c) = cli.max_connections {
+            init_opts.max_connections = max_c;
+        }
+        let outcome = crate::cmd::initdb::init_data_dir(&init_opts)?;
+        for w in &outcome.warnings {
+            eprintln!("{w}");
+        }
+    }
+
+    // Build effective -c overrides (CLI flags + explicit -c pairs).
+    let mut cli_overrides = cli.settings.clone();
+    if let Some(h) = &cli.listen_addresses {
+        cli_overrides.push(("listen_addresses".to_string(), h.clone()));
+    }
+    if let Some(p) = cli.port {
+        cli_overrides.push(("port".to_string(), p.to_string()));
+    }
+    if let Some(k) = &cli.socket_dir {
+        cli_overrides.push(("unix_socket_directories".to_string(), k.clone()));
+    }
+    if let Some(n) = cli.max_connections {
+        cli_overrides.push(("max_connections".to_string(), n.to_string()));
+    }
+
+    let config_override = cli.config_file.as_deref().map(Path::new);
+    let mut loaded = crate::config_file::load_data_dir(&data_dir, config_override, &cli_overrides)?;
+
+    let hba_path = cli
+        .hba_file
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(|| loaded.get("hba_file").map(|v| {
+            let p = Path::new(v);
+            if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+        }))
+        .unwrap_or_else(|| data_dir.join("pg_hba.conf"));
+
+    let hba = if hba_path.exists() {
+        Some(crate::hba::load_hba_file(&hba_path)?)
+    } else if cli.hba_file.is_some() {
+        return Err(CliError::not_found(format!(
+            "could not open pg_hba.conf file \"{}\"",
+            hba_path.display()
+        )));
+    } else {
+        None
+    };
+
+    let raw_listen = loaded.get("listen_addresses").unwrap_or("127.0.0.1").to_string();
+    let (host, allow_nonloopback) = if raw_listen == "*" {
+        ("0.0.0.0".to_string(), true)
+    } else if raw_listen.contains(',') {
+        return Err(CliError::from(pgarbor_common::PgError::unimplemented(
+            "POSTGRES-LISTEN-LIST",
+            "multiple comma-separated listen_addresses values are not supported",
+        )));
+    } else {
+        let non_loop = !pgarbor_wire::config::is_loopback_host(&raw_listen);
+        (raw_listen, non_loop)
+    };
+    let port: u16 = match loaded.get("port") {
+        Some(s) => s.parse().map_err(|_| CliError::usage(format!("invalid port \"{s}\"")))?,
+        None => std::env::var("PGPORT").ok().and_then(|s| s.parse().ok()).unwrap_or(5432),
+    };
+    let max_connections: usize = loaded
+        .get("max_connections")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let max_prepared_transactions: usize = loaded
+        .get("max_prepared_transactions")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let socket_dir = loaded
+        .get("unix_socket_directories")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    let db = crate::open::open_database(
+        &db_path,
+        &crate::open::OpenSpec {
+            max_prepared_transactions,
+            settings: loaded.as_pairs(),
+            ..crate::open::OpenSpec::existing()
+        },
+    )?;
+
+    if first_start {
+        let mut log = |msg: &str| eprintln!("{msg}");
+        run_initdb_d_scripts(
+            &db,
+            Path::new(DEFAULT_INITDB_D),
+            &pg_user,
+            &pg_db,
+            &host,
+            port,
+            pg_password.as_deref(),
+            &data_dir,
+            &mut log,
+        )?;
+    }
+
+    let branch = db
+        .engine()
+        .branches()
+        .default_branch()?
+        .map(|b| b.name)
+        .unwrap_or_else(|| "main".to_string());
+    let branch_id = db.engine().branches().get(&pgarbor::BranchRef::name(branch.as_str()))?.id;
+
+    let mut cfg = pgarbor_wire::ServerConfig::loopback(&branch).with_branch_id(branch_id);
+    cfg.listen = vec![pgarbor_wire::ListenAddr::Tcp { host: host.clone(), port }];
+    if let Some(dir) = &socket_dir {
+        cfg.listen.push(pgarbor_wire::ListenAddr::Unix { dir: dir.clone(), port });
+    }
+    cfg.max_connections = max_connections;
+    cfg.allow_nonloopback = allow_nonloopback;
+    cfg.command_line_gucs = cli_overrides.clone();
+    if let Some(ssl_raw) = loaded.get("ssl") {
+        match parse_pg_bool(ssl_raw) {
+            Some(true) => {
+                let resolve_ssl_path = |raw: &str| {
+                    let p = Path::new(raw);
+                    if p.is_absolute() { p.to_path_buf() } else { data_dir.join(p) }
+                };
+                let cert_path = loaded
+                    .get("ssl_cert_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path)
+                    .unwrap_or_else(|| data_dir.join("server.crt"));
+                let key_path = loaded
+                    .get("ssl_key_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path)
+                    .unwrap_or_else(|| data_dir.join("server.key"));
+                let ca_path = loaded
+                    .get("ssl_ca_file")
+                    .filter(|s| !s.is_empty())
+                    .map(resolve_ssl_path);
+                let tls_cfg = pgarbor_wire::tls::TlsConfig::from_files(cert_path, key_path, ca_path, false)?;
+                cfg = cfg.with_tls(tls_cfg, false);
+            }
+            Some(false) => {}
+            None => {
+                return Err(CliError::usage(format!(
+                    "invalid value for parameter \"ssl\": \"{ssl_raw}\""
+                )));
+            }
+        }
+    }
+    if let Some(hba_cfg) = hba {
+        cfg = cfg.with_hba(hba_cfg);
+    } else if allow_nonloopback {
+        cfg.auth = pgarbor_wire::AuthPolicy::ScramSha256;
+    }
+    cfg.validate()
+        .map_err(|e| if e.is_unimplemented() { CliError::from(e) } else { CliError::refused(e.message) })?;
+
+    let listening = |p| crate::pid_file::Listening {
+        port: p,
+        socket_dir: socket_dir.as_deref().and_then(|d| d.to_str()),
+        host: &host,
+    };
+    let pid_file = crate::pid_file::PidFile::create(&db_path, &listening(port))?;
+    let server = pgarbor_wire::Server::start(db.clone(), cfg.clone())?;
+    let bound = server.tcp_addr().ok_or_else(|| CliError::internal("server has no TCP listener"))?;
+    pid_file.ready(&listening(bound.port()))?;
+
+    eprintln!("LOG:  starting PostgreSQL {} (PGArbor)", crate::cmd::initdb::PG_COMPAT_VERSION);
+    eprintln!("LOG:  listening on IPv4 address \"{host}\", port {}", bound.port());
+    if let Some(dir) = &socket_dir {
+        eprintln!("LOG:  listening on Unix socket \"{}/.s.PGSQL.{}\"", dir.display(), bound.port());
+    }
+    eprintln!("LOG:  {READY_LOG_LINE}");
+
+    while !shutdown_requested() {
+        if take_reload_request() {
+            eprintln!("LOG:  received SIGHUP, reloading configuration files");
+            match reload_all(&db, &data_dir, config_override, &cli_overrides, &hba_path, &cfg, &loaded) {
+                Ok(next) => {
+                    loaded = next;
+                }
+                Err(e) => {
+                    eprintln!("LOG:  configuration reload failed (keeping previous configuration): {}", e.message);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    eprintln!("LOG:  received fast shutdown request");
+    server.shutdown()?;
+    pid_file.remove()?;
+    db.close()?;
+    eprintln!("LOG:  database system is shut down");
+    Ok(Exit::OK)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_pg_bool(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "yes" | "1" => Some(true),
+        "off" | "false" | "no" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reload_all(
+    db: &pgarbor::Database,
+    data_dir: &Path,
+    config_override: Option<&Path>,
+    cli_overrides: &[(String, String)],
+    hba_path: &Path,
+    cfg: &pgarbor_wire::ServerConfig,
+    prev: &crate::config_file::LoadedConfig,
+) -> CliResult<crate::config_file::LoadedConfig> {
+    let next = crate::config_file::load_data_dir(data_dir, config_override, cli_overrides)?;
+    let diff = prev.diff(&next);
+    if hba_path.exists() {
+        let new_hba = crate::hba::load_hba_file(hba_path)?;
+        if cfg.hba.is_some() {
+            cfg.reload_hba(new_hba)?;
+        }
+    }
+    // Sync auto_conf entries and notify sessions via pg_reload_conf().
+    let auto_pairs: Vec<(String, String)> = next
+        .auto_entries
+        .iter()
+        .map(|e| (e.name.clone(), e.value.clone()))
+        .collect();
+    db.engine().branches().alter_auto_conf(|settings| {
+        *settings = auto_pairs;
+    })?;
+    if let Ok(mut s) = db.connect(None, pgarbor::SessionOptions::default()) {
+        let _ = s.simple_query("SELECT pg_reload_conf()");
+        s.close();
+    }
+    for (name, _) in &diff.pending_restart {
+        eprintln!("LOG:  parameter \"{name}\" cannot be changed without restarting the server");
+    }
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_postgres_flags_and_show_config() {
+        let args: Vec<String> = [
+            "-D", "/pgdata",
+            "-h", "0.0.0.0",
+            "-p", "5433",
+            "-c", "work_mem=64MB",
+            "--hba-file=/etc/pg_hba.conf",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let PostgresAction::Serve(opts) = parse_postgres_args(&args).expect("parse") else {
+            panic!("expected Serve");
+        };
+        assert_eq!(opts.data_dir.as_deref(), Some("/pgdata"));
+        assert_eq!(opts.listen_addresses.as_deref(), Some("0.0.0.0"));
+        assert_eq!(opts.port, Some(5433));
+        assert_eq!(opts.settings, vec![("work_mem".to_string(), "64MB".to_string())]);
+        assert_eq!(opts.hba_file.as_deref(), Some("/etc/pg_hba.conf"));
+
+        let show: Vec<String> = ["-C", "server_version"].into_iter().map(String::from).collect();
+        assert_eq!(parse_postgres_args(&show).expect("show"), PostgresAction::ShowConfig("server_version".into()));
+    }
+
+    #[test]
+    fn splits_initdb_args_with_quotes() {
+        let tokens = split_initdb_args("--encoding=UTF8 --locale='en_US.UTF-8' --auth=\"scram-sha-256\"").expect("split");
+        assert_eq!(tokens, vec!["--encoding=UTF8", "--locale=en_US.UTF-8", "--auth=scram-sha-256"]);
+        assert!(split_initdb_args("--locale='unterminated").is_err());
+    }
+
+    #[test]
+    fn executes_sql_initdb_d_scripts_in_order() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scripts = dir.path().join("initdb.d");
+        std::fs::create_dir(&scripts).expect("mkdir");
+        std::fs::write(scripts.join("01-schema.sql"), "CREATE TABLE init_t(id int PRIMARY KEY);").expect("write");
+        std::fs::write(scripts.join("02-data.sql"), "INSERT INTO init_t VALUES (42);").expect("write");
+
+        let db = pgarbor::Database::in_memory().expect("db");
+        let mut logs = Vec::new();
+        let ran = run_initdb_d_scripts(
+            &db,
+            &scripts,
+            "postgres",
+            "postgres",
+            "127.0.0.1",
+            5432,
+            None,
+            dir.path(),
+            &mut |m| logs.push(m.to_string()),
+        )
+        .expect("run");
+        assert_eq!(ran, 2);
+
+        let mut s = db.session("main", pgarbor::SessionOptions::default()).expect("session");
+        let out = s.simple_query("SELECT id FROM init_t").expect("select");
+        assert_eq!(out[0].result.rows().len(), 1);
+    }
+
+    #[test]
+    fn ready_log_line_matches_postgres_convention() {
+        assert_eq!(READY_LOG_LINE, "database system is ready to accept connections");
+    }
+}

@@ -12,9 +12,7 @@ use crate::sequence::SessionSequences;
 use crate::session_numbers::SessionNumbers;
 use crate::types::{SessionId, TxnState};
 use pgarbor_common::{BranchId, CommitSeq, Oid, PgError, Result, Severity, SqlState, TxnId};
-use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, Weak};
 use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -27,6 +25,7 @@ use pgarbor_common::time::{Instant, SystemTime, UNIX_EPOCH};
 pub struct Interrupts {
     cancel: AtomicBool,
     terminate: AtomicBool,
+    log_memory: AtomicBool,
     deadline: Mutex<Option<Instant>>,
     parent: Mutex<Option<Weak<SessionShared>>>,
 }
@@ -34,6 +33,13 @@ pub struct Interrupts {
 impl Interrupts {
     pub fn new() -> Interrupts {
         Interrupts::default()
+    }
+    pub fn request_memory_log(&self) {
+        self.log_memory.store(true, Ordering::SeqCst);
+    }
+    /// True once for each request.
+    pub fn take_memory_log(&self) -> bool {
+        self.log_memory.swap(false, Ordering::SeqCst)
     }
     /// A short-lived internal session also observes its calling statement's interrupts.
     pub fn set_parent(&self, parent: &Arc<SessionShared>) {
@@ -215,10 +221,14 @@ pub struct SessionShared {
     /// The address this session was reached on (None = embedded or Unix socket).
     pub server_addr: Option<String>,
     pub server_port: Option<i32>,
+    /// Negotiated TLS details (`None` when plaintext/Unix/embedded).
+    pub ssl: Option<crate::options::SslSessionInfo>,
     pub backend_start_ms: u64,
     /// Secret for CancelRequest (length per `SessionRequest::cancel_key_len`).
     pub cancel_key: Vec<u8>,
     pub interrupts: Interrupts,
+    /// What the session keeps as a client of other servers (dblink's connections).
+    pub client_state: Mutex<Option<Box<dyn std::any::Any + Send>>>,
     pub activity: Mutex<Activity>,
     /// currval/lastval and CACHE>1 ranges (sequence/store.rs).
     pub sequences: Mutex<SessionSequences>,
@@ -285,9 +295,11 @@ impl SessionShared {
             client_port: None,
             server_addr: None,
             server_port: None,
+            ssl: None,
             backend_start_ms: 0,
             cancel_key: Vec::new(),
             interrupts: Interrupts::new(),
+            client_state: Mutex::new(None),
             activity: Mutex::new(Activity {
                 state: BackendState::Idle,
                 query: String::new(),
@@ -473,9 +485,11 @@ impl SessionRegistry {
             client_port: req.client_port,
             server_addr: req.server_addr.clone(),
             server_port: req.server_port,
+            ssl: req.ssl.clone(),
             backend_start_ms: now_ms,
             cancel_key,
             interrupts: Interrupts::new(),
+            client_state: Mutex::new(None),
             activity: Mutex::new(Activity {
                 state: BackendState::Idle,
                 query: String::new(),
@@ -586,26 +600,10 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 /// First backend pid handed out.
 pub const FIRST_PID: i32 = 1000;
 
-/// `n` unpredictable bytes without an RNG dependency: repeatedly hash (pid, counter, nanos since
-/// UNIX_EPOCH, a static AtomicU64 counter) with `std::collections::hash_map::RandomState::new()
-/// .build_hasher()` (randomly keyed SipHash) and append the 8-byte outputs.
+/// `n` random bytes from the operating system (PG `pg_strong_random`).
 pub fn random_bytes(n: usize) -> Result<Vec<u8>> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = pgarbor_common::time::process_id();
-    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let mut out = Vec::with_capacity(n + 8);
-    let mut chunk: u64 = 0;
-    while out.len() < n {
-        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut hasher = RandomState::new().build_hasher();
-        hasher.write_u32(pid);
-        hasher.write_u64(chunk);
-        hasher.write_u128(nanos);
-        hasher.write_u64(counter);
-        out.extend_from_slice(&hasher.finish().to_le_bytes());
-        chunk += 1;
-    }
-    out.truncate(n);
+    let mut out = vec![0; n];
+    getrandom::fill(&mut out).map_err(|_| PgError::internal("could not generate random values"))?;
     Ok(out)
 }
 

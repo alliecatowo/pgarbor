@@ -63,11 +63,13 @@ because every spec's teardown drops its objects.
 
 from __future__ import annotations
 
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from .. import config
 from ..model import Endpoint, ErrorInfo, Notice, Outcome, StatementResult
@@ -217,7 +219,8 @@ def _error_line(e: ErrorInfo) -> str:
     """isolationtester.c step error line: severity + primary message only."""
     if e.severity and e.message:
         return f"{e.severity}:  {e.message}\n"
-    return _error_message(e) + "\n"
+    # An error libpq made itself has no fields, only its text, which ends in a newline already.
+    return e.message + "\n\n"
 
 
 # ---------------------------------------------------------------------------------------------
@@ -268,8 +271,17 @@ class _Run:
     def abort(self, kind: str, msg: str) -> IsolationAbort:
         return IsolationAbort(kind, msg, "".join(self.out), self.mode)
 
+    def _drain(self, session: int) -> None:
+        """isotesterNoticeProcessor: print and count what this session's connection has read."""
+        take = getattr(self.sess[session], "take_notices", None)
+        for n in take() if callable(take) else []:
+            self.total_notices[session] += 1
+            self.emit(f"{self.spec.sessions[session].name}: " + _notice_text(n))
+
     def _check(self, name: str, o: Any) -> None:
-        if o.connection_lost:
+        # A session whose backend the server ended on purpose said so with FATAL; the spec goes on.
+        if o.connection_lost and not any(
+                r.error is not None and r.error.severity == "FATAL" for r in o.results):
             raise self.abort("conn_lost", f"connection lost on {name}")
         if o.timed_out:
             raise self.abort("hang", f"step on {name} timed out")
@@ -283,6 +295,16 @@ class _Run:
 
     # -- connections -----------------------------------------------------------------------
     def connect_all(self) -> None:
+        # The isolation suite is run by pg_regress too: apply its settings per-connection so
+        # concurrent worker threads never mutate process-global os.environ.
+        self.endpoint = replace(
+            self.endpoint,
+            gucs=(
+                ("TimeZone", "America/Los_Angeles"),
+                ("DateStyle", "Postgres, MDY"),
+                ("IntervalStyle", "postgres_verbose"),
+            ),
+        )
         try:
             self.ctrl = Session(self.endpoint, "control connection", self.max_wait)
             self.ctrl.connect()
@@ -295,6 +317,12 @@ class _Run:
         n = len(self.spec.sessions)
         self.active = [None] * n
         self.total_notices = [0] * n
+        # pg_regress names the application after the test, and isolationtester adds the session.
+        test = f"isolation/{Path(self.spec.name).stem}"
+        for x in [self.ctrl, *self.sess]:
+            o = x.run_exec_params("SELECT set_config('application_name', $1, false)",
+                                  [f"{test}/{x.name}"], [], [], "text")
+            self._check(x.name, o)
         self._backend_pid(self.ctrl, "control connection")
         self.pid_by_session = [self._backend_pid(x, self.spec.sessions[i].name)
                                for i, x in enumerate(self.sess)]
@@ -402,9 +430,15 @@ class _Run:
         sess = self.sess[act.session]
         start = time.monotonic()
         canceled = False
-        while not sess.poll_done(0.01):
+        while True:
+            done = sess.poll_done(0.01)
+            self._drain(act.session)
+            if done:
+                break
             if nonblock and self._is_blocked(act):
-                if sess.poll_done(0):
+                done = sess.poll_done(0)
+                self._drain(act.session)
+                if done:
                     break
                 if not retry:
                     self.emit(f"step {act.step_name}: {act.sql} <waiting ...>\n")
@@ -423,7 +457,7 @@ class _Run:
                 self.emit(f"step {act.step_name}: {act.sql} <waiting ...>\n")
             return True
         o = sess.finish_pending()
-        self.total_notices[act.session] += len(o.notices)
+        self.total_notices[act.session] += len(o.notices)   # any not yet taken by _drain
         sname = self.spec.sessions[act.session].name
         for n in o.notices:
             self.emit(f"{sname}: " + _notice_text(n))
@@ -528,6 +562,12 @@ def run_spec(spec: IsolationSpec, endpoint: Endpoint) -> tuple[str, str]:
     """
     run = _Run(spec, endpoint)
     try:
+        # isolationtester warns on stderr, which is unbuffered and so comes first in the output.
+        if spec.permutations:
+            used = {p.name for perm in spec.permutations for p in perm}
+            for name in sorted((st.name for s in spec.sessions for st in s.steps), key=str.encode):
+                if name not in used:
+                    run.emit(f"unused step name: {name}\n")
         run.emit(f"Parsed test spec with {len(spec.sessions)} sessions\n")
         run.connect_all()
         perms = spec.permutations or all_permutations(spec)
@@ -585,6 +625,47 @@ def _candidates(isolation_dir: Path, name: str) -> list[Path]:
     return cands
 
 
+#: pg_isolation_regress runs every spec in a database of this name, and some specs say it.
+_DATABASE = "isolation_regression"
+_DATABASE_LOCK = threading.Lock()
+
+
+def _names_database(spec: IsolationSpec) -> bool:
+    blocks = [*spec.setup, spec.teardown or ""]
+    for s in spec.sessions:
+        blocks += [s.setup or "", s.teardown or "", *(st.sql for st in s.steps)]
+    return any(_DATABASE in b for b in blocks)
+
+
+@contextmanager
+def _regression_database(spec: IsolationSpec, endpoint: Endpoint) -> Iterator[Endpoint]:
+    """Each spec has a database of its own, under another name, so that specs can run at once.
+    One that names pg_isolation_regress's database gets it, one such spec at a time."""
+    if not _names_database(spec):
+        yield endpoint
+        return
+
+    def ddl(sql: str) -> None:
+        admin = Session(replace(endpoint, gucs=()), "database", float(config.STEP_TIMEOUT_S))
+        try:
+            admin.connect()
+            o = admin.run_simple(sql)
+        except ConnectionError as e:
+            raise IsolationAbort("setup", f"{sql}: {e}")
+        finally:
+            admin.close()
+        for r in o.results:
+            if r.error is not None:
+                raise IsolationAbort("setup", f"{sql}: {_error_message(r.error)}")
+
+    with _DATABASE_LOCK:
+        ddl(f"CREATE DATABASE {_DATABASE}")
+        try:
+            yield replace(endpoint, dbname=_DATABASE)
+        finally:
+            ddl(f"DROP DATABASE {_DATABASE} WITH (FORCE)")
+
+
 def _run_one(name: str, isolation_dir: Path, target: Any, out_dir: Path) -> IsolationResult:
     t0 = time.monotonic()
 
@@ -610,7 +691,8 @@ def _run_one(name: str, isolation_dir: Path, target: Any, out_dir: Path) -> Isol
     reason = ""
     try:
         try:
-            text, mode = run_spec(spec, env.endpoint)
+            with _regression_database(spec, env.endpoint) as endpoint:
+                text, mode = run_spec(spec, endpoint)
         except IsolationAbort as e:
             text, mode = e.output, e.mode
             if e.kind == "hang":

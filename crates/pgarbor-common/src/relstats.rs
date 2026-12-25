@@ -317,6 +317,9 @@ pub struct TxnStats {
     ended: AtomicBool,
     /// Counts as a commit whichever way it ends (`ROLLBACK PREPARED`).
     ends_committed: AtomicBool,
+    /// Whether this transaction wrote to temporary relations and/or non-temporary relations.
+    wrote_temp: AtomicBool,
+    wrote_non_temp: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -333,6 +336,17 @@ impl TxnStats {
             backend: AtomicI32::new(0),
             ended: AtomicBool::new(false),
             ends_committed: AtomicBool::new(false),
+            wrote_temp: AtomicBool::new(false),
+            wrote_non_temp: AtomicBool::new(false),
+        }
+    }
+
+    /// Record whether a relation modified by this transaction is temporary (`pg_temp_*`).
+    pub fn note_write_locality(&self, is_temp: bool) {
+        if is_temp {
+            self.wrote_temp.store(true, Ordering::Relaxed);
+        } else {
+            self.wrote_non_temp.store(true, Ordering::Relaxed);
         }
     }
 
@@ -570,7 +584,13 @@ impl TxnStats {
         let pid = self.backend.load(Ordering::Relaxed);
         let ends = pid != 0 && !self.ended.swap(true, Ordering::Relaxed);
         let committed = committed || self.ends_committed.load(Ordering::Relaxed);
-        self.store.server.flush(self.scope, pid, crate::iocounts::take());
+        let mut io = crate::iocounts::take();
+        if self.wrote_temp.swap(false, Ordering::Relaxed) && !self.wrote_non_temp.swap(false, Ordering::Relaxed) {
+            crate::iocounts::reclassify_writes_as_local(&mut io);
+        } else {
+            self.wrote_non_temp.store(false, Ordering::Relaxed);
+        }
+        self.store.server.flush(self.scope, pid, io);
         self.store.server.update_database(self.scope, |db| {
             db.xact_commit += i64::from(ends && committed);
             db.xact_rollback += i64::from(ends && !committed);
@@ -744,6 +764,13 @@ impl TxnStats {
             data.functions.entry(key).and_modify(|s| *s = FunctionStats::default());
         } else {
             data.relations.entry(key).and_modify(|s| *s = RelStats::default());
+        }
+        drop(data);
+        let mut pending = lock(&self.pending);
+        if function {
+            pending.seen_functions.remove(&oid);
+        } else {
+            pending.seen_relations.remove(&oid);
         }
     }
 }

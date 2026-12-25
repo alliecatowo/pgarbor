@@ -29,16 +29,36 @@ use crate::wanted::Equal;
 /// The ways to get the rows of `lp`, for steps above it that could use what `goal` says.
 pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
     pgarbor_common::stack::check()?;
+    crate::optimizer::planner::init_parallel_mode_ok(st, lp);
     at_level(st, lp.level, |st| match &lp.node {
         LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_) => rows(st, lp, goal),
         LogicalNode::Project(p) => {
+            let first_rows = goal.first_rows();
             let below = if p.has_srf { Goal { kept: None, ..goal } } else { goal };
             let input = paths(st, &p.input, below)?;
-            // Not even a constant order survives where the rows are only counted.
-            planner::project_paths(st, lp, p, input)
+            // Project partial paths and generate gather paths when the target is parallel-safe.
+            let target_safe = !p.has_srf
+                && !p.exprs.iter().any(crate::subplan::has_sublink)
+                && p.exprs.iter().all(|e| crate::parallel::is_parallel_safe(st, e));
+            let partial = if target_safe && input.consider_parallel { input.partial.clone() } else { Vec::new() };
+            let mut out = planner::project_paths(st, lp, p, input)?;
+            if !partial.is_empty() {
+                let mut partial_rel = Rel::new(first_rows, Rc::clone(&out.equal));
+                partial_rel.consider_parallel = true;
+                for path in partial {
+                    partial_rel.add(Path::clone(&path));
+                }
+                let projected = planner::project_paths(st, lp, p, partial_rel)?;
+                for path in projected.paths {
+                    out.add_partial(Path::clone(&path));
+                }
+                out.consider_parallel = true;
+                crate::optimizer::planner::generate_gather_paths_for_rel(st, &mut out, false);
+            }
+            Ok(out)
         }
         LogicalNode::Aggregate(a) => crate::agg::aggregate_paths(st, lp, a, goal),
-        LogicalNode::Window(w) => crate::window::window_paths(st, lp, w, goal),
+        LogicalNode::Window(w) => crate::optimizer::planner::create_window_paths(st, lp, w, goal),
         LogicalNode::Sort(s) => {
             st.orders_rows = true;
             let kept = goal.kept;
@@ -46,10 +66,10 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Resu
             // Rows that are only sorted need no more of the input sorted than of the result.
             let below = Goal { kept, ..below };
             let input = paths(st, &s.input, below)?;
-            ordered(st, &s.input, &input, &s.keys, kept)
+            crate::optimizer::planner::create_ordered_paths(st, &s.input, &input, &s.keys, kept)
         }
-        LogicalNode::Limit(l) => crate::sort_limit::limit_paths(st, l, goal),
-        LogicalNode::Distinct(d) => crate::sort_limit::distinct_paths(st, d, goal),
+        LogicalNode::Limit(l) => crate::optimizer::planner::create_limit_path(st, l, goal),
+        LogicalNode::Distinct(d) => crate::optimizer::planner::create_distinct_paths(st, d, goal),
         LogicalNode::SetOp(s) => crate::setop::setop_paths(st, s, goal),
         LogicalNode::LockRows(l) => {
             // A row that is skipped does not count for a `LIMIT` above, so the input may not stop at its count.
@@ -78,7 +98,7 @@ fn rows(st: &mut PlannerState, lp: &LogicalPlan, goal: Goal) -> Result<Rel> {
             return Ok(rel);
         }
         let looked_up = goal.loops.is_some() && matches!(lp.node, LogicalNode::Scan(_));
-        if let Some(rel) = if looked_up { None } else { crate::joins::paths(st, lp, &goal, &equal)? } {
+        if let Some(rel) = if looked_up { None } else { crate::optimizer::paths(st, lp, &goal, &equal)? } {
             return Ok(rel);
         }
         if let Some(lp) = crate::placeholder::in_projections(st, lp)? {

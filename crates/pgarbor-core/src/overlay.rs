@@ -18,6 +18,7 @@
 //! be undone by ROLLBACK TO SAVEPOINT, as in PostgreSQL).
 use crate::txn::TxnSnapshot;
 use pgarbor_common::{KvIter, PgError, Result};
+use pgarbor_storage::batch::SortedRun;
 use pgarbor_storage::WriteBatch;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,16 +84,70 @@ impl ReadView {
 #[derive(Clone, Debug, Default)]
 pub struct Overlay {
     pub(crate) map: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Half-open `[start, end)` range deletions applied before `sorted_runs` and `map`.
+    pub(crate) range_deletes: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Pre-validated strictly ascending runs of fresh puts, applied after `range_deletes` and
+    /// overridden by any entry for the same key in `map` (later runs override earlier runs).
+    pub(crate) sorted_runs: Vec<SortedRun>,
     pub(crate) undo: Vec<UndoRecord>,
     pub(crate) logging: bool,
     /// Keys of `map` that only this transaction reads: a commit leaves them out ([`Overlay::put_private`]).
     private: BTreeSet<Vec<u8>>,
     /// Open statement read views.
     views: Vec<Weak<Mutex<BeforeImages>>>,
-    /// Sum of key + value lengths currently in `map` (diagnostics / memory limits).
+    /// Sum of key + value lengths currently in `map` and `sorted_runs` (diagnostics / memory limits).
     pub(crate) bytes: usize,
     /// Writes ever made, rolled-back ones too.
     pub(crate) writes: u64,
+}
+
+fn is_in_deleted_ranges(ranges: &[(Vec<u8>, Vec<u8>)], key: &[u8]) -> bool {
+    ranges.iter().any(|(s, e)| key >= s.as_slice() && key < e.as_slice())
+}
+
+fn coalesce_ranges(ranges: &mut Vec<(Vec<u8>, Vec<u8>)>) {
+    if ranges.len() < 2 {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for i in 1..ranges.len() {
+        if ranges[i].0 <= ranges[write].1 {
+            if ranges[i].1 > ranges[write].1 {
+                let end = ranges[i].1.clone();
+                ranges[write].1 = end;
+            }
+        } else {
+            write += 1;
+            if write != i {
+                ranges.swap(write, i);
+            }
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+fn get_from<'a>(
+    map: &'a BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+    sorted_runs: &'a [SortedRun],
+    range_deletes: &[(Vec<u8>, Vec<u8>)],
+    key: &[u8],
+) -> Option<Option<&'a [u8]>> {
+    if let Some(v) = map.get(key) {
+        return Some(v.as_deref());
+    }
+    for run in sorted_runs.iter().rev() {
+        if run.first_key().is_some_and(|f| key >= f)
+            && run.last_key().is_some_and(|l| key <= l)
+            && let Ok(i) = run.binary_search_key(key)
+        {
+            return Some(Some(run.val_at(i)));
+        }
+    }
+    if is_in_deleted_ranges(range_deletes, key) {
+        return Some(None);
+    }
+    None
 }
 
 impl Overlay {
@@ -100,10 +155,10 @@ impl Overlay {
         Overlay::default()
     }
     pub fn len(&self) -> usize {
-        self.map.len()
+        self.map.len() + self.sorted_runs.iter().map(SortedRun::len).sum::<usize>()
     }
     pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.range_deletes.is_empty() && self.sorted_runs.is_empty()
     }
     pub fn bytes(&self) -> usize {
         self.bytes
@@ -111,9 +166,39 @@ impl Overlay {
     pub fn is_logging(&self) -> bool {
         self.logging
     }
+    pub fn has_open_views(&mut self) -> bool {
+        self.views.retain(|v| v.strong_count() > 0);
+        !self.views.is_empty()
+    }
+    pub fn range_deletes(&self) -> &[(Vec<u8>, Vec<u8>)] {
+        &self.range_deletes
+    }
+    pub fn sorted_runs(&self) -> &[SortedRun] {
+        &self.sorted_runs
+    }
+    pub fn is_range_deleted(&self, key: &[u8]) -> bool {
+        is_in_deleted_ranges(&self.range_deletes, key)
+    }
+    pub fn overlaps_range(&self, start: &[u8], end: &[u8]) -> bool {
+        if start >= end {
+            return false;
+        }
+        if self.range_deletes.iter().any(|(s, e)| s.as_slice() < end && e.as_slice() > start) {
+            return true;
+        }
+        if self.sorted_runs.iter().any(|r| {
+            r.first_key().is_some_and(|f| f < end) && r.last_key().is_some_and(|l| l >= start)
+        }) {
+            return true;
+        }
+        self.map
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .next()
+            .is_some()
+    }
     /// `None` = not in overlay; `Some(None)` = deleted in overlay; `Some(Some(v))` = written.
     pub fn get(&self, key: &[u8]) -> Option<Option<&[u8]>> {
-        self.map.get(key).map(|v| v.as_deref())
+        get_from(&self.map, &self.sorted_runs, &self.range_deletes, key)
     }
     pub fn as_map(&self) -> &BTreeMap<Vec<u8>, Option<Vec<u8>>> {
         &self.map
@@ -135,12 +220,17 @@ impl Overlay {
     /// write or, for `undo`, by the rollback of its last one.
     fn preserve(&mut self, key: &[u8], undo: bool) {
         let map = &self.map;
+        let runs = &self.sorted_runs;
+        let deletes = &self.range_deletes;
         self.views.retain(|weak| {
             let Some(view) = weak.upgrade().map(|images| ReadView { images, base: None, mark: None }) else { return false };
             let mut images = view.before();
             let before = images
                 .entry(key.to_vec())
-                .or_insert_with(|| Before { entry: map.get(key).cloned(), writes: 0 });
+                .or_insert_with(|| Before {
+                    entry: get_from(map, runs, deletes, key).map(|o| o.map(<[u8]>::to_vec)),
+                    writes: 0,
+                });
             // Undoing a write older than the view leaves nothing to take back.
             before.writes = if undo { before.writes.saturating_sub(1) } else { before.writes + 1 };
             true
@@ -163,24 +253,68 @@ impl Overlay {
         let mut old = before.range::<Vec<u8>, _>(bounds.clone()).peekable();
         let mut over = self.map.range::<Vec<u8>, _>(bounds).peekable();
         let mut base = base.peekable();
-        while out.len() < limit {
-            if matches!(base.peek(), Some(Err(_)))
-                && let Some(Err(e)) = base.next() {
-                    return Err(e);
+        let has_extra = !self.sorted_runs.is_empty() || !self.range_deletes.is_empty();
+        if !has_extra {
+            while out.len() < limit {
+                if matches!(base.peek(), Some(Err(_)))
+                    && let Some(Err(e)) = base.next() {
+                        return Err(e);
+                    }
+                let base_key = base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
+                let keys = [base_key, over.peek().map(|(k, _)| k.as_slice()), old.peek().map(|(k, _)| k.as_slice())];
+                let Some(key) = keys.into_iter().flatten().min().map(<[u8]>::to_vec) else { break };
+                let stored = match base_key {
+                    Some(k) if k == key => base.next().transpose()?.map(|(_, v)| v),
+                    _ => None,
+                };
+                let current = over.next_if(|(k, _)| **k == key).map(|(_, v)| v);
+                let previous = old.next_if(|(k, _)| **k == key).map(|(_, v)| &v.entry);
+                let value = match (previous, current) {
+                    (Some(Some(entry)), _) => entry.clone(),
+                    (Some(None), _) | (None, None) => stored,
+                    (None, Some(entry)) => entry.clone(),
+                };
+                if let Some(v) = value {
+                    out.push((key, v));
                 }
+            }
+            return Ok(out);
+        }
+        let mut runs = RunsCursor::new(&self.sorted_runs, lower, upper, false);
+        while out.len() < limit {
+            while let Some(Ok((bk, _))) = base.peek() {
+                if self.is_range_deleted(bk) {
+                    let _ = base.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(base.peek(), Some(Err(_)))
+                && let Some(Err(e)) = base.next()
+            {
+                return Err(e);
+            }
             let base_key = base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
-            let keys = [base_key, over.peek().map(|(k, _)| k.as_slice()), old.peek().map(|(k, _)| k.as_slice())];
+            let run_key = runs.peek_key();
+            let keys = [
+                base_key,
+                run_key,
+                over.peek().map(|(k, _)| k.as_slice()),
+                old.peek().map(|(k, _)| k.as_slice()),
+            ];
             let Some(key) = keys.into_iter().flatten().min().map(<[u8]>::to_vec) else { break };
             let stored = match base_key {
                 Some(k) if k == key => base.next().transpose()?.map(|(_, v)| v),
                 _ => None,
             };
+            let run_val = runs.take_eq(&key);
             let current = over.next_if(|(k, _)| **k == key).map(|(_, v)| v);
             let previous = old.next_if(|(k, _)| **k == key).map(|(_, v)| &v.entry);
-            let value = match (previous, current) {
-                (Some(Some(entry)), _) => entry.clone(),
-                (Some(None), _) | (None, None) => stored,
-                (None, Some(entry)) => entry.clone(),
+            let value = match (previous, current, run_val) {
+                (Some(Some(entry)), _, _) => entry.clone(),
+                (Some(None), _, _) | (None, None, None) => stored,
+                (None, Some(entry), _) => entry.clone(),
+                (None, None, Some(v)) => Some(v.to_vec()),
             };
             if let Some(v) = value {
                 out.push((key, v));
@@ -193,7 +327,7 @@ impl Overlay {
     pub fn view_get(&self, view: &ReadView, key: &[u8]) -> Option<Option<Vec<u8>>> {
         match view.before().get(key) {
             Some(before) => before.entry.clone(),
-            None => self.map.get(key).cloned(),
+            None => self.get(key).map(|o| o.map(<[u8]>::to_vec)),
         }
     }
 
@@ -241,13 +375,118 @@ impl Overlay {
         self.private.contains(key)
     }
 
-    /// The entries a commit applies.
+    /// The entries a commit applies as a flat map (includes `sorted_runs` so callers that only
+    /// serialize a map never drop bulk inserts).
     pub fn committed_entries(&self) -> BTreeMap<Vec<u8>, Option<Vec<u8>>> {
+        let mut map = BTreeMap::new();
+        for run in &self.sorted_runs {
+            for i in 0..run.len() {
+                let (k, v) = run.entry_at(i);
+                map.insert(k.to_vec(), Some(v.to_vec()));
+            }
+        }
+        for (k, v) in &self.map {
+            if !self.private.contains(k) {
+                map.insert(k.clone(), v.clone());
+            }
+        }
+        map
+    }
+
+    /// Split committed state into point map entries, half-open `range_deletes`, and `sorted_runs`
+    /// so commit passes bulk structures straight to `WriteTxn::apply` without `BTreeMap` cloning.
+    pub fn committed_parts(
+        &self,
+    ) -> (BTreeMap<Vec<u8>, Option<Vec<u8>>>, Vec<(Vec<u8>, Vec<u8>)>, Vec<SortedRun>) {
         let mut map = self.map.clone();
         for key in &self.private {
             map.remove(key);
         }
-        map
+        (map, self.range_deletes.clone(), self.sorted_runs.clone())
+    }
+
+    /// Record a half-open `[start, end)` range deletion. Clears overlapping keys already staged in
+    /// `map` and `sorted_runs`. Requires no active undo logging (savepoints) and no open views.
+    pub fn delete_range(&mut self, start: &[u8], end: &[u8]) -> Result<()> {
+        if start >= end {
+            return Ok(());
+        }
+        if self.logging || self.has_open_views() {
+            return Err(PgError::internal(
+                "overlay delete_range requires no savepoints or open read views",
+            ));
+        }
+        let stale: Vec<Vec<u8>> = self
+            .map
+            .range::<[u8], _>((Bound::Included(start), Bound::Excluded(end)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.remove_entry(&key);
+            self.private.remove(&key);
+        }
+        for run in &mut self.sorted_runs {
+            let removed = run.retain_outside(start, end);
+            self.bytes = self.bytes.saturating_sub(removed);
+        }
+        self.sorted_runs.retain(|r| !r.is_empty());
+        self.range_deletes.push((start.to_vec(), end.to_vec()));
+        coalesce_ranges(&mut self.range_deletes);
+        self.writes += 1;
+        Ok(())
+    }
+
+    /// Append a strictly ascending run of fresh `(key, value)` pairs without inserting each key
+    /// into `self.map`. Falls back to point `put` when undo logging is active, a `ReadView` is
+    /// open, or `self.map` already holds any key in `[first, last]`.
+    pub fn put_sorted_fresh(&mut self, entries: Vec<(Vec<u8>, Vec<u8>)>) -> Result<()> {
+        self.put_sorted_run(SortedRun::Pairs(entries))
+    }
+
+    /// Append a packed fixed-width strictly ascending run of fresh entries without per-entry
+    /// allocations. Same fallback rules as [`Overlay::put_sorted_fresh`].
+    pub fn put_sorted_fixed(&mut self, key_len: usize, val_len: usize, bytes: Vec<u8>) -> Result<()> {
+        self.put_sorted_run(SortedRun::Fixed { key_len, val_len, bytes })
+    }
+
+    /// Append a packed variable-width strictly ascending run of fresh entries without per-entry
+    /// allocations. Same fallback rules as [`Overlay::put_sorted_fresh`].
+    pub fn put_sorted_packed(
+        &mut self,
+        key_offsets: Vec<u32>,
+        val_offsets: Vec<u32>,
+        keys: Vec<u8>,
+        vals: Vec<u8>,
+    ) -> Result<()> {
+        self.put_sorted_run(SortedRun::Packed { key_offsets, val_offsets, keys, vals })
+    }
+
+    fn put_sorted_run(&mut self, run: SortedRun) -> Result<()> {
+        if run.is_empty() {
+            return Ok(());
+        }
+        if !run.validate_strictly_ascending() {
+            return Err(PgError::internal("sorted run keys are not strictly ascending"));
+        }
+        let (Some(first), Some(last)) = (run.first_key(), run.last_key()) else {
+            return Ok(());
+        };
+        let map_overlap = self
+            .map
+            .range::<[u8], _>((Bound::Included(first), Bound::Included(last)))
+            .next()
+            .is_some();
+        if self.logging || self.has_open_views() || map_overlap {
+            for i in 0..run.len() {
+                let (k, v) = run.entry_at(i);
+                self.put(k, v)?;
+            }
+            return Ok(());
+        }
+        self.bytes += run.bytes_len();
+        self.writes += run.len() as u64;
+        self.sorted_runs.push(run);
+        Ok(())
     }
 
     /// Record a tombstone (`None` entry), logging as `put`. Always records the tombstone, even if
@@ -276,8 +515,11 @@ impl Overlay {
             self.preserve(&key, true);
             self.remove_entry(&key);
         }
+        self.range_deletes.clear();
+        self.sorted_runs.clear();
         self.private.clear();
         self.undo.clear();
+        self.bytes = 0;
     }
 
     /// Undo back to `mark` (see module docs). `mark > self.mark()` → XX000 internal error.
@@ -331,7 +573,8 @@ impl Overlay {
 
     /// Copy into a storage batch for commit (keys/values cloned; tombstones become deletes).
     pub fn to_batch(&self) -> Result<WriteBatch> {
-        Ok(WriteBatch::from_map(self.committed_entries()))
+        let (map, range_deletes, sorted_runs) = self.committed_parts();
+        Ok(WriteBatch::from_parts(map, range_deletes, sorted_runs))
     }
 
     /// Drop everything (rollback).
@@ -343,6 +586,8 @@ impl Overlay {
             }
         }
         self.map.clear();
+        self.range_deletes.clear();
+        self.sorted_runs.clear();
         self.private.clear();
         self.undo.clear();
         self.bytes = 0;
@@ -367,13 +612,216 @@ pub fn merge_scan<'a>(
     // An inverted/empty range has no keys; the base scan over the same bounds yields nothing too.
     let it: KvIter<'a> = match owned_bounds(lower, upper) {
         None => Box::new(std::iter::empty::<Result<(Vec<u8>, Vec<u8>)>>()),
-        Some((lo, hi)) => Box::new(MergeIter {
+        Some((lo, hi)) if overlay.range_deletes.is_empty() && overlay.sorted_runs.is_empty() => {
+            Box::new(MergeIter {
+                base: base.peekable(),
+                over: overlay.map.range::<Vec<u8>, _>((lo, hi)).peekable(),
+                failed: false,
+            })
+        }
+        Some((lo, hi)) => Box::new(FullMergeIter {
             base: base.peekable(),
             over: overlay.map.range::<Vec<u8>, _>((lo, hi)).peekable(),
+            runs: RunsCursor::new(&overlay.sorted_runs, lower, upper, false),
+            deletes: &overlay.range_deletes,
             failed: false,
         }),
     };
     Ok(it)
+}
+
+pub fn merge_scan_rev<'a>(
+    base: KvIter<'a>,
+    overlay: &'a Overlay,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    let it: KvIter<'a> = match owned_bounds(lower, upper) {
+        None => Box::new(std::iter::empty::<Result<(Vec<u8>, Vec<u8>)>>()),
+        Some((lo, hi)) if overlay.range_deletes.is_empty() && overlay.sorted_runs.is_empty() => {
+            Box::new(MergeRevIter {
+                base: base.peekable(),
+                over: overlay.map.range::<Vec<u8>, _>((lo, hi)).rev().peekable(),
+                failed: false,
+            })
+        }
+        Some((lo, hi)) => Box::new(FullMergeRevIter {
+            base: base.peekable(),
+            over: overlay.map.range::<Vec<u8>, _>((lo, hi)).rev().peekable(),
+            runs: RunsCursor::new(&overlay.sorted_runs, lower, upper, true),
+            deletes: &overlay.range_deletes,
+            failed: false,
+        }),
+    };
+    Ok(it)
+}
+
+/// Cursor merging one or more overlapping [`SortedRun`] slices in forward or reverse order.
+/// When equal keys appear in multiple runs, the run with the highest index (most recent) wins.
+struct RunsCursor<'a> {
+    active: Vec<(usize, &'a SortedRun, usize, usize)>,
+    rev: bool,
+}
+
+impl<'a> RunsCursor<'a> {
+    fn new(runs: &'a [SortedRun], lower: Bound<&[u8]>, upper: Bound<&[u8]>, rev: bool) -> Self {
+        let mut active = Vec::new();
+        for (idx, run) in runs.iter().enumerate() {
+            let r = run.slice_bounds(lower, upper);
+            if !r.is_empty() {
+                active.push((idx, run, r.start, r.end));
+            }
+        }
+        Self { active, rev }
+    }
+
+    fn peek_key(&self) -> Option<&'a [u8]> {
+        let mut best: Option<&'a [u8]> = None;
+        for &(_, run, pos, end) in &self.active {
+            if pos >= end {
+                continue;
+            }
+            let k = if self.rev { run.key_at(end - 1) } else { run.key_at(pos) };
+            let take = match best {
+                None => true,
+                Some(b) if self.rev => k > b,
+                Some(b) => k < b,
+            };
+            if take {
+                best = Some(k);
+            }
+        }
+        best
+    }
+
+    fn take_eq(&mut self, key: &[u8]) -> Option<&'a [u8]> {
+        let mut winner: Option<(usize, &'a [u8])> = None;
+        for &mut (idx, run, ref mut pos, ref mut end) in &mut self.active {
+            if *pos >= *end {
+                continue;
+            }
+            let cur_i = if self.rev { *end - 1 } else { *pos };
+            if run.key_at(cur_i) == key {
+                let v = run.val_at(cur_i);
+                if winner.is_none_or(|(wi, _)| idx >= wi) {
+                    winner = Some((idx, v));
+                }
+                if self.rev {
+                    *end -= 1;
+                } else {
+                    *pos += 1;
+                }
+            }
+        }
+        self.active.retain(|(_, _, pos, end)| pos < end);
+        winner.map(|(_, v)| v)
+    }
+}
+
+struct FullMergeIter<'a> {
+    base: Peekable<KvIter<'a>>,
+    over: Peekable<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>,
+    runs: RunsCursor<'a>,
+    deletes: &'a [(Vec<u8>, Vec<u8>)],
+    failed: bool,
+}
+
+impl<'a> Iterator for FullMergeIter<'a> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            while let Some(Ok((bk, _))) = self.base.peek() {
+                if is_in_deleted_ranges(self.deletes, bk) {
+                    let _ = self.base.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(self.base.peek(), Some(Err(_))) {
+                self.failed = true;
+                return self.base.next();
+            }
+            let base_key = self.base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
+            let run_key = self.runs.peek_key();
+            let over_key = self.over.peek().map(|(k, _)| k.as_slice());
+            let key = [base_key, run_key, over_key].into_iter().flatten().min()?.to_vec();
+            let base_item = match base_key {
+                Some(k) if k == key => self.base.next(),
+                _ => None,
+            };
+            let run_val = self.runs.take_eq(&key);
+            let over_item = self.over.next_if(|(k, _)| **k == key);
+            if let Some((_, entry)) = over_item {
+                if let Some(v) = entry {
+                    return Some(Ok((key, v.clone())));
+                }
+                continue;
+            }
+            if let Some(v) = run_val {
+                return Some(Ok((key, v.to_vec())));
+            }
+            if let Some(item) = base_item {
+                return Some(item);
+            }
+        }
+    }
+}
+
+struct FullMergeRevIter<'a> {
+    base: Peekable<KvIter<'a>>,
+    over: Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    runs: RunsCursor<'a>,
+    deletes: &'a [(Vec<u8>, Vec<u8>)],
+    failed: bool,
+}
+
+impl<'a> Iterator for FullMergeRevIter<'a> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            while let Some(Ok((bk, _))) = self.base.peek() {
+                if is_in_deleted_ranges(self.deletes, bk) {
+                    let _ = self.base.next();
+                } else {
+                    break;
+                }
+            }
+            if matches!(self.base.peek(), Some(Err(_))) {
+                self.failed = true;
+                return self.base.next();
+            }
+            let base_key = self.base.peek().and_then(|r| r.as_ref().ok()).map(|(k, _)| k.as_slice());
+            let run_key = self.runs.peek_key();
+            let over_key = self.over.peek().map(|(k, _)| k.as_slice());
+            let key = [base_key, run_key, over_key].into_iter().flatten().max()?.to_vec();
+            let base_item = match base_key {
+                Some(k) if k == key => self.base.next(),
+                _ => None,
+            };
+            let run_val = self.runs.take_eq(&key);
+            let over_item = self.over.next_if(|(k, _)| **k == key);
+            if let Some((_, entry)) = over_item {
+                if let Some(v) = entry {
+                    return Some(Ok((key, v.clone())));
+                }
+                continue;
+            }
+            if let Some(v) = run_val {
+                return Some(Ok((key, v.to_vec())));
+            }
+            if let Some(item) = base_item {
+                return Some(item);
+            }
+        }
+    }
 }
 
 /// Owned copy of the bounds, or `None` when the range is empty (inverted, or both ends excluded
@@ -427,6 +875,59 @@ impl<'a> Iterator for MergeIter<'a> {
                 (Some(Ok((bk, _))), Some((ok, _))) => match bk.as_slice().cmp(ok.as_slice()) {
                     Ordering::Less => MergeStep::Base,
                     Ordering::Greater => MergeStep::Over,
+                    Ordering::Equal => MergeStep::Both,
+                },
+            };
+            match step {
+                MergeStep::Done => return None,
+                MergeStep::BaseErr => {
+                    self.failed = true;
+                    return self.base.next();
+                }
+                MergeStep::Base => return self.base.next(),
+                MergeStep::Over => {
+                    if let Some((k, Some(v))) = self.over.next() {
+                        return Some(Ok((k.clone(), v.clone())));
+                    }
+                    // tombstone with no base counterpart: nothing to emit
+                }
+                MergeStep::Both => {
+                    // overlay wins over the base entry with the same key
+                    let _ = self.base.next();
+                    if let Some((k, Some(v))) = self.over.next() {
+                        return Some(Ok((k.clone(), v.clone())));
+                    }
+                    // tombstone: the key is deleted, skip both
+                }
+            }
+        }
+    }
+}
+
+/// Two-way descending ordered merge of a reverse base scan and the reverse overlay range (see
+/// `merge_scan_rev`).
+struct MergeRevIter<'a> {
+    base: Peekable<KvIter<'a>>,
+    over: Peekable<std::iter::Rev<btree_map::Range<'a, Vec<u8>, Option<Vec<u8>>>>>,
+    failed: bool,
+}
+
+impl<'a> Iterator for MergeRevIter<'a> {
+    type Item = Result<(Vec<u8>, Vec<u8>)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        loop {
+            let step = match (self.base.peek(), self.over.peek()) {
+                (None, None) => MergeStep::Done,
+                (Some(Err(_)), _) => MergeStep::BaseErr,
+                (Some(Ok(_)), None) => MergeStep::Base,
+                (None, Some(_)) => MergeStep::Over,
+                (Some(Ok((bk, _))), Some((ok, _))) => match bk.as_slice().cmp(ok.as_slice()) {
+                    Ordering::Greater => MergeStep::Base,
+                    Ordering::Less => MergeStep::Over,
                     Ordering::Equal => MergeStep::Both,
                 },
             };
@@ -729,5 +1230,123 @@ mod tests {
         assert_eq!(o.view_get(&view, b"new"), Some(Some(b"3".to_vec())));
         o.clear();
         assert_eq!(o.view_get(&view, b"kept"), Some(Some(b"2".to_vec())));
+    }
+
+    #[test]
+    fn merge_rev_matches_reversed_forward_merge_across_bounds_and_overlays() {
+        let base_pairs = [("a", "1"), ("b", "2"), ("c", "3"), ("e", "5"), ("g", "7")];
+        let mut o = Overlay::new();
+        o.put(b"bb", b"x").unwrap();
+        o.delete(b"b").unwrap();
+        o.put(b"c", b"new").unwrap();
+        o.delete(b"d").unwrap(); // tombstone for key absent in base
+        o.put(b"g", b"latest").unwrap();
+        o.put(b"h", b"8").unwrap();
+        o.delete(b"a").unwrap();
+
+        let probes: [&[u8]; 10] = [b"", b"a", b"b", b"bb", b"c", b"d", b"e", b"g", b"h", b"z"];
+        let mut bounds: Vec<Bound<&[u8]>> = vec![Bound::Unbounded];
+        for p in probes {
+            bounds.push(Bound::Included(p));
+            bounds.push(Bound::Excluded(p));
+        }
+        let in_bounds = |k: &[u8], lo: Bound<&[u8]>, hi: Bound<&[u8]>| {
+            let ok_lo = match lo {
+                Bound::Unbounded => true,
+                Bound::Included(l) => k >= l,
+                Bound::Excluded(l) => k > l,
+            };
+            let ok_hi = match hi {
+                Bound::Unbounded => true,
+                Bound::Included(h) => k <= h,
+                Bound::Excluded(h) => k < h,
+            };
+            ok_lo && ok_hi
+        };
+        for lo in &bounds {
+            for hi in &bounds {
+                let fwd_base: Vec<Result<(Vec<u8>, Vec<u8>)>> = base_pairs
+                    .iter()
+                    .filter(|(k, _)| in_bounds(k.as_bytes(), *lo, *hi))
+                    .map(|(k, v)| Ok(kv(k.as_bytes(), v.as_bytes())))
+                    .collect();
+                let mut rev_base = fwd_base.clone();
+                rev_base.reverse();
+                let mut expected = collect_ok(merge_scan(Box::new(fwd_base.into_iter()), &o, *lo, *hi).unwrap());
+                expected.reverse();
+                let got = collect_ok(merge_scan_rev(Box::new(rev_base.into_iter()), &o, *lo, *hi).unwrap());
+                assert_eq!(got, expected, "lo={lo:?} hi={hi:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn merge_rev_base_error_propagates_once_then_fuses() {
+        let mut o = Overlay::new();
+        o.put(b"b", b"x").unwrap();
+        let base: KvIter<'static> = Box::new(
+            vec![Ok(kv(b"c", b"3")), Err(PgError::internal("boom")), Ok(kv(b"a", b"1"))].into_iter(),
+        );
+        let mut it = merge_scan_rev(base, &o, Bound::Unbounded, Bound::Unbounded).unwrap();
+        assert_eq!(it.next().unwrap().unwrap(), kv(b"c", b"3"));
+        let err = it.next().unwrap().unwrap_err();
+        assert_eq!(err.message, "boom");
+        assert!(it.next().is_none());
+        assert!(it.next().is_none());
+    }
+
+    #[test]
+    fn range_deletes_and_sorted_runs_in_get_scans_and_views() {
+        let mut o = Overlay::new();
+        assert!(o.is_empty());
+        o.delete_range(b"b", b"e").unwrap();
+        assert!(!o.is_empty());
+        assert_eq!(o.get(b"a"), None);
+        assert_eq!(o.get(b"b"), Some(None));
+        assert_eq!(o.get(b"d"), Some(None));
+        assert_eq!(o.get(b"e"), None);
+
+        // Fresh sorted run written after range_delete overrides deleted range.
+        o.put_sorted_fresh(vec![
+            (b"c".to_vec(), b"run-c".to_vec()),
+            (b"d".to_vec(), b"run-d".to_vec()),
+        ])
+        .unwrap();
+        assert_eq!(o.get(b"c"), Some(Some(&b"run-c"[..])));
+        assert_eq!(o.get(b"b"), Some(None));
+
+        let view = o.open_view();
+        // Post-view point override updates map, while view preserves run-c and range-delete on b.
+        o.put(b"c", b"new-c").unwrap();
+        o.put(b"b", b"new-b").unwrap();
+        assert_eq!(o.get(b"c"), Some(Some(&b"new-c"[..])));
+        assert_eq!(o.view_get(&view, b"c"), Some(Some(b"run-c".to_vec())));
+        assert_eq!(o.view_get(&view, b"b"), Some(None));
+
+        let base = [("a", "1"), ("b", "2"), ("c", "3"), ("d", "4"), ("e", "5")];
+        let view_items = o.view_scan(&view, base_of(&base), Bound::Unbounded, Bound::Unbounded, 100).unwrap();
+        let view_str: Vec<(String, String)> = view_items
+            .into_iter()
+            .map(|(k, v)| (String::from_utf8(k).unwrap(), String::from_utf8(v).unwrap()))
+            .collect();
+        assert_eq!(view_str, s(&[("a", "1"), ("c", "run-c"), ("d", "run-d"), ("e", "5")]));
+        drop(view);
+
+        let fwd = collect_ok(merge_scan(base_of(&base), &o, Bound::Unbounded, Bound::Unbounded).unwrap());
+        assert_eq!(fwd, s(&[("a", "1"), ("b", "new-b"), ("c", "new-c"), ("d", "run-d"), ("e", "5")]));
+        let mut rev = collect_ok(merge_scan_rev(base_of(&[("e", "5"), ("d", "4"), ("c", "3"), ("b", "2"), ("a", "1")]), &o, Bound::Unbounded, Bound::Unbounded).unwrap());
+        rev.reverse();
+        assert_eq!(rev, fwd);
+
+        // Second range_delete clears overlapping map + sorted_runs entries.
+        o.delete_range(b"b", b"d").unwrap();
+        assert_eq!(o.get(b"b"), Some(None));
+        assert_eq!(o.get(b"c"), Some(None));
+        assert_eq!(o.get(b"d"), Some(Some(&b"run-d"[..])));
+
+        let batch = o.to_batch().unwrap();
+        assert!(!batch.is_empty());
+        assert_eq!(batch.range_deletes().len(), 1);
+        assert_eq!(batch.sorted_runs().len(), 1);
     }
 }

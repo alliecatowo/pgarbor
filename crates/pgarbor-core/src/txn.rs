@@ -83,6 +83,8 @@ pub struct TxnSnapshot {
     pub commit_seq: CommitSeq,
     /// What is read as of a later commit (amendment pgarbor-core-later-catalog).
     pub later: Option<Arc<LaterCatalog>>,
+    /// Atomic root-carrying pin keeping this snapshot's `PageId` roots alive under reclaim (C1).
+    pub pin: Option<Arc<pgarbor_storage::gc::RootPinGuard>>,
 }
 
 /// The snapshot of a statement that waits for one it called ([`Txn::push_statement_snapshot`]).
@@ -108,6 +110,13 @@ impl TxnSnapshot {
             None => base_scan(&self.tree, self.shared.as_ref(), lower, upper),
         }
     }
+
+    pub(crate) fn base_scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        match &self.later {
+            Some(later) => later.scan_rev((&self.tree, self.shared.as_ref()), lower, upper),
+            None => base_scan_rev(&self.tree, self.shared.as_ref(), lower, upper),
+        }
+    }
 }
 
 /// See [`Txn::with_own_writes`].
@@ -126,6 +135,11 @@ impl KvRead for OwnView<'_> {
         let base = self.view.base_scan(lower, upper)?;
         Ok(Box::new(crate::overlay::merge_scan(base, self.overlay, lower, upper)?))
     }
+
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        let base = self.view.base_scan_rev(lower, upper)?;
+        crate::overlay::merge_scan_rev(base, self.overlay, lower, upper)
+    }
 }
 
 /// The committed rows as of the snapshot, the catalog's too.
@@ -136,6 +150,10 @@ impl KvRead for TxnSnapshot {
 
     fn scan<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
         self.base_scan(lower, upper)
+    }
+
+    fn scan_rev<'a>(&'a self, lower: Bound<&[u8]>, upper: Bound<&[u8]>) -> Result<KvIter<'a>> {
+        self.base_scan_rev(lower, upper)
     }
 }
 
@@ -148,6 +166,18 @@ pub(crate) fn base_scan<'a>(
     match shared {
         Some(shared) => shared_keys::scan(tree, shared, lower, upper),
         None => tree.scan(lower, upper),
+    }
+}
+
+pub(crate) fn base_scan_rev<'a>(
+    tree: &'a TreeSnapshot,
+    shared: Option<&'a TreeSnapshot>,
+    lower: Bound<&[u8]>,
+    upper: Bound<&[u8]>,
+) -> Result<KvIter<'a>> {
+    match shared {
+        Some(shared) => shared_keys::scan_rev(tree, shared, lower, upper),
+        None => tree.scan_rev(lower, upper),
     }
 }
 
@@ -238,18 +268,27 @@ pub(crate) enum DatabaseOp {
     Drop { oid: Oid },
 }
 
-fn database_in_use(message: String, sessions: usize) -> pgarbor_common::PgError {
-    let detail = if sessions == 1 {
-        "There is 1 other session using the database.".to_string()
-    } else {
-        format!("There are {sessions} other sessions using the database.")
+/// PG `errdetail_busy_db` for database `name`.
+fn database_in_use(message: String, sessions: usize, prepared: usize) -> pgarbor_common::PgError {
+    let plural = |n: usize, one: &str| if n == 1 { format!("{n} {one}") } else { format!("{n} {one}s") };
+    let (verb, users) = match (sessions, prepared) {
+        (n, 0) => (n, plural(n, "other session")),
+        (0, n) => (n, plural(n, "prepared transaction")),
+        (s, p) => (s + p, format!("{} and {}", plural(s, "other session"), plural(p, "prepared transaction"))),
     };
+    let verb = if verb == 1 { "is" } else { "are" };
+    let detail = format!("There {verb} {users} using the database.");
     pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail)
 }
+
+/// The longest a command waits for the other users of a database to leave (PG `CountOtherDBBackends`).
+const DATABASE_USERS_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // CONTRACT
 #[derive(Debug)]
 pub struct Txn {
+    /// Table locks granted that the transaction did not hold before ([`Txn::relation_locks_taken`]).
+    pub(crate) relation_locks_taken: u64,
     pub(crate) engine: Arc<Engine>,
     pub(crate) session: Arc<SessionShared>,
     pub(crate) id: TxnId,
@@ -268,6 +307,10 @@ pub struct Txn {
     /// Reads are not those of a SERIALIZABLE transaction ([`Txn::set_untracked_reads`]).
     pub(crate) untracked_reads: bool,
     pub(crate) deferrable: bool,
+    /// Per-transaction `synchronous_commit` setting (initialized from the session setting).
+    pub(crate) synchronous_commit: crate::durability::SynchronousCommit,
+    /// Pending session-level `SET synchronous_commit = ...` promoted on commit (discarded on rollback).
+    pub(crate) session_sync_change: Option<crate::durability::SynchronousCommit>,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
@@ -400,6 +443,7 @@ impl Txn {
         let id = engine.next_txn_id();
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
+        let synchronous_commit = engine.session_synchronous_commit(session.id);
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
         if !session.internal || session.autovacuum {
             stats.set_backend(session.id.0);
@@ -418,8 +462,11 @@ impl Txn {
             initial: opts.clone(),
             read_only,
             temp_writes: false,
+            relation_locks_taken: 0,
             untracked_reads: false,
             deferrable: opts.deferrable,
+            synchronous_commit,
+            session_sync_change: None,
             state: TxnState::InProgress,
             snapshot: None,
             passing: false,
@@ -597,19 +644,15 @@ impl Txn {
         self.prevent_in_subtransaction("CREATE DATABASE")?;
         if let DatabaseSource::Copy(template) = source {
             // Closed until this transaction ends, so that the copy holds no later write.
-            let others = self.close_database(template);
-            if !others.is_empty() {
-                let name = others.first().map(|s| s.database_name.clone()).unwrap_or_default();
+            let name = self.close_database(template).first().map(|s| s.database_name.clone());
+            let (sessions, prepared) = self.wait_for_database_users(template)?;
+            if sessions + prepared > 0 {
                 self.reopen_database(template);
-                return Err(database_in_use(
-                    format!("source database \"{name}\" is being accessed by other users"),
-                    others.len(),
-                ));
-            }
-            let message = "source database is being accessed by other users".to_string();
-            if let Err(e) = self.require_none_prepared(template, message) {
-                self.reopen_database(template);
-                return Err(e);
+                let message = match name {
+                    Some(name) => format!("source database \"{name}\" is being accessed by other users"),
+                    None => "source database is being accessed by other users".to_string(),
+                };
+                return Err(database_in_use(message, sessions, prepared));
             }
         }
         self.database_ops.push(DatabaseOp::Create { oid, source });
@@ -623,44 +666,64 @@ impl Txn {
         self.prevent_in_subtransaction("DROP DATABASE")?;
         // Closed before looking, so that nobody connects between this check and the commit.
         let others = self.close_database(oid);
-        if !others.is_empty() {
-            if !force {
+        if force {
+            // PG `TerminateOtherDBBackends`: nothing can end a prepared transaction.
+            let prepared = self.prepared_in_database(oid);
+            if prepared > 0 {
                 self.reopen_database(oid);
-                return Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()));
+                let message = format!("database \"{name}\" is being used by prepared transactions");
+                return Err(database_in_use(message, 0, prepared));
             }
             self.engine.terminate_sessions(&others);
         }
-        if let Err(e) = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users")) {
+        let (sessions, prepared) = self.wait_for_database_users(oid)?;
+        if sessions + prepared > 0 {
             self.reopen_database(oid);
-            return Err(e);
+            let message = format!("database \"{name}\" is being accessed by other users");
+            return Err(database_in_use(message, sessions, prepared));
         }
         self.database_ops.push(DatabaseOp::Drop { oid });
         Ok(())
     }
 
-    /// 55006 when prepared transactions have still to commit into database `oid`.
-    fn require_none_prepared(&self, oid: Oid, message: String) -> Result<()> {
+    /// Prepared transactions that have still to commit into database `oid`.
+    fn prepared_in_database(&self, oid: Oid) -> usize {
         let here = |p: &crate::twophase::PreparedInfo| p.branch == self.branch && p.database == oid;
-        let detail = match self.engine.prepared_transactions().iter().filter(|p| here(p)).count() {
-            0 => return Ok(()),
-            1 => "There is 1 prepared transaction using the database.".to_string(),
-            n => format!("There are {n} prepared transactions using the database."),
-        };
-        Err(pgarbor_common::PgError::new(pgarbor_common::SqlState(*b"55006"), message).with_detail(detail))
+        self.engine.prepared_transactions().iter().filter(|p| here(p)).count()
     }
 
-    /// 55006 when another session is connected to database `oid`, called `name`.
-    pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
-        let others = self.close_database(oid);
-        if others.is_empty() {
-            let prepared = self.require_none_prepared(oid, format!("database \"{name}\" is being accessed by other users"));
-            if prepared.is_err() {
-                self.reopen_database(oid);
+    /// PG `CountOtherDBBackends`: wait for the other sessions and prepared transactions of the closed database
+    /// `oid` to end, stopping autovacuum workers. Returns how many of each are still there after the wait.
+    fn wait_for_database_users(&self, oid: Oid) -> Result<(usize, usize)> {
+        let started = std::time::Instant::now();
+        loop {
+            self.check_interrupts()?;
+            let mut others = self.engine.sessions().on_branch(&self.branch, Some(self.session.id));
+            // A terminated session outside a transaction can do nothing more, though an embedded one stays
+            // listed until its owner drops it. Workers are waited for.
+            others.retain(|s| {
+                s.database_oid == oid && (s.autovacuum || !s.interrupts.is_terminating() || s.activity().txn.is_some())
+            });
+            let prepared = self.prepared_in_database(oid);
+            if others.is_empty() && prepared == 0 || started.elapsed() >= DATABASE_USERS_WAIT {
+                return Ok((others.len(), prepared));
             }
-            return prepared;
+            let workers: Vec<_> = others.into_iter().filter(|s| s.autovacuum).collect();
+            self.engine.terminate_sessions(&workers);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// 55006 when another session stays connected to database `oid`, called `name`. The database admits no
+    /// new session until this transaction ends.
+    pub fn require_unused_database(&self, oid: Oid, name: &str) -> Result<()> {
+        self.close_database(oid);
+        let (sessions, prepared) = self.wait_for_database_users(oid)?;
+        if sessions + prepared == 0 {
+            return Ok(());
         }
         self.reopen_database(oid);
-        Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), others.len()))
+        Err(database_in_use(format!("database \"{name}\" is being accessed by other users"), sessions, prepared))
     }
 
     /// The latest committed tree of another database of the branch, `None` for one without a tree (a
@@ -719,6 +782,19 @@ impl Txn {
     }
     pub fn is_deferrable(&self) -> bool {
         self.deferrable
+    }
+    /// Effective `synchronous_commit` mode for this transaction.
+    pub fn synchronous_commit(&self) -> crate::durability::SynchronousCommit {
+        self.synchronous_commit
+    }
+    /// Set `synchronous_commit` for this transaction only (`SET LOCAL`).
+    pub fn set_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
+        self.synchronous_commit = mode;
+    }
+    /// Set `synchronous_commit` for this transaction and promote it to the session on commit.
+    pub fn set_session_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
+        self.synchronous_commit = mode;
+        self.session_sync_change = Some(mode);
     }
     pub fn state(&self) -> TxnState {
         self.state
@@ -842,7 +918,10 @@ impl Txn {
             between();
             let xids = self.current_xids(commit_seq);
             if self.engine.container().snapshot().commit_seq() == commit_seq {
-                return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None }, xids));
+                return Ok((
+                    TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None, pin: head.pin },
+                    xids,
+                ));
             }
         }
     }
@@ -861,12 +940,27 @@ impl Txn {
         if temporary {
             return own;
         }
+        self.needed_by_others(own.min(self.xid_snapshot().xmin))
+    }
+
+    /// [`Txn::removable_before`] for VACUUM, whose own snapshot holds nothing back (PG `PROC_IN_VACUUM`):
+    /// transactions of other databases, which that snapshot counts, cost no table its room.
+    pub fn vacuum_removable_before(&self, temporary: bool) -> u64 {
+        if temporary {
+            return self.removable_before(true);
+        }
+        // Read first: an importer is listed before the exporter it copies is dropped.
+        let exported = self.engine.exported.horizon().unwrap_or(u64::MAX);
+        self.needed_by_others(self.engine.peek_next_txn_id().min(exported))
+    }
+
+    fn needed_by_others(&self, newest: u64) -> u64 {
         let sessions = self.engine.transaction_sessions();
         let others = sessions.iter().filter(|s| s.id != self.session.id && s.branch == self.branch && s.database_oid == self.database);
         // As PG `ComputeXidHorizons` passes over vacuums (`PROC_IN_VACUUM`): a worker that waits for one
         // table's lock keeps no dead rows of another.
         let others = others.filter(|s| !s.autovacuum);
-        others.filter_map(|s| s.oldest_needed_xid()).fold(own.min(self.xid_snapshot().xmin), u64::min)
+        others.filter_map(|s| s.oldest_needed_xid()).fold(newest, u64::min)
     }
 
     /// The entries of `index` of rows that transactions with a lower id deleted are marked: a scan passes over
@@ -1072,7 +1166,13 @@ impl Txn {
         }
         self.check_not_failed()?;
         let head = fresh_head(self)?;
-        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None });
+        self.snapshot = Some(TxnSnapshot {
+            tree: head.tree,
+            shared: head.shared,
+            commit_seq: head.snapshot.commit_seq(),
+            later: None,
+            pin: head.pin,
+        });
         self.passing = true;
         self.versions.end_command()?;
         self.statements += 1;
@@ -1275,7 +1375,13 @@ impl Txn {
             return Ok(None);
         }
         let head = fresh_head(self)?;
-        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None };
+        let latest = TxnSnapshot {
+            tree: head.tree,
+            shared: head.shared,
+            commit_seq: head.snapshot.commit_seq(),
+            later: None,
+            pin: head.pin,
+        };
         Ok(self.snapshot.replace(latest))
     }
 
@@ -1423,7 +1529,15 @@ impl Txn {
     pub fn lock_relation(&mut self, relid: RelId, mode: LockMode, policy: WaitPolicy) -> Result<AcquireResult> {
         let tag = LockTag::Relation { branch: self.branch, database: self.database, relid };
         let scope = LockScope::Transaction { txn: self.id, subxact: self.current_subxact() };
-        self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)
+        let granted = self.engine.locks().acquire(&self.session, scope, &tag, mode, policy, &self.limits)?;
+        self.relation_locks_taken += u64::from(granted == AcquireResult::Acquired { newly: true });
+        Ok(granted)
+    }
+
+    /// How many table locks the transaction has newly taken. PostgreSQL reads what other sessions did to
+    /// definitions when it takes one.
+    pub fn relation_locks_taken(&self) -> u64 {
+        self.relation_locks_taken
     }
 
     /// Give back one `lock_relation` grant taken in the current subtransaction, for a momentary
@@ -1465,11 +1579,16 @@ impl Txn {
         res
     }
 
+    /// This transaction keeps no dead row from VACUUM any more (PG `ProcArrayEndTransaction`). That comes
+    /// before its counts are told: the autovacuum they call for would still find it running.
+    pub(crate) fn stop_needing_rows(&self) {
+        self.stop_running();
+        self.session.update_activity(|a| a.backend_xid = None);
+    }
+
     /// Discard the overlay and release all transaction-scope locks (`locks.release_txn`).
     /// Idempotent; sets `finished = true`. Used by rollback, commit (after durability) and Drop.
     pub fn release_all(&mut self) -> Result<()> {
-        // A commit has flushed its counts already: these are those of a transaction that did not commit.
-        self.stats.finish(false);
         self.finish_versions(None);
         self.overlay.clear();
         self.guarded.clear();
@@ -1484,7 +1603,9 @@ impl Txn {
         // Before the locks go: a waiter must not see the announcements of an ended transaction.
         self.forget_announced(SubXactId::TOP);
         self.announced_keys.clear();
-        self.stop_running();
+        self.stop_needing_rows();
+        // A commit has flushed its counts already: these are those of a transaction that did not commit.
+        self.stats.finish(false);
         // In this order: an importer that still finds the snapshot registers while the changes are kept.
         self.engine.exported.forget(self.id);
         self.engine.storage_changes.remove_reader(self.id);

@@ -237,6 +237,7 @@ fn attach(db: &Database, branch: &BranchRef, mut opts: SessionOptions, login: Lo
         cancel_key_len: opts.cancel_key_len,
         internal,
         autovacuum: matches!(login, Login::Autovacuum),
+        ssl: opts.ssl.clone(),
     };
     // Numbers whose temporary objects a dead process left, when they cannot be dropped at once.
     let mut avoid = Vec::new();

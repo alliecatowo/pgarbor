@@ -195,6 +195,8 @@ pub struct GucInner {
     pub(crate) reserved_prefixes: Vec<String>,
     /// Slots whose value does not come from the built-in default, oldest first (PG `guc_nondef_list`).
     nondefault: Vec<usize>,
+    /// The session has accessed a temporary table.
+    temp_buffers_used: bool,
     /// Value of the last `seed` assignment the session PRNG has not applied yet.
     pending_seed: Option<f64>,
 }
@@ -268,6 +270,17 @@ impl GucTable {
     pub fn apply_command_line(&self, name: &str, value: &str) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
+        if is_placeholder_name(name) {
+            check_new_custom_name(inner, name)?;
+            let su = ParameterRights { superuser: true, granted: Vec::new() };
+            check_library_value_as(name, Some(value), &su)?;
+            let stored = normalize_library_value(name, value);
+            inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
+                value: stored.clone(),
+                reset: stored,
+            });
+            return Ok(());
+        }
         let idx = lookup(inner, name)?;
         let text = validate_value(inner, idx, value)?;
         let slot = &mut inner.slots[idx];
@@ -355,6 +368,9 @@ impl GucTable {
             if let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
                 return Ok(slot.value.clone());
             }
+            if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+                return Ok("on".to_string());
+            }
         }
         let idx = lookup(&inner, name)?;
         Ok(display_value(&inner.slots, &inner.slots[idx]))
@@ -368,6 +384,8 @@ impl GucTable {
         if is_placeholder_name(name) {
             check_new_custom_name(inner, name)?;
             let value = values.join(", ");
+            check_library_value(inner, name, Some(&value))?;
+            let value = normalize_library_value(name, &value);
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -376,6 +394,7 @@ impl GucTable {
         check_settable(inner, def, false)?;
         let text = guc_value::join_set_values(def, values)?;
         let value = validate_value(&inner, idx, &text)?;
+        check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(value)
     }
@@ -397,6 +416,7 @@ impl GucTable {
         let def = inner.slots[idx].def;
         check_settable(inner, def, false)?;
         let value = validate_value(&inner, idx, text)?;
+        check_temp_buffers(inner, idx, &value)?;
         assign(inner, idx, value.clone(), GucSource::Session, scope);
         Ok(if def.name == "seed" { inner.slots[idx].value.clone() } else { value })
     }
@@ -438,7 +458,13 @@ impl GucTable {
         let inner: &mut GucInner = &mut guard;
         if is_placeholder_name(name) {
             check_new_custom_name(inner, name)?;
+            check_library_value(inner, name, None)?;
             let value = inner.placeholders.get(&name.to_ascii_lowercase()).map(|p| p.reset.clone()).unwrap_or_default();
+            // The default pgcrypto gives its setting.
+            let value = match value.is_empty() && name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+                true => "on".to_string(),
+                false => value,
+            };
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -640,6 +666,16 @@ impl GucTable {
     }
 }
 
+/// `check_temp_buffers` (`storage/buffer/localbuf.c`).
+fn check_temp_buffers(inner: &GucInner, idx: usize, value: &str) -> Result<()> {
+    let slot = &inner.slots[idx];
+    if !inner.temp_buffers_used || slot.def.name != "temp_buffers" || slot.value == value {
+        return Ok(());
+    }
+    Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, format!("invalid value for parameter \"temp_buffers\": \"{value}\""))
+        .with_detail("\"temp_buffers\" cannot be changed after any temporary tables have been accessed in the session."))
+}
+
 impl pgarbor_exec::GucAccess for GucTable {
     fn explain_settings(&self) -> Result<Vec<(String, String)>> {
         let inner = self.inner.borrow();
@@ -654,6 +690,18 @@ impl pgarbor_exec::GucAccess for GucTable {
 
     fn take_seed(&self) -> Option<f64> {
         GucTable::take_seed(self)
+    }
+
+    fn held_memory(&self) -> (u64, u64) {
+        let inner = self.inner.borrow();
+        let slots = inner.slots.capacity() * std::mem::size_of::<GucSlot>();
+        let values = inner.slots.iter().map(|s| s.value.capacity()).filter(|c| *c > 0);
+        let (bytes, blocks) = values.fold((slots, 1u64), |(bytes, blocks), c| (bytes + c, blocks + 1));
+        (bytes as u64, blocks)
+    }
+
+    fn temp_buffers_used(&self) {
+        self.inner.borrow_mut().temp_buffers_used = true;
     }
 
     fn set_role(&self, name: &str, role_oid: Oid, is_superuser: bool, is_local: bool) -> Result<()> {
@@ -672,6 +720,9 @@ impl pgarbor_exec::GucAccess for GucTable {
         let inner = self.inner.borrow();
         let level = inner.levels.len();
         inner.saved.iter().any(|e| e.level == level && !e.local && e.name.eq_ignore_ascii_case(name))
+    }
+    fn reset_to_default(&self, name: &str, is_local: bool) -> Result<()> {
+        self.reset(name, if is_local { GucScope::Local } else { GucScope::Session }).map(|_| ())
     }
     fn reset_value(&self, name: &str) -> Option<String> {
         let inner = self.inner.borrow();
@@ -741,6 +792,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
+            check_library_value(inner, name, None)?;
             return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
@@ -793,6 +845,7 @@ impl pgarbor_exec::GucAccess for GucTable {
         let guard = self.inner.borrow();
         let inner: &GucInner = &guard;
         if is_placeholder_name(name) {
+            check_library_value(inner, name, Some(value))?;
             return check_stored_custom_name(inner, name);
         }
         let idx = lookup(inner, name)?;
@@ -865,6 +918,33 @@ fn is_library_setting(name: &str) -> bool {
         "plpgsql.variable_conflict",
     ];
     PLPGSQL.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+/// What pgcrypto says about its one setting when it defines it: only a superuser sets it, to one of three words.
+fn check_library_value(inner: &GucInner, name: &str, value: Option<&str>) -> Result<()> {
+    check_library_value_as(name, value, &inner.rights)
+}
+
+fn check_library_value_as(name: &str, value: Option<&str>, rights: &ParameterRights) -> Result<()> {
+    if !name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+        return Ok(());
+    }
+    check_superuser_context(name, rights)?;
+    match value {
+        Some(value) if !["on", "off", "fips"].iter().any(|word| word.eq_ignore_ascii_case(value)) => {
+            let message = format!("invalid value for parameter \"{name}\": \"{value}\"");
+            Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_hint("Available values: on, off, fips."))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn normalize_library_value(name: &str, value: &str) -> String {
+    if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
+    }
 }
 
 fn invalid_reserved_name(name: &str) -> PgError {
@@ -963,9 +1043,11 @@ fn check_superuser_context(name: &str, rights: &ParameterRights) -> Result<()> {
 fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, rights: &ParameterRights) -> Result<()> {
     if is_placeholder_name(name) {
         check_new_custom_name(inner, name)?;
+        check_library_value_as(name, Some(value), rights)?;
+        let value = normalize_library_value(name, value);
         inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
-            value: value.to_string(),
-            reset: value.to_string(),
+            value: value.clone(),
+            reset: value,
         });
         return Ok(());
     }

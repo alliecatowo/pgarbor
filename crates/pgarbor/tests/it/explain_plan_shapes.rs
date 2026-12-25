@@ -238,3 +238,74 @@ fn a_from_item_of_update_and_delete_cannot_read_the_target() {
         assert!(s.simple_query(sql).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn a_sub_query_of_using_becomes_part_of_the_delete() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE p1 (a int PRIMARY KEY, b text)").unwrap();
+    s.simple_query("CREATE TABLE p2 (a int PRIMARY KEY, b int)").unwrap();
+    assert_lines(
+        &mut s,
+        "EXPLAIN (COSTS OFF) DELETE FROM p2 USING (SELECT * FROM p1 WHERE a = 1) old WHERE p2.b = old.a",
+        &[
+            "Delete on p2",
+            "  ->  Nested Loop",
+            "        ->  Index Scan using p1_pkey on p1",
+            "              Index Cond: (a = 1)",
+            "        ->  Seq Scan on p2",
+            "              Filter: (b = 1)",
+        ],
+    );
+}
+
+#[test]
+fn a_json_aggregate_constructor_is_computed_above_its_aggregate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER (ORDER BY i DESC), \
+         row_number() OVER (ORDER BY i) FROM generate_series(1, 3) i",
+        &[
+            "WindowAgg",
+            "  Output: JSON_ARRAYAGG(i NULL ON NULL RETURNING jsonb) OVER w1, row_number() OVER w2, i",
+            "  ->  Sort",
+            "        Output: i, (jsonb_agg(i) OVER w1)",
+            "        ->  WindowAgg",
+            "              Output: i, jsonb_agg(i) OVER w1",
+        ],
+    );
+}
+
+#[test]
+fn grouping_sets_over_a_few_rows_are_hashed_and_a_dummy_relation_has_no_name() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    s.simple_query("CREATE TABLE gs (a int PRIMARY KEY, e int)").unwrap();
+    s.simple_query("INSERT INTO gs VALUES (1, 1), (2, 2)").unwrap();
+    s.simple_query("ANALYZE gs").unwrap();
+    assert_lines(&mut s, "EXPLAIN (COSTS OFF) SELECT * FROM gs GROUP BY GROUPING SETS (a, e)", &["HashAggregate"]);
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT t2.* FROM gs t1 LEFT JOIN gs t2 ON false",
+        &["Nested Loop Left Join", "  Output: a, e", "  Join Filter: false"],
+    );
+}
+
+#[test]
+fn a_computed_grouping_key_is_returned_by_the_node_below_the_aggregate() {
+    let db = Database::in_memory().unwrap();
+    let mut s = session(&db, "main");
+    assert_lines(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF) SELECT i % 2, count(*) FROM generate_series(1, 3) i GROUP BY i % 2",
+        &[
+            "HashAggregate",
+            "  Output: ((i % 2)), count(*)",
+            "  Group Key: (i.i % 2)",
+            "  ->  Function Scan on pg_catalog.generate_series i",
+            "        Output: (i % 2)",
+        ],
+    );
+}

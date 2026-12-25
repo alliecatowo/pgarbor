@@ -1,7 +1,7 @@
 name: Tests
 
 # No path filters here: the "Tests" job must report on every pull request. The "changes" job
-# decides which jobs a change needs.
+# decides which crates and lanes a change needs.
 on:
   push:
     branches: [main]
@@ -28,48 +28,51 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
-      engine: ${{ steps.select.outputs.engine }}
-      corpus: ${{ steps.select.outputs.corpus }}
-      platform: ${{ steps.select.outputs.platform }}
+      full_workspace: ${{ steps.select.outputs.full_workspace }}
+      nextest_flags: ${{ steps.select.outputs.nextest_flags }}
+      run_engine: ${{ steps.select.outputs.run_engine }}
+      run_wasm: ${{ steps.select.outputs.run_wasm }}
+      run_ffi: ${{ steps.select.outputs.run_ffi }}
+      run_dashboard: ${{ steps.select.outputs.run_dashboard }}
+      run_harness: ${{ steps.select.outputs.run_harness }}
+      run_corpus: ${{ steps.select.outputs.run_corpus }}
+      run_platform: ${{ steps.select.outputs.run_platform }}
+      affected_corpus_families: ${{ steps.select.outputs.affected_corpus_families }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           fetch-depth: 2
           persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust python
+          cache: false
       - id: select
         shell: bash
+        env:
+          MISE_AUTO_INSTALL: "false"
         run: |
           set -euo pipefail
           # Only PRs are filtered. A newer push to main replaces a pending run, so every run there
           # must test everything or the replaced push's changes may never be tested.
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            printf 'engine=true\nplatform=true\ncorpus=true\n' | tee -a "$GITHUB_OUTPUT"
-            exit
+            python3 scripts/ci-affected.py --all --github-output "$GITHUB_OUTPUT"
+          else
+            # A PR checks out the merge commit, whose first parent is the base branch.
+            python3 scripts/ci-affected.py --base HEAD^1 --github-output "$GITHUB_OUTPUT"
           fi
-          # A PR checks out the merge commit, whose first parent is the base branch.
-          git diff --no-renames --name-only -z HEAD^1 HEAD | tr '\0' '\n' > "$RUNNER_TEMP/changed"
-          select_jobs() {
-            local needed=false
-            if grep -qE "$2" "$RUNNER_TEMP/changed"; then needed=true; fi
-            echo "$1=$needed" | tee -a "$GITHUB_OUTPUT"
-          }
-          # contracts/reference: pgarbor-catalog include_str!s from there.
-          common='^(dashboard|crates|include|\.cargo|contracts/reference)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|mise\.toml|\.github/workflows/ci\.yml)$'
-          select_jobs platform "$common|^(console|demo|cloud|plugins/pgarbor|bindings/go)/|^site/content/docs/|^\.mise/tasks/(test|platform|stack)$"
-          select_jobs engine "$common|^\.mise/tasks/test$"
-          select_jobs corpus "$common|^(bindings|demo|harness|tests|contracts)/"
 
-  workspace:
-    name: workspace (${{ matrix.os }})
+  build-linux:
+    name: Build Linux artifacts once
     needs: changes
-    if: needs.changes.outputs.engine == 'true'
-    runs-on: ${{ matrix.os }}
+    if: >-
+      needs.changes.outputs.run_engine == 'true' ||
+      needs.changes.outputs.run_ffi == 'true' ||
+      needs.changes.outputs.run_corpus == 'true' ||
+      needs.changes.outputs.run_dashboard == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # macOS on pull requests and on demand; pushes to main are Linux only.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-24.04"]' || '["ubuntu-24.04","macos-15"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -79,103 +82,153 @@ jobs:
           version: 2026.11.2
           install_args: rust github:nextest-rs/nextest
           cache: false
-      - name: Test engine, bindings and wire protocol from a clean target
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/debug/incremental
+          key: cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-build-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-build-${{ runner.os }}-
+      - name: Enable fast linker (lld) when installed
+        shell: bash
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Enabled ld.lld fast linker"
+          else
+            echo "ld.lld not installed; falling back to default linker"
+          fi
+      - name: Archive nextest binaries
+        if: needs.changes.outputs.run_engine == 'true'
         env:
-          CARGO_TARGET_DIR: ${{ runner.temp }}/engine
+          CARGO_INCREMENTAL: "1"
           MISE_AUTO_INSTALL: "false"
-        run: mise run test rust
-      - name: Lints denied in Cargo.toml
-        if: runner.os == 'Linux'
-        run: cargo clippy --locked --workspace --lib --bins --target-dir "$RUNNER_TEMP/engine" -- -A warnings
-
-  wasm-demo:
-    name: WASM demo build & Node smoke
-    needs: changes
-    if: needs.changes.outputs.corpus == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          persist-credentials: false
-
-      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
-        with:
-          version: 2026.11.2
-          install_args: rust node github:wasm-bindgen/wasm-bindgen
-          cache: false
-      - env:
-          MISE_AUTO_INSTALL: "false"
-        run: mise run wasm
-      - name: Record WASM size and SHA-256 receipt
+          NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p artifacts/wasm
-          {
-            echo "git_sha=${GITHUB_SHA}"
-            echo "wasm_bindgen=$(wasm-bindgen --version)"
-            echo "node=$(node --version)"
-            echo "wasm_bytes=$(wc -c < demo/web/pkg/pgarbor_wasm_bg.wasm)"
-            ls -la demo/web/pkg
-            sha256sum demo/web/pkg/pgarbor_wasm_bg.wasm demo/web/pkg/pgarbor_wasm.js
-          } | tee artifacts/wasm/wasm-receipt.txt
-
-      - name: Upload WASM receipt artifact
+          read -r -a flags <<< "${NEXTEST_FLAGS}"
+          cargo nextest archive --locked "${flags[@]}" --archive-file nextest-archive.tar.zst
+      - name: Build FFI, CLI, and embedded case runner
+        if: >-
+          needs.changes.outputs.run_engine == 'true' ||
+          needs.changes.outputs.run_ffi == 'true' ||
+          needs.changes.outputs.run_corpus == 'true' ||
+          needs.changes.outputs.run_dashboard == 'true'
+        env:
+          CARGO_INCREMENTAL: "1"
+          MISE_AUTO_INSTALL: "false"
+        run: cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case --bin pgarbor
+      - name: Upload nextest archive
+        if: needs.changes.outputs.run_engine == 'true'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: wasm-demo-receipt
-          path: artifacts/wasm/wasm-receipt.txt
-          retention-days: 14
+          name: nextest-archive
+          path: nextest-archive.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+      - name: Upload Linux binaries
+        if: >-
+          needs.changes.outputs.run_engine == 'true' ||
+          needs.changes.outputs.run_ffi == 'true' ||
+          needs.changes.outputs.run_corpus == 'true' ||
+          needs.changes.outputs.run_dashboard == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: linux-binaries
+          path: |
+            target/debug/libpgarbor_ffi.so
+            target/debug/pgarbor
+            target/debug/examples/embedded_case
+          if-no-files-found: error
+          retention-days: 1
 
-  harness-offline:
-    name: Offline harness & embedded differential gate
-    needs: changes
-    if: needs.changes.outputs.corpus == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  test-rust:
+    name: Rust tests (shard ${{ matrix.shard }}/4)
+    needs: [changes, build-linux]
+    if: needs.changes.outputs.run_engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: 2026.11.2
-          install_args: rust python uv node
+          install_args: github:nextest-rs/nextest
           cache: false
-      - name: Build the runner and libpgarbor_ffi, then test the Python binding
+      - name: Download nextest archive
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: nextest-archive
+          path: .
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: chmod +x target/debug/pgarbor target/debug/examples/embedded_case
+      - name: Run sharded nextest archive
+        env:
+          MISE_AUTO_INSTALL: "false"
         run: |
-          set -euo pipefail
-          # One invocation: building these separately recompiles every pgarbor crate.
-          cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case --bin pgarbor
-          cd bindings/python
-          PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" uv run --no-project --with pytest python -m pytest tests -v
+          cargo-nextest nextest run \
+            --archive-file nextest-archive.tar.zst \
+            --partition "hash:${{ matrix.shard }}/4" \
+            --no-fail-fast \
+            --no-tests=pass \
+            --workspace-remap "$GITHUB_WORKSPACE"
 
-      - name: Check dashboard launch and database workflows
-        run: |
-          node --test dashboard/launch.test.mjs
-          cd dashboard
-          npm ci --ignore-scripts --include=dev
-          npm test
-
+  test-corpus:
+    name: Embedded differential corpus gate
+    needs: [changes, build-linux]
+    if: needs.changes.outputs.run_corpus == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: python uv
+          cache: false
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-harness-${{ runner.os }}-${{ hashFiles('harness/uv.lock') }}
+          restore-keys: |
+            uv-harness-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: chmod +x target/debug/pgarbor target/debug/examples/embedded_case
       - name: Sync harness environment (frozen)
         working-directory: harness
         run: uv sync --frozen
-
-      - name: Run harness selftest, corpus validation, and pytest
-        working-directory: harness
-        shell: bash
-        run: |
-          set -euo pipefail
-          uv run python -m pgarbor_harness selftest
-          uv run python -m pgarbor_harness cases validate
-          uv run pytest -o addopts="" -v
-
       - name: Run embedded differential corpus and enforce safety/floor gates
         shell: bash
+        env:
+          PGARBOR_EMBEDDED_BATCH: "1"
         run: |
           set -euo pipefail
           OUT_DIR="${GITHUB_WORKSPACE}/artifacts/embedded-ci"
@@ -190,7 +243,7 @@ jobs:
             uv run python -m pgarbor_harness.runner.embedded \
               --binary "${GITHUB_WORKSPACE}/target/debug/examples/embedded_case" \
               --out "${OUT_DIR}" \
-              --jobs 4 \
+              --jobs "$(nproc)" \
               --timeout 60
           )
           EMBED_RC=$?
@@ -305,7 +358,6 @@ jobs:
               sys.exit(1)
           print("Embedded differential gate PASSED.")
           PY
-
       - name: Upload embedded differential summary artifact
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -317,9 +369,231 @@ jobs:
             artifacts/embedded-ci/results.jsonl
           retention-days: 14
 
+  test-bindings-and-harness:
+    name: Bindings, dashboard, and harness checks
+    needs: [changes, build-linux]
+    if: >-
+      needs.changes.outputs.run_ffi == 'true' ||
+      needs.changes.outputs.run_dashboard == 'true' ||
+      needs.changes.outputs.run_harness == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: python uv node
+          cache: false
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-bindings-harness-${{ runner.os }}-${{ hashFiles('harness/uv.lock', 'bindings/python/uv.lock') }}
+          restore-keys: |
+            uv-bindings-harness-${{ runner.os }}-
+      - name: Cache npm packages
+        if: needs.changes.outputs.run_dashboard == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.npm
+          key: npm-dashboard-${{ runner.os }}-${{ hashFiles('dashboard/package-lock.json') }}
+          restore-keys: |
+            npm-dashboard-${{ runner.os }}-
+      - name: Download Linux binaries
+        uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          name: linux-binaries
+          path: target/debug
+      - name: Mark downloaded binaries executable
+        run: |
+          if [ -f target/debug/pgarbor ]; then chmod +x target/debug/pgarbor; fi
+          if [ -f target/debug/examples/embedded_case ]; then chmod +x target/debug/examples/embedded_case; fi
+      - name: Test Python bindings
+        if: needs.changes.outputs.run_ffi == 'true'
+        working-directory: bindings/python
+        run: |
+          PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" \
+            uv run --no-project --with pytest python -m pytest tests -v
+      - name: Check dashboard launch and database workflows
+        if: needs.changes.outputs.run_dashboard == 'true'
+        run: |
+          node --test dashboard/launch.test.mjs
+          cd dashboard
+          npm ci --ignore-scripts --include=dev
+          npm test
+      - name: Sync harness environment (frozen)
+        if: needs.changes.outputs.run_harness == 'true'
+        working-directory: harness
+        run: uv sync --frozen
+      - name: Run harness selftest, corpus validation, and pytest
+        if: needs.changes.outputs.run_harness == 'true'
+        working-directory: harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run python -m pgarbor_harness selftest
+          uv run python -m pgarbor_harness cases validate
+          uv run pytest -o addopts="" -v
+
+  lint-and-doc:
+    name: Clippy and doctests
+    needs: changes
+    if: needs.changes.outputs.run_engine == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust
+          cache: false
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/debug/incremental
+          key: cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-lint-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-lint-${{ runner.os }}-
+      - name: Enable fast linker (lld) when installed
+        shell: bash
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Enabled ld.lld fast linker"
+          else
+            echo "ld.lld not installed; falling back to default linker"
+          fi
+      - name: Lints denied in Cargo.toml
+        env:
+          CARGO_INCREMENTAL: "1"
+          MISE_AUTO_INSTALL: "false"
+        run: cargo clippy --locked --workspace --lib --bins -- -A warnings
+      - name: Doc tests
+        env:
+          CARGO_INCREMENTAL: "1"
+          MISE_AUTO_INSTALL: "false"
+          FULL_WORKSPACE: ${{ needs.changes.outputs.full_workspace }}
+          NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$FULL_WORKSPACE" == "true" ]]; then
+            cargo test --locked --workspace --doc --no-fail-fast
+          else
+            read -r -a flags <<< "${NEXTEST_FLAGS}"
+            cargo test --locked "${flags[@]}" --doc --no-fail-fast
+          fi
+
+  wasm-demo:
+    name: WASM demo build & Node smoke
+    needs: changes
+    if: needs.changes.outputs.run_wasm == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node github:wasm-bindgen/wasm-bindgen
+          cache: false
+      - name: Cache Cargo registry and wasm32 target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/wasm32-unknown-unknown
+          key: cargo-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-wasm-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-wasm-${{ runner.os }}-
+      - env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run wasm
+      - name: Record WASM size and SHA-256 receipt
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts/wasm
+          {
+            echo "git_sha=${GITHUB_SHA}"
+            echo "wasm_bindgen=$(wasm-bindgen --version)"
+            echo "node=$(node --version)"
+            echo "wasm_bytes=$(wc -c < demo/web/pkg/pgarbor_wasm_bg.wasm)"
+            ls -la demo/web/pkg
+            sha256sum demo/web/pkg/pgarbor_wasm_bg.wasm demo/web/pkg/pgarbor_wasm.js
+          } | tee artifacts/wasm/wasm-receipt.txt
+      - name: Upload WASM receipt artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: wasm-demo-receipt
+          path: artifacts/wasm/wasm-receipt.txt
+          retention-days: 14
+
+  workspace:
+    name: workspace (macos-15)
+    needs: changes
+    if: needs.changes.outputs.run_engine == 'true' && github.event_name != 'push'
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust github:nextest-rs/nextest
+          cache: false
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/debug/incremental
+          key: cargo-macos-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-macos-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-macos-${{ runner.os }}-
+      - name: Test affected crates on macOS
+        env:
+          CARGO_INCREMENTAL: "1"
+          MISE_AUTO_INSTALL: "false"
+          NEXTEST_FLAGS: ${{ needs.changes.outputs.nextest_flags }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          read -r -a flags <<< "${NEXTEST_FLAGS}"
+          cargo nextest run --locked "${flags[@]}" --no-fail-fast --no-tests=pass
+          cargo test --locked "${flags[@]}" --doc --no-fail-fast
+
   platform:
     needs: changes
-    if: needs.changes.outputs.platform == 'true'
+    if: needs.changes.outputs.run_platform == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -331,7 +605,39 @@ jobs:
           version: 2026.11.2
           install_args: rust node pnpm python uv go github:wasm-bindgen/wasm-bindgen
           cache: false
+      - name: Cache Cargo registry and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            target/debug/incremental
+          key: cargo-platform-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'crates/**/Cargo.toml', 'rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            cargo-platform-${{ runner.os }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+            cargo-platform-${{ runner.os }}-
+      - name: Cache uv packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/uv
+          key: uv-cloud-${{ runner.os }}-${{ hashFiles('cloud/uv.lock') }}
+          restore-keys: |
+            uv-cloud-${{ runner.os }}-
+      - name: Enable fast linker (lld) when installed
+        shell: bash
+        run: |
+          if command -v ld.lld >/dev/null 2>&1; then
+            echo "RUSTFLAGS=${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+            echo "Enabled ld.lld fast linker"
+          else
+            echo "ld.lld not installed; falling back to default linker"
+          fi
       - env:
+          CARGO_INCREMENTAL: "1"
           MISE_AUTO_INSTALL: "false"
         run: mise run test platform
       - name: Verify private console bootstrap and persistent projects
@@ -341,29 +647,64 @@ jobs:
 
   tests:
     name: Tests
-    needs: [changes, platform, workspace, wasm-demo, harness-offline]
+    needs:
+      - changes
+      - build-linux
+      - test-rust
+      - test-corpus
+      - test-bindings-and-harness
+      - lint-and-doc
+      - wasm-demo
+      - workspace
+      - platform
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Every job this change needed succeeded
         env:
+          EVENT_NAME: ${{ github.event_name }}
           CHANGES: ${{ needs.changes.result }}
-          PLATFORM: ${{ needs.platform.result }}
-          NEED_PLATFORM: ${{ needs.changes.outputs.platform }}
-          ENGINE: ${{ needs.changes.outputs.engine }}
-          CORPUS: ${{ needs.changes.outputs.corpus }}
-          WORKSPACE: ${{ needs.workspace.result }}
+          BUILD_LINUX: ${{ needs.build-linux.result }}
+          TEST_RUST: ${{ needs.test-rust.result }}
+          TEST_CORPUS: ${{ needs.test-corpus.result }}
+          TEST_BINDINGS_HARNESS: ${{ needs.test-bindings-and-harness.result }}
+          LINT_AND_DOC: ${{ needs.lint-and-doc.result }}
           WASM: ${{ needs.wasm-demo.result }}
-          HARNESS: ${{ needs.harness-offline.result }}
+          WORKSPACE_MACOS: ${{ needs.workspace.result }}
+          PLATFORM: ${{ needs.platform.result }}
+          RUN_ENGINE: ${{ needs.changes.outputs.run_engine }}
+          RUN_WASM: ${{ needs.changes.outputs.run_wasm }}
+          RUN_FFI: ${{ needs.changes.outputs.run_ffi }}
+          RUN_DASHBOARD: ${{ needs.changes.outputs.run_dashboard }}
+          RUN_HARNESS: ${{ needs.changes.outputs.run_harness }}
+          RUN_CORPUS: ${{ needs.changes.outputs.run_corpus }}
+          RUN_PLATFORM: ${{ needs.changes.outputs.run_platform }}
         shell: bash
         run: |
           set -euo pipefail
-          echo "changes=$CHANGES engine=$ENGINE corpus=$CORPUS workspace=$WORKSPACE wasm=$WASM harness=$HARNESS"
+          NEED_BUILD_LINUX=false
+          if [[ "$RUN_ENGINE" == true || "$RUN_FFI" == true || "$RUN_CORPUS" == true || "$RUN_DASHBOARD" == true ]]; then
+            NEED_BUILD_LINUX=true
+          fi
+          NEED_BINDINGS_HARNESS=false
+          if [[ "$RUN_FFI" == true || "$RUN_DASHBOARD" == true || "$RUN_HARNESS" == true ]]; then
+            NEED_BINDINGS_HARNESS=true
+          fi
+          NEED_MACOS=false
+          if [[ "$RUN_ENGINE" == true && "$EVENT_NAME" != push ]]; then
+            NEED_MACOS=true
+          fi
+
+          echo "changes=$CHANGES build-linux=$BUILD_LINUX test-rust=$TEST_RUST test-corpus=$TEST_CORPUS bindings-harness=$TEST_BINDINGS_HARNESS lint-and-doc=$LINT_AND_DOC wasm=$WASM macos=$WORKSPACE_MACOS platform=$PLATFORM"
           # passed RESULT NEEDED: success, or skipped because the change did not need the job.
           passed() { [[ "$1" == success || ( "$1" == skipped && "$2" == false ) ]]; }
           [[ "$CHANGES" == success ]]
-          passed "$PLATFORM" "$NEED_PLATFORM"
-          passed "$WORKSPACE" "$ENGINE"
-          passed "$WASM" "$CORPUS"
-          passed "$HARNESS" "$CORPUS"
+          passed "$BUILD_LINUX" "$NEED_BUILD_LINUX"
+          passed "$TEST_RUST" "$RUN_ENGINE"
+          passed "$TEST_CORPUS" "$RUN_CORPUS"
+          passed "$TEST_BINDINGS_HARNESS" "$NEED_BINDINGS_HARNESS"
+          passed "$LINT_AND_DOC" "$RUN_ENGINE"
+          passed "$WASM" "$RUN_WASM"
+          passed "$WORKSPACE_MACOS" "$NEED_MACOS"
+          passed "$PLATFORM" "$RUN_PLATFORM"

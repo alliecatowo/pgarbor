@@ -6,7 +6,8 @@ use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -166,7 +167,7 @@ fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_row
 
 /// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
 /// among the `inner_rows` rows of `b`'s side instead.
-pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
+pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
     let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
     let (nulls1, nulls2) = (a.nulls(), b.nulls());
     if let Some(inner_rows) = semi {
@@ -190,8 +191,12 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
     let v2 = if semi.is_some() { &v2[..v2.len().min(n2 as usize)] } else { v2 };
     let mut taken = vec![false; v2.len()];
     let (mut product, mut match1, mut match2, mut matches) = (0.0, 0.0, 0.0, 0.0);
+    let same_datum = |x: &Datum, y: &Datum| match (collation, x.as_str(), y.as_str()) {
+        (Some(c), Some(a), Some(b)) => c.compare(a, b) == Ordering::Equal,
+        _ => order(x, y) == Some(Ordering::Equal),
+    };
     for (x, fx) in v1.iter().zip(f1) {
-        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && order(x, &v2[j]) == Some(Ordering::Equal)) {
+        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && same_datum(x, &v2[j])) {
             taken[j] = true;
             product += f64::from(*fx) * f64::from(f2[j]);
             match1 += f64::from(*fx);
@@ -228,6 +233,8 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
 
 /// Selectivity of the join condition `q` (`clause_selectivity`).
 fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &LogicalPlan), rows: (f64, f64), semi: bool) -> Result<f64> {
+    let rewritten = crate::planner_support::as_operator(st.ctx.env, q);
+    let q = rewritten.as_ref().unwrap_or(q);
     let ExprKind::Op(o) = &q.kind else { return cost::selectivity(q) };
     let ([a, b], true) = (o.args.as_slice(), matches!(o.op.name.as_str(), "=" | "<>")) else { return cost::selectivity(q) };
     let within = |e: &BoundExpr, side: &LogicalPlan| {
@@ -242,7 +249,12 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
         return cost::selectivity(q);
     };
     let (a, b) = (values(st, sides.0, a, rows.0)?, values(st, sides.1, b, rows.1)?);
-    let same = equal(&a, &b, semi.then_some(rows.1)).clamp(0.0, 1.0);
+    let collation = if o.op.collation != 0 && o.op.collation != pgarbor_types::oids::INDETERMINATE_COLLATION {
+        st.ctx.env.open_collation(o.op.collation)?
+    } else {
+        None
+    };
+    let same = equal(&a, &b, semi.then_some(rows.1), collation.as_deref()).clamp(0.0, 1.0);
     if o.op.name == "=" {
         return Ok(same);
     }
@@ -272,6 +284,8 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
         JoinType::Full => (l * r * pairs(false)?).max(l).max(r),
         JoinType::Semi => l * pairs(true)?,
         JoinType::Anti => l * (1.0 - pairs(true)?),
+        JoinType::RightSemi => r * selectivity(st, quals, (sides.1, sides.0), (r, l), true)?,
+        JoinType::RightAnti => r * (1.0 - selectivity(st, quals, (sides.1, sides.0), (r, l), true)?),
     }))
 }
 
@@ -376,9 +390,9 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
 }
 
 /// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
-fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
-    let Some(scan) = scan_of(input, rt) else { return Ok(None) };
-    if let Some(rel) = tree_of(st, input.level, scan)? {
+fn stored_of<'a>(st: &PlannerState<'a>, level: u32, scan: Option<&LogicalScan>) -> Result<Option<RelEstimate<'a>>> {
+    let Some(scan) = scan else { return Ok(None) };
+    if let Some(rel) = tree_of(st, level, scan)? {
         return Ok(Some(rel));
     }
     estimated_table(scan).map_or(Ok(None), |table| RelEstimate::of(st, table.oid))
@@ -404,13 +418,28 @@ fn tree_of<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan) -> Result<
 
 /// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
 pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+    let input = from_part(input);
+    groups_among(st, input.level, &|rt| scan_of(input, rt), exprs, rows)
+}
+
+/// The scan of range entry `rt` in the FROM clause of `input`.
+pub(crate) fn scan_in(input: &LogicalPlan, rt: u32) -> Option<&LogicalScan> {
+    scan_of(from_part(input), rt)
+}
+
+/// The share of the most common value.
+pub(crate) fn most_common(key: &Values<'_>) -> f64 {
+    key.common().and_then(|(_, f)| f.first()).map_or(0.0, |f| f64::from(*f))
+}
+
+/// [`groups`] of the rows of the scans at query level `level` that `find` gives by their range entries.
+pub(crate) fn groups_among<'p>(st: &PlannerState<'_>, level: u32, find: &dyn Fn(u32) -> Option<&'p LogicalScan>, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
     let rows = clamp_rows(rows);
     if exprs.is_empty() {
         return Ok((1.0, false));
     }
     let mut total = 1.0;
     let mut guess = false;
-    let input = from_part(input);
     let mut columns: Vec<ColumnRef> = Vec::new();
     let add = |columns: &mut Vec<ColumnRef>, c: ColumnRef| {
         if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
@@ -429,7 +458,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         }
         // An expression that statistics were made over is one value of its own.
         if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
-            if let Some(id) = stored_of(st, input, rt)?.and_then(|rel| rel.expression_id(e)) {
+            if let Some(id) = stored_of(st, level, find(rt))?.and_then(|rel| rel.expression_id(e)) {
                 add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
                 continue;
             }
@@ -442,10 +471,10 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
     for rt in rels {
         let of_rel: Vec<i16> = columns.iter().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
         let (mut tuples, mut left) = (rows, rows);
-        let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
+        let factors = match (find(rt), stored_of(st, level, find(rt))?) {
             (Some(scan), Some(rel)) => {
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
+                    let v = values_of_scan(st, level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     guess |= v.distinct().1;
                 }
@@ -454,7 +483,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
             (Some(scan), None) => {
                 let mut factors = Vec::new();
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
+                    let v = values_of_scan(st, level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     let (n, guessed) = v.distinct();
                     guess |= guessed;

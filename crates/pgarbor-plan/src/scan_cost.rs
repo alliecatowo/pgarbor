@@ -20,7 +20,7 @@ pub(crate) const SMALL_INDEX_PAGES: f64 = 2.0;
 /// Tuples assumed on an inner btree page, for the height of the tree.
 const FANOUT: f64 = 250.0;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Cost {
     pub startup: f64,
     pub total: f64,
@@ -134,6 +134,18 @@ pub(crate) struct IndexSearch {
     /// Share of the rows of the table that is.
     pub selectivity: f64,
     correlation: f64,
+    /// Pages of the index that are read (`numIndexPages`).
+    pub pages: f64,
+}
+
+/// What a scan that several workers share goes by (`cost_seqscan` and `cost_index` with a partial path).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shared {
+    /// Pages of the table, and of the index, that are read. Those of the table do not count for a scan of the index only.
+    pub heap_pages: Option<f64>,
+    pub index_pages: Option<f64>,
+    /// The part of the cost that each worker has only a share of.
+    pub cpu: f64,
 }
 
 pub(crate) fn array_length(e: &BoundExpr) -> f64 {
@@ -257,7 +269,7 @@ pub(crate) fn btree_search(rel: &RelEstimate, idx: &Index, predicate: &[BoundExp
         }
         [] => 0.0,
     };
-    IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation }
+    IndexSearch { cost: Cost { startup: descent, total }, rows, selectivity, correlation, pages: read }
 }
 
 /// `gistcostestimate` and `spgcostestimate`: `genericcostestimate` (the index pages of the rows found,
@@ -285,7 +297,7 @@ fn tree_search(rel: &RelEstimate, pages: f64, tuples: f64, selectivity: f64, qua
     let descent = (height + 1.0) * PAGE_CPU * CPU_OPERATOR_COST;
     startup += descent;
     total += descent;
-    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0 }
+    IndexSearch { cost: Cost { startup, total }, rows, selectivity, correlation: 0.0, pages: index_pages }
 }
 
 /// Search of an index of another method than btree for the rows that pass `conds` (`gincostestimate`,
@@ -311,7 +323,7 @@ pub(crate) fn method_search(
         .iter()
         .map(|c| if let ExprKind::ScalarArrayOp(s) = &c.kind { array_length(&s.right).max(1.0) } else { 1.0 })
         .product();
-    let of = |cost: Cost, selectivity: f64| IndexSearch { cost, rows: clamp_rows(rel.tuples * selectivity), selectivity, correlation: 0.0 };
+    let of = |cost: Cost, selectivity: f64| IndexSearch { cost, rows: clamp_rows(rel.tuples * selectivity), selectivity, correlation: 0.0, pages };
     match idx.method {
         IndexMethod::Brin => {
             let per_range = index_am::int_option(&idx.options, "pages_per_range", 128).max(1) as f64;
@@ -383,6 +395,24 @@ fn fetched(tuples: f64, pages: f64) -> f64 {
 /// `read` of the `pages` pages; repeated searches find some of them in the cache.
 fn cached(read: f64, pages: f64, searches: f64, loops: f64) -> f64 {
     if searches * loops > 1.0 { fetched(read * loops, pages) / loops } else { read }
+}
+
+/// The shares of a sequential scan.
+pub(crate) fn shared_sequential(rel: &RelEstimate, quals: &[BoundExpr]) -> Shared {
+    Shared { heap_pages: Some(rel.pages), index_pages: None, cpu: rel.tuples * row_cost(rel, quals) }
+}
+
+/// The shares of an index scan ([`index_scan`]), which is not repeated.
+pub(crate) fn shared_index_scan<'q>(rel: &RelEstimate, search: &IndexSearch, filter: impl IntoIterator<Item = &'q BoundExpr>, only: bool) -> Shared {
+    let heap_pages = (!only).then(|| fetched(search.rows, rel.pages));
+    Shared { heap_pages, index_pages: Some(search.pages), cpu: search.rows * row_cost(rel, filter) }
+}
+
+/// The shares of a bitmap heap scan ([`bitmap_scan`]), which is not repeated.
+pub(crate) fn shared_bitmap(rel: &RelEstimate, selectivity: f64, quals: &[BoundExpr]) -> Shared {
+    let rows = clamp_rows(rel.tuples * selectivity);
+    let pages = fetched(rows, rel.pages.max(1.0));
+    Shared { heap_pages: Some(pages), index_pages: None, cpu: rows * row_cost(rel, quals) }
 }
 
 /// `cost_index`: fetching each row as its entry is read. `filter` are the conditions the index leaves over.

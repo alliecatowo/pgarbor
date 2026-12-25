@@ -43,7 +43,10 @@
 //!   (a combination that is otherwise meaningless). See `contract_breaks` in the lease report.
 //! - Backtracking is bounded by a step budget; exhaustion raises 2201B
 //!   `regular expression failed: regular expression is too complex`.
-use crate::text::encoding::{server_bytes, SQL_ASCII, UTF8};
+use crate::text::encoding::{
+    announced_length, decode_raw_bytes, encode_raw_bytes, has_raw_bytes, mb2wchar_with_offsets,
+    server_bytes, SQL_ASCII, UTF8,
+};
 use crate::array::Array;
 use crate::catalog_data::BuiltinProc;
 use crate::context::FuncCtx;
@@ -1178,6 +1181,51 @@ struct Program {
 }
 
 const MAX_INSTS: usize = 400_000;
+/// About the arcs that fit in PG's `REG_MAX_COMPILE_SPACE`, 500000 states with four arcs each.
+const MAX_ARCS: usize = 2_440_000;
+
+/// PG's NFA loses its empty arcs (`fixempties`): then each character has an arc to each character that can follow
+/// it, which grows with the square of the pattern where much of it may be empty. Count them up to the limit. A class
+/// counts as one arc and a counted repetition as one state, so this never counts more than PG does.
+fn check_arcs(insts: &[Inst]) -> PResult<()> {
+    let mut seen = vec![usize::MAX; insts.len()];
+    let (mut arcs, mut steps) = (0usize, 0usize);
+    let mut todo = Vec::new();
+    for (from, inst) in insts.iter().enumerate() {
+        match inst {
+            Inst::One(_) => todo.push(from + 1),
+            Inst::Rep { max, .. } => todo.extend([from + 1].into_iter().chain((*max > 1).then_some(from))),
+            _ => continue,
+        }
+        while let Some(pc) = todo.pop() {
+            let Some(mark) = seen.get_mut(pc) else { continue };
+            if std::mem::replace(mark, from) == from {
+                continue;
+            }
+            steps += 1;
+            match &insts[pc] {
+                Inst::One(_) => arcs += 1,
+                Inst::Rep { min, .. } => {
+                    arcs += 1;
+                    if *min == 0 {
+                        todo.push(pc + 1);
+                    }
+                }
+                Inst::Split(a, b) => todo.extend([*a, *b]),
+                Inst::Jmp(to) => todo.push(*to),
+                Inst::Look { end, .. } => todo.push(*end),
+                Inst::EmptyCheck { exit, .. } => todo.extend([pc + 1, *exit]),
+                Inst::Match | Inst::LookEnd => {}
+                _ => todo.push(pc + 1),
+            }
+            // Empty steps are bounded too: each is work of the same kind.
+            if arcs > MAX_ARCS || steps > 4 * MAX_ARCS {
+                return Err(E_TOOBIG);
+            }
+        }
+    }
+    Ok(())
+}
 const INF: usize = usize::MAX;
 
 fn width(n: &Node) -> (usize, usize) {
@@ -1495,6 +1543,7 @@ fn build(pattern: &str, flags: RegexFlags) -> PResult<Program> {
     let mut em = Emitter { insts: Vec::new(), ngroups, nregs: 0 };
     em.emit(&node, None)?;
     em.insts.push(Inst::Match);
+    check_arcs(&em.insts)?;
     let (fc, anch) = first_info(&node);
     let first_char = if icase { None } else { fc };
     let anchored = anch && !nlanch;
@@ -2009,12 +2058,28 @@ pub fn compile(pattern: &str, flags: RegexFlags) -> Result<Regex> {
 /// Decoded subject: chars plus the byte offset of each char boundary.
 struct Subj<'a> {
     text: &'a str,
+    raw: Option<Vec<u8>>,
     chars: Vec<char>,
     offs: Vec<usize>,
 }
 
 impl<'a> Subj<'a> {
     fn new(text: &'a str) -> Subj<'a> {
+        if has_raw_bytes(text) {
+            let raw = decode_raw_bytes(text).into_owned();
+            let pairs = mb2wchar_with_offsets(UTF8, &raw).unwrap_or_default();
+            let mut chars = Vec::with_capacity(pairs.len());
+            let mut offs = Vec::with_capacity(pairs.len() + 1);
+            for (w, off) in &pairs {
+                offs.push(*off);
+                chars.push(char::from_u32(*w).unwrap_or('\u{FFFD}'));
+            }
+            let end = pairs
+                .last()
+                .map_or(0, |&(_, off)| (off + announced_length(UTF8, &raw[off..])).min(raw.len()));
+            offs.push(end);
+            return Subj { text, raw: Some(raw), chars, offs };
+        }
         let mut chars = Vec::with_capacity(text.len());
         let mut offs = Vec::with_capacity(text.len() + 1);
         for (b, ch) in text.char_indices() {
@@ -2022,13 +2087,31 @@ impl<'a> Subj<'a> {
             chars.push(ch);
         }
         offs.push(text.len());
-        Subj { text, chars, offs }
+        Subj { text, raw: None, chars, offs }
     }
     fn n(&self) -> usize {
         self.chars.len()
     }
     fn slice(&self, a: usize, b: usize) -> &'a str {
         &self.text[self.offs[a]..self.offs[b]]
+    }
+    fn slice_bytes(&self, a: usize, b: usize) -> &[u8] {
+        match &self.raw {
+            Some(raw) => &raw[self.offs[a]..self.offs[b]],
+            None => self.text[self.offs[a]..self.offs[b]].as_bytes(),
+        }
+    }
+    fn slice_to_end_bytes(&self, a: usize) -> &[u8] {
+        match &self.raw {
+            Some(raw) => &raw[self.offs[a]..],
+            None => self.text[self.offs[a]..].as_bytes(),
+        }
+    }
+    fn slice_text(&self, a: usize, b: usize) -> String {
+        match &self.raw {
+            Some(raw) => encode_raw_bytes(&raw[self.offs[a]..self.offs[b]]),
+            None => self.text[self.offs[a]..self.offs[b]].to_string(),
+        }
     }
 }
 
@@ -2054,6 +2137,10 @@ pub fn find_at(re: &Regex, subject: &str, start: usize) -> Result<Option<RegexMa
 /// True if `re` matches anywhere in `subject` (the `~` operator).
 // CONTRACT
 pub fn is_match(re: &Regex, subject: &str) -> Result<bool> {
+    if has_raw_bytes(subject) {
+        let subj = Subj::new(subject);
+        return Ok(exec_slots(&re.prog, &subj.chars, 0, true)?.is_some());
+    }
     let chars: Vec<char> = subject.chars().collect();
     Ok(exec_slots(&re.prog, &chars, 0, true)?.is_some())
 }
@@ -2166,7 +2253,7 @@ fn regex_substring(s: &str, p: &str, ctx: &FuncCtx) -> Result<Datum> {
     if a == UNSET || b == UNSET {
         return Ok(Datum::Null);
     }
-    Ok(Datum::Text(subj.slice(a, b).to_string()))
+    Ok(Datum::Text(subj.slice_text(a, b)))
 }
 
 /// SQL-language `substring(string, pattern, escape)`: `textregexsubstr(s, similar_to_escape(p, e))`.
@@ -2233,7 +2320,7 @@ fn match_array(subj: &Subj, slots: &[usize], nsub: usize) -> Datum {
     let mut items = Vec::with_capacity(np);
     for j in 0..np {
         items.push(match loc(slots, j, use_sub) {
-            Some((a, b)) => Datum::Text(subj.slice(a, b).to_string()),
+            Some((a, b)) => Datum::Text(subj.slice_text(a, b)),
             None => Datum::Null,
         });
     }
@@ -2278,10 +2365,10 @@ fn split_pieces(args: &[Datum], ctx: &FuncCtx, fname: &str) -> Result<Vec<String
     let mut out = Vec::with_capacity(ms.len() + 1);
     let mut prev = 0usize;
     for m in &ms {
-        out.push(subj.slice(prev, m[0]).to_string());
+        out.push(subj.slice_text(prev, m[0]));
         prev = m[1];
     }
-    out.push(subj.slice(prev, subj.n()).to_string());
+    out.push(subj.slice_text(prev, subj.n()));
     Ok(out)
 }
 
@@ -2413,9 +2500,18 @@ fn regexp_substr(args: &[Datum], ctx: &FuncCtx) -> Result<Datum> {
     let j = if subexpr > 0 { subexpr as usize - 1 } else { 0 };
     let m = &ms[n as usize - 1];
     match loc(m, j, use_sub) {
-        Some((a, b)) => Ok(Datum::Text(subj.slice(a, b).to_string())),
+        Some((a, b)) => Ok(Datum::Text(subj.slice_text(a, b))),
         None => Ok(Datum::Null),
     }
+}
+
+fn push_bytes_checked(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let new_len = out.len().checked_add(bytes.len()).ok_or_else(|| {
+        PgError::internal("invalid memory alloc request size")
+    })?;
+    crate::text::funcs::check_value_size(new_len)?;
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 /// `replace_text_regexp`: replace the `n`th match (all when `n == 0`), searching from char `search_start`.
@@ -2423,6 +2519,45 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
     let re = compile(p, flags)?;
     let subj = Subj::new(s);
     let len = subj.n();
+    if subj.raw.is_some() || has_raw_bytes(r) {
+        let r_raw = decode_raw_bytes(r);
+        let mut out = Vec::with_capacity(s.len() + 8);
+        let mut data_pos = 0usize;
+        let mut nmatches = 0i32;
+        let mut search = search_start;
+        while search <= len {
+            let slots = match exec_slots(&re.prog, &subj.chars, search, false)? {
+                Some(x) => x,
+                None => break,
+            };
+            let (so, eo) = (slots[0], slots[1]);
+            nmatches += 1;
+            if n > 0 && nmatches != n {
+                search = eo;
+                if so == eo {
+                    search += 1;
+                }
+                continue;
+            }
+            if so > data_pos {
+                push_bytes_checked(&mut out, subj.slice_bytes(data_pos, so))?;
+            }
+            append_replacement_bytes(&mut out, &r_raw, &subj, &slots)?;
+            data_pos = eo;
+            if n > 0 {
+                break;
+            }
+            search = data_pos;
+            if so == eo {
+                search += 1;
+            }
+        }
+        if data_pos < len {
+            // Mirror PG `replace_text_regexp`: copy through the end of the original varlena bytes.
+            push_bytes_checked(&mut out, subj.slice_to_end_bytes(data_pos))?;
+        }
+        return Ok(encode_raw_bytes(&out));
+    }
     let rc: Vec<char> = r.chars().collect();
     let mut out = String::with_capacity(s.len() + 8);
     let mut data_pos = 0usize;
@@ -2459,6 +2594,55 @@ fn replace_core(s: &str, p: &str, r: &str, flags: RegexFlags, search_start: usiz
         crate::text::format::push_checked(&mut out, subj.slice(data_pos, len))?;
     }
     Ok(out)
+}
+
+fn append_replacement_bytes(out: &mut Vec<u8>, rc: &[u8], subj: &Subj, slots: &[usize]) -> Result<()> {
+    let group = |idx: usize| -> Option<(usize, usize)> {
+        if 2 * idx + 1 >= slots.len() {
+            return None;
+        }
+        let (a, b) = (slots[2 * idx], slots[2 * idx + 1]);
+        if a == UNSET || b == UNSET { None } else { Some((a, b)) }
+    };
+    let mut k = 0usize;
+    while k < rc.len() {
+        let ch = rc[k];
+        if ch != b'\\' {
+            let end = rc[k..].iter().position(|&c| c == b'\\').map_or(rc.len(), |i| k + i);
+            push_bytes_checked(out, &rc[k..end])?;
+            k = end;
+            continue;
+        }
+        k += 1;
+        if k >= rc.len() {
+            push_bytes_checked(out, b"\\")?;
+            break;
+        }
+        let d = rc[k];
+        let span = match d {
+            b'1'..=b'9' => {
+                k += 1;
+                group(usize::from(d - b'0'))
+            }
+            b'&' => {
+                k += 1;
+                group(0)
+            }
+            b'\\' => {
+                push_bytes_checked(out, b"\\")?;
+                k += 1;
+                continue;
+            }
+            _ => {
+                push_bytes_checked(out, b"\\")?;
+                continue;
+            }
+        };
+        if let Some((a, b)) = span {
+            push_bytes_checked(out, subj.slice_bytes(a, b))?;
+        }
+    }
+    Ok(())
 }
 
 fn append_replacement(out: &mut String, rc: &[char], subj: &Subj, slots: &[usize]) -> Result<()> {
@@ -2931,5 +3115,23 @@ mod tests {
             let ic = crate::catalog_data::builtin_proc(1238).unwrap();
             assert_eq!(scalar(ic, &[t("abc"), t("B")]).unwrap(), Datum::Bool(true));
         });
+    }
+
+    #[test]
+    fn raw_byte_regexp_replace_matches_pg18() {
+        let enc = encode_raw_bytes;
+        let flags = RegexFlags::default();
+        // truncated trailing byte: does not match '^caf(.)$', preserved in bytes (output strips it to 'caf')
+        let trunc = enc(b"caf\xc3");
+        assert_eq!(replace_core(&trunc, "^caf(.)$", "\\1", flags, 0, 1).unwrap(), trunc);
+        // NUL stops pg_utf2wchar_with_len: '^caf(.)$' matches 'é' and drops '\x00dcba'
+        let with_nul = enc(b"caf\xc3\xa9\x00dcba");
+        assert_eq!(replace_core(&with_nul, "^caf(.)$", "\\1", flags, 0, 1).unwrap(), "é");
+        // NUL inside multibyte char: 0xc3 0x00 is one wchar (0x00c0), captured bytes are raw \xc3\x00
+        let trunc_nul = enc(b"caf\xc3\x00dcba");
+        assert_eq!(
+            replace_core(&trunc_nul, "^caf(.)dcba$", "\\1", flags, 0, 1).unwrap(),
+            enc(b"\xc3\x00")
+        );
     }
 }

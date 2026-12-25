@@ -23,15 +23,117 @@
 //! Output width = `exprs.len()`.
 use pgarbor_sql::ir::XmlOp;
 use pgarbor_plan::plan::{FunctionItem, FunctionScan, PlanNode, ProjectSetNode};
-use pgarbor_common::Result;
-use pgarbor_sql::ir::{BoundExpr, ExprKind};
-use pgarbor_types::{Datum, TypeEnv};
+use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_sql::ir::{BoundExpr, ExprKind, FuncCallExpr};
+use pgarbor_types::{oids, Datum, TypeEnv};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_opt_qual};
 use crate::eval_srf::{contains_srf, expand_record, open_srf, open_srf_desc, SrfIter};
 use crate::runtime::{Executor, Row, RowSource, Trail};
 use crate::store_space::SharedStore;
+
+/// Inline fast iterator for `generate_series(int4|int8, int4|int8[, int4|int8])`, matching
+/// `pgarbor_types::func::series::IntSeries` without `Box<dyn Iterator>` dispatch or per-row
+/// composite-type lookups.
+#[derive(Clone, Copy)]
+struct FastIntSeries {
+    is_int8: bool,
+    cur: i64,
+    finish: i64,
+    step: i64,
+    done: bool,
+}
+
+impl FastIntSeries {
+    fn matches(call: &FuncCallExpr, result_ty: pgarbor_types::TypeId) -> bool {
+        if call.name != "generate_series" || !call.retset {
+            return false;
+        }
+        match (call.func, result_ty.oid, call.args.len()) {
+            (1067, oids::INT4, 2)
+            | (1066, oids::INT4, 3)
+            | (1069, oids::INT8, 2)
+            | (1068, oids::INT8, 3) => true,
+            _ => false,
+        }
+    }
+
+    fn try_open(
+        ex: &mut Executor,
+        call: &FuncCallExpr,
+        result_ty: pgarbor_types::TypeId,
+        row: &[Datum],
+    ) -> Result<Option<Self>> {
+        if !Self::matches(call, result_ty) {
+            return Ok(None);
+        }
+        let is_int8 = result_ty.oid == oids::INT8;
+        let mut vals = [0i64; 3];
+        for (i, arg) in call.args.iter().enumerate() {
+            let d = eval(ex, arg, row)?;
+            match d {
+                Datum::Null => {
+                    return Ok(Some(Self { is_int8, cur: 1, finish: 0, step: 1, done: true }));
+                }
+                Datum::Int4(v) if !is_int8 => vals[i] = i64::from(v),
+                Datum::Int8(v) if is_int8 => vals[i] = v,
+                _ => return Ok(None),
+            }
+        }
+        let step = if call.args.len() == 3 { vals[2] } else { 1 };
+        if step == 0 {
+            return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "step size cannot equal zero"));
+        }
+        Ok(Some(Self { is_int8, cur: vals[0], finish: vals[1], step, done: false }))
+    }
+
+    #[inline]
+    fn next_datum(&mut self) -> Option<Datum> {
+        if self.done {
+            return None;
+        }
+        let more = if self.step > 0 { self.cur <= self.finish } else { self.cur >= self.finish };
+        if !more {
+            self.done = true;
+            return None;
+        }
+        let value = self.cur;
+        match self.cur.checked_add(self.step) {
+            Some(next) => self.cur = next,
+            None => self.done = true,
+        }
+        Some(if self.is_int8 { Datum::Int8(value) } else { Datum::Int4(value as i32) })
+    }
+}
+
+fn is_known_scalar_oid(oid: u32) -> bool {
+    matches!(
+        oid,
+        oids::BOOL
+            | oids::CHAR
+            | oids::INT2
+            | oids::INT4
+            | oids::INT8
+            | oids::OID
+            | oids::FLOAT4
+            | oids::FLOAT8
+            | oids::TEXT
+            | oids::VARCHAR
+            | oids::BPCHAR
+            | oids::BYTEA
+            | oids::NUMERIC
+            | oids::DATE
+            | oids::TIME
+            | oids::TIMETZ
+            | oids::TIMESTAMP
+            | oids::TIMESTAMPTZ
+            | oids::INTERVAL
+            | oids::UUID
+            | oids::JSON
+            | oids::JSONB
+    )
+}
 
 /// `FunctionScan` operator. Owns copies of the function items and the filter (runtime docs).
 struct FunctionScanOp {
@@ -41,6 +143,9 @@ struct FunctionScanOp {
     /// `None` = not started since the last (re)start; `Some` = one iterator per function, `None`
     /// inside once that function is exhausted. Taken out while a row is being pulled.
     iters: Option<Vec<Option<SrfIter>>>,
+    /// Inline fast path for a single `generate_series(int4/int8)` scan with no ordinality/filter.
+    fast_series: Option<FastIntSeries>,
+    can_fast_series: bool,
     /// Set once every function is exhausted: further pulls return `None`.
     done: bool,
     /// Rows produced before the filter (the ordinality counter).
@@ -88,6 +193,10 @@ fn check_returned_row(ex: &mut Executor, fields: &[Datum], columns: &[pgarbor_ty
             _ => continue,
         };
         let expected = pgarbor_types::registry::base_type(env, column.oid);
+        // A pg_lsn is held as the 64-bit number it is.
+        if expected == oids::PG_LSN && returned == oids::INT8 {
+            continue;
+        }
         if expected != returned {
             return Err(mismatch(format!(
                 "Returned type {} at ordinal position {}, but query expects {}.",
@@ -161,11 +270,38 @@ impl FunctionScanOp {
         if self.done {
             return Ok(None);
         }
+        if let Some(series) = &mut self.fast_series {
+            return match series.next_datum() {
+                Some(d) => Ok(Some(vec![d])),
+                None => {
+                    self.done = true;
+                    self.fast_series = None;
+                    Ok(None)
+                }
+            };
+        }
+        if self.iters.is_none()
+            && self.can_fast_series
+            && let [item] = self.funcs.as_slice()
+            && let ExprKind::FuncCall(call) = &item.expr.kind
+            && let Some(mut series) = FastIntSeries::try_open(ex, call, item.expr.ty, &[])?
+        {
+            return match series.next_datum() {
+                Some(d) => {
+                    self.fast_series = Some(series);
+                    Ok(Some(vec![d]))
+                }
+                None => {
+                    self.done = true;
+                    Ok(None)
+                }
+            };
+        }
         let mut iters = match self.iters.take() {
             Some(v) => v,
             None => self.start(ex)?,
         };
-        let mut row: Row = Vec::new();
+        let mut row: Row = Vec::with_capacity(self.funcs.len() + usize::from(self.with_ordinality));
         let mut live = false;
         for (item, slot) in self.funcs.iter().zip(iters.iter_mut()) {
             let width = item.columns.len();
@@ -178,7 +314,8 @@ impl FunctionScanOp {
                     live = true;
                     let value = value?;
                     let composite = item.expr.ty.oid == pgarbor_types::oids::RECORD
-                        || ex.se().env.composite_fields(item.expr.ty.oid).is_some();
+                        || (!is_known_scalar_oid(item.expr.ty.oid)
+                            && ex.se().env.composite_fields(item.expr.ty.oid).is_some());
                     if composite {
                         let value = crate::record_check::readable(&ex.cx, item.expr.ty.oid, value)?;
                         // The columns of a column definition list are live attributes. Those of a named type
@@ -290,6 +427,7 @@ impl RowSource for FunctionScanOp {
         // The functions are re-evaluated on the next pull, so `OuterRef`s in their arguments see the
         // parameter frame in force then (runtime docs: the parent pushes it with `with_outer`).
         self.iters = None;
+        self.fast_series = None;
         self.done = false;
         self.ordinal = 0;
         if let Some(store) = &self.store {
@@ -307,6 +445,8 @@ enum Slot {
     Plain(usize),
     /// Set expression: its iterator (`None` once exhausted).
     Srf(Option<SrfIter>),
+    /// Inline fast iterator for `generate_series(int4/int8)`.
+    IntSeries(Option<FastIntSeries>),
     /// Expression with set-returning calls nested inside it (`prepare_items`): the calls advance in
     /// lock step with the other slots, and the expression is evaluated over the input row extended
     /// with their current values (NULL once a call is exhausted).
@@ -357,8 +497,12 @@ fn open_slots(ex: &mut Executor, items: &[ProjItem], row: &[Datum]) -> Result<Ve
         match item {
             ProjItem::Plain(e) => match &e.kind {
                 ExprKind::FuncCall(call) if call.retset => {
-                    let it = open_srf(ex, call, e.ty, row)?;
-                    slots.push(Slot::Srf(Some(it)));
+                    if let Some(series) = FastIntSeries::try_open(ex, call, e.ty, row)? {
+                        slots.push(Slot::IntSeries(Some(series)));
+                    } else {
+                        let it = open_srf(ex, call, e.ty, row)?;
+                        slots.push(Slot::Srf(Some(it)));
+                    }
                 }
                 _ => slots.push(Slot::Plain(at)),
             },
@@ -423,6 +567,18 @@ impl RowSource for ProjectSetOp {
                     }
                 },
             };
+            if let [Slot::IntSeries(series)] = slots.as_mut_slice() {
+                let got = match series.as_mut() {
+                    Some(s) => s.next_datum(),
+                    None => None,
+                };
+                if let Some(d) = got {
+                    self.slots = Some((input_row, slots));
+                    return Ok(Some(vec![d]));
+                }
+                *series = None;
+                continue;
+            }
             let any_srf = slots.iter().any(|s| !matches!(s, Slot::Plain(_)));
             let above = slots.iter().any(|s| matches!(s, Slot::Nested { .. }));
             let mut out: Row = Vec::with_capacity(slots.len());
@@ -445,6 +601,22 @@ impl RowSource for ProjectSetOp {
                         }
                         None => out.push(Datum::Null),
                     },
+                    Slot::IntSeries(it) => {
+                        let got = match it.as_mut() {
+                            Some(s) => s.next_datum(),
+                            None => None,
+                        };
+                        match got {
+                            Some(v) => {
+                                out.push(v);
+                                live = true;
+                            }
+                            None => {
+                                *it = None;
+                                out.push(Datum::Null);
+                            }
+                        }
+                    }
                     Slot::Nested { srfs, values, .. } => {
                         for (j, it) in srfs.iter_mut().enumerate() {
                             match advance(it)? {
@@ -511,11 +683,19 @@ pub fn build_function_scan(node: &PlanNode, n: &FunctionScan, b: &mut BuildCtx) 
     let param_free = !n.funcs.iter().any(reads_params);
     // A scan without parameters keeps whole rows below; otherwise each such function keeps its own.
     let keep_results: Vec<bool> = n.funcs.iter().map(|f| kept_whole && !param_free && !reads_params(f)).collect();
+    let filter = if kept_whole { None } else { n.filter.clone() };
+    let can_fast_series = !n.with_ordinality
+        && filter.is_none()
+        && keep_results.first() != Some(&true)
+        && matches!(n.funcs.as_slice(), [f] if f.columns.len() == 1
+            && matches!(&f.expr.kind, ExprKind::FuncCall(c) if FastIntSeries::matches(c, f.expr.ty)));
     let scan: Box<dyn RowSource> = Box::new(FunctionScanOp {
         funcs: n.funcs.clone(),
         with_ordinality: n.with_ordinality,
-        filter: if kept_whole { None } else { n.filter.clone() },
+        filter,
         iters: None,
+        fast_series: None,
+        can_fast_series,
         done: false,
         ordinal: 0,
         ticks: 0,
@@ -635,11 +815,16 @@ mod tests {
     }
 
     fn func_scan(funcs: Vec<FunctionItem>, with_ordinality: bool) -> FunctionScanOp {
+        let can_fast_series = !with_ordinality
+            && matches!(funcs.as_slice(), [f] if f.columns.len() == 1
+                && matches!(&f.expr.kind, ExprKind::FuncCall(c) if FastIntSeries::matches(c, f.expr.ty)));
         FunctionScanOp {
             funcs,
             with_ordinality,
             filter: None,
             iters: None,
+            fast_series: None,
+            can_fast_series,
             done: false,
             ordinal: 0,
             store: None,
@@ -752,6 +937,54 @@ mod tests {
             let second = drain(&mut op, ex);
             assert_eq!(first, second);
             assert_eq!(second.len(), 2);
+        });
+    }
+
+    #[test]
+    fn fast_int_series_matches_semantics_for_int4_int8_null_zero_step_and_overflow() {
+        with_ex(|ex| {
+            // ProjectSet single-slot fast path (int4).
+            let mut op = ProjectSetOp {
+                input: Box::new(OneRow { done: false }),
+                exprs: prepare_items(&[gen_series(1, 4)], 0).expect("items"),
+                slots: None,
+                done: false,
+                ticks: 0,
+            };
+            assert_eq!(
+                drain(&mut op, ex),
+                vec![
+                    vec![Datum::Int4(1)],
+                    vec![Datum::Int4(2)],
+                    vec![Datum::Int4(3)],
+                    vec![Datum::Int4(4)],
+                ]
+            );
+            // Overflow stops cleanly without error.
+            let ovf = srf(1067, "generate_series", vec![int4(i32::MAX - 1), int4(i32::MAX)], TypeId::INT4);
+            let mut op = func_scan(vec![item(ovf)], false);
+            assert_eq!(
+                drain(&mut op, ex),
+                vec![vec![Datum::Int4(i32::MAX - 1)], vec![Datum::Int4(i32::MAX)]]
+            );
+            // int8 with negative step.
+            let int8_expr = |v| BoundExpr { kind: ExprKind::Const(Datum::Int8(v)), ty: TypeId::INT8, collation: 0 };
+            let desc = srf(1068, "generate_series", vec![int8_expr(5), int8_expr(1), int8_expr(-2)], TypeId::INT8);
+            let mut op = func_scan(vec![FunctionItem { expr: desc, columns: vec![TypeId::INT8], names: vec!["x".into()] }], false);
+            assert_eq!(
+                drain(&mut op, ex),
+                vec![vec![Datum::Int8(5)], vec![Datum::Int8(3)], vec![Datum::Int8(1)]]
+            );
+            // Zero step returns 22023.
+            let zero = srf(1066, "generate_series", vec![int4(1), int4(3), int4(0)], TypeId::INT4);
+            let mut op = func_scan(vec![item(zero)], false);
+            let err = op.next(ex).unwrap_err();
+            assert_eq!(err.sqlstate, SqlState::INVALID_PARAMETER_VALUE);
+            assert_eq!(err.message, "step size cannot equal zero");
+            // NULL arg returns empty.
+            let null_gs = srf(1067, "generate_series", vec![null_of(TypeId::INT4), int4(5)], TypeId::INT4);
+            let mut op = func_scan(vec![item(null_gs)], false);
+            assert!(drain(&mut op, ex).is_empty());
         });
     }
 }

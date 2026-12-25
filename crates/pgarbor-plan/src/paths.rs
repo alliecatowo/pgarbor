@@ -9,7 +9,7 @@
 //!
 //! | rows of | module | PG |
 //! |---|---|---|
-//! | a FROM clause | [`crate::joins`] | `query_planner` |
+//! | a FROM clause | [`crate::optimizer`] | `query_planner` |
 //! | the steps above it | [`crate::upper`] | `grouping_planner` |
 //! | set operations | [`crate::setop`] | `plan_set_operations` |
 use std::cmp::Ordering;
@@ -42,6 +42,10 @@ pub(crate) struct Path {
     pub parts: Vec<Rc<Path>>,
     /// The run-time pruning of `parts`, whose children it counts.
     pub prune: Option<Rc<PruneTree>>,
+    /// It can run in a parallel worker as a whole (PG `parallel_safe`).
+    pub safe: bool,
+    /// Of a partial path, whose rows are the share of one participant: the workers it is for (PG `parallel_workers`).
+    pub workers: u32,
     /// Builds the node, see [`Path::build`].
     pub make: Make,
 }
@@ -54,7 +58,7 @@ impl std::fmt::Debug for Path {
 
 impl Path {
     pub fn new(st: &PlannerState<'_>, cost: Cost, rows: f64, width: f64, make: impl Fn(&mut PlannerState<'_>) -> Result<PlanNode> + 'static) -> Path {
-        Path { disabled: 0, cost, rows, width, order: Vec::new(), level: st.cur_level, parts: Vec::new(), prune: None, make: Rc::new(make) }
+        Path { disabled: 0, cost, rows, width, order: Vec::new(), level: st.cur_level, parts: Vec::new(), prune: None, safe: false, workers: 0, make: Rc::new(make) }
     }
 
     /// The only way there is: its node is made already.
@@ -62,8 +66,12 @@ impl Path {
         let Estimate { startup_cost, total_cost, rows, width } = node.est;
         let order = node.ordering.clone();
         let disabled = crate::join::disabled(st, &node);
-        let path = Path::new(st, Cost { startup: startup_cost, total: total_cost }, rows, f64::from(width), move |_| Ok(node.clone()));
-        Path { order, disabled, ..path }
+        let safe = st.parallel_mode_ok && crate::parallel::is_node_safe(st, &node);
+        let path = Path::new(st, Cost { startup: startup_cost, total: total_cost }, rows, f64::from(width), move |st| {
+            st.below = Default::default();
+            Ok(node.clone())
+        });
+        Path { order, disabled, safe, ..path }
     }
 
     /// A step above `self` that reads all of its rows, with the same order.
@@ -72,6 +80,8 @@ impl Path {
         Path {
             disabled: self.disabled,
             order: self.order.clone(),
+            safe: self.safe,
+            workers: self.workers,
             ..Path::new(st, cost, self.rows, self.width, move |st| {
                 let input = below.build(st)?;
                 make(st, input)
@@ -180,6 +190,10 @@ impl Goal {
 #[derive(Clone, Debug)]
 pub(crate) struct Rel {
     pub paths: Vec<Rc<Path>>,
+    /// Ways whose rows the participants of a `Gather` share out among them, the cheapest first (PG `partial_pathlist`).
+    pub partial: Vec<Rc<Path>>,
+    /// The next steps can be done in a worker, as far as the rows go (PG `consider_parallel`).
+    pub consider_parallel: bool,
     /// A path that is dearer but quicker with its first rows is kept (PG `consider_startup`).
     first_rows: bool,
     /// What is equal in these rows.
@@ -188,17 +202,18 @@ pub(crate) struct Rel {
 
 impl Rel {
     pub fn new(first_rows: bool, equal: Rc<Equal>) -> Rel {
-        Rel { paths: Vec::new(), first_rows, equal }
+        Rel { paths: Vec::new(), partial: Vec::new(), consider_parallel: false, first_rows, equal }
     }
 
     /// The rows of a node that is planned already.
     pub fn of_node(st: &PlannerState<'_>, node: PlanNode, equal: Rc<Equal>) -> Rel {
-        Rel { paths: vec![Rc::new(Path::of_node(st, node))], first_rows: false, equal }
+        let path = Path::of_node(st, node);
+        Rel { consider_parallel: path.safe, paths: vec![Rc::new(path)], partial: Vec::new(), first_rows: false, equal }
     }
 
     /// The rows of the same query level after another step.
     pub fn next(&self) -> Rel {
-        Rel { paths: Vec::new(), first_rows: self.first_rows, equal: Rc::clone(&self.equal) }
+        Rel { paths: Vec::new(), partial: Vec::new(), consider_parallel: self.consider_parallel, first_rows: self.first_rows, equal: Rc::clone(&self.equal) }
     }
 
     /// The same rows, of which more is known.
@@ -215,6 +230,17 @@ impl Rel {
         Ok(out)
     }
 
+    /// Transform every path in place without re-running fuzzy `add_path` pruning (PG
+    /// `apply_projection_to_path`), keeping paths sorted by `(disabled, cost.total)`.
+    pub fn map_preserve(&self, mut step: impl FnMut(&Path) -> Result<Path>) -> Result<Rel> {
+        let mut out = self.next();
+        for path in &self.paths {
+            out.paths.push(Rc::new(step(path)?));
+        }
+        out.paths.sort_by(|a, b| a.disabled.cmp(&b.disabled).then_with(|| a.cost.total.total_cmp(&b.cost.total)));
+        Ok(out)
+    }
+
     /// Keep `new` unless another path is as good in every respect, and drop those it beats (PG `add_path`).
     pub fn add(&mut self, new: Path) {
         let (mut at, mut i) = (0, 0);
@@ -226,18 +252,21 @@ impl Rel {
             if let (Some(order), Some(costs)) = (order, new.fuzzily(&old, FUZZ, self.first_rows)) {
                 match costs {
                     Ordering::Equal => match order {
-                        Ordering::Greater => drop_old = new.rows <= old.rows,
-                        Ordering::Less => drop_new = new.rows >= old.rows,
+                        Ordering::Greater => drop_old = new.rows <= old.rows && new.safe >= old.safe,
+                        Ordering::Less => drop_new = new.rows >= old.rows && new.safe <= old.safe,
                         Ordering::Equal => {
-                            drop_old = match new.rows.total_cmp(&old.rows) {
-                                Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
-                                rows => rows.is_lt(),
+                            drop_old = match new.safe.cmp(&old.safe) {
+                                Ordering::Equal => match new.rows.total_cmp(&old.rows) {
+                                    Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
+                                    rows => rows.is_lt(),
+                                },
+                                safe => safe.is_gt(),
                             };
                             drop_new = !drop_old;
                         }
                     },
-                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows,
-                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows,
+                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows && new.safe >= old.safe,
+                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows && new.safe <= old.safe,
                 }
             }
             if drop_old {
@@ -253,6 +282,49 @@ impl Rel {
             }
         }
         self.paths.insert(at.min(self.paths.len()), Rc::new(new));
+    }
+
+    /// Keep the partial path `new` unless another one is as good, and drop those it beats (PG `add_partial_path`).
+    pub fn add_partial(&mut self, new: Path) {
+        let (mut accept_new, mut insert_at, mut i) = (true, 0, 0);
+        while let Some(old) = self.partial.get(i).cloned() {
+            let mut remove_old = false;
+            let shorter = new.order.len().min(old.order.len());
+            if new.order[..shorter] == old.order[..shorter] {
+                let (longer, as_long) = (new.order.len() > old.order.len(), new.order.len() >= old.order.len());
+                if new.disabled != old.disabled {
+                    if new.disabled > old.disabled {
+                        accept_new = longer;
+                    } else {
+                        remove_old = as_long;
+                    }
+                } else if new.cost.total > old.cost.total * FUZZ {
+                    accept_new = longer;
+                } else if old.cost.total > new.cost.total * FUZZ {
+                    remove_old = as_long;
+                } else if longer {
+                    remove_old = true;
+                } else if !as_long {
+                    accept_new = false;
+                } else if old.cost.total > new.cost.total * EXACT {
+                    remove_old = true;
+                } else {
+                    accept_new = false;
+                }
+            }
+            if remove_old {
+                self.partial.remove(i);
+            } else {
+                if new.cost.total >= old.cost.total {
+                    insert_at = i + 1;
+                }
+                i += 1;
+            }
+            if !accept_new {
+                return;
+            }
+        }
+        self.partial.insert(insert_at.min(self.partial.len()), Rc::new(new));
     }
 
     fn best(&self, better: impl Fn(&Path, &Path) -> Ordering) -> Result<&Rc<Path>> {
@@ -324,7 +396,7 @@ mod tests {
     fn path(startup: f64, total: f64, disabled: u32) -> Path {
         let make: Make = Rc::new(|_: &mut PlannerState<'_>| Err(pgarbor_common::PgError::internal("not to be built")));
         let cost = Cost { startup, total };
-        Path { disabled, cost, rows: 100.0, width: 4.0, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, make }
+        Path { disabled, cost, rows: 100.0, width: 4.0, order: Vec::new(), level: 0, parts: Vec::new(), prune: None, safe: false, workers: 0, make }
     }
 
     fn totals(rel: &Rel) -> Vec<f64> {

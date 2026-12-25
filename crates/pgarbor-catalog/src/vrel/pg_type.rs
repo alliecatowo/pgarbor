@@ -42,12 +42,13 @@ use crate::printer::TextOwner;
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::{self, relid, SystemRel};
-use crate::model::{EnumLabelDef, TypeDef, TypeObj};
+use crate::model::{BaseTypeDef, EnumLabelDef, TypeDef, TypeObj};
 use crate::snapshot::{CatalogSnapshot, UserTypeRef};
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{BuiltinType, TYPES};
 use pgarbor_types::registry::TypeInfo;
 use pgarbor_types::{io, Datum, TypeId};
+use std::ops::ControlFlow;
 
 /// Depth limit when following domain base chains (corrupt data must not recurse forever).
 const MAX_DOMAIN_DEPTH: u32 = 64;
@@ -62,15 +63,30 @@ impl VirtualRelation for PgType {
     }
 
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snapshot = ctx.env.snapshot();
         let want_oid = req.oid_eq_on(0);
-        let mut rows = Vec::new();
         for t in TYPES.iter() {
             if !keep_oid(want_oid, t.oid) || !keep_name(req, 1, t.name) || !keep_oid_col(req, 2, t.namespace) {
                 continue;
             }
-            rows.push(builtin_row(schema, snapshot, t)?);
+            if emit(builtin_row(schema, snapshot, t)?)?.is_break() {
+                return Ok(());
+            }
         }
         // A join on the oid asks for one type at a time, so that one is not searched for among them all.
         let user_types = &snapshot.indexes().user_types;
@@ -91,9 +107,11 @@ impl VirtualRelation for PgType {
             if !keep_name(req, 1, name) || !keep_oid_col(req, 2, info.namespace) {
                 continue;
             }
-            rows.push(user_row(schema, ctx.env, snapshot, oid, uref, &info)?);
+            if emit(user_row(schema, ctx.env, snapshot, oid, uref, &info)?)?.is_break() {
+                return Ok(());
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -107,9 +125,22 @@ impl VirtualRelation for PgEnum {
     }
 
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let want_type = req.oid_eq_on(1);
-        let mut rows = Vec::new();
         // BTreeMap iteration: ascending enum type OID; labels sorted by enumsortorder within a type.
         for (type_oid, obj) in ctx.env.snapshot().data().types.iter() {
             if !keep_oid(want_type, *type_oid) {
@@ -127,10 +158,12 @@ impl VirtualRelation for PgEnum {
                     .set("enumtypid", d::oid(*type_oid))
                     .set("enumsortorder", d::float4(l.sort_order))
                     .set("enumlabel", d::name(&l.label));
-                rows.push(b.finish()?);
+                if emit(b.finish()?)?.is_break() {
+                    return Ok(());
+                }
             }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -351,7 +384,11 @@ fn user_row(
         if let TypeDef::Domain { not_null, default: def, .. } = &obj.def {
             notnull = *not_null;
             default = def.as_ref().map(|e| e.sql.as_str());
-            default_expr = def.as_ref().map(|e| env.list_stored(TextOwner::Constant, e));
+            let base = match &obj.def {
+                TypeDef::Domain { base, .. } => Some(base.clone()),
+                _ => None,
+            };
+            default_expr = def.as_ref().map(|e| Cow::Owned(env.tree_stored(TextOwner::Constant, e, base)));
             // Domains never get typsubscript; typanalyze is inherited from the base type.
             analyze = analyze_of(snapshot, info.basetype, 0);
         }
@@ -362,9 +399,23 @@ fn user_row(
         };
     }
     let mut io = [info.input, info.output, info.receive, info.send].map(regproc_oid);
+    let mut modifiers = (0, 0);
     if let Some(TypeDef::Base(b)) = own.map(|obj| &obj.def) {
         io = [b.input, b.output, b.receive, b.send];
+        modifiers = (b.typmod_in, b.typmod_out);
+        (analyze, subscript) = (b.analyze, b.subscript);
         default = b.default.as_deref();
+    }
+    // An array takes the modifiers of its element, and a domain writes and sends as its base type does.
+    if let UserTypeRef::TypeArray(element) = uref {
+        if let Some(TypeDef::Base(b)) = snapshot.type_obj(element).map(|obj| &obj.def) {
+            modifiers = (b.typmod_in, b.typmod_out);
+        }
+    }
+    if info.typtype == b'd' {
+        if let Some(b) = base_of_domain(snapshot, info.basetype) {
+            (io[1], io[3]) = (b.output, b.send);
+        }
     }
     let [input, output, receive, send] = io;
     let name: &str = &info.name;
@@ -388,8 +439,8 @@ fn user_row(
         receive,
         send,
         analyze,
-        modin: 0,
-        modout: 0,
+        modin: modifiers.0,
+        modout: modifiers.1,
         align: info.align,
         storage: info.storage,
         notnull,
@@ -449,7 +500,7 @@ fn builtin_subscript(t: &BuiltinType) -> Oid {
 
 /// `typanalyze` of a builtin type (module docs).
 /// `typmodin` and `typmodout` of a built-in type: the procedures named in PostgreSQL's catalog data (0 = none).
-fn builtin_typmod(oid: Oid) -> (Oid, Oid) {
+pub(crate) fn builtin_typmod(oid: Oid) -> (Oid, Oid) {
     let names = pgarbor_types::catalog_data::BUILTIN_TYPMOD.iter().find(|(o, _, _)| *o == oid);
     let proc_of = |name: &str| if name == "-" { 0 } else { regproc_oid(name) };
     names.map_or((0, 0), |(_, modin, modout)| (proc_of(modin), proc_of(modout)))
@@ -467,6 +518,18 @@ fn builtin_typanalyze(t: &BuiltinType) -> Oid {
     }
 }
 
+/// The user base type under the domain `oid`, following domains over domains.
+pub(crate) fn base_of_domain(snapshot: &CatalogSnapshot, mut oid: Oid) -> Option<&BaseTypeDef> {
+    for _ in 0..=MAX_DOMAIN_DEPTH {
+        match &snapshot.type_obj(oid)?.def {
+            TypeDef::Domain { base, .. } => oid = base.oid,
+            TypeDef::Base(b) => return Some(b),
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// `typanalyze` a domain inherits from `oid` (the base type), following user domains.
 fn analyze_of(snapshot: &CatalogSnapshot, oid: Oid, depth: u32) -> Oid {
     if let Some(t) = builtin_type(oid) {
@@ -479,6 +542,7 @@ fn analyze_of(snapshot: &CatalogSnapshot, oid: Oid, depth: u32) -> Oid {
         Some(UserTypeRef::TypeArray(_)) | Some(UserTypeRef::RowTypeArray(_)) => regproc_oid("array_typanalyze"),
         Some(UserTypeRef::Type(_)) => match snapshot.type_obj(oid) {
             Some(TypeObj { def: TypeDef::Domain { base, .. }, .. }) => analyze_of(snapshot, base.oid, depth + 1),
+            Some(TypeObj { def: TypeDef::Base(b), .. }) => b.analyze,
             _ => 0,
         },
         _ => 0,

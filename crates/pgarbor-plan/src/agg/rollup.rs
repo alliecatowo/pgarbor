@@ -195,11 +195,13 @@ pub(super) struct Planning<'a> {
     pub ordered_aggregates: bool,
 }
 
-/// The keys of a rollup as the sort below computes them: those that vary, each by what it computes from an input row.
+/// The keys of a rollup as the sort below computes them: those that vary, plus literal constants (PG 18.7 keeps
+/// constant grouping-set keys in `group_pathkeys`, so `GROUPING SETS (1, 2)` sorts by `(1)` and `ROLLUP(1)`
+/// prefers `MixedAggregate`), each by what it computes from an input row.
 fn sorted_keys(st: &PlannerState, keys: &[SortKeySpec]) -> Vec<SortKeySpec> {
     let computed = keys.iter().map(|k| SortKeySpec { expr: key_expr(st, &k.expr).clone(), ..k.clone() });
     let mut out: Vec<SortKeySpec> = Vec::new();
-    for key in computed.filter(|k| varies(&k.expr)) {
+    for key in computed.filter(|k| varies(&k.expr) || matches!(k.expr.kind, ExprKind::Const(_))) {
         // Rows sorted by an expression are sorted by it (PG `pathkey_is_redundant`).
         if !out.iter().any(|k| k.expr == key.expr && k.using_op == key.using_op) {
             out.push(key);
@@ -249,6 +251,8 @@ impl Planning<'_> {
             let groups: f64 = chain.groups.iter().sum();
             let width = chain.keys.len();
             let from = if at == 0 { below.cost } else { nothing };
+            // Grouping sets are always an `Agg` node (PG `create_groupingsets_path` costs each rollup with `cost_agg`, never
+            // `cost_group`), which charges for every group it emits, aggregates or none.
             let step = if *hashed {
                 disabled += u32::from(!st.ctx.options.enable_hashagg);
                 let mut step = from.hashed(self.input_rows, groups, width, self.work);
@@ -258,13 +262,13 @@ impl Planning<'_> {
                 }
                 step.spilled(self.input_rows, below.width, groups, self.a.aggrefs.len(), st.ctx.options.hash_mem)
             } else if at == 0 || first_sorted {
-                from.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
+                from.grouped(self.input_rows, groups, width, self.work, true)
             } else {
                 let keys = sorted_keys(st, &chain.keys);
                 let sorted = crate::upper::sort_path(st, &self.a.input, below, &keys, 0, None)?;
                 disabled += sorted.disabled.saturating_sub(below.disabled);
                 let sort = Cost { startup: sorted.cost.startup - below.cost.total, total: sorted.cost.total - below.cost.total };
-                sort.grouped(self.input_rows, groups, width, self.work, !self.a.aggrefs.is_empty())
+                sort.grouped(self.input_rows, groups, width, self.work, true)
             };
             first_sorted &= *hashed;
             if at == 0 {
@@ -278,6 +282,25 @@ impl Planning<'_> {
         cost.total += self.test * cost::CPU_OPERATOR_COST * groups_in_all;
 
         let mut parts = self.parts.clone();
+        let strategy = if way.rollups.iter().any(|(_, hashed)| *hashed) {
+            AggStrategy::Hashed
+        } else if way.rollups.iter().all(|(chain, _)| chain.sets.iter().all(Vec::is_empty)) {
+            AggStrategy::Plain
+        } else {
+            AggStrategy::Sorted
+        };
+        let order = if strategy == AggStrategy::Sorted && way.rollups.len() == 1 {
+            // A single sorted rollup emits rows ordered by the shortest set (common prefix of all sets).
+            let (chain, _) = &way.rollups[0];
+            let prefix = chain.sets.last().map_or(0, Vec::len);
+            if prefix > 0 && prefix <= chain.keys.len() {
+                chain.keys[..prefix].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let mut sets = Vec::new();
         parts.expected_groups = Vec::new();
         for (chain, hashed) in way.rollups {
@@ -285,18 +308,11 @@ impl Planning<'_> {
             parts.expected_groups.extend(chain.groups);
             sets.extend(chain.sets);
         }
-        let strategy = if parts.rollups.iter().any(|r| r.hashed) {
-            AggStrategy::Hashed
-        } else if sets.iter().all(Vec::is_empty) {
-            AggStrategy::Plain
-        } else {
-            AggStrategy::Sorted
-        };
         parts.grouping_sets = Some(sets);
         let parts = Rc::new(parts);
         let input = below.clone();
         let path = Path::new(st, cost, rows, self.width, move |st| parts.node(st, strategy, |st| input.build(st)));
-        out.add(Path { disabled, ..path });
+        out.add(Path { order, disabled, ..path });
         Ok(())
     }
 
@@ -326,7 +342,17 @@ impl Planning<'_> {
         let input = crate::upper::paths(st, &self.a.input, goal.ordered(first_keys.clone(), true))?;
         self.input_rows = input.cheapest()?.rows.max(1.0);
         // A key the input's conditions make constant, or equal to one before it, needs no sorting.
-        let first_keys = input.equal.needed(&first_keys);
+        // Literal constant grouping-set keys keep their pathkey in PG 18.7 (`group_pathkeys`).
+        let mut kept: Vec<SortKeySpec> = Vec::with_capacity(first_keys.len());
+        for k in &first_keys {
+            if matches!(k.expr.kind, ExprKind::Const(_))
+                || k.using_op.is_some()
+                || !input.equal.redundant(&k.expr, &kept)
+            {
+                kept.push(k.clone());
+            }
+        }
+        let first_keys = kept;
         for set in self.a.grouping_sets.iter().flatten() {
             let exprs: Vec<BoundExpr> = set.iter().filter_map(|&i| self.a.group_exprs.get(i).cloned()).collect();
             let groups =
@@ -436,5 +462,33 @@ mod tests {
         let sets = vec![vec![], vec![0], vec![1], vec![0, 1]];
         let chains: Vec<_> = chains_of(&sets).into_iter().map(|c| reorder(c, &[])).collect();
         assert_eq!(chains, vec![vec![vec![0, 1], vec![0], vec![]], vec![vec![1]]]);
+    }
+
+    #[test]
+    fn sorted_keys_keeps_literal_constants() -> Result<()> {
+        use crate::context::{PlanContext, PlanOptions};
+        use pgarbor_catalog::testing;
+        use pgarbor_types::{Datum, TypeId};
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let key = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
+        let one = BoundExpr::constant(Datum::Int4(1), TypeId::INT4);
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let keys = vec![key(one.clone()), key(one.clone()), key(col.clone())];
+        let got = sorted_keys(&st, &keys);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].expr, one);
+        assert_eq!(got[1].expr, col);
+        Ok(())
     }
 }

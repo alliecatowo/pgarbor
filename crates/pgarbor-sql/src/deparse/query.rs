@@ -704,11 +704,23 @@ fn direction_text(descending: bool, nulls_first: bool, using: Option<&OpRef>) ->
     s
 }
 
+#[derive(Default)]
+struct PrintedAliases {
+    /// Those the query wrote.
+    written: Vec<String>,
+    /// Those made up here.
+    generated: Vec<String>,
+    suffixed: Vec<String>,
+}
+
+type SharedAliases = std::rc::Rc<std::cell::RefCell<PrintedAliases>>;
+
 /// Printer state handed to a nested `deparse_query_inline` call through [`INLINE_FRAMES`]: `DeparseCtx`
 /// cannot carry the layout, the enclosing names and the CTE scopes, so `Printer::expr` publishes them
 /// for the duration of one expression deparse.
 #[derive(Clone)]
 struct InlineFrame {
+    aliases: SharedAliases,
     pretty: bool,
     level: i32,
     enclosing: Vec<String>,
@@ -745,7 +757,7 @@ pub fn deparse_expr_in_lines(ctx: &DeparseCtx, e: &BoundExpr) -> Result<String> 
 pub(crate) fn deparse_expr_avoiding(ctx: &DeparseCtx, e: &BoundExpr, taken: &[String], level: i32) -> Result<String> {
     let mut enclosing = ctx.namer.refnames();
     enclosing.extend_from_slice(taken);
-    let frame = InlineFrame { pretty: true, level, enclosing, cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
+    let frame = InlineFrame { aliases: SharedAliases::default(), pretty: true, level, enclosing, cte_stack: Vec::new(), windows: Vec::new(), grouping_keys: Vec::new() };
     INLINE_FRAMES.with(|f| f.borrow_mut().push(frame));
     let _pop = InlinePop;
     deparse_expr(ctx, e)
@@ -864,6 +876,8 @@ struct Printer<'e> {
     is_return: bool,
     /// Deparsing a routine body: output column names do not matter there (PG `colNamesVisible` false).
     routine_body: bool,
+    /// The relation aliases printed so far, shared with the printers of the sub-links.
+    aliases: SharedAliases,
 }
 
 impl<'e> Printer<'e> {
@@ -886,6 +900,7 @@ impl<'e> Printer<'e> {
             cur_enc: Vec::new(),
             is_return: false,
             routine_body: false,
+            aliases: SharedAliases::default(),
         }
     }
 
@@ -918,6 +933,7 @@ impl<'e> Printer<'e> {
     /// Run `f` with an expression-deparse context at this printer's level.
     fn with_ctx(&self, scope: &dyn ColumnNamer, f: impl FnOnce(&DeparseCtx) -> Result<String>) -> Result<String> {
         let frame = InlineFrame {
+            aliases: self.aliases.clone(),
             pretty: self.pretty,
             level: self.level,
             enclosing: self.cur_enc.clone(),
@@ -1079,6 +1095,21 @@ impl<'e> Printer<'e> {
         self.cte_stack.pop();
         self.level = saved_level;
         result
+    }
+
+    /// PG `generate_relation_name`: the name under which the text reads relation `oid`. A WITH query of this or an
+    /// enclosing level that is called the same would be read instead, so the schema is written then.
+    fn relation_name(&self, oid: Oid, now: &str) -> Result<String> {
+        if !self.opts.qualify_non_visible {
+            return quote_identifier(now);
+        }
+        if self.cte_stack.iter().flatten().any(|cte| cte == now) {
+            let snapshot = self.env.snapshot();
+            if let Some(ns) = snapshot.class_identity(oid).and_then(|(ns, ..)| snapshot.namespace(ns)) {
+                return Ok(format!("{}.{}", quote_identifier(&ns.name)?, quote_identifier(now)?));
+            }
+        }
+        self.env.qualified_class_name(oid)
     }
 
     fn query_body(
@@ -1366,6 +1397,12 @@ impl<'e> Printer<'e> {
                 return Ok((text, scope.column_name(c)));
             }
         }
+        if let ExprKind::SqlValue(crate::ir::SqlValueOp::LostColumn { rt_index, levels_up, attnum, has: Some(_), .. }) = &e.kind {
+            let c = ColumnRef { rt_index: *rt_index, levels_up: *levels_up, attnum: *attnum, pos: 0 };
+            if let Some(text) = scope.column(&c) {
+                return Ok((text, scope.column_name(&c)));
+            }
+        }
         if let Some(name) = scope.merged.iter().find(|(value, _)| value == e).map(|(_, name)| name.clone()) {
             return Ok((self.toplevel_expr(scope, e)?, Some(name)));
         }
@@ -1511,11 +1548,7 @@ impl<'e> Printer<'e> {
                     self.buf.push_str("ONLY ");
                 }
                 let now = current_name(self.env, *oid, name).to_string();
-                let rel = if self.opts.qualify_non_visible {
-                    self.env.qualified_class_name(*oid)?
-                } else {
-                    quote_identifier(&now)?
-                };
+                let rel = self.relation_name(*oid, &now)?;
                 self.buf.push_str(&rel);
                 // PG `get_rte_alias`: a relation whose columns show other names than it has now needs the
                 // column alias list, which keeps those names for the references above it.
@@ -1540,7 +1573,18 @@ impl<'e> Printer<'e> {
                     }
                     differs.then_some(list)
                 });
-                if entry.written_alias || refname != current_name(self.env, *oid, name) || renamed.is_some() {
+                let plain = current_name(self.env, *oid, name);
+                if entry.written_alias {
+                    let mut aliases = self.aliases.borrow_mut();
+                    aliases.written.push(refname.clone());
+                    // A written alias that had to give way to another name: `shown\u{1}written`.
+                    if refname != entry.alias {
+                        aliases.suffixed.push(format!("{refname}\u{1}{}", entry.alias));
+                    }
+                } else if refname != plain {
+                    self.aliases.borrow_mut().generated.push(refname.clone());
+                }
+                if entry.written_alias || refname != plain || renamed.is_some() {
                     self.push_alias(&refname)?;
                 }
                 if let Some(cols) = &renamed {
@@ -1559,11 +1603,7 @@ impl<'e> Printer<'e> {
                 // A view reference was expanded at bind time; the definition names the view.
                 let view = self.expanded_view(query).ok_or_else(|| PgError::internal("view vanished"))?;
                 let name = view.name.clone();
-                let rel = if self.opts.qualify_non_visible {
-                    self.env.qualified_class_name(view.oid)?
-                } else {
-                    quote_identifier(&name)?
-                };
+                let rel = self.relation_name(view.oid, &name)?;
                 self.buf.push_str(&rel);
                 if entry.written_alias || refname != name {
                     self.push_alias(&refname)?;
@@ -1645,7 +1685,7 @@ impl<'e> Printer<'e> {
                 if let Some((default_name, declared)) = funcs.first().and_then(|f| table_syntax(&f.expr)) {
                     // The names the alias gives: the entry's own columns, not the functions' (an alias list renames them).
                     let own = &entry.columns[..entry.columns.len().saturating_sub(usize::from(*with_ordinality))];
-                    let names: Vec<String> = own.iter().filter(|c| !c.dropped).map(|c| c.name.clone()).collect();
+                    let names: Vec<String> = own.iter().filter(|c| !c.dropped && c.mark != ColumnMark::Gone).map(|c| c.name.clone()).collect();
                     // A column list can only follow an alias, whatever the alias is called.
                     if entry.written_alias || refname != default_name || declared != names {
                         self.push_alias(&refname)?;
@@ -1669,7 +1709,7 @@ impl<'e> Printer<'e> {
                     .iter()
                     .zip(shown)
                     .enumerate()
-                    .filter(|(position, (c, _))| !c.dropped && c.mark != ColumnMark::Newer && !dropped_now(*position))
+                    .filter(|(position, (c, _))| !c.dropped && !matches!(c.mark, ColumnMark::Newer | ColumnMark::Gone) && !dropped_now(*position))
                     .map(|(_, (_, name))| name.clone())
                     .collect();
                 // PG `set_relation_column_names`: a function RTE always gets its complete
@@ -2206,6 +2246,18 @@ pub fn deparse_viewdef(
     opts: DeparseOptions,
     io: &IoConfig,
 ) -> Result<String> {
+    Ok(deparse_stored_viewdef(env, q, view_columns, opts, io)?.0)
+}
+
+/// [`deparse_viewdef`], also giving the aliases it made up (`StoredExpr::generated_aliases`). One that the
+/// query writes somewhere else too is left out: there it has to stay.
+pub(crate) fn deparse_stored_viewdef(
+    env: &pgarbor_catalog::CatalogEnv,
+    q: &BoundQuery,
+    view_columns: &[String],
+    opts: DeparseOptions,
+    io: &IoConfig,
+) -> Result<(String, Vec<String>)> {
     let mut p = Printer::new(env, io, opts, true);
     let names = if view_columns.is_empty() {
         None
@@ -2214,7 +2266,12 @@ pub fn deparse_viewdef(
     };
     p.query_def(q, None, &[], false, names, true)?;
     p.buf.push(';');
-    Ok(p.buf)
+    let PrintedAliases { written, mut generated, suffixed } = p.aliases.take();
+    generated.retain(|a| !written.contains(a));
+    generated.extend(suffixed);
+    generated.sort();
+    generated.dedup();
+    Ok((p.buf, generated))
 }
 
 /// One action of a rule as `pg_get_ruledef` prints it (PG `get_query_def` from `make_ruledef`), with a
@@ -2249,6 +2306,7 @@ pub fn deparse_query_inline(ctx: &DeparseCtx, q: &BoundQuery) -> Result<String> 
             let mut p = Printer::new(ctx.catalog, ctx.io, ctx.opts, f.pretty);
             p.level = f.level;
             p.cte_stack = f.cte_stack;
+            p.aliases = f.aliases;
             p.query_def(q, Some(ctx.namer), &f.enclosing, true, None, false)?;
             Ok(p.buf)
         }

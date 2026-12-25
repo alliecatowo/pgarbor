@@ -42,28 +42,77 @@ struct Table<'p> {
 }
 
 /// The scans of a join tree, or `false` if it has other parts.
-fn tables<'p>(lp: &'p LogicalPlan, level: u32, nullable: bool, out: &mut Vec<(&'p LogicalScan, &'p TableRef, bool)>) -> bool {
+fn tables<'p>(
+    lp: &'p LogicalPlan,
+    level: u32,
+    nullable: bool,
+    pending: &[&'p BoundExpr],
+    out: &mut Vec<(&'p LogicalScan, &'p TableRef, bool, Vec<&'p BoundExpr>)>,
+) -> bool {
     if lp.level != level {
         return false;
     }
     match &lp.node {
         LogicalNode::Join(j) => {
             let (left, right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (false, false),
                 JoinType::Left | JoinType::Anti => (false, true),
-                JoinType::Right => (true, false),
+                JoinType::Right | JoinType::RightAnti => (true, false),
                 JoinType::Full => (true, true),
             };
-            !j.quals.iter().any(has_subquery)
-                && tables(&j.left, level, nullable || left, out)
-                && tables(&j.right, level, nullable || right, out)
+            if j.quals.iter().any(has_subquery) {
+                return false;
+            }
+            let start = out.len();
+            if !tables(&j.left, level, nullable || left, &[], out) {
+                return false;
+            }
+            let mid = out.len();
+            if !tables(&j.right, level, nullable || right, &[], out) {
+                return false;
+            }
+            let (left_restricts, right_restricts) = match j.join_type {
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (true, true),
+                JoinType::Left | JoinType::Anti => (false, true),
+                JoinType::Right | JoinType::RightAnti => (true, false),
+                JoinType::Full => (false, false),
+            };
+            // Single-relation join quals on an inner join or the nullable side of an outer join
+            // constrain that side before joining (e.g. detecting a dummy side before splitting).
+            for q in &j.quals {
+                let relids = crate::pushdown::expr_relids(q);
+                if let [only] = relids.as_slice() {
+                    if left_restricts
+                        && let Some(entry) = out[start..mid].iter_mut().find(|(s, _, _, _)| s.rt_index == *only)
+                    {
+                        entry.3.push(q);
+                    } else if right_restricts
+                        && let Some(entry) = out[mid..].iter_mut().find(|(s, _, _, _)| s.rt_index == *only)
+                    {
+                        entry.3.push(q);
+                    }
+                }
+            }
+            true
         }
-        LogicalNode::Filter(f) => !f.quals.iter().any(has_subquery) && tables(&f.input, level, nullable, out),
+        LogicalNode::Filter(f) => {
+            if f.quals.iter().any(has_subquery) || crate::planner::is_const_false(&f.quals) {
+                return false;
+            }
+            let mut next = pending.to_vec();
+            next.extend(&f.quals);
+            tables(&f.input, level, nullable, &next, out)
+        }
         LogicalNode::Scan(scan) => match &scan.source {
             ScanSource::Table { table, is_virtual: false }
                 if !scan.with_rowid && scan.system.is_empty() && scan.policies.is_empty() && !scan.quals.iter().any(has_subquery) =>
             {
-                out.push((scan, table, nullable));
+                let quals = pending
+                    .iter()
+                    .copied()
+                    .filter(|q| crate::pushdown::expr_relids(q).iter().all(|r| *r == scan.rt_index))
+                    .collect();
+                out.push((scan, table, nullable, quals));
                 true
             }
             _ => false,
@@ -184,18 +233,6 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
     }
 }
 
-/// A nondeterministic collation, which calls different strings equal.
-pub(crate) fn merging(env: &CatalogEnv, collation: Oid) -> bool {
-    env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic)
-}
-
-/// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
-/// where the key partitions by another collation than the one a column merges values with.
-pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
-    !keeps_byte_order(env, rel)
-        && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
-}
-
 pub(crate) fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Column(a), ExprKind::Column(b)) => a.levels_up == b.levels_up && a.rt_index == b.rt_index && a.attnum == b.attnum,
@@ -257,9 +294,9 @@ fn side(st: &PlannerState, lp: &LogicalPlan, tables: &[Table], members: &[Vec<Me
     Ok(match &lp.node {
         LogicalNode::Join(j) => {
             let (keep_left, keep_right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (false, false),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (false, false),
                 JoinType::Left | JoinType::Anti => (true, false),
-                JoinType::Right => (false, true),
+                JoinType::Right | JoinType::RightAnti => (false, true),
                 JoinType::Full => (true, true),
             };
             let (Some(left), Some(right)) = (side(st, &j.left, tables, members)?, side(st, &j.right, tables, members)?) else {
@@ -322,8 +359,10 @@ fn restate(st: &PlannerState, lp: &mut LogicalPlan, parts: &[(&Table, &Member)],
     Ok(match &mut lp.node {
         LogicalNode::Join(j) => {
             for column in j.above.iter_mut().flatten() {
-                let moved = translate(&BoundExpr::column(0, column.0, column.1, TypeId::of(0)), to)?;
-                if let Some(BoundExpr { kind: ExprKind::Column(c), .. }) = moved {
+                let Some(moved) = translate(&BoundExpr::column(0, column.0, column.1, TypeId::of(0)), to)? else {
+                    return Ok(false);
+                };
+                if let ExprKind::Column(c) = moved.kind {
                     *column = (c.rt_index, c.attnum);
                 }
             }
@@ -375,12 +414,13 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
     }
     let mut scans = Vec::new();
-    if !tables(lp, lp.level, false, &mut scans) || scans.len() < 2 {
+    if !tables(lp, lp.level, false, &[], &mut scans) || scans.len() < 2 {
         return Ok(None);
     }
     let snap = st.ctx.env.snapshot().clone();
     let mut found: Vec<Table> = Vec::with_capacity(scans.len());
-    for (scan, table, nullable) in scans {
+    let mut filter_quals: Vec<Vec<&BoundExpr>> = Vec::with_capacity(scans.len());
+    for (scan, table, nullable, fquals) in scans {
         if !st.is_inherit_scan(lp.level, scan.rt_index) || !snap.is_partitioned(table.oid) {
             return Ok(None);
         }
@@ -408,6 +448,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
         let collations = key_items(st.ctx.env, rel).iter().map(|item| item.collation).collect();
         found.push(Table { scan, table, keys, bounds, collations, nullable });
+        filter_quals.push(fquals);
     }
     let Some(width) = found.first().map(|t| t.keys.len()) else { return Ok(None) };
     let mut equal = Equal(vec![(0..found.len()).collect(); width]);
@@ -416,9 +457,24 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
     }
     // The members become range entries of the level of `lp`.
     let level = std::mem::replace(&mut st.cur_level, lp.level);
-    let members: Result<Vec<Vec<Member>>> = found.iter().map(|t| inherit::members(st, t.scan, t.table)).collect();
+    let mut members: Vec<Vec<Member>> = Vec::with_capacity(found.len());
+    for (t, fquals) in found.iter().zip(&filter_quals) {
+        if !fquals.is_empty() {
+            let mut probe = t.scan.clone();
+            probe.quals.extend(fquals.iter().map(|q| (*q).clone()));
+            let pruned = inherit::members(st, &probe, t.table)?;
+            if pruned.is_empty() {
+                st.cur_level = level;
+                return Ok(None);
+            }
+            if !t.nullable {
+                members.push(pruned);
+                continue;
+            }
+        }
+        members.push(inherit::members(st, t.scan, t.table)?);
+    }
     st.cur_level = level;
-    let members = members?;
     let Some(groups) = groups(st, lp, &found, &members)? else { return Ok(None) };
     let mut joins = Vec::with_capacity(groups.len());
     'groups: for group in groups {
@@ -509,20 +565,94 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
         inputs.push(Input { rel: of_part, keys });
     }
-    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part. For the other
-    // tables the parts are aggregated only as far as their states.
+    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part when the
+    // grouping collation agrees with the partition key collation (checked by `partition_agg::covers`).
     for t in &found {
         let relation = snap.relation(t.table.oid);
         let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
         let by_key = !t.nullable
             && !flattened
             && key.columns.iter().all(|a| *a > 0)
-            && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel));
-        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
+            && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
+        let keys = by_key.then(|| {
+            t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
+        });
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
     }
-    let rels = found.iter().map(|t| t.scan.rt_index).collect();
-    let shape = Shape { vars, out, rels, ..Shape::default() };
-    Ok(Some(crate::append::paths(st, &inputs, goal, shape)?.with_equal(equal)))
+    let rels: Vec<u32> = found.iter().map(|t| t.scan.rt_index).collect();
+    let shape = Shape { vars: vars.clone(), out: out.clone(), rels: rels.clone(), ..Shape::default() };
+    let mut rel = crate::append::paths(st, &inputs, goal, shape)?.with_equal(Rc::clone(&equal));
+    if goal.first_rows() {
+        let frac_shape = Rc::new(Shape { vars, out, rels, ..Shape::default() });
+        let frac_inputs: Vec<Rc<Path>> = inputs
+            .iter()
+            .map(|i| i.rel.cheapest_part(goal.fraction).cloned())
+            .collect::<Result<_>>()?;
+        rel.add(crate::append::append(st, frac_inputs, Vec::new(), &frac_shape));
+        // Fractional Merge Append for each order found in inputs (PG `get_cheapest_fractional_path`).
+        let common = inputs.iter().map(|i| i.keys.len()).min().unwrap_or(0).min(goal.order.len());
+        let mut orders: Vec<Vec<SortKeySpec>> = Vec::new();
+        for input in &inputs {
+            for path in &input.rel.paths {
+                let keys = &input.keys[..common];
+                let mut order = goal.order[..common].to_vec();
+                order.truncate(input.rel.equal.leading(&path.order, keys));
+                if goal.any_sequence {
+                    order = input
+                        .rel
+                        .equal
+                        .leading_in_any_sequence(&path.order, keys)
+                        .into_iter()
+                        .filter_map(|i| goal.order.get(i).cloned())
+                        .collect();
+                }
+                if !order.is_empty() && !orders.contains(&order) {
+                    orders.push(order);
+                }
+            }
+        }
+        for order in orders {
+            let kept = goal.kept.filter(|_| !goal.any_sequence && order == goal.order);
+            let mut sorted = Vec::with_capacity(inputs.len());
+            for Input { rel: in_rel, keys } in &inputs {
+                let own: Vec<SortKeySpec> = order
+                    .iter()
+                    .filter_map(|o| goal.order.iter().position(|k| k == o).and_then(|i| keys.get(i)).cloned())
+                    .filter(|k| !in_rel.equal.redundant(&k.expr, &[]))
+                    .collect();
+                let cheapest = in_rel.cheapest()?;
+                let eff_frac = if goal.fraction >= 1.0 && cheapest.rows > 0.0 {
+                    goal.fraction / cheapest.rows
+                } else {
+                    goal.fraction
+                };
+                let mut best: Option<Rc<Path>> = None;
+                for path in in_rel.paths.iter().filter(|p| in_rel.equal.presorted(&p.order, &own) == own.len()) {
+                    let is_better = best.as_ref().is_none_or(|b| match path.disabled.cmp(&b.disabled) {
+                        std::cmp::Ordering::Equal if eff_frac > 0.0 && eff_frac < 1.0 => {
+                            path.cost.part(eff_frac).total_cmp(&b.cost.part(eff_frac)).is_lt()
+                        }
+                        std::cmp::Ordering::Equal => path
+                            .cost
+                            .total
+                            .total_cmp(&b.cost.total)
+                            .then_with(|| path.cost.startup.total_cmp(&b.cost.startup))
+                            .is_lt(),
+                        ord => ord.is_lt(),
+                    });
+                    if is_better {
+                        best = Some(Rc::clone(path));
+                    }
+                }
+                sorted.push(match best {
+                    Some(path) => path,
+                    None => Rc::new(crate::paths::sort(st, cheapest, own, 0, 1.0, kept)),
+                });
+            }
+            rel.add(crate::append::append(st, sorted, order, &frac_shape));
+        }
+    }
+    Ok(Some(rel))
 }
 
 /// The columns of a part and of the whole, which are the same rows.
@@ -539,4 +669,81 @@ fn of_columns(st: &PlannerState, path: &Path, columns: &Rc<Columns>) -> Path {
         part.est = est;
         Ok(part)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logical::{LogicalJoin, ScanSource};
+    use pgarbor_types::TypeId;
+
+    fn dummy_scan(rt: u32) -> LogicalPlan {
+        LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: rt,
+                source: ScanSource::Table {
+                    table: TableRef {
+                        oid: rt,
+                        schema: "public".into(),
+                        name: format!("t{rt}"),
+                        alias: format!("t{rt}"),
+                        ncols: 1,
+                        col_types: vec![TypeId::INT4],
+                        check_as: None,
+                        select_cols: Vec::new(),
+                        select_acl: None,
+                    },
+                    is_virtual: false,
+                },
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![rt],
+            level: 0,
+        }
+    }
+
+    fn eq_const(rt: u32, val: i32) -> BoundExpr {
+        use pgarbor_sql::ir::{OpExpr, OpRef};
+        use pgarbor_types::catalog_data::Volatility;
+        BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: OpRef { op: 96, proc: 65, name: "=".into(), volatility: Volatility::Immutable, strict: true, collation: 0 },
+                args: vec![BoundExpr::column(0, rt, 1, TypeId::INT4), BoundExpr::constant(pgarbor_types::Datum::Int4(val), TypeId::INT4)],
+            })),
+            TypeId::BOOL,
+        )
+    }
+
+    #[test]
+    fn tables_collects_single_rel_quals_for_semi_and_right_semi() {
+        for join_type in [JoinType::Semi, JoinType::RightSemi, JoinType::Full] {
+            let lp = LogicalPlan {
+                node: LogicalNode::Join(Box::new(LogicalJoin {
+                    join_type,
+                    left: dummy_scan(1),
+                    right: dummy_scan(2),
+                    quals: vec![eq_const(1, 7), eq_const(2, 9)],
+                    lateral: false,
+                    above: None,
+                    from_list: None,
+                })),
+                vars: Vec::new(),
+                out: Vec::new(),
+                rels: vec![1, 2],
+                level: 0,
+            };
+            let mut found = Vec::new();
+            assert!(tables(&lp, 0, false, &[], &mut found));
+            assert_eq!(found.len(), 2);
+            let expected = if join_type == JoinType::Full { 0 } else { 1 };
+            assert_eq!(found[0].3.len(), expected, "join_type={join_type:?} left");
+            assert_eq!(found[1].3.len(), expected, "join_type={join_type:?} right");
+        }
+    }
 }

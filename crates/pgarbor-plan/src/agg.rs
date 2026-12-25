@@ -53,7 +53,7 @@ use crate::cte::{calls_volatile, declares_ctes};
 use crate::cost;
 use crate::join_size;
 use crate::logical::{LogicalAggregate, LogicalFilter, LogicalNode, LogicalPlan};
-use crate::plan::{AggCall, AggStrategy, AggregateNode, Estimate, NodeKind, OutCol, PlanNode, Rollup, SortKeySpec};
+use crate::plan::{AggCall, AggSplit, AggStrategy, AggregateNode, Estimate, GatherNode, NodeKind, OutCol, PlanNode, Prop, PropValue, Rollup, SortKeySpec};
 use crate::pushdown;
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
@@ -231,7 +231,6 @@ pub(crate) fn read_fixed_keys(st: &mut PlannerState, sel: &BoundSelect) -> Resul
                 star: false,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             };
             let value = BoundExpr { kind: ExprKind::Aggref(Box::new(aggref)), ty: e.ty, collation: e.collation };
             found = true;
@@ -368,6 +367,9 @@ pub fn build_aggregate(
             for set in sets {
                 set.extend(group_exprs.len()..group_exprs.len() + extra.len());
             }
+            if !extra.is_empty() {
+                st.dependent_group_keys.insert(input.level, (group_exprs.len()..group_exprs.len() + extra.len()).collect());
+            }
         }
         group_exprs.extend(extra);
     }
@@ -501,7 +503,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let distinct = equal.distinct(&deciding);
     let keys = group_sort_keys(&distinct, &goal.order_by);
     // PostgreSQL drops the keys that are always equal to others from the grouping itself.
-    let dependent: Vec<usize> = if distinct.is_empty() {
+    // A key equal to a constant is in no group clause (`make_pathkeys_for_sortclauses_extended`, `remove_redundant`);
+    // it can be all of them, which leaves groups that are told apart by nothing.
+    let dependent: Vec<usize> = if distinct.is_empty() && only_hashed {
         dependent
     } else {
         (0..a.group_exprs.len())
@@ -522,6 +526,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     }
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
+    let merge_ordered = !goal.order.is_empty()
+        && goal.order.len() <= keys.len()
+        && goal.order.iter().zip(&keys).all(|(o, k)| equal.presorted(std::slice::from_ref(k), std::slice::from_ref(o)) == 1);
     let parts = Rc::new(Parts {
         level: a.input.level,
         group_exprs: a.group_exprs.clone(),
@@ -532,6 +539,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         rollups: Vec::new(),
         dependent,
         key_order: Vec::new(),
+        merge_ordered,
     });
     // The conditions on the groups are evaluated for each.
     let tested = |cost: Cost| Cost { total: cost.total + test * cost::CPU_OPERATOR_COST * groups, ..cost };
@@ -559,17 +567,72 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
             for keys in sequences(st, &input.equal, path, &keys, &goal.order_by) {
                 let full: Vec<SortKeySpec> = keys.iter().chain(&extra).cloned().collect();
                 let Some(sorted) = crate::upper::in_order(st, &a.input, &input, path, &full, None)? else { continue };
-                let cost = sorted.cost.grouped(input_rows, groups, keys.len(), work, !a.aggrefs.is_empty());
-                out.add(grouped(st, &sorted, AggStrategy::Sorted, cost, full));
+                let est = crate::optimizer::planner::cost_serial_grouping(
+                    st,
+                    a,
+                    AggStrategy::Sorted,
+                    keys.len(),
+                    groups,
+                    work,
+                    &a.having,
+                    sorted.disabled,
+                    sorted.cost,
+                    input_rows,
+                    sorted.width,
+                )?;
+                out.add(grouped(st, &sorted, AggStrategy::Sorted, est.cost, full));
             }
         }
     }
-    if hashable && !ordered_aggregates || only_hashed {
+    if hashable && !ordered_aggregates && !keys.is_empty() || only_hashed {
         let path = input.cheapest()?;
-        let cost = path.cost.hashed(input_rows, groups, keys.len(), work).spilled(input_rows, path.width, groups, a.aggrefs.len(), st.ctx.options.hash_mem);
-        let mut hashed = grouped(st, path, AggStrategy::Hashed, cost, Vec::new());
-        hashed.disabled += u32::from(!st.ctx.options.enable_hashagg);
+        let est = crate::optimizer::planner::cost_serial_grouping(
+            st,
+            a,
+            AggStrategy::Hashed,
+            keys.len(),
+            groups,
+            work,
+            &a.having,
+            path.disabled,
+            path.cost,
+            input_rows,
+            path.width,
+        )?;
+        let mut hashed = grouped(st, path, AggStrategy::Hashed, est.cost, Vec::new());
+        hashed.disabled = est.disabled_nodes;
         out.add(hashed);
+    }
+    if !only_hashed && !ordered_aggregates && supports_partial_agg(a) && st.parallel_mode_ok && !input.partial.is_empty() {
+        crate::optimizer::planner::add_partial_grouping_paths(
+            st,
+            a,
+            &input,
+            &mut out,
+            &keys,
+            groups,
+            width,
+            work,
+            |below, cost, rows, disabled, order, plan| {
+                let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
+                let sequence = if order.is_empty() { &keys } else { &order };
+                for key in sequence {
+                    if let Some(i) = parts.group_exprs.iter().position(|g| key.orders(g)) {
+                        if !key_order.contains(&i) {
+                            key_order.push(i);
+                        }
+                    }
+                }
+                let left: Vec<usize> = (0..parts.group_exprs.len()).filter(|i| !key_order.contains(i)).collect();
+                key_order.extend(left);
+                let parts = Rc::new(Parts { key_order, ..(*parts).clone() });
+                let child = below.clone();
+                let path = Path::new(st, cost, rows, width, move |st| {
+                    parts.node_partial(st, &plan, |st| child.build(st))
+                });
+                Path { order, disabled, safe: false, workers: 0, ..path }
+            },
+        )?;
     }
     Ok(out)
 }
@@ -602,8 +665,9 @@ fn grouping_set_paths(
         having: a.having.clone(),
         expected_groups: Vec::new(),
         rollups: Vec::new(),
-        dependent: Vec::new(),
+        dependent: st.dependent_group_keys.get(&a.input.level).cloned().unwrap_or_default(),
         key_order: Vec::new(),
+        merge_ordered: false,
     };
     let work = transitions(st, a);
     let width = f64::from(cost::output_width(&lp.out));
@@ -641,6 +705,7 @@ struct Parts {
     rollups: Vec<Rollup>,
     dependent: Vec<usize>,
     key_order: Vec<usize>,
+    merge_ordered: bool,
 }
 
 impl Parts {
@@ -662,10 +727,72 @@ impl Parts {
     }
 
     fn node(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
+        let node = self.node_plain(st, strategy, input)?;
+        crate::partition_agg::by_partition(st, self.level, node, self.merge_ordered)
+    }
+
+    fn node_plain(&self, st: &mut PlannerState, strategy: AggStrategy, input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>) -> Result<PlanNode> {
         let having = self.having(st)?;
         let child = input(st)?;
-        let node = self.over(st, strategy, child, having)?;
-        crate::partition_agg::by_partition(st, self.level, node)
+        self.over(st, strategy, child, having)
+    }
+
+    fn node_partial(
+        &self,
+        st: &mut PlannerState,
+        plan: &crate::optimizer::planner::PartialAggPlan,
+        input: impl FnOnce(&mut PlannerState) -> Result<PlanNode>,
+    ) -> Result<PlanNode> {
+        let having = self.having(st)?;
+        let child = input(st)?;
+        let below_info = std::mem::take(&mut st.below);
+        let mut partial = self.over(st, plan.partial_strategy, child, None)?;
+        let (group_keys, aggs) = match &mut partial.kind {
+            NodeKind::Aggregate(a) => {
+                a.split = AggSplit::Partial;
+                (a.group_keys.clone(), a.aggs.clone())
+            }
+            _ => return Err(PgError::internal("partial aggregation node is not an aggregate")),
+        };
+        partial.est = plan.partial_est;
+        let (out, vars, level) = (partial.out.clone(), partial.vars.clone(), partial.level);
+        let ordering = plan.merge_order.clone();
+        let mut gathered = st.new_node(
+            NodeKind::Gather(Box::new(GatherNode {
+                input: partial,
+                workers: plan.workers,
+                single_copy: false,
+                merge: plan.merge_order.clone(),
+                hidden: false,
+                serial: below_info.serial,
+                append_aware: below_info.append_aware,
+            })),
+            out.clone(),
+        );
+        gathered.vars = vars.clone();
+        gathered.est = plan.gather_est;
+        gathered.ordering = ordering.clone();
+        gathered.level = level;
+        gathered.props = vec![Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(plan.workers)) }];
+        let final_kind = NodeKind::Aggregate(Box::new(AggregateNode {
+            split: AggSplit::Final,
+            strategy: plan.final_strategy,
+            input: gathered,
+            group_keys,
+            aggs,
+            grouping_sets: None,
+            expected_groups: self.expected_groups.clone(),
+            rollups: Vec::new(),
+            dependent: self.dependent.clone(),
+            key_order: self.key_order.clone(),
+            having,
+        }));
+        let mut final_node = st.new_node(final_kind, out);
+        final_node.vars = vars;
+        final_node.est = plan.final_est;
+        final_node.level = level;
+        final_node.ordering = if matches!(plan.final_strategy, AggStrategy::Sorted) { ordering } else { Vec::new() };
+        Ok(final_node)
     }
 
     fn over(&self, st: &mut PlannerState, strategy: AggStrategy, child: PlanNode, having: Option<BoundExpr>) -> Result<PlanNode> {
@@ -722,13 +849,16 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         rollups: Vec::new(),
         dependent: Vec::new(),
         key_order: Vec::new(),
+        merge_ordered: false,
     };
     let having = parts.having(st)?;
     let extra = presorted::extra_keys(st, a, &[]);
-    let child = if extra.is_empty() {
-        crate::planner::plan_goal(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?
+    let (child, input_rel) = if extra.is_empty() {
+        let rel = crate::upper::paths(st, &a.input, Goal { fraction: 0.0, ..goal.ordered(Vec::new(), false) })?;
+        let best = Rc::clone(rel.cheapest_part(0.0)?);
+        (best.build(st)?, Some(rel))
     } else {
-        sorted_input(st, a, Goal { fraction: 0.0, ..goal.ordered(extra.clone(), true) }, &extra)?
+        (sorted_input(st, a, Goal { fraction: 0.0, ..goal.ordered(extra.clone(), true) }, &extra)?, None)
     };
     let work = transitions(st, a);
     if let Some(node) = crate::minmax::by_index(st, a, &child, work, having.as_ref())? {
@@ -742,7 +872,37 @@ fn plan_one_group(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal) -> Re
         rows = clamp_rows(rows * cost::selectivity(having)?);
     }
     let mut node = parts.over(st, AggStrategy::Plain, child, having)?;
-    node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width: cost::output_width(&node.out) };
+    let width = cost::output_width(&node.out);
+    node.est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows, width };
+    // Consider partial aggregation via PG 18.7 `create_partial_grouping_paths` when parallel mode is active.
+    if extra.is_empty() && supports_partial_agg(a) && st.parallel_mode_ok {
+        if let Some(rel) = input_rel.filter(|r| r.consider_parallel && !r.partial.is_empty()) {
+            let mut candidates = Rel::new(false, Rc::clone(&rel.equal));
+            let serial_node = node.clone();
+            candidates.add(Path::new(st, cost, rows, f64::from(width), move |_| Ok(serial_node.clone())));
+            crate::optimizer::planner::add_partial_grouping_paths(
+                st,
+                a,
+                &rel,
+                &mut candidates,
+                &[],
+                1.0,
+                f64::from(width),
+                work,
+                |below, cost, rows, disabled, order, plan| {
+                    let parts = Rc::new(parts.clone());
+                    let child = below.clone();
+                    let path = Path::new(st, cost, rows, f64::from(width), move |st| {
+                        parts.node_partial(st, &plan, |st| child.build(st))
+                    });
+                    Path { order, disabled, safe: false, workers: 0, ..path }
+                },
+            )?;
+            if let Ok(best) = candidates.cheapest() {
+                return best.build(st);
+            }
+        }
+    }
     Ok(node)
 }
 
@@ -761,6 +921,19 @@ fn sorted_input(st: &mut PlannerState, a: &LogicalAggregate, goal: Goal, keys: &
 // ---------------------------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------------------------
+
+/// PG 18.7 `prepagg.c` + `parse_agg.c` (`agg_args_support_sendreceive`): `array_agg_serialize` and
+/// `array_agg_deserialize` rely on the input type's send/receive functions, and anonymous `RECORD`
+/// (`record_recv`) requires a typmod that `array_agg_deserialize` does not carry. Disable partial/parallel
+/// aggregation whenever built-in `array_agg` has an argument of type `RECORD` (including whole-row subquery Vars).
+fn supports_partial_agg(a: &LogicalAggregate) -> bool {
+    !a.aggrefs.iter().any(|e| match &e.kind {
+        ExprKind::Aggref(ag) if ag.agg < pgarbor_common::FIRST_NORMAL_OID && ag.name == "array_agg" => {
+            ag.args.iter().any(|arg| arg.ty.oid == oids::RECORD)
+        }
+        _ => false,
+    })
+}
 
 /// Operators the aggregates evaluate per row.
 fn transitions(st: &PlannerState, a: &LogicalAggregate) -> f64 {
@@ -933,7 +1106,6 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             })),
             TypeId::INT8,
         )
@@ -1187,5 +1359,36 @@ mod tests {
             other => panic!("expected Aggregate node, got {other:?}"),
         }
         Ok(())
+    }
+
+    #[test]
+    fn supports_partial_agg_disables_array_agg_of_record() {
+        let record_col = BoundExpr::column(0, 1, 0, TypeId::of(oids::RECORD));
+        let int_col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let make_agg = |agg_oid: u32, name: &str, arg: BoundExpr| LogicalAggregate {
+            input: input_plan(),
+            group_exprs: Vec::new(),
+            grouping_sets: None,
+            aggrefs: vec![BoundExpr::new(
+                ExprKind::Aggref(Box::new(Aggref {
+                    agg: agg_oid,
+                    name: name.to_string(),
+                    args: vec![arg],
+                    direct_args: Vec::new(),
+                    kind: AggKind::Normal,
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                    star: false,
+                    variadic: false,
+                    levels_up: 0,
+                })),
+                TypeId::of(oids::RECORD_ARRAY),
+            )],
+            having: Vec::new(),
+        };
+        assert!(!supports_partial_agg(&make_agg(2335, "array_agg", record_col.clone())));
+        assert!(supports_partial_agg(&make_agg(2335, "array_agg", int_col)));
+        assert!(supports_partial_agg(&make_agg(2147, "count", record_col)));
     }
 }

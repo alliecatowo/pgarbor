@@ -22,12 +22,14 @@
 use std::collections::HashMap;
 use std::cell::RefCell;
 
-use pgarbor_types::Datum;
+use pgarbor_types::array::Array;
+use pgarbor_types::numeric::Numeric;
+use pgarbor_types::{oids, Datum};
 use pgarbor_catalog::session::{ActivityRow, BranchOp, CopyProgressRow, BranchRows, BranchTable, BranchRow, CursorRow, LockRow, PreparedStatementRow, PreparedXactRow};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_branches::{BranchRef, ResetTarget};
 use pgarbor_core::{diag, Engine, SessionId, SessionShared};
-use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlStatementKey, SessionPrepared};
+use pgarbor_exec::context::{PlAnalysis, PlSearchPath, PlSqlCachedPlan, PlStatementKey, SessionPrepared};
 use pgarbor_exec::EngineServices;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -39,6 +41,139 @@ use pgarbor_catalog::invalidation;
 use pgarbor_catalog::CatalogSnapshot;
 use crate::notify::ListenState;
 use crate::prepared::{PreparedStatement, PreparedStore};
+
+/// Predefined role OID for `pg_read_all_stats` (PostgreSQL `pg_authid.dat`).
+const PG_READ_ALL_STATS: Oid = 3375;
+
+fn pgss_1_12(call: &mut pgarbor_exec::native::NativeCall<'_, '_>) -> Result<Datum> {
+    let showtext = matches!(call.args.first(), Some(Datum::Bool(true)));
+    let user = call.cx.se.env.current_user();
+    let graph = RoleGraph::build(call.cx.se.env.snapshot(), call.cx.se.env.database())?;
+    let is_allowed_role = graph.is_superuser(user) || graph.has_privs_of_role(user, PG_READ_ALL_STATS)?;
+    let rows = crate::pg_stat_statements::global().entries(showtext, user, is_allowed_role);
+    let zero_num = Numeric::from_i64(0);
+    let items: Vec<Datum> = rows
+        .into_iter()
+        .map(|r| {
+            Datum::Record(
+                vec![
+                    Datum::Oid(r.userid),
+                    Datum::Oid(r.dbid),
+                    Datum::Bool(r.toplevel),
+                    r.queryid.map_or(Datum::Null, Datum::Int8),
+                    r.query.map_or(Datum::Null, Datum::Text),
+                    Datum::Int8(r.plans),
+                    Datum::Float8(r.total_plan_time),
+                    Datum::Float8(r.min_plan_time),
+                    Datum::Float8(r.max_plan_time),
+                    Datum::Float8(r.mean_plan_time),
+                    Datum::Float8(r.stddev_plan_time),
+                    Datum::Int8(r.calls),
+                    Datum::Float8(r.total_exec_time),
+                    Datum::Float8(r.min_exec_time),
+                    Datum::Float8(r.max_exec_time),
+                    Datum::Float8(r.mean_exec_time),
+                    Datum::Float8(r.stddev_exec_time),
+                    Datum::Int8(r.rows),
+                    Datum::Int8(0), // shared_blks_hit
+                    Datum::Int8(0), // shared_blks_read
+                    Datum::Int8(0), // shared_blks_dirtied
+                    Datum::Int8(0), // shared_blks_written
+                    Datum::Int8(0), // local_blks_hit
+                    Datum::Int8(0), // local_blks_read
+                    Datum::Int8(0), // local_blks_dirtied
+                    Datum::Int8(0), // local_blks_written
+                    Datum::Int8(0), // temp_blks_read
+                    Datum::Int8(0), // temp_blks_written
+                    Datum::Float8(0.0), // shared_blk_read_time
+                    Datum::Float8(0.0), // shared_blk_write_time
+                    Datum::Float8(0.0), // local_blk_read_time
+                    Datum::Float8(0.0), // local_blk_write_time
+                    Datum::Float8(0.0), // temp_blk_read_time
+                    Datum::Float8(0.0), // temp_blk_write_time
+                    Datum::Int8(0), // wal_records
+                    Datum::Int8(0), // wal_fpi
+                    Datum::Numeric(zero_num.clone()), // wal_bytes
+                    Datum::Int8(0), // wal_buffers_full
+                    Datum::Int8(0), // jit_functions
+                    Datum::Float8(0.0), // jit_generation_time
+                    Datum::Int8(0), // jit_inlining_count
+                    Datum::Float8(0.0), // jit_inlining_time
+                    Datum::Int8(0), // jit_optimization_count
+                    Datum::Float8(0.0), // jit_optimization_time
+                    Datum::Int8(0), // jit_emission_count
+                    Datum::Float8(0.0), // jit_emission_time
+                    Datum::Int8(0), // jit_deform_count
+                    Datum::Float8(0.0), // jit_deform_time
+                    Datum::Int8(0), // parallel_workers_to_launch
+                    Datum::Int8(0), // parallel_workers_launched
+                    Datum::TimestampTz(r.stats_since),
+                    Datum::TimestampTz(r.minmax_stats_since),
+                ]
+                .into(),
+            )
+        })
+        .collect();
+    Ok(Datum::Array(Box::new(Array::from_vec(oids::RECORD, items))))
+}
+
+fn pgss_info(_call: &mut pgarbor_exec::native::NativeCall<'_, '_>) -> Result<Datum> {
+    let info = crate::pg_stat_statements::global().info();
+    Ok(Datum::Record(vec![Datum::Int8(info.dealloc), Datum::TimestampTz(info.stats_reset)].into()))
+}
+
+fn pgss_reset_1_11(call: &mut pgarbor_exec::native::NativeCall<'_, '_>) -> Result<Datum> {
+    let userid = match call.args.first() {
+        Some(Datum::Oid(o)) => *o,
+        Some(Datum::Null) | None => 0,
+        _ => return Err(PgError::internal("pg_stat_statements_reset userid argument is not oid")),
+    };
+    let dbid = match call.args.get(1) {
+        Some(Datum::Oid(o)) => *o,
+        Some(Datum::Null) | None => 0,
+        _ => return Err(PgError::internal("pg_stat_statements_reset dbid argument is not oid")),
+    };
+    let queryid = match call.args.get(2) {
+        Some(Datum::Int8(q)) => *q,
+        Some(Datum::Null) | None => 0,
+        _ => return Err(PgError::internal("pg_stat_statements_reset queryid argument is not bigint")),
+    };
+    let minmax_only = match call.args.get(3) {
+        Some(Datum::Bool(b)) => *b,
+        Some(Datum::Null) | None => false,
+        _ => return Err(PgError::internal("pg_stat_statements_reset minmax_only argument is not boolean")),
+    };
+    let ts = crate::pg_stat_statements::global().reset(userid, dbid, queryid, minmax_only);
+    Ok(Datum::TimestampTz(ts))
+}
+
+fn pgss_symbol(name: &str) -> Option<pgarbor_catalog::native::Symbol> {
+    static F_1_12: pgarbor_exec::native::NativeFunction = pgarbor_exec::native::NativeFunction::Value(pgss_1_12);
+    static F_INFO: pgarbor_exec::native::NativeFunction = pgarbor_exec::native::NativeFunction::Value(pgss_info);
+    static F_RESET: pgarbor_exec::native::NativeFunction = pgarbor_exec::native::NativeFunction::Value(pgss_reset_1_11);
+    match name {
+        "pg_stat_statements_1_12" => Some(&F_1_12),
+        "pg_stat_statements_info" => Some(&F_INFO),
+        "pg_stat_statements_reset_1_11" => Some(&F_RESET),
+        _ => None,
+    }
+}
+
+static PGSS_LIBRARY: pgarbor_catalog::native::Library = pgarbor_catalog::native::Library {
+    name: "pg_stat_statements",
+    symbol: pgss_symbol,
+};
+
+fn ensure_pgss_registered() {
+    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ONCE.get_or_init(|| pgarbor_exec::native::register(&PGSS_LIBRARY));
+}
+
+impl Drop for SessionServices<'_> {
+    fn drop(&mut self) {
+        ensure_pgss_registered();
+    }
+}
 
 /// The services object (borrows session parts; module docs).
 pub struct SessionServices<'a> {
@@ -54,7 +189,42 @@ pub struct SessionServices<'a> {
     pub read_only: bool,
 }
 
+impl pgarbor_exec::replication_origin::ReplicationOrigins for SessionServices<'_> {
+    fn all(&self) -> Result<Vec<(pgarbor_common::Oid, u64, u64)>> {
+        self.db.engine().branches().replication_progress()
+    }
+    fn set_progress(&self, origin: pgarbor_common::Oid, progress: Option<(u64, u64)>) -> Result<()> {
+        self.db.engine().branches().set_replication_progress(origin, progress)
+    }
+    fn session(&self) -> Option<pgarbor_common::Oid> {
+        self.origin_sessions().get(&self.shared.id.0).map(|s| s.0)
+    }
+    fn set_session(&self, origin: Option<pgarbor_common::Oid>) {
+        let mut all = self.origin_sessions();
+        match origin {
+            Some(origin) => all.insert(self.shared.id.0, (origin, None)),
+            None => all.remove(&self.shared.id.0),
+        };
+    }
+    fn holder(&self, origin: pgarbor_common::Oid) -> Option<i32> {
+        let mut all = self.origin_sessions();
+        // A backend that has ended holds nothing.
+        all.retain(|pid, _| *pid == self.shared.id.0 || self.db.engine().has_session(SessionId(*pid)));
+        all.iter().find(|(_, s)| s.0 == origin).map(|(pid, _)| *pid)
+    }
+    fn set_commit_position(&self, remote: Option<u64>) {
+        if let Some(s) = self.origin_sessions().get_mut(&self.shared.id.0) {
+            s.1 = remote;
+        }
+    }
+}
+
 impl SessionServices<'_> {
+    fn origin_sessions(&self) -> std::sync::MutexGuard<'_, HashMap<i32, (pgarbor_common::Oid, Option<u64>)>> {
+        self.db.inner.origin_sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+
     /// The parent of branch `name`, while that parent still exists.
     fn parent_branch(&self, name: &str) -> Result<Option<String>> {
         let branches = self.db.list_branches(false)?;
@@ -122,6 +292,14 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         query_id: r.query_id,
         query: r.query,
         backend_type: r.backend_type,
+        ssl: r.ssl.map(|s| pgarbor_catalog::session::SslInfo {
+            version: s.version,
+            cipher: s.cipher,
+            bits: s.bits,
+            client_dn: s.client_dn,
+            client_serial: s.client_serial,
+            issuer_dn: s.issuer_dn,
+        }),
     }
 }
 
@@ -172,8 +350,10 @@ impl EngineServices for SessionServices<'_> {
         self.shared.update_activity(|a| a.copy = progress);
     }
     fn transaction_ended(&self, committed: bool) {
+        ensure_pgss_registered();
         let pid = self.shared.id.0;
         pgarbor_exec::large_object::end_transaction(pid);
+        self.db.end_replayed_transaction(pid, committed);
         pgarbor_exec::cursors::end_transaction(self.session_key());
         let mut listen = self.listen.borrow_mut();
         if committed {
@@ -212,8 +392,25 @@ impl EngineServices for SessionServices<'_> {
     fn plpgsql_analyzed(&self, key: PlStatementKey, analysis: PlAnalysis) {
         self.prepared.plpgsql.borrow_mut().insert(key, analysis);
     }
+    fn plsql_plan(&self, key: &PlStatementKey, search_path: &PlSearchPath, snapshot: &CatalogSnapshot) -> Option<(bool, pgarbor_plan::Plan)> {
+        let mut seen = self.prepared.plsql_plans.borrow_mut();
+        let entry = seen.get_mut(key)?;
+        let inv = invalidation::diff(&entry.snapshot, snapshot);
+        if entry.search_path != *search_path
+            || invalidation::plan_is_stale(&entry.deps, &inv, &entry.snapshot, snapshot)
+        {
+            seen.remove(key);
+            return None;
+        }
+        entry.snapshot = snapshot.clone();
+        Some((entry.transform_null_equals, entry.plan.clone()))
+    }
+    fn plsql_planned(&self, key: PlStatementKey, entry: PlSqlCachedPlan) {
+        self.prepared.plsql_plans.borrow_mut().insert(key, entry);
+    }
     fn forget_plpgsql_analyses(&self, function: Oid) {
         self.prepared.plpgsql.borrow_mut().retain(|key, _| key.function != function);
+        self.prepared.plsql_plans.borrow_mut().retain(|key, _| key.function != function);
     }
     fn prepared_statement(&self, name: &str) -> Option<SessionPrepared> {
         if let Some(ps) = self.prepared.get(name).filter(|_| !self.prepared.dropped.borrow().contains(name)) {
@@ -251,15 +448,27 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn session_key(&self) -> pgarbor_exec::context::SessionKey {
+        ensure_pgss_registered();
         crate::portal::session_key(self.shared)
     }
     fn backend_pid(&self) -> i32 {
+        ensure_pgss_registered();
         self.shared.id.0
     }
     fn activity(&self) -> Result<Vec<ActivityRow>> {
         let engine: &Engine = self.db.engine();
         let rows = diag::activity_rows(engine, Some(self.shared.branch))?;
         let mut rows: Vec<ActivityRow> = rows.into_iter().map(activity_from_diag).collect();
+        if let Some((pid, start_ms)) = engine.checkpointer_info() {
+            rows.push(ActivityRow {
+                pid,
+                backend_start: Some(unix_ms_to_timestamptz(start_ms)),
+                wait_event_type: Some("Activity".into()),
+                wait_event: Some("CheckpointerMain".into()),
+                backend_type: "checkpointer".into(),
+                ..ActivityRow::default()
+            });
+        }
         rows.extend(crate::autovacuum::launcher_row(self.db)?);
         Ok(rows)
     }
@@ -432,6 +641,73 @@ impl EngineServices for SessionServices<'_> {
     fn safe_snapshot_blocking_pids(&self, pid: i32) -> Vec<i32> {
         diag::safe_snapshot_blocking_pids(self.db.engine(), SessionId(pid))
     }
+    fn replication_origins(&self) -> Option<&dyn pgarbor_exec::replication_origin::ReplicationOrigins> {
+        Some(self)
+    }
+    fn held_memory(&self) -> Vec<pgarbor_catalog::session::MemoryContext> {
+        use pgarbor_catalog::session::MemoryContext;
+        let alloc = |name, level, ident, bytes, blocks| MemoryContext {
+            name,
+            kind: "AllocSet",
+            ident,
+            level,
+            bytes,
+            blocks,
+            free_bytes: 0,
+            free_chunks: 0,
+        };
+        let mut all = Vec::new();
+        // CacheMemoryContext and its catalog/function caches (level 2 + level 3 children, matching PG mcxt.c).
+        let sigs = self.signatures.borrow();
+        let sig_bytes: u64 = sigs.values().map(|s| s.capacity() as u64).sum();
+        let sig_blocks = sigs.len() as u64;
+        drop(sigs);
+        all.push(alloc("CacheMemoryContext", 2, None, 0, 0));
+        all.push(alloc("Relcache by OID", 3, None, 0, 0));
+        all.push(alloc("CatCache", 3, None, sig_bytes, sig_blocks));
+        for name in self.prepared.names() {
+            let Some(ps) = self.prepared.get(&name) else { continue };
+            let types = (ps.declared.capacity() + ps.param_types.capacity()) * std::mem::size_of::<pgarbor_types::TypeId>();
+            let bytes = ps.name.capacity() + ps.text.capacity() + types;
+            let blocks = [ps.name.capacity(), ps.text.capacity(), ps.declared.capacity(), ps.param_types.capacity()];
+            all.push(alloc(
+                "CachedPlanSource",
+                2,
+                Some(ps.text.clone()),
+                bytes as u64,
+                blocks.iter().filter(|c| **c > 0).count() as u64,
+            ));
+        }
+        let sort_mem = pgarbor_exec::cursors::active_sort_memory(self.session_key());
+        for c in pgarbor_exec::cursors::listed(self.session_key()) {
+            all.push(alloc(
+                "PortalContext",
+                2,
+                Some(c.name.clone()),
+                (c.name.len() + c.statement.len()) as u64,
+                u64::from(!c.name.is_empty()) + u64::from(!c.statement.is_empty()),
+            ));
+            for (_, total_bytes, blocks, free_bytes) in sort_mem.iter().filter(|(n, ..)| n == &c.name) {
+                all.push(MemoryContext {
+                    name: "Caller tuples",
+                    kind: "Bump",
+                    ident: None,
+                    level: 3,
+                    bytes: *total_bytes,
+                    blocks: *blocks,
+                    free_bytes: *free_bytes,
+                    free_chunks: 0,
+                });
+            }
+        }
+        all
+    }
+    fn server_log(&self, message: &str) {
+        self.db.server_log(message);
+    }
+    fn request_memory_log(&self, pid: i32) -> bool {
+        self.db.engine().request_memory_log(SessionId(pid))
+    }
     fn database_file(&self) -> Option<std::path::PathBuf> {
         self.db.engine().container().host_path()
     }
@@ -450,6 +726,7 @@ impl EngineServices for SessionServices<'_> {
         Ok(())
     }
     fn current_query(&self) -> Option<String> {
+        ensure_pgss_registered();
         Some(self.shared.activity().query)
     }
     fn backend_role(&self, pid: i32) -> Option<Oid> {
@@ -483,6 +760,7 @@ impl EngineServices for SessionServices<'_> {
         self.db.inner.notify.listening(self.shared.id.0)
     }
     fn database_name(&self) -> String {
+        ensure_pgss_registered();
         self.database_name.clone()
     }
 }

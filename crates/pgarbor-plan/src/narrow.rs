@@ -20,7 +20,7 @@ use crate::context::PlannerState;
 use crate::explain::drops_junk;
 use crate::index::unread_attnum;
 use crate::logical::{LogicalJoin, LogicalNode, LogicalPlan, LogicalScan, ScanSource};
-use crate::plan::{AggSplit, CteBodyPlan, NodeKind, PlanNode, ProjectNode, TableRef};
+use crate::plan::{AggSplit, CteBodyPlan, JoinType, NodeKind, PlanNode, ProjectNode, TableRef};
 use crate::pushdown::is_volatile;
 use crate::relstats::RelEstimate;
 use crate::setrefs::{ensure_out, for_each_expr_mut, Scope};
@@ -250,7 +250,14 @@ impl Cutter<'_, '_> {
         }
         let marks = read_slots(node)?;
         let (cut, mode) = match &mut node.kind {
-            NodeKind::Gather(_) => return Err(PgError::internal("Gather before its pass")),
+            NodeKind::Gather(n) => {
+                let mut read = Slots::of(need);
+                read.add_all(marks.own.0);
+                read.add_all(marks.input.0);
+                let cut = self.cut(&mut n.input, &read.0, Mode::Small)?;
+                renumber(&mut node.kind, &cut)?;
+                (pass(node, cut), if mode == Mode::Exact { mode } else { Mode::Projects })
+            }
             NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => {
                 let table = match &node.kind {
                     NodeKind::SeqScan(n) => &n.table,
@@ -288,6 +295,7 @@ impl Cutter<'_, '_> {
             }
             NodeKind::Result(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -452,37 +460,52 @@ impl Cutter<'_, '_> {
         Cut::same(node.out.iter().map(|c| self.typical(c.ty)).collect())
     }
 
-    /// The output of a join is that of its inputs side by side; a semijoin or antijoin returns the outer one only.
+    /// The output of a join is that of its inputs side by side; a semijoin or antijoin returns one side only.
     fn cut_join(&mut self, node: &mut PlanNode, need: &[usize], read: &Slots) -> Result<Cut> {
         let split = node.children().first().map_or(0, |c| c.width());
-        let mut all = Slots::of(need);
-        all.add_all(read.0.iter().copied());
+        let join_type = match &node.kind {
+            NodeKind::NestedLoop(n) => n.join_type,
+            NodeKind::HashJoin(n) => n.join_type,
+            NodeKind::MergeJoin(n) => n.join_type,
+            _ => return Err(PgError::internal("a join without a join kind")),
+        };
+        let keeps_outer = matches!(join_type, JoinType::Semi | JoinType::Anti);
+        let keeps_inner = matches!(join_type, JoinType::RightSemi | JoinType::RightAnti);
+        let mut all = Slots::of(&read.0);
+        if keeps_inner {
+            all.add_all(need.iter().map(|&s| s + split));
+        } else {
+            all.add_all(need.iter().copied());
+        }
         let outer_need: Vec<usize> = all.0.iter().copied().filter(|&s| s < split).collect();
         let inner_need: Vec<usize> = all.0.iter().filter(|&&s| s >= split).map(|&s| s - split).collect();
         let inner_mode = if matches!(node.kind, NodeKind::HashJoin(_)) { Mode::Small } else { Mode::Loose };
-        let (one_sided, outer_cut, inner_cut) = {
-            let one_sided = node.vars.len() == split;
+        let (outer_cut, inner_cut) = {
             let mut children = node.children_mut().into_iter();
             let (Some(outer), Some(inner)) = (children.next(), children.next()) else {
                 return Err(PgError::internal("a join without two inputs"));
             };
             let outer_cut = self.cut(outer, &outer_need, Mode::Loose)?;
-            (one_sided, outer_cut, self.cut(inner, &inner_need, inner_mode)?)
+            (outer_cut, self.cut(inner, &inner_need, inner_mode)?)
         };
         let left = outer_cut.widths.len();
-        let mut both = outer_cut;
-        both.map.extend(inner_cut.map.iter().map(|s| s.map(|s| s + left)));
-        both.widths.extend(inner_cut.widths);
+        let both = Cut {
+            map: outer_cut.map.iter().copied().chain(inner_cut.map.iter().map(|s| s.map(|s| s + left))).collect(),
+            widths: outer_cut.widths.iter().copied().chain(inner_cut.widths.iter().copied()).collect(),
+        };
         renumber(&mut node.kind, &both)?;
-        if one_sided {
-            both.map.truncate(split);
-            both.widths.truncate(left);
-        }
-        if both.map.len() != node.vars.len() {
+        let out = if keeps_outer {
+            outer_cut
+        } else if keeps_inner {
+            inner_cut
+        } else {
+            both
+        };
+        if out.map.len() != node.vars.len() {
             return Err(PgError::internal("the output of a join does not match its inputs"));
         }
-        relabel(node, &both);
-        Ok(both)
+        relabel(node, &out);
+        Ok(out)
     }
 
     /// The order PostgreSQL has the columns of a scan or join in: that in which the query names them, and that of the two
@@ -519,7 +542,15 @@ impl Cutter<'_, '_> {
         let slots = need.iter().map(|&s| cut.slot(s)).collect::<Result<Vec<usize>>>()?;
         let bytes = |slots: &mut dyn Iterator<Item = f64>| whole(slots.sum());
         // A sort and its like return all they read.
-        let passes = matches!(node.kind, NodeKind::Sort(_) | NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Limit(_) | NodeKind::Distinct(_));
+        let passes = matches!(
+            node.kind,
+            NodeKind::Sort(_)
+                | NodeKind::Materialize(_)
+                | NodeKind::Memoize(_)
+                | NodeKind::Limit(_)
+                | NodeKind::Distinct(_)
+                | NodeKind::Gather(_)
+        );
         node.est.width = if passes { bytes(&mut cut.widths.iter().copied()) } else { bytes(&mut slots.iter().map(|&s| cut.widths[s])) };
         let project = match mode {
             Mode::Projects | Mode::Loose => false,

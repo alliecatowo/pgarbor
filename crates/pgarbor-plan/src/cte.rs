@@ -42,7 +42,6 @@ use pgarbor_sql::ir::{
     RangeKind, SetOpKind,
 };
 use pgarbor_types::catalog_data::Volatility;
-use pgarbor_types::compare::is_hashable;
 use pgarbor_types::datum::TypeId;
 use pgarbor_types::oids;
 
@@ -92,6 +91,8 @@ pub fn register_ctes(st: &mut PlannerState, ctes: &[BoundCte]) -> Result<()> {
             .checked_add(rank_before(&decs, i)?)
             .ok_or_else(|| PgError::internal("too many CTEs in one WITH list"))?;
         let def = plan_cte_body(st, cte, id)?;
+        // PG `SS_process_ctes`: materialized CTEs share `glob->subplans` numbering with SubPlans/InitPlans.
+        st.next_plan_num += 1;
         // A WITH item inside a recursive term that reads the rows of the last step has other rows at each step.
         let each_step = matches!(&def.body, CteBodyPlan::Query(n) if reads_worktable(n)?);
         if each_step && !st.cte_binds.iter().any(|b| b.cte_id == id) {
@@ -328,21 +329,111 @@ fn plan_recursive_body(st: &mut PlannerState, q: &BoundQuery, id: u32) -> Result
     let non_recursive = planner::plan_query_node(st, &so.left)?;
     st.recursion_seeds.insert(id, non_recursive.est.rows);
     let recursive = planner::plan_query_node(st, &so.right)?;
-    if !so.all {
-        check_recursive_union(st, &so.types)?;
-    }
+    validate_recursive_union(st, id, so.all, &so.types, &so.collations, &non_recursive, &recursive)?;
     Ok(CteBodyPlan::Recursive { non_recursive, recursive, union_all: so.all, collations: so.collations.clone() })
 }
 
-/// The rows of all iterations are told apart in one hash table (`generate_recursion_path`). Whether an anonymous
-/// record can be hashed shows with its fields (`makeSortGroupClauseForSetOp`).
-fn check_recursive_union(st: &PlannerState, types: &[TypeId]) -> Result<()> {
-    for &ty in types {
-        if !matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY) && !is_hashable(st.ctx.env, ty)? {
-            return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, "could not implement recursive UNION")
-                .with_detail("All column datatypes must be hashable."));
+/// Validate a recursive UNION and compute PG's recursive-union plan shape via `optimizer::prepunion`
+/// (`generate_recursion_path`).
+fn validate_recursive_union(
+    st: &PlannerState,
+    id: u32,
+    all: bool,
+    types: &[TypeId],
+    collations: &[pgarbor_common::Oid],
+    non_recursive: &PlanNode,
+    recursive: &PlanNode,
+) -> Result<()> {
+    let col_collations: Vec<pgarbor_common::Oid> = collations.iter().copied().chain(std::iter::repeat(0)).take(types.len()).collect();
+    let hashable = all || crate::optimizer::prepunion::check_types_hashable(st, types)?;
+    let group_clauses = if all {
+        Vec::new()
+    } else {
+        types
+            .iter()
+            .map(|ty| {
+                let col_hashable = if matches!(ty.oid, oids::RECORD | oids::RECORD_ARRAY) {
+                    true
+                } else {
+                    hashable
+                };
+                crate::optimizer::prepunion::SortGroupClause {
+                    tle_sort_group_ref: 0,
+                    eqop: 0,
+                    sortop: 0,
+                    nulls_first: false,
+                    hashable: col_hashable,
+                }
+            })
+            .collect()
+    };
+    let mk_subquery = |rtindex: u32, node: &PlanNode| {
+        let tlist: Vec<crate::optimizer::prepunion::SetOpTargetEntry> = types
+            .iter()
+            .zip(&col_collations)
+            .enumerate()
+            .map(|(i, (&ty, &coll))| {
+                let name = node.out.get(i).map(|c| c.name.clone()).unwrap_or_default();
+                crate::optimizer::prepunion::SetOpTargetEntry {
+                    expr: BoundExpr::column(0, rtindex, (i + 1) as i16, ty).collated(coll),
+                    resno: (i + 1) as i16,
+                    resname: name,
+                    ressortgroupref: 0,
+                    resjunk: false,
+                }
+            })
+            .collect();
+        let path = crate::optimizer::prepunion::SetOpPath {
+            kind: crate::optimizer::prepunion::SetOpPathKind::LeafPlaceholder { rtindex },
+            cost: crate::scan_cost::Cost { startup: node.est.startup_cost, total: node.est.total_cost },
+            rows: node.est.rows,
+            width: f64::from(node.est.width),
+            disabled_nodes: 0,
+            pathkeys: Vec::new(),
+            parallel_safe: false,
+            parallel_workers: 0,
+        };
+        crate::optimizer::prepunion::SetOpSubquery {
+            rtindex,
+            processed_tlist: tlist.clone(),
+            parse_target_list: tlist,
+            has_grouping_or_distinct: false,
+            consider_parallel: false,
+            has_lateral_refs: false,
+            limit_tuples: -1.0,
+            setop_pathkeys: Vec::new(),
+            paths: vec![path.clone()],
+            partial_paths: Vec::new(),
+            cheapest_total_path: Some(path),
+            estimated_groups: Some(node.est.rows),
         }
-    }
+    };
+    let subqueries = vec![None, Some(mk_subquery(1, non_recursive)), Some(mk_subquery(2, recursive))];
+    let op = crate::optimizer::prepunion::SetOperationStmt {
+        op: crate::optimizer::prepunion::SetOpKind::Union,
+        all,
+        larg: crate::optimizer::prepunion::SetOpTree::Leaf(1),
+        rarg: crate::optimizer::prepunion::SetOpTree::Leaf(2),
+        col_types: types.to_vec(),
+        col_collations,
+        group_clauses,
+    };
+    let mut root = crate::optimizer::prepunion::SetOpRoot {
+        st,
+        topop: &op,
+        has_recursion: true,
+        wt_param_id: id as i32,
+        tuple_fraction: 0.0,
+        has_outer_plan_params: false,
+        query_pathkeys: Vec::new(),
+        non_recursive_path: None,
+        processed_tlist: Vec::new(),
+        subqueries,
+        plan_leaf: None,
+        coerce_expr: None,
+        estimate_groups: None,
+    };
+    let _ = crate::optimizer::prepunion::plan_set_operations(&mut root)?;
     Ok(())
 }
 

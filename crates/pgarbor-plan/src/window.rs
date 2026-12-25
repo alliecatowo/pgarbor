@@ -32,7 +32,6 @@ use pgarbor_sql::ir::{
 };
 use pgarbor_sql::predicate::strip_relabel;
 use crate::wanted::Equal;
-use pgarbor_types::Datum;
 
 use crate::context::PlannerState;
 use crate::subplan;
@@ -40,9 +39,7 @@ use crate::plan::JoinType;
 use crate::logical::{LogicalNode, LogicalPlan, LogicalProject, LogicalWindow};
 use crate::build::append_columns;
 use crate::plan::{FrameSpec, NodeKind, OutCol, PlanNode, SortKeySpec, WindowAggNode, WindowCall};
-use crate::cost::{CPU_OPERATOR_COST, CPU_TUPLE_COST};
 use crate::paths::{Goal, Path, Rel};
-use crate::scan_cost::Cost;
 
 /// Sort key of a PARTITION BY expression: ascending, NULLS LAST (PG's partition clause defaults).
 fn partition_key(expr: &BoundExpr) -> SortKeySpec {
@@ -406,6 +403,7 @@ fn monotonic(w: &LogicalWindow, f: &WindowFunc) -> (bool, bool) {
 /// the sub-select, which is range table entry `rt_index`.
 pub(crate) fn run_condition(
     env: &CatalogEnv,
+    pulled: &[BoundExpr],
     input: &LogicalPlan,
     exprs: &[BoundExpr],
     rt_index: u32,
@@ -431,7 +429,7 @@ pub(crate) fn run_condition(
         let value = exprs.get(usize::try_from(c.attnum).ok()?.checked_sub(1)?)?;
         let ExprKind::WindowFunc(f) = &value.kind else { return None };
         // PG `check_output_expressions` and `find_window_run_conditions`.
-        if crate::cte::expr_volatile(value) || value.contains_sublink() || correlated_sublink(other) {
+        if crate::cte::expr_volatile(value) || own_sublink(value, pulled) || correlated_sublink(other) {
             return None;
         }
         let mut node = input;
@@ -463,6 +461,15 @@ pub(crate) fn run_condition(
         let args = if func_left { vec![value.clone(), other.clone()] } else { vec![other.clone(), value.clone()] };
         let kind = ExprKind::Op(Box::new(OpExpr { op, args }));
         Some((BoundExpr { kind, ty: q.ty, collation: q.collation }, keep))
+    })
+}
+
+/// Whether `value` has a sub-select written in it, not one that came with a pulled-up column (see `pulled_sublinks`).
+fn own_sublink(value: &BoundExpr, pulled: &[BoundExpr]) -> bool {
+    value.any(&mut |e| match &e.kind {
+        ExprKind::SubLink(_) => !pulled.contains(e),
+        ExprKind::SubPlan(_) => true,
+        _ => false,
     })
 }
 
@@ -511,64 +518,32 @@ pub(crate) fn window_paths(st: &mut PlannerState, lp: &LogicalPlan, w: &LogicalW
     let input = crate::upper::paths(st, &w.input, goal.ordered(wanted, false))?;
     let (required, partition_by) = required_keys(&w.partition_by, &w.order_by, &input.equal);
     let rows = input.cheapest()?.rows;
-    let per_row = |e: &BoundExpr| crate::qual_order::per_row(st.ctx.env, &st.subplans, e);
-    let mut work = (w.partition_by.len() + w.order_by.len()) as f64;
-    for f in &w.funcs {
-        let f = as_window_func(f)?;
-        work += 1.0 + f.args.iter().map(per_row).sum::<f64>() + f.filter.iter().map(|e| per_row(e)).sum::<f64>();
-    }
-    let run = (work * CPU_OPERATOR_COST + CPU_TUPLE_COST) * rows;
-    let read = rows_for_first(st, w, rows)?;
     let width = f64::from(crate::cost::output_width(&lp.out));
     let window = Rc::new(Window::of(w, partition_by));
     let mut out = input.next();
     for path in &input.paths {
         let Some(sorted) = crate::upper::in_order(st, &w.input, &input, path, &required, None)? else { continue };
-        let total = sorted.cost.total + run;
-        let startup = sorted.cost.startup + (total - sorted.cost.startup) / rows.max(1.0) * (read - 1.0).max(0.0);
+        let est = crate::optimizer::planner::cost_windowagg(
+            st,
+            &w.input,
+            &w.funcs,
+            &w.partition_by,
+            &w.order_by,
+            w.units,
+            &w.end,
+            sorted.disabled,
+            sorted.cost,
+            rows,
+        )?;
         let window = Rc::clone(&window);
         let keys = required.clone();
-        let made = sorted.above(st, Cost { startup, total }, move |st, input| {
+        let made = sorted.above(st, est.cost, move |st, input| {
             let input = subplan::compute_keys(st, input, keys.iter().map(|k| &k.expr))?;
             window.node(st, input)
         });
-        out.add(Path { width, ..made });
+        out.add(Path { width, disabled: est.disabled_nodes, ..made });
     }
     Ok(out)
-}
-
-/// Rows of the input that are read before the first row of the window comes out (PG `get_windowclause_startup_tuples`).
-fn rows_for_first(st: &PlannerState, w: &LogicalWindow, rows: f64) -> Result<f64> {
-    const GUESS: f64 = 0.333_333_333_333_333_3;
-    let of_partition = if w.partition_by.is_empty() { rows } else { rows / crate::join_size::groups(st, &w.input, &w.partition_by, rows)?.0 };
-    let peers = || -> Result<f64> {
-        let exprs: Vec<BoundExpr> = w.order_by.iter().map(|k| k.expr.clone()).collect();
-        Ok(of_partition / crate::join_size::groups(st, &w.input, &exprs, of_partition)?.0)
-    };
-    let read = match &w.end {
-        FrameBound::UnboundedFollowing => of_partition,
-        FrameBound::CurrentRow if w.units == FrameUnits::Rows => 1.0,
-        FrameBound::CurrentRow if w.order_by.is_empty() => of_partition,
-        FrameBound::CurrentRow => peers()?,
-        FrameBound::Following(e) => {
-            let offset = match e.as_const() {
-                Some(Datum::Int8(n)) => Some(*n as f64),
-                Some(Datum::Int4(n)) => Some(f64::from(*n)),
-                Some(Datum::Int2(n)) => Some(f64::from(*n)),
-                _ => None,
-            };
-            match (w.units, offset) {
-                (FrameUnits::Rows, Some(n)) => n + 1.0,
-                (FrameUnits::Rows, None) => of_partition * GUESS,
-                (_, Some(n)) => peers()? * (n + 1.0),
-                (_, None) => of_partition * GUESS,
-            }
-        }
-        _ => 1.0,
-    };
-    // Another row says that a partition has ended.
-    let more = f64::from(u8::from(!w.partition_by.is_empty() || !matches!(w.end, FrameBound::UnboundedFollowing)));
-    Ok(crate::relstats::clamp_rows(read + more).min(rows.max(1.0)))
 }
 
 /// A [`LogicalWindow`] without its input.
@@ -730,7 +705,6 @@ mod tests {
             distinct: false,
             filter: None,
             ignore_nulls: false,
-            json: None,
             window,
         };
         BoundExpr::new(ExprKind::WindowFunc(Box::new(wf)), TypeId::INT8)

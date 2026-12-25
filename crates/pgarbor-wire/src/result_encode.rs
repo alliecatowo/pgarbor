@@ -72,27 +72,43 @@ pub fn send_statement_output(
 }
 
 /// The rows of each result set of a statement (`StatementOutput::earlier`, then `result`), and the
-/// warnings their conversion raised.
+/// warnings their conversion raised. Single-result statements avoid allocating an outer `Vec`.
 pub struct EncodedRows {
-    sets: Vec<Vec<Vec<Option<Vec<u8>>>>>,
+    sets: EncodedSets,
     warnings: Vec<PgError>,
+}
+
+enum EncodedSets {
+    Single(Vec<Vec<Option<Vec<u8>>>>),
+    Multi(Vec<Vec<Vec<Option<Vec<u8>>>>>),
 }
 
 /// Convert the rows of a result before the statement commits. No protocol messages are sent at this point:
 /// a failed conversion leaves no RowDescription or partial set of DataRows on the wire (printtup.c sends
 /// each tuple only after its output functions have completed).
 pub fn prepare_statement_rows(session: &Session, out: &StatementOutput) -> pgarbor::Result<EncodedRows> {
-    let sets: pgarbor::Result<_> = out.earlier
-        .iter()
-        .chain([&out.result])
-        .map(|result| match result {
+    let sets = if out.earlier.is_empty() {
+        let rows = match &out.result {
             StatementResult::Rows { columns, rows, .. } => {
-                rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
+                rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect::<pgarbor::Result<_>>()?
             }
-            _ => Ok(Vec::new()),
-        })
-        .collect();
-    Ok(EncodedRows { sets: sets?, warnings: session.take_output_warnings() })
+            _ => Vec::new(),
+        };
+        EncodedSets::Single(rows)
+    } else {
+        let sets: pgarbor::Result<_> = out.earlier
+            .iter()
+            .chain([&out.result])
+            .map(|result| match result {
+                StatementResult::Rows { columns, rows, .. } => {
+                    rows.iter().map(|row| session.encode_row(columns, &out.result_formats, row)).collect()
+                }
+                _ => Ok(Vec::new()),
+            })
+            .collect();
+        EncodedSets::Multi(sets?)
+    };
+    Ok(EncodedRows { sets, warnings: session.take_output_warnings() })
 }
 
 /// Publish a result checked earlier, after the statement has committed.
@@ -105,7 +121,7 @@ pub fn send_prepared_statement_output(io: &mut ConnIo, reporter: &mut ParamRepor
 pub fn send_streamed_end(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput) -> WireResult<()> {
     send_notices(io, &out.notices)?;
     if let StatementResult::Rows { tag, .. } = &out.result {
-        io.send(&Backend::CommandComplete { tag: tag.clone() })?;
+        io.send_command_complete(tag)?;
     }
     reporter.note_all(&out.param_status);
     Ok(())
@@ -113,18 +129,30 @@ pub fn send_streamed_end(io: &mut ConnIo, reporter: &mut ParamReporter, out: &St
 
 fn send_prepared_result(io: &mut ConnIo, reporter: &mut ParamReporter, out: &StatementOutput, encoded_rows: EncodedRows) -> WireResult<()> {
     send_notices(io, &encoded_rows.warnings)?;
-    for (result, rows) in out.earlier.iter().chain([&out.result]).zip(encoded_rows.sets) {
-        if let StatementResult::Rows { columns, .. } = result {
-            io.send(&Backend::RowDescription(row_fields(columns, &out.result_formats)))?;
+    match encoded_rows.sets {
+        EncodedSets::Single(rows) => {
+            if let StatementResult::Rows { columns, .. } = &out.result {
+                io.send_row_description(columns, &out.result_formats)?;
+            }
+            for row in rows {
+                io.send(&Backend::DataRow(row))?;
+            }
         }
-        for row in rows {
-            io.send(&Backend::DataRow(row))?;
+        EncodedSets::Multi(sets) => {
+            for (result, rows) in out.earlier.iter().chain([&out.result]).zip(sets) {
+                if let StatementResult::Rows { columns, .. } = result {
+                    io.send_row_description(columns, &out.result_formats)?;
+                }
+                for row in rows {
+                    io.send(&Backend::DataRow(row))?;
+                }
+            }
         }
     }
     match &out.result {
         StatementResult::Empty => io.send(&Backend::EmptyQueryResponse)?,
         StatementResult::Command { tag } | StatementResult::Rows { tag, .. } => {
-            io.send(&Backend::CommandComplete { tag: tag.clone() })?
+            io.send_command_complete(tag)?
         }
     }
     reporter.note_all(&out.param_status);
@@ -155,7 +183,7 @@ pub fn finish_cycle(io: &mut ConnIo, reporter: &mut ParamReporter, status: TxnSt
     for message in reporter.drain() {
         io.send(&message)?;
     }
-    io.send(&Backend::ready(status))?;
+    io.send_ready(status)?;
     io.flush()
 }
 

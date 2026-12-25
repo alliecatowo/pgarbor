@@ -286,6 +286,7 @@ pub(crate) fn in_own_snapshot<T>(
         // Where rows have left the query around it, only this statement can be run again.
         let left = cx.txn.set_output_left(false);
         let writes = cx.txn.writes_so_far();
+        let inval_before = cx.stmt.inval_epoch;
         let attempted = crate::restart::attempt(cx, |cx| left || cx.txn.writes_so_far() == writes, &mut statement);
         cx.txn.set_output_left(left);
         let (out, again) = match attempted {
@@ -295,8 +296,10 @@ pub(crate) fn in_own_snapshot<T>(
         cx.stmt.catalog_behind = behind;
         let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
         let out = out.and_then(|value| popped.map(|()| value));
-        // What the statement itself did to the catalog stays.
+        // What the statement itself did to the catalog stays, as do invalidations accepted by a
+        // relation lock (`LOCK TABLE`, PG `AcceptInvalidationMessages`).
         if let Some((env, followed)) = caller
+            && cx.stmt.inval_epoch == inval_before
             && cx.se.env.snapshot().ptr_eq(&followed)
         {
             cx.se.env = cx.se.env.with_snapshot(env);
@@ -426,6 +429,11 @@ impl QueryCursor {
         self.0.desc.iter().map(|c| c.type_id.oid).collect()
     }
 
+    /// Result column types with their modifiers.
+    pub fn column_types(&self) -> Vec<TypeId> {
+        self.0.desc.iter().map(|c| c.type_id).collect()
+    }
+
     /// The next `max_rows` rows (`None` = all); empty once the query is finished.
     pub fn fetch(&mut self, cx: &mut ExecContext, max_rows: Option<usize>) -> Result<Vec<Vec<Datum>>> {
         // The query takes no parameters, whatever the calling statement has.
@@ -534,6 +542,21 @@ pub fn set_setting(cx: &mut ExecContext, name: &str, value: &str, local: bool) -
     Ok(value.to_string())
 }
 
+/// `RESET name` / `SET name TO DEFAULT` in a function.
+fn reset_setting(cx: &mut ExecContext, name: &str, local: bool) -> Result<()> {
+    if name.eq_ignore_ascii_case("role") {
+        return reset_role(cx, local);
+    }
+    if name.eq_ignore_ascii_case("session_authorization") {
+        reject_restricted_identity_change(cx, "session_authorization")?;
+        return Err(PgError::unimplemented("EXE-06", "RESET SESSION AUTHORIZATION inside a function"));
+    }
+    let rights = ParameterRights::of(&cx.se.env)?;
+    cx.se.guc.set_parameter_rights(rights);
+    cx.se.guc.reset_to_default(name, local)?;
+    refresh_search_path(cx, name)
+}
+
 /// Put back the value a function's `SET` clause replaced. The value was in force before, so the current user
 /// needs no right to set it.
 pub(crate) fn restore_setting(cx: &mut ExecContext, name: &str, value: &str) -> Result<()> {
@@ -577,12 +600,12 @@ pub(crate) fn restricted_operation(cx: &ExecContext, command: &str) -> Result<()
 }
 
 /// `RESET ROLE`: back to the role of the login (a stored or startup `role` setting), which was authorized then.
-fn reset_role(cx: &mut ExecContext) -> Result<()> {
+fn reset_role(cx: &mut ExecContext, local: bool) -> Result<()> {
     reject_restricted_identity_change(cx, "role")?;
     let value = cx.se.guc.reset_value("role").unwrap_or_else(|| "none".to_string());
     // The login recorded the role's OID, which still names it after a rename.
     let user = cx.se.guc.connection_value("role_oid").and_then(|v| v.parse().ok()).unwrap_or(0);
-    switch_role(cx, &value, user, false)
+    switch_role(cx, &value, user, local)
 }
 
 /// Act as `user`, with `value` as the `role` setting. The caller has authorized it.
@@ -616,9 +639,7 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
                 SetValue::Values(v) => {
                     set_setting(cx, &s.name, &v.join(", "), local)?;
                 }
-                SetValue::Default => {
-                    return Err(PgError::unimplemented("EXE-06", "SET ... TO DEFAULT inside a function"));
-                }
+                SetValue::Default => reset_setting(cx, &s.name, local)?,
                 SetValue::FromCurrent => {}
             }
             Ok(Some(SpiResult { tag: "SET".into(), ..SpiResult::default() }))
@@ -681,8 +702,8 @@ fn session_statement(cx: &mut ExecContext, stmt: &BoundStatement) -> Result<Opti
             reject_restricted_identity_change(cx, "session_authorization")?;
             Err(PgError::unimplemented("EXE-06", "SET SESSION AUTHORIZATION inside a function"))
         }
-        S::Reset(Some(name)) if name == "role" => {
-            reset_role(cx)?;
+        S::Reset(Some(name)) => {
+            reset_setting(cx, name, false)?;
             Ok(Some(SpiResult { tag: "RESET".into(), ..SpiResult::default() }))
         }
         S::Load(_) => Err(PgError::unimplemented("SQL-14", "LOAD inside a function")),

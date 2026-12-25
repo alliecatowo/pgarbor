@@ -25,9 +25,10 @@
 //!   custom_plans`.
 //! - **pg_cursors**: `session.cursors()?`: `name, statement, is_holdable, is_binary, is_scrollable,
 //!   creation_time`.
-//! - **pg_stat_ssl** / **pg_stat_gssapi**: one row per activity row (`pid`, `ssl`/`gss_authenticated`
-//!   false, all other columns NULL; `gss_authenticated` false, `encrypted` false): PGArbor has no TLS or
-//!   GSS in v1.
+//! - **pg_stat_ssl**: one row per activity row (`pid`, `ssl`, `version`, `cipher`, `bits`,
+//!   `client_dn`, `client_serial`, `issuer_dn`) populated from `ActivityRow::ssl` when TLS is active.
+//! - **pg_stat_gssapi**: one row per activity row (`gss_authenticated` false, `encrypted` false):
+//!   PGArbor has no GSSAPI in v1.
 use super::rowbuild::{d, RowBuilder};
 use super::{Row, ScanContext, ScanRequest, VirtualRelation};
 use crate::builtin::relid;
@@ -310,6 +311,133 @@ impl VirtualRelation for PgCursors {
     }
 }
 
+/// Producer for `pg_backend_memory_contexts`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgBackendMemoryContexts;
+
+impl VirtualRelation for PgBackendMemoryContexts {
+    fn oid(&self) -> Oid {
+        relid::PG_BACKEND_MEMORY_CONTEXTS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let contexts = ctx.session.memory_contexts()?;
+        let mut rows = Vec::with_capacity(contexts.len());
+        let mut path: Vec<i32> = Vec::new();
+        for (i, c) in contexts.iter().enumerate() {
+            let depth = c.level.max(1) as usize;
+            let parent_len = depth.saturating_sub(1).min(path.len());
+            path.truncate(parent_len);
+            path.push(i32::try_from(i + 1).unwrap_or(i32::MAX));
+            let size = |v: u64| d::int8(i64::try_from(v).unwrap_or(i64::MAX));
+            let mut b = RowBuilder::new(schema);
+            b.set("name", d::text(c.name))
+                .set("ident", c.ident.as_deref().map_or(Datum::Null, d::text))
+                .set("type", d::text(c.kind))
+                .set("level", d::int4(path.len() as i32))
+                .set("path", Datum::array(pgarbor_types::Array::from_vec(pgarbor_types::oids::INT4, path.iter().copied().map(Datum::Int4).collect())))
+                .set("total_bytes", size(c.bytes))
+                .set("total_nblocks", size(c.blocks))
+                .set("free_bytes", size(c.free_bytes))
+                .set("free_chunks", size(c.free_chunks))
+                .set("used_bytes", size(c.bytes.saturating_sub(c.free_bytes)));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_hba_file_rules`: reports the default local trust authentication rules when no
+/// custom `pg_hba.conf` is loaded, matching PostgreSQL's `initdb` defaults.
+#[derive(Clone, Copy, Debug)]
+pub struct PgHbaFileRules;
+
+impl VirtualRelation for PgHbaFileRules {
+    fn oid(&self) -> Oid {
+        relid::PG_HBA_FILE_RULES
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let file_name = ctx
+            .session
+            .database_file()
+            .and_then(|p| p.parent().map(|dir| dir.join("pg_hba.conf").to_string_lossy().into_owned()))
+            .unwrap_or_else(|| "pg_hba.conf".to_string());
+        let all = vec!["all".to_string()];
+        let rules: &[(i32, i32, &str, Option<&str>, Option<&str>, &str)] = &[
+            (1, 1, "local", None, None, "trust"),
+            (2, 2, "host", Some("127.0.0.1"), Some("255.255.255.255"), "trust"),
+            (3, 3, "host", Some("::1"), Some("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), "trust"),
+        ];
+        let mut rows = Vec::with_capacity(rules.len());
+        for &(rule_number, line_number, conn_type, address, netmask, auth_method) in rules {
+            let mut b = RowBuilder::new(schema);
+            b.set("rule_number", d::int4(rule_number))
+                .set("file_name", d::text(&file_name))
+                .set("line_number", d::int4(line_number))
+                .set("type", d::text(conn_type))
+                .set("database", d::text_array(&all))
+                .set("user_name", d::text_array(&all))
+                .set("address", d::opt_text(address))
+                .set("netmask", d::opt_text(netmask))
+                .set("auth_method", d::text(auth_method))
+                .set("options", Datum::Null)
+                .set("error", Datum::Null);
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_replication_origin`.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOrigin;
+
+impl VirtualRelation for PgReplicationOrigin {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let mut rows = Vec::new();
+        for origin in ctx.env.snapshot().data().replication_origins.values() {
+            let mut b = RowBuilder::new(schema);
+            b.set("roident", Datum::Oid(origin.oid)).set("roname", d::text(&origin.name));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
+/// Producer for `pg_replication_origin_status`: the origins that have progress.
+#[derive(Clone, Copy, Debug)]
+pub struct PgReplicationOriginStatus;
+
+impl VirtualRelation for PgReplicationOriginStatus {
+    fn oid(&self) -> Oid {
+        relid::PG_REPLICATION_ORIGIN_STATUS
+    }
+    fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let _ = req;
+        let schema = self.schema()?;
+        let origins = &ctx.env.snapshot().data().replication_origins;
+        let mut rows = Vec::new();
+        for (id, remote, local) in ctx.session.replication_progress()? {
+            let Some(origin) = origins.get(&id) else { continue };
+            let mut b = RowBuilder::new(schema);
+            b.set("local_id", Datum::Oid(id))
+                .set("external_id", d::text(&origin.name))
+                .set("remote_lsn", Datum::Int8(remote as i64))
+                .set("local_lsn", Datum::Int8(local as i64));
+            rows.push(b.finish()?);
+        }
+        Ok(rows)
+    }
+}
+
 /// Producer for `pg_timezone_names`.
 #[derive(Clone, Copy, Debug)]
 pub struct PgTimezoneNames;
@@ -368,6 +496,13 @@ fn set_zone(b: &mut RowBuilder, z: &tz::ZoneListing) {
 #[derive(Clone, Copy, Debug)]
 pub struct PgStatSsl;
 
+fn opt_numeric_str(s: Option<&str>) -> Datum {
+    match s.and_then(|text| pgarbor_types::numeric::io::parse_numeric(text).ok()) {
+        Some(n) => Datum::Numeric(n),
+        None => Datum::Null,
+    }
+}
+
 impl VirtualRelation for PgStatSsl {
     fn oid(&self) -> Oid {
         relid::PG_STAT_SSL
@@ -378,9 +513,22 @@ impl VirtualRelation for PgStatSsl {
         let activity = ctx.session.activity()?;
         let mut rows = Vec::with_capacity(activity.len());
         for a in &activity {
-            // No TLS in v1: `ssl` is false and every other column stays NULL.
             let mut b = RowBuilder::new(schema);
-            b.set("pid", d::int4(a.pid)).set("ssl", d::bool_(false));
+            match &a.ssl {
+                Some(ssl) => {
+                    b.set("pid", d::int4(a.pid))
+                        .set("ssl", d::bool_(true))
+                        .set("version", d::text(&ssl.version))
+                        .set("cipher", d::text(&ssl.cipher))
+                        .set("bits", d::int4(ssl.bits))
+                        .set("client_dn", d::opt_text(ssl.client_dn.as_deref()))
+                        .set("client_serial", opt_numeric_str(ssl.client_serial.as_deref()))
+                        .set("issuer_dn", d::opt_text(ssl.issuer_dn.as_deref()));
+                }
+                None => {
+                    b.set("pid", d::int4(a.pid)).set("ssl", d::bool_(false));
+                }
+            }
             rows.push(b.finish()?);
         }
         Ok(rows)
@@ -423,6 +571,10 @@ pub static RELATIONS: &[&dyn VirtualRelation] = &[
     &PgPreparedStatements,
     &PgPreparedXacts,
     &PgCursors,
+    &PgBackendMemoryContexts,
+    &PgHbaFileRules,
+    &PgReplicationOrigin,
+    &PgReplicationOriginStatus,
     &PgStatSsl,
     &PgStatGssapi,
     &PgTimezoneNames,
@@ -658,6 +810,32 @@ mod tests {
         assert!(matches!(&gss[0][1], Datum::Bool(false)));
         assert!(matches!(&gss[0][2], Datum::Null));
         assert!(matches!(&gss[0][3], Datum::Bool(false)));
+
+        let tls_session = FixedSession {
+            activity: vec![ActivityRow {
+                pid: 9,
+                ssl: Some(crate::session::SslInfo {
+                    version: "TLSv1.3".to_string(),
+                    cipher: "TLS_AES_256_GCM_SHA384".to_string(),
+                    bits: 256,
+                    client_dn: Some("/CN=alice".to_string()),
+                    client_serial: Some("42".to_string()),
+                    issuer_dn: Some("/CN=test-ca".to_string()),
+                }),
+                ..ActivityRow::default()
+            }],
+            ..FixedSession::default()
+        };
+        let tls_rows = PgStatSsl.scan(&ctx(&env, &tls_session, &io), &ScanRequest::all())?;
+        assert_eq!(tls_rows.len(), 1);
+        assert!(matches!(&tls_rows[0][0], Datum::Int4(9)));
+        assert!(matches!(&tls_rows[0][1], Datum::Bool(true)));
+        assert!(matches!(&tls_rows[0][2], Datum::Text(v) if v == "TLSv1.3"));
+        assert!(matches!(&tls_rows[0][3], Datum::Text(v) if v == "TLS_AES_256_GCM_SHA384"));
+        assert!(matches!(&tls_rows[0][4], Datum::Int4(256)));
+        assert!(matches!(&tls_rows[0][5], Datum::Text(v) if v == "/CN=alice"));
+        assert!(matches!(&tls_rows[0][6], Datum::Numeric(_)));
+        assert!(matches!(&tls_rows[0][7], Datum::Text(v) if v == "/CN=test-ca"));
         Ok(())
     }
 }

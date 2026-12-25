@@ -16,6 +16,7 @@ use crate::reports::{BranchRow, BranchSpaceRow};
 
 pub mod basic;
 pub mod detach_export;
+pub mod dx;
 pub mod apply;
 pub mod diff;
 pub mod exec;
@@ -24,6 +25,7 @@ pub mod link;
 pub mod reset_compare;
 pub mod snapshot;
 pub mod tree;
+pub mod url;
 
 /// Route a `branch` subcommand.
 pub fn run(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
@@ -43,6 +45,9 @@ fn served_next_step(mut error: CliError, cmd: &BranchCommand) -> CliError {
             | BranchCommand::ReleaseFork(_)
             | BranchCommand::Detach(_)
             | BranchCommand::Export(_)
+            | BranchCommand::Protect(_)
+            | BranchCommand::Unprotect(_)
+            | BranchCommand::Sweep(_)
     );
     if owns_file && error.exit == Exit::LOCKED && error.message.starts_with("database file ") {
         error.hint = Some("stop the process that has the file open, then run this command again".to_string());
@@ -78,6 +83,10 @@ fn dispatch(ctx: &mut Ctx, cmd: &BranchCommand) -> CliResult<Exit> {
         BranchCommand::Restore(a) => basic::restore(ctx, a),
         BranchCommand::Purge(a) => basic::purge(ctx, a),
         BranchCommand::SetDefault(a) => basic::set_default(ctx, a),
+        BranchCommand::Protect(a) => dx::set_protected(ctx, &a.db, &a.name, true),
+        BranchCommand::Unprotect(a) => dx::set_protected(ctx, &a.db, &a.name, false),
+        BranchCommand::Sweep(a) => dx::sweep(ctx, &a.db, a.now),
+        BranchCommand::Url(a) => url::run(ctx, &a.name, &a.db, &a.user, &a.database, &a.host),
     }
 }
 

@@ -74,6 +74,7 @@ use pgarbor_common::{Oid, Result};
 use pgarbor_types::context::IoConfig;
 use pgarbor_types::{Datum, TypeEnv};
 use crate::env::CatalogEnv;
+use std::ops::ControlFlow;
 
 /// Producer for `pg_namespace`.
 #[derive(Clone, Copy, Debug)]
@@ -97,9 +98,27 @@ impl VirtualRelation for PgClass {
         relid::PG_CLASS
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
-        class_entries(snap, req).iter().map(|e| class_row(snap, ctx, e, schema)).collect()
+        for e in class_entries(snap, req) {
+            if emit(class_row(snap, ctx, &e, schema)?)?.is_break() {
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 }
 
@@ -571,6 +590,9 @@ fn sequence_class_cols(seq: &Sequence) -> ClassCols {
 fn partition_bound_datum(snap: &CatalogSnapshot, env: &CatalogEnv, io: &IoConfig, rel: &Relation) -> Result<Datum> {
     let Some((parent, text)) = &rel.partition_of else { return Ok(Datum::Null) };
     let Some(parent) = snap.relation(*parent) else { return Ok(Datum::Null) };
+    if let Some(tree) = crate::nodetree::partition_bound(env, parent, text) {
+        return Ok(d::text(&tree));
+    }
     let bound = crate::partition::PartitionBound::parse(text)?;
     Ok(d::text(&bound.to_sql_in(env, &crate::partition::key_types(parent), io)))
 }
@@ -579,6 +601,10 @@ fn class_row(snap: &CatalogSnapshot, ctx: &ScanContext, entry: &ClassEntry<'_>, 
     let cols = match *entry {
         ClassEntry::System(r) => {
             let mut c = system_class_cols(r);
+            // A superuser's UPDATE of the size.
+            if let Some(stats) = snap.relation_stats(r.oid) {
+                (c.relpages, c.reltuples, c.relallvisible) = (stats.pages, stats.tuples, stats.all_visible);
+            }
             if c.relfrozenxid != 0 {
                 c.relfrozenxid = oid_of(snap.catalog_relfrozenxid(ctx.env.database(), ctx.session.oldest_xid()));
             }
@@ -694,7 +720,11 @@ fn pg_rewrite_rows(ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
         .collect();
     for rel in snap.user_relations() {
         for r in &rel.rules {
-            let qual = r.qual.clone().unwrap_or_else(|| "<>".to_string());
+            // A condition reads `old` and `new`, as a trigger's WHEN does.
+            let qual = r.qual.as_ref().map_or_else(|| "<>".to_string(), |q| {
+                let stored = crate::StoredExpr { sql: q.clone(), ..crate::StoredExpr::default() };
+                ctx.env.tree_stored(crate::printer::TextOwner::Trigger(rel.oid), &stored, None)
+            });
             rules.push((r.oid, r.name.clone(), rel.oid, r.event, r.enabled, r.instead, qual, r.actions.join("; ")));
         }
     }

@@ -47,7 +47,20 @@ use crate::pager::{PageSink, PageSource, Pager};
 use pgarbor_common::{CommitSeq, KvIter, PageId, PgError, Result};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
+
+// CONTRACT
+/// Saved boundary inside a [`WriteTxn`] after freezing earlier pages, allowing a failed member's
+/// changes to be rolled back without disturbing earlier frozen members in the same write txn.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WriteCheckpoint {
+    directory_root: PageId,
+    next_page: u64,
+    frozen_page: u64,
+    released_shared: u64,
+    required_features: u64,
+}
 
 // CONTRACT
 /// The container's single writer. Holds the writer mutex until committed or dropped. Not `Send`
@@ -57,10 +70,13 @@ pub struct WriteTxn<'c> {
     pub(crate) guard: MutexGuard<'c, WriterState>,
     pub(crate) pager: Arc<Pager>,
     pub(crate) base: Superblock,
-    pub(crate) base_slot: usize,
     /// `base.commit_seq + 1`; stamped into every page header this txn writes.
     pub(crate) commit_seq: CommitSeq,
     pub(crate) directory_root: PageId,
+    /// Highest page id frozen against in-place CoW overwrite or reuse in this txn.
+    /// Starts at `base.page_count`; advances on [`WriteTxn::freeze_private`] so later
+    /// members in a group commit cannot overwrite an earlier member's pages.
+    pub(crate) frozen_page: u64,
     /// Next never-allocated id (starts at `base.page_count + 1`).
     pub(crate) next_page: u64,
     pub(crate) dirty: HashMap<u64, PageRef>,
@@ -80,6 +96,7 @@ impl std::fmt::Debug for WriteTxn<'_> {
         f.debug_struct("WriteTxn")
             .field("base_seq", &self.base.commit_seq)
             .field("directory_root", &self.directory_root)
+            .field("frozen_page", &self.frozen_page)
             .field("next_page", &self.next_page)
             .field("dirty", &self.dirty.len())
             .field("spilled", &self.spilled.len())
@@ -91,10 +108,12 @@ impl<'c> WriteTxn<'c> {
     /// Acquire the writer mutex (blocking) and snapshot the published state.
     pub(crate) fn begin(inner: &'c ContainerInner) -> Result<WriteTxn<'c>> {
         inner.check_writable()?;
-        let guard = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         // Another writer may have poisoned the container while we waited.
         inner.check_writable()?;
         let st = inner.current();
+        guard.sync_after_compaction(&st);
+        inner.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
         if st.sb.commit_seq.0 >= u64::MAX - 1 {
             return Err(error::corrupt("commit sequence exhausted"));
         }
@@ -103,9 +122,9 @@ impl<'c> WriteTxn<'c> {
             guard,
             pager: st.pager,
             base: st.sb,
-            base_slot: st.slot,
             commit_seq: CommitSeq(st.sb.commit_seq.0 + 1),
             directory_root: st.sb.directory_root,
+            frozen_page: st.sb.page_count,
             next_page: st.sb.page_count + 1,
             dirty: HashMap::new(),
             spilled: HashSet::new(),
@@ -141,6 +160,49 @@ impl<'c> WriteTxn<'c> {
     }
     pub fn spilled_pages(&self) -> usize {
         self.spilled.len()
+    }
+    /// Highest page id currently frozen against in-place CoW overwrite or reuse.
+    pub fn frozen_page(&self) -> u64 {
+        self.frozen_page
+    }
+    /// Freeze all pages allocated so far in this txn so subsequent writes cannot overwrite or
+    /// reuse them in place. Called between group-commit batch members.
+    pub fn freeze_private(&mut self) {
+        self.frozen_page = self.next_page.saturating_sub(1);
+        self.free_private.clear();
+    }
+    /// Freeze any unfrozen private pages and capture a rollback checkpoint.
+    pub fn checkpoint(&mut self) -> WriteCheckpoint {
+        self.freeze_private();
+        WriteCheckpoint {
+            directory_root: self.directory_root,
+            next_page: self.next_page,
+            frozen_page: self.frozen_page,
+            released_shared: self.released_shared,
+            required_features: self.required_features,
+        }
+    }
+    /// Restore the txn to `cp`, discarding dirty/spilled pages allocated at or above
+    /// `cp.next_page` while preserving all committed and earlier frozen pages.
+    pub fn rollback_to(&mut self, cp: WriteCheckpoint) {
+        let cutoff = cp.next_page;
+        let mut removed_bytes = 0usize;
+        self.dirty.retain(|&id, page| {
+            if id >= cutoff {
+                removed_bytes += page.payload.len();
+                false
+            } else {
+                true
+            }
+        });
+        self.dirty_bytes = self.dirty_bytes.saturating_sub(removed_bytes);
+        self.spilled.retain(|&id| id < cutoff);
+        self.free_private.clear();
+        self.directory_root = cp.directory_root;
+        self.next_page = cp.next_page;
+        self.frozen_page = cp.frozen_page;
+        self.released_shared = cp.released_shared;
+        self.required_features = cp.required_features;
     }
 
     /// This commit writes data that only builds knowing `bits` can read: mark the file with it.
@@ -182,12 +244,37 @@ impl<'c> WriteTxn<'c> {
         Ok(r)
     }
     /// Apply an overlay/batch to a tree (pgarbor-core commit path).
+    /// Order: `range_deletes`, then `sorted_runs`, then point `ops`.
     pub fn apply(&mut self, root: PageId, batch: &WriteBatch) -> Result<PageId> {
+        let mut root = root;
+        for (start, end) in batch.range_deletes() {
+            root = self
+                .delete_range(root, Bound::Included(start.as_slice()), Bound::Excluded(end.as_slice()))?
+                .root;
+        }
         let mut long = false;
-        let r = long_key::apply_batch(self, root, batch, &mut long)?;
+        let ps = self.pager.page_size();
+        for run in batch.sorted_runs() {
+            if run.is_empty() {
+                continue;
+            }
+            if (0..run.len()).any(|i| long_key::is_long(ps, run.key_at(i))) {
+                let mut tmp = WriteBatch::new();
+                for i in 0..run.len() {
+                    let (k, v) = run.entry_at(i);
+                    tmp.put(k, v);
+                }
+                root = long_key::apply_batch(self, root, &tmp, &mut long)?;
+            } else {
+                root = btree::bulk::apply_sorted_run(self, root, run)?;
+            }
+        }
+        if !batch.as_map().is_empty() {
+            root = long_key::apply_batch(self, root, batch, &mut long)?;
+        }
         self.note_long_key(long);
         self.maybe_spill()?;
-        Ok(r)
+        Ok(root)
     }
     /// Bulk-build a new tree from strictly ascending pairs (e.g. CREATE INDEX).
     pub fn build_tree(&mut self, items: &mut dyn Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>) -> Result<PageId> {
@@ -237,9 +324,17 @@ impl<'c> WriteTxn<'c> {
 
     /// Run the commit protocol described in the module docs. Consumes the txn (the writer mutex is
     /// released on return, success or failure).
+    ///
+    /// Always writes the new superblock into `1 - durable_slot` and syncs both this transaction's
+    /// pages and any earlier deferred commits in one barrier. When this transaction has no dirty
+    /// pages itself but earlier deferred commits are pending, flushes them durably.
     pub fn commit(mut self) -> Result<CommitSeq> {
-        // Step 0: nothing to do.
+        // Step 0: nothing to do (flush earlier deferred commits if any are pending).
         if self.dirty.is_empty() && self.spilled.is_empty() && self.directory_root == self.base.directory_root {
+            if self.guard.pending_durable.is_some() {
+                self.inner.flush_durable_locked(&mut self.guard, &self.pager)?;
+                return Ok(self.guard.durable_sb.commit_seq);
+            }
             return Ok(self.base.commit_seq);
         }
         // Step 1: final page count.
@@ -253,23 +348,27 @@ impl<'c> WriteTxn<'c> {
         let page_count = self.base.page_count.max(highest);
         let ps = self.pager.page_size();
 
-        // Step 2: encode and write the still-dirty pages. Failure does not poison.
+        // Step 2: encode this txn's still-dirty pages and write them together with ALL pending
+        // deferred pages in one sorted, coalesced batch (strictly past `durable_sb.page_count`).
+        // Failure does not poison and leaves the deferred map intact.
         let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
         for (id, page) in self.dirty.iter() {
             images.push((PageId(*id), encode_page(ps, page)?));
         }
-        self.pager.write_pages(&mut images)?;
+        self.pager.flush_deferred_with(&mut images)?;
         drop(images);
 
-        // Step 3: make the pages durable before the superblock can reference them.
+        // Step 3: make all pages (this txn's and any earlier deferred commits') durable before the
+        // superblock can reference them.
         if self.inner.syncing()
             && let Err(e) = self.pager.sync_data() {
                 self.inner.poison(format!("fsync after page writes failed: {}", e.message));
                 return Err(e);
             }
 
-        // Step 4: write the new superblock into the inactive slot.
-        let new_slot = 1 - self.base_slot;
+        // Step 4: write the new superblock into the inactive durable slot (never overwriting
+        // `durable_slot`, even if earlier deferred commits advanced in-memory state).
+        let new_slot = 1 - self.guard.durable_slot;
         let new_sb = Superblock {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
@@ -304,7 +403,11 @@ impl<'c> WriteTxn<'c> {
             c.extend_bytes += grown * u64::from(ps);
         });
 
-        // Step 6: publish.
+        // Step 6: publish and advance durable tracking.
+        self.guard.durable_slot = new_slot;
+        self.guard.durable_sb = new_sb;
+        self.guard.pending_durable = None;
+        self.inner.has_pending.store(false, Ordering::Release);
         self.inner.publish(crate::container::handle::ContainerState {
             pager: self.pager.clone(),
             sb: new_sb,
@@ -319,6 +422,95 @@ impl<'c> WriteTxn<'c> {
         }
 
         // Step 8.
+        Ok(new_sb.commit_seq)
+    }
+
+    /// Crash-safe deferred commit (`synchronous_commit = off`): buffers dirty pages in the pager's
+    /// pinned in-memory deferred map (skipping CRC32C encoding and `pwrite` until buffered bytes
+    /// exceed `DEFERRED_FLUSH_BYTES` or a durability barrier runs), warms the cache, updates the
+    /// in-memory published `ContainerState` so in-process readers see the commit immediately,
+    /// records `pending_durable`, and skips BOTH `sync_data` calls AND `write_slot`.
+    ///
+    /// On a hard crash before [`Container::flush_durable`] or a syncing [`WriteTxn::commit`],
+    /// disk holds only `durable_sb` whose pages were already synced -> zero corruption.
+    pub fn commit_deferred(mut self) -> Result<CommitSeq> {
+        // Step 0: nothing to do.
+        if self.dirty.is_empty() && self.spilled.is_empty() && self.directory_root == self.base.directory_root {
+            return Ok(self.base.commit_seq);
+        }
+        // Step 1: final page count (strictly monotonic so deferred writes never overlap durable pages).
+        let highest = self
+            .dirty
+            .keys()
+            .copied()
+            .chain(self.spilled.iter().copied())
+            .max()
+            .unwrap_or(0);
+        let page_count = self.base.page_count.max(highest);
+        let ps = self.pager.page_size();
+
+        // Step 2: pin dirty pages in memory, flushing deferred pages to disk only once the
+        // in-memory buffer would exceed `DEFERRED_FLUSH_BYTES` (16 MiB). Failure before staging
+        // leaves the container unpoisoned and prior commits intact.
+        let dirty = std::mem::take(&mut self.dirty);
+        let incoming_bytes = (dirty.len() as u64).saturating_mul(u64::from(ps));
+        let limit = crate::pager::pager::DEFERRED_FLUSH_BYTES as u64;
+        let mut flushed_to_disk = false;
+        if incoming_bytes > limit {
+            let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(dirty.len());
+            for (id, page) in dirty.iter() {
+                images.push((PageId(*id), encode_page(ps, page)?));
+            }
+            self.pager.flush_deferred_with(&mut images)?;
+            flushed_to_disk = true;
+        } else if !dirty.is_empty()
+            && self.pager.deferred_bytes().saturating_add(incoming_bytes) > limit
+        {
+            self.pager.flush_deferred()?;
+        }
+
+        // Steps 3-5 skipped intentionally: neither superblock slot is touched and no fsync runs.
+        let target_slot = 1 - self.guard.durable_slot;
+        let new_sb = Superblock {
+            commit_seq: self.commit_seq,
+            directory_root: self.directory_root,
+            page_count,
+            feature_flags: self.base.feature_flags
+                | FEATURE_ROW_PLACEMENT
+                | self.required_features,
+            ..self.base
+        };
+
+        let grown = u64::from(page_count.saturating_sub(self.base.page_count));
+        pgarbor_common::iocounts::note(|c| {
+            c.wal_records += 1;
+            c.wal_bytes += crate::format::consts::SUPERBLOCK_SLOT_SIZE as u64;
+            c.extends += grown;
+            c.extend_bytes += grown * u64::from(ps);
+        });
+
+        // Step 6: warm cache and pin pages in deferred map BEFORE publishing `new_sb`, so any
+        // concurrent reader observing `new_sb` sees every page either in memory or already on disk.
+        if flushed_to_disk {
+            for (_, page) in dirty {
+                let _ = self.pager.cache().insert(page);
+            }
+        } else if !dirty.is_empty() {
+            for page in dirty.values() {
+                let _ = self.pager.cache().insert(page.clone());
+            }
+            self.pager.stage_deferred(dirty);
+        }
+        self.guard.pending_durable = Some((target_slot, new_sb));
+        self.inner.has_pending.store(true, Ordering::Release);
+        self.inner.publish(crate::container::handle::ContainerState {
+            pager: self.pager.clone(),
+            sb: new_sb,
+            slot: target_slot,
+        });
+        self.guard.commits += 1;
+
+        // Step 7.
         Ok(new_sb.commit_seq)
     }
 
@@ -349,7 +541,7 @@ impl PageSource for WriteTxn<'_> {
             }
             return Ok(page);
         }
-        if self.is_private(id) {
+        if id.0 > self.base.page_count && id.0 < self.next_page {
             if let Some(p) = self.dirty.get(&id.0) {
                 return Ok(p.clone());
             }
@@ -410,7 +602,7 @@ impl PageSink for WriteTxn<'_> {
         Ok(())
     }
     fn is_private(&self, id: PageId) -> bool {
-        id.0 > self.base.page_count && id.0 < self.next_page
+        id.0 > self.frozen_page && id.0 < self.next_page
     }
     /// Private → remove from `dirty`/`spilled`, push onto `free_private`
     /// (`PgError::internal` on double release). Shared → `released_shared += 1`.
@@ -631,5 +823,68 @@ mod tests {
         assert!(w.read_page(a).is_err());
         assert_eq!(w.alloc_page().unwrap(), a);
         assert!(w.write_page(PageId(0), PageKind::Leaf, vec![]).is_err());
+    }
+
+    #[test]
+    fn freeze_private_prevents_in_place_overwrite_and_reuse() {
+        let (c, _) = make(64 << 20);
+        let mut w = c.begin_write().unwrap();
+        let r1 = w.put(PageId::NONE, b"k1", b"v1").unwrap().root;
+        let released = w.alloc_page().unwrap();
+        w.write_page(released, PageKind::Leaf, vec![9; 16]).unwrap();
+        w.release_page(released).unwrap();
+
+        let cp = w.checkpoint();
+        assert!(!w.is_private(r1));
+        assert!(!w.is_private(released));
+        assert!(w.write_page(r1, PageKind::Leaf, vec![0; 16]).is_err());
+        assert_eq!(w.get(r1, b"k1").unwrap(), Some(b"v1".to_vec()));
+
+        // Released id from before freeze is never reused; modifying the tree copies on write.
+        let r2 = w.put(r1, b"k2", b"v2").unwrap().root;
+        assert_ne!(r2, r1);
+        assert!(r2.0 >= cp.next_page);
+        assert_eq!(w.get(r1, b"k2").unwrap(), None);
+        assert_eq!(w.get(r2, b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(w.get(r2, b"k2").unwrap(), Some(b"v2".to_vec()));
+
+        // Releasing a frozen page is accounting-only and leaves it readable.
+        w.release_page(r1).unwrap();
+        assert_eq!(w.get(r1, b"k1").unwrap(), Some(b"v1".to_vec()));
+    }
+
+    #[test]
+    fn rollback_to_discards_only_failed_member_pages() {
+        let (c, _) = make(1);
+        let mut w = c.begin_write().unwrap();
+        let mut r1 = PageId::NONE;
+        for i in 0..10u32 {
+            r1 = w.put(r1, &i.to_be_bytes(), b"good").unwrap().root;
+        }
+        w.set_directory_root(r1);
+        let cp = w.checkpoint();
+        assert!(w.spilled_pages() > 0 || w.dirty_pages() > 0);
+
+        // Second member mutates (spilling pages past cp.next_page) then rolls back.
+        let mut r2 = r1;
+        for i in 10..40u32 {
+            r2 = w.put(r2, &i.to_be_bytes(), &[i as u8; 128]).unwrap().root;
+        }
+        w.set_directory_root(r2);
+        w.rollback_to(cp);
+        assert_eq!(w.directory_root(), r1);
+        assert_eq!(w.next_page, cp.next_page);
+        assert_eq!(w.frozen_page(), cp.frozen_page);
+        assert_eq!(w.get(r1, &0u32.to_be_bytes()).unwrap(), Some(b"good".to_vec()));
+        assert_eq!(w.get(r1, &25u32.to_be_bytes()).unwrap(), None);
+
+        // Third member applies cleanly on top of member 1's frozen root.
+        let r3 = w.put(r1, &99u32.to_be_bytes(), b"after").unwrap().root;
+        w.set_directory_root(r3);
+        w.commit().unwrap();
+        let snap = c.snapshot();
+        assert_eq!(snap.directory().get(&0u32.to_be_bytes()).unwrap(), Some(b"good".to_vec()));
+        assert_eq!(snap.directory().get(&25u32.to_be_bytes()).unwrap(), None);
+        assert_eq!(snap.directory().get(&99u32.to_be_bytes()).unwrap(), Some(b"after".to_vec()));
     }
 }

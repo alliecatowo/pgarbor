@@ -33,11 +33,14 @@
 //! same rowid (`rowstore::write_row`) after validating NOT NULL and CHECK; constraint failures abort the
 //! statement. Finally rebuild ALL indexes of the table: `delete_relation_data(index)` for each, then
 //! `index_maint::build_index`. Dropped columns stay NULL slots.
+use std::collections::HashMap;
+use std::ops::Bound;
 use std::rc::Rc;
 
 use pgarbor_core::later::StorageChange;
 use pgarbor_catalog::model::common::StoredExpr;
 use pgarbor_catalog::FollowUp;
+use pgarbor_common::kv::prefix_upper_bound;
 use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::sequence::SequenceParams;
 use pgarbor_sql::binder::target_table::type_default_of;
@@ -47,17 +50,21 @@ use pgarbor_types::range::{range_subtype_of, Range};
 use pgarbor_types::registry::base_type;
 use pgarbor_types::{Datum, TypeEnv, TypeId};
 
-use crate::analyze::sizes::{self, BuiltIndex, Origin};
+use crate::analyze::sizes::{self, BuiltIndex, HeapCount, Origin};
 use crate::constraints;
 use crate::context::{ExecContext, SessionEnv};
 use crate::ctas;
 use crate::error;
 use crate::eval;
 use crate::fk;
+use crate::index_build;
+use crate::index_key;
 use crate::index_maint;
+use crate::index_method;
 use crate::rowstore::{self, HeapCursor};
 use crate::runtime::{Executor, Runtime};
 use crate::tabledesc::{self, TableDesc};
+use crate::txn::kv_scan_vec;
 
 /// PG `AT_REWRITE_ACCESS_METHOD`.
 const REWRITE_ACCESS_METHOD: i32 = 8;
@@ -175,7 +182,29 @@ fn run_followups_on_rows(
     let foreign = |f: &&FollowUp| {
         scanned_table(f).is_some_and(|t| cx.se.env.snapshot().relation(t).is_some_and(|r| r.kind == pgarbor_catalog::RelKind::ForeignTable))
     };
-    let todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    let mut todo: Vec<&FollowUp> = follow_ups.iter().filter(|f| !creates(f) && !foreign(f)).collect();
+    // PG builds the indexes of ALTER TABLE in phase 2 and reads a table it does not rewrite in phase 3, so a
+    // duplicate is reported before a NULL or a failing CHECK; foreign keys come last.
+    let rewrites_table = |table: &Oid| follow_ups.iter().any(|f| matches!(f, FollowUp::RewriteTable { table: t } if t == table));
+    todo.sort_by_key(|f| match f {
+        FollowUp::ValidateNotNull { table, .. } | FollowUp::ValidateCheck { table, .. } if !rewrites_table(table) => 1,
+        FollowUp::ValidateForeignKey { .. } => 2,
+        _ => 0,
+    });
+    // Track ValidateNotNull columns for non-rewritten tables so a non-partial BuildIndex pass can
+    // fuse NULL detection while preserving phase-2 duplicate (23505) priority over phase-3 NULL (23502).
+    let mut pending_not_null: HashMap<Oid, Vec<i16>> = HashMap::new();
+    for fu in &todo {
+        if let FollowUp::ValidateNotNull { table, attnum } = fu
+            && !rewrites_table(table)
+        {
+            let cols = pending_not_null.entry(*table).or_default();
+            if !cols.contains(attnum) {
+                cols.push(*attnum);
+            }
+        }
+    }
+    let mut validated_not_null: HashMap<(Oid, i16), bool> = HashMap::new();
     for fu in todo {
         match fu {
             // These two take the `ExecContext` itself, so they run outside an `Executor`.
@@ -207,7 +236,20 @@ fn run_followups_on_rows(
                 sizes::record_rewrite(&mut *cx, *table, &built)?;
             }
             FollowUp::BuildIndex { index, table } => {
-                let built = with_executor(&mut *cx, |ex| build_one(ex, *table, *index))?;
+                let wanted_nn: Vec<i16> = pending_not_null
+                    .get(table)
+                    .map(|cols| {
+                        cols.iter()
+                            .copied()
+                            .filter(|a| !validated_not_null.contains_key(&(*table, *a)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (built, fused_nulls, precomputed_heap) =
+                    with_executor(&mut *cx, |ex| build_one_detailed(ex, *table, *index, &wanted_nn))?;
+                for (attnum, saw_null) in fused_nulls {
+                    validated_not_null.insert((*table, attnum), !saw_null);
+                }
                 // A rewrite gives the indexes this statement adds new storage as well.
                 // So does ALTER COLUMN TYPE to an index whose order it changes.
                 let rewrite = |f: &FollowUp| match f {
@@ -216,7 +258,15 @@ fn run_followups_on_rows(
                     _ => false,
                 };
                 let origin = if follow_ups.iter().any(rewrite) { Origin::Rebuilt } else { Origin::Created };
-                sizes::record_builds(&mut *cx, *table, &[built], origin)?;
+                sizes::record_builds_counted(&mut *cx, *table, &[built], origin, precomputed_heap)?;
+            }
+            FollowUp::ValidateNotNull { table, attnum } => {
+                let known = if !rewrites_table(table) {
+                    validated_not_null.get(&(*table, *attnum)).copied()
+                } else {
+                    None
+                };
+                with_executor(&mut *cx, |ex| validate_not_null(ex, *table, *attnum, known))?;
             }
             other => with_executor(&mut *cx, |ex| run_one(ex, other))?,
         }
@@ -225,16 +275,25 @@ fn run_followups_on_rows(
 }
 
 /// Every row of the rewritten `table` has a value of its own in each column (PG `RelationClearMissing`).
+/// Also drops the TOAST table when no live column still requires one (PG `make_new_heap`).
 fn forget_missing_values(cx: &mut ExecContext, table: Oid) -> Result<()> {
     let rel = cx.se.env.snapshot().relation(table).ok_or_else(|| error::relation_vanished(table))?;
-    if rel.columns.iter().all(|c| c.missing_value.is_none()) {
+    let clear_missing = rel.columns.iter().any(|c| c.missing_value.is_some());
+    let has_toast = rel.toast.is_some();
+    if !clear_missing && !has_toast {
         return Ok(());
     }
     crate::ddl_driver::run_ddl(cx, |ddl| {
-        ddl.update_relation(table, |r| {
-            r.columns.iter_mut().for_each(|c| c.missing_value = None);
-            Ok(())
-        })
+        if clear_missing {
+            ddl.update_relation(table, |r| {
+                r.columns.iter_mut().for_each(|c| c.missing_value = None);
+                Ok(())
+            })?;
+        }
+        if has_toast {
+            ddl.drop_unneeded_toast(table)?;
+        }
+        Ok(())
     })
     .map(|_| ())
 }
@@ -267,47 +326,131 @@ fn with_executor<T>(cx: &mut ExecContext, f: impl FnOnce(&mut Executor) -> Resul
     f(&mut ex)
 }
 
-fn build_one(ex: &mut Executor, table: Oid, index: Oid) -> Result<BuiltIndex> {
+fn build_one_detailed(
+    ex: &mut Executor,
+    table: Oid,
+    index: Oid,
+    track_null_attnums: &[i16],
+) -> Result<(BuiltIndex, Vec<(i16, bool)>, Option<Option<HeapCount>>)> {
     let td = tabledesc::build_table_desc(ex.se(), table)?;
     let idx = td
         .index(index)
         .ok_or_else(|| PgError::internal(format!("index {index} of relation {table} is not a maintained index")))?;
-    index_maint::build_index(ex, &td, idx)
+    let wants_hc = sizes::heap_count_wanted(ex.cx, table);
+    let prefix = index_key::index_prefix(idx.oid);
+    let upper = prefix_upper_bound(&prefix);
+    let upper_bound = match &upper {
+        Some(u) => Bound::Excluded(u.as_slice()),
+        None => Bound::Unbounded,
+    };
+    let can_detail = !index_method::handles(idx)
+        && kv_scan_vec(&*ex.txn(), Bound::Included(&prefix[..]), upper_bound, 1)?.is_empty();
+    if !can_detail {
+        let built = index_maint::build_index(ex, &td, idx)?;
+        let precomputed = if wants_hc { None } else { Some(None) };
+        return Ok((built, Vec::new(), precomputed));
+    }
+    let heap_spec = if wants_hc { sizes::heap_count_raw_spec(ex.cx, table, &td)? } else { None };
+    let env = &ex.cx.se.env;
+    let owner = env.snapshot().relation(td.oid).map_or_else(|| env.current_user(), |r| r.owner);
+    let rt = &mut *ex.rt;
+    let cx = &mut *ex.cx;
+    ctas::with_restricted_search_path(cx, owner, true, |cx| {
+        let mut ex = Executor::new(rt, cx);
+        if !idx.exclusion.is_empty() {
+            crate::exclusion::check_all(&mut ex, &td, idx)?;
+        }
+        let detailed = index_build::build_sorted_btree_index_detailed(
+            &mut ex,
+            &td,
+            idx,
+            true,
+            true,
+            heap_spec,
+            track_null_attnums,
+        )?;
+        let dedup_pages = crate::relsize::dedup_build_pages(&mut ex, idx, detailed.stats.avg_key_width)?;
+        let built = BuiltIndex {
+            index: idx.oid,
+            method: idx.method,
+            entries: detailed.stats.entries,
+            key_size: detailed.stats.avg_key_width,
+            dedup_pages,
+        };
+        let precomputed_heap = if !wants_hc {
+            Some(None)
+        } else if let Some((pages, tuples)) = detailed.heap_count {
+            Some(sizes::heap_count_finish(ex.cx, table, pages, tuples, 0)?)
+        } else {
+            None
+        };
+        Ok((built, detailed.fused_nulls, precomputed_heap))
+    })
+}
+
+fn validate_not_null(ex: &mut Executor, table: Oid, attnum: i16, known_ok: Option<bool>) -> Result<()> {
+    if known_ok == Some(true) {
+        return Ok(());
+    }
+    let td = tabledesc::build_table_desc(ex.se(), table)?;
+    let col = td.col(attnum).ok_or_else(|| {
+        PgError::internal(format!("attnum {attnum} of relation {table} does not exist"))
+    })?;
+    if known_ok == Some(false) {
+        return Err(error::column_contains_nulls(&td.schema, &td.name, &col.name));
+    }
+    let slot = slot_index(attnum)?;
+    // A VIRTUAL generated column stores no value: its NULL-ness is that of its expression.
+    let virtual_expr = if col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
+        let expr = td.virtual_not_null.iter().find(|(s, _)| *s == slot).map(|(_, e)| e);
+        Some(expr.ok_or_else(|| {
+            PgError::internal(format!("virtual column {attnum} of relation {table} has no generation expression"))
+        })?)
+    } else {
+        None
+    };
+    if virtual_expr.is_none()
+        && td.renamed_labels.is_none()
+        && let Some(saw_null) = index_build::validate_not_null_raw(ex, &td, attnum)?
+    {
+        return if saw_null {
+            Err(error::column_contains_nulls(&td.schema, &td.name, &col.name))
+        } else {
+            Ok(())
+        };
+    }
+    let needed = if virtual_expr.is_none() {
+        let mut mask = vec![false; td.ncols()];
+        if let Some(flag) = mask.get_mut(slot) {
+            *flag = true;
+        }
+        Some(mask)
+    } else {
+        None
+    };
+    let mut cursor = HeapCursor::new(table);
+    let mut counter: u32 = 0;
+    while let Some((_rowid, row)) = cursor.next(ex, &td, needed.as_deref())? {
+        ex.tick(&mut counter)?;
+        let is_null = match virtual_expr {
+            Some(expr) => eval::eval(ex, expr, &row)?.is_null(),
+            None => match row.get(slot) {
+                Some(d) => d.is_null(),
+                None => true,
+            },
+        };
+        if is_null {
+            return Err(error::column_contains_nulls(&td.schema, &td.name, &col.name));
+        }
+    }
+    Ok(())
 }
 
 /// Execute one follow-up that needs only the executor and records nothing in the catalog.
 fn run_one(ex: &mut Executor, fu: &FollowUp) -> Result<()> {
     match fu {
         FollowUp::ValidateNotNull { table, attnum } => {
-            let td = tabledesc::build_table_desc(ex.se(), *table)?;
-            let col = td.col(*attnum).ok_or_else(|| {
-                PgError::internal(format!("attnum {attnum} of relation {table} does not exist"))
-            })?;
-            let slot = slot_index(*attnum)?;
-            // A VIRTUAL generated column stores no value: its NULL-ness is that of its expression.
-            let virtual_expr = if col.generated == Some(pgarbor_catalog::model::GeneratedKind::Virtual) {
-                let expr = td.virtual_not_null.iter().find(|(s, _)| *s == slot).map(|(_, e)| e);
-                Some(expr.ok_or_else(|| {
-                    PgError::internal(format!("virtual column {attnum} of relation {table} has no generation expression"))
-                })?)
-            } else {
-                None
-            };
-            let mut cursor = HeapCursor::new(*table);
-            let mut counter: u32 = 0;
-            while let Some((_rowid, row)) = cursor.next(ex, &td, None)? {
-                ex.tick(&mut counter)?;
-                let is_null = match virtual_expr {
-                    Some(expr) => eval::eval(ex, expr, &row)?.is_null(),
-                    None => match row.get(slot) {
-                        Some(d) => d.is_null(),
-                        None => true,
-                    },
-                };
-                if is_null {
-                    return Err(error::column_contains_nulls(&td.schema, &td.name, &col.name));
-                }
-            }
+            validate_not_null(ex, *table, *attnum, None)?;
         }
         FollowUp::ValidateCheck { table, constraint } => {
             let td = tabledesc::build_table_desc(ex.se(), *table)?;

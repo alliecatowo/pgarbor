@@ -82,6 +82,7 @@ DIFFERENTIAL_SESSION_GUCS: dict[str, str] = {
 REGRESS_ENV: dict[str, str] = {
     "PGTZ": "America/Los_Angeles",
     "PGDATESTYLE": "Postgres, MDY",
+    "PGOPTIONS": "-c intervalstyle=postgres_verbose",
     "LC_MESSAGES": "C",
     "LANG": "C",
     "PGAPPNAME": "pg_regress",
@@ -188,7 +189,15 @@ class Paths:
     @property
     def pg_source(self) -> Path:
         env = os.environ.get("PGARBOR_PG_SOURCE")
-        return Path(env) if env else Path.home() / "develop" / "reference" / "postgres-18"
+        if env:
+            return Path(env)
+        # Auto-detect the unpacked PG 18.7 source in this checkout or its parent repo (worktrees).
+        rel = Path(".claude") / "swarm" / "downloads" / "pg187" / "postgresql-18.7"
+        for base in (self.root, *self.root.parents):
+            candidate = base / rel
+            if (candidate / "src" / "test" / "regress").is_dir():
+                return candidate
+        return Path.home() / "develop" / "reference" / "postgres-18"
 
     @property
     def pg_regress_dir(self) -> Path:

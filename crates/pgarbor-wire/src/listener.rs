@@ -28,9 +28,10 @@
 //!   immediately (flood protection) - else `thread::Builder::new().name("pgarbor-conn-N")
 //!   .spawn(move || connection::serve_connection(..))`. A spawn failure drops the stream.
 //!   On exit remove the Unix socket file (only the one this listener created).
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -63,6 +64,121 @@ impl BoundListener {
         {
             None
         }
+    }
+}
+
+/// Thread-safe TCP port allocator over an inclusive range (`--branch-ports 5433-5532`),
+/// keeping branch-id -> port mappings stable across reconnects and restarts.
+#[derive(Debug)]
+pub struct BranchPortAllocator {
+    start: u16,
+    end: u16,
+    recorded: Mutex<BTreeMap<String, u16>>,
+}
+
+impl BranchPortAllocator {
+    pub fn new(start: u16, end: u16) -> Result<Self> {
+        if start == 0 || start > end {
+            return Err(PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{start}-{end}\": expected 1 <= start <= end"),
+            ));
+        }
+        Ok(BranchPortAllocator { start, end, recorded: Mutex::new(BTreeMap::new()) })
+    }
+
+    pub fn parse_range(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        let (a, b) = trimmed.split_once('-').ok_or_else(|| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": expected START-END"),
+            )
+        })?;
+        let start = a.trim().parse::<u16>().map_err(|_| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": bad start port \"{a}\""),
+            )
+        })?;
+        let end = b.trim().parse::<u16>().map_err(|_| {
+            PgError::new(
+                SqlState::INVALID_PARAMETER_VALUE,
+                format!("invalid branch port range \"{spec}\": bad end port \"{b}\""),
+            )
+        })?;
+        Self::new(start, end)
+    }
+
+    /// Seed the allocator with previously recorded `branch_id -> port` assignments.
+    pub fn with_recorded(self, recorded: BTreeMap<String, u16>) -> Self {
+        *self.recorded.lock().unwrap_or_else(|e| e.into_inner()) = recorded;
+        self
+    }
+
+    pub fn range(&self) -> (u16, u16) {
+        (self.start, self.end)
+    }
+
+    pub fn port_for(&self, branch_id: &str) -> Option<u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).get(branch_id).copied()
+    }
+
+    pub fn recorded_ports(&self) -> BTreeMap<String, u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn bind_tcp(host: &str, port: u16) -> Result<(TcpListener, SocketAddr)> {
+        let bind_host = if host.eq_ignore_ascii_case("localhost") { "127.0.0.1" } else { host };
+        let bind_host = bind_host.trim_start_matches('[').trim_end_matches(']');
+        TcpListener::bind((bind_host, port))
+            .and_then(|listener| {
+                let addr = listener.local_addr()?;
+                listener.set_nonblocking(true)?;
+                Ok((listener, addr))
+            })
+            .map_err(|e| {
+                let msg = if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("could not bind {host}:{port}: address in use")
+                } else {
+                    format!("could not bind {host}:{port}: {e}")
+                };
+                PgError::new(SqlState::IO_ERROR, msg)
+            })
+    }
+
+    /// Bind a non-blocking TCP listener for `branch_id`. Reuses its recorded port when present
+    /// (failing explicitly if that recorded port is occupied instead of silently moving it);
+    /// otherwise selects and records the lowest free port in `[start, end]`.
+    pub fn allocate_and_bind(&self, branch_id: &str, host: &str) -> Result<(TcpListener, SocketAddr)> {
+        let mut map = self.recorded.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&port) = map.get(branch_id) {
+            if port >= self.start && port <= self.end {
+                return Self::bind_tcp(host, port);
+            }
+        }
+        let used: BTreeSet<u16> = map.values().copied().collect();
+        for port in self.start..=self.end {
+            if used.contains(&port) {
+                continue;
+            }
+            match Self::bind_tcp(host, port) {
+                Ok((listener, addr)) => {
+                    map.insert(branch_id.to_string(), port);
+                    return Ok((listener, addr));
+                }
+                Err(e) if e.message.contains("address in use") => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(PgError::new(
+            SqlState(*b"53400"),
+            format!("no available port in branch port range {}-{}", self.start, self.end),
+        ))
+    }
+
+    pub fn release(&self, branch_id: &str) -> Option<u16> {
+        self.recorded.lock().unwrap_or_else(|e| e.into_inner()).remove(branch_id)
     }
 }
 
@@ -195,6 +311,8 @@ pub(crate) fn accept_with_cleanup(
             #[cfg(test)]
             crate::transport::Stream::Memory { .. } => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "scripted streams cannot be accepted by a listener")),
             crate::transport::Stream::Tcp(s) => s.set_nonblocking(false),
+            crate::transport::Stream::Tls(s) => s.sock.set_nonblocking(false),
+            crate::transport::Stream::TlsShared(_) => Ok(()),
             #[cfg(unix)]
             crate::transport::Stream::Unix(s) => s.set_nonblocking(false),
         };
@@ -312,6 +430,22 @@ mod tests {
         let cfg = ServerConfig::loopback("main").with_tcp("127.0.0.1", port);
         let error = bind_all(&cfg).err().expect("occupied port must fail");
         assert!(error.message.contains("address in use"));
+    }
+
+    #[test]
+    fn branch_port_allocator_assigns_stable_ports_and_exhausts_cleanly() {
+        let probe = TcpListener::bind(("127.0.0.1", 0)).expect("probe");
+        let p = probe.local_addr().expect("addr").port();
+        drop(probe);
+        let alloc = BranchPortAllocator::new(p, p).expect("range");
+        let (l1, a1) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("bind a");
+        assert_eq!(a1.port(), p);
+        assert_eq!(alloc.port_for("branch-a"), Some(p));
+        let err = alloc.allocate_and_bind("branch-b", "127.0.0.1").err().expect("exhausted");
+        assert_eq!(err.sqlstate.code(), "53400");
+        drop(l1);
+        let (_l2, a2) = alloc.allocate_and_bind("branch-a", "127.0.0.1").expect("rebind a");
+        assert_eq!(a2.port(), p);
     }
 
     #[cfg(unix)]

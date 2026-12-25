@@ -328,6 +328,9 @@ fn truncate_target(env: &CatalogEnv, q: &QualName, only: bool) -> Result<Oid> {
     match rel.kind {
         RelKind::Table | RelKind::PartitionedTable => {}
         RelKind::ForeignTable => {
+            if pgarbor_catalog::ddl::foreign::table_handler(env.snapshot(), oid).is_some() {
+                return Err(PgError::new(SqlState::FEATURE_NOT_SUPPORTED, format!("cannot truncate foreign table \"{}\"", rel.name)));
+            }
             return Err(pgarbor_catalog::ddl::foreign::no_access(env.snapshot(), oid));
         }
         _ => return Err(errors::not_a(&q.name, "table")),

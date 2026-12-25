@@ -347,13 +347,26 @@ struct PrefixBounds {
     exact: bool,
 }
 
+/// PG `collate_is_c`: the C and POSIX collations, and every collation of the builtin provider (which
+/// compares code points), as the database's own may be.
+fn collates_as_c(env: &CatalogEnv, collation: Oid) -> bool {
+    if C_COLLATIONS.contains(&collation) {
+        return true;
+    }
+    if collation == pgarbor_types::oids::DEFAULT_COLLATION {
+        let database = env.snapshot().database(env.database());
+        return database.is_some_and(|d| d.locale_provider == b'b' || (d.locale_provider == b'c' && matches!(d.collate.as_str(), "C" | "POSIX")));
+    }
+    env.collation_info(collation).is_some_and(|c| c.provider == b'b')
+}
+
 /// Only a pattern operator class or the C collation orders strings by their prefixes.
 fn prefix_bounds(env: &CatalogEnv, quals: &[BoundExpr], key: &IndexKey, key_of: &KeyOf<'_>) -> Vec<PrefixBounds> {
     let deterministic = |c: Oid| env.collation_info(c).is_some_and(|c| c.deterministic);
     // Under a nondeterministic key collation only a pattern without wildcards says anything: what it matches
     // is equal to it.
     let merging = key.entry_collation != 0 && !deterministic(key.entry_collation);
-    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !C_COLLATIONS.contains(&key.collation) {
+    if !merging && !PATTERN_OPCLASSES.contains(&key.opclass) && !collates_as_c(env, key.collation) {
         return Vec::new();
     }
     // A `bpchar` class is another family than text's: it answers only patterns of a `bpchar` operand.
@@ -500,11 +513,18 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 /// sub-plans and no aggregate-like nodes. Stable and immutable expressions, parameters, outer
 /// references and the results of init-plans (run once per execution) pass.
 pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
-    // An init-plan's output is a parameter to the scan, whatever its sub-query calls.
+    // An init-plan's output (or an uncorrelated subplan whose test references no disallowed local
+    // column) is invariant across all rows of `rt`.
     let params = e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
         Ok(match &n.kind {
             ExprKind::SubPlan(sp)
-                if matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array) && sp.args.is_empty() =>
+                if sp.args.is_empty()
+                    && (matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array)
+                        || sp.test.as_deref().is_none_or(|t| {
+                            !t.any(&mut |x| {
+                                matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && (!allow_other_rels || c.rt_index == rt))
+                            })
+                        })) =>
             {
                 BoundExpr::null(n.ty)
             }
@@ -796,6 +816,12 @@ pub(crate) fn coerce_value(env: &CatalogEnv, value: &BoundExpr, key_ty: TypeId) 
     }
     // The class of `name` compares it with text as well, and both are stored alike.
     if key_ty.oid == oids::NAME && matches!(from.oid, oids::TEXT | oids::VARCHAR) {
+        return Some(value.clone());
+    }
+    // `record_ops` compares values of any two composite types using each datum's own descriptor.
+    if env.type_info(from.oid).is_some_and(|t| t.is_composite())
+        && env.type_info(key_ty.oid).is_some_and(|t| t.is_composite())
+    {
         return Some(value.clone());
     }
     let fam = family(from.oid)?;
@@ -1297,6 +1323,23 @@ fn index_ordering(
 }
 
 /// Type of attribute slot `i` (0-based) of a table reference.
+/// PG `fix_indexqual_operand`: strip binary-compatible implicit relabeling from an index key operand
+/// so `Index Cond` prints `(b = '12345'::text)` instead of `((b)::text = '12345'::text)`.
+fn fix_indexqual_operand(mut cond: BoundExpr) -> BoundExpr {
+    if let ExprKind::Op(ref mut o) = cond.kind
+        && o.args.len() == 2
+        && o.op.op < FIRST_NORMAL_OID
+    {
+        while matches!(&o.args[0].kind, ExprKind::Cast(c) if c.form == CoercionForm::Implicit && matches!(c.plan.steps.as_slice(), [CastStep::Relabel])) {
+            let prev = std::mem::replace(&mut o.args[0], BoundExpr::bool_const(false));
+            if let ExprKind::Cast(c) = prev.kind {
+                o.args[0] = c.arg;
+            }
+        }
+    }
+    cond
+}
+
 fn col_type(table: &TableRef, i: usize) -> TypeId {
     table.col_types.get(i).copied().unwrap_or(TypeId::of(0))
 }
@@ -1335,7 +1378,7 @@ fn virtual_names(oid: Oid, ncols: usize) -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
+pub(crate) fn estimate(rows: f64, total_cost: f64, width: u32) -> Estimate {
     Estimate { startup_cost: 0.0, total_cost, rows: rows.max(1.0), width }
 }
 
@@ -1452,7 +1495,7 @@ fn index_scan_node(
     let index = index_ref(idx);
     let rows = index_rows(base, m.as_ref()).max(1.0);
     let (bounds, index_cond, tested, remaining) = match m {
-        Some(m) => (m.bounds, m.conds, m.tested, m.remaining),
+        Some(m) => (m.bounds, m.conds.into_iter().map(fix_indexqual_operand).collect(), m.tested, m.remaining),
         None => (IndexBounds::default(), Vec::new(), Vec::new(), scan.quals.clone()),
     };
     let node = IndexScan {
@@ -1757,10 +1800,16 @@ fn best_way<'c>(
     let mut best: Option<(u32, Cost, Way<'c>)> = None;
     let mut offer = |on: bool, cost: Cost, ordered: bool, way: Way<'c>| {
         let disabled = u32::from(!on);
-        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| match wanted.first {
-            // Only the part up to the first row counts.
-            true => disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt(),
-            false => paths::replaces((disabled, cost), (*old_disabled, *old)),
+        let wins = |(old_disabled, old, _): &(u32, Cost, Way<'c>)| {
+            if wanted.first {
+                // Only the part up to the first row counts.
+                disabled.cmp(old_disabled).then(cost.part(1.0 / rows).total_cmp(&old.part(1.0 / rows))).is_lt()
+            } else if let Some(frac) = wanted.fraction {
+                let share = (frac / rows).clamp(0.0, 1.0);
+                disabled.cmp(old_disabled).then(cost.part(share).total_cmp(&old.part(share))).is_lt()
+            } else {
+                paths::replaces((disabled, cost), (*old_disabled, *old))
+            }
         };
         if (ordered || !wanted.first) && best.as_ref().is_none_or(wins) {
             best = Some((disabled, cost, way));
@@ -1814,6 +1863,8 @@ pub(crate) struct Choice {
     pub by: Vec<BoundExpr>,
     /// It reads less than the table: there are conditions, a partial index, or everything is in the index.
     pub narrows: bool,
+    /// Set if workers can share it.
+    pub shared: Option<scan_cost::Shared>,
 }
 
 /// Every way to read the table of `scan`; a scan with one of them as `Wanted::pick` takes it. `names` are sort keys that an index may have as expressions. With `loops`, the
@@ -1844,7 +1895,7 @@ fn choices_of<'c>(
     }
     let zero = Cost::default();
     let mut out = Vec::new();
-    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false };
+    let plain = |pick, on: bool, cost| Choice { pick, disabled: u32::from(!on), cost, order: Vec::new(), by: Vec::new(), narrows: false, shared: None };
     let (seq, by_index, by_bitmap, by_tid) = {
         let o = &st.ctx.options;
         (o.enable_seqscan, o.enable_indexscan, o.enable_bitmapscan, o.enable_tidscan)
@@ -1856,7 +1907,8 @@ fn choices_of<'c>(
     if out.iter().any(|c| c.by.iter().any(|q| q.any(&mut |e| matches!(e.kind, ExprKind::CurrentOf(_))))) {
         return Ok(out);
     }
-    out.push(plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))));
+    let shared = rel.as_ref().map(|r| scan_cost::shared_sequential(r, quals));
+    out.push(Choice { shared, ..plain(Pick::Seq, seq, rel.as_ref().map_or(zero, |r| scan_cost::sequential(r, quals))) });
     let Some(rel) = rel else { return Ok(out) };
     let all = candidates(st, scan, table, &wanted)?;
     for c in &all {
@@ -1864,7 +1916,8 @@ fn choices_of<'c>(
         let cost = scan_cost::index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some());
         let by = c.m.iter().flat_map(|m| m.matched.iter().map(|q| q.qual.clone())).collect();
         let narrows = c.m.is_some() || c.only.is_some() || !c.predicate.is_empty();
-        out.push(Choice { order: c.ordering.clone(), by, narrows, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
+        let shared = loops.is_none().then(|| scan_cost::shared_index_scan(&rel, &search, c.left(st.ctx.env, quals), c.only.is_some()));
+        out.push(Choice { order: c.ordering.clone(), by, narrows, shared, ..plain(Pick::Index(c.idx.oid, c.dir), by_index, cost) });
     }
     // Hash, GiST and SP-GiST indexes, read one row at a time.
     for (i, d) in direct_scans(st, scan, table, &wanted)?.iter().enumerate() {
@@ -1876,7 +1929,8 @@ fn choices_of<'c>(
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
     if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &all)? {
         let cost = path.heap_cost(&rel, quals);
-        out.push(Choice { by: path.uses(), narrows: true, ..plain(Pick::Bitmap, by_bitmap, cost) });
+        let shared = loops.is_none().then(|| scan_cost::shared_bitmap(&rel, path.selectivity(), quals));
+        out.push(Choice { by: path.uses(), narrows: true, shared, ..plain(Pick::Bitmap, by_bitmap, cost) });
     }
     Ok(out)
 }
@@ -1929,6 +1983,9 @@ fn choose(st: &mut PlannerState, scan: &LogicalScan, wanted: &Wanted) -> Result<
     }
     if matches!(scan.source, ScanSource::Sample { .. }) {
         return seq_scan_node(st, scan, table, out, vars, base).map(Some);
+    }
+    if let Some(n) = crate::foreign::scan_node(st, scan, table, &out, &vars, base) {
+        return Ok(Some(n));
     }
 
     if is_virtual {

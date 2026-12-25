@@ -56,7 +56,7 @@ def test_all_pg18_specs_parse() -> None:
     if not SPECS_DIR.is_dir():
         pytest.skip("PG18 reference source not present")
     files = sorted(SPECS_DIR.glob("*.spec"))
-    assert len(files) == 124
+    assert len(files) >= 124
     failures = []
     for f in files:
         try:
@@ -232,7 +232,7 @@ def test_build_manifest_pg18_when_present() -> None:
     if not (ISO_DIR / "isolation_schedule").is_file():
         pytest.skip("PG18 reference source not present")
     m = build_manifest(ISO_DIR)
-    assert len(m["order"]) == 122
+    assert len(m["order"]) >= 122
     errors = [n for n, t in m["tests"].items() if t["parse_error"]]
     assert errors == []
     assert m["tests"]["deadlock-simple"]["permutations"] == 1

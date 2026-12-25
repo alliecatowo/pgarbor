@@ -31,6 +31,7 @@ pub mod bootstrap;
 pub mod branches;
 pub mod ctx_build;
 pub mod database;
+pub use database::server_lock_file;
 mod rebuild_keys;
 pub mod engine_info;
 pub mod extended;
@@ -40,9 +41,12 @@ pub mod guc;
 pub use pgarbor_sql::lex;
 pub mod guc_def;
 pub mod guc_derive;
+pub mod guc_system;
 pub mod guc_table;
 pub mod guc_value;
 pub mod notify;
+pub mod pg_stat_statements;
+pub mod plancache;
 pub mod portal;
 pub mod prepared;
 mod query_id;
@@ -65,6 +69,7 @@ pub use guc::{GucScope, GucSource, GucTable};
 pub use session::{NoticeSink, Session};
 pub use pgarbor_branches::{BranchRef, DiffBase};
 pub use pgarbor_catalog::diff::{render_diff, ChangeKind, SchemaChange};
+pub use pgarbor_core::SslSessionInfo;
 pub use types::{
     BranchDiff, BranchInfo, CancelToken, ColumnInfo, Datum, EncodedRow, FormatCode, Notification, OpenOptions, Oid, PgError, PortalOutput,
     PortalStatus, Result, RoleAuth, SessionOptions, Severity, SimpleQueryOutput, SqlState, StatementDescription,

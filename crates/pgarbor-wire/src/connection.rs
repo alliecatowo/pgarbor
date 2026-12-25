@@ -102,6 +102,14 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         startup_gucs: startup.startup_gucs,
         command_line_gucs: startup.command_line_gucs,
         converts_text: true,
+        ssl: io.reader.stream().tls_info().map(|t| pgarbor::SslSessionInfo {
+            version: t.version,
+            cipher: t.cipher,
+            bits: t.bits,
+            client_dn: t.client_dn,
+            client_serial: t.client_serial,
+            issuer_dn: t.issuer_dn,
+        }),
     };
     let mut session = match shared.db.session_on(&shared.config.branch_ref(), options.clone()) {
         Ok(session) => session,

@@ -342,6 +342,8 @@ fn bind_plain_body(b: &mut Binder, q: &Query, qctx: &QueryCtx, order_items: &[Or
             let locking = bind_locking(b, &q.locks, LockSite::Select(&block.select, &block.join_aliases))?;
             let mut block = block;
             lock_entries(b, &mut block.select, &locking)?;
+            // Only now: a locking clause names the alias as the text has it.
+            drop_made_up_aliases(b, &mut block.select.range_table);
             Ok(BoundQuery {
                 ctes: Vec::new(),
                 body: QueryBody::Select(Box::new(block.select)),
@@ -744,7 +746,9 @@ fn bind_select_in_scope(
         window::bind_window_clause(b, &sel.named_window)?;
     }
     b.scope_mut()?.aggs_allowed_here = true;
-    let mut target_list = target::bind_target_list(b, &sel.projection, ExprCtx::select_list(), keep_unknown_outputs)?;
+    // Defer resolving unknown output expressions until after WHERE/HAVING/ORDER BY/GROUP BY so
+    // parameter types are deduced consistently (PG 18.7 raises 42P08 on `SELECT $1 WHERE $1 > 0`).
+    let mut target_list = target::bind_target_list(b, &sel.projection, ExprCtx::select_list(), true)?;
     let where_ = match sel.selection.as_ref() {
         Some(e) => Some(expr::bind_boolean(b, e, ExprCtx::where_(), "WHERE")?),
         None => None,
@@ -908,6 +912,22 @@ fn bind_locking(b: &mut Binder, locks: &[LockClause], site: LockSite<'_>) -> Res
         out.push(LockingClause { strength, wait, of });
     }
     Ok(out)
+}
+
+/// A level of a stored text is bound: an alias the printer had made up there goes back to the relation's
+/// name, for the next print to choose again (`StoredExpr::generated_aliases`).
+fn drop_made_up_aliases(b: &Binder, range_table: &mut [RangeEntry]) {
+    for entry in range_table {
+        if let RangeKind::Relation { name, pseudo: None, .. } = &entry.kind {
+            if !entry.written_alias && entry.alias != *name && b.env.stored_alias_is_generated(&entry.alias) {
+                entry.alias.clone_from(name);
+            } else if entry.written_alias {
+                if let Some(written) = b.env.stored_written_alias(&entry.alias) {
+                    entry.alias = written;
+                }
+            }
+        }
+    }
 }
 
 /// PG `CheckValidRowMarkRel`: a relation that is row-locked must not be a materialized view, a

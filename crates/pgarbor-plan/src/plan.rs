@@ -177,8 +177,13 @@ impl PlanNode {
     /// the outer side all the way down.
     pub fn driving_scans<'a>(&'a self, found: &mut Vec<&'a PlanNode>) {
         match &self.kind {
-            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) => found.push(self),
-            NodeKind::HashJoin(n) => n.outer.driving_scans(found),
+            NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_) => found.push(self),
+            NodeKind::HashJoin(n) => {
+                n.outer.driving_scans(found);
+                if n.parallel {
+                    n.inner.driving_scans(found);
+                }
+            }
             NodeKind::NestedLoop(n) => n.outer.driving_scans(found),
             NodeKind::MergeJoin(n) => n.left.driving_scans(found),
             NodeKind::Append(_) => self.children().into_iter().for_each(|c| c.driving_scans(found)),
@@ -296,6 +301,7 @@ impl PlanNode {
             NodeKind::SeqScan(scan) => scan.sample.is_none(),
             NodeKind::IndexScan(s) => s.method.as_ref().is_none_or(|m| m.backward),
             NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::CteScan(_)
             | NodeKind::WorkTableScan(_)
@@ -329,6 +335,7 @@ impl PlanNode {
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -365,6 +372,7 @@ impl PlanNode {
             | NodeKind::IndexScan(_)
             | NodeKind::BitmapIndexScan(_)
             | NodeKind::VirtualScan(_)
+            | NodeKind::ForeignScan(_)
             | NodeKind::ValuesScan(_)
             | NodeKind::FunctionScan(_)
             | NodeKind::CteScan(_)
@@ -455,6 +463,22 @@ pub enum NodeKind {
     BindCtes(Box<BindCtesNode>),
     ModifyTable(Box<ModifyTableNode>),
     Gather(Box<GatherNode>),
+    ForeignScan(Box<ForeignScan>),
+}
+
+/// The scan of a foreign table, which the handler of its wrapper carries out. Output row as `SeqScan`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForeignScan {
+    pub table: TableRef,
+    /// The output has a row identity slot before the system columns, as a scan for a row lock does.
+    pub with_rowid: bool,
+    pub system: Vec<i16>,
+    /// The quals computed here.
+    pub filter: Option<BoundExpr>,
+    /// The lines the wrapper adds to EXPLAIN.
+    pub explain: Vec<(&'static str, String)>,
+    /// The line EXPLAIN adds with costs: the size of the file.
+    pub file_size: Option<i64>,
 }
 
 /// Reference to a base table used by scan and DML nodes.
@@ -958,6 +982,9 @@ pub struct SubqueryScan {
     pub merged: bool,
     /// The parent takes the rows as they are, whatever columns it reads (PG `use_physical_tlist`).
     pub whole: bool,
+    /// Beside `FOR UPDATE` and its like, a sub-select that is not locked has its row copied (PG `ROW_MARK_COPY`): the
+    /// scan returns that row too.
+    pub copied: bool,
 }
 
 /// The node PostgreSQL has where a projection of ours stands.
@@ -992,6 +1019,10 @@ pub enum JoinType {
     Semi,
     /// Emit each outer row for which NO inner row satisfies `qual`.
     Anti,
+    /// Emit each inner row once if some outer row satisfies `qual`: a semijoin that hashes the side it returns.
+    RightSemi,
+    /// Emit each inner row for which no outer row satisfies `qual`.
+    RightAnti,
 }
 
 /// Nested loop join. For each outer row: evaluate `inner_params` over it (-> `OuterRef{0,i}` values),
@@ -1028,6 +1059,9 @@ pub struct HashJoinNode {
     pub inner_keys: Vec<BoundExpr>,
     pub eq_ops: Vec<OpRef>,
     pub qual: Option<BoundExpr>,
+    /// The participants of the `Gather` above fill one hash table together, each with its share of the inner rows (PG
+    /// `Parallel Hash`).
+    pub parallel: bool,
 }
 
 /// One merge key.
@@ -1559,10 +1593,12 @@ pub enum MergePlanActionKind {
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubPlanDef {
     pub id: u32,
+    /// 0-based PG `glob->subplans` sequence number (shared with materialized CTEs) for EXPLAIN labels.
+    pub plan_num: u32,
     pub kind: SubLinkKind,
     pub plan: PlanNode,
     pub n_params: u32,
-    /// Uncorrelated (`n_params == 0` and no `OuterRef`): execute once, cache the result (PG InitPlan).
+    /// No parameter from the owning level (PG `parParam == NIL`); indirect outer references still appear in `args`.
     pub is_initplan: bool,
     pub volatility: Volatility,
 }

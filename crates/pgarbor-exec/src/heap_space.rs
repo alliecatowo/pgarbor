@@ -37,7 +37,7 @@ use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::{BoundExpr, ExprKind, IndexCleanup};
 use pgarbor_types::physical::{
-    btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
+    btree_dedup_pages, btree_pages, chunk_tuples, max_align, stored_row, stored_values, typical_width, HeapLayout, StoredColumn, FULL_CHUNK_TUPLE, LINE_POINTER,
     PAGE_HEADER, PAGE_SIZE,
 };
 use pgarbor_types::Datum;
@@ -284,13 +284,63 @@ fn put_or_delete(cx: &mut ExecContext, key: &[u8], value: Option<Vec<u8>>) -> Re
 
 // ---- changes ---------------------------------------------------------------------------------------
 
+/// Whether `relation` currently has any `heap_space` records (map or dead rows).
+pub(crate) fn has_any_records(ex: &mut Executor, relation: Oid) -> Result<bool> {
+    let (start, end) = record_range(relation);
+    Ok(!kv_scan_vec(&*ex.txn(), Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice), 1)?.is_empty())
+}
+
 /// The row was deleted; `old` is its last stored image.
 pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
-    add_version(ex, td, rowid, old, has_entries(td), 0, &|_| true)
+    let cols = stored_columns(td);
+    deleted_with_cache(ex, td, &cols, has_entries(td), true, false, rowid, old)
+}
+
+/// Fast path for bulk `DELETE`: reuses precomputed `cols`, `has_entries`, `has_toast`, and skips
+/// the per-row `DeadRow` point lookup when `assume_absent` proved no `spc:` records existed for
+/// `td.oid` at statement start.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deleted_with_cache(
+    ex: &mut Executor,
+    td: &TableDesc,
+    cols: &[StoredColumn],
+    entry: bool,
+    has_toast: bool,
+    assume_absent: bool,
+    rowid: u64,
+    old: &[Datum],
+) -> Result<()> {
+    let (size, values) = stored_values(&ex.se().env, cols, old)?;
+    let key = dead_key(td.oid, rowid);
+    let xid = ex.txn().request_xid();
+    let mut dead = if assume_absent {
+        DeadRow::default()
+    } else {
+        match ex.txn().get(&key)? {
+            Some(value) => DeadRow::decode(&value)?,
+            None => DeadRow::default(),
+        }
+    };
+    if dead.xid != xid {
+        dead.hole = dead.hole.saturating_add(dead.bytes);
+        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+    }
+    dead.xid = xid;
+    dead.versions += 1;
+    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
+    dead.entries += u64::from(entry);
+    if has_toast {
+        let external = values.iter().filter_map(|v| v.as_ref().filter(|v| v.external.is_some()));
+        for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
+            dead.chunks = dead.chunks.saturating_add(1);
+            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+        }
+    }
+    ex.txn().put_fresh(&key, &dead.encode())
 }
 
 /// Whether an index of the table has an entry for each row version.
-fn has_entries(td: &TableDesc) -> bool {
+pub(crate) fn has_entries(td: &TableDesc) -> bool {
     td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin)
 }
 
@@ -809,6 +859,12 @@ pub(crate) fn removable_before(cx: &ExecContext, table: Oid) -> u64 {
     cx.txn.removable_before(temporary)
 }
 
+/// [`removable_before`] for the VACUUM of `table`.
+pub(crate) fn vacuum_removable_before(cx: &ExecContext, table: Oid) -> u64 {
+    let temporary = cx.se.env.snapshot().relation(table).is_some_and(|r| r.persistence == Persistence::Temp);
+    cx.txn.vacuum_removable_before(temporary)
+}
+
 /// Survey the rows of `td`, handing each with its version to `each`. Dead rows of transactions from
 /// `recent_from` on are counted apart.
 pub(crate) fn survey(
@@ -835,6 +891,8 @@ pub(crate) fn survey(
 pub(crate) enum Visibility {
     /// No VACUUM has marked a page all-visible, and there is no dead row.
     Nothing,
+    /// No VACUUM has marked a page all-visible; there may be dead rows (counted only on full scan).
+    NoneVisible,
     /// The table has not changed since VACUUM: every row with a lower id is on an all-visible page.
     Below(u64),
     /// What changed since is known from the pages of all rows.
@@ -842,8 +900,13 @@ pub(crate) enum Visibility {
 }
 
 impl Visibility {
+    /// First row id not known to be all-visible from the last VACUUM (0 if never VACUUMed).
+    pub(crate) fn visible_below(ex: &Executor, td: &TableDesc) -> u64 {
+        ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below)
+    }
+
     pub(crate) fn of(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
-        let below = ex.se().env.snapshot().relation_stats(td.oid).map_or(0, |s| s.visible_below);
+        let below = Self::visible_below(ex, td);
         // PostgreSQL takes no predicate lock on the visibility map.
         ex.untracked(|ex| {
             if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
@@ -855,6 +918,20 @@ impl Visibility {
                 if kv_scan_vec(&*ex.cx.txn, Bound::Included(&first), Bound::Included(&last), 1)?.is_empty() {
                     return Ok(Visibility::Below(below));
                 }
+            } else if below == 0 {
+                // No page is all-visible, so skip surveying the whole table unless dead entries are needed.
+                return Ok(Visibility::NoneVisible);
+            }
+            let marked = ex.txn().dead_entries_marked_before(index);
+            Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
+        })
+    }
+
+    /// Survey the table when needed to count dead index entries at the end of a full index-only scan.
+    pub(crate) fn of_for_dead(ex: &mut Executor, td: &TableDesc, index: Oid) -> Result<Visibility> {
+        ex.untracked(|ex| {
+            if DeadRows::new(td.oid).peek(ex.cx)?.is_none() {
+                return Ok(Visibility::Nothing);
             }
             let marked = ex.txn().dead_entries_marked_before(index);
             Ok(Visibility::Surveyed(Box::new(survey(ex, td, marked, |_, _, _| {})?)))
@@ -864,7 +941,7 @@ impl Visibility {
     /// Whether row `rowid` is on an all-visible page.
     pub(crate) fn covers(&self, rowid: u64) -> bool {
         match self {
-            Visibility::Nothing => false,
+            Visibility::Nothing | Visibility::NoneVisible => false,
             Visibility::Below(below) => rowid < *below,
             Visibility::Surveyed(space) => space.is_visible(rowid),
         }
@@ -968,7 +1045,7 @@ impl HeapSpace {
     }
 
     /// Pages of index `idx`, which has `entries` entries of `key_size` bytes for the live rows.
-    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize) -> Result<u32> {
+    pub(crate) fn index_pages(&self, cx: &ExecContext, idx: &IndexDesc, entries: u64, key_size: usize, groups: Option<&[u64]>) -> Result<u32> {
         let space = IndexSpace::read(cx, idx.oid)?;
         // Whether a dead row was in a partial index is not recorded.
         let dead = match (&idx.predicate, idx.method) {
@@ -980,7 +1057,11 @@ impl HeapSpace {
         } else {
             key_size
         };
-        let pages = index_pages(idx.method, entries.saturating_add(dead), key_size);
+        // The keys of dead rows are not known, so an index with dead entries counts them one by one.
+        let pages = match groups.filter(|_| dead == 0) {
+            Some(groups) => i32::try_from(btree_dedup_pages(groups.iter().copied(), key_size)).unwrap_or(i32::MAX),
+            None => index_pages(idx.method, entries.saturating_add(dead), key_size),
+        };
         Ok(space.pages.max(u32::try_from(pages).unwrap_or(0)))
     }
 }
@@ -1028,9 +1109,8 @@ pub(crate) struct Vacuumed {
     toast: bool,
     /// Dead line pointers and index entries stay.
     keep_entries: bool,
-    /// Dead rows from this transaction on stay, and whether there are any.
+    /// Dead rows from this transaction on stay.
     recent_from: u64,
-    keeps_recent: bool,
     moved: Vec<(u64, u32)>,
     records: bool,
     map: Option<SpaceMap>,
@@ -1113,7 +1193,6 @@ impl HeapSpace {
             toast: what.toast,
             keep_entries,
             recent_from: self.recent_from,
-            keeps_recent: self.found.recent_rows > 0,
             moved: self.moved.clone(),
             records: self.found.records > 0,
             map: (map != SpaceMap::default()).then_some(map),
@@ -1124,7 +1203,12 @@ impl HeapSpace {
 impl Vacuumed {
     /// Line pointers of dead rows stay.
     pub(crate) fn keeps_dead(&self) -> bool {
-        self.keep_entries || self.keeps_recent
+        self.keep_entries
+    }
+
+    /// Dead rows of transactions from this one on stay: some snapshot may still see them.
+    pub(crate) fn recent_from(&self) -> u64 {
+        self.recent_from
     }
 
     /// Write the outcome. `indexes`: the OID of each index, its pages, and those its live entries need.

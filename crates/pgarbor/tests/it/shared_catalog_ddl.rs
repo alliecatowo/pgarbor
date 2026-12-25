@@ -49,6 +49,7 @@ fn attach(db: &Database, database: Oid) -> SessionHandle {
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
+            ssl: None,
         })
         .unwrap()
 }

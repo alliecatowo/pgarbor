@@ -1002,7 +1002,7 @@ impl<'a> CatalogTxn<'a> {
         // Views / matviews reading the column.
         for r in snap.user_relations() {
             if let Some(v) = &r.view {
-                if v.query.depends_on.contains(&addr) {
+                if v.query.depends_on.contains(&addr) && !snap.dependency_removed(ObjectAddress::relation(r.oid), addr) {
                     let vname = env.qualified_class_name(r.oid)?;
                     return Err(errors::cannot_alter_type_used_by_view(&vname, column));
                 }
@@ -1024,6 +1024,9 @@ impl<'a> CatalogTxn<'a> {
 
 
         self.refuse_column_relation_dependents(&addr)?;
+        if old_col.type_id.oid != new_type.oid {
+            self.record_lost_column(table, attnum)?;
+        }
 
         // New type metadata.
         let info = env
@@ -1229,7 +1232,16 @@ impl<'a> CatalogTxn<'a> {
             }
             // The entries are no longer right or in order: write them again (a rewrite does it anyway).
             let stale = |ix: &Index| ix.keys.iter().zip(&entry_collations).any(|(k, c)| k.entry_collation != *c);
-            if !needs_rewrite && rel.kind.has_storage() && self.data.indexes.get(&ix_oid).is_some_and(|ix| reevaluate || stale(ix)) {
+            let rebuild_oid = self
+                .data
+                .indexes
+                .get(&ix_oid)
+                .is_some_and(|ix| rel.kind == RelKind::PartitionedTable || ix.parent != 0);
+            if !rebuild_oid
+                && !needs_rewrite
+                && rel.kind.has_storage()
+                && self.data.indexes.get(&ix_oid).is_some_and(|ix| reevaluate || stale(ix))
+            {
                 self.follow_up(FollowUp::DropRelationData { relation: ix_oid });
                 self.follow_up(FollowUp::BuildIndex { index: ix_oid, table });
             }
@@ -1251,6 +1263,9 @@ impl<'a> CatalogTxn<'a> {
                 }
                 Ok(())
             })?;
+            if rebuild_oid {
+                self.recreate_partition_index_oid(table, ix_oid, rel.kind.has_storage(), needs_rewrite)?;
+            }
         }
         self.retype_exclusion_operators(table, attnum, new_type.oid)?;
         // PG adds each CHECK constraint on the column again, down the inheritance tree: what a child declares
@@ -1307,6 +1322,157 @@ impl<'a> CatalogTxn<'a> {
                 Ok(())
             })?;
             self.follow_up(FollowUp::RewriteTable { table });
+        }
+        Ok(())
+    }
+
+    /// Recreate a partitioned index or child partition index (and its owning constraint, if any)
+    /// under fresh OIDs during `ALTER COLUMN TYPE`, matching PG `ATPostAlterTypeCleanup`.
+    /// Local/parent comments (`parent == 0`) are preserved; child partition comments (`parent != 0`)
+    /// are cleared.
+    fn recreate_partition_index_oid(
+        &mut self,
+        table: Oid,
+        old_ix: Oid,
+        has_storage: bool,
+        needs_rewrite: bool,
+    ) -> Result<()> {
+        let Some(src_ix) = self.data.indexes.get(&old_ix).cloned() else {
+            return Err(errors::cache_lookup_failed("index", old_ix));
+        };
+        let new_ix = self.new_oid()?;
+        let old_con = src_ix.constraint;
+        let new_con = match old_con {
+            Some(_) => Some(self.new_oid()?),
+            None => None,
+        };
+        let ix_class = ObjClass::Relation.classid();
+        let con_class = ObjClass::Constraint.classid();
+
+        let ix_comments: Vec<(DescriptionKey, String)> = self
+            .data
+            .descriptions
+            .iter()
+            .filter(|(k, _)| k.classoid == ix_class && k.objoid == old_ix)
+            .map(|(k, text)| (*k, text.clone()))
+            .collect();
+        for (key, _) in &ix_comments {
+            self.set_description(*key, None)?;
+        }
+        if src_ix.parent == 0 {
+            for (key, text) in ix_comments {
+                self.set_description(DescriptionKey { objoid: new_ix, ..key }, Some(&text))?;
+            }
+        }
+
+        let new_index = Index {
+            oid: new_ix,
+            constraint: new_con,
+            filenode: 0,
+            ..src_ix.clone()
+        };
+        self.remove(ObjKind::Index, old_ix)?;
+        self.put(CatalogObject::Index(new_index))?;
+
+        // Repoint child partition indexes and REINDEX followers.
+        let child_ixs: Vec<Index> = self
+            .data
+            .indexes
+            .values()
+            .filter(|i| i.parent == old_ix || i.checked_with == old_ix)
+            .cloned()
+            .collect();
+        for mut ci in child_ixs {
+            if ci.parent == old_ix {
+                ci.parent = new_ix;
+            }
+            if ci.checked_with == old_ix {
+                ci.checked_with = new_ix;
+            }
+            self.put(CatalogObject::Index(ci))?;
+        }
+
+        // Repoint constraints referencing old_ix (and recreate owning constraint if present).
+        let ref_cons: Vec<Oid> = self
+            .data
+            .constraints
+            .values()
+            .filter(|c| c.index == old_ix || c.fk.as_ref().is_some_and(|fk| fk.ref_index == old_ix))
+            .map(|c| c.oid)
+            .collect();
+        for coid in ref_cons {
+            if Some(coid) == old_con {
+                continue;
+            }
+            self.update_constraint(coid, |c| {
+                if c.index == old_ix {
+                    c.index = new_ix;
+                }
+                if let Some(fk) = c.fk.as_mut().filter(|fk| fk.ref_index == old_ix) {
+                    fk.ref_index = new_ix;
+                }
+                Ok(())
+            })?;
+        }
+        self.replace_dependent(&ObjectAddress::relation(old_ix), &ObjectAddress::relation(new_ix))?;
+
+        if let (Some(old_c), Some(new_c)) = (old_con, new_con) {
+            if let Some(src_c) = self.data.constraints.get(&old_c).cloned() {
+                let con_comments: Vec<(DescriptionKey, String)> = self
+                    .data
+                    .descriptions
+                    .iter()
+                    .filter(|(k, _)| k.classoid == con_class && k.objoid == old_c)
+                    .map(|(k, text)| (*k, text.clone()))
+                    .collect();
+                for (key, _) in &con_comments {
+                    self.set_description(*key, None)?;
+                }
+                if src_c.parent == 0 {
+                    for (key, text) in con_comments {
+                        self.set_description(DescriptionKey { objoid: new_c, ..key }, Some(&text))?;
+                    }
+                }
+                let new_constraint = Constraint {
+                    oid: new_c,
+                    index: new_ix,
+                    ..src_c
+                };
+                self.remove(ObjKind::Constraint, old_c)?;
+                self.put(CatalogObject::Constraint(new_constraint))?;
+
+                let child_cons: Vec<Oid> = self
+                    .data
+                    .constraints
+                    .values()
+                    .filter(|c| c.parent == old_c)
+                    .map(|c| c.oid)
+                    .collect();
+                for coid in child_cons {
+                    self.update_constraint(coid, |c| {
+                        c.parent = new_c;
+                        Ok(())
+                    })?;
+                }
+                self.replace_dependent(&ObjectAddress::constraint(old_c), &ObjectAddress::constraint(new_c))?;
+            }
+        }
+
+        if self.data.stats.contains_key(&table) {
+            self.update_stats(table, |s| {
+                for ix_stat in &mut s.indexes {
+                    if ix_stat.index == old_ix {
+                        ix_stat.index = new_ix;
+                    }
+                }
+            })?;
+        }
+
+        if has_storage {
+            self.follow_up(FollowUp::DropRelationData { relation: old_ix });
+            if !needs_rewrite {
+                self.follow_up(FollowUp::BuildIndex { index: new_ix, table });
+            }
         }
         Ok(())
     }

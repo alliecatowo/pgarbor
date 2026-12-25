@@ -168,6 +168,22 @@ pub fn store_auto_conf(dir: &mut dyn KvWrite, settings: &[(String, String)]) -> 
     dir.put(&keys::meta_key(meta::META_AUTO_CONF), &bytes)
 }
 
+/// How far the replication origins have come: `(roident, remote_lsn, local_lsn)`, under `Mreplorigin`.
+pub fn replication_progress(dir: &dyn KvRead) -> Result<Vec<(u32, u64, u64)>> {
+    match dir.get(&keys::meta_key(META_REPLICATION_PROGRESS))? {
+        Some(value) => serde_json::from_slice(&value).map_err(|_| crate::error::directory_corrupt("bad replication progress")),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Write `Mreplorigin`.
+pub fn store_replication_progress(dir: &mut dyn KvWrite, progress: &[(u32, u64, u64)]) -> Result<()> {
+    let bytes = serde_json::to_vec(progress).map_err(|_| PgError::internal("cannot encode replication progress"))?;
+    dir.put(&keys::meta_key(META_REPLICATION_PROGRESS), &bytes)
+}
+
+const META_REPLICATION_PROGRESS: &str = "replorigin";
+
 /// `Morigin` decoded, if present.
 pub fn origin(dir: &dyn KvRead) -> Result<Option<ExportOrigin>> {
     match dir.get(&keys::meta_key(meta::META_ORIGIN))? {
@@ -286,6 +302,189 @@ pub fn require_no_prepared(dir: &dyn KvRead, branch: &BranchId, name: &str) -> R
 /// Write `Morigin`.
 pub fn store_origin(dir: &mut dyn KvWrite, origin: &ExportOrigin) -> Result<()> {
     dir.put(&keys::meta_key(meta::META_ORIGIN), &origin.to_json())
+}
+
+const META_HISTORY_TRIMMED: &str = "history_trimmed";
+const META_FILE_IDENTITY: &str = "file_identity";
+
+/// Store a commit history entry under `H + branch_id + commit_seq(BE)`.
+pub fn store_history_entry(dir: &mut dyn KvWrite, entry: &crate::history::HistoryEntry) -> Result<()> {
+    dir.put(&entry.key(), &entry.encode_value()?)
+}
+
+/// Load a specific commit history entry.
+pub fn load_history_entry(
+    dir: &dyn KvRead,
+    branch: &BranchId,
+    commit_seq: pgarbor_common::CommitSeq,
+) -> Result<Option<crate::history::HistoryEntry>> {
+    let key = crate::history::history_key(branch, commit_seq);
+    match dir.get(&key)? {
+        Some(value) => crate::history::HistoryEntry::decode_key_value(&key, &value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Remove a specific commit history entry; returns whether it existed.
+pub fn delete_history_entry(
+    dir: &mut dyn KvWrite,
+    branch: &BranchId,
+    commit_seq: pgarbor_common::CommitSeq,
+) -> Result<bool> {
+    dir.delete(&crate::history::history_key(branch, commit_seq))
+}
+
+/// List all retained history entries for `branch` in ascending `commit_seq` order.
+pub fn list_history(dir: &dyn KvRead, branch: &BranchId) -> Result<Vec<crate::history::HistoryEntry>> {
+    let prefix = crate::history::history_branch_prefix(branch);
+    let mut out = Vec::new();
+    for item in dir.scan_prefix(&prefix)? {
+        let (key, value) = item?;
+        out.push(crate::history::HistoryEntry::decode_key_value(&key, &value)?);
+    }
+    Ok(out)
+}
+
+/// Latest retained history entry for `branch` (O(log N) via reverse scan).
+pub fn latest_history_entry(
+    dir: &dyn KvRead,
+    branch: &BranchId,
+) -> Result<Option<crate::history::HistoryEntry>> {
+    let mut end_inc = crate::history::history_branch_prefix(branch);
+    let mut bumped = false;
+    for b in end_inc.iter_mut().rev() {
+        if *b < u8::MAX {
+            *b += 1;
+            bumped = true;
+            break;
+        }
+        *b = 0;
+    }
+    let upper = if bumped {
+        Bound::Excluded(end_inc.as_slice())
+    } else {
+        Bound::Unbounded
+    };
+    let lower_prefix = crate::history::history_branch_prefix(branch);
+    let mut it = dir.scan_rev(Bound::Included(lower_prefix.as_slice()), upper)?;
+    match it.next().transpose()? {
+        Some((key, value)) if key.starts_with(&lower_prefix) => {
+            crate::history::HistoryEntry::decode_key_value(&key, &value).map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Find the last retained commit at or before `target_time_us`. Returns an error naming the
+/// oldest retained time when `target_time_us` is outside the window (no nearest match).
+pub fn lookup_history_at_time(
+    dir: &dyn KvRead,
+    branch: &BranchId,
+    branch_name: &str,
+    target_time_us: u64,
+) -> Result<crate::history::HistoryEntry> {
+    let entries = list_history(dir, branch)?;
+    let Some(oldest) = entries.first() else {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("no history is recorded for branch \"{branch_name}\""),
+        ));
+    };
+    if target_time_us < oldest.time_us {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "requested time {} is outside the retained history window for branch \"{branch_name}\" (oldest retained: {})",
+                crate::history::format_unix_us_rfc3339(target_time_us),
+                crate::history::format_unix_us_rfc3339(oldest.time_us),
+            ),
+        ));
+    }
+    entries
+        .into_iter()
+        .rev()
+        .find(|e| e.time_us <= target_time_us)
+        .ok_or_else(|| {
+            PgError::new(
+                pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("no history entry found for branch \"{branch_name}\""),
+            )
+        })
+}
+
+/// Find the last retained commit at or before `lsn` (`commit_seq * 4096`). Returns an error
+/// naming the oldest retained LSN and timestamp when outside the window (no nearest match).
+pub fn lookup_history_at_lsn(
+    dir: &dyn KvRead,
+    branch: &BranchId,
+    branch_name: &str,
+    lsn: u64,
+) -> Result<crate::history::HistoryEntry> {
+    let target_seq = crate::history::lsn_to_commit_seq(lsn);
+    let entries = list_history(dir, branch)?;
+    let Some(oldest) = entries.first() else {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!("no history is recorded for branch \"{branch_name}\""),
+        ));
+    };
+    if target_seq < oldest.commit_seq {
+        return Err(PgError::new(
+            pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            format!(
+                "requested LSN {} is outside the retained history window for branch \"{branch_name}\" (oldest retained: {} at {})",
+                crate::history::format_lsn(lsn),
+                crate::history::format_lsn(crate::history::commit_seq_to_lsn(oldest.commit_seq)),
+                crate::history::format_unix_us_rfc3339(oldest.time_us),
+            ),
+        ));
+    }
+    entries
+        .into_iter()
+        .rev()
+        .find(|e| e.commit_seq <= target_seq)
+        .ok_or_else(|| {
+            PgError::new(
+                pgarbor_common::SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                format!("no history entry found for branch \"{branch_name}\""),
+            )
+        })
+}
+
+/// Read `Mhistory_trimmed` metadata if present.
+pub fn history_trim_info(dir: &dyn KvRead) -> Result<Option<crate::history::HistoryTrimInfo>> {
+    match dir.get(&keys::meta_key(META_HISTORY_TRIMMED))? {
+        Some(value) => serde_json::from_slice(&value)
+            .map(Some)
+            .map_err(|_| error::directory_corrupt("bad history trim metadata")),
+        None => Ok(None),
+    }
+}
+
+/// Write `Mhistory_trimmed` metadata.
+pub fn store_history_trim_info(
+    dir: &mut dyn KvWrite,
+    info: &crate::history::HistoryTrimInfo,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(info)
+        .map_err(|_| PgError::internal("cannot encode history trim metadata"))?;
+    dir.put(&keys::meta_key(META_HISTORY_TRIMMED), &bytes)
+}
+
+/// Read `Mfile_identity` metadata (`(dev, ino, page_generation)`) if present.
+pub fn file_identity(dir: &dyn KvRead) -> Result<Option<crate::history::FileIdentityRecord>> {
+    match dir.get(&keys::meta_key(META_FILE_IDENTITY))? {
+        Some(value) => crate::history::FileIdentityRecord::decode(&value).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Write `Mfile_identity` metadata.
+pub fn store_file_identity(
+    dir: &mut dyn KvWrite,
+    rec: &crate::history::FileIdentityRecord,
+) -> Result<()> {
+    dir.put(&keys::meta_key(META_FILE_IDENTITY), &rec.encode())
 }
 
 /// Classify a key (re-export for doctor tooling).

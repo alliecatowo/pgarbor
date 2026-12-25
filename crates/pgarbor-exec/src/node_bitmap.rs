@@ -306,6 +306,8 @@ struct BitmapHeapSource {
     block: Option<u64>,
     /// Rows a page of the table holds in PostgreSQL's layout, by the typical width of its columns.
     counter: u32,
+    /// In a participant of a parallel plan: which bitmap rows are its own.
+    claim: Option<crate::node_gather::Claim>,
 }
 
 impl BitmapHeapSource {
@@ -372,6 +374,9 @@ impl BitmapHeapSource {
         loop {
             let next = if self.finds_extra { ex.untracked(|ex| self.next_row(ex))? } else { self.next_row(ex)? };
             let Some((rowid, version, mut row, recheck)) = next else { return Ok(None) };
+            if self.claim.as_mut().is_some_and(|c| !c.mine()) {
+                continue;
+            }
             self.last = Some(rowid);
             let block = Some(version.slot.saturating_sub(1) / pgarbor_common::page::ROWS_PER_BLOCK);
             if block != self.block {
@@ -461,11 +466,12 @@ fn finds_extra(td: &TableDesc, source: &PlanNode) -> bool {
     }
 }
 
-pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_bitmap_heap_scan(node: &PlanNode, n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     perm::require_scan_select(&b.cx.se, &n.table)?;
     require_scannable(b, n.table.oid, &n.table.name)?;
     let td = b.table_desc(n.table.oid)?;
     let source = b.child(&n.source)?;
+    let claim = b.participant.as_ref().and_then(|p| p.share(node)).map(crate::node_gather::Claim::new);
     Ok(Box::new(BitmapHeapSource {
         last: None,
         source,
@@ -488,5 +494,6 @@ pub fn build_bitmap_heap_scan(n: &BitmapHeapScan, b: &mut BuildCtx) -> Result<Bo
         blocks: 0,
         block: None,
         counter: 0,
+        claim,
     }))
 }

@@ -363,6 +363,15 @@ fn eval_sql_value(ex: &mut Executor, op: SqlValueOp, ty: TypeId) -> Result<Datum
             let oid = ex.se().env.current_user();
             Ok(Datum::Text(role_name(ex, oid)?))
         }
+        SqlValueOp::LostColumn { attnum, has, expected, .. } => Err(match has {
+            None => PgError::new(SqlState::UNDEFINED_COLUMN, format!("attribute {attnum} of type record has been dropped")),
+            Some(now) => {
+                let env = &ex.se().env;
+                let name = |oid| pgarbor_types::names::format_type(env, oid, -1);
+                PgError::new(SqlState::DATATYPE_MISMATCH, format!("attribute {attnum} of type record has wrong type"))
+                    .with_detail(format!("Table has type {}, but query expects {}.", name(now)?, name(expected)?))
+            }
+        }),
         SqlValueOp::SessionUser => {
             let oid = ex.se().env.session_user();
             Ok(Datum::Text(role_name(ex, oid)?))

@@ -23,7 +23,7 @@
 //!      skip-until-Sync. Fatal framing errors propagate.
 //! 4. **Dispatch** (`msg`):
 //!    * while `ctx.skipping_until_sync` (an extended-protocol error happened): ignore EVERYTHING except
-//!      `Sync` (PG `ignore_till_sync`, including Query, Flush and Terminate; the client's EOF ends it);
+//!      `Sync` and `Terminate` (PG 18.7 `tcop/postgres.c`: `PqMsg_Terminate` clears `ignore_till_sync`);
 //!    * `Query(sql)` -> `simple_query::handle`; extended messages `Parse/Bind/Describe/Execute/Close/Sync/
 //!      Flush` -> `extended::handle`;
 //!    * `Terminate` -> return Ok;
@@ -113,7 +113,13 @@ pub fn parse_pg_duration_ms(value: &str) -> pgarbor_common::Result<u64> {
 enum Action { Ignore, Sync, Query, Extended, Terminate, FunctionCall, Password }
 
 fn classify(msg: &Frontend, skipping: bool) -> Action {
-    if skipping { return if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore }; }
+    if skipping {
+        return match msg {
+            Frontend::Sync => Action::Sync,
+            Frontend::Terminate => Action::Terminate,
+            _ => Action::Ignore,
+        };
+    }
     match msg {
         Frontend::Query(_) => Action::Query,
         Frontend::Parse { .. } | Frontend::Bind { .. } | Frontend::Describe { .. }
@@ -249,7 +255,12 @@ mod tests {
         ];
         for (msg, expected) in cases {
             assert_eq!(classify(&msg, false), expected);
-            assert_eq!(classify(&msg, true), if matches!(msg, Frontend::Sync) { Action::Sync } else { Action::Ignore });
+            let skip_expected = match expected {
+                Action::Sync => Action::Sync,
+                Action::Terminate => Action::Terminate,
+                _ => Action::Ignore,
+            };
+            assert_eq!(classify(&msg, true), skip_expected);
         }
     }
 }

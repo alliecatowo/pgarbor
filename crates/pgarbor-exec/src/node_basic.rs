@@ -43,6 +43,9 @@ impl RowSource for FilterOp {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.input.positions(out);
     }
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        self.input.sort_memory(out);
+    }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         loop {
@@ -119,6 +122,9 @@ impl ProjectOp {
 impl RowSource for ProjectOp {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.input.positions(out);
+    }
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        self.input.sort_memory(out);
     }
 
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {

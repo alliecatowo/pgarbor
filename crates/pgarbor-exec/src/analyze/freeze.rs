@@ -75,6 +75,11 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
     if !cx.txn.wait_for_inplace_update(&object_key(ObjKind::Database, database))? {
         return Ok(());
     }
+    // A concurrent GRANT on pg_database commits before releasing the inplace lock, advancing the
+    // catalog version; refresh so we see it and do not skip updating datfrozenxid.
+    if cx.txn.catalog_moved_on()? {
+        crate::concurrent_index::refresh(cx)?;
+    }
     let oldest = cx.txn.oldest_xid();
     let oldest_running = cx.txn.removable_before(false);
     let mut whole = v.targets.is_empty() && !v.only_database_stats && freeze_min_age(cx, v) == 0;

@@ -26,9 +26,11 @@ fn sess(id: i32) -> Arc<SessionShared> {
         client_port: None,
         server_addr: None,
         server_port: None,
+        ssl: None,
         backend_start_ms: 0,
         cancel_key: vec![0; 4],
         interrupts: Interrupts::new(),
+        client_state: Default::default(),
         activity: Mutex::new(Activity {
             state: BackendState::Idle,
             query: String::new(),

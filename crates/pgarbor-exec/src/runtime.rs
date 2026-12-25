@@ -106,6 +106,9 @@ pub trait RowSource {
     /// `search_plan_tree`): scans under nodes that hand on one input row at a time, and locked rows.
     /// Before the first row it names the tables alone. An operator that says nothing hides its input.
     fn positions(&self, _out: &mut Vec<RowPosition>) {}
+    /// Active in-memory sort tuple buffer statistics `(total_bytes, total_nblocks, free_bytes)`
+    /// modeled with PostgreSQL's Bump allocator sizing (for `pg_backend_memory_contexts`).
+    fn sort_memory(&self, _out: &mut Vec<(u64, u64, u64)>) {}
 }
 
 /// The place of a reader among tuples that are kept: on one of them, counted from 1, before the first (0) or after
@@ -345,6 +348,8 @@ pub struct Runtime {
     pub(crate) stores: crate::store_space::NodeStores,
     /// Bound domain constraints by domain OID (filled lazily by `eval_cast`).
     pub domains: HashMap<Oid, Rc<DomainRt>>,
+    /// Composite type layout first seen at each `json[b]_populate_record` call site (PG `fn_extra`).
+    pub(crate) populate_layouts: HashMap<usize, crate::record_check::RowLayout>,
     /// Values of the enclosing simple-form `CASE x WHEN ...` operands (innermost last), read by
     /// `ExprKind::CaseTestValue`.
     pub case_stack: Vec<Datum>,
@@ -596,6 +601,9 @@ impl RowSource for Instrumented {
     fn positions(&self, out: &mut Vec<RowPosition>) {
         self.inner.positions(out);
     }
+    fn sort_memory(&self, out: &mut Vec<(u64, u64, u64)>) {
+        self.inner.sort_memory(out);
+    }
     fn scan_counters(&self) -> ScanCounters {
         self.inner.scan_counters()
     }
@@ -680,6 +688,7 @@ fn lock_tables(ex: &mut Executor, node: &pgarbor_plan::plan::PlanNode) -> Result
     use pgarbor_plan::plan::NodeKind;
     let table = match &node.kind {
         NodeKind::SeqScan(n) => Some(&n.table),
+        NodeKind::ForeignScan(n) => Some(&n.table),
         NodeKind::IndexScan(n) if pgarbor_plan::system_index::is_indexed_catalog(n.table.oid) => {
             return crate::node_scan::lock_virtual_relation(ex, n.table.oid)
         }

@@ -36,17 +36,20 @@
 //! Allocation safety: never `Vec::with_capacity(count)` from an unchecked wire count; cap the
 //! reservation at `remaining()` of the body (each element takes at least 2 bytes).
 use crate::buf::MsgReader;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, Severity, SqlState};
 use pgarbor_types::text::encoding::TextCodec;
 
 fn invalid_format<T>() -> Result<T> {
     Err(PgError::new(SqlState::PROTOCOL_VIOLATION, "invalid message format"))
 }
 
+/// An Int16 count, which PostgreSQL reads unsigned (`pq_getmsgint`): up to 65535 parameters.
+fn read_count(r: &mut MsgReader<'_>) -> Result<usize> {
+    Ok(usize::from(r.read_i16()? as u16))
+}
+
 fn read_codes(r: &mut MsgReader<'_>) -> Result<Vec<i16>> {
-    let n = r.read_i16()?;
-    if n < 0 { return invalid_format(); }
-    let n = n as usize;
+    let n = read_count(r)?;
     if n > r.remaining() / 2 { return invalid_format(); }
     let mut values = Vec::new();
     for _ in 0..n { values.push(r.read_i16()?); }
@@ -133,9 +136,7 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
         b'P' => {
             let name = r.read_text(codec)?;
             let query = r.read_text(codec)?;
-            let n = r.read_i16()?;
-            if n < 0 { return invalid_format(); }
-            let n = n as usize;
+            let n = read_count(&mut r)?;
             if n > r.remaining() / 4 { return invalid_format(); }
             let mut param_oids = Vec::new();
             for _ in 0..n { param_oids.push(r.read_u32()?); }
@@ -145,9 +146,7 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
             let portal = r.read_text(codec)?;
             let statement = r.read_text(codec)?;
             let param_formats = read_codes(&mut r)?;
-            let n = r.read_i16()?;
-            if n < 0 { return invalid_format(); }
-            let n = n as usize;
+            let n = read_count(&mut r)?;
             if n > r.remaining() / 4 { return invalid_format(); }
             let mut params = Vec::new();
             for _ in 0..n {
@@ -178,10 +177,31 @@ pub fn decode_frontend(tag: u8, body: &[u8], codec: TextCodec) -> Result<Fronten
         b'f' => Frontend::CopyFail(r.read_text(codec)?),
         b'p' => Frontend::Password(r.read_rest().to_vec()),
         b'F' => Frontend::FunctionCall(r.read_rest().to_vec()),
-        other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid frontend message type {other}"))),
+        other => return Err(PgError::new(SqlState::PROTOCOL_VIOLATION, format!("invalid frontend message type {other}")).with_severity(Severity::Fatal)),
     };
     r.finish()?;
     Ok(message)
+}
+
+/// Static message name for a frontend tag byte, without decoding the body.
+pub(crate) fn tag_name(tag: u8) -> &'static str {
+    match tag {
+        b'Q' => "Query",
+        b'P' => "Parse",
+        b'B' => "Bind",
+        b'E' => "Execute",
+        b'D' => "Describe",
+        b'C' => "Close",
+        b'S' => "Sync",
+        b'H' => "Flush",
+        b'X' => "Terminate",
+        b'd' => "CopyData",
+        b'c' => "CopyDone",
+        b'f' => "CopyFail",
+        b'p' => "PasswordMessage",
+        b'F' => "FunctionCall",
+        _ => "Invalid",
+    }
 }
 
 /// Interpret a `p` body as PasswordMessage: one NUL-terminated UTF-8 `String password` filling the
@@ -213,6 +233,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn counts_are_unsigned() {
+        let mut body = b"\0\0".to_vec();
+        body.extend_from_slice(&0u16.to_be_bytes());
+        body.extend_from_slice(&40000u16.to_be_bytes());
+        body.extend((0..40000).flat_map(|_| (-1i32).to_be_bytes()));
+        body.extend_from_slice(&0u16.to_be_bytes());
+        let Frontend::Bind { params, .. } = decode_frontend(b'B', &body, TextCodec::default()).unwrap() else { panic!("not a Bind") };
+        assert_eq!(params.len(), 40000);
+    }
+
+    #[test]
     fn decodes_frontend_message_shapes() {
         assert_eq!(decode_frontend(b'Q', b"select 1\0", TextCodec::default()).unwrap(), Frontend::Query("select 1".into()));
         assert_eq!(decode_frontend(b'S', b"", TextCodec::default()).unwrap(), Frontend::Sync);
@@ -231,6 +262,7 @@ mod tests {
         let err = decode_frontend(b'Z', b"", TextCodec::default()).unwrap_err();
         assert_eq!(err.message, "invalid frontend message type 90");
         assert_eq!(err.sqlstate.code(), "08P01");
+        assert_eq!(err.severity, Severity::Fatal);
     }
 
     #[test]

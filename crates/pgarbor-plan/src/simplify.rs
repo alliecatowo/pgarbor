@@ -54,7 +54,7 @@ use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use crate::context::{PlanContext, PlannerState};
@@ -459,7 +459,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if !cast_foldable(&c.plan) || element_rights_withdrawn(ctx, &c.plan) {
+            if !cast_foldable_in(ctx, &c.plan) || element_rights_withdrawn(ctx, &c.plan) {
                 return Ok(None);
             }
             with_ctx(ctx, &[c.arg.ty], e.ty, |fc| apply_cast(&c.plan, v.clone(), fc)).map(Some)
@@ -478,7 +478,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
             Ok(Some(Datum::Array(Box::new(arr))))
         }
         ExprKind::Row(r) => {
-            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty.oid, r.version, values));
+            let stamped = |values| Datum::Record(pgarbor_types::record_version::planned(ctx.env, e.ty, r.version, values));
             Ok(const_values(&r.args).map(stamped))
         }
         ExprKind::FieldSelect(f) => match f.arg.as_const() {
@@ -737,6 +737,27 @@ fn cast_foldable(plan: &CastPlan) -> bool {
     plan.steps.iter().all(step_foldable)
 }
 
+fn cast_foldable_in(ctx: &PlanContext, plan: &CastPlan) -> bool {
+    plan.steps.iter().all(|step| match step {
+        CastStep::RecordCoerce { .. } if ctx.env.rowtype_inherits(plan.from.oid, plan.to.oid) => {
+            let (Some(from_fields), Some(to_fields)) = (
+                ctx.env.composite_fields(plan.from.oid),
+                ctx.env.composite_fields(plan.to.oid),
+            ) else {
+                return false;
+            };
+            to_fields.iter().filter(|tf| !tf.dropped).all(|tf| {
+                from_fields
+                    .iter()
+                    .find(|sf| !sf.dropped && sf.name == tf.name)
+                    .and_then(|sf| pgarbor_types::cast::plan_cast(ctx.env, sf.type_id, tf.type_id, plan.context).ok())
+                    .is_some_and(|fp| cast_foldable_in(ctx, &fp))
+            })
+        }
+        other => step_foldable(other),
+    })
+}
+
 fn step_foldable(step: &CastStep) -> bool {
     match step {
         CastStep::Relabel | CastStep::Typmod { .. } => true,
@@ -754,9 +775,11 @@ fn step_foldable(step: &CastStep) -> bool {
                 && !(from.oid == TypeId::INTERVAL.oid && is_text_like(to.oid))
                 && !(is_text_like(from.oid) && to.oid == TypeId::INTERVAL.oid)
                 && from.oid != TypeId::BYTEA.oid
-                // `record_out` is STABLE (as are the outputs of most other user-defined types):
+                // `record_in` and `record_out` are STABLE (as are the I/O functions of most other user-defined types):
                 // a composite constant is read with the definition its type has at run time.
                 && !((from.oid == TypeId::RECORD.oid || from.oid >= 10000) && is_text_like(to.oid))
+                && !((is_text_like(from.oid) || from.oid == pgarbor_types::oids::CSTRING)
+                    && (to.oid == TypeId::RECORD.oid || to.oid >= 10000))
                 // `array_in` and `array_out` are STABLE.
                 && !is_array(from.oid)
                 && !is_array(to.oid)
@@ -809,9 +832,31 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
             }
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
+        ExprKind::NullTest(test) => split_row_test(*test, ty),
+        ExprKind::FieldSelect(f) => simplify_field_select(*f, ty, collation),
         ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
+}
+
+/// Extract the selected field directly from a `Row(...)` constructor when no sibling field is
+/// volatile or contains a subplan (matching PG `eval_const_expressions` / `ROW(a, b).b -> b`).
+fn simplify_field_select(f: pgarbor_sql::ir::FieldSelect, ty: TypeId, collation: Oid) -> BoundExpr {
+    if let ExprKind::Row(row) = &f.arg.kind
+        && !row.explicit_cast
+        && row.version.is_none()
+        && let Some(idx) = usize::try_from(f.field).ok().and_then(|n| n.checked_sub(1))
+        && idx < row.args.len()
+        && row.args[idx].ty.oid == ty.oid
+        && row.args.iter().enumerate().all(|(i, a)| {
+            i == idx
+                || (a.volatility() == Volatility::Immutable
+                    && !a.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))))
+        })
+    {
+        return row.args[idx].clone();
+    }
+    BoundExpr { kind: ExprKind::FieldSelect(Box::new(f)), ty, collation }
 }
 
 /// `x = true`, `x <> false` as `x`, and `x = false`, `x <> true` as `NOT x` (PG `simplify_boolean_equality`).
@@ -842,6 +887,32 @@ const BOOL_EQUAL: Oid = 91;
 const BOOL_NOT_EQUAL: Oid = 85;
 
 /// AND (`is_and`) or OR of `args`: flatten same-operator children, absorb constants.
+/// A test of a `ROW(..)` for NULL is one test of each field (PG `eval_const_expressions_mutator`, `T_NullTest`): a
+/// constant field answers at once or drops out, and the others are tested as values, not as rows.
+fn split_row_test(test: NullTest, ty: TypeId) -> BoundExpr {
+    let NullTest { arg, is_null, row_semantics } = test;
+    match arg.kind {
+        ExprKind::Row(row) if row_semantics => {
+            let mut tests = Vec::with_capacity(row.args.len());
+            for field in row.args {
+                match field.as_const() {
+                    Some(d) if d.is_null() != is_null => return BoundExpr::constant(Datum::Bool(false), ty),
+                    Some(_) => {}
+                    None => {
+                        let test = NullTest { arg: field, is_null, row_semantics: false };
+                        tests.push(BoundExpr { kind: ExprKind::NullTest(Box::new(test)), ty, collation: 0 });
+                    }
+                }
+            }
+            simplify_bool(tests, ty, true)
+        }
+        kind => {
+            let arg = BoundExpr { kind, ty: arg.ty, collation: arg.collation };
+            BoundExpr { kind: ExprKind::NullTest(Box::new(NullTest { arg, is_null, row_semantics })), ty, collation: 0 }
+        }
+    }
+}
+
 fn simplify_bool(args: Vec<BoundExpr>, ty: TypeId, is_and: bool) -> BoundExpr {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(args.len());
     let mut have_null = false;

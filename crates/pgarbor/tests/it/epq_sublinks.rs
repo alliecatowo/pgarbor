@@ -113,3 +113,65 @@ fn of_several_partners_the_recheck_takes_the_one_the_join_met() {
         assert_eq!(table, triples(&[(1, 1, v)]), "{partners} {statement}");
     }
 }
+
+#[test]
+fn a_recheck_refuses_a_function_row_whose_type_changed() {
+    let db = Database::in_memory().expect("create");
+    let mut a = session(&db, "main");
+    for sql in [
+        "CREATE TYPE rta_type AS (b bytea)",
+        "CREATE FUNCTION rta_func() RETURNS rta_type LANGUAGE plpgsql AS $$ BEGIN RETURN ROW('x'::bytea); END $$",
+        "CREATE FUNCTION rta_exec(cmd text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN EXECUTE cmd; RETURN 1; END $$",
+        "CREATE TABLE t (s text, n int)",
+        "INSERT INTO t VALUES (NULL, NULL)",
+        "BEGIN",
+        "UPDATE t SET n = 0",
+    ] {
+        execute(&mut a, sql);
+    }
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(|| {
+            let update = "UPDATE t SET s = x::text, n = (SELECT rta_exec('ALTER TYPE rta_type ALTER ATTRIBUTE b TYPE text')) \
+                          FROM rta_func() x";
+            session(&db, "main").query(update, &[]).map(|_| ()).map_err(|e| e.message.to_string())
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        execute(&mut a, "COMMIT");
+        assert_eq!(
+            waiting.join().expect("the waiting statement"),
+            Err("row type of datum tuple was altered after the datum's creation".to_string())
+        );
+    });
+}
+
+#[test]
+fn a_table_may_name_its_own_row_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE rowself_def (a int, b int DEFAULT ('(5,6)'::rowself_def).a)");
+    execute(&mut s, "INSERT INTO rowself_def (a) VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT a, b FROM rowself_def"), vec![vec![Datum::Int4(1), Datum::Int4(5)]]);
+    execute(
+        &mut s,
+        "CREATE TABLE rowself_tbl (a int, b int, k int) PARTITION BY LIST ((CASE WHEN k > 0 THEN '(1,2,0)'::rowself_tbl ELSE '(3,4,0)'::rowself_tbl END))",
+    );
+    execute(&mut s, "CREATE TABLE rowself_tbl_1 PARTITION OF rowself_tbl FOR VALUES IN ('(1,2,0)')");
+    execute(&mut s, "CREATE TABLE rowself_tbl_2 PARTITION OF rowself_tbl FOR VALUES IN ('(3,4,0)')");
+    execute(&mut s, "INSERT INTO rowself_tbl VALUES (7, 8, 1), (9, 10, -1)");
+    assert_eq!(rows(&mut s, "SELECT a FROM rowself_tbl_1"), vec![vec![Datum::Int4(7)]]);
+    execute(&mut s, "DROP TABLE rowself_def, rowself_tbl");
+}
+
+#[test]
+fn check_and_generated_expressions_may_name_their_row_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE cs2 (a int CHECK (a <> ('(5,6)'::cs2).a), b int)");
+    execute(&mut s, "CREATE TABLE gs (a int, b int GENERATED ALWAYS AS (a + ('(5,6)'::gs).a) STORED)");
+    execute(&mut s, "INSERT INTO cs2 VALUES (1, 2)");
+    let refused = s.query("INSERT INTO cs2 VALUES (5, 2)", &[]).map(|_| ()).map_err(|e| e.message.to_string());
+    assert_eq!(refused, Err("new row for relation \"cs2\" violates check constraint \"cs2_a_check\"".to_string()));
+    execute(&mut s, "INSERT INTO gs (a) VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT b FROM gs"), vec![vec![Datum::Int4(6)]]);
+    execute(&mut s, "DROP TABLE cs2, gs");
+}

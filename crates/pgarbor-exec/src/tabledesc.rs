@@ -360,6 +360,15 @@ pub fn table_desc(cx: &ExecContext, oid: Oid) -> Result<Rc<TableDesc>> {
 /// Same as [`table_desc`] but from a snapshot taken from `se.env` without a cache (used while the
 /// `ExecContext` is mutably borrowed elsewhere, and by DDL follow-ups right after a catalog change).
 pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
+    describe(se, oid, false)
+}
+
+/// The row shape of a foreign table for a scan through its wrapper's handler.
+pub(crate) fn foreign_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
+    describe(se, oid, true)
+}
+
+fn describe(se: &SessionEnv, oid: Oid, foreign: bool) -> Result<TableDesc> {
     let snap = se.env.snapshot();
     let rel = snap.relation(oid).ok_or_else(|| relation_vanished(oid))?;
     // Row storage is what DML and table-shaped DDL need; views, indexes, sequences, ... have none.
@@ -368,10 +377,10 @@ pub fn build_table_desc(se: &SessionEnv, oid: Oid) -> Result<TableDesc> {
     // A view has no rows either, but a write takes its row shape: for its triggers, and for a MERGE whose
     // actions all do nothing.
     let view = rel.kind == RelKind::View;
-    if rel.kind == RelKind::ForeignTable {
+    if rel.kind == RelKind::ForeignTable && !foreign {
         return Err(pgarbor_catalog::ddl::foreign::no_access(snap, oid));
     }
-    if !view && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
+    if !view && !foreign && !matches!(rel.kind, RelKind::Table | RelKind::MatView | RelKind::PartitionedTable) {
         return Err(relation_vanished(oid));
     }
     let partitioned = rel.kind == RelKind::PartitionedTable;
@@ -785,7 +794,13 @@ fn expand_virtual_columns(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, e
             continue;
         }
         if let Some(d) = c.default.as_ref() {
-            gens.push((c.attnum, bind_column_default_text(se, &d.expr, table, &c.name, c.type_id)?));
+            let mut g = bind_column_default_text(se, &d.expr, table, &c.name, c.type_id)?;
+            // The column's collation, not that of its expression (PG `expand_generated_columns_in_expr`).
+            if c.collation != 0 && g.collation != c.collation {
+                let kind = ExprKind::Collate(Box::new(pgarbor_sql::ir::CollateExpr { arg: g, collation: c.collation }));
+                g = BoundExpr::new(kind, c.type_id).collated(c.collation);
+            }
+            gens.push((c.attnum, g));
         }
     }
     if gens.is_empty() {

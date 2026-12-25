@@ -61,6 +61,8 @@ pub(crate) struct DbInner {
     pub(crate) server: ServerSettings,
     /// Whether the autovacuum thread was started.
     pub(crate) autovacuum_runs: AtomicBool,
+    /// The replication origin each backend has set up, and the remote position its commit will reach.
+    pub(crate) origin_sessions: Mutex<std::collections::HashMap<i32, (pgarbor_common::Oid, Option<u64>)>>,
     /// See [`Database::on_server_log`].
     log_sink: Mutex<Option<ServerLog>>,
 }
@@ -88,6 +90,8 @@ impl std::fmt::Debug for Database {
 impl Database {
     /// Wrap an engine (shared by the constructors and by tests).
     pub(crate) fn from_engine(engine: Arc<Engine>, opts: OpenOptions, path: PathBuf) -> Database {
+        #[cfg(feature = "regress-library")]
+        pgarbor_regress::register();
         const PG_EPOCH_OFFSET_US: i64 = 946_684_800_000_000;
         let now_us = pgarbor_common::time::SystemTime::now()
             .duration_since(pgarbor_common::time::UNIX_EPOCH)
@@ -107,6 +111,7 @@ impl Database {
                 server: ServerSettings::default(),
                 autovacuum_runs: AtomicBool::new(false),
                 log_sink: Mutex::default(),
+                origin_sessions: Mutex::default(),
             }),
             autovacuum: Some(Arc::default()),
         }
@@ -121,6 +126,19 @@ impl Database {
     /// standard error. The function must not use the database.
     pub fn on_server_log(&self, sink: impl Fn(&str) + Send + Sync + 'static) {
         *self.inner.log_sink.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(sink));
+    }
+
+    /// The commit of a replayed transaction moves its origin forward (PG `replorigin_session_advance`).
+    pub(crate) fn end_replayed_transaction(&self, pid: i32, committed: bool) {
+        let done = {
+            let mut all = self.inner.origin_sessions.lock().unwrap_or_else(|e| e.into_inner());
+            all.get_mut(&pid).and_then(|s| s.1.take().map(|lsn| (s.0, lsn)))
+        };
+        let Some((origin, remote)) = done.filter(|_| committed) else { return };
+        let local = self.inner.engine.container().commit_position();
+        if let Err(e) = self.inner.engine.branches().set_replication_progress(origin, Some((remote, local))) {
+            self.server_log(&format!("ERROR:  could not store replication progress: {}", e.message));
+        }
     }
 
     pub(crate) fn server_log(&self, message: &str) {
@@ -365,4 +383,11 @@ mod tests {
         let mut s = db2.session("main", SessionOptions::default()).unwrap();
         s.simple_query("SELECT 1").unwrap();
     }
+}
+
+/// The lock file a server of the database at `db` writes, PostgreSQL's `postmaster.pid`.
+pub fn server_lock_file(db: &std::path::Path) -> std::path::PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push(".postmaster.pid");
+    name.into()
 }

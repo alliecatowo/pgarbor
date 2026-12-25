@@ -108,7 +108,7 @@ pub fn estimate_scan_rows(st: &PlannerState, scan: &LogicalScan) -> Result<f64> 
     if let ScanSource::Table { table, is_virtual: false } = &scan.source {
         if let Some(rel) = RelEstimate::of(st, table.oid)? {
             // `planner::plan_scan` has put the policies among the conditions already.
-            let policies = scan.policies.iter().map(|p| &p.qual).filter(|p| !scan.quals.contains(p));
+            let policies = scan.policies.iter().filter(|p| !p.merged).map(|p| &p.qual);
             let quals: Vec<BoundExpr> = policies.chain(&scan.quals).cloned().collect();
             return Ok(rel.rows(&quals));
         }
@@ -163,7 +163,7 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
         }
         ExprKind::BooleanTest(t) => boolean_test(t.test, sel_of(&t.arg)),
         // `boolvarsel` without statistics, `function_selectivity`.
-        ExprKind::Column(_) | ExprKind::Param(_) => 0.5,
+        ExprKind::Column(_) | ExprKind::Param(_) | ExprKind::Case(_) => 0.5,
         ExprKind::FuncCall(_) => 0.333_333_3,
         // A row compared with a sub-select is one sub-plan to PG's `clause_selectivity`, which knows nothing of it.
         ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => 0.5,
@@ -343,6 +343,15 @@ pub fn join_rows(left_rows: f64, right_rows: f64, join_type: JoinType, equi_keys
             let kept = match join_type {
                 JoinType::Semi => l * p,
                 _ => l * (1.0 - p),
+            };
+            kept.max(1.0)
+        }
+        JoinType::RightSemi | JoinType::RightAnti => {
+            // Probability that an inner row finds at least one outer match.
+            let p = (l * sel).min(1.0);
+            let kept = match join_type {
+                JoinType::RightSemi => r * p,
+                _ => r * (1.0 - p),
             };
             kept.max(1.0)
         }

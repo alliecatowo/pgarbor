@@ -3,16 +3,19 @@
 //! Both built-in methods hash a tuple's physical address, which its slot (`ctid`) numbers: `SYSTEM`
 //! keeps whole heap pages, `BERNOULLI` single `(page, line pointer)` pairs.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
 
 use pgarbor_common::page::ROWS_PER_BLOCK;
-use pgarbor_common::{PgError, Result, SqlState};
+use pgarbor_common::{PgError, Result, RowHeader, SqlState};
 use pgarbor_sql::ir::{SampleMethod, TableSample};
 use pgarbor_types::compare::pg_hash_bytes;
 use pgarbor_types::Datum;
 
 use crate::eval::eval;
-use crate::runtime::Executor;
+use crate::rowstore::{self, HeapCursor};
+use crate::runtime::{Executor, Row};
+use crate::tabledesc::TableDesc;
 
 /// The rows a method keeps at `percent` are those whose hash is below this.
 fn cutoff(percent: f32) -> u64 {
@@ -23,6 +26,9 @@ fn keeps(method: SampleMethod, cutoff: u64, seed: u32, (block, offset): (u32, u3
     let words: &[u32] = match method {
         SampleMethod::Bernoulli => &[block, offset, seed],
         SampleMethod::System => &[block, seed],
+        SampleMethod::SystemRows | SampleMethod::SystemTime => {
+            return Err(PgError::internal("block sampling method called with percent hash"));
+        }
     };
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     Ok(u64::from(pg_hash_bytes(&bytes)?) < cutoff)
@@ -37,57 +43,131 @@ fn seed_of(value: f64) -> Result<u32> {
     pg_hash_bytes(&value.to_le_bytes())
 }
 
+enum BlockState {
+    Rows(SystemRowsSampler),
+    Time(SystemTimeSampler),
+}
+
 /// Sampling state of one scan.
 pub struct Sampler {
     spec: TableSample,
     /// Seed without `REPEATABLE`: fixed for the whole execution, rescans included.
     random_seed: u32,
-    /// `(cutoff, seed)`; `None` until the scan (re)starts.
+    /// `(cutoff, seed)` for `BERNOULLI`/`SYSTEM`; `None` until the scan (re)starts.
     state: Option<(u64, u32)>,
+    /// Active block sampler for `SYSTEM_ROWS`/`SYSTEM_TIME`.
+    block_sampler: Option<BlockState>,
+    /// Evaluated limit for `SYSTEM_ROWS` (`Some(ntuples)`) or `SYSTEM_TIME` (`Some(millis)`).
+    row_limit: Option<i64>,
+    time_limit: Option<f64>,
+    /// Rowids grouped by block number, built once per query for `SYSTEM_ROWS`/`SYSTEM_TIME`.
+    blocks: Option<(u32, BTreeMap<u32, Vec<u64>>)>,
+    /// Remaining rowids in the currently visited block.
+    current_block: VecDeque<u64>,
+    /// True once the block sampler has started for the current scan.
+    block_started: bool,
 }
 
 impl Sampler {
     pub fn new(spec: &TableSample) -> Self {
         let random_seed = std::collections::hash_map::RandomState::new().build_hasher().finish() as u32;
-        Sampler { spec: spec.clone(), random_seed, state: None }
+        Sampler {
+            spec: spec.clone(),
+            random_seed,
+            state: None,
+            block_sampler: None,
+            row_limit: None,
+            time_limit: None,
+            blocks: None,
+            current_block: VecDeque::new(),
+            block_started: false,
+        }
+    }
+
+    pub fn uses_block_sampling(&self) -> bool {
+        matches!(self.spec.method, SampleMethod::SystemRows | SampleMethod::SystemTime)
     }
 
     pub fn reset(&mut self) {
         self.state = None;
+        self.row_limit = None;
+        self.time_limit = None;
+        self.current_block.clear();
+        self.block_started = false;
+        if let Some(bs) = &mut self.block_sampler {
+            match bs {
+                BlockState::Rows(s) => s.rescan(),
+                BlockState::Time(s) => s.rescan(),
+            }
+        }
     }
 
     /// Evaluate the parameters; PG does so before reading the first row.
     pub fn start(&mut self, ex: &mut Executor) -> Result<()> {
-        if self.state.is_some() {
-            return Ok(());
-        }
         let argument_error = |message: &str| PgError::new(SqlState::INVALID_TABLESAMPLE_ARGUMENT, message);
-        let percent = match eval(ex, &self.spec.percent, &[])? {
-            Datum::Null => return Err(argument_error("TABLESAMPLE parameter cannot be null")),
-            Datum::Float4(p) => p,
-            _ => return Err(PgError::internal("TABLESAMPLE percentage is not real")),
-        };
-        let seed = match &self.spec.repeatable {
-            None => self.random_seed,
-            Some(e) => match eval(ex, e, &[])? {
-                Datum::Null => {
-                    return Err(PgError::new(
-                        SqlState::INVALID_TABLESAMPLE_REPEAT,
-                        "TABLESAMPLE REPEATABLE parameter cannot be null",
-                    ))
+        match self.spec.method {
+            SampleMethod::Bernoulli | SampleMethod::System => {
+                if self.state.is_some() {
+                    return Ok(());
                 }
-                Datum::Float8(v) => seed_of(v)?,
-                _ => return Err(PgError::internal("TABLESAMPLE seed is not double precision")),
-            },
-        };
-        if !(0.0..=100.0).contains(&percent) {
-            return Err(argument_error("sample percentage must be between 0 and 100"));
+                let percent = match eval(ex, &self.spec.percent, &[])? {
+                    Datum::Null => return Err(argument_error("TABLESAMPLE parameter cannot be null")),
+                    Datum::Float4(p) => p,
+                    _ => return Err(PgError::internal("TABLESAMPLE percentage is not real")),
+                };
+                let seed = match &self.spec.repeatable {
+                    None => self.random_seed,
+                    Some(e) => match eval(ex, e, &[])? {
+                        Datum::Null => {
+                            return Err(PgError::new(
+                                SqlState::INVALID_TABLESAMPLE_REPEAT,
+                                "TABLESAMPLE REPEATABLE parameter cannot be null",
+                            ))
+                        }
+                        Datum::Float8(v) => seed_of(v)?,
+                        _ => return Err(PgError::internal("TABLESAMPLE seed is not double precision")),
+                    },
+                };
+                if !(0.0..=100.0).contains(&percent) {
+                    return Err(argument_error("sample percentage must be between 0 and 100"));
+                }
+                self.state = Some((cutoff(percent), seed));
+            }
+            SampleMethod::SystemRows => {
+                if self.block_started {
+                    return Ok(());
+                }
+                let ntuples = match eval(ex, &self.spec.percent, &[])? {
+                    Datum::Null => return Err(argument_error("TABLESAMPLE parameter cannot be null")),
+                    Datum::Int8(n) => n,
+                    _ => return Err(PgError::internal("TABLESAMPLE row count is not bigint")),
+                };
+                if ntuples < 0 {
+                    return Err(argument_error("sample size must not be negative"));
+                }
+                self.row_limit = Some(ntuples);
+                self.block_started = true;
+            }
+            SampleMethod::SystemTime => {
+                if self.block_started {
+                    return Ok(());
+                }
+                let millis = match eval(ex, &self.spec.percent, &[])? {
+                    Datum::Null => return Err(argument_error("TABLESAMPLE parameter cannot be null")),
+                    Datum::Float8(ms) => ms,
+                    _ => return Err(PgError::internal("TABLESAMPLE time limit is not double precision")),
+                };
+                if millis < 0.0 || millis.is_nan() {
+                    return Err(argument_error("sample collection time must not be negative"));
+                }
+                self.time_limit = Some(millis);
+                self.block_started = true;
+            }
         }
-        self.state = Some((cutoff(percent), seed));
         Ok(())
     }
 
-    /// Whether the row version in `slot` is in the sample.
+    /// Whether the row version in `slot` is in the sample (`BERNOULLI`/`SYSTEM`).
     pub fn keep(&self, slot: u64) -> Result<bool> {
         let Some((cutoff, seed)) = self.state else {
             return Err(PgError::internal("sample scan was not started"));
@@ -96,6 +176,232 @@ impl Sampler {
         let block = u32::try_from(index / ROWS_PER_BLOCK).unwrap_or(u32::MAX);
         let offset = (index % ROWS_PER_BLOCK) as u32 + 1;
         keeps(self.spec.method, cutoff, seed, (block, offset))
+    }
+
+    /// Next sampled row for `SYSTEM_ROWS`/`SYSTEM_TIME`.
+    pub fn next_block_row(&mut self, ex: &mut Executor, td: &TableDesc) -> Result<Option<(u64, RowHeader, Row)>> {
+        if self.spec.method == SampleMethod::SystemRows && self.row_limit == Some(0) {
+            return Ok(None);
+        }
+        if self.spec.method == SampleMethod::SystemTime && self.time_limit == Some(0.0) {
+            return Ok(None);
+        }
+        if self.blocks.is_none() {
+            let mut cursor = HeapCursor::for_query(td.oid);
+            let none = vec![false; td.ncols()];
+            let mut map: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+            let mut max_block: Option<u32> = None;
+            let mut ticks = 0;
+            while let Some((rowid, version, _)) = cursor.next_version(ex, td, Some(&none))? {
+                ex.tick(&mut ticks)?;
+                let index = version.slot.saturating_sub(1);
+                let block = u32::try_from(index / ROWS_PER_BLOCK).unwrap_or(u32::MAX);
+                max_block = Some(max_block.map_or(block, |m| m.max(block)));
+                map.entry(block).or_default().push(rowid);
+            }
+            let nblocks = max_block.map_or(0, |m| m.saturating_add(1));
+            self.blocks = Some((nblocks, map));
+        }
+        let Some((nblocks, map)) = self.blocks.as_ref() else {
+            return Ok(None);
+        };
+        if self.block_sampler.is_none() {
+            let bs = match self.spec.method {
+                SampleMethod::SystemRows => {
+                    let ntuples = self.row_limit.unwrap_or(0);
+                    BlockState::Rows(SystemRowsSampler::begin(ntuples, *nblocks, self.random_seed)?)
+                }
+                SampleMethod::SystemTime => {
+                    let millis = self.time_limit.unwrap_or(0.0);
+                    BlockState::Time(SystemTimeSampler::begin(millis, *nblocks, self.random_seed)?)
+                }
+                SampleMethod::Bernoulli | SampleMethod::System => {
+                    return Err(PgError::internal("percent sampling method called as block sampler"));
+                }
+            };
+            self.block_sampler = Some(bs);
+        }
+        loop {
+            while let Some(rowid) = self.current_block.pop_front() {
+                if let Some(BlockState::Rows(s)) = self.block_sampler.as_ref() {
+                    if s.donetuples >= s.ntuples {
+                        return Ok(None);
+                    }
+                }
+                if let Some((version, row)) = rowstore::get_row_for_query(ex, td, rowid)? {
+                    if let Some(BlockState::Rows(s)) = self.block_sampler.as_mut() {
+                        if !s.take_tuple() {
+                            return Ok(None);
+                        }
+                    }
+                    return Ok(Some((rowid, version, row)));
+                }
+            }
+            let next_blk = match self.block_sampler.as_mut() {
+                Some(BlockState::Rows(s)) => s.next_block(),
+                Some(BlockState::Time(s)) => s.next_block(),
+                None => None,
+            };
+            let Some(block) = next_blk else {
+                return Ok(None);
+            };
+            if let Some(rowids) = map.get(&block) {
+                self.current_block.extend(rowids.iter().copied());
+            }
+        }
+    }
+}
+
+/// PG `gcd` (`contrib/tsm_system_rows/tsm_system_rows.c`, `tsm_system_time.c`).
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while a != 0 {
+        let c = a;
+        a = b % a;
+        b = c;
+    }
+    b
+}
+
+/// PG `random_relative_prime` (`tsm_system_rows.c`, `tsm_system_time.c`):
+/// pick a random value in `1..n` relatively prime to `n` (else `1`).
+fn random_relative_prime(n: u32, rng: &mut u64) -> u32 {
+    if n <= 1 {
+        return 1;
+    }
+    loop {
+        *rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let fract = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+        let r = (fract * f64::from(n)) as u32;
+        if r != 0 && gcd(r, n) == 1 {
+            return r;
+        }
+    }
+}
+
+/// Next block in a linear-probing block traversal (shared by `SYSTEM_ROWS` and `SYSTEM_TIME`).
+#[derive(Clone, Debug)]
+struct LinearBlockProbe {
+    nblocks: u32,
+    firstblock: u32,
+    step: u32,
+    lb: u32,
+    doneblocks: u32,
+}
+
+impl LinearBlockProbe {
+    fn new(nblocks: u32, seed: u32) -> Self {
+        if nblocks == 0 {
+            return Self { nblocks: 0, firstblock: 0, step: 0, lb: 0, doneblocks: 0 };
+        }
+        let mut rng = u64::from(seed) ^ 0x517c_c1b7_2722_0a95;
+        rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = rng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        let fract = ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64;
+        let firstblock = (fract * f64::from(nblocks)) as u32;
+        let step = random_relative_prime(nblocks, &mut rng);
+        Self { nblocks, firstblock, step, lb: firstblock, doneblocks: 0 }
+    }
+
+    fn restart(&mut self) {
+        self.lb = self.firstblock;
+        self.doneblocks = 0;
+    }
+
+    fn next_block(&mut self) -> Option<u32> {
+        self.doneblocks += 1;
+        if self.nblocks == 0 || self.doneblocks > self.nblocks {
+            return None;
+        }
+        self.lb = ((u64::from(self.lb) + u64::from(self.step)) % u64::from(self.nblocks)) as u32;
+        Some(self.lb)
+    }
+}
+
+/// PG `SystemRowsSamplerData` (`contrib/tsm_system_rows/tsm_system_rows.c`).
+#[derive(Clone, Debug)]
+pub struct SystemRowsSampler {
+    ntuples: i64,
+    donetuples: i64,
+    probe: LinearBlockProbe,
+}
+
+impl SystemRowsSampler {
+    /// PG `system_rows_beginsamplescan`.
+    pub fn begin(ntuples: i64, nblocks: u32, seed: u32) -> Result<Self> {
+        if ntuples < 0 {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLESAMPLE_ARGUMENT,
+                "sample size must not be negative",
+            ));
+        }
+        Ok(Self { ntuples, donetuples: 0, probe: LinearBlockProbe::new(nblocks, seed) })
+    }
+
+    /// PG `system_rows_nextsampleblock`.
+    pub fn next_block(&mut self) -> Option<u32> {
+        if self.donetuples >= self.ntuples {
+            return None;
+        }
+        self.probe.next_block()
+    }
+
+    /// Record one emitted tuple; returns `true` while more tuples are needed.
+    pub fn take_tuple(&mut self) -> bool {
+        if self.donetuples >= self.ntuples {
+            return false;
+        }
+        self.donetuples += 1;
+        true
+    }
+
+    /// Reset for rescan while keeping `nblocks`/`firstblock`/`step` (repeatable across scans).
+    pub fn rescan(&mut self) {
+        self.donetuples = 0;
+        self.probe.restart();
+    }
+}
+
+/// PG `SystemTimeSamplerData` (`contrib/tsm_system_time/tsm_system_time.c`).
+#[derive(Clone, Debug)]
+pub struct SystemTimeSampler {
+    millis: f64,
+    start: pgarbor_common::time::Instant,
+    probe: LinearBlockProbe,
+}
+
+impl SystemTimeSampler {
+    /// PG `system_time_beginsamplescan`.
+    pub fn begin(millis: f64, nblocks: u32, seed: u32) -> Result<Self> {
+        if millis < 0.0 || millis.is_nan() {
+            return Err(PgError::new(
+                SqlState::INVALID_TABLESAMPLE_ARGUMENT,
+                "sample collection time must not be negative",
+            ));
+        }
+        Ok(Self {
+            millis,
+            start: pgarbor_common::time::Instant::now(),
+            probe: LinearBlockProbe::new(nblocks, seed),
+        })
+    }
+
+    /// PG `system_time_nextsampleblock`.
+    pub fn next_block(&mut self) -> Option<u32> {
+        if self.start.elapsed().as_secs_f64() * 1000.0 >= self.millis {
+            return None;
+        }
+        self.probe.next_block()
+    }
+
+    /// Reset for rescan.
+    pub fn rescan(&mut self) {
+        self.start = pgarbor_common::time::Instant::now();
+        self.probe.restart();
     }
 }
 
@@ -111,6 +417,42 @@ mod tests {
                 assert!(keeps(method, cutoff(100.0), 7, (block, 1))?);
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn system_rows_visits_all_blocks_once_and_validates_limit() -> Result<()> {
+        assert_eq!(
+            SystemRowsSampler::begin(-1, 10, 1).unwrap_err().sqlstate,
+            SqlState::INVALID_TABLESAMPLE_ARGUMENT
+        );
+        let mut s = SystemRowsSampler::begin(5, 7, 42)?;
+        let mut seen = Vec::new();
+        while let Some(b) = s.next_block() {
+            seen.push(b);
+        }
+        assert_eq!(seen.len(), 7);
+        seen.sort();
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 5, 6]);
+
+        let mut capped = SystemRowsSampler::begin(2, 7, 42)?;
+        assert!(capped.take_tuple());
+        assert!(capped.take_tuple());
+        assert!(!capped.take_tuple());
+        assert!(capped.next_block().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn system_time_validates_negative_and_nan() -> Result<()> {
+        for bad in [-1.0, f64::NAN] {
+            assert_eq!(
+                SystemTimeSampler::begin(bad, 5, 1).unwrap_err().sqlstate,
+                SqlState::INVALID_TABLESAMPLE_ARGUMENT
+            );
+        }
+        let mut zero = SystemTimeSampler::begin(0.0, 5, 1)?;
+        assert!(zero.next_block().is_none());
         Ok(())
     }
 }

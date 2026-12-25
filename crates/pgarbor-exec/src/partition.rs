@@ -16,12 +16,13 @@
 //!   every ancestor's bound (DEFAULT: no sibling accepts it). Direct INSERT/UPDATE/COPY into a
 //!   partition and ATTACH/default-partition validation use it.
 //! Partition descriptions are cached per statement in `StmtState::partitions`.
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use pgarbor_catalog::model::{RelKind, Relation};
 use pgarbor_catalog::partition::{self, PartitionBound, ResolvedBound};
-use crate::plfunc::FIRST_USER_OID;
+use crate::plfunc::{FIRST_USER_OID, LANG_C, LANG_INTERNAL};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::ir::BoundExpr;
 use pgarbor_types::cast::lookup::is_binary_coercible;
@@ -335,6 +336,27 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
     Ok(Datum::Bool(hash % u64::from(modulus.unsigned_abs()) == u64::from(remainder.unsigned_abs())))
 }
 
+/// Call a btree operator class comparison function (PG `FunctionCall2Coll(&partsupfunc[i], ...)`).
+pub(crate) fn call_cmp_proc(ex: &mut Executor, proc: Oid, collation: Oid, ty: TypeId, a: &Datum, b: &Datum) -> Result<Ordering> {
+    if proc >= FIRST_USER_OID && ex.cx.se.env.is_icu_collation(collation) {
+        let has_body = ex
+            .cx
+            .se
+            .env
+            .snapshot()
+            .function(proc)
+            .is_none_or(|f| ![LANG_INTERNAL, LANG_C].contains(&f.language));
+        if has_body {
+            return Err(PgError::unimplemented("SQL-14", "user-defined functions and operators with ICU collations"));
+        }
+    }
+    let r = call_support_proc(ex, proc, &[a.clone(), b.clone()], &[ty, ty], TypeId::INT4, collation)?;
+    match r {
+        Datum::Int4(n) => Ok(n.cmp(&0)),
+        _ => Err(PgError::internal("comparison function did not return integer")),
+    }
+}
+
 /// The partition of `info` accepting `key`, else the default partition. With `leaving`, one that is being
 /// detached still accepts what its bound says.
 fn find_partition(ex: &mut Executor, info: &PartInfo, key: &[Datum], leaving: bool) -> Result<Option<Oid>> {
@@ -347,7 +369,15 @@ fn find_partition(ex: &mut Executor, info: &PartInfo, key: &[Datum], leaving: bo
         }
         let h = hash.unwrap_or(0);
         let env = ex.cx.se.env.clone();
-        if partition::bound_accepts(&env, &info.key_orders, bound, key, &mut || Ok(h))? {
+        let accepted = partition::bound_accepts_with(
+            &env,
+            &info.key_orders,
+            bound,
+            key,
+            &mut || Ok(h),
+            &mut |proc, collation, ty, a, b| call_cmp_proc(ex, proc, collation, ty, a, b),
+        )?;
+        if accepted {
             return Ok(Some(*oid));
         }
     }

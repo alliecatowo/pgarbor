@@ -31,6 +31,7 @@ use crate::ctas::RowSpool;
 use crate::context::{ExecContext, ExecOptions, GucAccess, NoServices, SessionEnv};
 use pgarbor_catalog::session::SettingRow;
 use crate::node_agg::PartialGroups;
+use crate::node_hashjoin::SharedHashTable;
 use crate::rowstore::HeapCursor;
 use crate::runtime::{Executor, Row, RowSource, Runtime, SubPlanRt};
 use crate::sortutil::{compare_keys, eval_keys, SortKeyRt};
@@ -103,16 +104,21 @@ impl Claim {
     }
 }
 
-/// What a participant knows of the parallel plan it runs: the scans it shares, by node, and where it is in them.
+/// What a participant knows of the parallel plan it runs: the scans and hash tables it shares, by node, and where it is in them.
 #[derive(Default)]
 pub(crate) struct Participant {
     shares: HashMap<usize, Share>,
+    hashes: HashMap<usize, Arc<SharedHashTable>>,
     pub(crate) place: Arc<AtomicU64>,
 }
 
 impl Participant {
     pub(crate) fn share(&self, node: &PlanNode) -> Option<Share> {
         self.shares.get(&(std::ptr::from_ref(node) as usize)).cloned()
+    }
+
+    pub(crate) fn hash_table(&self, node: &PlanNode) -> Option<Arc<SharedHashTable>> {
+        self.hashes.get(&(std::ptr::from_ref(node) as usize)).cloned()
     }
 }
 
@@ -179,6 +185,8 @@ struct Leader<'a> {
     /// The leader's security context, which holds in its workers too.
     security: (u32, bool),
     scans: Vec<(usize, Arc<SharedScan>)>,
+    /// Shared hash tables for parallel `HashJoin` nodes below the `Gather`.
+    hashes: Vec<(usize, Arc<SharedHashTable>)>,
     /// The participants hand on partial aggregation states, not rows.
     partial: bool,
     /// `work_mem`: the rows a participant holds in memory before they go to a temporary file.
@@ -205,6 +213,9 @@ fn participate(leader: &Leader, worker: bool) -> (Result<Output>, bool) {
     let output = run_plan(leader, &stopped, worker);
     if output.is_err() {
         leader.stop.store(true, Ordering::Relaxed);
+        for (_, hash) in &leader.hashes {
+            hash.abort();
+        }
     }
     (output, stopped.get())
 }
@@ -227,6 +238,9 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
     for (node, scan) in &leader.scans {
         participant.shares.insert(*node, Share { scan: Arc::clone(scan), place: Arc::clone(&participant.place) });
     }
+    for (node, hash) in &leader.hashes {
+        participant.hashes.insert(*node, Arc::clone(hash));
+    }
     let place = Arc::clone(&participant.place);
 
     let mut out = Output::default();
@@ -238,7 +252,7 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
         // A participant computes for itself the sub-plans its expressions call.
         for def in &leader.plan.subplans {
             rt.subplan_actuals.push(b.counter);
-            b.keeps_rows = def.is_initplan && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
+            b.keeps_rows = def.is_initplan && def.n_params == 0 && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
             let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
             rt.subplans.push(SubPlanRt {
                 id: def.id,
@@ -375,6 +389,29 @@ pub(crate) fn build_gather(node: &PlanNode, n: &GatherNode, b: &mut BuildCtx) ->
     }))
 }
 
+/// Parallel `HashJoin` nodes whose participants cooperatively fill one shared hash table.
+fn parallel_hash_joins<'a>(node: &'a PlanNode, found: &mut Vec<&'a PlanNode>) {
+    match &node.kind {
+        NodeKind::HashJoin(n) => {
+            parallel_hash_joins(&n.outer, found);
+            if n.parallel {
+                found.push(node);
+                parallel_hash_joins(&n.inner, found);
+            }
+        }
+        NodeKind::NestedLoop(n) => parallel_hash_joins(&n.outer, found),
+        NodeKind::MergeJoin(n) => parallel_hash_joins(&n.left, found),
+        NodeKind::Append(_)
+        | NodeKind::Project(_)
+        | NodeKind::Filter(_)
+        | NodeKind::Sort(_)
+        | NodeKind::Aggregate(_) => {
+            node.children().into_iter().for_each(|c| parallel_hash_joins(c, found));
+        }
+        _ => {}
+    }
+}
+
 /// The relations the input reads.
 fn relations(node: &PlanNode, found: &mut Vec<(Oid, String)>) {
     match &node.kind {
@@ -400,7 +437,14 @@ impl GatherOp {
             .unwrap_or(0);
         // PG runs no cursor in parallel.
         let shareable = cfg!(not(target_family = "wasm")) && !ex.cx.stmt.for_cursor && ex.cx.txn.parallel_reader().is_some();
-        let workers = Workers::reserve(if shareable { self.workers as usize } else { 0 }, limit);
+        let planned = if shareable { self.workers as usize } else { 0 };
+        let workers = Workers::reserve(planned, limit);
+        if planned > 0 {
+            iocounts::note(|c| {
+                c.parallel_workers_to_launch += planned as u64;
+                c.parallel_workers_launched += workers.0 as u64;
+            });
+        }
         self.launched = Some(workers.0 as u64);
         if workers.0 == 0 {
             return Ok(None);
@@ -424,6 +468,7 @@ impl GatherOp {
         settings.insert("max_parallel_workers_per_gather".into(), "0".into());
         settings.insert("debug_parallel_query".into(), "off".into());
         let mut scans = Vec::new();
+        let mut hashes = Vec::new();
         if !self.single_copy {
             let mut driving = Vec::new();
             self.plan.root.driving_scans(&mut driving);
@@ -431,10 +476,17 @@ impl GatherOp {
                 let table = match &node.kind {
                     NodeKind::SeqScan(s) => s.table.oid,
                     NodeKind::IndexScan(s) => s.table.oid,
+                    NodeKind::BitmapHeapScan(s) => s.table.oid,
                     _ => continue,
                 };
                 let scan = SharedScan { state: Mutex::new((HeapCursor::for_query(table), 0)), claims: AtomicU64::new(0), ordinal: ordinal as u64 };
                 scans.push((std::ptr::from_ref(node) as usize, Arc::new(scan)));
+            }
+            let participants = workers.0 + usize::from(lead);
+            let mut parallel_hashes = Vec::new();
+            parallel_hash_joins(&self.plan.root, &mut parallel_hashes);
+            for node in parallel_hashes {
+                hashes.push((std::ptr::from_ref(node) as usize, Arc::new(SharedHashTable::new(participants))));
             }
         }
         let se = &ex.cx.se;
@@ -453,6 +505,7 @@ impl GatherOp {
             view: ex.cx.stmt.view.clone(),
             security: (ex.cx.stmt.security_definer_depth, ex.cx.stmt.security_restricted),
             scans,
+            hashes,
             partial,
             memory: crate::memory_model::work_mem(ex.cx),
             stop: AtomicBool::new(false),
