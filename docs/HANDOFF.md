@@ -1,6 +1,6 @@
 # PGArbor master handoff
 
-Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:45, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
+Written 2026-12-24 for the next engineer or agent (Codex), last updated that day at 17:38, with the weekly usage at 99%. It says what PGArbor is meant to become, how it is built and
 why, where it stands, what was being worked on, what is open and how to work faster than we did.
 Numbers come from real runs and name their revision. Where something was not checked, it says so.
 
@@ -439,17 +439,17 @@ engineer to `wip/<name>` every 5 minutes, committed or not. A commit called `wip
 it may not compile. A `wip` branch is removed when its work has landed on `parity/integration`. So **a `wip` branch that still exists is
 unfinished work**: merge `parity/integration` into it, read its last commits, finish it, check it and land it.
 
-**State on December 24 at 17:45, when the engineers were told to save and stop**
+**State on December 24 at 17:38, when the engineers were told to save and stop**
 
 | Branch | What | State | Next step |
 |---|---|---|---|
 | `wip/planner-port` | **PostgreSQL's planner, ported file by file** (#237). Clears more test files than anything else | about 7,000 lines. **Does not compile, nothing tested** | see below |
 | `wip/nodetree-1` | stored expressions in PostgreSQL's own format, `pg_node_tree` (`rowsecurity`) | about 1,900 lines with a test that compares trees | finish the missing node types, land |
 | `wip/catdml-2` | after `catdml-1`, which landed: views over dropped columns, alias names, `COPY` into catalogs, error codes. **`DELETE FROM pg_class` on `parity/integration` removes the whole relation; PostgreSQL removes only the row** | about 180 lines | that repair first, then `merge` (110 lines left) and `create_view` (61) |
-| `wip/server-1` | second part: replication origins, memory contexts, support functions, `temp_buffers` (`misc_functions`, `temp`) | about 640 lines | land what is finished |
+| `wip/server-1` | second part: replication origins, memory contexts, support functions, `temp_buffers` (`misc_functions`, `temp`) | finished part is in the landing queue | then what is left of `misc_functions` and `temp` |
 | `wip/cat-1` | partition bounds, partition checks, system views (`update`, `create_table`, `sysviews`) | finished, in the landing queue | then user operator classes in partition keys, `privileges`, `pg_locks` rows for indexes and TOAST |
-| `wip/text-7` | names in the plan of an empty result (`tsrf`, a file that passed before `ecd4b23df`) | about 30 lines, with a test | land, then `rowtypes`, `with`, `returning`, `rangefuncs` |
-| `wip/rowtype-3` | the row type a recheck reads after waiting for a lock (`eval-plan-qual*`), `rowtypes_alter` | about 70 lines, begun | `execMain.c`, `plancache.c`, `typcache.c` |
+| `wip/text-7` | names in the plan of an empty result (`tsrf`, a file that passed before `ecd4b23df`) | finished, in the landing queue | then `rowtypes`, `with`, `returning`, `rangefuncs` |
+| `wip/rowtype-3` | the row type a recheck reads after waiting for a lock (`eval-plan-qual*`), `rowtypes_alter` | first part (`CHECK` with a cast to the own row type; the recheck sees what the statement saw) is in the landing queue | `execMain.c`, `plancache.c`, `typcache.c` for the rest |
 | `wip/coll-1` | `collate.icu.utf8` | about 70 lines, begun | `pg_locale_icu.c`, `varlena.c` |
 | `wip/views-3` | `updatable_views`, `rowsecurity` | begun | `rewriteHandler.c`, `rowsecurity.c` |
 | `wip/ext-5` | extension `seg`: its own test passes | version 1.2 is missing | nobody works on it |
