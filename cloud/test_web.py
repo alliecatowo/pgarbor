@@ -40,6 +40,8 @@ class WebTest(unittest.TestCase):
         self.assertEqual(c.get(self.url).location, "/login")
         failure = c.get("/callback?error=access_denied")
         self.assertEqual(failure.status_code, 401)
+        mounted = c.get("/callback?error=access_denied", environ_overrides={"SCRIPT_NAME": "/workspace"})
+        self.assertIn(b'href="/workspace/login"', mounted.data)
         self.assertEqual(failure.headers["Referrer-Policy"], "same-origin")
         with c.session_transaction() as s:
             s["actor"] = "reviewer"
