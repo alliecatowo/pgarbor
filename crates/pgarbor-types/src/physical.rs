@@ -475,6 +475,12 @@ pub fn tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>],
     toast(env, columns, row).map(|(size, _)| size)
 }
 
+/// Uncompressed, inline length of the heap tuple of `row` (e.g. a detoasted `MinimalTuple` held in memory).
+pub fn raw_tuple_size(env: &dyn TypeEnv, columns: &[impl Copy + Into<StoredColumn>], row: &[Datum]) -> Result<usize> {
+    let attrs = measure(env, columns, row)?;
+    Ok(header_size(row) + data_size(&attrs))
+}
+
 /// A value of an index entry is compressed when it is longer than this (`TOAST_INDEX_TARGET`).
 const TOAST_INDEX_TARGET: usize = (PAGE_SIZE - max_align(PAGE_HEADER + LINE_POINTER)) / 16;
 

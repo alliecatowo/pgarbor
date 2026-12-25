@@ -184,18 +184,6 @@ fn equalities(st: &PlannerState, tables: &[Table], quals: &[BoundExpr], out: &mu
     }
 }
 
-/// A nondeterministic collation, which calls different strings equal.
-pub(crate) fn merging(env: &CatalogEnv, collation: Oid) -> bool {
-    env.collation_info(collation).is_some_and(|c| !c.builtin && !c.deterministic)
-}
-
-/// Whether the rows that group together by the partition key columns of `rel` are in one partition: not so
-/// where the key partitions by another collation than the one a column merges values with.
-pub(crate) fn groups_stay_together(env: &CatalogEnv, rel: &Relation) -> bool {
-    !keeps_byte_order(env, rel)
-        && key_items(env, rel).iter().all(|item| item.collation == item.type_collation || !merging(env, item.type_collation))
-}
-
 pub(crate) fn same(a: &BoundExpr, b: &BoundExpr) -> bool {
     match (&a.kind, &b.kind) {
         (ExprKind::Column(a), ExprKind::Column(b)) => a.levels_up == b.levels_up && a.rt_index == b.rt_index && a.attnum == b.attnum,
@@ -509,16 +497,19 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
         }
         inputs.push(Input { rel: of_part, keys });
     }
-    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part. For the other
-    // tables the parts are aggregated only as far as their states.
+    // Whose key all rows of a part have in its partition: a grouping by it can be done part by part when the
+    // grouping collation agrees with the partition key collation (checked by `partition_agg::covers`).
     for t in &found {
         let relation = snap.relation(t.table.oid);
         let Some(key) = relation.and_then(|r| r.partition_key.as_ref()) else { continue };
         let by_key = !t.nullable
             && !flattened
             && key.columns.iter().all(|a| *a > 0)
-            && relation.is_some_and(|rel| groups_stay_together(st.ctx.env, rel));
-        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(by_key.then(|| t.keys.clone())));
+            && relation.is_some_and(|rel| !keeps_byte_order(st.ctx.env, rel));
+        let keys = by_key.then(|| {
+            t.keys.iter().zip(&t.collations).map(|(k, &coll)| k.clone().collated(coll)).collect()
+        });
+        st.partitioned_scans.insert((lp.level, t.scan.rt_index), PartNode::join(keys));
     }
     let rels = found.iter().map(|t| t.scan.rt_index).collect();
     let shape = Shape { vars, out, rels, ..Shape::default() };

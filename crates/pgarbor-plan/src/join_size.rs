@@ -6,7 +6,8 @@ use pgarbor_catalog::model::stats::{KIND_HISTOGRAM, KIND_MCV};
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::text::collate::TextCollation;
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -166,7 +167,7 @@ fn values<'a>(st: &PlannerState<'a>, side: &LogicalPlan, e: &BoundExpr, side_row
 
 /// Selectivity of `a = b` for a join of the sides they belong to. `semi` asks for the share of `a`'s rows with a partner
 /// among the `inner_rows` rows of `b`'s side instead.
-pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
+pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>, collation: Option<&TextCollation>) -> f64 {
     let ((n1, guess1), (mut n2, mut guess2)) = (a.distinct(), b.distinct());
     let (nulls1, nulls2) = (a.nulls(), b.nulls());
     if let Some(inner_rows) = semi {
@@ -190,8 +191,12 @@ pub(crate) fn equal(a: &Values<'_>, b: &Values<'_>, semi: Option<f64>) -> f64 {
     let v2 = if semi.is_some() { &v2[..v2.len().min(n2 as usize)] } else { v2 };
     let mut taken = vec![false; v2.len()];
     let (mut product, mut match1, mut match2, mut matches) = (0.0, 0.0, 0.0, 0.0);
+    let same_datum = |x: &Datum, y: &Datum| match (collation, x.as_str(), y.as_str()) {
+        (Some(c), Some(a), Some(b)) => c.compare(a, b) == Ordering::Equal,
+        _ => order(x, y) == Some(Ordering::Equal),
+    };
     for (x, fx) in v1.iter().zip(f1) {
-        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && order(x, &v2[j]) == Some(Ordering::Equal)) {
+        if let Some(j) = (0..v2.len()).find(|&j| !taken[j] && same_datum(x, &v2[j])) {
             taken[j] = true;
             product += f64::from(*fx) * f64::from(f2[j]);
             match1 += f64::from(*fx);
@@ -244,7 +249,8 @@ fn condition(st: &PlannerState<'_>, q: &BoundExpr, sides: (&LogicalPlan, &Logica
         return cost::selectivity(q);
     };
     let (a, b) = (values(st, sides.0, a, rows.0)?, values(st, sides.1, b, rows.1)?);
-    let same = equal(&a, &b, semi.then_some(rows.1)).clamp(0.0, 1.0);
+    let collation = if o.op.collation != 0 { st.ctx.env.open_collation(o.op.collation)? } else { None };
+    let same = equal(&a, &b, semi.then_some(rows.1), collation.as_deref()).clamp(0.0, 1.0);
     if o.op.name == "=" {
         return Ok(same);
     }

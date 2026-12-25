@@ -6,7 +6,7 @@ use crate::pushdown::is_volatile;
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoolOp, BoundExpr, ExprKind};
 use pgarbor_sql::predicate::strip_relabel;
-use pgarbor_types::Datum;
+use pgarbor_types::{Datum, TypeEnv};
 
 use super::initsplan::{Kind, Problem, Special};
 use super::relids::{NullSets, Relids};
@@ -121,10 +121,10 @@ impl Problem {
             return self.share_of_entry(st, entry, &[self.plain(e)?]);
         }
         let operation = match &e.kind {
-            ExprKind::Op(o) => Some((o.op.name.as_str(), o.args.as_slice())),
+            ExprKind::Op(o) => Some((o.op.name.as_str(), o.op.collation, o.args.as_slice())),
             _ => None,
         };
-        let Some((name @ ("=" | "<>"), [a, b])) = operation else { return cost::selectivity(e) };
+        let Some((name @ ("=" | "<>"), coll, [a, b])) = operation else { return cost::selectivity(e) };
         if named.is_empty() {
             return cost::selectivity(e);
         }
@@ -133,7 +133,8 @@ impl Problem {
         let (a, b) = if reversed { (b, a) } else { (a, b) };
         let rows = |e: &BoundExpr| self.relids(e).iter().filter_map(|id| self.rows_of(id)).fold(1.0, f64::max);
         let (left, right) = (self.values(st, a, rows(a))?, self.values(st, b, rows(b))?);
-        let same = equal(&left, &right, partners.map(|p| p.right_rows)).clamp(0.0, 1.0);
+        let collation = if coll != 0 { st.ctx.env.open_collation(coll)? } else { None };
+        let same = equal(&left, &right, partners.map(|p| p.right_rows), collation.as_deref()).clamp(0.0, 1.0);
         if name == "=" {
             return Ok(same);
         }

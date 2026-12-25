@@ -866,14 +866,45 @@ impl<'a> Builder<'a> {
         ids
     }
 
+    /// Sub-plan IDs referenced only by a `HashJoin`'s `inner_keys` (evaluated inside its `Hash` child).
+    fn hash_subplans(&self, node: &PlanNode) -> Vec<u32> {
+        let NodeKind::HashJoin(h) = &node.kind else { return Vec::new() };
+        let collect = |exprs: &[BoundExpr], out: &mut Vec<u32>| {
+            for e in exprs {
+                e.walk(&mut |x: &BoundExpr| {
+                    if let ExprKind::SubPlan(sp) = &x.kind {
+                        out.push(sp.plan_id);
+                    }
+                    true
+                });
+            }
+        };
+        let mut inner_ids = Vec::new();
+        collect(&h.inner_keys, &mut inner_ids);
+        let mut outer_ids = Vec::new();
+        collect(&h.outer_keys, &mut outer_ids);
+        if let Some(q) = &h.qual {
+            collect(std::slice::from_ref(q), &mut outer_ids);
+        }
+        inner_ids.retain(|id| {
+            !outer_ids.contains(id)
+                && self.plan.subplans.get(*id as usize).is_some_and(|d| !d.is_initplan)
+        });
+        inner_ids.sort_unstable();
+        inner_ids.dedup();
+        inner_ids
+    }
+
     /// Sub-plan blocks owned by `node` (referenced by its own expressions): initplans, correlated subplans.
     fn owned_blocks(&mut self, node: &PlanNode) -> Result<(Vec<TNode>, Vec<TNode>)> {
         let mut inits = Vec::new();
         let mut subs = Vec::new();
         let mut ids = owned_subplan_ids(node);
-        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`).
+        // The sub-plans of the new values belong to the input of the UPDATE (see `input_subplans`),
+        // and those of a HashJoin's inner_keys belong to its synthetic `Hash` child.
         let moved = self.input_subplans(node);
-        ids.retain(|id| !moved.contains(id));
+        let hash_moved = self.hash_subplans(node);
+        ids.retain(|id| !moved.contains(id) && !hash_moved.contains(id));
         ids.extend(std::mem::take(&mut self.inherited));
         // PG `SS_attach_initplans`: the top node of a query level has the init plans of the whole level.
         if !self.below_top.contains(&std::ptr::from_ref(node)) {
@@ -984,6 +1015,12 @@ impl<'a> Builder<'a> {
                 });
                 let text = self.opts.format == ExplainFormat::Text;
                 let hash_parallel = aware && matches!(&node.kind, NodeKind::HashJoin(h) if h.parallel);
+                let mut hash_children = vec![inner];
+                for id in self.hash_subplans(node) {
+                    if let Some(block) = self.subplan_block(id as usize)? {
+                        hash_children.push(block);
+                    }
+                }
                 children.push(TNode {
                     label: if hash_parallel { "Parallel Hash" } else { "Hash" }.to_string(),
                     node_type: "Hash".to_string(),
@@ -997,7 +1034,7 @@ impl<'a> Builder<'a> {
                     members: Vec::new(),
                     // It returns the rows of its input as they are, named as the values that this one computed.
                     props: node.props.iter().filter(|p| p.key == HASH_OUTPUT).map(|p| Prop { key: "Output".into(), ..p.clone() }).chain(table.map(|t| t.props(text)).unwrap_or_default()).collect(),
-                    children: vec![inner],
+                    children: hash_children,
                 });
             } else {
                 let child_rel: &'static str = if is_append {

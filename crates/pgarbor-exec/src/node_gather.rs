@@ -437,7 +437,14 @@ impl GatherOp {
             .unwrap_or(0);
         // PG runs no cursor in parallel.
         let shareable = cfg!(not(target_family = "wasm")) && !ex.cx.stmt.for_cursor && ex.cx.txn.parallel_reader().is_some();
-        let workers = Workers::reserve(if shareable { self.workers as usize } else { 0 }, limit);
+        let planned = if shareable { self.workers as usize } else { 0 };
+        let workers = Workers::reserve(planned, limit);
+        if planned > 0 {
+            iocounts::note(|c| {
+                c.parallel_workers_to_launch += planned as u64;
+                c.parallel_workers_launched += workers.0 as u64;
+            });
+        }
         self.launched = Some(workers.0 as u64);
         if workers.0 == 0 {
             return Ok(None);

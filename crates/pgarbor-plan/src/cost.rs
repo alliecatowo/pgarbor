@@ -163,7 +163,7 @@ pub(crate) fn sel_of(e: &BoundExpr) -> f64 {
         }
         ExprKind::BooleanTest(t) => boolean_test(t.test, sel_of(&t.arg)),
         // `boolvarsel` without statistics, `function_selectivity`.
-        ExprKind::Column(_) | ExprKind::Param(_) => 0.5,
+        ExprKind::Column(_) | ExprKind::Param(_) | ExprKind::Case(_) => 0.5,
         ExprKind::FuncCall(_) => 0.333_333_3,
         // A row compared with a sub-select is one sub-plan to PG's `clause_selectivity`, which knows nothing of it.
         ExprKind::SubLink(link) if link.kind == SubLinkKind::Row => 0.5,

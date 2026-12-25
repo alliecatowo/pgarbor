@@ -249,7 +249,7 @@ impl PlannerInfo {
                         return false;
                     }
                     let e = own(e);
-                    let e = strip_relabel(&e);
+                    let e = index::strip_collate(&e);
                     match (&e.kind, key.column) {
                         (ExprKind::Column(c), Some(attnum)) => c.attnum == attnum,
                         (ExprKind::Column(_), None) | (_, Some(_)) => false,

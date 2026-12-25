@@ -54,7 +54,7 @@ use pgarbor_types::compare::cmp_datums;
 use pgarbor_types::context::{FuncCtx, TestSession};
 use pgarbor_types::func::{self, FuncHandle, FuncImpl};
 use pgarbor_types::text::collate::with_collation;
-use pgarbor_types::{Datum, TypeId};
+use pgarbor_types::{Datum, TypeEnv, TypeId};
 
 use pgarbor_sql::binder::rule_walk::walk_expr;
 use crate::context::{PlanContext, PlannerState};
@@ -459,7 +459,7 @@ fn try_fold(ctx: &PlanContext, e: &BoundExpr) -> Result<Option<Datum>> {
                 Some(v) => v,
                 None => return Ok(None),
             };
-            if !cast_foldable(&c.plan) || element_rights_withdrawn(ctx, &c.plan) {
+            if !cast_foldable_in(ctx, &c.plan) || element_rights_withdrawn(ctx, &c.plan) {
                 return Ok(None);
             }
             with_ctx(ctx, &[c.arg.ty], e.ty, |fc| apply_cast(&c.plan, v.clone(), fc)).map(Some)
@@ -735,6 +735,27 @@ fn element_rights_withdrawn(ctx: &PlanContext, plan: &CastPlan) -> bool {
 /// the transaction clock for 'now', 'today', ...) is involved.
 fn cast_foldable(plan: &CastPlan) -> bool {
     plan.steps.iter().all(step_foldable)
+}
+
+fn cast_foldable_in(ctx: &PlanContext, plan: &CastPlan) -> bool {
+    plan.steps.iter().all(|step| match step {
+        CastStep::RecordCoerce { .. } if ctx.env.rowtype_inherits(plan.from.oid, plan.to.oid) => {
+            let (Some(from_fields), Some(to_fields)) = (
+                ctx.env.composite_fields(plan.from.oid),
+                ctx.env.composite_fields(plan.to.oid),
+            ) else {
+                return false;
+            };
+            to_fields.iter().filter(|tf| !tf.dropped).all(|tf| {
+                from_fields
+                    .iter()
+                    .find(|sf| !sf.dropped && sf.name == tf.name)
+                    .and_then(|sf| pgarbor_types::cast::plan_cast(ctx.env, sf.type_id, tf.type_id, plan.context).ok())
+                    .is_some_and(|fp| cast_foldable_in(ctx, &fp))
+            })
+        }
+        other => step_foldable(other),
+    })
 }
 
 fn step_foldable(step: &CastStep) -> bool {

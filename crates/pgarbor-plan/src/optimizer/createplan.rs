@@ -656,7 +656,7 @@ impl PlannerInfo {
 
     /// PG `get_switched_clauses`: the operands of the keys, those of the outer side first, with the operator for this order.
     #[allow(clippy::type_complexity)]
-    fn get_switched_clauses(&mut self, st: &PlannerState, join: &JoinPath, keys: &[usize]) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>, Vec<OpRef>)> {
+    fn get_switched_clauses(&mut self, st: &PlannerState, join: &JoinPath, keys: &[usize], wrap_collate: bool) -> Result<(Vec<BoundExpr>, Vec<BoundExpr>, Vec<OpRef>)> {
         let (mut outer, mut inner, mut ops) = (Vec::new(), Vec::new(), Vec::new());
         for c in keys {
             let clause = self.p.clauses[*c].clone();
@@ -665,8 +665,12 @@ impl PlannerInfo {
             let swapped = clause.sides(join.outer.relids, join.inner.relids) == Some(false);
             let (a, b) = if swapped { (b, a) } else { (a, b) };
             // The operator's collation wraps the operand: an operand that has a collation of its own keeps it.
-            outer.push(crate::join::sort_key(&self.p.in_view(a)?, o.op.collation));
-            inner.push(crate::join::sort_key(&self.p.in_view(b)?, o.op.collation));
+            // HashJoin carries the comparison collation on `eq_ops` (`node_hashjoin.rs`), so outer joins
+            // leave bare operands unwrapped to avoid spurious `::text` relabels in EXPLAIN `Hash Cond`.
+            let (a, b) = (self.p.in_view(a)?, self.p.in_view(b)?);
+            let wrap = |e: BoundExpr| if wrap_collate { crate::join::sort_key(&e, o.op.collation) } else { e };
+            outer.push(wrap(a));
+            inner.push(wrap(b));
             let commuted = if swapped { self.p.ops.facts(st, o.op.op).map(|f| f.commutator).filter(|c| *c != o.op.op) } else { None };
             ops.push(commuted.and_then(|c| crate::index::op_ref(st.ctx.env, c, o.op.collation)).unwrap_or_else(|| o.op.clone()));
         }
@@ -678,7 +682,8 @@ impl PlannerInfo {
         let join = &hash.join;
         let (outer, inner) = self.sides(st, join, best_path.parallel_aware)?;
         let (own, above) = self.split(join, best_path.relids, &hash.hashclauses)?;
-        let (outer_keys, inner_keys, eq_ops) = self.get_switched_clauses(st, join, &hash.hashclauses)?;
+        let wrap_collate = !join.jointype.plain().is_outer_join();
+        let (outer_keys, inner_keys, eq_ops) = self.get_switched_clauses(st, join, &hash.hashclauses, wrap_collate)?;
         let join_type = join.jointype.executed();
         let layout = crate::join::join_layout(&outer, &inner, join_type);
         let qual = crate::qual_order::filter(st, own);
@@ -692,7 +697,7 @@ impl PlannerInfo {
         let join = &merge.join;
         let (mut outer, mut inner) = self.sides(st, join, false)?;
         let (own, above) = self.split(join, best_path.relids, &merge.mergeclauses)?;
-        let (outer_keys, inner_keys, _) = self.get_switched_clauses(st, join, &merge.mergeclauses)?;
+        let (outer_keys, inner_keys, _) = self.get_switched_clauses(st, join, &merge.mergeclauses, true)?;
         if !merge.outersortkeys.is_empty() {
             outer = if st.ctx.options.enable_incremental_sort && merge.outer_presorted_keys > 0 {
                 let sort = self.create_incremental_sort_path(st, &join.outer, merge.outersortkeys.clone(), merge.outer_presorted_keys, -1.0)?;

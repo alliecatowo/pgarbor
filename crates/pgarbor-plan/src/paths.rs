@@ -241,18 +241,21 @@ impl Rel {
             if let (Some(order), Some(costs)) = (order, new.fuzzily(&old, FUZZ, self.first_rows)) {
                 match costs {
                     Ordering::Equal => match order {
-                        Ordering::Greater => drop_old = new.rows <= old.rows,
-                        Ordering::Less => drop_new = new.rows >= old.rows,
+                        Ordering::Greater => drop_old = new.rows <= old.rows && new.safe >= old.safe,
+                        Ordering::Less => drop_new = new.rows >= old.rows && new.safe <= old.safe,
                         Ordering::Equal => {
-                            drop_old = match new.rows.total_cmp(&old.rows) {
-                                Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
-                                rows => rows.is_lt(),
+                            drop_old = match new.safe.cmp(&old.safe) {
+                                Ordering::Equal => match new.rows.total_cmp(&old.rows) {
+                                    Ordering::Equal => new.fuzzily(&old, EXACT, self.first_rows) == Some(Ordering::Less),
+                                    rows => rows.is_lt(),
+                                },
+                                safe => safe.is_gt(),
                             };
                             drop_new = !drop_old;
                         }
                     },
-                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows,
-                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows,
+                    Ordering::Less => drop_old = order != Ordering::Less && new.rows <= old.rows && new.safe >= old.safe,
+                    Ordering::Greater => drop_new = order != Ordering::Greater && new.rows >= old.rows && new.safe <= old.safe,
                 }
             }
             if drop_old {

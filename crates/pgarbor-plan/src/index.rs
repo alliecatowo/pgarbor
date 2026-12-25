@@ -1310,6 +1310,23 @@ fn index_ordering(
 }
 
 /// Type of attribute slot `i` (0-based) of a table reference.
+/// PG `fix_indexqual_operand`: strip binary-compatible implicit relabeling from an index key operand
+/// so `Index Cond` prints `(b = '12345'::text)` instead of `((b)::text = '12345'::text)`.
+fn fix_indexqual_operand(mut cond: BoundExpr) -> BoundExpr {
+    if let ExprKind::Op(ref mut o) = cond.kind
+        && o.args.len() == 2
+        && o.op.op < FIRST_NORMAL_OID
+    {
+        while matches!(&o.args[0].kind, ExprKind::Cast(c) if c.form == CoercionForm::Implicit && matches!(c.plan.steps.as_slice(), [CastStep::Relabel])) {
+            let prev = std::mem::replace(&mut o.args[0], BoundExpr::bool_const(false));
+            if let ExprKind::Cast(c) = prev.kind {
+                o.args[0] = c.arg;
+            }
+        }
+    }
+    cond
+}
+
 fn col_type(table: &TableRef, i: usize) -> TypeId {
     table.col_types.get(i).copied().unwrap_or(TypeId::of(0))
 }
@@ -1465,7 +1482,7 @@ fn index_scan_node(
     let index = index_ref(idx);
     let rows = index_rows(base, m.as_ref()).max(1.0);
     let (bounds, index_cond, tested, remaining) = match m {
-        Some(m) => (m.bounds, m.conds, m.tested, m.remaining),
+        Some(m) => (m.bounds, m.conds.into_iter().map(fix_indexqual_operand).collect(), m.tested, m.remaining),
         None => (IndexBounds::default(), Vec::new(), Vec::new(), scan.quals.clone()),
     };
     let node = IndexScan {

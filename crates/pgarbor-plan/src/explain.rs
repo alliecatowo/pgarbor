@@ -1460,7 +1460,21 @@ fn ann(
             } else {
                 let named = computed_columns(st, within, &node.vars, &exprs);
                 if !drops_junk && pend.output.is_none() {
-                    pend.output = Some((exprs, within));
+                    let output = if is_plain_scan(input) {
+                        exprs
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| match (node.vars.get(i).map(|v| &v.kind), &e.kind) {
+                                (Some(ExprKind::Column(c)), ExprKind::Const(pgarbor_types::Datum::Oid(_))) if c.levels_up == 0 && c.attnum == -6 => {
+                                    node.vars[i].clone()
+                                }
+                                _ => e.clone(),
+                            })
+                            .collect()
+                    } else {
+                        exprs
+                    };
+                    pend.output = Some((output, within));
                 }
                 let merged = std::mem::take(&mut pend.merged);
                 let mut given = ann(st, input, pend, outer, visited)?;
@@ -1853,7 +1867,9 @@ fn ann_shown(
         NodeKind::ModifyTable(m) => {
             let assigns = m.update.as_ref().map(|u| u.assignments.clone()).unwrap_or_default();
             let merge_out = (m.op == ModifyOp::Merge).then(|| dml_merge_output(m)).flatten();
-            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), !m.target.members.is_empty(), merge_out))
+            let has_children = !m.target.members.is_empty()
+                || !st.ctx.env.snapshot().inheritance_children(m.target.table.oid).is_empty();
+            Some((m.op, m.rowid_slot, assigns, m.insert.clone(), has_children, merge_out))
         }
         _ => None,
     };
