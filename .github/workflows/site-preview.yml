@@ -55,5 +55,6 @@ jobs:
           policy: pol_4c60908e-3aad-4bdd-95b8-3469755d48e3
       - id: sync
         env:
+          VERCEL_PREVIEW_RETIRE_TOKEN: ${{ secrets.VERCEL_PREVIEW_RETIRE_TOKEN }}
           GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/site-preview.py
