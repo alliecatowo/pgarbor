@@ -7,7 +7,7 @@ use pgarbor_types::{oids, Datum, TypeId};
 use crate::context::{PlanOptions, PlannerState};
 use crate::index;
 use crate::logical::{LogicalAggregate, LogicalNode, LogicalPlan, LogicalScan, LogicalSetKind, ScanReads, ScanSource};
-use crate::plan::{AppendNode, Estimate, FilterNode, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, SortKeySpec, SubPlanDef};
+use crate::plan::{AppendNode, Estimate, FilterNode, LimitNode, NodeKind, OutCol, PlanNode, ProjectNode, ResultNode, ShownProject, SortKeySpec, SubPlanDef};
 use crate::scan_cost::{Cost, FUZZ};
 use crate::sort_limit::columns_of;
 use crate::subplan::Correlation;
@@ -118,7 +118,15 @@ pub(crate) fn by_index(
         let cost = cost_of(&plan);
         let est = Estimate { startup_cost: cost.startup, total_cost: cost.total, rows: 1.0, width: plan.est.width };
         let out = vec![OutCol { name: call.name.clone(), ty: orig_arg.ty }];
-        let mut value = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(plan, vec![plan_arg.clone()]))), out.clone());
+        let mut proj = ProjectNode::new(plan, vec![plan_arg.clone()]);
+        if !*own_levels
+            && matches!(&proj.input.kind, NodeKind::Append(a) if !a.merge.is_empty())
+            && !matches!(plan_arg.kind, ExprKind::InputRef(_) | ExprKind::Column(_) | ExprKind::Const(_))
+            && !proj.input.vars.contains(plan_arg)
+        {
+            proj.shown = Some(ShownProject::Result);
+        }
+        let mut value = PlanNode::new(NodeKind::Project(Box::new(proj)), out.clone());
         value.vars = vec![plan_arg.clone()];
         value.est = value_est(&value);
         value.level = if *own_levels { value.children().first().map_or(level, |c| c.level) } else { level };

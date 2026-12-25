@@ -113,7 +113,7 @@ impl<'c> WriteTxn<'c> {
         let guard = inner.writer.lock().unwrap_or_else(|e| e.into_inner());
         // Another writer may have poisoned the container while we waited.
         inner.check_writable()?;
-        let st = inner.writer_base();
+        let st = inner.current();
         if st.sb.commit_seq.0 >= u64::MAX - 1 {
             return Err(error::corrupt("commit sequence exhausted"));
         }
@@ -326,14 +326,11 @@ impl<'c> WriteTxn<'c> {
     /// Run the commit protocol described in the module docs. Consumes the txn (the writer mutex is
     /// released on return, success or failure).
     ///
-    /// On a syncing container (`SyncMode::Full`), stages dirty pages into the pager's deferred map
-    /// and releases `self.writer` immediately so concurrent writers can join the next batch, then
-    /// waits on the `slot_sync` durability barrier (`ensure_durable(my_seq)`). If a prior leader
-    /// already flushed `>= my_seq`, returns immediately without extra I/O. Unsynced staged commits
-    /// are NOT published to `ContainerInner::state` until `pages -> sync_data -> write_slot ->
-    /// sync_data` succeeds, keeping `commit_seq()` unchanged on ENOSPC or poisoned sync failures.
-    pub fn commit(self) -> Result<CommitSeq> {
-        // Step 0: nothing to do (flush earlier deferred/staged commits if any are pending).
+    /// Always writes the new superblock into `1 - durable_slot` and syncs both this transaction's
+    /// pages and any earlier deferred commits in one barrier. When this transaction has no dirty
+    /// pages itself but earlier deferred commits are pending, flushes them durably.
+    pub fn commit(mut self) -> Result<CommitSeq> {
+        // Step 0: nothing to do (flush earlier deferred commits if any are pending).
         if self.dirty.is_empty() && self.spilled.is_empty() && self.directory_root == self.base.directory_root {
             if self.inner.has_pending.load(Ordering::Acquire) {
                 drop(self.guard);
@@ -341,21 +338,6 @@ impl<'c> WriteTxn<'c> {
             }
             return Ok(self.base.commit_seq);
         }
-        if self.inner.syncing() {
-            let inner = self.inner;
-            let (my_seq, pager, dirty_refs) = self.stage_commit(false)?;
-            inner.ensure_durable(my_seq)?;
-            if !dirty_refs.is_empty() {
-                let _ = pager.cache().insert_refs(dirty_refs.iter());
-            }
-            return Ok(my_seq);
-        }
-        self.commit_nosync()
-    }
-
-    /// Direct commit path for `SyncMode::Off` containers (writes pages + superblock slot with no
-    /// `sync_data`, preserving immediate file visibility on reopen without poison on write error).
-    fn commit_nosync(mut self) -> Result<CommitSeq> {
         // Step 1: final page count.
         let highest = self
             .dirty
@@ -380,7 +362,15 @@ impl<'c> WriteTxn<'c> {
         self.pager.flush_deferred_with(&mut images)?;
         drop(images);
 
-        // Step 3: write the new superblock into the inactive durable slot (never overwriting
+        // Step 3: make all pages (this txn's and any earlier deferred commits') durable before the
+        // superblock can reference them.
+        if self.inner.syncing()
+            && let Err(e) = self.pager.sync_data() {
+                self.inner.poison(format!("fsync after page writes failed: {}", e.message));
+                return Err(e);
+            }
+
+        // Step 4: write the new superblock into the inactive durable slot (never overwriting
         // `durable_slot`, even if earlier deferred commits advanced in-memory state).
         let new_slot = {
             let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -391,6 +381,7 @@ impl<'c> WriteTxn<'c> {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
             page_count,
+            // A file of an older build gets the row placement feature with the first commit that may use it.
             feature_flags: self.base.feature_flags
                 | FEATURE_ROW_PLACEMENT
                 | self.required_features,
@@ -402,22 +393,31 @@ impl<'c> WriteTxn<'c> {
             return Err(e);
         }
 
+        // Step 5: make the superblock durable.
+        if self.inner.syncing()
+            && let Err(e) = self.pager.sync_data() {
+                self.inner.poison(format!("fsync after superblock write failed: {}", e.message));
+                return Err(e);
+            }
+
+        // The superblock is the commit record: the log of the file.
+        let synced = u64::from(self.inner.syncing());
         let grown = u64::from(page_count.saturating_sub(self.base.page_count));
         pgarbor_common::iocounts::note(|c| {
             c.wal_records += 1;
             c.wal_bytes += crate::format::consts::SUPERBLOCK_SLOT_SIZE as u64;
+            c.wal_syncs += synced;
             c.extends += grown;
             c.extend_bytes += grown * u64::from(ps);
         });
 
-        // Step 4: publish and advance durable tracking.
+        // Step 6: publish and advance durable tracking.
         {
             let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.durable_slot = new_slot;
             meta.durable_sb = new_sb;
             meta.durable_pager = Arc::downgrade(&self.pager);
             meta.pending_durable = None;
-            meta.staged_durable = None;
             self.inner.has_pending.store(false, Ordering::Release);
         }
         self.inner.publish(crate::container::handle::ContainerState {
@@ -425,15 +425,16 @@ impl<'c> WriteTxn<'c> {
             sb: new_sb,
             slot: new_slot,
         });
-        let _ = self.inner.durable_seq.fetch_max(new_sb.commit_seq.0, Ordering::Release);
         self.guard.commits += 1;
         drop(dur);
         let pager = self.pager.clone();
         let dirty = std::mem::take(&mut self.dirty);
         drop(self.guard);
 
-        // Step 5: warm the cache; errors are irrelevant now.
+        // Step 7: warm the cache; errors are irrelevant now.
         let _ = pager.cache().insert_refs(dirty.values());
+
+        // Step 8.
         Ok(new_sb.commit_seq)
     }
 
@@ -446,18 +447,11 @@ impl<'c> WriteTxn<'c> {
     ///
     /// On a hard crash before [`Container::flush_durable`] or a syncing [`WriteTxn::commit`],
     /// disk holds only `durable_sb` whose pages were already synced -> zero corruption.
-    pub fn commit_deferred(self) -> Result<CommitSeq> {
+    pub fn commit_deferred(mut self) -> Result<CommitSeq> {
+        // Step 0: nothing to do.
         if self.dirty.is_empty() && self.spilled.is_empty() && self.directory_root == self.base.directory_root {
             return Ok(self.base.commit_seq);
         }
-        let (seq, _, _) = self.stage_commit(true)?;
-        Ok(seq)
-    }
-
-    /// Shared staging path for `commit_deferred` (`publish_now = true`) and group-commit durable
-    /// `commit` (`publish_now = false`). Releases `self.guard` immediately after staging so
-    /// concurrent writers never block behind `pwrite` or `F_FULLFSYNC` barriers.
-    fn stage_commit(mut self, publish_now: bool) -> Result<(CommitSeq, Arc<Pager>, Vec<PageRef>)> {
         // Step 1: final page count (strictly monotonic so deferred writes never overlap durable pages).
         let highest = self
             .dirty
@@ -489,6 +483,7 @@ impl<'c> WriteTxn<'c> {
             self.pager.flush_deferred()?;
         }
 
+        // Steps 3-5 skipped intentionally: neither superblock slot is touched and no fsync runs.
         let new_sb = Superblock {
             commit_seq: self.commit_seq,
             directory_root: self.directory_root,
@@ -507,52 +502,34 @@ impl<'c> WriteTxn<'c> {
             c.extend_bytes += grown * u64::from(ps);
         });
 
-        // For `commit_deferred`, warm cache and publish immediately so readers see the commit.
-        // For durable group commit, defer cache warming and `state` publication until the
-        // durability barrier succeeds so ENOSPC / sync failures never expose uncommitted pages.
-        let dirty_refs = if publish_now {
-            if !dirty.is_empty() {
-                let _ = self.pager.cache().insert_refs(dirty.values());
-            }
-            Vec::new()
-        } else {
-            dirty.values().cloned().collect()
-        };
+        // Step 6: warm cache (sharing `Arc<Page>` handles) and pin pages in deferred map BEFORE
+        // publishing `new_sb`, so any concurrent reader observing `new_sb` sees every page either
+        // in memory or already on disk.
         let mut buffered_bytes = self.pager.deferred_bytes();
-        if !flushed_to_disk && !dirty.is_empty() {
+        if flushed_to_disk {
+            let _ = self.pager.cache().insert_refs(dirty.values());
+        } else if !dirty.is_empty() {
+            let _ = self.pager.cache().insert_refs(dirty.values());
             buffered_bytes = self.pager.stage_deferred(dirty);
         }
         let target_slot = {
             let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&self.pager, &self.base, self.base_slot);
-            if publish_now {
-                meta.pending_durable = Some(new_sb);
-                if meta
-                    .staged_durable
-                    .is_some_and(|s| s.commit_seq <= new_sb.commit_seq)
-                {
-                    meta.staged_durable = None;
-                }
-            } else {
-                meta.staged_durable = Some(new_sb);
-            }
-            self.inner.has_pending.store(meta.has_unsynced(), Ordering::Release);
+            meta.pending_durable = Some(new_sb);
+            self.inner.has_pending.store(true, Ordering::Release);
             1 - meta.durable_slot
         };
-        if publish_now {
-            self.inner.publish(crate::container::handle::ContainerState {
-                pager: self.pager.clone(),
-                sb: new_sb,
-                slot: target_slot,
-            });
-        }
+        self.inner.publish(crate::container::handle::ContainerState {
+            pager: self.pager.clone(),
+            sb: new_sb,
+            slot: target_slot,
+        });
         self.guard.commits += 1;
-        let pager = self.pager.clone();
         drop(self.guard);
-        if publish_now {
-            self.inner.maybe_wake_checkpointer(buffered_bytes);
-        }
-        Ok((new_sb.commit_seq, pager, dirty_refs))
+        self.inner.maybe_wake_checkpointer(buffered_bytes);
+
+        // Step 7.
+        Ok(new_sb.commit_seq)
     }
 
     /// Abort explicitly (same as drop).

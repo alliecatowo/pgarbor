@@ -32,7 +32,7 @@ use crate::roots::RootResolver;
 use crate::container::options::VerifyLevel;
 use pgarbor_common::{CommitSeq, DatabaseUuid, PgError, Result};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 /// Published state: what new snapshots/writers start from.
@@ -69,9 +69,6 @@ pub(crate) struct DurabilityMeta {
     pub(crate) durable_pager: Weak<Pager>,
     /// Latest commit published in memory whose pages and superblock slot have not yet been synced.
     pub(crate) pending_durable: Option<Superblock>,
-    /// Latest commit staged by `WriteTxn::commit()` on a syncing container, NOT yet published to
-    /// `ContainerInner::state` or synced to disk (group commit durability barrier).
-    pub(crate) staged_durable: Option<Superblock>,
 }
 
 impl DurabilityMeta {
@@ -81,25 +78,11 @@ impl DurabilityMeta {
             durable_slot: slot,
             durable_pager: Arc::downgrade(pager),
             pending_durable: None,
-            staged_durable: None,
         }
     }
 
     pub(crate) fn durable_pager_is(&self, pager: &Arc<Pager>) -> bool {
         self.durable_pager.upgrade().is_some_and(|p| Arc::ptr_eq(&p, pager))
-    }
-
-    pub(crate) fn has_unsynced(&self) -> bool {
-        self.pending_durable.is_some() || self.staged_durable.is_some()
-    }
-
-    /// Highest unsynced target superblock across deferred (`pending_durable`) and staged durable
-    /// (`staged_durable`) commits.
-    pub(crate) fn target_superblock(&self) -> Option<Superblock> {
-        match (self.pending_durable, self.staged_durable) {
-            (Some(a), Some(b)) => Some(if b.commit_seq > a.commit_seq { b } else { a }),
-            (a, b) => a.or(b),
-        }
     }
 
     /// Reconcile durability tracking after an out-of-band durable generation swap (`compact`).
@@ -108,13 +91,12 @@ impl DurabilityMeta {
         if self.durable_pager_is(pager) {
             return;
         }
-        let tracked = self.target_superblock().map_or(self.durable_sb.commit_seq, |p| p.commit_seq);
+        let tracked = self.pending_durable.as_ref().map_or(self.durable_sb.commit_seq, |p| p.commit_seq);
         if sb.commit_seq > tracked {
             self.durable_sb = *sb;
             self.durable_slot = slot;
             self.durable_pager = Arc::downgrade(pager);
             self.pending_durable = None;
-            self.staged_durable = None;
         } else if self.durable_pager.strong_count() == 0 {
             self.durable_pager = Arc::downgrade(pager);
         }
@@ -139,10 +121,7 @@ pub(crate) struct ContainerInner {
     pub(crate) poison: Mutex<Option<String>>,
     pub(crate) pins: PinTable,
     pub(crate) recovery: RecoveryReport,
-    /// Lock-free mirror of `meta.durable_sb.commit_seq` for group-commit durability checks.
-    /// Always stored with `Release` AFTER `self.state` has been published at `>= durable_seq`.
-    pub(crate) durable_seq: AtomicU64,
-    /// Lock-free mirror of `meta.has_unsynced()` for the background checkpointer.
+    /// Lock-free mirror of `meta.pending_durable.is_some()` for the background checkpointer.
     pub(crate) has_pending: AtomicBool,
     /// Edge-triggered flag to avoid notifying the checkpointer on every commit past wake threshold.
     pub(crate) flush_requested: AtomicBool,
@@ -172,30 +151,6 @@ impl ContainerInner {
     /// Replace the published state (after a durable commit or compaction swap).
     pub(crate) fn publish(&self, st: ContainerState) {
         *self.state.write().unwrap_or_else(|e| e.into_inner()) = st;
-    }
-    /// Advance the published state only if `st.sb.commit_seq` is strictly newer, so a durability
-    /// barrier can never overwrite a newer in-memory deferred commit.
-    pub(crate) fn publish_if_newer(&self, st: ContainerState) {
-        let mut cur = self.state.write().unwrap_or_else(|e| e.into_inner());
-        if st.sb.commit_seq > cur.sb.commit_seq {
-            *cur = st;
-        }
-    }
-    /// Starting state for a new `WriteTxn` (called while holding `self.writer`). Includes any
-    /// staged durable commit whose pages are already pinned in `pager.deferred` so consecutive
-    /// group-commit writers chain monotonically without waiting for the previous fsync barrier.
-    pub(crate) fn writer_base(&self) -> ContainerState {
-        let mut st = self.current();
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
-        if meta.durable_pager_is(&st.pager)
-            && let Some(staged) = meta.staged_durable
-            && staged.commit_seq > st.sb.commit_seq
-        {
-            st.sb = staged;
-            st.slot = 1 - meta.durable_slot;
-        }
-        st
     }
     /// Mark the container unusable for writes; the first reason is kept.
     pub(crate) fn poison(&self, reason: String) {
@@ -230,33 +185,10 @@ impl ContainerInner {
             wake();
         }
     }
-    /// Wait until at least `target` is durably written and synced to disk (group-commit barrier).
-    /// Returns immediately without acquiring `slot_sync` if a prior leader already synced `>= target`.
-    pub(crate) fn ensure_durable(&self, target: CommitSeq) -> Result<CommitSeq> {
-        if self.read_only {
-            return Ok(self.current().sb.commit_seq);
-        }
-        if let Some(r) = self.poison_reason() {
-            return Err(error::poisoned(&self.path, &r));
-        }
-        let done = self.durable_seq.load(Ordering::Acquire);
-        if done >= target.0 {
-            return Ok(CommitSeq(done));
-        }
-        let _dur = self.slot_sync.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(r) = self.poison_reason() {
-            return Err(error::poisoned(&self.path, &r));
-        }
-        let done = self.durable_seq.load(Ordering::Acquire);
-        if done >= target.0 {
-            return Ok(CommitSeq(done));
-        }
-        self.flush_durable_seq_locked()
-    }
-    /// Flush any deferred or staged superblock commit without holding `self.writer`.
+    /// Flush any deferred superblock commit without holding `self.writer`.
     /// Strict ordering: drain deferred -> `in_flight` -> encode & `pwrite` -> `sync_data` (pages)
     /// -> `write_slot` -> `sync_data` (superblock), serialized only on `self.slot_sync` so
-    /// `commit_deferred()` / staged writers never stall behind `pwrite` or APFS `F_FULLFSYNC`.
+    /// `commit_deferred()` writers never stall behind `pwrite` or APFS `F_FULLFSYNC` barriers.
     pub(crate) fn flush_durable_seq(&self) -> Result<CommitSeq> {
         if self.read_only {
             return Ok(self.current().sb.commit_seq);
@@ -268,30 +200,15 @@ impl ContainerInner {
         if let Some(r) = self.poison_reason() {
             return Err(error::poisoned(&self.path, &r));
         }
-        self.flush_durable_seq_locked()
-    }
-    fn rollback_staged_if_sole(&self, failed_seq: CommitSeq) {
-        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-        if meta.pending_durable.is_none()
-            && meta
-                .staged_durable
-                .is_some_and(|s| s.commit_seq == failed_seq)
-        {
-            meta.staged_durable = None;
-            self.has_pending.store(false, Ordering::Release);
-        }
-    }
-    fn flush_durable_seq_locked(&self) -> Result<CommitSeq> {
-        // Phase 1 (microseconds, WITHOUT writer lock): capture the pending/staged target
-        // superblock and current pager generation from leaf `meta`.
+
+        // Phase 1 (microseconds, WITHOUT writer lock): capture the pending target superblock
+        // and current pager generation from leaf `meta`.
         let st = self.current();
-        let (target, target_was_staged_only, durable_seq) = {
+        let (target, durable_seq) = {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
-            self.has_pending.store(meta.has_unsynced(), Ordering::Release);
-            let target = meta.target_superblock();
-            let staged_only = meta.pending_durable.is_none() && meta.staged_durable.is_some();
-            (target, staged_only, meta.durable_sb.commit_seq)
+            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
+            (meta.pending_durable, meta.durable_sb.commit_seq)
         };
         if target.is_none() && st.pager.deferred_page_count() == 0 {
             return Ok(durable_seq);
@@ -300,21 +217,13 @@ impl ContainerInner {
         // Phase 2 (WITHOUT writer lock): drain deferred pages into `in_flight` (keeping them
         // readable in memory), CRC32C-encode + `pwrite` them, then run the first `sync_data()`.
         self.flush_requested.store(false, Ordering::Release);
-        if let Err(e) = st.pager.flush_deferred_detached() {
-            if target_was_staged_only && let Some(sb) = target {
-                self.rollback_staged_if_sole(sb.commit_seq);
-            }
-            return Err(e);
-        }
+        st.pager.flush_deferred_detached()?;
         let Some(sb) = target else {
             return Ok(durable_seq);
         };
         if self.syncing()
             && let Err(e) = st.pager.sync_data()
         {
-            if target_was_staged_only {
-                self.rollback_staged_if_sole(sb.commit_seq);
-            }
             self.poison(format!("fsync before deferred superblock failed: {}", e.message));
             return Err(e);
         }
@@ -329,25 +238,19 @@ impl ContainerInner {
             let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
             meta.sync_after_compaction(&cur.pager, &cur.sb, cur.slot);
             if !meta.durable_pager_is(&st.pager) || meta.durable_sb.commit_seq >= sb.commit_seq {
-                self.has_pending.store(meta.has_unsynced(), Ordering::Release);
+                self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
                 return Ok(meta.durable_sb.commit_seq);
             }
             1 - meta.durable_slot
         };
         let image = sb.encode()?;
         if let Err(e) = st.pager.write_slot(slot, &image) {
-            if target_was_staged_only {
-                self.rollback_staged_if_sole(sb.commit_seq);
-            }
             self.poison(format!("deferred superblock write to slot {slot} failed: {}", e.message));
             return Err(e);
         }
         if self.syncing()
             && let Err(e) = st.pager.sync_data()
         {
-            if target_was_staged_only {
-                self.rollback_staged_if_sole(sb.commit_seq);
-            }
             self.poison(format!("fsync after deferred superblock write failed: {}", e.message));
             return Err(e);
         }
@@ -356,41 +259,24 @@ impl ContainerInner {
                 c.wal_syncs += 1;
             });
         }
-        let (ret_seq, should_publish) = {
-            let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
-            let cur_after = self.current();
-            meta.sync_after_compaction(&cur_after.pager, &cur_after.sb, cur_after.slot);
-            let mut publish = false;
-            if meta.durable_pager_is(&st.pager) {
-                if sb.commit_seq > meta.durable_sb.commit_seq {
-                    meta.durable_slot = slot;
-                    meta.durable_sb = sb;
-                    publish = true;
-                }
-                // Preserve newer deferred/staged commits that arrived during Phase 2/3.
-                if meta
-                    .pending_durable
-                    .is_some_and(|p| p.commit_seq <= sb.commit_seq)
-                {
-                    meta.pending_durable = None;
-                }
-                if meta
-                    .staged_durable
-                    .is_some_and(|s| s.commit_seq <= sb.commit_seq)
-                {
-                    meta.staged_durable = None;
-                }
-                self.has_pending.store(meta.has_unsynced(), Ordering::Release);
+        let mut meta = self.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_after = self.current();
+        meta.sync_after_compaction(&cur_after.pager, &cur_after.sb, cur_after.slot);
+        if meta.durable_pager_is(&st.pager) {
+            if sb.commit_seq > meta.durable_sb.commit_seq {
+                meta.durable_slot = slot;
+                meta.durable_sb = sb;
             }
-            (meta.durable_sb.commit_seq, publish)
-        };
-        // Publish `state` BEFORE advancing `durable_seq` so any caller observing
-        // `durable_seq >= my_seq` is guaranteed that `snapshot()` also sees it.
-        if should_publish {
-            self.publish_if_newer(ContainerState { pager: st.pager, sb, slot });
+            // Preserve newer deferred commits that arrived during Phase 2/3.
+            if meta
+                .pending_durable
+                .is_some_and(|p| p.commit_seq <= sb.commit_seq)
+            {
+                meta.pending_durable = None;
+            }
+            self.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
         }
-        let _ = self.durable_seq.fetch_max(ret_seq.0, Ordering::Release);
-        Ok(ret_seq)
+        Ok(meta.durable_sb.commit_seq)
     }
     pub(crate) fn flush_durable(&self) -> Result<()> {
         self.flush_durable_seq().map(|_| ())
@@ -454,7 +340,6 @@ impl Container {
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
-                durable_seq: AtomicU64::new(sb.commit_seq.0),
                 has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false),
                 flush_waker: OnceLock::new(),
@@ -513,7 +398,6 @@ impl Container {
                 poison: Mutex::new(None),
                 pins: PinTable::new(),
                 recovery: rec.report,
-                durable_seq: AtomicU64::new(sb.commit_seq.0),
                 has_pending: AtomicBool::new(false),
                 flush_requested: AtomicBool::new(false),
                 flush_waker: OnceLock::new(),
@@ -611,10 +495,7 @@ impl Container {
         let st = self.inner.current();
         let mut meta = self.inner.meta.lock().unwrap_or_else(|e| e.into_inner());
         meta.sync_after_compaction(&st.pager, &st.sb, st.slot);
-        self.inner.has_pending.store(meta.has_unsynced(), Ordering::Release);
-        let dseq = meta.durable_sb.commit_seq.0;
-        drop(meta);
-        let _ = self.inner.durable_seq.fetch_max(dseq, Ordering::Release);
+        self.inner.has_pending.store(meta.pending_durable.is_some(), Ordering::Release);
         Ok(rep)
     }
 

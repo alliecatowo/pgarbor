@@ -93,10 +93,32 @@ pub(crate) fn pull_up_into_from(st: &mut PlannerState, sel: &BoundSelect) -> Res
 /// `pull_up_sublinks(subroot)` so joins like `t1 JOIN LATERAL (t2 WHERE t2.a IN (... t1.a+t3.a ...))`
 /// keep `t2 SEMI JOIN t3` nested under `t1`).
 pub(crate) fn pull_up_subquery_sublinks(st: &mut PlannerState, sel: &BoundSelect) -> Result<Option<BoundSelect>> {
+    fn collect_nullable(item: &FromItem, nullable: bool, out: &mut Vec<u32>) {
+        match item {
+            FromItem::Range(rt) => {
+                if nullable {
+                    out.push(*rt);
+                }
+            }
+            FromItem::Join(j) => {
+                collect_nullable(&j.left, nullable || matches!(j.kind, JoinKind::Right | JoinKind::Full), out);
+                collect_nullable(&j.right, nullable || matches!(j.kind, JoinKind::Left | JoinKind::Full), out);
+            }
+        }
+    }
+    let mut nullable = Vec::new();
+    for item in &sel.from {
+        collect_nullable(item, false, &mut nullable);
+    }
     let mut out: Option<BoundSelect> = None;
     for idx in 0..sel.range_table.len() {
+        let rt_index = idx as u32 + 1;
         let entry = &sel.range_table[idx];
-        if entry.access.rls_wrapper || crate::row_marks::is_barrier(st, entry.access.view) {
+        if !entry.lateral
+            || nullable.contains(&rt_index)
+            || entry.access.rls_wrapper
+            || crate::row_marks::is_barrier(st, entry.access.view)
+        {
             continue;
         }
         let RangeKind::Subquery { query } = &entry.kind else { continue };
@@ -111,7 +133,8 @@ pub(crate) fn pull_up_subquery_sublinks(st: &mut PlannerState, sel: &BoundSelect
             && sub.having.is_none()
             && sub.group_by.exprs.is_empty()
             && sub.group_by.sets.is_none()
-            && matches!(sub.distinct, DistinctSpec::None);
+            && matches!(sub.distinct, DistinctSpec::None)
+            && !sub.target_list.iter().any(|t| t.expr.contains_sublink());
         if !simple {
             continue;
         }

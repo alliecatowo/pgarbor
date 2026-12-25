@@ -144,16 +144,8 @@ fn has_outer_lateral(node: &PlanNode) -> bool {
     };
     let mut cur = node;
     loop {
-        if cur.vars.iter().any(is_outer) {
-            return true;
-        }
         match &cur.kind {
-            NodeKind::Project(p) if p.shown.is_none() => {
-                if p.exprs.iter().any(is_outer) {
-                    return true;
-                }
-                cur = &p.input;
-            }
+            NodeKind::Project(p) if p.shown.is_none() => cur = &p.input,
             NodeKind::BindCtes(b) => cur = &b.input,
             NodeKind::Filter(f) => {
                 if is_outer(&f.predicate) {
@@ -237,7 +229,7 @@ fn computes(input: &PlanNode, exprs: &[BoundExpr]) -> bool {
 /// Whether the node that `input` is shown as evaluates expressions (PG `is_projection_capable_plan`).
 fn projects(input: &PlanNode) -> bool {
     match &input.kind {
-        NodeKind::ProjectSet(_) | NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Materialize(_) | NodeKind::SetOp(_) | NodeKind::Append(_) => false,
+        NodeKind::ProjectSet(_) | NodeKind::Sort(_) | NodeKind::Limit(_) | NodeKind::Materialize(_) | NodeKind::SetOp(_) => false,
         NodeKind::Distinct(d) => matches!(d.strategy, DistinctStrategy::Hashed),
         // The rows of a union in FROM.
         NodeKind::Project(p) if p.scan.as_ref().is_some_and(|scan| scan.merged) => !matches!(p.input.kind, NodeKind::Append(_)),
@@ -335,7 +327,7 @@ mod tests {
     }
 
     #[test]
-    fn mark_shown_inserts_result_over_append_for_computed_expr() {
+    fn mark_shown_does_not_insert_result_over_append() {
         use crate::plan::OutCol;
         let names = vec![vec![("t".to_string(), vec!["id".to_string()])]];
         let id = BoundExpr::column(0, 1, 1, TypeId::INT4);
@@ -352,7 +344,7 @@ mod tests {
         node.vars = vec![one_minus_id];
         mark_shown(&names, &mut node, false, None, None).expect("mark_shown");
         let NodeKind::Project(p) = &node.kind else { unreachable!() };
-        assert_eq!(p.shown, Some(ShownProject::Result));
+        assert_eq!(p.shown, None);
     }
 
     #[test]
@@ -366,7 +358,12 @@ mod tests {
             vec![OutCol { name: "x".into(), ty: TypeId::INT4 }, OutCol { name: "two".into(), ty: TypeId::INT4 }],
         );
         leaf.vars = vec![outer_col.clone(), own_col.clone()];
-        let mut proj = ProjectNode::new(leaf, vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::input_ref(1, TypeId::INT4)]);
+        let mut filtered = PlanNode::new(
+            NodeKind::Filter(Box::new(FilterNode { input: leaf, predicate: outer_col.clone(), gate: false })),
+            vec![OutCol { name: "x".into(), ty: TypeId::INT4 }, OutCol { name: "two".into(), ty: TypeId::INT4 }],
+        );
+        filtered.vars = vec![outer_col.clone(), own_col.clone()];
+        let mut proj = ProjectNode::new(filtered, vec![BoundExpr::input_ref(0, TypeId::INT4), BoundExpr::input_ref(1, TypeId::INT4)]);
         proj.scan = Some(Box::new(SubqueryScan { level: 0, rt_index: 1, width: 2, merged: false, whole: true, copied: false }));
         let mut node = PlanNode::new(
             NodeKind::Project(Box::new(proj)),

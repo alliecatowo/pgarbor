@@ -3568,7 +3568,7 @@ fn node_props(
                         }
                     }
                 }
-                if matches!(&node.kind, NodeKind::SeqScan(_)) {
+                if matches!(&node.kind, NodeKind::SeqScan(_)) && !pend.row_change {
                     let mut extra_cols: Vec<BoundExpr> = Vec::new();
                     for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
                         e.walk(&mut |x: &BoundExpr| {

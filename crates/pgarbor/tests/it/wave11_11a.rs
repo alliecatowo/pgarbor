@@ -200,10 +200,12 @@ fn wave11_11a_fast_path_locks_visible_in_pg_locks_and_block_ddl() {
     );
 
     // Strong lock (LOCK TABLE ... ACCESS EXCLUSIVE NOWAIT) must transfer s1's fast-path lock and fail 55P03.
+    s2.simple_query("BEGIN;").unwrap();
     let err = s2
         .simple_query("LOCK TABLE fp_tbl IN ACCESS EXCLUSIVE MODE NOWAIT;")
         .unwrap_err();
     assert_eq!(err.sqlstate.code(), "55P03");
+    s2.simple_query("ROLLBACK;").unwrap();
 
     s1.simple_query("COMMIT;").unwrap();
     drop(s1);

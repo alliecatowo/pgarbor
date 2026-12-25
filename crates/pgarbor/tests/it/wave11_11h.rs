@@ -187,10 +187,11 @@ fn nested_left_joins_reduce_transitively_to_inner_joins() {
 fn file_lock_reopen_roundtrip_smoke() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("db.pga");
-    let db = Database::open(&path, OpenOptions::default()).expect("open db");
+    let db = Database::create(&path, OpenOptions::default()).expect("create db");
     let mut s = session(&db, "main");
     execute(&mut s, "create table t_fk_p (id int primary key); create table t_fk_c (id int references t_fk_p(id));");
     execute(&mut s, "insert into t_fk_p values (1); insert into t_fk_c values (1);");
+    drop(s);
     db.close().expect("close db");
     drop(db);
     let db2 = Database::open(&path, OpenOptions::default()).expect("reopen db");

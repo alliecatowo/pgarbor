@@ -633,8 +633,9 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
             // `estimate_scan_rows` which falls back to `DEFAULT_TABLE_ROWS * heuristic_sel`
             // because the parent itself has no relpages/reltuples row. Use the rel's actual
             // filtered row estimate (PG `estimate_hash_bucket_stats` uses `baserel->rows`).
-            // For a subquery with `LIMIT` (e.g. `select_parallel:1152`), PG's `examine_variable`
-            // inspects the inner base rel's `rows` rather than the `LIMIT` wrapper's row count.
+            // For a subquery with `LIMIT` (e.g. `select_parallel:1152`), PG `set_subquery_size_estimates`
+            // sets `rel->tuples` to the subquery's output row count (post-`LIMIT`), so
+            // `rel->rows / rel->tuples` reflects only outer quals on the subquery.
             let target_entry = if self.rels[inner.parent].is_simple() {
                 self.rels[inner.parent].relids.single()
             } else if self.p.view.is_none() {
@@ -645,14 +646,15 @@ fn ranges_disjoint(left: &join_size::Values<'_>, right: &join_size::Values<'_>) 
             } else {
                 None
             };
-            let rel_rows = if let Some(entry_id) = target_entry
+            if let Some(entry_id) = target_entry
                 && let Some(entry) = self.p.entry(entry_id)
                 && matches!(entry.scan().map(|s| &s.source), Some(crate::logical::ScanSource::Subquery(_)))
                 && let Some(node) = &entry.node
-                && let Some(inner_rows) = rows_below_limit(node)
+                && node.est.rows > 0.0
             {
-                Some(inner_rows)
-            } else if self.rels[inner.parent].is_simple() {
+                values.tuples = node.est.rows;
+            }
+            let rel_rows = if self.rels[inner.parent].is_simple() {
                 Some(self.rels[inner.parent].rows)
             } else if self.p.view.is_none() {
                 target_entry.and_then(|e| self.find_join_rel(Relids::one(e))).map(|r| self.rels[r].rows)
@@ -747,25 +749,6 @@ pub(crate) fn gather_merge_cost(st: &PlannerState, num_workers: u32, rows: f64, 
     run_cost += p.tuple_cost * rows * 1.05;
     let cost = Cost { startup: startup_cost + input.startup, total: startup_cost + run_cost + input.total };
     (input_disabled_nodes + u32::from(!p.gathermerge), cost)
-}
-
-/// If `node` (peeling off wrapper projections/sorts/filters/ctes) is capped by a `Limit`,
-/// return the estimated row count immediately below the outermost `Limit` (matching PG
-/// `examine_variable` using the inner relation's `rows` for `estimate_hash_bucket_stats`).
-fn rows_below_limit(node: &crate::plan::PlanNode) -> Option<f64> {
-    use crate::plan::NodeKind;
-    let mut cur = node;
-    loop {
-        match &cur.kind {
-            NodeKind::Limit(l) => return Some(l.input.est.rows),
-            NodeKind::Project(p) => cur = &p.input,
-            NodeKind::BindCtes(b) => cur = &b.input,
-            NodeKind::Filter(f) => cur = &f.input,
-            NodeKind::Sort(s) => cur = &s.input,
-            NodeKind::Gather(g) => cur = &g.input,
-            _ => return None,
-        }
-    }
 }
 
 /// Whether `path` produces a `SubqueryScan` plan node. PG `ExecSupportsMarkRestore` always
@@ -1361,39 +1344,6 @@ mod tests {
         let (bucketsize, _) = root.hash_bucket_stats(&st, &[0], &outer_path, &inner_path, 1024.0)?;
         assert!((bucketsize - 1.0 / 60.0).abs() < 1e-6, "expected 1/60, got {bucketsize}");
         Ok(())
-    }
-
-    #[test]
-    fn rows_below_limit_unwraps_project_gather_and_sort() {
-        use crate::plan::{Estimate, GatherNode, LimitNode, NodeKind, PlanNode, ProjectNode};
-        let mut scan = PlanNode::new(crate::plan::NodeKind::Append(Default::default()), Vec::new());
-        scan.est = Estimate { startup_cost: 0.0, total_cost: 376.25, rows: 10000.0, width: 4 };
-        let mut gather = PlanNode::new(
-            NodeKind::Gather(Box::new(GatherNode {
-                input: scan,
-                workers: 4,
-                single_copy: false,
-                merge: Vec::new(),
-                hidden: false,
-                serial: Vec::new(),
-                append_aware: false,
-            })),
-            Vec::new(),
-        );
-        gather.est = Estimate { startup_cost: 0.0, total_cost: 376.25, rows: 9999.0, width: 4 };
-        let mut limit = PlanNode::new(
-            NodeKind::Limit(Box::new(LimitNode {
-                input: gather,
-                count: Some(BoundExpr::constant(Datum::Int8(3), pgarbor_types::TypeId::INT8)),
-                offset: None,
-                with_ties: false,
-                ties_keys: Vec::new(),
-            })),
-            Vec::new(),
-        );
-        limit.est = Estimate { startup_cost: 0.0, total_cost: 0.11, rows: 3.0, width: 4 };
-        let proj = PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(limit, Vec::new()))), Vec::new());
-        assert_eq!(rows_below_limit(&proj), Some(9999.0));
     }
 
     #[test]
