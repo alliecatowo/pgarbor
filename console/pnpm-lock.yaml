@@ -190,9 +190,6 @@ importers:
       geist:
         specifier: ^1.10.0
         version: 1.10.0(next@16.5.3(@babel/core@7.29.21(supports-color@7.2.0))(@opentelemetry/api@1.9.1)(@playwright/test@1.66.0)(@types/node@24.19.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
-      graphile-worker:
-        specifier: 0.18.1
-        version: 0.18.1(supports-color@7.2.0)(typescript@5.9.3)
       lucide-react:
         specifier: ^1.96.0
         version: 1.96.0(@types/react@19.3.4)(react@19.3.1)
@@ -254,6 +251,15 @@ importers:
       typescript:
         specifier: ^5
         version: 5.9.3
+
+  worker:
+    dependencies:
+      graphile-worker:
+        specifier: 0.18.1
+        version: 0.18.1(supports-color@7.2.0)(typescript@5.9.3)
+      pg:
+        specifier: 8.23.1
+        version: 8.23.1
 
 packages:
 
@@ -4239,7 +4245,7 @@ snapshots:
 
   '@types/interpret@1.1.4':
     dependencies:
-      '@types/node': 24.19.5
+      '@types/node': 22.20.8
 
   '@types/json-schema@7.0.15': {}
 

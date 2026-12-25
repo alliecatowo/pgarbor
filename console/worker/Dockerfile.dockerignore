@@ -1,0 +1,8 @@
+**
+!package.json
+!pnpm-lock.yaml
+!pnpm-workspace.yaml
+!worker/package.json
+!worker/*.mjs
+!lib/projects.ts
+!LICENSE

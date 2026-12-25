@@ -18,6 +18,11 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
       node scripts/runtime.mjs
       exec pnpm run projects browser
     fi
+    if [[ "${2:-}" == image ]]; then
+      docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" \
+        -f worker/Dockerfile -t pgarbor-worker:check .
+      exec pnpm run projects image
+    fi
     exec pnpm run projects
   fi
   exec node worker/start.mjs start
