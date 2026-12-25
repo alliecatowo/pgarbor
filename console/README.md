@@ -8,6 +8,14 @@ The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. 
 
 Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
 
+## Take a database offline
+
+Open **Files** to save a complete `.pga` copy, or select a trusted local file up to 16 MiB and confirm replacement. The original stays on disk. Opening requires a main branch and postgres login and database. Finish open transactions first. Successful replacement discards the old tab state, including editor text and activity. Invalid files leave the old database running.
+
+Downloads contain the entire container, including every branch, role, snapshot and possibly historical data. Keep files private. There is no automatic save or upload. For independent identities use native branch export. See the [round-trip example](../site/content/docs/platform.md).
+
+Build the CLI with `mise exec -- cargo build --locked -p pgarbor-cli`. Run `mise exec -- node console/scripts/files.mjs http://127.0.0.1:3000` against a running console to verify file exchange in Chrome at mobile and desktop widths.
+
 ## Develop
 
 From the repository root, run `mise install`, then `mise run platform`. Open [localhost](http://127.0.0.1:3000). Run `mise run test platform` to check the engine, browser bundle, Go binding, MCP, identity fixtures and operator tests. Use `mise run platform build` for a production build. To exercise a running console in Chrome, run `mise exec -- node console/scripts/browser.mjs http://127.0.0.1:3000`.

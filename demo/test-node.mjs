@@ -52,3 +52,21 @@ assert.deepStrictEqual(run('SELECT count(*) FROM t').results[0].rows, [['0']]);
 assert.ok(JSON.parse(switch_branch('main')).ok);
 assert.deepStrictEqual(run('SELECT count(*) FROM t').results[0].rows, [['2']]);
 console.log('branch isolation OK');
+
+// A file copy keeps all branches, independently of the active session.
+const source = await import(join(dir, 'pgarbor_wasm.js'));
+assert.ok(run('BEGIN').ok);
+assert.throws(() => source.save_image(), /roll back/);
+assert.ok(run('ROLLBACK').ok);
+const bytes = source.save_image();
+assert.ok(bytes.length > 0);
+assert.throws(() => source.open_image(bytes), /fresh instance/);
+const reopened = await import(join(dir, 'pgarbor_wasm.js') + '?reopened');
+await reopened.default({module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm'))});
+assert.throws(() => reopened.open_image(new Uint8Array([1,2,3])));
+assert.deepStrictEqual(reopened.open_image(bytes), ['main','preview']);
+const count = () => JSON.parse(reopened.exec('SELECT count(*) FROM t')).results[0].rows;
+assert.deepStrictEqual(count(), [['2']]);
+assert.ok(JSON.parse(reopened.switch_branch('preview')).ok);
+assert.deepStrictEqual(count(), [['0']]);
+console.log('Browser database file round trip OK', bytes.length, 'bytes');

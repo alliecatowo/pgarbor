@@ -136,6 +136,20 @@ export async function check({
     await expect(
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
+    await page.getByRole("button", { name: "Files" }).click();
+    await page.locator('input[type="file"]').setInputFiles({
+      name: "orchard.pga",
+      mimeType: "application/octet-stream",
+      buffer: await readFile(path),
+    });
+    await page.getByRole("button", { name: "Replace workspace" }).click();
+    await expect(
+      page.getByRole("heading", { name: "orchard.pga" }),
+    ).toBeVisible({ timeout: 20000 });
+    await page.getByRole("button", { name: "Examples" }).click();
+    await page.getByText("Browse varieties").click();
+    await page.getByRole("button", { name: "Run SQL" }).click();
+    await expect(page.getByText("Honeycrisp")).toBeVisible();
     expect(errors).toEqual([]);
     console.log(
       "Real Next app, test identity, queued project and download passed",
