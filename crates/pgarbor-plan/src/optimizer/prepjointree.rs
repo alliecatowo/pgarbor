@@ -7,8 +7,8 @@ use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::{acl_mode, IndexKey, RelKind};
 use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{
-    BoolExpr, BoolOp, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, JoinKind, MergeActionKind,
-    MergeMatchKind, NullTest, RangeEntry, RangeKind, RulePrivilege,
+    BoolExpr, BoolOp, BoolTestKind, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, JoinKind, MergeActionKind,
+    MergeMatchKind, NullTest, RangeEntry, RangeKind, RulePrivilege, SubLinkKind,
 };
 use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
@@ -66,10 +66,13 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
     p.entries.resize_with(most as usize + 1, || None);
     p.base = ids.iter().copied().collect();
     let mut next = most + 1;
-    let (mut tree, visible) = p.convert(st, lp, &mut next, &Visible::default())?;
+    let (mut tree, mut visible) = p.convert(st, lp, &mut next, &Visible::default())?;
     let seen = std::mem::take(&mut p.seen);
     p.settle_computed(&seen)?;
-    p.reduce_to_anti(&mut tree, &mut Vec::new())?;
+    let (inner_reduced, partial_reduced) = p.reduce_outer_joins(&mut tree)?;
+    if !inner_reduced.is_empty() || !partial_reduced.is_empty() {
+        p.strip_reduced_nulls(&mut tree, &mut visible, inner_reduced, &partial_reduced)?;
+    }
     let anti = collect_anti_ids(&tree);
     if !anti.is_empty() {
         p.drop_redundant_nullability_quals(&mut tree, anti);
@@ -210,50 +213,367 @@ impl Problem {
         quals.into_iter().map(|q| self.place(q, visible)).collect()
     }
 
-    /// A left join of which only the rows without a partner pass the conditions above is an antijoin (the last part of PG
-    /// `reduce_outer_joins`). `null` holds the columns that are NULL in all rows that pass.
-    fn reduce_to_anti(&self, tree: &mut Tree, null: &mut Vec<(u32, i16)>) -> Result<()> {
-        let nulls_in = |quals: &[BoundExpr], null: &mut Vec<(u32, i16)>| {
+    /// PG 18.7 `reduce_outer_joins_pass2`: reduce outer joins to inner joins (or full joins to
+    /// left/right joins) when upper/enclosing quals reject null-extended rows, and reduce left
+    /// joins to antijoins when upper quals force a RHS column NULL that the join's own quals (or
+    /// pushed-down RHS filter quals) force non-null.
+    ///
+    /// Returns `(inner_reduced, partial_reduced)` so callers can strip removed outer-join relids
+    /// from `NullSets` indices across the tree, computed PHVs, `visible`, and `join_scopes`.
+    fn reduce_outer_joins(&self, tree: &mut Tree) -> Result<(Relids, Vec<(u32, Relids)>)> {
+        let mut inner_reduced = Relids::EMPTY;
+        let mut partial_reduced = Vec::new();
+        self.reduce_outer_joins_pass2(
+            tree,
+            Relids::EMPTY,
+            &[],
+            &mut inner_reduced,
+            &mut partial_reduced,
+        )?;
+        Ok((inner_reduced, partial_reduced))
+    }
+
+    fn reduce_outer_joins_pass2(
+        &self,
+        tree: &mut Tree,
+        nonnullable_rels: Relids,
+        forced_null_vars: &[(u32, i16)],
+        inner_reduced: &mut Relids,
+        partial_reduced: &mut Vec<(u32, Relids)>,
+    ) -> Result<()> {
+        pgarbor_common::stack::check()?;
+        let collect_forced_nulls = |quals: &[BoundExpr], out: &mut Vec<(u32, i16)>| {
             for q in quals {
                 if let (Some(rt), Some(c)) = (forced_null(q), null_column(q)) {
-                    null.push((NullSets::entry(rt), c.attnum));
+                    out.push((NullSets::entry(rt), c.attnum));
                 }
             }
+        };
+        let collect_nonnullable = |quals: &[BoundExpr]| {
+            quals.iter().fold(Relids::EMPTY, |acc, q| acc.or(self.find_nonnullable_rels(q, true)))
         };
         match tree {
             Tree::Entry(_) => Ok(()),
             Tree::Where { input, quals } => {
-                nulls_in(quals, null);
-                self.reduce_to_anti(input, null)
+                let pass_nonnull = nonnullable_rels.or(collect_nonnullable(quals));
+                let mut pass_forced = forced_null_vars.to_vec();
+                collect_forced_nulls(quals, &mut pass_forced);
+                self.reduce_outer_joins_pass2(
+                    input,
+                    pass_nonnull,
+                    &pass_forced,
+                    inner_reduced,
+                    partial_reduced,
+                )
             }
-            Tree::Join { kind, left, right, quals, .. } => {
-                if *kind == Kind::Left && !null.is_empty() {
-                    let inside = members(right);
-                    for (entry, attnum) in null.iter().filter(|(e, _)| inside.has(*e)) {
-                        if self.never_null_in(quals, *entry, *attnum)? {
+            Tree::Join { kind, left, right, quals, id, list } => {
+                let orig_kind = *kind;
+                let left_rels = members(left);
+                let right_rels = members(right);
+                match *kind {
+                    Kind::Inner | Kind::Semi | Kind::Anti => {}
+                    Kind::Left => {
+                        if nonnullable_rels.meets(right_rels) {
+                            *kind = Kind::Inner;
+                        }
+                    }
+                    Kind::Full => {
+                        let kill_left = nonnullable_rels.meets(left_rels);
+                        let kill_right = nonnullable_rels.meets(right_rels);
+                        match (kill_left, kill_right) {
+                            (true, true) => {
+                                *kind = Kind::Inner;
+                            }
+                            (true, false) => {
+                                *kind = Kind::Left;
+                                if *id != 0 {
+                                    partial_reduced.push((*id, left_rels));
+                                }
+                            }
+                            (false, true) => {
+                                std::mem::swap(left, right);
+                                *list = None;
+                                *kind = Kind::Left;
+                                if *id != 0 {
+                                    partial_reduced.push((*id, right_rels));
+                                }
+                            }
+                            (false, false) => {}
+                        }
+                    }
+                }
+                let right_rels = if orig_kind == Kind::Full && *kind == Kind::Left && !partial_reduced.is_empty() {
+                    members(right)
+                } else {
+                    right_rels
+                };
+                if *kind == Kind::Left && !forced_null_vars.is_empty() {
+                    for (entry, attnum) in forced_null_vars.iter().filter(|(e, _)| right_rels.has(*e)) {
+                        if self.never_null_in(quals, *entry, *attnum)?
+                            || self.right_never_null(right, *entry, *attnum)?
+                        {
                             *kind = Kind::Anti;
                             break;
                         }
                     }
                 }
-                match kind {
+                if *kind == Kind::Inner && orig_kind != Kind::Inner && *id != 0 {
+                    *inner_reduced = inner_reduced.with(*id);
+                    *id = 0;
+                }
+                match *kind {
+                    Kind::Full => {
+                        self.reduce_outer_joins_pass2(left, Relids::EMPTY, &[], inner_reduced, partial_reduced)?;
+                        self.reduce_outer_joins_pass2(right, Relids::EMPTY, &[], inner_reduced, partial_reduced)
+                    }
                     Kind::Inner | Kind::Semi => {
-                        nulls_in(quals, null);
-                        self.reduce_to_anti(left, &mut null.clone())?;
-                        self.reduce_to_anti(right, null)
+                        let pass_nonnull = nonnullable_rels.or(collect_nonnullable(quals));
+                        let mut pass_forced = forced_null_vars.to_vec();
+                        collect_forced_nulls(quals, &mut pass_forced);
+                        self.reduce_outer_joins_pass2(
+                            left,
+                            pass_nonnull,
+                            &pass_forced,
+                            inner_reduced,
+                            partial_reduced,
+                        )?;
+                        self.reduce_outer_joins_pass2(
+                            right,
+                            pass_nonnull,
+                            &pass_forced,
+                            inner_reduced,
+                            partial_reduced,
+                        )
                     }
                     Kind::Left | Kind::Anti => {
-                        self.reduce_to_anti(left, null)?;
-                        let mut own = Vec::new();
-                        nulls_in(quals, &mut own);
-                        self.reduce_to_anti(right, &mut own)
-                    }
-                    Kind::Full => {
-                        self.reduce_to_anti(left, &mut Vec::new())?;
-                        self.reduce_to_anti(right, &mut Vec::new())
+                        let local_nonnull = collect_nonnullable(quals);
+                        let mut local_forced = Vec::new();
+                        collect_forced_nulls(quals, &mut local_forced);
+                        self.reduce_outer_joins_pass2(
+                            left,
+                            nonnullable_rels,
+                            forced_null_vars,
+                            inner_reduced,
+                            partial_reduced,
+                        )?;
+                        self.reduce_outer_joins_pass2(
+                            right,
+                            local_nonnull,
+                            &local_forced,
+                            inner_reduced,
+                            partial_reduced,
+                        )
                     }
                 }
             }
+        }
+    }
+
+    /// PG 18.7 `find_nonnullable_rels_walker` (`src/backend/optimizer/util/clauses.c`).
+    fn find_nonnullable_rels(&self, e: &BoundExpr, top_level: bool) -> Relids {
+        match &e.kind {
+            ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0 => {
+                let entry = NullSets::entry(c.rt_index);
+                if let Some(comp) = self.computed(entry, c.attnum) {
+                    let mut out = self.find_nonnullable_rels(&comp.expr, top_level);
+                    if comp.within.single().is_some() {
+                        out = out.or(comp.within);
+                    }
+                    out
+                } else {
+                    Relids::one(entry)
+                }
+            }
+            ExprKind::Op(o) if o.op.strict => o
+                .args
+                .iter()
+                .fold(Relids::EMPTY, |acc, a| acc.or(self.find_nonnullable_rels(a, false))),
+            ExprKind::FuncCall(f) if f.strict && !f.retset => f
+                .args
+                .iter()
+                .fold(Relids::EMPTY, |acc, a| acc.or(self.find_nonnullable_rels(a, false))),
+            ExprKind::ScalarArrayOp(s)
+                if s.op.strict && ((s.use_or && top_level) || array_provably_nonempty(&s.right)) =>
+            {
+                self.find_nonnullable_rels(&s.left, false)
+                    .or(self.find_nonnullable_rels(&s.right, false))
+            }
+            ExprKind::Bool(b) => match b.op {
+                BoolOp::And if top_level => b
+                    .args
+                    .iter()
+                    .fold(Relids::EMPTY, |acc, a| acc.or(self.find_nonnullable_rels(a, true))),
+                BoolOp::And | BoolOp::Or => {
+                    let mut iter = b.args.iter().map(|a| self.find_nonnullable_rels(a, top_level));
+                    let Some(mut acc) = iter.next() else { return Relids::EMPTY };
+                    for r in iter {
+                        acc = acc.and(r);
+                        if acc.is_empty() {
+                            break;
+                        }
+                    }
+                    acc
+                }
+                BoolOp::Not => b
+                    .args
+                    .first()
+                    .map_or(Relids::EMPTY, |a| self.find_nonnullable_rels(a, false)),
+            },
+            ExprKind::Cast(c) if crate::pushdown::strict_cast(&c.plan, |_| false) => {
+                self.find_nonnullable_rels(&c.arg, top_level)
+            }
+            ExprKind::Collate(c) => self.find_nonnullable_rels(&c.arg, top_level),
+            ExprKind::NullTest(t) if top_level && !t.is_null && !t.row_semantics => {
+                self.find_nonnullable_rels(&t.arg, false)
+            }
+            ExprKind::BooleanTest(t)
+                if top_level
+                    && matches!(
+                        t.test,
+                        BoolTestKind::IsTrue | BoolTestKind::IsFalse | BoolTestKind::IsNotUnknown
+                    ) =>
+            {
+                self.find_nonnullable_rels(&t.arg, false)
+            }
+            ExprKind::SubPlan(sp)
+                if (top_level && sp.kind == SubLinkKind::Any)
+                    || sp.kind == SubLinkKind::Row =>
+            {
+                let Some(test) = sp.test.as_deref() else { return Relids::EMPTY };
+                match &test.kind {
+                    ExprKind::Row(r) if !sp.ops.is_empty() => r
+                        .args
+                        .iter()
+                        .zip(&sp.ops)
+                        .fold(Relids::EMPTY, |acc, (a, op)| {
+                            if op.strict {
+                                acc.or(self.find_nonnullable_rels(a, false))
+                            } else {
+                                acc
+                            }
+                        }),
+                    ExprKind::Row(_) => Relids::EMPTY,
+                    _ if sp.ops.len() == 1 => {
+                        if sp.ops[0].strict {
+                            self.find_nonnullable_rels(test, false)
+                        } else {
+                            Relids::EMPTY
+                        }
+                    }
+                    _ => self.find_nonnullable_rels(test, top_level),
+                }
+            }
+            _ => Relids::EMPTY,
+        }
+    }
+
+    /// Strip outer-join nulling relids removed by `reduce_outer_joins_pass2` from `tree`,
+    /// `self.computed`, `visible`, and `self.join_scopes`.
+    fn strip_reduced_nulls(
+        &mut self,
+        tree: &mut Tree,
+        visible: &mut Visible,
+        inner_reduced: Relids,
+        partial_reduced: &[(u32, Relids)],
+    ) -> Result<()> {
+        let computed_within: Vec<(u32, i16, Relids)> = self
+            .computed
+            .iter()
+            .map(|c| (c.entry, c.attnum, c.within))
+            .collect();
+        let strip_expr = |nulls: &mut NullSets, e: BoundExpr| -> Result<BoundExpr> {
+            e.transform(&mut |mut e: BoundExpr| {
+                if let ExprKind::Column(c) = &mut e.kind {
+                    if c.levels_up == 0 {
+                        let entry = NullSets::entry(c.rt_index);
+                        let mut joins = nulls.joins(c.rt_index).minus(inner_reduced);
+                        for &(oj_id, side) in partial_reduced {
+                            let on_side = side.has(entry)
+                                || computed_within
+                                    .iter()
+                                    .find(|x| x.0 == entry && x.1 == c.attnum)
+                                    .is_some_and(|x| x.2.within(side));
+                            if on_side {
+                                joins = joins.without(oj_id);
+                            }
+                        }
+                        c.rt_index = nulls.index(entry, joins);
+                    }
+                }
+                Ok(e)
+            })
+        };
+        fn strip_tree(
+            nulls: &mut NullSets,
+            tree: &mut Tree,
+            f: &dyn Fn(&mut NullSets, BoundExpr) -> Result<BoundExpr>,
+        ) -> Result<()> {
+            match tree {
+                Tree::Entry(_) => Ok(()),
+                Tree::Where { input, quals } => {
+                    for q in quals.iter_mut() {
+                        let old = std::mem::replace(q, BoundExpr::bool_const(true));
+                        *q = f(nulls, old)?;
+                    }
+                    strip_tree(nulls, input, f)
+                }
+                Tree::Join { left, right, quals, .. } => {
+                    for q in quals.iter_mut() {
+                        let old = std::mem::replace(q, BoundExpr::bool_const(true));
+                        *q = f(nulls, old)?;
+                    }
+                    strip_tree(nulls, left, f)?;
+                    strip_tree(nulls, right, f)
+                }
+            }
+        }
+        strip_tree(&mut self.nulls, tree, &strip_expr)?;
+        for c in &mut self.computed {
+            let old = std::mem::replace(&mut c.expr, BoundExpr::bool_const(true));
+            c.expr = strip_expr(&mut self.nulls, old)?;
+            c.within = c.within.minus(inner_reduced);
+            c.at = c.at.minus(inner_reduced);
+        }
+        for (rt, joins) in visible.iter_mut() {
+            *joins = joins.minus(inner_reduced);
+            for &(oj_id, side) in partial_reduced {
+                let on_side = side.has(*rt)
+                    || computed_within
+                        .iter()
+                        .any(|x| x.0 == *rt && x.2.within(side));
+                if on_side {
+                    *joins = joins.without(oj_id);
+                }
+            }
+        }
+        if !inner_reduced.is_empty() {
+            self.join_scopes.retain(|(_, jid)| !inner_reduced.has(*jid));
+        }
+        Ok(())
+    }
+
+    /// Whether any non-nullable filter qual inside a LEFT JOIN's right subtree guarantees
+    /// `(entry, attnum)` is non-null on every matched row (e.g. `t2.a = 1` pushed down into `t2`).
+    fn right_never_null(&self, tree: &Tree, entry: u32, attnum: i16) -> Result<bool> {
+        match tree {
+            Tree::Entry(_) => Ok(false),
+            Tree::Where { input, quals } => {
+                if self.never_null_in(quals, entry, attnum)? {
+                    return Ok(true);
+                }
+                self.right_never_null(input, entry, attnum)
+            }
+            Tree::Join { kind, left, right, quals, .. } => match kind {
+                Kind::Inner | Kind::Semi => {
+                    if self.never_null_in(quals, entry, attnum)? {
+                        return Ok(true);
+                    }
+                    Ok(self.right_never_null(left, entry, attnum)?
+                        || self.right_never_null(right, entry, attnum)?)
+                }
+                Kind::Left | Kind::Anti => self.right_never_null(left, entry, attnum),
+                Kind::Full => Ok(false),
+            },
         }
     }
 
@@ -925,6 +1245,14 @@ impl Problem {
                 self.note_needed(&BoundExpr::column(0, id, attnum, TypeId::of(0)), above());
             }
         }
+    }
+}
+
+fn array_provably_nonempty(e: &BoundExpr) -> bool {
+    match &strip_relabel(e).kind {
+        ExprKind::Const(pgarbor_types::Datum::Array(a)) => !a.items.is_empty(),
+        ExprKind::Array(a) => !a.elements.is_empty(),
+        _ => false,
     }
 }
 
@@ -1695,6 +2023,311 @@ mod tests {
         assert_eq!(anti, Relids::one(1));
         p.drop_redundant_nullability_quals(&mut tree, anti);
         assert!(matches!(tree, Tree::Join { kind: Kind::Anti, id: 1, .. }));
+        Ok(())
+    }
+
+    fn make_eq(env: &pgarbor_catalog::CatalogEnv, l: BoundExpr, r: BoundExpr) -> BoundExpr {
+        let op = crate::index::op_ref(env, 96, 0).expect("int4eq");
+        BoundExpr::new(
+            ExprKind::Op(Box::new(pgarbor_sql::ir::OpExpr { op, args: vec![l, r] })),
+            TypeId::BOOL,
+        )
+    }
+
+    #[test]
+    fn reduce_outer_joins_reduces_nested_left_joins_and_strips_nulls() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut nulls = NullSets::new();
+        let t3_n1 = nulls.index(3, Relids::one(1));
+        let t5_n2 = nulls.index(5, Relids::one(2));
+        let mut p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls,
+            base: Relids::one(2).with(3).with(4).with(5),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: vec![
+                (Relids::one(2).with(3), 1),
+                (Relids::one(4).with(5), 2),
+                (Relids::one(2).with(3).with(4).with(5), 3),
+            ],
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        // (t2 LJ_1 t3) LJ_3 (t4 LJ_2 t5 ON t4.c2 = t5.c1) ON t3.c2 = t5.c1
+        // mirrors join.out:3342; the outer LEFT JOIN's ON qual is strict on t5, reducing LJ_2 to INNER.
+        let inner_rhs = Tree::Join {
+            kind: Kind::Left,
+            left: Box::new(Tree::Entry(4)),
+            right: Box::new(Tree::Entry(5)),
+            quals: vec![make_eq(
+                &env,
+                BoundExpr::column(0, 4, 2, TypeId::INT4),
+                BoundExpr::column(0, 5, 1, TypeId::INT4),
+            )],
+            id: 2,
+            list: None,
+        };
+        let lhs = Tree::Join {
+            kind: Kind::Left,
+            left: Box::new(Tree::Entry(2)),
+            right: Box::new(Tree::Entry(3)),
+            quals: vec![make_eq(
+                &env,
+                BoundExpr::column(0, 2, 3, TypeId::INT4),
+                BoundExpr::column(0, 3, 1, TypeId::INT4),
+            )],
+            id: 1,
+            list: None,
+        };
+        let mut tree = Tree::Join {
+            kind: Kind::Left,
+            left: Box::new(lhs),
+            right: Box::new(inner_rhs),
+            quals: vec![make_eq(
+                &env,
+                BoundExpr::column(0, t3_n1, 2, TypeId::INT4),
+                BoundExpr::column(0, t5_n2, 1, TypeId::INT4),
+            )],
+            id: 3,
+            list: None,
+        };
+        let mut visible = Visible::from([(2, Relids::EMPTY), (3, Relids::one(1).with(3)), (4, Relids::one(3)), (5, Relids::one(2).with(3))]);
+        let (inner_reduced, partial_reduced) = p.reduce_outer_joins(&mut tree)?;
+        assert_eq!(inner_reduced, Relids::one(2));
+        assert!(partial_reduced.is_empty());
+        p.strip_reduced_nulls(&mut tree, &mut visible, inner_reduced, &partial_reduced)?;
+        assert_eq!(visible.get(&5).copied(), Some(Relids::one(3)));
+        assert!(!p.join_scopes.iter().any(|(_, jid)| *jid == 2));
+        match &tree {
+            Tree::Join { kind: Kind::Left, left, right, quals, id: 3, .. } => {
+                assert!(matches!(left.as_ref(), Tree::Join { kind: Kind::Left, id: 1, .. }));
+                assert!(matches!(right.as_ref(), Tree::Join { kind: Kind::Inner, id: 0, .. }));
+                let mut cols = Vec::new();
+                quals[0].collect_columns(0, &mut cols);
+                assert_eq!(p.nulls.joins(cols[1].rt_index), Relids::EMPTY);
+            }
+            other => panic!("unexpected tree after reduction: {other:?}"),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reduce_outer_joins_reduces_left_to_anti_via_pushed_down_rhs_qual() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut nulls = NullSets::new();
+        let t2_n1 = nulls.index(2, Relids::one(1));
+        let p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls,
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: vec![(Relids::one(1).with(2), 1)],
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        // Mirrors join.out:11457: `t1 LEFT JOIN t2 ON t2.a = 1 WHERE t2.a IS NULL`
+        // after `t2.a = 1` has been pushed down into `t2`.
+        let mut tree = Tree::Where {
+            input: Box::new(Tree::Join {
+                kind: Kind::Left,
+                left: Box::new(Tree::Entry(1)),
+                right: Box::new(Tree::Where {
+                    input: Box::new(Tree::Entry(2)),
+                    quals: vec![make_eq(
+                        &env,
+                        BoundExpr::column(0, 2, 1, TypeId::INT4),
+                        BoundExpr::constant(Datum::Int4(1), TypeId::INT4),
+                    )],
+                }),
+                quals: Vec::new(),
+                id: 1,
+                list: None,
+            }),
+            quals: vec![BoundExpr::new(
+                ExprKind::NullTest(Box::new(NullTest {
+                    arg: BoundExpr::column(0, t2_n1, 1, TypeId::INT4),
+                    is_null: true,
+                    row_semantics: false,
+                })),
+                TypeId::BOOL,
+            )],
+        };
+        let (inner_reduced, partial_reduced) = p.reduce_outer_joins(&mut tree)?;
+        assert!(inner_reduced.is_empty());
+        assert!(partial_reduced.is_empty());
+        let anti = collect_anti_ids(&tree);
+        assert_eq!(anti, Relids::one(1));
+        p.drop_redundant_nullability_quals(&mut tree, anti);
+        assert!(matches!(tree, Tree::Join { kind: Kind::Anti, id: 1, .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn reduce_outer_joins_reduces_left_via_any_subplan_testexpr() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut nulls = NullSets::new();
+        let b_n1 = nulls.index(2, Relids::one(1));
+        let p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls,
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: vec![(Relids::one(1).with(2), 1)],
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        // Mirrors join.out:6631: strict column in ANY SubPlan Row testexpr (even alongside volatile random())
+        // reduces LEFT JOIN to INNER.
+        let eq_op = crate::index::op_ref(&env, 96, 0).expect("int4eq");
+        let test = BoundExpr::new(
+            ExprKind::Row(Box::new(pgarbor_sql::ir::RowExpr {
+                args: vec![
+                    BoundExpr::column(0, b_n1, 2, TypeId::INT4),
+                    BoundExpr::bool_const(true),
+                ],
+                names: Vec::new(),
+                explicit_cast: false,
+                join_alias: None,
+                version: None,
+            })),
+            TypeId::of(0),
+        );
+        let sp = BoundExpr::new(
+            ExprKind::SubPlan(Box::new(pgarbor_sql::ir::SubPlanRef {
+                plan_id: 0,
+                kind: SubLinkKind::Any,
+                test: Some(Box::new(test)),
+                ops: vec![eq_op.clone(), eq_op],
+                eq_ops: Vec::new(),
+                use_hash: false,
+                args: Vec::new(),
+            })),
+            TypeId::BOOL,
+        );
+        let mut tree = Tree::Where {
+            input: Box::new(Tree::Join {
+                kind: Kind::Left,
+                left: Box::new(Tree::Entry(1)),
+                right: Box::new(Tree::Entry(2)),
+                quals: Vec::new(),
+                id: 1,
+                list: None,
+            }),
+            quals: vec![sp],
+        };
+        let (inner_reduced, partial_reduced) = p.reduce_outer_joins(&mut tree)?;
+        assert_eq!(inner_reduced, Relids::one(1));
+        assert!(partial_reduced.is_empty());
+        assert!(matches!(tree, Tree::Where { input, .. } if matches!(input.as_ref(), Tree::Join { kind: Kind::Inner, id: 0, .. })));
+        Ok(())
+    }
+
+    #[test]
+    fn reduce_outer_joins_reduces_full_join_to_left_and_swaps_for_right() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut nulls = NullSets::new();
+        let b_n1 = nulls.index(2, Relids::one(1));
+        let mut p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls,
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: vec![(Relids::one(1).with(2), 1)],
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut tree = Tree::Where {
+            input: Box::new(Tree::Join {
+                kind: Kind::Full,
+                left: Box::new(Tree::Entry(1)),
+                right: Box::new(Tree::Entry(2)),
+                quals: Vec::new(),
+                id: 1,
+                list: None,
+            }),
+            quals: vec![make_eq(
+                &env,
+                BoundExpr::column(0, b_n1, 1, TypeId::INT4),
+                BoundExpr::constant(Datum::Int4(5), TypeId::INT4),
+            )],
+        };
+        let mut visible = Visible::from([(1, Relids::one(1)), (2, Relids::one(1))]);
+        let (inner_reduced, partial_reduced) = p.reduce_outer_joins(&mut tree)?;
+        assert!(inner_reduced.is_empty());
+        assert_eq!(partial_reduced, vec![(1, Relids::one(2))]);
+        p.strip_reduced_nulls(&mut tree, &mut visible, inner_reduced, &partial_reduced)?;
+        assert_eq!(visible.get(&1).copied(), Some(Relids::one(1)));
+        assert_eq!(visible.get(&2).copied(), Some(Relids::EMPTY));
+        match &tree {
+            Tree::Where { input, .. } => match input.as_ref() {
+                Tree::Join { kind: Kind::Left, left, right, id: 1, .. } => {
+                    assert!(matches!(left.as_ref(), Tree::Entry(2)));
+                    assert!(matches!(right.as_ref(), Tree::Entry(1)));
+                }
+                other => panic!("expected swapped left join, got {other:?}"),
+            },
+            other => panic!("unexpected tree: {other:?}"),
+        }
         Ok(())
     }
 }
