@@ -27,13 +27,51 @@ pub enum ClientCert {
 #[derive(Clone)]
 pub struct Identity {
     config: Arc<rustls::ServerConfig>,
+    endpoint: Option<Vec<u8>>,
     cert: String,
     key: String,
     minimum: String,
     client: Option<(ClientCert, String)>,
 }
 
+// RFC 5929 §4. Hash the complete DER leaf using its signature digest.
+// A single configured chain is shared by every handshake for this identity.
+// Never guess a digest for an unsupported certificate signature.
+fn server_endpoint(leaf: &CertificateDer<'_>) -> Option<Vec<u8>> {
+    use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
+    use x509_parser::{oid_registry::*, signature_algorithm::SignatureAlgorithm};
+    let der = leaf.as_ref();
+    let ([], cert) = x509_parser::parse_x509_certificate(der).ok()? else { return None };
+    let alg = &cert.signature_algorithm;
+    let oid = &alg.algorithm;
+    if oid == &OID_PKCS1_RSASSAPSS {
+        let SignatureAlgorithm::RSASSA_PSS(params) = SignatureAlgorithm::try_from(alg).ok()? else { return None };
+        let hash = params.hash_algorithm_oid();
+        if hash == &OID_NIST_HASH_SHA384 { return Some(Sha384::digest(der).to_vec()); }
+        if hash == &OID_NIST_HASH_SHA512 { return Some(Sha512::digest(der).to_vec()); }
+        if hash == &OID_NIST_HASH_SHA256 || hash == &OID_HASH_SHA1 { return Some(Sha256::digest(der).to_vec()); }
+        return None;
+    }
+    if oid == &OID_PKCS1_SHA384WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA384 {
+        Some(Sha384::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA512WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA512 {
+        Some(Sha512::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA224WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA224 {
+        Some(Sha224::digest(der).to_vec())
+    } else if oid == &OID_PKCS1_SHA256WITHRSA || oid == &OID_SIG_ECDSA_WITH_SHA256
+        || oid == &OID_PKCS1_SHA1WITHRSA || oid == &OID_PKCS1_MD5WITHRSAENC || oid == &OID_SHA1_WITH_RSA {
+        Some(Sha256::digest(der).to_vec())
+    } else {
+        None
+    }
+}
+
 impl Identity {
+    pub(crate) fn channel_binding(&self, stream: &Stream) -> Option<&[u8]> {
+        if !matches!(stream, Stream::Tls { .. }) { return None; }
+        self.endpoint.as_deref()
+    }
+
     pub(crate) fn client_policy(&self) -> Option<ClientCert> {
         self.client.as_ref().map(|(policy, _)| *policy)
     }
@@ -117,10 +155,12 @@ impl ServerConfig {
         } else {
             builder.with_no_client_auth()
         };
+        let endpoint = chain.first().and_then(server_endpoint);
         let mut config = builder.with_single_cert(chain, private_key)
             .map_err(|_| invalid("invalid TLS certificate chain or mismatched private key"))?;
         config.alpn_protocols = vec![b"postgresql".to_vec()];
         self.tls_identity = Some(Identity {
+            endpoint,
             config: Arc::new(config),
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),

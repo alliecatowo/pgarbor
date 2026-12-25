@@ -86,7 +86,12 @@ async function exercise(minimum) {
         sql(url, "SHOW ssl; SHOW ssl_library; SHOW ssl_min_protocol_version"),
         "on\nrustls\n" + minimum,
       );
-      assert.equal(sql(url + "&sslnegotiation=direct"), "42");
+      assert.equal(sql(url + "&channel_binding=require"), "42");
+      assert.equal(sql(url + "&channel_binding=disable"), "42");
+      assert.equal(
+        sql(url + "&sslnegotiation=direct&channel_binding=require"),
+        "42",
+      );
       assert.equal(sql(url.replace("verify-full", "require")), "42");
       assert.throws(() => sql(url.replace("verify-full", "disable")));
       assert.throws(() => sql(url + "&sslrootcert=" + join(dir, "other.crt")));
@@ -95,7 +100,13 @@ async function exercise(minimum) {
       );
       if (minimum === "TLSv1.3")
         assert.throws(() => sql(url + "&ssl_max_protocol_version=TLSv1.2"));
-      else assert.equal(sql(url + "&ssl_max_protocol_version=TLSv1.2"), "42");
+      else
+        assert.equal(
+          sql(
+            url + "&ssl_max_protocol_version=TLSv1.2&channel_binding=require",
+          ),
+          "42",
+        );
       for (const branch of ["main", "preview"]) {
         const out = cli(
           "branch",
@@ -106,7 +117,7 @@ async function exercise(minimum) {
           "--",
           "sh",
           "-ec",
-          'case "$DATABASE_URL" in *sslmode=verify-full) ;; *) exit 9 ;; esac; psql -XAtw "$DATABASE_URL" -c "SELECT 42"',
+          'case "$DATABASE_URL" in *sslmode=verify-full) ;; *) exit 9 ;; esac; PGCHANNELBINDING=require psql -XAtw "$DATABASE_URL" -c "SELECT 42"',
         );
         assert.equal(out.trim(), "42");
       }
@@ -116,12 +127,18 @@ async function exercise(minimum) {
         database: "postgres",
         user: "postgres",
         password,
+        enableChannelBinding: true,
         ssl: { ca: readFileSync(cert) },
         connectionTimeoutMillis: 5000,
         query_timeout: 8000,
       });
+      let offered;
+      client.connection.once("authenticationSASL", (msg) => {
+        offered = msg.mechanisms;
+      });
       try {
         await client.connect();
+        assert.deepEqual(offered, ["SCRAM-SHA-256-PLUS", "SCRAM-SHA-256"]);
         assert.equal(client.connection.stream.authorized, true);
         await delay(250);
         const value = "x".repeat(180000);
@@ -134,7 +151,7 @@ async function exercise(minimum) {
       }
       console.log(
         minimum,
-        "verified psql upgrade and direct, SCRAM, branch leases, idle and large pg frames passed",
+        "verified psql upgrade and direct, SCRAM-PLUS, branch leases, idle and large pg frames passed",
       );
     },
   );
@@ -209,6 +226,10 @@ async function checkClients(mode) {
       ).trim();
     const ok = "clients.crt\npostgres";
     assert.equal(query("member"), ok);
+    const requireBinding = () =>
+      query("member", url + "&channel_binding=require");
+    if (certOnly) assert.throws(requireBinding, /channel binding/i);
+    else assert.equal(requireBinding(), ok);
     assert.equal(query("member", url + "&sslnegotiation=direct"), ok);
     assert.equal(
       query("member", url + "&ssl_max_protocol_version=TLSv1.2"),
@@ -221,7 +242,10 @@ async function checkClients(mode) {
         ["absent", /does not exist/],
         ["disabled", /not permitted to log in/],
       ]) {
-        assert.throws(() => query(role, url.replace("postgres@", role + "@")), expected);
+        assert.throws(
+          () => query(role, url.replace("postgres@", role + "@")),
+          expected,
+        );
       }
     }
     if (!certOnly) assert.throws(() => query("member", url, false));
@@ -280,14 +304,32 @@ async function checkClients(mode) {
   });
 }
 try {
-  for (const name of ["server", "other", "clients"]) {
+  const signatures = {
+    sha384: ["-sha384"],
+    sha512: ["-sha512"],
+    pss: [
+      "-sha384",
+      "-sigopt",
+      "rsa_padding_mode:pss",
+      "-sigopt",
+      "rsa_pss_saltlen:digest",
+    ],
+    ecdsa: ["-sha256", "-pkeyopt", "ec_paramgen_curve:prime256v1"],
+  };
+  for (const name of [
+    "server",
+    "other",
+    "clients",
+    ...Object.keys(signatures),
+  ]) {
     execFileSync(
       "openssl",
       [
         "req",
         "-x509",
         "-newkey",
-        "rsa:2048",
+        name === "ecdsa" ? "ec" : "rsa:2048",
+        ...(signatures[name] ?? ["-sha256"]),
         "-nodes",
         "-days",
         "1",
@@ -309,7 +351,10 @@ try {
   cli("init", db);
   execFileSync(bin, ["exec", db], {
     ...opts,
-    input: "CREATE ROLE disabled NOLOGIN;\nALTER ROLE postgres PASSWORD '" + password + "';\n",
+    input:
+      "CREATE ROLE disabled NOLOGIN;\nALTER ROLE postgres PASSWORD '" +
+      password +
+      "';\n",
   });
   cli("branch", "create", "preview", "--from", "main", "--db", db);
   rejected(["-c", "ssl_key_file=server.key"], /require -c ssl=on/);
@@ -322,6 +367,29 @@ try {
   chmodSync(join(dir, "server.key"), 0o600);
   await exercise("TLSv1.2");
   await exercise("TLSv1.3");
+  for (const name of Object.keys(signatures)) {
+    await withServer(
+      [
+        ...scram,
+        "-c",
+        "ssl_cert_file=" + name + ".crt",
+        "-c",
+        "ssl_key_file=" + name + ".key",
+      ],
+      async (url) => {
+        const result = execFileSync(
+          "psql",
+          ["-XAtw", url + "&channel_binding=require", "-c", "SELECT 42"],
+          {
+            ...opts,
+            env: { ...opts.env, PGSSLROOTCERT: join(dir, name + ".crt") },
+          },
+        );
+        assert.equal(result.trim(), "42");
+        console.log(name, "server certificate binding passed");
+      },
+    );
+  }
   issueClient("disabled", "/CN=disabled");
   issueClient("absent", "/CN=absent");
   issueClient("member", "/CN=postgres");

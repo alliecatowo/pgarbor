@@ -34,7 +34,7 @@
 //! * `Md5`: random 4-byte salt (`rand::fill`), send `AuthenticationMD5Password{salt}`, read the `p`
 //!   frame (`md5` + 32 hex + NUL), expected = `"md5" + hex(md5(hex_part_of_stored_md5_verifier + salt))`
 //!   where the stored verifier is `"md5" + hex(md5(password + user))`. Constant-time compare.
-//! * `Scram`: send `AuthenticationSasl{["SCRAM-SHA-256"]}`, read the `p` frame as SASLInitialResponse
+//! * `Scram`: offer SCRAM-SHA-256 (PLUS first on supported TLS connections), read the `p` frame as SASLInitialResponse
 //!   (`frontend::parse_sasl_initial`): unknown mechanism -> FATAL `28000` `client selected an invalid
 //!   SASL authentication mechanism`; `ScramServer::client_first` -> send
 //!   `AuthenticationSaslContinue{server_first}`; read the next `p` frame (SASLResponse = raw body, must
@@ -203,12 +203,23 @@ pub fn authenticate(
                 authenticated = !expired && expected.as_ref().is_some_and(|e| constant_time_eq(e.as_bytes(), response.as_bytes()));
             }
             AuthMethod::Scram => {
-                io.send_flush(&Backend::AuthenticationSasl { mechanisms: vec!["SCRAM-SHA-256".to_string()] })?;
+                use crate::consts::{SASL_SCRAM_SHA_256, SASL_SCRAM_SHA_256_PLUS};
+                use crate::scram::ChannelBinding;
+                let endpoint = shared.config.tls_identity.as_ref()
+                    .and_then(|identity| identity.channel_binding(io.reader.stream()));
+                let mut mechanisms = Vec::new();
+                if endpoint.is_some() { mechanisms.push(SASL_SCRAM_SHA_256_PLUS.to_owned()); }
+                mechanisms.push(SASL_SCRAM_SHA_256.to_owned());
+                io.send_flush(&Backend::AuthenticationSasl { mechanisms })?;
                 let initial = read_password(io, deadline)?;
                 let (mechanism, first) = crate::frontend::parse_sasl_initial(&initial).map_err(WireError::Pg)?;
-                if mechanism != "SCRAM-SHA-256" {
-                    return Err(WireError::fatal(PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION, "client selected an invalid SASL authentication mechanism")));
-                }
+                let binding = match (mechanism.as_str(), endpoint) {
+                    (SASL_SCRAM_SHA_256_PLUS, Some(hash)) => ChannelBinding::Plus(hash.to_vec()),
+                    (SASL_SCRAM_SHA_256, Some(_)) => ChannelBinding::Offered,
+                    (SASL_SCRAM_SHA_256, None) => ChannelBinding::Unavailable,
+                    _ => return Err(WireError::fatal(PgError::new(SqlState::INVALID_AUTHORIZATION_SPECIFICATION,
+                        "client selected an invalid SASL authentication mechanism"))),
+                };
                 let mock = verifier.and_then(|v| crate::scram::parse_verifier(v).ok().flatten()).is_none();
                 let parsed = if mock { None } else { verifier.and_then(|v| crate::scram::parse_verifier(v).ok().flatten()) };
                 let scram_verifier = match parsed {
@@ -216,6 +227,7 @@ pub fn authenticate(
                     None => crate::scram::mock_verifier(&shared.mock_secret, &startup.user).map_err(WireError::Pg)?,
                 };
                 let mut server = crate::scram::ScramServer::new(scram_verifier, mock || expired);
+                server.binding = binding;
                 let first = first.ok_or_else(|| WireError::fatal(PgError::new(SqlState::PROTOCOL_VIOLATION, "malformed SCRAM message")))?;
                 let first = std::str::from_utf8(&first).map_err(|_| WireError::fatal(PgError::new(SqlState::PROTOCOL_VIOLATION, "malformed SCRAM message")))?;
                 let server_first = server.client_first(first).map_err(WireError::fatal)?;
