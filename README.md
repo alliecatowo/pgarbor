@@ -52,6 +52,14 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 
 <a href="https://pgarbor.vercel.app/docs/dashboard/"><img src="dashboard/console.png" alt="PGArbor local dashboard with branch navigation and SQL results" width="100%"></a>
 
+## Review a migration across repositories
+
+One API change, one UI change, one database snapshot. In the [private Next.js pilot](console/#team-project-pilot), an organization owner enables projects for a team. The team can then pin both pull requests to a verified file. Reviewers can inspect the proposed SQL on a private copy and take the database offline.
+
+[Walk through a review](https://pgarbor.vercel.app/docs/platform/#review-two-pull-requests-together) · [Set up workplace sign-in](console/#workplace-sign-in-with-openid-connect) · [Connect GitHub Actions](.github/actions/fixture/) · [Monitor the worker](console/#monitor-the-private-pilot)
+
+The public console runs in your browser. Team sharing requires a private deployment. Managed subscriptions are coming soon.
+
 ## From a checkout
 
 [mise](mise.toml) manages the development tools used by the local app and CI. Rust follows [rust-toolchain.toml](rust-toolchain.toml). Run `mise install` once from the root. Docker requires a running container engine.
