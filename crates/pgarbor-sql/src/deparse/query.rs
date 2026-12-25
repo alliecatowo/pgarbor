@@ -710,6 +710,7 @@ struct PrintedAliases {
     written: Vec<String>,
     /// Those made up here.
     generated: Vec<String>,
+    suffixed: Vec<String>,
 }
 
 type SharedAliases = std::rc::Rc<std::cell::RefCell<PrintedAliases>>;
@@ -1568,7 +1569,12 @@ impl<'e> Printer<'e> {
                 });
                 let plain = current_name(self.env, *oid, name);
                 if entry.written_alias {
-                    self.aliases.borrow_mut().written.push(refname.clone());
+                    let mut aliases = self.aliases.borrow_mut();
+                    aliases.written.push(refname.clone());
+                    // A written alias that had to give way to another name: `shown\u{1}written`.
+                    if refname != entry.alias {
+                        aliases.suffixed.push(format!("{refname}\u{1}{}", entry.alias));
+                    }
                 } else if refname != plain {
                     self.aliases.borrow_mut().generated.push(refname.clone());
                 }
@@ -2254,8 +2260,9 @@ pub(crate) fn deparse_stored_viewdef(
     };
     p.query_def(q, None, &[], false, names, true)?;
     p.buf.push(';');
-    let PrintedAliases { written, mut generated } = p.aliases.take();
+    let PrintedAliases { written, mut generated, suffixed } = p.aliases.take();
     generated.retain(|a| !written.contains(a));
+    generated.extend(suffixed);
     generated.sort();
     generated.dedup();
     Ok((p.buf, generated))

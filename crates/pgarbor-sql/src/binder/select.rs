@@ -919,6 +919,10 @@ fn drop_made_up_aliases(b: &Binder, range_table: &mut [RangeEntry]) {
         if let RangeKind::Relation { name, pseudo: None, .. } = &entry.kind {
             if !entry.written_alias && entry.alias != *name && b.env.stored_alias_is_generated(&entry.alias) {
                 entry.alias.clone_from(name);
+            } else if entry.written_alias {
+                if let Some(written) = b.env.stored_written_alias(&entry.alias) {
+                    entry.alias = written;
+                }
             }
         }
     }

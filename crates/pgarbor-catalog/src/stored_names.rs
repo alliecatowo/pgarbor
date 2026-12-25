@@ -356,6 +356,13 @@ impl CatalogEnv {
         self.stored_casts.lock().last().is_some_and(|f| f.3.iter().any(|a| a == alias))
     }
 
+    /// The alias that was written where the printer had to print `shown` in the innermost stored text.
+    pub fn stored_written_alias(&self, shown: &str) -> Option<String> {
+        let frames = self.stored_casts.lock();
+        let written = frames.last()?.3.iter().find_map(|a| a.strip_prefix(shown)?.strip_prefix('\u{1}'));
+        written.map(str::to_string)
+    }
+
     /// The columns `rel` had when the innermost stored text being re-bound was written.
     pub fn stored_shape(&self, rel: Oid) -> Option<RelShape> {
         self.stored_casts.lock().last()?.2.iter().find(|s| s.rel == rel).cloned()
