@@ -33,12 +33,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 const ROW_SHARDS: usize = 32;
+const ENDED_SHARDS: usize = 16;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PendingEndedShard {
+    has_any: AtomicBool,
+    items: Mutex<Vec<(u64, u64, bool)>>,
+}
 
 #[repr(align(64))]
 #[derive(Debug, Default)]
 struct RowShard(RwLock<HashMap<TableKey, Arc<TableEntry>>>);
 
-/// Per-table row counter state with lock-free mirrors for commit-time slot-counter checks.
+/// Per-table row counter state with lock-free mirrors for commit-time slot-counter checks
+/// and sharded deferred ended-version queues so commit-time `versions_ended` never contends
+/// with `place_on_page` on the main `counters` mutex.
 #[derive(Debug)]
 struct TableEntry {
     /// Mirrors `RowCounters::saved` (`0` = `None`).
@@ -47,6 +57,9 @@ struct TableEntry {
     current_slot: AtomicU64,
     /// Mirrors `!RowCounters::gaps.is_empty()`.
     has_gaps: AtomicBool,
+    /// Commit-time ended versions `(slot, xid, heap_only)` sharded by `block_of(slot) & (ENDED_SHARDS - 1)`.
+    /// Lock order: `counters` -> `pending_ended[s]`.
+    pending_ended: Box<[PendingEndedShard; ENDED_SHARDS]>,
     counters: Mutex<RowCounters>,
 }
 
@@ -59,7 +72,44 @@ impl TableEntry {
             saved_slot: AtomicU64::new(saved),
             current_slot: AtomicU64::new(slot),
             has_gaps: AtomicBool::new(has_gaps),
+            pending_ended: Box::new(std::array::from_fn(|_| PendingEndedShard::default())),
             counters: Mutex::new(counters),
+        }
+    }
+
+    fn drain_pending_shard(&self, block: u64, space: &mut PageSpace) {
+        let shard = &self.pending_ended[(block as usize) & (ENDED_SHARDS - 1)];
+        if !shard.has_any.load(Ordering::Acquire) {
+            return;
+        }
+        let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+        for (slot, xid, heap_only) in items.drain(..) {
+            space.ended(slot, xid, heap_only);
+        }
+        shard.has_any.store(false, Ordering::Release);
+    }
+
+    fn drain_all_pending(&self, space: &mut PageSpace) {
+        for shard in self.pending_ended.iter() {
+            if !shard.has_any.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+            for (slot, xid, heap_only) in items.drain(..) {
+                space.ended(slot, xid, heap_only);
+            }
+            shard.has_any.store(false, Ordering::Release);
+        }
+    }
+
+    fn clear_all_pending(&self) {
+        for shard in self.pending_ended.iter() {
+            if !shard.has_any.load(Ordering::Acquire) {
+                continue;
+            }
+            let mut items = shard.items.lock().unwrap_or_else(|e| e.into_inner());
+            items.clear();
+            shard.has_any.store(false, Ordering::Release);
         }
     }
 
@@ -141,6 +191,9 @@ pub(crate) struct RowCounters {
     /// The slots versions of running transactions got, and their bytes: nobody else reads these versions, so
     /// VACUUM learns from here that the slots are taken. Those of ended transactions go now and then.
     taken: HashMap<TxnId, Vec<Taken>>,
+    /// Smallest `(len, wanted)` for which `PageSpace::take` recently returned `None`, invalidated
+    /// whenever pruning frees slots, a page with room is listed, or VACUUM replaces `space`.
+    failed_take: Option<(u32, u32)>,
 }
 
 /// Neighbouring slots on one page, and the bytes of the versions in them.
@@ -216,6 +269,7 @@ impl IdAllocator {
         match self.get_entry(table) {
             Some(entry) => {
                 let mut c = entry.lock();
+                entry.drain_all_pending(&mut c.space);
                 let (space, taken) = c.vacuum_begins(&running());
                 (next.max(c.slot), space, taken)
             }
@@ -233,14 +287,37 @@ impl IdAllocator {
             c.fill = PageFill::default();
             c.target = Target::default();
             c.space = space;
+            c.failed_take = None;
         }
     }
 
     /// Versions ended by a committed transaction: `(slot, transaction, heap-only)`.
+    /// Appended to block-sharded queues so commits never contend on `TableEntry::counters`.
     pub(crate) fn versions_ended(&self, table: &TableKey, ended: impl Iterator<Item = (u64, u64, bool)>) {
-        if let Some(entry) = self.get_entry(table) {
-            let mut c = entry.lock();
-            ended.for_each(|(slot, xid, heap_only)| c.space.ended(slot, xid, heap_only));
+        let Some(entry) = self.get_entry(table) else { return };
+        let mut last_idx: Option<usize> = None;
+        let mut guard: Option<(&PendingEndedShard, MutexGuard<'_, Vec<(u64, u64, bool)>>)> = None;
+        for (slot, xid, heap_only) in ended {
+            let idx = (page::block_of(slot) as usize) & (ENDED_SHARDS - 1);
+            if last_idx != Some(idx) {
+                if let Some((prev_shard, prev_items)) = guard.take() {
+                    if !prev_items.is_empty() {
+                        prev_shard.has_any.store(true, Ordering::Release);
+                    }
+                    drop(prev_items);
+                }
+                let shard = &entry.pending_ended[idx];
+                guard = Some((shard, shard.items.lock().unwrap_or_else(|e| e.into_inner())));
+                last_idx = Some(idx);
+            }
+            if let Some((_, items)) = guard.as_mut() {
+                items.push((slot, xid, heap_only));
+            }
+        }
+        if let Some((prev_shard, prev_items)) = guard.take() {
+            if !prev_items.is_empty() {
+                prev_shard.has_any.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -269,11 +346,13 @@ impl IdAllocator {
         // Counters not read yet are read from the tree on first use.
         if let Some(entry) = self.get_entry(table) {
             let mut c = entry.lock();
+            entry.clear_all_pending();
             c.slot = slot;
             c.saved = None;
             c.fill = PageFill::default();
             c.space = PageSpace::default();
             c.target = Target::default();
+            c.failed_take = None;
             entry.sync_from(&c);
         }
         let mut installed = self.installed();
@@ -313,7 +392,7 @@ impl IdAllocator {
                 Some(m) => m.checked_add(1).ok_or_else(|| exhausted_rowids(relid))?,
             };
             let saved = head.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
-            Ok(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
+            Ok(RowCounters { rowid: stored, slot: saved.unwrap_or(stored), saved, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new(), failed_take: None })
         })?;
         let mut c = entry.lock();
         c.rowid = c.rowid.max(rowid);
@@ -321,6 +400,7 @@ impl IdAllocator {
         c.fill = PageFill::default();
         // Freed slots may be among those it took; they are found again by the next VACUUM.
         c.space = PageSpace::default();
+        c.failed_take = None;
         entry.sync_from(&c);
         Ok(())
     }
@@ -427,6 +507,7 @@ impl RowCounters {
     /// `running` got. Both at once, so that every later version gets `next` or a later slot.
     pub(crate) fn vacuum_begins(&mut self, running: &HashSet<TxnId>) -> (PageSpace, Vec<Taken>) {
         self.taken.retain(|txn, _| running.contains(txn));
+        self.failed_take = None;
         let taken = self.taken.values().flatten().cloned().collect();
         (std::mem::take(&mut self.space), taken)
     }
@@ -447,12 +528,25 @@ impl RowCounters {
             // PG `RecordAndGetPageWithFreeSpace`: the page left behind is listed with what it has.
             if let Some((last, free)) = self.last_page().zip(self.fill.free()) {
                 self.space.left(last, free, page::offset_of(self.slot - 1) + 1, true);
+                if self.failed_take.is_some_and(|(_, fw)| free.saturating_add(page::LINE_POINTER) >= fw) {
+                    self.failed_take = None;
+                }
             }
             if !self.space.lists_pages() {
                 return None;
             }
+            if self.failed_take.is_some_and(|(fl, fw)| len >= fl && wanted >= fw) {
+                return None;
+            }
             self.sync_last();
-            self.space.take(len, wanted)
+            let found = self.space.take(len, wanted);
+            if found.is_none() {
+                self.failed_take = Some(match self.failed_take {
+                    Some((fl, fw)) => (fl.min(len), fw.min(wanted)),
+                    None => (len, wanted),
+                });
+            }
+            found
         });
         if let Some(slot) = slot {
             self.target = Target::Page(page::block_of(slot));
@@ -486,7 +580,11 @@ impl RowCounters {
         // PG prunes a page with less free than the fill factor keeps, or a tenth of the page.
         let due = self.space.due(block, reserve.max(8192 / 10).max(len + page::LINE_POINTER));
         if due && let Some(horizon) = horizon {
+            let free_before = self.space.free(block);
             let offsets = self.space.prune(block, horizon, len);
+            if !offsets.is_empty() || self.space.free(block) > free_before {
+                self.failed_take = None;
+            }
             freed.extend(offsets.into_iter().map(|offset| page::slot_at(block, offset)));
             if self.last_page() == Some(block) {
                 self.fill = PageFill::of(self.space.free(block));
@@ -546,6 +644,8 @@ pub(crate) fn place_slot(txn: &Txn, relid: RelId, size: u32, reserve: u32) -> Re
 
 /// A slot on page `block` of `relid` for an update of a row there, and the slots whose line pointers pruning
 /// freed. The flag asks to call again with a horizon: nothing was taken, the page is due to be pruned.
+/// When `append_if_full` is true and no slot fits on `block` (and pruning is not pending), allocates a new
+/// slot via `place` under the same table lock to avoid a second lock acquisition.
 pub(crate) fn place_on_page(
     txn: &Txn,
     relid: RelId,
@@ -554,20 +654,76 @@ pub(crate) fn place_on_page(
     reserve: u32,
     horizon: Option<u64>,
 ) -> Result<(Option<u64>, Vec<u64>, bool)> {
-    with_counters(txn, relid, |c| {
+    place_on_page_inner(txn, relid, block, size, reserve, horizon, false)
+}
+
+pub(crate) fn place_on_page_or_append(
+    txn: &Txn,
+    relid: RelId,
+    block: u64,
+    size: u32,
+    reserve: u32,
+    horizon: Option<u64>,
+) -> Result<(Option<u64>, Vec<u64>, bool)> {
+    place_on_page_inner(txn, relid, block, size, reserve, horizon, true)
+}
+
+fn place_on_page_inner(
+    txn: &Txn,
+    relid: RelId,
+    block: u64,
+    size: u32,
+    reserve: u32,
+    horizon: Option<u64>,
+    append_if_full: bool,
+) -> Result<(Option<u64>, Vec<u64>, bool)> {
+    let engine = txn.engine();
+    let key = (txn.branch(), txn.database(), relid);
+    let entry = get_or_seed_table_entry(engine, key, relid)?;
+    let (taken, should_prune) = {
+        let mut c = entry.lock();
+        let before = c.taken.len();
+        let len = size.next_multiple_of(8);
+        let least = reserve.max(8192 / 10).max(len + page::LINE_POINTER);
+        if c.last_page() == Some(block) {
+            c.sync_last();
+        }
+        if c.space.free(block) < least {
+            entry.drain_pending_shard(block, &mut c.space);
+        }
         let mut freed = Vec::new();
-        let (slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
+        let (mut slot, due) = c.place_on(block, size, reserve, horizon, &mut freed);
+        if slot.is_none() && !due && append_if_full {
+            match c.place(relid, size, reserve) {
+                Ok((new_slot, _)) => slot = Some(new_slot),
+                Err(e) => {
+                    entry.sync_from(&c);
+                    return Err(e);
+                }
+            }
+        }
         if let Some(slot) = slot {
             c.note(txn.id, slot, size);
         }
-        Ok((slot, freed, due))
-    })
+        entry.sync_from(&c);
+        let prune = c.taken.len() > before && c.taken.len() >= 64 && c.taken.len().is_power_of_two();
+        (Ok((slot, freed, due)), prune)
+    };
+    if should_prune {
+        let snapshot_next = engine.peek_next_txn_id();
+        let running = engine.running_transactions();
+        let mut c = entry.lock();
+        c.taken.retain(|txn, _| txn.0 >= snapshot_next || running.contains(txn));
+    }
+    taken
 }
 
-fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
-    let engine = txn.engine();
-    let key = (txn.branch(), txn.database(), relid);
-    let entry = engine.ids().get_or_seed_entry(key, || {
+fn get_or_seed_table_entry(
+    engine: &crate::engine::Engine,
+    key: TableKey,
+    relid: RelId,
+) -> Result<Arc<TableEntry>> {
+    engine.ids().get_or_seed_entry(key, || {
         let head = engine.branch_head(&key.0, key.1)?;
         let rowid = match max_rowid(&head.tree, relid)? {
             None => 1,
@@ -575,8 +731,14 @@ fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters)
         };
         let saved = head.tree.get(&pgarbor_common::rowver::slot_counter_key(relid))?.map(|v| decode_slots(&v)).transpose()?;
         let free = PageSpace::load(&head.tree, relid, saved.unwrap_or(rowid))?;
-        Ok(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new() })
-    })?;
+        Ok(RowCounters { rowid, slot: saved.unwrap_or(rowid), saved, space: free, target: Target::default(), gaps: Vec::new(), fill: PageFill::default(), taken: HashMap::new(), failed_take: None })
+    })
+}
+
+fn with_counters<T>(txn: &Txn, relid: RelId, take: impl FnOnce(&mut RowCounters) -> Result<T>) -> Result<T> {
+    let engine = txn.engine();
+    let key = (txn.branch(), txn.database(), relid);
+    let entry = get_or_seed_table_entry(engine, key, relid)?;
     let (taken, should_prune) = {
         let mut c = entry.lock();
         let before = c.taken.len();
@@ -787,7 +949,7 @@ mod tests {
         let a = IdAllocator::new();
         let b1 = BranchId([1; 16]);
         let b2 = BranchId([2; 16]);
-        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), taken: HashMap::new(), fill: PageFill::default() };
+        let counters = |rowid| RowCounters { rowid, slot: rowid, saved: None, space: PageSpace::default(), target: Target::default(), gaps: Vec::new(), taken: HashMap::new(), fill: PageFill::default(), failed_take: None };
         let k1 = (b1, 1, 16384);
         let k2 = (b2, 1, 16384);
         a.shard(&k1).0.write().unwrap().insert(k1, Arc::new(TableEntry::new(counters(7))));
@@ -820,6 +982,7 @@ mod tests {
             gaps: vec![2..4],
             taken: HashMap::new(),
             fill: PageFill::default(),
+            failed_take: None,
         };
         a.shard(&key).0.write().unwrap().insert(key, Arc::new(TableEntry::new(c)));
         assert_eq!(a.unsaved_slots(&key), Some(10));
@@ -831,5 +994,47 @@ mod tests {
         a.install_storage(&key, 42, 12);
         assert_eq!(a.storage_of(&key), 42);
         assert_eq!(a.unsaved_slots(&key), Some(12));
+    }
+
+    #[test]
+    fn sharded_pending_ended_drains_per_block_and_on_vacuum() {
+        let a = IdAllocator::new();
+        let key = (BranchId([4; 16]), 5, 16384);
+        let c = RowCounters {
+            rowid: 5,
+            slot: 10,
+            saved: None,
+            space: PageSpace::default(),
+            target: Target::default(),
+            gaps: Vec::new(),
+            taken: HashMap::new(),
+            fill: PageFill::default(),
+            failed_take: None,
+        };
+        let entry = Arc::new(TableEntry::new(c));
+        a.shard(&key).0.write().unwrap().insert(key, Arc::clone(&entry));
+
+        let slot_b0 = page::slot_at(0, 1);
+        let slot_b16 = page::slot_at(ENDED_SHARDS as u64, 2);
+        let slot_b3 = page::slot_at(3, 1);
+        a.versions_ended(&key, [(slot_b0, 10, true), (slot_b16, 11, false), (slot_b3, 12, true)].into_iter());
+
+        {
+            let mut c = entry.lock();
+            entry.drain_pending_shard(0, &mut c.space);
+            // Whole shard 0 drains (blocks 0 and 16); shard 3 remains queued until vacuum_begins.
+            assert!(c.space.due(0, 8192));
+            assert!(c.space.due(ENDED_SHARDS as u64, 8192));
+            assert!(!c.space.due(3, 8192));
+        }
+        // vacuum_begins drains remaining shard (block 3).
+        let (_, space, _) = a.vacuum_begins(&key, 10, HashSet::new);
+        assert!(space.due(ENDED_SHARDS as u64, 8192));
+        assert!(space.due(3, 8192));
+        // install_storage clears any subsequently queued entries.
+        a.versions_ended(&key, [(slot_b0, 13, true)].into_iter());
+        a.install_storage(&key, 9, 1);
+        let (_, space_after, _) = a.vacuum_begins(&key, 1, HashSet::new);
+        assert!(!space_after.due(0, 8192));
     }
 }

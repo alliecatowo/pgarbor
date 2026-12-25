@@ -268,7 +268,11 @@ pub struct Engine {
     /// `reclaim.gate` mutex, per-call `fstat()`, and `RootPinGuard` allocation.
     has_history_reclaim: AtomicBool,
     /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
-    session_sync_commit: std::sync::Mutex<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
+    has_session_sync_override: AtomicBool,
+    session_sync_commit: std::sync::RwLock<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
+    /// Single-entry cache of the last loaded `BranchRecord` keyed by `(CommitSeq, BranchId)`.
+    /// Populated via `try_write` so concurrent readers never block each other.
+    branch_cache: std::sync::RwLock<Option<(pgarbor_common::CommitSeq, BranchRecord)>>,
     /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
     last_flushed_checkpoint: AtomicU64,
     checkpointer: Checkpointer,
@@ -321,7 +325,9 @@ impl Engine {
             group_commit: crate::group_commit::GroupCommit::new(),
             reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
             has_history_reclaim: AtomicBool::new(has_history_reclaim),
-            session_sync_commit: std::sync::Mutex::new(std::collections::HashMap::new()),
+            has_session_sync_override: AtomicBool::new(false),
+            session_sync_commit: std::sync::RwLock::new(std::collections::HashMap::new()),
+            branch_cache: std::sync::RwLock::new(None),
             last_flushed_checkpoint: AtomicU64::new(0),
             checkpointer: Checkpointer::new(),
             closed: AtomicBool::new(false),
@@ -438,8 +444,11 @@ impl Engine {
 
     /// Current session-level `synchronous_commit` setting (defaults to `On`).
     pub fn session_synchronous_commit(&self, id: SessionId) -> crate::durability::SynchronousCommit {
+        if !self.has_session_sync_override.load(Ordering::Acquire) {
+            return crate::durability::SynchronousCommit::On;
+        }
         self.session_sync_commit
-            .lock()
+            .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(&id)
             .copied()
@@ -448,22 +457,28 @@ impl Engine {
 
     /// Update the session-level `synchronous_commit` setting.
     pub fn set_session_synchronous_commit(&self, id: SessionId, mode: crate::durability::SynchronousCommit) {
-        let mut map = self.session_sync_commit.lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
         if mode == crate::durability::SynchronousCommit::On {
             map.remove(&id);
         } else {
             map.insert(id, mode);
         }
+        self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
     }
 
     /// Remove any tracked `synchronous_commit` override when a session ends.
     pub fn clear_session_synchronous_commit(&self, id: SessionId) {
-        self.session_sync_commit.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        if !self.has_session_sync_override.load(Ordering::Acquire) {
+            return;
+        }
+        let mut map = self.session_sync_commit.write().unwrap_or_else(|e| e.into_inner());
+        map.remove(&id);
+        self.has_session_sync_override.store(!map.is_empty(), Ordering::Release);
     }
 
     /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`.
     pub fn flush_checkpoint_if_needed(&self) -> Result<()> {
-        let cur = self.stats.server().server().checkpoints as u64;
+        let cur = self.stats.server().checkpoints() as u64;
         let last = self.last_flushed_checkpoint.load(Ordering::Acquire);
         if cur != last {
             self.container.flush_durable()?;
@@ -552,12 +567,84 @@ impl Engine {
         self.next_txn.load(Ordering::SeqCst)
     }
 
+    fn load_branch_record_cached(&self, snapshot: &Snapshot, branch: &BranchId) -> Result<BranchRecord> {
+        let seq = snapshot.commit_seq();
+        if let Some((cached_seq, rec)) = self.branch_cache.read().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && *cached_seq == seq
+            && rec.id == *branch
+        {
+            return Ok(rec.clone());
+        }
+        let dir = snapshot.directory();
+        let record = match directory::load_record(&dir, branch)? {
+            Some(r) => r,
+            None => return Err(pgarbor_branches::error::branch_id_not_found(branch)),
+        };
+        if let Ok(mut slot) = self.branch_cache.try_write() {
+            let replace = slot.as_ref().is_none_or(|(cached_seq, _)| seq >= *cached_seq);
+            if replace {
+                *slot = Some((seq, record.clone()));
+            }
+        }
+        Ok(record)
+    }
+
+    /// Branch metadata `(name, generation)` for `Txn::prepare` without opening database `TreeSnapshot`s.
+    pub(crate) fn branch_info(&self, branch: &BranchId, database: Oid) -> Result<(String, u64)> {
+        let snapshot = self.container.snapshot();
+        let record = self.load_branch_record_cached(&snapshot, branch)?;
+        if !record.is_active() {
+            return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
+        }
+        if record.database_root(database).is_none() {
+            return Err(error::database_not_in_branch(database, &record.name));
+        }
+        Ok((record.name, record.generation))
+    }
+
     /// Latest committed head of one database of a branch (module docs).
     /// When `FEATURE_HISTORY_RECLAIM` is active (or any reclaim operation has started), atomically
     /// reads the snapshot and pins its `PageId` roots under
     /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1). While hole punching is impossible,
     /// skips the global `reclaim.gate` mutex, `fstat()`, and root-pin allocation.
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
+        if !self.has_history_reclaim.load(Ordering::Acquire) {
+            let snapshot = self.container.snapshot();
+            return self.branch_head_on(snapshot, branch, database);
+        }
+        self.branch_head_pinned(branch, database)
+    }
+
+    /// [`Engine::branch_head`] reusing an already-acquired `Snapshot` when reclaim pinning is inactive.
+    pub(crate) fn branch_head_on(&self, snapshot: Snapshot, branch: &BranchId, database: Oid) -> Result<BranchHead> {
+        if !self.has_history_reclaim.load(Ordering::Acquire) {
+            let has_flag = (snapshot.superblock().feature_flags
+                & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM)
+                != 0;
+            if has_flag {
+                self.has_history_reclaim.store(true, Ordering::Release);
+            } else {
+                let record = self.load_branch_record_cached(&snapshot, branch)?;
+                if !record.is_active() {
+                    return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
+                }
+                let root = record
+                    .database_root(database)
+                    .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
+                let tree = snapshot.tree(root)?;
+                let shared = match record.database_root(SHARED_DATABASE_OID) {
+                    Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
+                    _ => None,
+                };
+                if !self.has_history_reclaim.load(Ordering::Acquire) {
+                    return Ok(BranchHead { snapshot, record, tree, shared, pin: None });
+                }
+            }
+        }
+        self.branch_head_pinned(branch, database)
+    }
+
+    fn branch_head_pinned(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
         let extract = |snapshot: &Snapshot| -> Result<(BranchRecord, TreeSnapshot, Option<TreeSnapshot>)> {
             let dir = snapshot.directory();
             let record = match directory::load_record(&dir, branch)? {
@@ -577,20 +664,6 @@ impl Engine {
             };
             Ok((record, tree, shared))
         };
-        if !self.has_history_reclaim.load(Ordering::Acquire) {
-            let snapshot = self.container.snapshot();
-            let has_flag = (snapshot.superblock().feature_flags
-                & pgarbor_storage::format::FEATURE_HISTORY_RECLAIM)
-                != 0;
-            if has_flag {
-                self.has_history_reclaim.store(true, Ordering::Release);
-            } else {
-                let (record, tree, shared) = extract(&snapshot)?;
-                if !self.has_history_reclaim.load(Ordering::Acquire) {
-                    return Ok(BranchHead { snapshot, record, tree, shared, pin: None });
-                }
-            }
-        }
         let (snapshot, pin, (record, tree, shared)) = self.reclaim.read_and_pin(&self.container, |snapshot| {
             let (record, tree, shared) = extract(snapshot)?;
             let roots = record.database_root_ids();
@@ -1416,5 +1489,28 @@ mod tests {
         assert!(!e.request_memory_log(SessionId(cp_pid - 10)));
         e.close().unwrap();
         assert!(!e.request_memory_log(SessionId(cp_pid)));
+    }
+
+    #[test]
+    fn branch_cache_and_session_sync_override_stay_exact() {
+        let e = engine();
+        let main = e.branches().get(&BranchRef::name("main")).unwrap();
+        assert_eq!(e.branch_info(&main.id, DB).unwrap(), (main.name.clone(), main.generation));
+        // Second call hits branch_cache on the same CommitSeq.
+        let h1 = e.branch_head(&main.id, DB).unwrap();
+        let h2 = e.branch_head(&main.id, DB).unwrap();
+        assert_eq!(h1.record.id, h2.record.id);
+        assert_eq!(h1.record.generation, h2.record.generation);
+
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::On);
+        assert!(!e.has_session_sync_override.load(Ordering::Acquire));
+        e.set_session_synchronous_commit(s.id(), crate::durability::SynchronousCommit::Off);
+        assert!(e.has_session_sync_override.load(Ordering::Acquire));
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::Off);
+        e.clear_session_synchronous_commit(s.id());
+        assert!(!e.has_session_sync_override.load(Ordering::Acquire));
+        assert_eq!(e.session_synchronous_commit(s.id()), crate::durability::SynchronousCommit::On);
+        assert!(e.flush_checkpoint_if_needed().is_ok());
     }
 }
