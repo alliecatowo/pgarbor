@@ -33,6 +33,7 @@
 //! assert_eq!(tree.get(b"k")?, Some(b"v".to_vec()));
 //! ```
 
+pub mod backup;
 pub mod batch;
 pub mod btree;
 pub mod container;
