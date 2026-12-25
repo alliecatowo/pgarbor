@@ -27,7 +27,9 @@ mod pathkeys;
 mod pathnode;
 mod pathnodes;
 mod placeholder;
+pub(crate) mod planner;
 mod prepjointree;
+pub(crate) mod prepunion;
 mod relids;
 mod relnode;
 
@@ -48,6 +50,9 @@ use pathnodes::{PathKey, PlannerInfo};
 /// parts that this planner does not know, or is one table whose rows are all read in any order, for which
 /// [`crate::index::choose_scan`] is enough.
 pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal: &Rc<Equal>) -> Result<Option<Rel>> {
+    if st.in_no_rows {
+        return Ok(None);
+    }
     let mut seen = Vec::new();
     if !is_known(lp, lp.level, &mut seen) || seen.len() > prepjointree::MOST {
         return Ok(None);
@@ -85,15 +90,20 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
     root.set_base_rel_pathlists(st)?;
     root.p.shares = Some(Default::default());
     let top = root.make_rel_from_joinlist(st, &joinlist)?;
+    // PG `apply_scanjoin_target_to_paths`: project paths and partial paths, then generate gather paths.
+    let target_width = root.rel(top).width;
+    planner::apply_scanjoin_target_to_paths(&mut root, st, top, 0.0, target_width, true, true)?;
     let final_rel = root.rel(top);
     let (rows, width, consider_parallel) = (final_rel.rows, final_rel.width, final_rel.consider_parallel);
+    let parallel_ok = root.parallel_mode_ok;
     let pathlist: Vec<Rc<pathnodes::Path>> = final_rel.pathlist.iter().filter(|p| p.required_outer.is_empty()).cloned().collect();
     let partial_pathlist = final_rel.partial_pathlist.clone();
     let of = |path: &Rc<pathnodes::Path>| (Rc::clone(path), order_of(&root, path, &specs, &spec_keys));
     let pathlist: Vec<_> = pathlist.iter().map(of).collect();
     let partial_pathlist: Vec<_> = partial_pathlist.iter().map(of).collect();
+    let has_partial = !partial_pathlist.is_empty();
     let root = Rc::new(RefCell::new(root));
-    let made = |st: &mut PlannerState, path: Rc<pathnodes::Path>, order: Vec<SortKeySpec>, rows: f64| -> Result<crate::paths::Path> {
+    let made = |st: &mut PlannerState, path: Rc<pathnodes::Path>, order: Vec<SortKeySpec>, rows: f64, is_partial: bool| -> Result<crate::paths::Path> {
         let flat = match &path.node {
             pathnodes::PathNode::MergeAppend(a) if !path.parallel_aware && path.required_outer.is_empty() && a.subpaths.len() > 1 => {
                 Some((&a.subpaths, a.limit_tuples, true))
@@ -129,8 +139,15 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
                 }
             }
         }
+        let mark_handled = parallel_ok && consider_parallel && has_partial && !is_partial;
         let (root_c, chosen) = (Rc::clone(&root), Rc::clone(&path));
-        let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| root_c.borrow_mut().create_plan(st, &chosen));
+        let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| {
+            let mut node = root_c.borrow_mut().create_plan(st, &chosen)?;
+            if mark_handled {
+                crate::parallel::mark_planner_handled(&mut node);
+            }
+            Ok(node)
+        });
         Ok(crate::paths::Path {
             disabled: path.disabled_nodes,
             order,
@@ -144,11 +161,11 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
     let mut rel = Rel::new(goal.first_rows(), Rc::clone(equal));
     rel.consider_parallel = consider_parallel;
     for (path, order) in pathlist {
-        rel.add(made(st, path, order, rows)?);
+        rel.add(made(st, path, order, rows, false)?);
     }
     for (path, order) in partial_pathlist {
         let rows = path.rows;
-        rel.add_partial(made(st, path, order, rows)?);
+        rel.add_partial(made(st, path, order, rows, true)?);
     }
     if rel.paths.is_empty() {
         return Err(pgarbor_common::PgError::internal("could not devise a query plan for the given query"));

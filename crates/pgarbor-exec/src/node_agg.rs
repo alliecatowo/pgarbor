@@ -71,8 +71,93 @@ use crate::context::ExecContext;
 use crate::eval::{eval, eval_exprs, eval_opt_qual, eval_qual};
 use crate::hash_memory::HashMemory;
 use crate::eval_call::{call_collated, resolve_support_handle, with_collated_ctx};
+use crate::memory_model::hash_mem;
 use crate::runtime::{Executor, Row, RowSource};
 use crate::sortutil::{sort_pairs, SortKeyRt};
+use crate::spill::{
+    estimate_group_bytes, hash_agg_mem_limit, hash_bytes_u32, hash_choose_num_partitions, HashSpillStats,
+    SpillBatchReader, SpillBatchWriter, SpillDiskUsage,
+};
+
+/// Conservative default hash entry size estimate when no measured average exists yet.
+const DEFAULT_HASH_ENTRY_SIZE: f64 = 64.0;
+
+/// One active spilled partition set for a grouping set (PG `HashAggSpill`).
+struct HashAggSpill {
+    partitions: Vec<Option<SpillBatchWriter>>,
+    counts: Vec<u64>,
+    shift: u32,
+    mask: u32,
+    used_bits: u32,
+}
+
+impl HashAggSpill {
+    /// PG `hashagg_spill_init`: allocate partition slots and bit mask for the next hash slice.
+    fn init(used_bits: u32, input_groups: f64, hash_entry_size: f64, hash_mem_limit: usize) -> (Self, usize) {
+        let (npartitions, partition_bits) =
+            hash_choose_num_partitions(input_groups, hash_entry_size, used_bits, hash_mem_limit);
+        let next_used = used_bits.saturating_add(partition_bits);
+        let shift = 32u32.saturating_sub(next_used);
+        let mask = if shift < 32 {
+            ((npartitions as u32).wrapping_sub(1)) << shift
+        } else {
+            0
+        };
+        let mem_limit = hash_agg_mem_limit(hash_mem_limit, npartitions);
+        let spill = Self {
+            partitions: (0..npartitions).map(|_| None).collect(),
+            counts: vec![0; npartitions],
+            shift,
+            mask,
+            used_bits: next_used,
+        };
+        (spill, mem_limit)
+    }
+
+    /// PG `hashagg_spill_tuple`: write `row` and `hash` to the partition selected by `hash`.
+    fn spill_tuple(&mut self, disk: &SpillDiskUsage, hash: u32, row: &[Datum]) -> Result<()> {
+        let partition = if self.shift < 32 {
+            ((hash & self.mask) >> self.shift) as usize
+        } else {
+            0
+        };
+        let writer = match &mut self.partitions[partition] {
+            Some(w) => w,
+            None => {
+                let w = SpillBatchWriter::create(disk.clone())?;
+                self.partitions[partition] = Some(w);
+                match &mut self.partitions[partition] {
+                    Some(w) => w,
+                    None => return Err(PgError::internal("missing spill partition writer")),
+                }
+            }
+        };
+        writer.push(hash, row)?;
+        self.counts[partition] += 1;
+        Ok(())
+    }
+
+    /// PG `hashagg_spill_finish`: convert non-empty partitions into `SpillBatch` work items.
+    fn finish(self, setno: usize, batches: &mut Vec<SpillBatch>, stats: &mut HashSpillStats) -> Result<()> {
+        for (i, writer) in self.partitions.into_iter().enumerate() {
+            if let Some(w) = writer {
+                if self.counts[i] > 0 {
+                    let reader = w.finish()?;
+                    batches.push(SpillBatch { setno, used_bits: self.used_bits, reader });
+                    stats.batches += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One queued batch of spilled tuples to refill into the hash table (PG `HashAggBatch`).
+struct SpillBatch {
+    setno: usize,
+    used_bits: u32,
+    reader: SpillBatchReader,
+}
 
 /// Grouping masks are `int8` bit sets: at most this many group keys can be told apart.
 const MAX_MASK_KEYS: usize = 63;
@@ -491,6 +576,12 @@ struct AggregateOp {
     place: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     /// The final step of a sorted aggregation: the group keys its groups come out ordered by.
     merge: Vec<(usize, SortKeyRt)>,
+    /// Shared disk usage tracker for spilled hash aggregation batches.
+    spill_disk: SpillDiskUsage,
+    /// LIFO stack of spilled batches awaiting refill (PG `hash_batches`).
+    spill_batches: Vec<SpillBatch>,
+    /// Spilled batch count, peak disk KiB, and peak memory bytes.
+    spill_stats: HashSpillStats,
 }
 
 /// The states one participant of a partial aggregation ended up with.
@@ -604,6 +695,9 @@ pub fn build_aggregate(node: &PlanNode, n: &AggregateNode, b: &mut BuildCtx) -> 
         split: n.split,
         place,
         merge,
+        spill_disk: SpillDiskUsage::new(),
+        spill_batches: Vec::new(),
+        spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
     }))
 }
 
@@ -1022,10 +1116,49 @@ impl AggregateOp {
         Ok(())
     }
 
+    /// Summary of spilled hash aggregation batches and temporary disk usage.
+    #[cfg(test)]
+    pub(crate) fn spill_stats(&self) -> HashSpillStats {
+        self.spill_stats
+    }
+
+    fn total_hashed_groups(&self) -> usize {
+        self.sets
+            .iter()
+            .zip(&self.tables)
+            .filter(|(s, _)| !s.members.is_empty())
+            .map(|(_, t)| t.groups.len())
+            .sum()
+    }
+
+    /// Track a newly created group in `self.memory` (when EXPLAIN ANALYZE stats are collected).
+    fn track_new_group(&mut self, cx: &ExecContext, hashed_idx: usize, set_idx: usize, group_keys: &[Datum]) {
+        if self.memory.is_some() {
+            let members = &self.sets[set_idx].members;
+            let types: Vec<TypeId> = members.iter().map(|m| self.key_types[*m].0).collect();
+            let keys: Vec<Datum> = members.iter().map(|m| group_keys[*m].clone()).collect();
+            let sized = self.memory.as_mut().and_then(|m| m.add_group(cx, hashed_idx, &types, &keys));
+            if sized.is_none() {
+                self.memory = None;
+            }
+        }
+    }
+
+    /// PG `agg_fill_hash_table`: consume the input into per-set hash tables, spilling new groups to
+    /// partitioned temporary batch files when memory exceeds `hash_mem_limit`.
     fn consume(&mut self, ex: &mut Executor) -> Result<()> {
         if self.split == AggSplit::Final {
             self.combine(ex)?;
         }
+        let allow_spill = self.split == AggSplit::Simple && cfg!(not(target_arch = "wasm32"));
+        let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
+        let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, 0, hash_mem_limit).0;
+        let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
+        let mut est_bytes: usize = 0;
+        let mut peak_mem: usize = 0;
+        let mut spill_mode = false;
+        let mut spills: Vec<Option<HashAggSpill>> = (0..self.sets.len()).map(|_| None).collect();
+
         loop {
             let next = if self.split == AggSplit::Final { None } else { self.input.next(ex)? };
             let Some(row) = next else { break };
@@ -1033,30 +1166,77 @@ impl AggregateOp {
             let kv = eval_exprs(ex, &self.keys, &row)?;
             let mut hashed = 0;
             for si in 0..self.sets.len() {
-                let known = self.tables[si].groups.len();
-                let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
-                let group = &mut self.tables[si].groups[gi];
-                if gi == known {
-                    group.place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
-                }
                 if self.sets[si].members.is_empty() {
-                    feed_row(ex, &self.calls, &mut group.insts, &row, None)?;
+                    let gi = find_or_create(ex, &self.calls, &self.sets[si], &mut self.tables[si], &kv, &row)?;
+                    feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, None)?;
                     continue;
                 }
-                if gi == known && self.memory.is_some() {
-                    let members = &self.sets[si].members;
-                    let types: Vec<TypeId> = members.iter().map(|m| self.key_types[*m].0).collect();
-                    let keys: Vec<Datum> = members.iter().map(|m| group.keys[*m].clone()).collect();
-                    let sized = self.memory.as_mut().and_then(|m| m.add_group(ex.cx, hashed, &types, &keys));
-                    if sized.is_none() {
-                        self.memory = None;
-                    }
+                let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
+                let bytes = encode_key_vec(&ex.se().env, &self.sets[si].key_cols, &member_vals)?;
+                if let Some(&gi) = self.tables[si].index.get(&bytes) {
+                    let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
+                    feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+                    hashed += 1;
+                    continue;
                 }
+                // PG `hash_agg_check_limits` + `hash_agg_enter_spill_mode`: only spill once at least
+                // one group resides in memory so every pass is guaranteed to make progress.
+                if allow_spill && !spill_mode && self.total_hashed_groups() > 0 && est_bytes > mem_limit {
+                    spill_mode = true;
+                    let mut new_limit = mem_limit;
+                    for sj in 0..self.sets.len() {
+                        if !self.sets[sj].members.is_empty() {
+                            let est_groups = (self.tables[sj].groups.len().max(64)) as f64;
+                            let entry_size = if self.tables[sj].groups.is_empty() {
+                                DEFAULT_HASH_ENTRY_SIZE
+                            } else {
+                                (est_bytes as f64 / self.total_hashed_groups().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE)
+                            };
+                            let (spill, lim) = HashAggSpill::init(0, est_groups, entry_size, hash_mem_limit);
+                            spills[sj] = Some(spill);
+                            new_limit = lim;
+                        }
+                    }
+                    mem_limit = new_limit;
+                }
+                if spill_mode {
+                    if let Some(spill) = spills[si].as_mut() {
+                        let hash = hash_bytes_u32(&bytes);
+                        spill.spill_tuple(&self.spill_disk, hash, &row)?;
+                    }
+                    hashed += 1;
+                    continue;
+                }
+                // Insert new group in memory.
+                let mut keys = vec![Datum::Null; kv.len()];
+                for &k in &self.sets[si].members {
+                    keys[k] = kv[k].clone();
+                }
+                let insts = new_instances(ex, &self.calls, &row)?;
+                let place = self.place.as_ref().map_or(0, |p| p.load(std::sync::atomic::Ordering::Relaxed));
+                let gi = self.tables[si].groups.len();
+                self.tables[si].groups.push(Group { place, keys, insts });
+                self.tables[si].index.insert(bytes, gi);
+                est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
+                peak_mem = peak_mem.max(est_bytes);
+                let group_keys = self.tables[si].groups[gi].keys.clone();
+                self.track_new_group(ex.cx, hashed, si, &group_keys);
                 let memory = self.memory.as_mut().map(|m| (m, hashed, gi));
-                feed_row(ex, &self.calls, &mut group.insts, &row, memory)?;
+                feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
                 hashed += 1;
             }
         }
+        // PG `hashagg_finish_initial_spills`.
+        if spill_mode {
+            self.spill_stats.spilled = true;
+            for (si, spill) in spills.into_iter().enumerate() {
+                if let Some(s) = spill {
+                    s.finish(si, &mut self.spill_batches, &mut self.spill_stats)?;
+                }
+            }
+        }
+        self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
+        self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
         // An empty grouping set always yields its one group, even for empty input.
         let nulls = vec![Datum::Null; self.keys.len()];
         let empty: Row = Vec::new();
@@ -1068,28 +1248,111 @@ impl AggregateOp {
         Ok(())
     }
 
-    /// Hashed mode: emit the groups set by set, each set in first-appearance order.
+    /// PG `agg_refill_hash_table`: pop the next spilled batch and refill its hash table,
+    /// recursively spilling to finer hash-bit partitions if it still exceeds `hash_mem_limit`.
+    fn refill_hash_table(&mut self, ex: &mut Executor) -> Result<bool> {
+        let Some(mut batch) = self.spill_batches.pop() else {
+            return Ok(false);
+        };
+        for table in &mut self.tables {
+            table.index.clear();
+            table.groups.clear();
+        }
+        if let Some(m) = self.memory.as_mut() {
+            m.clear();
+        }
+        let hash_mem_limit = hash_mem(ex.cx).max(64 << 10);
+        let init_parts = hash_choose_num_partitions(1000.0, DEFAULT_HASH_ENTRY_SIZE, batch.used_bits, hash_mem_limit).0;
+        let mut mem_limit = hash_agg_mem_limit(hash_mem_limit, init_parts);
+        let mut est_bytes: usize = 0;
+        let mut peak_mem: usize = 0;
+        let mut spill_mode = false;
+        let mut child_spill: Option<HashAggSpill> = None;
+        let can_split = batch.used_bits < 32;
+        let si = batch.setno;
+        let hashed_idx = self.sets[..si].iter().filter(|s| !s.members.is_empty()).count();
+
+        while let Some((hash, row)) = batch.reader.next()? {
+            ex.tick(&mut self.ticks)?;
+            let kv = eval_exprs(ex, &self.keys, &row)?;
+            let member_vals: Vec<Datum> = self.sets[si].members.iter().map(|&k| kv[k].clone()).collect();
+            let bytes = encode_key_vec(&ex.se().env, &self.sets[si].key_cols, &member_vals)?;
+            if let Some(&gi) = self.tables[si].index.get(&bytes) {
+                let memory = self.memory.as_mut().map(|m| (m, hashed_idx, gi));
+                feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+                continue;
+            }
+            if !spill_mode && can_split && !self.tables[si].groups.is_empty() && est_bytes > mem_limit {
+                spill_mode = true;
+                let entry_size = (est_bytes as f64 / self.tables[si].groups.len().max(1) as f64).max(DEFAULT_HASH_ENTRY_SIZE);
+                let (s, new_limit) = HashAggSpill::init(
+                    batch.used_bits,
+                    self.tables[si].groups.len() as f64,
+                    entry_size,
+                    hash_mem_limit,
+                );
+                child_spill = Some(s);
+                mem_limit = new_limit;
+            }
+            if spill_mode {
+                if let Some(s) = child_spill.as_mut() {
+                    s.spill_tuple(&self.spill_disk, hash, &row)?;
+                }
+                continue;
+            }
+            let mut keys = vec![Datum::Null; kv.len()];
+            for &k in &self.sets[si].members {
+                keys[k] = kv[k].clone();
+            }
+            let insts = new_instances(ex, &self.calls, &row)?;
+            let gi = self.tables[si].groups.len();
+            self.tables[si].groups.push(Group { place: 0, keys, insts });
+            self.tables[si].index.insert(bytes, gi);
+            est_bytes = est_bytes.saturating_add(estimate_group_bytes(&member_vals, self.calls.len()));
+            peak_mem = peak_mem.max(est_bytes);
+            let group_keys = self.tables[si].groups[gi].keys.clone();
+            self.track_new_group(ex.cx, hashed_idx, si, &group_keys);
+            let memory = self.memory.as_mut().map(|m| (m, hashed_idx, gi));
+            feed_row(ex, &self.calls, &mut self.tables[si].groups[gi].insts, &row, memory)?;
+        }
+        // Explicitly drop the finished batch reader to reclaim its temp file before processing children.
+        drop(batch.reader);
+        if let Some(s) = child_spill {
+            s.finish(si, &mut self.spill_batches, &mut self.spill_stats)?;
+        }
+        self.spill_stats.peak_memory_bytes = self.spill_stats.peak_memory_bytes.max(peak_mem);
+        self.spill_stats.disk_kilobytes = self.spill_stats.disk_kilobytes.max(self.spill_disk.peak_block_kilobytes());
+        self.emit_set = si;
+        self.emit_idx = 0;
+        Ok(true)
+    }
+
+    /// Hashed mode (PG `agg_retrieve_hash_table`): emit in-memory groups, then refill from spilled batches.
     fn next_hashed(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if !self.consumed {
             self.consume(ex)?;
             self.consumed = true;
         }
-        while self.emit_set < self.sets.len() {
-            let si = self.emit_set;
-            let gi = self.emit_idx;
-            if gi >= self.tables[si].groups.len() {
-                self.emit_set += 1;
-                self.emit_idx = 0;
-                continue;
+        loop {
+            while self.emit_set < self.sets.len() {
+                let si = self.emit_set;
+                let gi = self.emit_idx;
+                if gi >= self.tables[si].groups.len() {
+                    self.emit_set += 1;
+                    self.emit_idx = 0;
+                    continue;
+                }
+                self.emit_idx += 1;
+                let group = &mut self.tables[si].groups[gi];
+                if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
+                    return Ok(Some(out));
+                }
+                self.removed += 1;
             }
-            self.emit_idx += 1;
-            let group = &mut self.tables[si].groups[gi];
-            if let Some(out) = emit_group(ex, &self.calls, &self.sets[si], self.grouping, group, &self.having)? {
-                return Ok(Some(out));
+            if !self.refill_hash_table(ex)? {
+                return Ok(None);
             }
-            self.removed += 1;
         }
-        Ok(None)
     }
 
     /// Streaming mode (`Sorted` input): a group ends when the next row's keys differ.
@@ -1166,6 +1429,9 @@ impl RowSource for AggregateOp {
             table.groups.clear();
         }
         self.queue.clear();
+        self.spill_batches.clear();
+        self.spill_disk = SpillDiskUsage::new();
+        self.spill_stats = HashSpillStats { batches: 1, ..HashSpillStats::default() };
         self.emit_set = 0;
         self.emit_idx = 0;
         self.input_done = false;
@@ -1298,6 +1564,9 @@ mod tests {
             split: Default::default(),
             place: None,
             merge: Vec::new(),
+            spill_disk: SpillDiskUsage::new(),
+            spill_batches: Vec::new(),
+            spill_stats: HashSpillStats { batches: 1, ..HashSpillStats::default() },
         })
     }
 
@@ -1482,5 +1751,93 @@ mod tests {
         op.having = Some(BoundExpr::bool_const(false));
         let rows = with_executor(|ex| drain(&mut op, ex)).expect("run");
         assert!(rows.is_empty());
+    }
+
+    struct WorkMemGuc(&'static str);
+
+    impl crate::context::GucAccess for WorkMemGuc {
+        fn get(&self, name: &str) -> Option<String> {
+            if name.eq_ignore_ascii_case("work_mem") { Some(self.0.to_string()) } else { None }
+        }
+        fn set(&self, name: &str, value: &str, is_local: bool) -> Result<String> {
+            NoGuc.set(name, value, is_local)
+        }
+        fn check_setting(&self, name: &str, value: &str) -> Result<()> {
+            NoGuc.check_setting(name, value)
+        }
+        fn check_reset(&self, name: &str) -> Result<()> {
+            NoGuc.check_reset(name)
+        }
+        fn check_parameter_name(&self, name: &str) -> Result<()> {
+            NoGuc.check_parameter_name(name)
+        }
+        fn settings(&self) -> Result<Vec<pgarbor_catalog::session::SettingRow>> {
+            NoGuc.settings()
+        }
+    }
+
+    fn with_work_mem<T>(work_mem: &'static str, f: impl FnOnce(&mut Executor) -> Result<T>) -> Result<T> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let guc = WorkMemGuc(work_mem);
+        let services = NoServices;
+        let rng = Cell::new(12345u128);
+        let se = SessionEnv::new(env, pgarbor_types::IoConfig::default(), &guc, &services, &rng, 0, 0);
+        let mut txn = MemTxn::new();
+        let mut cx = ExecContext::new(&mut txn, se);
+        let mut rt = Runtime::default();
+        let mut ex = Executor::new(&mut rt, &mut cx);
+        f(&mut ex)
+    }
+
+    #[test]
+    fn hashed_agg_spills_to_disk_and_matches_in_memory() {
+        let input: Vec<Row> = (1..=6000i32)
+            .map(|i| vec![Datum::Int4((i * 7919) % 3000), Datum::Int4(i)])
+            .collect();
+
+        let in_mem_rows = with_work_mem("16MB", |ex| {
+            let mut op = operator(
+                input.clone(),
+                vec![BoundExpr::input_ref(0, int4())],
+                vec![count_star(), sum_int4(1)],
+                None,
+                false,
+            )?;
+            let out = drain(&mut op, ex)?;
+            assert!(!op.spill_stats().spilled);
+            assert_eq!(op.spill_stats().batches, 1);
+            assert_eq!(op.spill_stats().disk_kilobytes, 0);
+            Ok(out)
+        })
+        .expect("in-memory hash agg");
+
+        let (spilled_rows, stats) = with_work_mem("64kB", |ex| {
+            let mut op = operator(
+                input,
+                vec![BoundExpr::input_ref(0, int4())],
+                vec![count_star(), sum_int4(1)],
+                None,
+                false,
+            )?;
+            let out = drain(&mut op, ex)?;
+            assert_eq!(op.spill_disk.current_bytes(), 0);
+            Ok((out, op.spill_stats()))
+        })
+        .expect("spilled hash agg");
+
+        assert!(stats.spilled);
+        assert!(stats.batches > 1);
+        assert!(stats.disk_kilobytes > 0);
+        assert_eq!(spilled_rows.len(), 3000);
+
+        let key = |r: &Row| match r[0] {
+            Datum::Int4(v) => v,
+            _ => -1,
+        };
+        let mut a = in_mem_rows;
+        let mut b = spilled_rows;
+        a.sort_by_key(key);
+        b.sort_by_key(key);
+        assert_eq!(b, a);
     }
 }

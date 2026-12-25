@@ -28,6 +28,7 @@ pub mod commit;
 pub mod diag;
 pub mod engine;
 pub mod error;
+pub mod group_commit;
 pub mod later;
 mod page_space;
 pub mod locks;

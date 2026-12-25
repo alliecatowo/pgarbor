@@ -363,7 +363,6 @@ impl Session {
 
     fn end_core_transaction(&mut self, commit: bool, merges: &[pgarbor_core::sequence::SequenceMerge]) -> Result<(CommitOutcome, u64)> {
         self.block = BlockState::Idle;
-        self.mid_statement_commit = true;
         self.deferred = Default::default();
         let wrote = self.txn.as_ref().is_some_and(|t| t.has_written());
         let result = match self.txn.take() {
@@ -513,6 +512,7 @@ impl Session {
             BlockState::InBlock | BlockState::Failed => {
                 let kept = self.chain_characteristics(self.block == BlockState::Failed)?;
                 let outcome = self.end_transaction(true)?;
+                self.mid_statement_commit = true;
                 if chain {
                     self.start_chained(kept)?;
                 }
@@ -527,6 +527,7 @@ impl Session {
                 }
                 self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
                 let outcome = self.end_transaction(true)?;
+                self.mid_statement_commit = true;
                 Ok(command(tag_for(outcome)))
             }
         }
@@ -645,6 +646,7 @@ impl Session {
             BlockState::InBlock | BlockState::Failed => {
                 let kept = self.chain_characteristics(true)?;
                 self.end_transaction(false)?;
+                self.mid_statement_commit = true;
                 if chain {
                     self.start_chained(kept)?;
                 }
@@ -659,6 +661,7 @@ impl Session {
                 }
                 self.push_warning(SqlState::NO_ACTIVE_SQL_TRANSACTION, "there is no transaction in progress");
                 self.end_transaction(false)?;
+                self.mid_statement_commit = true;
                 Ok(command("ROLLBACK"))
             }
         }

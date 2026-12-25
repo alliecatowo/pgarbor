@@ -81,6 +81,21 @@ fn entries_below(node: &PlanNode, entries: &mut Vec<u32>, removed: &mut bool) {
     }
 }
 
+/// PG `NAMEDATALEN` (`pg_config_manual.h`).
+const NAMEDATALEN: usize = 64;
+
+/// PG `ruleutils.c` `set_rtable_names`: build `prefix_<counter>` strictly shorter than `NAMEDATALEN` bytes,
+/// dropping trailing characters from `prefix` at UTF-8 boundaries (`pg_mbcliplen`) to keep all digits.
+fn unique_rtable_name(base: &str, counter: u32) -> String {
+    let suffix = format!("_{counter}");
+    let max_prefix = NAMEDATALEN.saturating_sub(1 + suffix.len());
+    let mut end = base.len().min(max_prefix);
+    while end > 0 && !base.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{suffix}", &base[..end])
+}
+
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named by query level in the order the plan reaches the levels, then by their place.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
@@ -122,10 +137,12 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 continue;
             }
             if let Some(count) = names.get(name).copied() {
-                let numbered = |n: u32| format!("{name}_{n}");
-                let next = (count + 1..).find(|n| !names.contains_key(&numbered(*n))).unwrap_or(count);
+                let next = (count + 1..)
+                    .find(|n| !names.contains_key(&unique_rtable_name(name, *n)))
+                    .unwrap_or(count);
+                let modname = unique_rtable_name(name, next);
                 names.insert(name.clone(), next);
-                *name = numbered(next);
+                *name = modname;
             }
             names.insert(name.clone(), 0);
             given.insert((level, rt), name.clone());
@@ -146,6 +163,28 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
             alias.clone_from(name);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_rtable_name;
+
+    #[test]
+    fn unique_rtable_name_respects_namedatalen_and_utf8() {
+        let max_ascii = "x".repeat(63);
+        let dedup1 = unique_rtable_name(&max_ascii, 1);
+        assert_eq!(dedup1.len(), 63);
+        assert_eq!(dedup1, format!("{}_1", "x".repeat(61)));
+        let dedup10 = unique_rtable_name(&max_ascii, 10);
+        assert_eq!(dedup10.len(), 63);
+        assert_eq!(dedup10, format!("{}_10", "x".repeat(60)));
+        assert_eq!(unique_rtable_name("t", 1), "t_1");
+        let utf8 = format!("{}\u{00e9}", "a".repeat(60));
+        let dedup_utf8 = unique_rtable_name(&utf8, 1);
+        assert!(dedup_utf8.len() < 64);
+        assert!(dedup_utf8.ends_with("_1"));
+        assert_eq!(dedup_utf8, format!("{}_1", "a".repeat(60)));
+    }
 }
 
 /// By query level and range entry of an inheritance parent: the entry whose name stands for it in the expressions of

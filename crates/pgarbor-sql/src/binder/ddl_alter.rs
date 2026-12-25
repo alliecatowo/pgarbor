@@ -1124,10 +1124,10 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
-    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
-    // `ATExecAddColumn`), which may well name that very column.
+    // Existing column: skip binding its default/constraints so 42701 is deferred past CheckTableNotInUse (55006),
+    // and IF NOT EXISTS skips them before evaluating expressions that may name that column (PG `ATExecAddColumn`).
     let mut bare;
-    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+    let cd = if ev.find(&b.ident(&cd.name)).is_some() {
         bare = cd.clone();
         bare.options.clear();
         &bare
@@ -1140,9 +1140,7 @@ fn cmd_add_column(
     spec.fdw_options = super::ddl_ext::option_changes(b, &options);
     let name = spec.name.clone();
     let exists = ev.find(&name).is_some();
-    if exists && !if_not_exists {
-        return Err(errors::column_already_exists(&name, &ev.rel_name));
-    }
+    // Defer duplicate-column error (42701) until after exec_alter_table runs CheckTableNotInUse (55006).
     let entry = EvCol {
         name: name.clone(),
         type_id: spec.type_id,

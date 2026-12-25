@@ -192,6 +192,8 @@ pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
     /// The statement may use workers (PG `parallelModeOK`).
     pub(crate) parallel_mode_ok: bool,
+    /// Guard preventing `createplan::no_rows` from re-entering `optimizer::paths`.
+    pub(crate) in_no_rows: bool,
     /// Of the node that a path built last.
     pub(crate) below: Below,
     /// FROM lists met so far (`LogicalJoin::from_list`).
@@ -326,6 +328,7 @@ impl<'a> PlannerState<'a> {
         PlannerState {
             from_lists: 0,
             parallel_mode_ok: false,
+            in_no_rows: false,
             below: Below::default(),
             ctx,
             subplans: Vec::new(),

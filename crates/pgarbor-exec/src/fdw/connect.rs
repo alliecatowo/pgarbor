@@ -56,8 +56,14 @@ fn unable(detail: String) -> PgError {
 pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
     let conninfo = server_string(cx, text)?.unwrap_or_else(|| text.to_string());
     let superuser = superuser(cx)?;
-    let options = pgarbor_catalog::ddl::subscription::conninfo_options(&conninfo)
-        .map_err(|e| unable(e.message.trim_start_matches("invalid connection string syntax: ").trim_end().to_string()))?;
+    let options = pgarbor_catalog::ddl::subscription::conninfo_options(&conninfo).map_err(|e| {
+        let msg = e
+            .message
+            .strip_prefix("invalid connection string syntax: ")
+            .unwrap_or(&e.message)
+            .trim_end();
+        unable(msg.to_string())
+    })?;
     let get = |name: &str| options.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str()).filter(|v| !v.is_empty());
     // `libpqsrv_check_proxy_conninfo` holds for a superuser too.
     pgarbor_catalog::ddl::subscription::check_proxy_options(&conninfo)?;
@@ -77,7 +83,14 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
     let own_host = session.as_ref().and_then(|s| s.server_addr.clone());
     let own_port = session.as_ref().and_then(|s| s.server_port).and_then(|p| u16::try_from(p).ok());
     let port = match get("port") {
-        Some(p) => p.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| unable(format!("invalid port number: \"{p}\"")))?,
+        Some(p) => {
+            let trimmed = p.trim();
+            match trimmed.parse::<i64>() {
+                Err(_) => return Err(unable(format!("invalid integer value \"{p}\" for connection option \"port\""))),
+                Ok(n) if (1..=65535).contains(&n) => n as u16,
+                Ok(_) => return Err(unable(format!("invalid port number: \"{p}\""))),
+            }
+        }
         None => own_port.unwrap_or(5432),
     };
     let current = cx.se.env.current_user();
@@ -105,7 +118,7 @@ pub(super) fn open(cx: &ExecContext, text: &str) -> Result<Conn> {
         connect_timeout: timeout.filter(|t| *t > 0).map(|t| Duration::from_secs(t.unsigned_abs().max(2))),
         startup: ["application_name", "options"].into_iter().filter_map(|k| get(k).map(|v| (k.into(), v.into()))).collect(),
     };
-    let conn = Conn::connect(&target, &|| cx.check_interrupts())?.map_err(|why| unable(format!("{why}\n")))?;
+    let conn = Conn::connect(&target, &|| cx.check_interrupts())?.map_err(|why| unable(why.trim_end().to_string()))?;
     if !superuser && !conn.used_password {
         return Err(PgError::new(SqlState(*b"2F003"), "password or GSSAPI delegated credentials required")
             .with_detail("Non-superusers may only connect using credentials they provide, eg: password in connection string or delegated GSSAPI credentials")

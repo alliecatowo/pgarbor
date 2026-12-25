@@ -526,9 +526,14 @@ impl ColumnNamer for PropNamer<'_, '_> {
         let (alias, _) = self.base.ranges.get((col.rt_index as usize).checked_sub(1)?)?;
         let alias = quote_identifier(alias).ok()?;
         if col.attnum == 0 {
+            // PG `ruleutils.c` `get_special_variable`: a whole-row Var resolved to a lower non-Var targetlist entry
+            // keeps the parentheses recorded in `Known`.
+            if let Some(known) = self.sc.below.iter().find(|k| k.level == self.sc.level && matches!(&k.expr.kind, ExprKind::Column(c) if c == col)) {
+                return Some(known.text(self.sc));
+            }
             // PG pulls a FROM (VALUES ...) up into the query, which turns its whole row into a row of its columns.
             let (name, columns) = self.base.ranges.get((col.rt_index as usize) - 1)?;
-            if name == "*VALUES*" {
+            if is_values_name(name) {
                 let fields: Vec<String> = (1i16..).zip(columns).map(|(attnum, _)| self.base.column(&ColumnRef { attnum, ..*col })).collect::<Option<_>>()?;
                 return Some(format!("ROW({})", fields.join(", ")));
             }
@@ -606,6 +611,13 @@ fn render_with_windows(
         let shown = e.clone().transform(&mut |part| Ok(key_expr(st, &part).clone()))?;
         return render_with_windows(st, &shown, sc, windows);
     }
+    let stripped;
+    let e = if e.any(&mut |part| strip_redundant_collate(st, sc.level, part).is_some()) {
+        stripped = e.clone().transform(&mut |part| Ok(strip_redundant_collate(st, sc.level, &part).unwrap_or(part)))?;
+        &stripped
+    } else {
+        e
+    };
     let ranges = ranges_of(st, e, sc.level);
     let grouping = e.any(&mut |part| matches!(part.kind, ExprKind::Grouping(_)));
     let keys = st.group_keys.get(&sc.level).filter(|_| grouping).map(Vec::as_slice).unwrap_or_default();
@@ -712,6 +724,27 @@ fn column_collation(st: &PlannerState<'_>, level: u32, rt_index: u32, attnum: i1
     column.map_or(0, |c| c.collation)
 }
 
+/// PG `nodeFuncs.c` `applyRelabelType`: drop stacked or redundant `Collate` nodes whose type matches and whose
+/// collation already equals the operand's own collation (leaving constants untouched so `COLLATE` stays visible on
+/// them), avoiding spurious `::text` relabels in EXPLAIN output.
+fn strip_redundant_collate(st: &PlannerState<'_>, level: u32, e: &BoundExpr) -> Option<BoundExpr> {
+    let ExprKind::Collate(c) = &e.kind else { return None };
+    let mut inner = &c.arg;
+    while let ExprKind::Collate(next) = &inner.kind {
+        inner = &next.arg;
+    }
+    if inner.is_const() || inner.ty != e.ty {
+        return None;
+    }
+    let arg_coll = match &inner.kind {
+        ExprKind::Column(col) if inner.collation == 0 && col.levels_up == 0 => {
+            column_collation(st, level, col.rt_index, col.attnum)
+        }
+        _ => inner.collation,
+    };
+    (arg_coll != 0 && arg_coll == c.collation).then(|| inner.clone())
+}
+
 /// `expr [DESC] [USING op] [NULLS FIRST|LAST]`, non-default parts only (PG `show_sortorder_options`).
 fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Result<String> {
     // A `COLLATE` written on the key is its sort collation: PG keeps the collation beside the expression.
@@ -726,10 +759,19 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
         _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
-    let mut text = key_text(st, base, sc)?;
+    // If a lower aggregate/group node computed a collated expression (e.g. `Group Key: (c)::text`),
+    // keep its exact text; bare columns sorted directly with COLLATE (e.g. `Sort Key: x COLLATE "C"`) stay uncast.
+    let in_group_keys = st.group_keys.get(&sc.level).is_some_and(|ks| ks.iter().any(|g| *g == k.expr));
+    let has_computed = matches!(&k.expr.kind, ExprKind::Collate(_))
+        && (in_group_keys || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
+        && sc.below.iter().any(|known| known.level == sc.level && known.expr == k.expr);
+    let mut text = key_text(st, if has_computed { &k.expr } else { base }, sc)?;
     // PG `show_sortorder_options`: COLLATE unless the collation is the default of the key's type.
     let type_collation = st.ctx.env.type_info(k.expr.ty.oid).map_or(0, |t| t.collation);
     if collation != 0 && collation != type_collation {
+        if !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)) && !encloses_whole(&text) {
+            text = format!("({text})");
+        }
         let name = st.ctx.env.format_collation(collation).ok_or_else(|| PgError::internal("collation not found"))?;
         text.push_str(" COLLATE ");
         text.push_str(&name);
@@ -985,10 +1027,29 @@ fn all_of(st: &PlannerState<'_>, conds: &[(BoundExpr, u32)], sc: Scope<'_>) -> R
     Ok(Some(format!("({})", texts.join(" AND "))))
 }
 
+/// True when `alias` is PG's generated name for a `VALUES` RTE, possibly suffixed by `set_rtable_names` (`*VALUES*_1`).
+fn is_values_name(name: &str) -> bool {
+    name == "*VALUES*"
+        || name
+            .strip_prefix("*VALUES*_")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// True when PostgreSQL's flat range table holds more than one entry: the members of an inheritance tree have one each.
 fn multi_relation(st: &PlannerState<'_>) -> bool {
-    // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two.
-    let entries = st.range_names.iter().flatten().map(|(alias, _)| 1 + usize::from(alias == "*VALUES*")).sum::<usize>();
+    // PostgreSQL reads a VALUES list in FROM as a sub-query, so its range table has an entry for each of the two,
+    // and every SELECT with no FROM or bare VALUES has an RTE_RESULT / RTE_VALUES entry (`explain.c`).
+    let entries = st
+        .range_names
+        .iter()
+        .map(|level| {
+            if level.is_empty() {
+                1
+            } else {
+                level.iter().map(|(alias, _)| 1 + usize::from(is_values_name(alias))).sum::<usize>()
+            }
+        })
+        .sum::<usize>();
     // A table read through the sub-select that computes its virtual columns for grouping sets is one entry to PostgreSQL,
     // which puts no sub-select there (`expand_virtual_generated_columns`): the two entries have one name.
     let wrappers = st.computed.iter().filter(|((level, rt), computed)| {
@@ -1449,7 +1510,7 @@ fn both_texts(st: &PlannerState<'_>, e: &BoundExpr, sc: Scope<'_>, windows: &[(B
 fn is_values(st: &PlannerState<'_>, level: u32, rt_index: u32) -> bool {
     let names = st.range_names.get(level as usize);
     let entry = names.zip((rt_index as usize).checked_sub(1)).and_then(|(names, at)| names.get(at));
-    entry.is_some_and(|(name, _)| name == "*VALUES*")
+    entry.is_some_and(|(name, _)| is_values_name(name))
 }
 
 /// Those of the values `vars` that are more than a column, and how a node above calls them: as the inputs `below` do, or
@@ -1468,6 +1529,11 @@ fn values_of(
     for v in vars.iter().filter(|v| **v != mask) {
         if let Some(known) = below.iter().find(|k| k.level == level && k.expr == *v) {
             out.push(known.clone());
+            continue;
+        }
+        // A redundant Collate wrapper over a plain column simplifies back to that column (`applyRelabelType`),
+        // so it must not be wrapped in parentheses as a computed expression.
+        if matches!(strip_redundant_collate(st, level, v).as_ref().map(|e| &e.kind), Some(ExprKind::Column(_))) {
             continue;
         }
         let (bare, qualified) = match &v.kind {

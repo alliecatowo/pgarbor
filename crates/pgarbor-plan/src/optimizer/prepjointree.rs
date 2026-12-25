@@ -4,7 +4,10 @@
 use std::rc::Rc;
 
 use pgarbor_common::Result;
-use pgarbor_sql::ir::{BoolExpr, BoolOp, BoundExpr, ColumnRef, ExprKind};
+use pgarbor_sql::ir::{
+    BoolExpr, BoolOp, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, JoinKind, MergeActionKind,
+    MergeMatchKind, NullTest, RangeEntry, RangeKind,
+};
 use pgarbor_types::TypeId;
 
 use super::allpaths::conjuncts;
@@ -330,9 +333,7 @@ impl Problem {
             let mut quals = Vec::with_capacity(entry.quals.len());
             for c in &entry.quals {
                 let q = self.spread(&self.clauses[*c].expr, &|_| false)?;
-                if is_volatile(&q) || !quals.contains(&q) {
-                    quals.push(q);
-                }
+                quals.push(q);
             }
             let derived = self.restrictions_from_ors(st, id)?;
             let Some(entry) = self.entry(id) else { continue };
@@ -498,4 +499,352 @@ impl Entry {
 
 fn bool_of(op: BoolOp, args: Vec<BoundExpr>) -> BoundExpr {
     BoundExpr::new(ExprKind::Bool(Box::new(BoolExpr { op, args })), TypeId::BOOL)
+}
+
+/// Result of PG `transform_MERGE_to_join` describing the join shape and recheck condition.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct MergeJoinPlan {
+    pub join_type: crate::plan::JoinType,
+    pub source_nullable: bool,
+    pub target_nullable: bool,
+    pub needs_recheck: bool,
+    /// Recheck condition above the join (ANDed with `src IS NOT NULL` when `NOT MATCHED BY SOURCE` is present).
+    pub recheck_condition: Option<BoundExpr>,
+}
+
+/// PG `transform_MERGE_to_join` (`src/backend/optimizer/prep/prepjointree.c`).
+///
+/// Determines the join type required for a `MERGE` statement (ignoring `DO NOTHING` actions) and
+/// constructs the post-join recheck condition with the `src IS NOT NULL` guard needed for non-strict
+/// join conditions when `WHEN NOT MATCHED BY SOURCE` actions exist.
+#[allow(dead_code)]
+pub(crate) fn transform_merge_to_join(m: &BoundMerge) -> MergeJoinPlan {
+    let mut have_by_source = false;
+    let mut have_by_target = false;
+    for w in &m.whens {
+        if matches!(w.action, MergeActionKind::DoNothing) {
+            continue;
+        }
+        match w.match_kind {
+            MergeMatchKind::Matched => {}
+            MergeMatchKind::NotMatchedBySource => have_by_source = true,
+            MergeMatchKind::NotMatchedByTarget => have_by_target = true,
+        }
+    }
+    let join_type = match (have_by_source, have_by_target) {
+        (true, true) => crate::plan::JoinType::Full,
+        (true, false) => crate::plan::JoinType::Left,
+        (false, true) => crate::plan::JoinType::Right,
+        (false, false) => crate::plan::JoinType::Inner,
+    };
+    let recheck_condition = if have_by_source {
+        let source_rt = match &m.source {
+            FromItem::Range(rt) => Some(*rt),
+            FromItem::Join(_) => None,
+        };
+        if let Some(rt) = source_rt {
+            let whole = BoundExpr::column(0, rt, 0, TypeId::of(pgarbor_types::oids::RECORD));
+            let not_null = BoundExpr::new(
+                ExprKind::NullTest(Box::new(NullTest { arg: whole, is_null: false, row_semantics: false })),
+                TypeId::BOOL,
+            );
+            Some(bool_of(BoolOp::And, vec![not_null, m.join_condition.clone()]))
+        } else {
+            Some(m.join_condition.clone())
+        }
+    } else {
+        None
+    };
+    MergeJoinPlan {
+        join_type,
+        source_nullable: have_by_source,
+        target_nullable: have_by_target,
+        needs_recheck: have_by_source,
+        recheck_condition,
+    }
+}
+
+/// PG `is_simple_values` (`src/backend/optimizer/prep/prepjointree.c`).
+///
+/// A `VALUES` RTE is simple enough for PG's `pull_up_simple_values` when it has exactly one row,
+/// contains no set-returning or volatile functions, and is the sole RTE in its query.
+#[allow(dead_code)]
+pub(crate) fn is_simple_values(rtable: &[RangeEntry], values: &BoundValues) -> bool {
+    rtable.len() == 1 && is_simple_values_row(values)
+}
+
+/// Single-row `VALUES` eligibility check used for multi-table and `MERGE` pull-up.
+#[allow(dead_code)]
+pub(crate) fn is_simple_values_row(values: &BoundValues) -> bool {
+    let [row] = values.rows.as_slice() else { return false };
+    row.iter().all(|e| !e.contains_srf() && !crate::cte::calls_volatile(e))
+}
+
+/// PG `jointree_contains_lateral_outer_refs` (`src/backend/optimizer/prep/prepjointree.c`).
+///
+/// Returns `true` if any qual under an outer join (or inside an already-restricted subtree)
+/// references a relation at `levels_up > 0` outside `safe_upper_varnos`.
+#[allow(dead_code)]
+pub(crate) fn jointree_contains_lateral_outer_refs(
+    item: &FromItem,
+    restricted: bool,
+    safe_upper_varnos: Relids,
+) -> bool {
+    match item {
+        FromItem::Range(_) => false,
+        FromItem::Join(j) => {
+            let (restricted, safe) = if j.kind != pgarbor_sql::ir::JoinKind::Inner {
+                (true, Relids::EMPTY)
+            } else {
+                (restricted, safe_upper_varnos)
+            };
+            if jointree_contains_lateral_outer_refs(&j.left, restricted, safe)
+                || jointree_contains_lateral_outer_refs(&j.right, restricted, safe)
+            {
+                return true;
+            }
+            if restricted {
+                if let Some(quals) = &j.quals {
+                    let mut bad = false;
+                    quals.any(&mut |e| {
+                        if let ExprKind::Column(c) = &e.kind {
+                            if c.levels_up == 1 && !safe.has(c.rt_index) {
+                                bad = true;
+                            }
+                        }
+                        bad
+                    });
+                    return bad;
+                }
+            }
+            false
+        }
+    }
+}
+
+/// PG `get_relids_in_jointree` (`src/backend/optimizer/prep/prepjointree.c`).
+#[allow(dead_code)]
+pub(crate) fn get_relids_in_jointree(tree: &Tree, include_outer_joins: bool, include_inner_joins: bool) -> Relids {
+    match tree {
+        Tree::Entry(id) => Relids::one(*id),
+        Tree::Where { input, .. } => get_relids_in_jointree(input, include_outer_joins, include_inner_joins),
+        Tree::Join { kind, left, right, id, .. } => {
+            let mut out = get_relids_in_jointree(left, include_outer_joins, include_inner_joins)
+                .or(get_relids_in_jointree(right, include_outer_joins, include_inner_joins));
+            if *id != 0 {
+                if *kind == Kind::Inner {
+                    if include_inner_joins {
+                        out = out.with(*id);
+                    }
+                } else if include_outer_joins {
+                    out = out.with(*id);
+                }
+            }
+            out
+        }
+    }
+}
+
+/// PG `get_nullingrels` (`src/backend/optimizer/prep/prepjointree.c`).
+///
+/// For each leaf range-table index in `from`, collects the synthetic outer-join IDs (assigned sequentially
+/// from 1 in preorder) that potentially null that RTE.
+#[allow(dead_code)]
+pub(crate) fn get_nullingrels(from: &[FromItem]) -> std::collections::HashMap<u32, Relids> {
+    let mut out = std::collections::HashMap::new();
+    let mut next_oj = 1u32;
+    for item in from {
+        get_nullingrels_recurse(item, Relids::EMPTY, &mut next_oj, &mut out);
+    }
+    out
+}
+
+/// PG `get_nullingrels_recurse`.
+fn get_nullingrels_recurse(
+    item: &FromItem,
+    upper_nullingrels: Relids,
+    next_oj: &mut u32,
+    out: &mut std::collections::HashMap<u32, Relids>,
+) {
+    match item {
+        FromItem::Range(rt) => {
+            out.insert(*rt, upper_nullingrels);
+        }
+        FromItem::Join(j) => {
+            let oj_id = *next_oj;
+            *next_oj += 1;
+            let local = upper_nullingrels.with(oj_id);
+            match j.kind {
+                pgarbor_sql::ir::JoinKind::Inner => {
+                    get_nullingrels_recurse(&j.left, upper_nullingrels, next_oj, out);
+                    get_nullingrels_recurse(&j.right, upper_nullingrels, next_oj, out);
+                }
+                pgarbor_sql::ir::JoinKind::Left
+                | pgarbor_sql::ir::JoinKind::Semi
+                | pgarbor_sql::ir::JoinKind::Anti => {
+                    get_nullingrels_recurse(&j.left, upper_nullingrels, next_oj, out);
+                    get_nullingrels_recurse(&j.right, local, next_oj, out);
+                }
+                pgarbor_sql::ir::JoinKind::Full => {
+                    get_nullingrels_recurse(&j.left, local, next_oj, out);
+                    get_nullingrels_recurse(&j.right, local, next_oj, out);
+                }
+                pgarbor_sql::ir::JoinKind::Right => {
+                    get_nullingrels_recurse(&j.left, local, next_oj, out);
+                    get_nullingrels_recurse(&j.right, upper_nullingrels, next_oj, out);
+                }
+            }
+        }
+    }
+}
+
+/// PG `find_dependent_phvs` (`src/backend/optimizer/prep/prepjointree.c`).
+///
+/// Returns `true` if any `PlaceHolderVar` (`Computed`) in `p` evaluates solely at base relid `varno`.
+#[allow(dead_code)]
+pub(crate) fn find_dependent_phvs(p: &Problem, varno: u32, baserels: Relids) -> bool {
+    let target = Relids::one(varno);
+    p.computed.iter().any(|c| c.within.and(baserels) == target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_catalog::model::RelKind;
+    use pgarbor_sql::ir::{AccessNeeded, BoundMergeWhen, JoinItem, JoinKind, RangeEntry, TargetTable};
+    use pgarbor_types::Datum;
+
+    fn dummy_table() -> TargetTable {
+        TargetTable {
+            oid: 16384,
+            namespace: 2200,
+            schema: "public".into(),
+            name: "t".into(),
+            kind: RelKind::Table,
+            columns: Vec::new(),
+            checks: Vec::new(),
+            wco: Vec::new(),
+            check_as: None,
+            requires: Vec::new(),
+        }
+    }
+
+    fn base_merge(whens: Vec<BoundMergeWhen>) -> BoundMerge {
+        BoundMerge {
+            target: dummy_table(),
+            target_rt: 1,
+            range_table: vec![
+                RangeEntry {
+                    alias: "t".into(),
+                    written_alias: false,
+                    visible: true,
+                    kind: RangeKind::Relation {
+                        oid: 16384,
+                        schema: "public".into(),
+                        name: "t".into(),
+                        rel_kind: RelKind::Table,
+                        only: false,
+                        pseudo: None,
+                        sample: None,
+                    },
+                    columns: Vec::new(),
+                    lateral: false,
+                    access: AccessNeeded::default(),
+                },
+                RangeEntry {
+                    alias: "s".into(),
+                    written_alias: false,
+                    visible: true,
+                    kind: RangeKind::Values {
+                        values: BoundValues {
+                            rows: vec![vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]],
+                            types: vec![TypeId::INT4],
+                        },
+                    },
+                    columns: Vec::new(),
+                    lateral: false,
+                    access: AccessNeeded::default(),
+                },
+            ],
+            ctes: Vec::new(),
+            source: FromItem::Range(2),
+            join_condition: BoundExpr::bool_const(true),
+            target_quals: Vec::new(),
+            whens,
+            returning: Vec::new(),
+            action_rt: 3,
+            old_rt: 4,
+            new_rt: 5,
+        }
+    }
+
+    #[test]
+    fn transform_merge_to_join_ignores_do_nothing_and_adds_recheck_guard() {
+        let do_nothing = BoundMergeWhen {
+            match_kind: MergeMatchKind::NotMatchedBySource,
+            condition: None,
+            action: MergeActionKind::DoNothing,
+        };
+        let plan = transform_merge_to_join(&base_merge(vec![do_nothing]));
+        assert_eq!(plan.join_type, crate::plan::JoinType::Inner);
+        assert!(!plan.needs_recheck);
+        assert!(plan.recheck_condition.is_none());
+
+        let del = BoundMergeWhen {
+            match_kind: MergeMatchKind::NotMatchedBySource,
+            condition: None,
+            action: MergeActionKind::Delete,
+        };
+        let plan = transform_merge_to_join(&base_merge(vec![del]));
+        assert_eq!(plan.join_type, crate::plan::JoinType::Left);
+        assert!(plan.source_nullable);
+        assert!(!plan.target_nullable);
+        assert!(plan.needs_recheck);
+        assert!(matches!(plan.recheck_condition.as_ref().map(|e| &e.kind), Some(ExprKind::Bool(b)) if b.op == BoolOp::And));
+    }
+
+    #[test]
+    fn get_nullingrels_and_lateral_outer_refs() {
+        let join = FromItem::Join(Box::new(JoinItem {
+            kind: JoinKind::Left,
+            left: FromItem::Range(1),
+            right: FromItem::Range(2),
+            quals: Some(BoundExpr::column(1, 9, 1, TypeId::BOOL)),
+            using: Vec::new(),
+            using_alias: None,
+            alias: None,
+        }));
+        let nulls = get_nullingrels(&[join.clone()]);
+        assert_eq!(nulls.get(&1).copied(), Some(Relids::EMPTY));
+        assert_eq!(nulls.get(&2).copied(), Some(Relids::one(1)));
+        assert!(jointree_contains_lateral_outer_refs(&join, false, Relids::one(9)));
+    }
+
+    #[test]
+    fn is_simple_values_requires_single_row_and_sole_rte() {
+        let one = BoundValues {
+            rows: vec![vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)]],
+            types: vec![TypeId::INT4],
+        };
+        let two = BoundValues {
+            rows: vec![
+                vec![BoundExpr::constant(Datum::Int4(1), TypeId::INT4)],
+                vec![BoundExpr::constant(Datum::Int4(2), TypeId::INT4)],
+            ],
+            types: vec![TypeId::INT4],
+        };
+        let entry = RangeEntry {
+            alias: "*VALUES*".into(),
+            written_alias: false,
+            visible: true,
+            kind: RangeKind::Values { values: one.clone() },
+            columns: Vec::new(),
+            lateral: false,
+            access: AccessNeeded::default(),
+        };
+        assert!(is_simple_values(&[entry.clone()], &one));
+        assert!(!is_simple_values(&[entry.clone(), entry], &one));
+        assert!(!is_simple_values_row(&two));
+    }
 }

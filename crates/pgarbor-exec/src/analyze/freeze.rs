@@ -94,7 +94,7 @@ pub(crate) fn finish(cx: &mut ExecContext, v: &BoundVacuum) -> Result<()> {
         return Ok(());
     }
     // The lock of the schema is not waited for, since PostgreSQL has none: what another session keeps, the next VACUUM records.
-    if cx.txn.try_lock_ddl(true)? {
+    if cx.txn.try_lock_ddl(true)? && !cx.txn.catalog_moved_on()? {
         crate::ddl_driver::run_ddl(cx, move |d| d.set_database_frozen_xids(database, catalogs, all))?;
     }
     Ok(())

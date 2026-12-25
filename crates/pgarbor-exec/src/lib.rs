@@ -145,6 +145,7 @@ pub mod session_fns;
 mod xml_map;
 mod sort_space;
 pub mod sortutil;
+mod spill;
 mod store_space;
 pub mod spi;
 pub mod temp;

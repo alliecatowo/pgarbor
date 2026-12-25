@@ -1,6 +1,7 @@
 //! UNION / INTERSECT / EXCEPT planning (PLN-10). PG references: `optimizer/prep/prepunion.c`
 //! (`plan_set_operations`, `generate_union_paths`, `generate_nonunion_paths`, `recurse_set_operations`),
 //! `plan/createplan.c` (`create_append_plan`, `create_setop_plan`), `nodeSetOp.c`.
+//! Ported under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
 //!
 //! ## Logical build (`build_setop`)
 //! For `QueryBody::SetOp(SetOpBody { op, all, left, right, types })`:
@@ -170,6 +171,56 @@ pub(crate) fn children(st: &mut PlannerState, inputs: &[&LogicalPlan], collation
     Ok(out)
 }
 
+fn has_outer_refs(lp: &LogicalPlan) -> bool {
+    let mut found = false;
+    let check = |e: &BoundExpr, out: &mut bool| {
+        if !*out {
+            *out = e.any(&mut |x| matches!(&x.kind, ExprKind::Column(c) if c.levels_up > 0));
+        }
+    };
+    match &lp.node {
+        LogicalNode::Scan(s) => {
+            s.quals.iter().for_each(|q| check(q, &mut found));
+            if let crate::logical::ScanSource::Subquery(child) = &s.source {
+                found |= has_outer_refs(child);
+            }
+        }
+        LogicalNode::Filter(f) => {
+            f.quals.iter().for_each(|q| check(q, &mut found));
+            found |= has_outer_refs(&f.input);
+        }
+        LogicalNode::Join(j) => {
+            j.quals.iter().for_each(|q| check(q, &mut found));
+            found |= has_outer_refs(&j.left) || has_outer_refs(&j.right);
+        }
+        LogicalNode::Project(p) => {
+            p.exprs.iter().for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&p.input);
+        }
+        LogicalNode::Sort(s) => {
+            s.keys.iter().for_each(|k| check(&k.expr, &mut found));
+            found |= has_outer_refs(&s.input);
+        }
+        LogicalNode::Limit(l) => {
+            l.count.iter().chain(&l.offset).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&l.input);
+        }
+        LogicalNode::Distinct(d) => found |= has_outer_refs(&d.input),
+        LogicalNode::Aggregate(a) => {
+            a.group_exprs.iter().chain(&a.aggrefs).chain(&a.having).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&a.input);
+        }
+        LogicalNode::Window(w) => {
+            w.partition_by.iter().chain(w.order_by.iter().map(|k| &k.expr)).chain(&w.funcs).for_each(|e| check(e, &mut found));
+            found |= has_outer_refs(&w.input);
+        }
+        LogicalNode::SetOp(s) => found |= has_outer_refs(&s.left) || has_outer_refs(&s.right),
+        LogicalNode::LockRows(l) => found |= has_outer_refs(&l.input),
+        LogicalNode::BindCtes(b) => found |= has_outer_refs(&b.input),
+    }
+    found
+}
+
 fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: bool) -> Result<Child> {
     let spec = |expr: BoundExpr| SortKeySpec { expr, descending: false, nulls_first: false, collation: 0, using_op: None };
     let columns: Vec<SortKeySpec> = collated(lp.vars.clone(), collations).into_iter().map(spec).collect();
@@ -186,6 +237,12 @@ fn child(st: &mut PlannerState, lp: &LogicalPlan, collations: &[Oid], sorts: boo
             if let Some(sorted) = crate::upper::in_order(st, lp, &rel, path, &keys, None)? {
                 all.add(sorted);
             }
+        }
+    }
+    // PG `build_setop_child_paths`: propagate the cheapest partial path when parallel-safe and non-lateral.
+    if st.parallel_mode_ok && rel.consider_parallel && !has_outer_refs(lp) {
+        if let Some(partial) = rel.partial.first() {
+            all.add_partial(Path::clone(partial));
         }
     }
     let groups = match has_groups(lp) {
@@ -223,7 +280,16 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
         }
         inputs.push(Input { rel, keys });
     }
-    crate::append::paths(st, &inputs, goal, shape)
+    let mut rel = crate::append::paths(st, &inputs, goal, shape)?;
+    // PG `generate_union_paths` for UNION ALL: also offer Gather over the partial/parallel Append path.
+    if st.parallel_mode_ok && rel.consider_parallel {
+        if let Some(papath) = rel.partial.first().cloned() {
+            if let Some(gpath) = crate::append::gather_path(st, &papath) {
+                rel.add(gpath);
+            }
+        }
+    }
+    Ok(rel)
 }
 
 /// The output columns of a set operation: those of its left input under the common collations.
@@ -542,5 +608,15 @@ mod tests {
         }
         assert_eq!(node.out[0].name, "a");
         Ok(())
+    }
+
+    #[test]
+    fn has_outer_refs_detects_correlated_setop_child() {
+        let mut lp = leaf_plan(&["a"], &[TypeId::INT4]);
+        assert!(!has_outer_refs(&lp));
+        if let LogicalNode::Scan(ref mut scan) = lp.node {
+            scan.quals.push(BoundExpr::column(1, 1, 1, TypeId::INT4));
+        }
+        assert!(has_outer_refs(&lp));
     }
 }

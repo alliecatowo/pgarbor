@@ -31,3 +31,6 @@ pub(super) mod seg;
 pub(super) mod tsm_system_rows;
 pub(super) mod tsm_system_time;
 pub(super) mod pg_stat_statements;
+pub(super) mod bloom;
+pub(super) mod intagg;
+pub(super) mod postgres_fdw;

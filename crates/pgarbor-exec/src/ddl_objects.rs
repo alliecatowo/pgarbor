@@ -342,7 +342,7 @@ fn fold_part(ex: &mut Executor, e: &BoundExpr, case_bound: bool) -> Result<()> {
 
 /// Whether `e` depends on a row, or is not folded by PG at all, given whether `CaseTestValue` is a constant.
 /// A domain coercion is never folded (`CoerceToDomain`: its checks run at execution).
-fn varies(e: &BoundExpr, case_bound: bool) -> bool {
+pub(crate) fn varies(e: &BoundExpr, case_bound: bool) -> bool {
     e.volatility() != Volatility::Immutable
         || e.any(&mut |n| match &n.kind {
             ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Param(_) | ExprKind::SubLink(_) | ExprKind::CoerceToDomain(_) => true,
@@ -724,14 +724,46 @@ pub fn exec_comment(cx: &mut ExecContext, addr: &ObjectAddress, text: Option<&st
     ddl_command(cx, "COMMENT", |ddl| ddl.comment_on(addr, text))
 }
 
+/// PG `ExecGrant_Relation`: when a target relation vanished from `pg_class` while GRANT/REVOKE
+/// waited, report `cache lookup failed for relation <oid>` instead of retrying into 42P01.
+fn grant_lost_wait(cx: &ExecContext, targets: &[Oid], err: PgError) -> PgError {
+    if !is_catalog_retry(&err) || targets.is_empty() {
+        return err;
+    }
+    let latest = match pgarbor_catalog::persist::load_data(&LatestCatalog { txn: &*cx.txn }) {
+        Ok(data) => data,
+        Err(e) => return e,
+    };
+    let seen = cx.se.env.snapshot().data();
+    for &oid in targets {
+        let existed =
+            seen.relations.contains_key(&oid) || seen.sequences.contains_key(&oid) || seen.indexes.contains_key(&oid);
+        let exists = latest.relations.contains_key(&oid)
+            || latest.sequences.contains_key(&oid)
+            || latest.indexes.contains_key(&oid);
+        if existed && !exists {
+            return pgarbor_catalog::errors::cache_lookup_failed("relation", oid);
+        }
+    }
+    err
+}
+
 pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Result<ExecResult> {
     let tag = if revoke { "REVOKE" } else { "GRANT" };
-    for spec in specs {
-        if let pgarbor_catalog::ddl::spec::GrantTarget::Object(address) = &spec.target
-            && address.class == pgarbor_catalog::model::ObjClass::Relation
-        {
-            crate::rel_locks::lock_relation(cx, address.oid, pgarbor_core::locks::LockMode::AccessShare)?;
-        }
+    let targets: Vec<Oid> = specs
+        .iter()
+        .filter_map(|spec| match &spec.target {
+            pgarbor_catalog::ddl::spec::GrantTarget::Object(address)
+                if address.class == pgarbor_catalog::model::ObjClass::Relation =>
+            {
+                Some(address.oid)
+            }
+            _ => None,
+        })
+        .collect();
+    for &oid in &targets {
+        crate::rel_locks::lock_relation(cx, oid, pgarbor_core::locks::LockMode::AccessShare)
+            .map_err(|e| grant_lost_wait(cx, &targets, e))?;
     }
     ddl_command(cx, tag, |ddl| {
         for spec in specs {
@@ -739,6 +771,7 @@ pub fn exec_grant(cx: &mut ExecContext, specs: &[GrantSpec], revoke: bool) -> Re
         }
         Ok(())
     })
+    .map_err(|e| grant_lost_wait(cx, &targets, e))
 }
 
 /// `GRANT` / `REVOKE .. ON PARAMETER ..`. Every name of a GRANT is checked before the roles and privileges;
@@ -813,6 +846,11 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         crate::rel_locks::lock_queried(cx, &query.depends_on, true)?;
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
+    let folded_usable = if concurrently {
+        crate::ctas::has_usable_matview_index(cx, view).unwrap_or(false)
+    } else {
+        false
+    };
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
@@ -827,7 +865,15 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
                     ));
                 }
             }
-            ddl.check_refresh_concurrently(view)?;
+            ddl.check_refresh_concurrently_with(view, |ix| {
+                pgarbor_catalog::ddl::view::is_usable_unique_index(ix)
+                    || (folded_usable
+                        && ix.unique
+                        && ix.immediate
+                        && ix.valid
+                        && !ix.keys.is_empty()
+                        && ix.keys.iter().all(|k| matches!(k.column, Some(a) if a > 0)))
+            })?;
         }
         ddl.refresh_matview(view, with_data)
     })?;
