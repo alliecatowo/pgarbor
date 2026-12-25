@@ -141,6 +141,10 @@ fn null_error(what: &str) -> PgError {
 /// Domain constraints (NOT NULL / CHECK) are NOT checked here: the executor checks them.
 pub fn input(ctx: &IoCtx, ty: TypeId, s: &str) -> Result<Datum> {
     let (info, ty) = info_for(ctx, ty)?;
+    // PG `pg_node_tree_in`: only the server makes these values.
+    if info.input == "pg_node_tree_in" {
+        return Err(PgError::new(pgarbor_common::SqlState::FEATURE_NOT_SUPPORTED, "cannot accept a value of type pg_node_tree"));
+    }
     if let Some(native) = crate::native_io::by_input(info.input) {
         return (native.parse)(s);
     }

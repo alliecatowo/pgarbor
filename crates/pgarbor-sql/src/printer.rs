@@ -17,9 +17,12 @@ use crate::binder::routine::reprint_body;
 use crate::binder::rule_ddl::reprint_rule;
 use crate::binder::stored::{
     bind_relation_expr, deparse_domain_check, print_converted_expr, print_relation_expr, table_expr_scope,
+    with_transition_scope,
 };
 use crate::deparse::DeparseOptions;
+use crate::nodetree::TreeWriter;
 use crate::parser::parse_expr_text;
+use pgarbor_types::Datum;
 use crate::rewrite::{bind_view_with, with_binder};
 
 /// Installed in every session environment (`CatalogEnv::with_printer`).
@@ -37,6 +40,22 @@ impl DefinitionPrinter for SqlPrinter {
             printed => printed,
         };
         printed.map_err(unplaced)
+    }
+
+    fn node_tree(&self, env: &CatalogEnv, owner: TextOwner<'_>, stored: &StoredExpr, target: Option<TypeId>) -> Result<String> {
+        // As `print`: the text is bound with the names it was written with, and takes no privilege.
+        let reader = env.with_full_privileges();
+        let written = tree_as(&reader.for_stored_text(&stored.sql, &stored.depends_on), env, owner, stored, target);
+        match written {
+            Err(_) if stored.depends_on.is_empty() => tree_as(&reader, env, owner, stored, target),
+            written => written,
+        }
+    }
+
+    fn const_node(&self, env: &CatalogEnv, value: &Datum, ty: TypeId, collation: Oid) -> Result<String> {
+        let own = env.type_info(ty.oid).map_or(0, |t| t.collation);
+        let collation = if collation == 0 { own } else { collation };
+        TreeWriter::new(env, Vec::new(), false).constant(value, ty, collation)
     }
 
     fn restyle(&self, env: &CatalogEnv, rel: Oid, text: &str, style: PrintStyle) -> Result<String> {
@@ -169,6 +188,59 @@ fn print_as(
                 reprint_body(b, env, f, stored, &io)
             }
             TextOwner::View(_) => Err(PgError::internal("a view query is printed by itself")),
+        }
+    })
+}
+
+/// `stored` bound with the names of `names` and written as a `pg_node_tree`.
+fn tree_as(
+    names: &CatalogEnv,
+    env: &CatalogEnv,
+    owner: TextOwner<'_>,
+    stored: &StoredExpr,
+    target: Option<TypeId>,
+) -> Result<String> {
+    let sql = stored.sql.as_str();
+    let _casts = names.enter_stored_casts(stored);
+    with_binder(names, sql, |b: &mut Binder| {
+        b.storing_definition = true;
+        let converted = |b: &mut Binder, bound: BoundExpr| match &target {
+            Some(to) if to.oid != bound.ty.oid || to.typmod != bound.ty.typmod => {
+                let arg = BoundArg::new(bound, None);
+                coerce_strict(b, &arg, to.clone(), CastContext::Assignment, CoercionForm::Implicit)
+            }
+            _ => Ok(bound),
+        };
+        match owner {
+            TextOwner::Relation(oid) => {
+                let bound = bind_relation_expr(b, &parse_expr_text(sql)?, oid, policy_ctx())?;
+                let bound = converted(b, bound)?;
+                TreeWriter::new(env, vec![relation(env, oid)?], false).expr(&bound)
+            }
+            TextOwner::Constant | TextOwner::Argument(_) => {
+                let bound = bind_expr(b, &parse_expr_text(sql)?, policy_ctx())?;
+                let bound = converted(b, bound)?;
+                TreeWriter::new(env, Vec::new(), false).expr(&bound)
+            }
+            TextOwner::Domain(oid) => {
+                let base = match env.snapshot().type_obj(oid).map(|t| &t.def) {
+                    Some(TypeDef::Domain { base, .. }) => base.clone(),
+                    _ => return Err(PgError::internal(format!("type {oid} is not a domain"))),
+                };
+                table_expr_scope(b, "domain", &[("value".to_string(), base)])?;
+                let bound = parse_expr_text(sql).and_then(|ast| bind_expr(b, &ast, ExprCtx::check()));
+                b.scopes.pop();
+                TreeWriter::new(env, Vec::new(), true).expr(&bound?)
+            }
+            TextOwner::Trigger(oid) => {
+                let rel = relation(env, oid)?;
+                let ast = parse_expr_text(sql)?;
+                let bound = with_transition_scope(b, rel, None, |b| bind_expr(b, &ast, ExprCtx::check()))?;
+                TreeWriter::new(env, vec![rel, rel], false).expr(&bound)
+            }
+            TextOwner::Routine(_) | TextOwner::View(_) => {
+                Err(PgError::unimplemented("DDL-NODE-TREE", "pg_node_tree of a query is not supported"))
+            }
         }
     })
 }
