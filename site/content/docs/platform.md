@@ -42,6 +42,14 @@ Open **Teams** in your private workspace and check the displayed hostname. Choos
 
 If your browser blocks new tabs, save a database copy and copy out any SQL text before choosing **Leave and sign in**. The public playground has no account requirement. Operators can configure [Vercel sign-in with workload identity](https://github.com/alliecatowo/pgarbor/tree/main/console#sign-in-with-vercel) for a single directory or [workplace identity](https://github.com/alliecatowo/pgarbor/tree/main/console#workplace-sign-in-with-openid-connect) for separate customer domains.
 
+## Sign out other browsers
+
+On a private deployment, open **Teams → Sessions**. Check **This session** before continuing. The list covers your account across all organizations on this host. Browser names are estimates. Sign-in and expiry times use your local time zone.
+
+Choose **Sign out other sessions → Confirm sign-out** to keep this browser signed in and end the others. Choose **Refresh** to check the result. If the list requires a fresh login, save your work and sign in again.
+
+Other sessions lose access on their next authenticated request. This cannot remove downloaded files or data already open in a browser. If you lost a device, also sign it out at your identity provider so it cannot immediately sign back in.
+
 ## Join an invitation-only workspace
 
 Ask your administrator for the private console URL and confirm which email they invited. Open **Teams** on that host and sign in with the matching verified email. PGArbor shows pending invitations in the console. No invitation email is sent.
