@@ -2520,52 +2520,6 @@ fn map_expr_to_member(child: &PlanNode, e: &BoundExpr) -> Option<BoundExpr> {
         .ok()
 }
 
-/// Collect base-table row-identity columns (`ctid` for user heap/partitioned tables, plus `tableoid`
-/// for inherited ones) from scans beneath a triggered view's DML input join (`returning:787`).
-fn collect_view_base_identities(
-    st: &PlannerState<'_>,
-    node: &PlanNode,
-    level: u32,
-    rowids: &mut Vec<(u32, BoundExpr)>,
-    tableoids: &mut Vec<(u32, BoundExpr)>,
-) {
-    let table_oid = match &node.kind {
-        NodeKind::SeqScan(s) => Some(s.table.oid),
-        NodeKind::IndexScan(s) => Some(s.table.oid),
-        NodeKind::BitmapHeapScan(s) => Some(s.table.oid),
-        _ => None,
-    };
-    if let Some(oid) = table_oid
-        && oid >= pgarbor_common::FIRST_NORMAL_OID
-        && node.level == level
-        && let Some(rt) = node.vars.iter().find_map(|v| match &v.kind {
-            ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0 => Some(c.rt_index),
-            _ => None,
-        })
-    {
-        let snap = st.ctx.env.snapshot();
-        if let Some(rel) = snap.relation(oid)
-            && matches!(
-                rel.kind,
-                pgarbor_catalog::model::RelKind::Table | pgarbor_catalog::model::RelKind::PartitionedTable
-            )
-        {
-            if !rowids.iter().any(|(r, _)| *r == rt) {
-                rowids.push((rt, BoundExpr::column(0, rt, crate::planner::ROWID_ATTNUM, TypeId::TID)));
-            }
-            let inherited = rel.kind == pgarbor_catalog::model::RelKind::PartitionedTable
-                || rel.had_subclass
-                || !snap.inheritance_children(oid).is_empty();
-            if inherited && !tableoids.iter().any(|(r, _)| *r == rt) {
-                tableoids.push((rt, BoundExpr::column(0, rt, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID)));
-            }
-        }
-    }
-    for child in node.children() {
-        collect_view_base_identities(st, child, level, rowids, tableoids);
-    }
-}
-
 /// Pruned `Output:` and propagated column set for an `UPDATE` or `DELETE` whose input is a join
 /// (`Nested Loop`, `Hash Join`, `Merge Join`), returning `(top_output, needed_cols)`.
 fn dml_join_output(
@@ -2631,19 +2585,6 @@ fn dml_join_output(
             if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::build_dml::TABLEOID_ATTNUM) {
                 push_unique(&mut output, v.clone());
             }
-        }
-        // PG's `preprocess_rowmarks` also attaches `ROW_MARK_REFERENCE` `ctid` (and `tableoid` for
-        // inherited base tables) to base scans under an `INSTEAD OF` view join (`returning:787`).
-        let mut base_rowids = Vec::new();
-        let mut base_tableoids = Vec::new();
-        collect_view_base_identities(st, child, terms_level(child), &mut base_rowids, &mut base_tableoids);
-        base_rowids.sort_by_key(|(rt, _)| *rt);
-        base_tableoids.sort_by_key(|(rt, _)| *rt);
-        for (_, e) in base_rowids {
-            push_unique(&mut output, e);
-        }
-        for (_, e) in base_tableoids {
-            push_unique(&mut output, e);
         }
         let mut needed = columns_of(&output);
         let mut add_expr = |e: &BoundExpr| {

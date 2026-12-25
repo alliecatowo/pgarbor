@@ -1,6 +1,6 @@
 //! The names EXPLAIN gives to the tables of a plan (PG `select_rtable_names_for_explain`, `ruleutils.c`
 //! `set_rtable_names`), and which member of an inheritance tree stands for its parent in an expression.
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use pgarbor_sql::ir::{BoundExpr, ExprKind, FrameBound};
 
@@ -453,23 +453,37 @@ fn is_nested_rel_append(
     }
 }
 
+fn insert_ordered(buckets: &mut Vec<(u32, BTreeSet<u32>)>, level: u32, iter: impl Iterator<Item = u32>) {
+    if let Some((_, set)) = buckets.iter_mut().find(|(lvl, _)| *lvl == level) {
+        set.extend(iter);
+    } else {
+        buckets.push((level, iter.collect()));
+    }
+}
+
 struct NameCollector<'a> {
     enable_pwa: bool,
     range_names: &'a [Vec<(String, Vec<String>)>],
     append_rels: &'a BTreeMap<(u32, u32), crate::inherit::AppendRel>,
     skip_append_rels: HashSet<*const PlanNode>,
-    primary: BTreeMap<u32, BTreeSet<u32>>,
+    root_level: u32,
+    root_entries: BTreeSet<u32>,
+    primary: Vec<(u32, BTreeSet<u32>)>,
+    union_all_primary: BTreeMap<u32, BTreeSet<u32>>,
     deferred: BTreeMap<u32, BTreeSet<u32>>,
-    cte_entries: BTreeMap<u32, BTreeSet<u32>>,
-    pending_subplans: Vec<u32>,
-    pending_ctes: Vec<u32>,
+    cte_entries: Vec<(u32, BTreeSet<u32>)>,
+    subplan_entries: Vec<(u32, BTreeSet<u32>)>,
+    pending_subplans: VecDeque<u32>,
+    pending_ctes: VecDeque<u32>,
 }
 
 #[derive(Clone, Copy)]
 enum Bucket {
     Primary,
+    UnionAll,
     Deferred,
     Cte,
+    SubPlan,
 }
 
 impl<'a> NameCollector<'a> {
@@ -478,12 +492,14 @@ impl<'a> NameCollector<'a> {
         if iter.peek().is_none() {
             return;
         }
-        let target = match bucket {
-            Bucket::Primary => &mut self.primary,
-            Bucket::Deferred => &mut self.deferred,
-            Bucket::Cte => &mut self.cte_entries,
-        };
-        target.entry(level).or_default().extend(iter);
+        match bucket {
+            Bucket::Primary if level == self.root_level => self.root_entries.extend(iter),
+            Bucket::Primary => insert_ordered(&mut self.primary, level, iter),
+            Bucket::UnionAll => self.union_all_primary.entry(level).or_default().extend(iter),
+            Bucket::Deferred => self.deferred.entry(level).or_default().extend(iter),
+            Bucket::Cte => insert_ordered(&mut self.cte_entries, level, iter),
+            Bucket::SubPlan => insert_ordered(&mut self.subplan_entries, level, iter),
+        }
     }
 
     fn walk(&mut self, node: &PlanNode, bucket: Bucket) {
@@ -493,7 +509,9 @@ impl<'a> NameCollector<'a> {
         if let NodeKind::BindCtes(b) = &node.kind {
             self.pending_ctes.extend(b.binds.iter().map(|bind| bind.cte_id));
         }
-        owned_exec_subplan_ids(node, &mut self.pending_subplans);
+        let mut subplans = Vec::new();
+        owned_exec_subplan_ids(node, &mut subplans);
+        self.pending_subplans.extend(subplans);
 
         // PG `flatten_simple_union_all` (`prepjointree.c:3097`) keeps the outer subquery RTE as the
         // flattened `Append`'s `apprelids`, so it consumes the base alias before the child scans.
@@ -546,6 +564,7 @@ impl<'a> NameCollector<'a> {
                 Bucket::Primary if union_all && is_nested_rel_append(self.range_names, self.append_rels, child) => {
                     Bucket::Deferred
                 }
+                Bucket::Primary if union_all => Bucket::UnionAll,
                 other => other,
             };
             self.walk(child, child_bucket);
@@ -557,44 +576,35 @@ impl<'a> NameCollector<'a> {
 /// number. Entries are named in query-level (`rtable`) order, then by their place within the level.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
     let enable_pwa = st.ctx.options.enable_partitionwise_aggregate;
+    let root_level = root.level;
     let mut skip_append_rels: HashSet<*const PlanNode> = HashSet::new();
-    let (primary, deferred, cte_entries) = {
+    let (root_entries, primary, union_all_primary, deferred, cte_entries, subplan_entries) = {
         let mut collector = NameCollector {
             enable_pwa,
             range_names: &st.range_names,
             append_rels: &st.append_rels,
             skip_append_rels: HashSet::new(),
-            primary: BTreeMap::new(),
+            root_level,
+            root_entries: BTreeSet::new(),
+            primary: Vec::new(),
+            union_all_primary: BTreeMap::new(),
             deferred: BTreeMap::new(),
-            cte_entries: BTreeMap::new(),
-            pending_subplans: Vec::new(),
-            pending_ctes: Vec::new(),
+            cte_entries: Vec::new(),
+            subplan_entries: Vec::new(),
+            pending_subplans: VecDeque::new(),
+            pending_ctes: VecDeque::new(),
         };
         collector.walk(root, Bucket::Primary);
-        // Drain subplans reachable from `root` before CTE bodies (PG `plannedstmt->rtable` places main
-        // query RTEs ahead of CTE subqueries, e.g. `with.out:936`: `CTE Scan on test` before `WorkTable Scan on test test_1`).
-        // Uncorrelated (`n_params == 0`) subplans are printed as fallback blocks by `explain_fmt.rs`;
-        // correlated subplans referenced only inside `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
-        for (i, sub) in st.subplans.iter().enumerate() {
-            if sub.n_params == 0 {
-                collector.pending_subplans.push(i as u32);
-            }
-        }
-        let mut visited_subplans = HashSet::new();
-        while let Some(sub_id) = collector.pending_subplans.pop() {
-            let idx = sub_id as usize;
-            if !visited_subplans.insert(idx) {
-                continue;
-            }
-            if let Some(sub) = st.subplans.get(idx) {
-                collector.walk(&sub.plan, Bucket::Primary);
-            }
-        }
+        // Save main-query subplans so CTE bodies are drained first in FIFO order (matching PG 18.7
+        // `planner.c:568-575`: `CTE x` claims bare `returning_e2` ahead of `SubPlan 2`/`SubPlan 3`
+        // in `returning:1023`, while root-level `CTE Scan on test` stays ahead of `WorkTable Scan`).
+        let root_subplans = std::mem::take(&mut collector.pending_subplans);
         collector.pending_ctes.extend(0..st.ctes.len() as u32);
         let mut visited_ctes = HashSet::new();
+        let mut visited_subplans = HashSet::new();
         loop {
             let mut progressed = false;
-            while let Some(cte_id) = collector.pending_ctes.pop() {
+            while let Some(cte_id) = collector.pending_ctes.pop_front() {
                 let idx = cte_id as usize;
                 if !visited_ctes.insert(idx) {
                     continue;
@@ -610,7 +620,7 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                     }
                 }
             }
-            while let Some(sub_id) = collector.pending_subplans.pop() {
+            while let Some(sub_id) = collector.pending_subplans.pop_front() {
                 let idx = sub_id as usize;
                 if !visited_subplans.insert(idx) {
                     continue;
@@ -624,14 +634,68 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 break;
             }
         }
+        // Drain main-query subplans in FIFO order; uncorrelated (`n_params == 0`) subplans are printed
+        // as fallback blocks by `explain_fmt.rs`, while correlated subplans referenced only inside
+        // `GROUPING(...)` are never executed and skipped (`groupingsets:2405,2455`).
+        collector.pending_subplans.extend(root_subplans);
+        for (i, sub) in st.subplans.iter().enumerate() {
+            if sub.n_params == 0 {
+                collector.pending_subplans.push_back(i as u32);
+            }
+        }
+        loop {
+            let mut progressed = false;
+            while let Some(sub_id) = collector.pending_subplans.pop_front() {
+                let idx = sub_id as usize;
+                if !visited_subplans.insert(idx) {
+                    continue;
+                }
+                if let Some(sub) = st.subplans.get(idx) {
+                    progressed = true;
+                    collector.walk(&sub.plan, Bucket::SubPlan);
+                }
+            }
+            while let Some(cte_id) = collector.pending_ctes.pop_front() {
+                let idx = cte_id as usize;
+                if !visited_ctes.insert(idx) {
+                    continue;
+                }
+                if let Some(cte) = st.ctes.get(idx) {
+                    progressed = true;
+                    match &cte.body {
+                        CteBodyPlan::Query(n) | CteBodyPlan::Modify(n) => collector.walk(n, Bucket::Cte),
+                        CteBodyPlan::Recursive { non_recursive, recursive, .. } => {
+                            collector.walk(non_recursive, Bucket::Cte);
+                            collector.walk(recursive, Bucket::Cte);
+                        }
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
         skip_append_rels = collector.skip_append_rels;
-        (collector.primary, collector.deferred, collector.cte_entries)
+        (
+            collector.root_entries,
+            collector.primary,
+            collector.union_all_primary,
+            collector.deferred,
+            collector.cte_entries,
+            collector.subplan_entries,
+        )
     };
     let _ = skip_append_rels;
     // How often a number was put behind each name.
     let mut names: HashMap<String, u32> = HashMap::new();
     let mut given: HashMap<(u32, u32), String> = HashMap::new();
-    for (level, entries) in primary.into_iter().chain(deferred).chain(cte_entries) {
+    for (level, entries) in std::iter::once((root_level, root_entries))
+        .chain(primary)
+        .chain(union_all_primary)
+        .chain(deferred)
+        .chain(cte_entries)
+        .chain(subplan_entries)
+    {
         for rt in entries {
             if given.contains_key(&(level, rt)) {
                 continue;

@@ -693,8 +693,10 @@ fn plpgsql_evaluator(
             result_ty,
             collation,
         ) {
-            Ok(pgarbor_exec::plfunc::CallOutput::Scalar(d)) => Some(d),
-            Ok(pgarbor_exec::plfunc::CallOutput::Set(_)) | Err(_) => None,
+            Ok(pgarbor_exec::plfunc::CallOutput::Scalar(d)) if cx.se.take_notices().is_empty() => Some(d),
+            Ok(pgarbor_exec::plfunc::CallOutput::Scalar(_))
+            | Ok(pgarbor_exec::plfunc::CallOutput::Set(_))
+            | Err(_) => None,
         }
     })
 }

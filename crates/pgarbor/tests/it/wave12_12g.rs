@@ -70,6 +70,18 @@ fn plpgsql_immutable_constant_folding_and_guards() {
     assert!(p_tbl.contains("f_imm_reads_table()"), "table-reading function must fail closed to runtime:\n{p_tbl}");
     assert_eq!(rows(&mut s, "SELECT a FROM t WHERE a = f_imm_reads_table()"), vec![vec![Datum::Int4(2)]]);
 
+    // `plpgsql:4262`: an IMMUTABLE STRICT function that emits a NOTICE must defer to runtime.
+    execute(
+        &mut s,
+        "CREATE FUNCTION f_imm_notice(i int) RETURNS int AS $$ BEGIN RAISE NOTICE 'non-variadic function called'; RETURN i; END; $$ LANGUAGE plpgsql IMMUTABLE STRICT",
+    );
+    let res = s.simple_query("SELECT f_imm_notice(10)").expect("notice query");
+    let notices: Vec<&str> = res.iter().flat_map(|o| &o.notices).map(|n| n.message.as_str()).collect();
+    assert!(
+        notices.iter().any(|m| m.contains("non-variadic function called")),
+        "expected NOTICE from f_imm_notice(10), got {notices:?}"
+    );
+
     drop(s);
     db.close().expect("close");
     drop(db);

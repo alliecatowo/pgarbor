@@ -218,3 +218,80 @@ fn recursive_cte_keeps_bare_alias_on_outer_cte_scan() {
     assert!(plan.contains("->  CTE Scan on test\n"), "plan:\n{plan}");
     assert!(plan.contains("->  WorkTable Scan on test test_1\n"), "plan:\n{plan}");
 }
+
+/// `union:370, 458`: `SetOp` children are named in plan-traversal order so the first scanned
+/// child keeps bare `tenk1` and the second gets `tenk1_1`.
+#[test]
+fn union_setop_intersect_names_children_in_plan_order() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE tenk1 (unique1 int PRIMARY KEY, fivethous int);
+         INSERT INTO tenk1 SELECT i, i % 50 FROM generate_series(1, 200) i;
+         ANALYZE tenk1;",
+    );
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN (COSTS OFF)
+         SELECT count(*) FROM (SELECT unique1 FROM tenk1 INTERSECT SELECT fivethous FROM tenk1) ss;",
+    );
+    let first = plan.find("on tenk1").expect("first tenk1 scan");
+    let second = plan[first + 8..].find("on tenk1").map(|i| first + 8 + i).expect("second tenk1 scan");
+    assert!(plan[first..second].contains("on tenk1\n") || plan[first..second].ends_with("on tenk1"), "plan:\n{plan}");
+    assert!(plan[second..].contains("on tenk1 tenk1_1"), "plan:\n{plan}");
+}
+
+/// `privileges:590`: `security_barrier` view scans are named in plan-traversal order so the first
+/// scanned `atest12` (under `Subquery Scan on y`) keeps bare `atest12` and the second gets `atest12_1`.
+#[test]
+fn privileges_security_barrier_names_children_in_plan_order() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE atest12 (a int, b int);
+         INSERT INTO atest12 SELECT i, i FROM generate_series(1, 20) i;
+         ANALYZE atest12;
+         CREATE VIEW atest12sbv WITH (security_barrier = true) AS SELECT * FROM atest12 WHERE b < 5;
+         SET enable_hashjoin = off;
+         SET enable_mergejoin = off;",
+    );
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN (COSTS OFF)
+         SELECT * FROM atest12sbv x, atest12sbv y WHERE x.a = y.b AND abs(y.a) < 5;",
+    );
+    let first = plan.find("Seq Scan on atest12").expect("first atest12 scan");
+    let rest = &plan[first + "Seq Scan on atest12".len()..];
+    assert!(rest.starts_with('\n'), "expected bare atest12 first, plan:\n{plan}");
+    assert!(rest.contains("Seq Scan on atest12 atest12_1"), "plan:\n{plan}");
+}
+
+/// `returning:1023`: CTE bodies are named in FIFO order ahead of main-query `SubPlan`s so `CTE x`
+/// claims bare `returning_e2`, `SubPlan 2` gets `returning_e2_1`, and `SubPlan 3` gets `returning_e2_2`.
+#[test]
+fn returning_1023_cte_named_before_subplans_in_fifo_order() {
+    let db = Database::in_memory().expect("in_memory");
+    let mut s = session(&db, "main");
+    execute(
+        &mut s,
+        "CREATE TABLE returning_e1 (k int, c int);
+         CREATE TABLE returning_e2 (k int, c int);",
+    );
+    let plan = explain_text(
+        &mut s,
+        "EXPLAIN (VERBOSE, COSTS OFF)
+         WITH x AS (UPDATE returning_e2 SET c = c + 1 RETURNING WITH (OLD AS o, NEW AS n) o.k)
+         UPDATE returning_e1 SET c = c + 1
+           RETURNING WITH (OLD AS p, NEW AS q) p.c,
+             (SELECT count(*) FROM returning_e2 WHERE returning_e2.c = p.c) AS m,
+             (SELECT count(*) FROM returning_e2 WHERE returning_e2.c = q.c) AS m2;",
+    );
+    let cte = plan.find("CTE x\n").expect("CTE x");
+    let sp2 = plan.find("SubPlan 2\n").expect("SubPlan 2");
+    let sp3 = plan.find("SubPlan 3\n").expect("SubPlan 3");
+    assert!(plan[cte..sp2].contains("Update on public.returning_e2\n"), "plan:\n{plan}");
+    assert!(plan[sp2..sp3].contains("Seq Scan on public.returning_e2 returning_e2_1\n"), "plan:\n{plan}");
+    assert!(plan[sp3..].contains("Seq Scan on public.returning_e2 returning_e2_2\n"), "plan:\n{plan}");
+}
