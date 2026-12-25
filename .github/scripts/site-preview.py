@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 # https://polyformproject.org/licenses/small-business/1.0.0
-"""Deploy static files only to the dedicated preview project and retire stale revisions."""
+"""Deploy approved site artifacts to the dedicated preview project and retire stale revisions."""
 import json
 import os
 from pathlib import Path
@@ -42,22 +42,37 @@ def previous():
 
 def publish():
     root = Path(env["RUNNER_TEMP"]) / "preview"
-    # Use the Build Output API. Never execute artifact contents, even as Vercel config.
+    # The GitHub job never builds PR code. Only the isolated preview project builds Next.
+    source = (root / "app/page.tsx").is_file()
+    extensions = {".js", ".css", ".html", ".png", ".svg", ".woff2", ".wasm", ".txt"}
+    if source:
+        extensions |= {".tsx", ".ts", ".json", ".yaml", ".md", ".mjs"}
+    inputs = {"package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json", "next.config.ts"}
     for path in root.rglob("*"):
         rel = path.relative_to(root)
         if path.is_symlink() or any(p.startswith(".") for p in rel.parts):
             raise ValueError("Invalid preview path")
-        if path.is_file() and path.suffix not in {".js", ".css", ".html", ".png", ".svg", ".woff2", ".wasm", ".txt"}:
+        if source and str(rel) not in inputs and rel.parts[0] not in {"app", "shared", "content", "public"}:
+            raise ValueError("Unexpected application input")
+        if path.is_file() and path.suffix not in extensions:
             raise ValueError("Unexpected preview file")
-    if not (root / "index.html").is_file():
-        raise ValueError("Missing preview entry point")
-    work = root.parent / "upload"
-    out = work / ".vercel/output"
-    out.mkdir(parents=True)
-    (out / "config.json").write_text(json.dumps({"version": 3}))
-    root.rename(out / "static")
+    if source:
+        if not all((root / name).is_file() for name in inputs):
+            raise ValueError("Incomplete Next.js source")
+        work = root
+        (work / "vercel.json").write_text(json.dumps({"framework": "nextjs"}))
+        flags = ["--archive=tgz"]
+    else:
+        if not (root / "index.html").is_file():
+            raise ValueError("Missing preview entry point")
+        work = root.parent / "upload"
+        out = work / ".vercel/output"
+        out.mkdir(parents=True)
+        (out / "config.json").write_text(json.dumps({"version": 3}))
+        root.rename(out / "static")
+        flags = ["--prebuilt"]
     result = subprocess.check_output([
-        "vercel", "deploy", "--prebuilt", "--environment", "preview", "--yes", "--project", project,
+        "vercel", "deploy", *flags, "--environment", "preview", "--yes", "--project", project,
         "--meta", f"pgarborPR={number}", "--meta", "revision=" + env["HEAD_REV"], "--json"
     ], cwd=work, text=True)
     data = json.loads(result)
