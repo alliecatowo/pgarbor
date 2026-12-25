@@ -23,8 +23,7 @@ fn set_search_path_placeholder_matches_pg187() {
         ("SHOW $1", "$1", 6),
         ("ALTER DATABASE postgres SET search_path = $1", "$1", 43),
     ] {
-        let out = sess.simple_query(sql);
-        let err = out.error.expect(sql);
+        let err = sess.simple_query(sql).expect_err(sql);
         assert_eq!(err.sqlstate.code(), "42601", "{sql}");
         assert_eq!(err.message, format!("syntax error at or near \"{near}\""), "{sql}");
         assert_eq!(err.position, Some(pos), "{sql}");
@@ -41,15 +40,13 @@ fn copy_format_json_matches_pg187() {
         ("COPY (SELECT 1) TO STDOUT (Format json)", "Format", 28),
         ("COPY (SELECT 1) TO STDOUT (FORMAT text, FORMAT json)", "FORMAT", 41),
     ] {
-        let out = sess.simple_query(sql);
-        let err = out.error.expect(sql);
+        let err = sess.simple_query(sql).expect_err(sql);
         assert_eq!(err.sqlstate.code(), "42601", "{sql}");
         assert_eq!(err.message, format!("syntax error at or near \"{near}\""), "{sql}");
         assert_eq!(err.position, Some(pos), "{sql}");
     }
 
-    let out = sess.simple_query("COPY (SELECT 1) TO STDOUT (FORMAT \"json\")");
-    let err = out.error.expect("quoted json format");
+    let err = sess.simple_query("COPY (SELECT 1) TO STDOUT (FORMAT \"json\")").expect_err("quoted json format");
     assert_eq!(err.sqlstate.code(), "22023");
     assert_eq!(err.message, "COPY format \"json\" not recognized");
 }
@@ -59,14 +56,12 @@ fn keyword_case_preserved_in_index_and_recursive_view_syntax_errors() {
     let (_dir, db) = temp_db();
     let mut sess = db.session("main", SessionOptions::default()).expect("session");
 
-    let out = sess.simple_query("CREATE INDEX IF NOT EXISTS on t (a)");
-    let err = out.error.expect("index syntax error");
+    let err = sess.simple_query("CREATE INDEX IF NOT EXISTS on t (a)").expect_err("index syntax error");
     assert_eq!(err.sqlstate.code(), "42601");
     assert_eq!(err.message, "syntax error at or near \"on\"");
     assert_eq!(err.position, Some(28));
 
-    let out = sess.simple_query("CREATE RECURSIVE VIEW v as SELECT 1");
-    let err = out.error.expect("recursive view syntax error");
+    let err = sess.simple_query("CREATE RECURSIVE VIEW v as SELECT 1").expect_err("recursive view syntax error");
     assert_eq!(err.sqlstate.code(), "42601");
     assert_eq!(err.message, "syntax error at or near \"as\"");
     assert_eq!(err.position, Some(25));

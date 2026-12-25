@@ -88,18 +88,20 @@ fn wave4_standby_replicate_read_restart_promote_and_fence() {
     }
 
     // 3. Simulate restart & promote: bump writer_id and writer_epoch, reset lineage history.
-    let promoted = Database::open(
-        &standby_path,
-        OpenOptions { read_only: false, verify: VerifyLevel::Full, ..OpenOptions::default() },
-    )
-    .unwrap();
-    let pseq = promoted.engine().container().commit_seq().0;
-    write_lineage_meta(&promoted, promoted_w2, 1, 0, &[(promoted_w2, pseq + 1)]);
     {
-        let mut s = promoted.session("main", SessionOptions::default()).unwrap();
-        s.simple_query("INSERT INTO ledger VALUES (3, 'promoted')").unwrap();
+        let promoted = Database::open(
+            &standby_path,
+            OpenOptions { read_only: false, verify: VerifyLevel::Full, ..OpenOptions::default() },
+        )
+        .unwrap();
+        let pseq = promoted.engine().container().commit_seq().0;
+        write_lineage_meta(&promoted, promoted_w2, 1, 0, &[(promoted_w2, pseq + 1)]);
+        {
+            let mut s = promoted.session("main", SessionOptions::default()).unwrap();
+            s.simple_query("INSERT INTO ledger VALUES (3, 'promoted')").unwrap();
+        }
+        promoted.close().unwrap();
     }
-    promoted.close().unwrap();
 
     // 4. Verify promoted file persists writes and fences stale primary writer_id/epoch.
     let reopened = Database::open(

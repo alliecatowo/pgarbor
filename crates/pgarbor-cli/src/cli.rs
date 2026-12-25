@@ -209,6 +209,21 @@ pub enum Command {
     /// Run a SQL dump or script into a branch.
     #[command(after_help = "Examples:\n  pgarbor import backup.sql --db app.pga --create\n  pgarbor import seed.sql --db app.pga --branch feature/login --single-transaction")]
     Import(ImportArgs),
+    /// Create a full or incremental physical backup of a database file.
+    #[command(after_help = "Examples:\n  pgarbor backup app.pga -o app.pgbak\n  pgarbor backup app.pga --incremental-from base.pgbak -o inc1.pgbak")]
+    Backup(crate::cmd::backup::BackupArgs),
+    /// Restore a database file from full/incremental backups and optional archive segments.
+    #[command(after_help = "Examples:\n  pgarbor restore --from app.pgbak -o restored.pga\n  pgarbor restore --from app.pgbak --archive-dir arcs -o pitr.pga")]
+    Restore(crate::cmd::restore::RestoreArgs),
+    /// Manage `.pgarc` archive segments.
+    #[command(after_help = "Examples:\n  pgarbor archive app.pga --dir arcs\n  pgarbor archive app.pga --dir arcs --prev arcs/seg-0001.pgarc")]
+    Archive(crate::cmd::archive::ArchiveArgs),
+    /// Run a read-only streaming standby follower against a PGArbor primary.
+    #[command(after_help = "Examples:\n  pgarbor standby --primary pgarbor-repl://127.0.0.1:5439 --data standby.pga --port 5433")]
+    Standby(crate::cmd::standby::StandbyArgs),
+    /// Promote a streaming standby to a writable primary.
+    #[command(after_help = "Examples:\n  pgarbor promote standby.pga\n  pgarbor promote --data standby.pga --no-verify")]
+    Promote(crate::cmd::promote::PromoteArgs),
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand, after_help = "Examples:\n  pgarbor branch list\n  pgarbor branch create feature/login --from main\n  pgarbor branch compare main feature/login")]
     Branch(BranchCommand),

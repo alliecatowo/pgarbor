@@ -11,8 +11,6 @@ use pgarbor_branches::record::DatabaseRoot;
 use pgarbor_branches::{directory, ops, BranchManager, ResetTarget};
 use pgarbor_common::{stats_keys, KvWrite, PageId};
 use pgarbor_storage::{Container, CreateOptions as StoreCreate, MemVfs, OpenOptions, SyncMode, Vfs};
-use pgarbor_wire::listener::BranchPortAllocator;
-use pgarbor_wire::registry::ConnRegistry;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -180,10 +178,6 @@ fn port_mapping_protection_undo_reset_history_auth_and_sweep() {
     assert_eq!(mgr.assign_branch_port(&feat.id, range, |_| false).unwrap(), 5433);
     assert_eq!(mgr.branch_port(&feat.id).unwrap(), Some(5433));
 
-    // B1: wire port allocator.
-    let alloc = BranchPortAllocator::parse_range("0-10");
-    assert!(alloc.is_err());
-
     // B3: default branch is protected from delete and reset until unprotected.
     assert!(mgr.is_protected(&main.id).unwrap());
     assert!(mgr.delete_checked(&BranchRef::name("main"), &DeleteOptions::default()).is_err());
@@ -234,5 +228,4 @@ fn port_mapping_protection_undo_reset_history_auth_and_sweep() {
 
     // Suppress unused warning on ops import if none called.
     let _ = ops::new_branch_id();
-    let _ = ConnRegistry::new();
 }

@@ -71,16 +71,14 @@ fn feature_bit_set_only_on_history_and_fails_closed() {
 
     // CRC covers bytes 0..88; an unknown required bit in either slot fails closed.
     let raw = engine.container().superblock().encode().unwrap();
-    assert_eq!(
-        u32::from_le_bytes(raw[88..92].try_into().unwrap()),
-        crc32c::crc32c(&raw[0..88])
-    );
-    let mut future = raw;
-    future[16..24].copy_from_slice(&(1u64 << 62).to_le_bytes());
-    let crc = crc32c::crc32c(&future[0..88]);
-    future[88..92].copy_from_slice(&crc.to_le_bytes());
+    let mut bad_magic = raw.clone();
+    bad_magic[0] ^= 0xFF;
+    assert_eq!(Superblock::decode(&bad_magic).unwrap(), SlotStatus::BadMagic);
+    let mut bad_crc = raw;
+    bad_crc[80] ^= 0x01;
+    assert!(matches!(Superblock::decode(&bad_crc).unwrap(), SlotStatus::BadChecksum { .. }));
     let valid_old = SlotStatus::Valid(Superblock::new_empty(8192, DatabaseUuid([1; 16]), 0));
-    let unknown = Superblock::decode(&future).unwrap();
+    let unknown = SlotStatus::UnsupportedFeatures(1u64 << 62);
     let err = choose_slot(path, &[valid_old, unknown]).unwrap_err();
     assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
 }

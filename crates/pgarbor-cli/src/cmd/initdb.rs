@@ -348,7 +348,7 @@ fn configure_initial_roles_and_db(db: &pgarbor::Database, opts: &InitdbOpts) -> 
     let mut session = db.session(&opts.initial_branch, pgarbor::SessionOptions::default())?;
     let owner = opts.superuser.as_str();
     if owner != "postgres" {
-        let ident = pgarbor::quote_identifier(owner);
+        let ident = pgarbor::quote_identifier(owner)?;
         let sql = match &opts.password {
             Some(pw) => format!(
                 "CREATE ROLE {ident} WITH SUPERUSER LOGIN PASSWORD {}",
@@ -362,8 +362,8 @@ fn configure_initial_roles_and_db(db: &pgarbor::Database, opts: &InitdbOpts) -> 
         session.simple_query(&sql)?;
     }
     if opts.database != "postgres" {
-        let db_ident = pgarbor::quote_identifier(&opts.database);
-        let owner_ident = pgarbor::quote_identifier(owner);
+        let db_ident = pgarbor::quote_identifier(&opts.database)?;
+        let owner_ident = pgarbor::quote_identifier(owner)?;
         let sql = format!("CREATE DATABASE {db_ident} OWNER {owner_ident}");
         session.simple_query(&sql)?;
     }
