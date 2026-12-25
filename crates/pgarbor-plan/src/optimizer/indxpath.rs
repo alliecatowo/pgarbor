@@ -147,7 +147,7 @@ impl PlannerInfo {
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
         let mut pclauses: Vec<usize> = joins.into_iter().filter(|c| self.join_clause_is_movable_into(*c, own, known)).collect();
         pclauses.extend(self.p.join_equalities(st, known, required_outer, own, false));
-        pclauses.retain(|c| !self.p.has_plan(*c));
+        pclauses.retain(|c| !self.p.unmovable_plan(*c, own));
         pclauses
     }
 

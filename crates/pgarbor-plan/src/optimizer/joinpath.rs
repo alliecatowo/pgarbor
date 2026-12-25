@@ -18,6 +18,31 @@ use crate::logical::{LogicalNode, LogicalPlan};
 use crate::pushdown::is_volatile;
 use crate::scan_cost::Cost;
 
+/// Whether `e` is volatile for Memoize purposes: unlike [`is_volatile`], an InitPlan or
+/// uncorrelated SubPlan is only volatile if its own subplan is volatile (PG
+/// `contain_volatile_functions`).
+fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
+    if e.is_volatile_around_sublinks() {
+        return true;
+    }
+    let mut bad = false;
+    e.walk(&mut |x| {
+        match &x.kind {
+            ExprKind::SubLink(_) => bad = true,
+            ExprKind::SubPlan(sp) => {
+                bad |= !sp.args.is_empty()
+                    || st
+                        .subplans
+                        .get(sp.plan_id as usize)
+                        .is_none_or(|d| d.volatility == pgarbor_types::catalog_data::Volatility::Volatile);
+            }
+            _ => {}
+        }
+        !bad
+    });
+    bad
+}
+
 /// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
 /// participant.
 fn shares_hash_table(jointype: JoinType) -> bool {
@@ -123,7 +148,9 @@ impl PlannerInfo {
         for expr in outer_params {
             if param_exprs.contains(&expr) {
                 binary_mode = true;
-            } else if super::createplan::can_hash(st, &expr) {
+            } else if pgarbor_types::compare::is_hashable(st.ctx.env, expr.ty).unwrap_or(false)
+                && pgarbor_types::compare::has_equality(st.ctx.env, expr.ty.oid)
+            {
                 param_exprs.push(expr);
                 binary_mode = true;
             }
@@ -160,7 +187,7 @@ impl PlannerInfo {
             return Ok(None);
         }
         let own = entry.map(|e| e.quals.as_slice()).unwrap_or_default();
-        if own.iter().chain(&inner_path.ppi_clauses).any(|c| is_volatile(&self.p.clauses[*c].expr)) {
+        if own.iter().chain(&inner_path.ppi_clauses).any(|c| memoize_is_volatile(st, &self.p.clauses[*c].expr)) {
             return Ok(None);
         }
         let Some((param_exprs, binary_mode)) = self.paraminfo_get_equal_hashops(st, inner_path, outer, inner, lateral_vars) else { return Ok(None) };

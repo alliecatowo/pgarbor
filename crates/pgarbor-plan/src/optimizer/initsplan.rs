@@ -337,6 +337,20 @@ impl Problem {
         self.clauses[id].expr.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_) | ExprKind::SubLink(_)))
     }
 
+    /// Whether clause `id` holds a sub-select that cannot be pushed into a parameterized scan of `inner`.
+    /// InitPlans and uncorrelated SubPlans whose test expression only references outer rels are invariant
+    /// across all rows of `inner` (PG allows them in `get_baserel_parampathinfo` and `Memoize` keys).
+    pub fn unmovable_plan(&self, id: usize, inner: Relids) -> bool {
+        self.clauses[id].expr.any(&mut |e| match &e.kind {
+            ExprKind::SubLink(_) => true,
+            ExprKind::SubPlan(sp) => {
+                !sp.args.is_empty()
+                    || sp.test.as_deref().is_some_and(|t| self.relids(t).meets(inner))
+            }
+            _ => false,
+        })
+    }
+
     pub fn computed(&self, entry: u32, attnum: i16) -> Option<&Computed> {
         self.computed.iter().find(|c| c.entry == entry && c.attnum == attnum)
     }

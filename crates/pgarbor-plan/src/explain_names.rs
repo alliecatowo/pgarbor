@@ -96,6 +96,18 @@ fn unique_rtable_name(base: &str, counter: u32) -> String {
     format!("{}{suffix}", &base[..end])
 }
 
+/// Whether `node` contains a displayed `Subquery Scan` reading `(level, rt)`.
+fn has_subquery_scan_for(node: &PlanNode, level: u32, rt: u32) -> bool {
+    if let NodeKind::Project(p) = &node.kind {
+        if matches!(p.shown, Some(ShownProject::Subquery { .. }))
+            && p.scan.as_ref().is_some_and(|s| s.level == level && s.rt_index == rt)
+        {
+            return true;
+        }
+    }
+    node.children().into_iter().any(|child| has_subquery_scan_for(child, level, rt))
+}
+
 /// Give every range entry the plan shows a name of its own: the alias, or if an earlier entry has that, the alias with a
 /// number. Entries are named by query level in the order the plan reaches the levels, then by their place.
 pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
@@ -156,6 +168,20 @@ pub(crate) fn name_ranges(st: &mut PlannerState<'_>, root: &mut PlanNode) {
                 if let Some(name) = given.get(&(level, rt)) {
                     alias.clone_from(name);
                 }
+            }
+            // When an updatable view expands to a `Subquery Scan` with the same `(level, rt)`
+            // as the `ModifyTable` target, PostgreSQL assigns the nominal target its own RTE name
+            // (`Update on rw_view1 rw_view1_1` above `Subquery Scan on rw_view1`).
+            if has_subquery_scan_for(&m.input, level, m.target.rt) && !m.target.table.alias.is_empty() {
+                let base = m.target.table.alias.clone();
+                let count = names.get(&base).copied().unwrap_or(0);
+                let next = (count + 1..)
+                    .find(|n| !names.contains_key(&unique_rtable_name(&base, *n)))
+                    .unwrap_or(count + 1);
+                let modname = unique_rtable_name(&base, next);
+                names.insert(base, next);
+                names.insert(modname.clone(), 0);
+                m.target.table.alias = modname;
             }
         }
         let Some(name) = named_entry(node).and_then(|entry| given.get(&entry)) else { return };

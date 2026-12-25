@@ -469,6 +469,7 @@ impl GatherOp {
                 let table = match &node.kind {
                     NodeKind::SeqScan(s) => s.table.oid,
                     NodeKind::IndexScan(s) => s.table.oid,
+                    NodeKind::BitmapHeapScan(s) => s.table.oid,
                     _ => continue,
                 };
                 let scan = SharedScan { state: Mutex::new((HeapCursor::for_query(table), 0)), claims: AtomicU64::new(0), ordinal: ordinal as u64 };

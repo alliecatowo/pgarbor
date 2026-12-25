@@ -812,9 +812,30 @@ fn rewrite(e: BoundExpr) -> BoundExpr {
         }
         ExprKind::Cast(c) => rewrite_cast(*c, ty),
         ExprKind::NullTest(test) => split_row_test(*test, ty),
+        ExprKind::FieldSelect(f) => simplify_field_select(*f, ty, collation),
         ExprKind::Op(o) => truth_comparison(*o).unwrap_or_else(|o| BoundExpr { kind: ExprKind::Op(Box::new(o)), ty, collation }),
         kind => BoundExpr { kind, ty, collation },
     }
+}
+
+/// Extract the selected field directly from a `Row(...)` constructor when no sibling field is
+/// volatile or contains a subplan (matching PG `eval_const_expressions` / `ROW(a, b).b -> b`).
+fn simplify_field_select(f: pgarbor_sql::ir::FieldSelect, ty: TypeId, collation: Oid) -> BoundExpr {
+    if let ExprKind::Row(row) = &f.arg.kind
+        && !row.explicit_cast
+        && row.version.is_none()
+        && let Some(idx) = usize::try_from(f.field).ok().and_then(|n| n.checked_sub(1))
+        && idx < row.args.len()
+        && row.args[idx].ty.oid == ty.oid
+        && row.args.iter().enumerate().all(|(i, a)| {
+            i == idx
+                || (a.volatility() == Volatility::Immutable
+                    && !a.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_) | ExprKind::SubPlan(_))))
+        })
+    {
+        return row.args[idx].clone();
+    }
+    BoundExpr { kind: ExprKind::FieldSelect(Box::new(f)), ty, collation }
 }
 
 /// `x = true`, `x <> false` as `x`, and `x = false`, `x <> true` as `NOT x` (PG `simplify_boolean_equality`).

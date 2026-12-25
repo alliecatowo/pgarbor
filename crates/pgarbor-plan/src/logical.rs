@@ -104,6 +104,8 @@ impl ScanSource {
 pub struct Policy {
     pub level: u32,
     pub qual: BoundExpr,
+    /// True once `planner::scan_conditions` has placed `qual` into `LogicalScan::quals`.
+    pub merged: bool,
 }
 
 /// A leaf scan with its pushed-down quals.

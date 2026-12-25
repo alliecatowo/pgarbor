@@ -513,11 +513,18 @@ fn scan_column(e: &BoundExpr, rt: u32) -> Option<(i16, TypeId)> {
 /// sub-plans and no aggregate-like nodes. Stable and immutable expressions, parameters, outer
 /// references and the results of init-plans (run once per execution) pass.
 pub(crate) fn value_ok(e: &BoundExpr, rt: u32, allow_other_rels: bool) -> bool {
-    // An init-plan's output is a parameter to the scan, whatever its sub-query calls.
+    // An init-plan's output (or an uncorrelated subplan whose test references no disallowed local
+    // column) is invariant across all rows of `rt`.
     let params = e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
         Ok(match &n.kind {
             ExprKind::SubPlan(sp)
-                if matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array) && sp.args.is_empty() =>
+                if sp.args.is_empty()
+                    && (matches!(sp.kind, SubLinkKind::Scalar | SubLinkKind::Array)
+                        || sp.test.as_deref().is_none_or(|t| {
+                            !t.any(&mut |x| {
+                                matches!(&x.kind, ExprKind::Column(c) if c.levels_up == 0 && (!allow_other_rels || c.rt_index == rt))
+                            })
+                        })) =>
             {
                 BoundExpr::null(n.ty)
             }
@@ -1899,7 +1906,8 @@ fn choices_of<'c>(
     let columns: Vec<BoundExpr> = (0..table.ncols as usize).map(|i| BoundExpr::column(0, scan.rt_index, (i + 1) as i16, col_type(table, i))).collect();
     if let Some(path) = bitmap_paths::best(st, scan, table, &columns, &rel, &all)? {
         let cost = path.heap_cost(&rel, quals);
-        out.push(Choice { by: path.uses(), narrows: true, ..plain(Pick::Bitmap, by_bitmap, cost) });
+        let shared = loops.is_none().then(|| scan_cost::shared_bitmap(&rel, path.selectivity(), quals));
+        out.push(Choice { by: path.uses(), narrows: true, shared, ..plain(Pick::Bitmap, by_bitmap, cost) });
     }
     Ok(out)
 }

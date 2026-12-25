@@ -191,7 +191,7 @@ pub(crate) fn policies(st: &mut PlannerState, levels: Vec<BoundExpr>) -> Result<
     let mut out = Vec::new();
     for (level, qual) in (0..).zip(levels) {
         let quals = simplify_quals(st, split_conjuncts(qual))?;
-        out.extend(quals.into_iter().map(|qual| Policy { level, qual }));
+        out.extend(quals.into_iter().map(|qual| Policy { level, qual, merged: false }));
     }
     Ok(out)
 }
