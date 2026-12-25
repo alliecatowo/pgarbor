@@ -5,6 +5,7 @@ on:
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'mise.toml'
       - 'cloud/**'
       - 'plugins/pgarbor/**'
       - '.github/workflows/platform.yml'
@@ -18,10 +19,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - run: |
-          pipx install uv==0.13.7
-          cargo build --locked -p pgarbor-cli
-          export PGARBOR_BIN="$PWD/target/debug/pgarbor"
-          node plugins/pgarbor/test.mjs
-          cd cloud
-          uv run --locked python -m unittest discover -v
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node python uv go
+          cache: false
+      - env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run rehearse

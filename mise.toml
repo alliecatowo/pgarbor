@@ -3,8 +3,17 @@
 idiomatic_version_file_enable_tools = ["rust"]
 
 [tools]
-pnpm = "latest"
-uv = "latest"
+node = "24.22.2"
+pnpm = "12.18.0"
+python = "3.14.10"
+uv = "0.13.7"
+go = "1.27.3"
+zola = "0.23.6"
+"github:wasm-bindgen/wasm-bindgen" = "0.2.129"
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.151"
+gh = "2.103.3"
+stripe = "1.55.20"
+"npm:vercel" = "69.10.0"
 
 [tasks.clean-builds]
 description = "Delete idle build output from other worktrees (--dry-run to preview)"
@@ -17,3 +26,57 @@ run = "cargo clippy --locked --workspace --lib --bins"
 [tasks.app-fixtures]
 description = "Run the apps in tests/apps against a live pgarbor serve (names optional)"
 run = "bash scripts/app-fixtures.sh"
+
+[tasks.wasm]
+description = "Build and exercise the browser engine"
+run = """
+rustup target add wasm32-unknown-unknown
+sh demo/build.sh
+node demo/test-node.mjs
+"""
+
+[tasks.site]
+description = "Assemble Zola docs, editor and engine (pass -- --base-url URL)"
+run = 'rustup target add wasm32-unknown-unknown && sh site/build.sh'
+
+[tasks.dashboard]
+description = "Start the local console (optional -- --dir PATH)"
+run = 'cargo run --locked -p pgarbor-cli -- dashboard start'
+
+[tasks.platform]
+description = "Run the operator app on loopback with disposable local files"
+run = """
+cargo build --locked -p pgarbor-cli
+export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+cd cloud
+uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+"""
+
+[tasks.rehearse]
+description = "Verify Go, MCP, team access, telemetry and recovery"
+run = """
+cargo build --locked -p pgarbor-cli
+export PGARBOR_BIN="$PWD/target/debug/pgarbor"
+node plugins/pgarbor/test.mjs
+(cd bindings/go && go test ./...)
+cd cloud
+uv run --locked python -m unittest discover -v
+"""
+
+[tasks.native]
+description = "Build and verify this host's prerelease packages"
+run = """
+go version
+node --version
+uv --version
+cargo build --release --locked -p pgarbor-cli -p pgarbor-ffi
+python3 packaging/native.py target/release target/assets
+packaging/verify.sh target/assets
+export PGARBOR_BIN="$PWD/target/release/pgarbor"
+cd bindings/go
+go test ./...
+"""
+
+[tasks.pricing]
+description = "Check the test-mode Stripe catalog and model costs"
+run = "python3 cloud/billing.py --check-sandbox"
