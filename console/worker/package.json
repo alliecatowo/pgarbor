@@ -1,0 +1,10 @@
+{
+  "name": "@pgarbor/project-worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "graphile-worker": "0.18.1",
+    "pg": "8.23.1"
+  }
+}

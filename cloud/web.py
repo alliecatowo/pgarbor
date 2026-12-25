@@ -15,6 +15,7 @@ from pathlib import Path
 
 from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.flask_client import OAuth
+from flask import send_file, jsonify
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from flask_wtf.csrf import CSRFProtect
 from markupsafe import escape
@@ -27,6 +28,8 @@ from prometheus_client import (
     generate_latest,
 )
 
+import organizations
+from workload import Workloads
 from control import Workspace
 from repositories import resolve
 
@@ -66,6 +69,7 @@ def app_for(root, *, local=False):
     allowed = (
         set(os.getenv("PGARBOR_GITHUB_REPOS", "").lower().split()) if local else set()
     )
+    workloads = None if local else Workloads(origin, os.getenv("PGARBOR_WORKLOADS", "{}"))
     CSRFProtect(app)
     registry = CollectorRegistry()
     operations = Counter(
@@ -95,6 +99,8 @@ def app_for(root, *, local=False):
               PRIMARY KEY(team,project,refs));
             CREATE INDEX IF NOT EXISTS recent ON events(team,at);
         """)
+
+        organizations.initialize(db)
 
     @app.after_request
     def harden(response):
@@ -152,6 +158,8 @@ def app_for(root, *, local=False):
     def scope():
         if request.endpoint in {"login", "callback", "static", "metrics", "logout"}:
             return
+        if request.endpoint == "usage_api":
+            return
         g.actor = "operator" if local else session.get("actor")
         if not g.actor:
             return redirect(url_for("login"))
@@ -159,16 +167,19 @@ def app_for(root, *, local=False):
         g.team = (request.view_args or {}).get("team")
         if g.team:
             member = g.db.execute(
-                "SELECT role,name FROM members JOIN teams ON id=team WHERE team=? AND principal=?",
+                """SELECT m.role,t.name,o.org FROM members m JOIN teams t ON t.id=m.team
+                   JOIN team_org o ON o.team=m.team
+                   JOIN directory d ON d.org=o.org AND d.principal=m.principal
+                   WHERE m.team=? AND m.principal=?""",
                 (g.team, g.actor),
             ).fetchone()
             if not member:
                 abort(404)
-            g.role, g.name = member
+            g.role, g.name, g.org = member
             if request.method == "POST" and (
                 g.role == "viewer"
                 or (
-                    request.endpoint in {"grant", "expire", "recover"}
+                    request.endpoint in {"grant", "expire", "recover", "download"}
                     and g.role != "owner"
                 )
             ):
@@ -181,18 +192,83 @@ def app_for(root, *, local=False):
             if key in g:
                 g.pop(key).close()
 
+    @app.get("/api/teams/<team>/usage")
+    def usage_api(team):
+        if not workloads or team not in workloads.rules:
+            abort(404)
+        auth = request.headers.get("Authorization", "")
+        with closing(sqlite3.connect(root / "teams.sqlite")) as db:
+            row = db.execute("SELECT org FROM team_org WHERE team=?", (team,)).fetchone()
+            if not row or not auth.startswith("Bearer ") or not workloads.allows(team, row[0], auth[7:]):
+                abort(403)
+            with closing(Workspace(root / team, "team")) as ws:
+                result = ws.usage_report()
+            with db:
+                db.execute("INSERT INTO events VALUES(?,?,?,?,?,?)",
+                           (team,time.time(),"github:" + workloads.rules[team]["repository_id"],
+                            "usage.read","ok",0))
+            return jsonify(result)
+
+    def can_create():
+        return local or g.actor in app.config["CREATORS"]
+
+    @app.post("/organizations")
+    def new_org():
+        if not can_create():
+            abort(403)
+        name = request.form["name"].strip()
+        if not 1 <= len(name) <= 60:
+            abort(400)
+        with g.db:
+            org = organizations.create_org(g.db, name, g.actor)
+        return redirect(url_for("home", org=org))
+
+    @app.post("/organizations/<org>/membership")
+    def membership(org):
+        subject = request.form["subject"].strip()
+        if not 1 <= len(subject) <= 255:
+            abort(400)
+        principal = subject if local else json.dumps([issuer, subject], separators=(",", ":"))
+        with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
+            if not organizations.owns(g.db, org, g.actor):
+                abort(404)
+            try:
+                organizations.change_member(g.db, org, g.actor, principal, request.form["action"])
+            except ValueError:
+                abort(400)
+        return redirect(url_for("home", org=org))
+
     @app.get("/")
+    @app.get("/organizations/<org>")
     @app.get("/teams/<team>")
-    def home(team=None):
+    def home(team=None, org=None):
+        orgs = g.db.execute("""
+            SELECT id,name,role FROM organizations JOIN directory ON id=org
+            WHERE principal=? ORDER BY name,id
+        """, (g.actor,)).fetchall()
+        active = g.org if team else org
+        if active is None and orgs:
+            active = orgs[0][0]
+        selected = next((o for o in orgs if o[0] == active), None)
+        if active and not selected:
+            abort(404)
+        owner = selected and selected[2] == "owner"
         teams = g.db.execute(
-            "SELECT id,name,role FROM members JOIN teams ON team=id WHERE principal=? ORDER BY name",
-            (g.actor,),
+            """SELECT id,name,role FROM members JOIN teams ON team=id JOIN team_org USING(team)
+               WHERE principal=? AND org=? ORDER BY name""",
+            (g.actor,active),
         ).fetchall()
         context = {
             "local": local,
+            "subject_id": lambda principal: json.loads(principal)[1],
             "teams": teams,
             "allowed": sorted(allowed),
-            "can_create": local or g.actor in app.config["CREATORS"],
+            "can_create": can_create(), "orgs": orgs, "selected": selected,
+            "org_owner": owner,
+            "directory": g.db.execute(
+                "SELECT principal,role FROM directory WHERE org=? ORDER BY role,principal", (active,)
+            ).fetchall() if owner else [],
         }
         if team:
             projects = g.ws.db.execute("SELECT id FROM projects").fetchall()
@@ -221,6 +297,7 @@ def app_for(root, *, local=False):
                 (team,),
             ).fetchall()
             context.update(
+                usage=g.ws.usage_report(),
                 projects=[row[0] for row in projects],
                 refs=refs,
                 previews=previews,
@@ -235,13 +312,20 @@ def app_for(root, *, local=False):
 
     @app.post("/teams")
     def create():
-        if not local and g.actor not in app.config["CREATORS"]:
-            abort(403)
+        org = request.form.get("org")
         name = request.form["name"].strip()
         if not 1 <= len(name) <= 60:
             abort(400)
         team = secrets.token_hex(16)
         with g.db:
+            g.db.execute("BEGIN IMMEDIATE")
+            if org is None:
+                if not can_create():
+                    abort(403)
+                org = organizations.create_org(g.db, name, g.actor)
+            elif not organizations.owns(g.db, org, g.actor):
+                abort(404)
+            g.db.execute("INSERT INTO team_org VALUES(?,?)", (team, org))
             g.db.execute("INSERT INTO teams VALUES(?,?)", (team, name))
             g.db.execute("INSERT INTO members VALUES(?,?,'owner')", (team, g.actor))
         return redirect(url_for("home", team=team))
@@ -260,7 +344,7 @@ def app_for(root, *, local=False):
                         set_status_on_exception=False,
                     ) as span:
                         try:
-                            fn()
+                            response = fn()
                         except Exception:
                             span.set_status(trace.StatusCode.ERROR)
                             raise
@@ -298,6 +382,8 @@ def app_for(root, *, local=False):
                                 round(elapsed * 1000),
                             ),
                         )
+                if outcome == "ok" and response is not None:
+                    return response
                 return redirect(url_for("home", team=team))
 
             return handle
@@ -324,6 +410,10 @@ def app_for(root, *, local=False):
                 "DELETE FROM members WHERE team=? AND principal=?", (g.team, principal)
             )
             if role != "revoke":
+                if not g.db.execute(
+                    "SELECT 1 FROM directory WHERE org=? AND principal=?", (g.org, principal)
+                ).fetchone():
+                    organizations.change_member(g.db, g.org, g.actor, principal, "add")
                 if (
                     g.db.execute(
                         "SELECT count(*) FROM members WHERE team=?", (g.team,)
@@ -410,6 +500,30 @@ def app_for(root, *, local=False):
     @action("expire")
     def expire():
         g.ws.expire()
+
+    @app.get("/teams/<team>/usage.json")
+    def report(team):
+        if g.role != "owner":
+            abort(403)
+        response = jsonify(g.ws.usage_report())
+        response.headers["Content-Disposition"] = "attachment; filename=pgarbor-usage.json"
+        return response
+
+    @action("download")
+    def download():
+        project, branch = request.form["project"], request.form["branch"]
+        snapshot = g.ws.export(project, branch)
+        # POSIX workers can stream an open file after unlinking its temporary path.
+        try:
+            stream = snapshot.open("rb")
+        finally:
+            snapshot.unlink(missing_ok=True)
+        try:
+            return send_file(stream, as_attachment=True, mimetype="application/octet-stream",
+                             download_name=f"{project}-{branch}.pga")
+        except Exception:
+            stream.close()
+            raise
 
     @action("recover")
     def recover():

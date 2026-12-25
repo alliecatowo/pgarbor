@@ -1,0 +1,8 @@
+node_modules
+.next
+scripts
+*.log
+.env*
+worker/*
+!worker/package.json
+migrations

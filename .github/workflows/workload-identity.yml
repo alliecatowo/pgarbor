@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+name: Verify GitHub workload identity
+on: workflow_dispatch
+permissions: {}
+jobs:
+  verify:
+    if: github.repository_id == '1421069850' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: identity-test
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28
+        with:
+          version: 2026.11.2
+          install_args: python uv
+          cache: false
+      - working-directory: cloud
+        run: uv run --locked python verify_github.py

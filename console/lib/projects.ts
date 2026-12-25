@@ -1,0 +1,180 @@
+import type { Pool, PoolClient } from "pg";
+import { randomUUID } from "node:crypto";
+
+type Actor = { userId: string; organizationId: string };
+type Access = { role: string };
+type Store = Pool | PoolClient;
+const uuid = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
+function json(data: unknown, status = 200) {
+  return Response.json(data, { status, headers });
+}
+const missing = () => json({ message: "Team or project unavailable." }, 404);
+
+// Never infer project access from an organization role alone.
+export async function access(
+  db: Store,
+  team: string,
+  actor: Actor,
+  lock = false,
+): Promise<Access | undefined> {
+  const res = await db.query<Access>(
+    `
+ SELECT m.role FROM "team" t
+ JOIN "teamMember" tm ON tm."teamId"=t.id
+ JOIN "member" m ON m."userId"=tm."userId" AND m."organizationId"=t."organizationId"
+ WHERE t.id=$1 AND t."organizationId"=$2 AND tm."userId"=$3
+ ${lock ? "FOR UPDATE OF t FOR SHARE OF tm,m" : ""}`,
+    [team, actor.organizationId, actor.userId],
+  );
+  return res.rows[0];
+}
+
+export async function projects(
+  pool: Pool,
+  team: string,
+  actor: Actor,
+  request: Request,
+  origin: string,
+) {
+  if (!team || !process.env.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team))
+    return missing();
+  const url = new URL(request.url);
+  const id = url.searchParams.get("download");
+  const create = request.method === "POST";
+  if (
+    create &&
+    (request.headers.get("origin") !== origin ||
+      request.headers.get("content-type") !== "application/json")
+  )
+    return json({ message: "Use the console to submit this request." }, 403);
+  let name = "",
+    template = "",
+    source: string | null = null;
+  if (create) {
+    if (!request.body)
+      return json({ message: "Missing project details." }, 400);
+    const reader = request.body.getReader();
+    let size = 0;
+    const chunks: Uint8Array[] = [];
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > 2048) {
+        await reader.cancel();
+        return json({ message: "Project details too large." }, 413);
+      }
+      chunks.push(value);
+    }
+    let data;
+    try {
+      data = JSON.parse(Buffer.concat(chunks).toString());
+    } catch {
+      return json({ message: "Invalid project details." }, 400);
+    }
+    name = typeof data?.name === "string" ? data.name.trim() : "";
+    template = data?.template;
+    if (
+      !name ||
+      name.length > 60 ||
+      Array.from(name).some((c) => c.charCodeAt(0) < 32) ||
+      !["blank", "orchard", "copy"].includes(template)
+    )
+      return json({ message: "Choose a name and a template." }, 400);
+    source = template === "copy" ? data.source : null;
+  }
+  const db = await pool.connect();
+  let committed = false;
+  try {
+    await db.query("BEGIN");
+    const allow = await access(db, team, actor, true);
+    if (!allow) return missing();
+    const manage = ["owner", "admin"].includes(allow.role);
+    if (!create && !id) {
+      const { rows } = await db.query(
+        `SELECT id,name,template,status,created_at,finished_at,octet_length(image) AS bytes
+ FROM pga_projects WHERE team=$1 ORDER BY created_at DESC`,
+        [team],
+      );
+      const events = await db.query(
+        "SELECT project,action,at FROM pga_events WHERE team=$1 ORDER BY at DESC LIMIT 12",
+        [team],
+      );
+      return json({ projects: rows, events: events.rows, manage });
+    }
+    if (!manage)
+      return json(
+        {
+          message:
+            "Only a team member with an organization admin or owner role can do that.",
+        },
+        403,
+      );
+    if (!create) {
+      if (!id || !uuid.test(id)) return missing();
+      const { rows } = await db.query(
+        "SELECT image FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'",
+        [team, id],
+      );
+      if (!rows.length) return missing();
+      await db.query(
+        "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,'export')",
+        [team, id, actor.userId],
+      );
+      await db.query("COMMIT");
+      committed = true;
+      return new Response(rows[0].image, {
+        headers: {
+          ...headers,
+          "Content-Type": "application/octet-stream",
+          "Content-Disposition": 'attachment; filename="' + id + '.pga"',
+        },
+      });
+    }
+    if (
+      template === "copy" &&
+      (typeof source !== "string" ||
+        !uuid.test(source) ||
+        !(
+          await db.query(
+            "SELECT 1 FROM pga_projects WHERE team=$1 AND id=$2 AND status='ready'",
+            [team, source],
+          )
+        ).rowCount)
+    )
+      return missing();
+    const quota = await db.query(
+      "SELECT count(*)::int AS count FROM pga_projects WHERE team=$1",
+      [team],
+    );
+    if (quota.rows[0].count >= 5)
+      return json({ message: "Five project slots are in use." }, 409);
+    const project = randomUUID();
+    await db.query(
+      "INSERT INTO pga_projects(id,team,name,template,source,creator) VALUES($1,$2,$3,$4,$5,$6)",
+      [project, team, name, template, source, actor.userId],
+    );
+    await db.query(
+      "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,'queued')",
+      [team, project, actor.userId],
+    );
+    await db.query(
+      "SELECT graphile_worker.add_job('provision',json_build_object('id',$1::text),max_attempts:=3)",
+      [project],
+    );
+    await db.query("COMMIT");
+    committed = true;
+    return json({ id: project }, 202);
+  } catch (e) {
+    if ((e as { code?: string }).code === "23505")
+      return json({ message: "A project with that name already exists." }, 409);
+    throw e;
+  } finally {
+    try {
+      if (!committed) await db.query("ROLLBACK");
+    } finally {
+      db.release();
+    }
+  }
+}

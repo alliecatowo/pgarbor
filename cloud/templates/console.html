@@ -5,31 +5,81 @@
 <title>PGArbor · {{ g.name or 'Teams' }}</title>
 <link rel="stylesheet" href="{{ url_for('static',filename='console.css') }}">
 {% macro csrf() %}<input type="hidden" name="csrf_token" value="{{ csrf_token() }}">{% endmacro %}
+{% macro download(project, branch) %}
+{% if g.role == 'owner' %}
+<form action="{{ url_for('download',team=g.team) }}" method="post">{{ csrf() }}
+<input type="hidden" name="project" value="{{ project }}"><input type="hidden" name="branch" value="{{ branch }}">
+<button>Download {{ 'main' if branch=='main' else 'preview' }} .pga</button></form>
+{% endif %}
+{% endmacro %}
 <header><a href="{{ url_for('home') }}">⑂ &nbsp; PGArbor</a><span>{{ 'Local operator' if local else 'OIDC session' }} · Private preview</span>
 {% if not local %}<form action="{{ url_for('logout') }}" method="post">{{ csrf() }}<button>Log out</button></form>{% endif %}</header>
 <main>
-<aside><h3>Workspaces</h3>
+<aside><h3>Organizations</h3>
+{% for id,name,role in orgs %}
+<a href="{{ url_for('home',org=id) }}" {% if selected and id==selected[0] %}aria-current="true"{% endif %}>{{ name }}<small>{{ role }}</small></a>
+{% endfor %}
+{% if can_create %}
+<details {% if not selected %}open{% endif %}><summary>New organization</summary>
+<form action="{{ url_for('new_org') }}" method="post">{{ csrf() }}<label>Organization name<input name="name" maxlength="60" required placeholder="Maple Labs"></label><button>Create organization</button></form></details>
+{% endif %}
+{% if selected %}<h3>Teams</h3>{% endif %}
 {% for id,name,role in teams %}<a href="{{ url_for('home',team=id) }}" {% if id==g.team %}aria-current="page"{% endif %}>{{ name }}<small>{{ role }}</small></a>{% endfor %}
-{% if can_create %}<form action="{{ url_for('create') }}" method="post">{{ csrf() }}<label>Team name<input name="name" maxlength="60" required placeholder="Maple Labs"></label><button>＋ Create team</button></form>{% endif %}
+{% if org_owner %}<form action="{{ url_for('create') }}" method="post">{{ csrf() }}<input type="hidden" name="org" value="{{ selected[0] }}"><label>Team name<input name="name" maxlength="60" required placeholder="Payments"></label><button>＋ Create team</button></form>{% endif %}
 </aside>
 <article>
 {% if not g.team %}
-<h1>Review a database change.</h1><p>Create a team or select one to manage its projects and previews. Only use disposable data.</p>
+{% if selected %}
+<h1>{{ selected[1] }}</h1>
+<p>Organization · {{ teams|length }} teams you can access</p>
+<section><h2>Your teams</h2>
+{% for id,name,role in teams %}<a class="row branch" href="{{ url_for('home',team=id) }}"><b>{{ name }}</b>{{ role }} →</a>
+{% else %}<p>{{ 'Create a team to start a project.' if org_owner else 'Ask a team owner for access to a project.' }}</p>{% endfor %}</section>
+{% if org_owner %}
+<section><h2>Organization directory</h2>
+<p>Membership alone grants no team access. Removing a member revokes access across this organization.</p>
+{% for principal,role in directory %}
+<div class="row event"><span>{{ principal }}</span><b>{{ role }}</b>
+{% if role=='member' %}<form method="post" action="{{ url_for('membership',org=selected[0]) }}">{{ csrf() }}
+<input type="hidden" name="subject" value="{{ principal if local else subject_id(principal) }}"><button name="action" value="remove">Remove from organization</button></form>{% endif %}</div>
+{% endfor %}
+<form class="row" method="post" action="{{ url_for('membership',org=selected[0]) }}">{{ csrf() }}
+<label>Identity provider subject<input name="subject" maxlength="255" required></label>
+<button name="action" value="add">Add member</button></form>
+<small>Organization ID · {{ selected[0] }}</small></section>
+{% endif %}
+{% else %}<h1>Organize your projects.</h1><p>{{ 'Create an organization, then add your first team.' if can_create else 'Ask an organization owner for membership.' }}</p>{% endif %}
 {% else %}
-<h1>{{ g.name }}</h1><p>Team plan rehearsal · 24-hour previews · Disposable data only</p>
+<a href="{{ url_for('home',org=g.org) }}">← {{ selected[1] }}</a>
+<h1>{{ g.name }}</h1><p>Team plan · Local simulation · 24-hour previews · Disposable data only</p>
 <div class="tiles">
-<section><h3>Projects</h3><strong>{{ projects|length }}</strong> / 5</section>
-<section><h3>Preview slots</h3><strong>{{ previews|length }}</strong> / 15</section>
-<section><h3>Members</h3><strong>{{ members|length }}</strong></section>
+<section><h3>Projects</h3><strong>{{ projects|length }}</strong> / {{ g.ws.plan.projects }}</section>
+<section><h3>Preview slots</h3><strong>{{ previews|length }}</strong> / {{ g.ws.plan.previews }}</section>
+<section><h3>Members</h3><strong>{{ members|length }}</strong> / {{ g.ws.plan.members }}</section>
 </div>
+<section class="usage">
+<div class="row"><h2>Usage · {{ usage.month_utc }} UTC</h2>
+{% if g.role=='owner' %}<a href="{{ url_for('report',team=g.team) }}">Download usage ↓</a>{% endif %}</div>
+<p>{{ usage.operations }} successful CLI calls · Outbound traffic unmetered</p>
+{% for label,metric,unit,scale in [('CLI time',usage.cli_ms,'h',3600000), ('Allocated project storage',usage.allocated_bytes,'GB',1000000000)] %}
+<label class="{{ metric.state }}">{{ label }} · {{ '%.4f'|format(metric.used/scale) }} / {{ metric.limit//scale }} {{ unit }}
+<progress value="{{ metric.used }}" max="{{ metric.limit }}"></progress>
+{% if metric.state=='full' %}New projects, restores and previews paused. Owners can still export available branches.
+{% elif metric.state=='warning' %}At least 80% used. Provisioning pauses at 100%.{% endif %}</label>
+{% endfor %}
+<small>CLI time resets monthly. Storage reflects current disk use. These are local estimates.</small>
+{% if g.role=='owner' %}<div class="row estimate">Proposed Team subscription · ${{ usage.monthly_price_usd_cents//100 }}/month <b>$0 due · Billing off</b></div>{% endif %}
+</section>
 <section>
 <div class="row"><h2>Environments</h2>
 {% if g.role!='viewer' %}<form action="{{ url_for('project',team=g.team) }}" method="post">{{ csrf() }}<button>＋ New project</button></form>{% endif %}</div>
 {% for project in projects %}
 <details open><summary>⑂ &nbsp; Project {{ project[:10] }} · main</summary>
+{{ download(project, "main") }}
 {% for pid,branch,expiry in previews if pid==project %}
 <div class="row branch"><div><b>{{ refs.get(branch,'Unlinked') }}</b><code>{{ branch }}</code><small>{{ (((expiry-now)/3600)|round(1)|string + ' h left') if expiry>now else 'Expired' }}</small></div>
 {% if g.role=='owner' and expiry>now %}
+{{ download(pid,branch) }}
 <form action="{{ url_for('recover',team=g.team) }}" method="post">{{ csrf() }}<input type="hidden" name="project" value="{{ pid }}"><input type="hidden" name="branch" value="{{ branch }}"><button>Restore to new project</button></form>
 {% endif %}</div>
 {% endfor %}
@@ -64,6 +114,7 @@
 {% else %}<p>Start an operation to record its duration and outcome.</p>{% endif %}
 </section>
 <section><h2>Team access</h2>
+{% if g.role=='owner' %}<small>Team ID · {{ g.team }}</small><p>Granting access also adds new people to the organization directory. Revoking here affects only this team.</p>{% endif %}
 {% for subject,role in members %}<p>{{ subject }} · {{ role }}</p>{% endfor %}
 {% if g.role=='owner' %}
 <form class="row" method="post" action="{{ url_for('grant',team=g.team) }}">{{ csrf() }}

@@ -1,0 +1,295 @@
+// Run the real Better Auth schema and a restartable worker against disposable Postgres.
+import assert from "node:assert/strict";
+import { execFileSync as exec } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { Pool } from "pg";
+import { betterAuth } from "better-auth";
+import { getMigrations } from "better-auth/db/migration";
+import { directory } from "../lib/directory.mjs";
+import { projects } from "../lib/projects.ts";
+import { tasks } from "../worker/provision.mjs";
+
+const origin = "http://localhost:3000";
+const dir = await mkdtemp(join(tmpdir(), "pgarbor-check-"));
+const password = randomBytes(32).toString("hex");
+const docker = (...args) =>
+  exec("docker", args, {
+    encoding: "utf8",
+    env: { ...process.env, POSTGRES_PASSWORD: password },
+  }).trim();
+let pool, container, network;
+try {
+  container = docker(
+    "run",
+    "--rm",
+    "-d",
+    "-e",
+    "POSTGRES_PASSWORD",
+    "-p",
+    "127.0.0.1::5432",
+    "postgres@sha256:ee424c089b6914364967a22e5a14775073126c4ac9e6b4b2e377d48dfea46f4f",
+  );
+  const port = docker("port", container, "5432/tcp").split(":")[1];
+  const connectionString =
+    "postgres://postgres:" + password + "@127.0.0.1:" + port + "/postgres";
+  pool = new Pool({ connectionString });
+  for (let i = 0; i < 60; i++) {
+    try {
+      await pool.query("SELECT 1");
+      break;
+    } catch {
+      await delay(500);
+    }
+  }
+  const opts = {
+    database: pool,
+    secret: randomBytes(32).toString("hex"),
+    baseURL: origin,
+    emailAndPassword: { enabled: true },
+    rateLimit: { enabled: true, storage: "database" },
+    plugins: [directory()],
+  };
+  await (await getMigrations(opts)).runMigrations();
+  if (process.argv.includes("image")) {
+    network = docker(
+      "network",
+      "create",
+      "--internal",
+      "pgarbor-" + randomBytes(8).toString("hex"),
+    );
+    docker("network", "connect", "--alias", "directory", network, container);
+  }
+  const worker = (command) => {
+    if (network) {
+      return exec(
+        "docker",
+        [
+          "run",
+          "--rm",
+          "--platform",
+          "linux/amd64",
+          "--network",
+          network,
+          "--cap-drop=ALL",
+          "--security-opt=no-new-privileges",
+          "--read-only",
+          "--tmpfs",
+          "/tmp:rw,noexec,nosuid,nodev,size=32m,mode=1777",
+          "--memory",
+          "512m",
+          "--pids-limit",
+          "96",
+          "--cpus",
+          "1",
+          "-e",
+          "DATABASE_URL",
+          "-e",
+          "PGARBOR_PROJECT_TEAMS",
+          "pgarbor-worker:check",
+          command,
+        ],
+        {
+          env: {
+            ...process.env,
+            DATABASE_URL:
+              "postgres://postgres:" + password + "@directory:5432/postgres",
+          },
+          timeout: 90000,
+          stdio: ["ignore", "inherit", "inherit"],
+        },
+      );
+    }
+    return exec(process.execPath, ["worker/start.mjs", command], {
+      env: { ...process.env, DATABASE_URL: connectionString },
+      timeout: 60000,
+      stdio: ["ignore", "inherit", "inherit"],
+    });
+  };
+  worker("migrate");
+  await pool.query(await readFile("migrations/001-projects.sql", "utf8"));
+  const { api } = betterAuth(opts);
+  const name = "Maple";
+  const res = await api.signUpEmail({
+    body: {
+      name,
+      email: "owner@example.org",
+      password: randomBytes(20).toString("hex"),
+    },
+    asResponse: true,
+  });
+  const headers = new Headers({
+    cookie: res.headers
+      .getSetCookie()
+      .map((c) => c.split(";")[0])
+      .join("; "),
+  });
+  const userId = (await res.json()).user.id;
+  const { id: organizationId } = await api.createOrganization({
+    body: { name, slug: "maple" },
+    headers,
+  });
+  const team = await api.createTeam({
+    body: { name: "Platform", organizationId },
+    headers,
+  });
+  const other = await api.createTeam({
+    body: { name: "Research", organizationId },
+    headers,
+  });
+  const actor = { userId, organizationId };
+  const call = (data, id, scope = team.id) =>
+    projects(
+      pool,
+      scope,
+      actor,
+      new Request(
+        origin + (id ? "?download=" + id : ""),
+        data
+          ? {
+              method: "POST",
+              headers: { origin, "content-type": "application/json" },
+              body: JSON.stringify(data),
+            }
+          : {},
+      ),
+      origin,
+    );
+  const list = async () => (await (await call()).json()).projects;
+  const enroll = async (teamId) =>
+    api.addTeamMember({ headers, body: { organizationId, teamId, userId } });
+  assert.equal((await call()).status, 404);
+  process.env.PGARBOR_PROJECT_TEAMS = team.id;
+  assert.equal((await call()).status, 404);
+  await enroll(team.id);
+  await enroll(other.id);
+  assert.equal((await call(null, null, other.id)).status, 404);
+  process.env.PGARBOR_PROJECT_TEAMS = team.id + " " + other.id;
+  assert.equal((await call(null, null, other.id)).status, 200);
+  const regular = await api.signUpEmail({
+    body: {
+      name: "Sam",
+      email: "sam@example.org",
+      password: randomBytes(20).toString("hex"),
+    },
+  });
+  const sam = { userId: regular.user.id, organizationId };
+  await api.addMember({ body: { ...sam, role: "member" } });
+  await api.addTeamMember({ headers, body: { ...sam, teamId: team.id } });
+  const item = { name: "Harvest", template: "orchard" };
+  const pending = await call(item);
+  assert.equal(pending.status, 202);
+  const { id } = await pending.json();
+  assert.equal((await call(item)).status, 409);
+  assert.equal((await call(null, id)).status, 404);
+  worker("once");
+  assert.equal((await list())[0].status, "ready");
+  await tasks(pool).provision({ id }, {});
+  assert.equal(
+    (await pool.query("SELECT * FROM pga_events WHERE action='ready'"))
+      .rowCount,
+    1,
+  );
+  assert.equal((await call(null, id, other.id)).status, 404);
+  assert.equal(
+    (await projects(pool, team.id, sam, new Request(origin), origin)).status,
+    200,
+  );
+  assert.equal(
+    (
+      await projects(
+        pool,
+        team.id,
+        sam,
+        new Request(origin + "?download=" + id),
+        origin,
+      )
+    ).status,
+    403,
+  );
+  const post = (user, from) =>
+    projects(
+      pool,
+      team.id,
+      user,
+      new Request(origin, {
+        method: "POST",
+        headers: { origin: from, "content-type": "application/json" },
+        body: JSON.stringify(item),
+      }),
+      origin,
+    );
+  assert.equal((await post(sam, origin)).status, 403);
+  assert.equal((await post(actor, "https://other.example.org")).status, 403);
+  assert.equal(
+    (await post({ ...actor, organizationId: "other" }, origin)).status,
+    404,
+  );
+  const copy = { name: "Review", template: "copy", source: id };
+  assert.equal((await call(copy, null, other.id)).status, 404);
+  const clone = await (await call(copy)).json();
+  worker("once");
+  const download = await call(null, clone.id);
+  assert.equal(download.status, 200);
+  const path = join(dir, "restored.pga");
+  await writeFile(path, new Uint8Array(await download.arrayBuffer()));
+  const run = (...args) =>
+    JSON.parse(
+      exec(process.env.PGARBOR_BIN || "pgarbor", ["--json", ...args], {
+        encoding: "utf8",
+      }),
+    );
+  run("verify", path);
+  assert.deepEqual(
+    run("exec", path, "-c", "SELECT sum(stock) FROM varieties").statements[0]
+      .rows,
+    [[269]],
+  );
+  const pendingResults = await Promise.all(
+    [1, 2, 3, 4].map((n) => call({ name: "Test " + n, template: "blank" })),
+  );
+  assert.deepEqual(
+    pendingResults.map((r) => r.status).sort(),
+    [202, 202, 202, 409],
+  );
+  await api.removeTeamMember({
+    headers,
+    body: { organizationId, teamId: team.id, userId },
+  });
+  assert.equal((await call(null, id)).status, 404);
+  worker("once");
+  assert.equal(
+    (
+      await pool.query(
+        "SELECT * FROM pga_projects WHERE status='failed' AND image IS NULL",
+      )
+    ).rowCount,
+    3,
+  );
+  if (process.argv.includes("browser")) {
+    const { check } = await import("./pilot-local.mjs");
+    await check({
+      opts,
+      dir,
+      connectionString,
+      userId,
+      organizationId,
+      team: other,
+      worker,
+    });
+  }
+  console.log(
+    "Provision, restart, copy, CLI export, quota, membership and revocation passed",
+  );
+} finally {
+  try {
+    await pool?.end();
+  } finally {
+    if (container) docker("stop", container);
+    if (network) docker("network", "rm", network);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
