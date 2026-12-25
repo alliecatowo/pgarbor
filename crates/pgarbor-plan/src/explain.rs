@@ -1506,6 +1506,11 @@ fn dml_scan_output(
     }
     // The dummy relation in place of the scan has PostgreSQL's target list too.
     let dummy = matches!(&child.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+    // The `Result` that `show_inherited_projection` puts above the scan has the target list the scan would have.
+    let child = match &child.kind {
+        NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)) => &p.input,
+        _ => child,
+    };
     if !is_plain_scan(child) && !dummy {
         return None;
     }
@@ -1527,6 +1532,12 @@ fn dml_scan_output(
         exprs.push(BoundExpr::null(TypeId::OID));
         exprs.push(BoundExpr::null(rowid.ty));
     } else {
+        // PG `add_row_identity_columns`: `tableoid` tells which table of an inheritance tree a row is in.
+        if let ExprKind::Column(c) = &rowid.kind
+            && inherited
+        {
+            exprs.push(BoundExpr::column(0, c.rt_index, -6, TypeId::OID));
+        }
         exprs.push(rowid);
     }
     Some((exprs, terms_level(child)))
@@ -1590,6 +1601,20 @@ fn insert_output(ins: &InsertSpec, child: &PlanNode) -> Option<(Vec<BoundExpr>, 
         }
     }
     Some((exprs, terms_level(child)))
+}
+
+/// The columns `exprs` read, system columns too, in the order they are first read (PG `pull_var_clause`).
+fn columns_of(exprs: &[BoundExpr]) -> Vec<BoundExpr> {
+    let mut out: Vec<BoundExpr> = Vec::new();
+    for e in exprs {
+        e.walk(&mut |x: &BoundExpr| {
+            if matches!(x.kind, ExprKind::Column(_)) && !out.contains(x) {
+                out.push(x.clone());
+            }
+            true
+        });
+    }
+    out
 }
 
 /// The columns of `scan` that `exprs` read, in the order of the table. The executor reads the whole row and decides
@@ -1656,6 +1681,7 @@ fn ann_shown(
         _ => None,
     };
     let gate = matches!(&node.kind, NodeKind::Filter(f) if f.gate);
+    let computes_row = matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)));
     let set_exprs: Option<Vec<BoundExpr>> = match &node.kind {
         NodeKind::ProjectSet(p) => Some(p.exprs.iter().map(|e| over_input(e, &p.input)).collect()),
         _ => None,
@@ -1677,8 +1703,11 @@ fn ann_shown(
                 child_pend.output = under_project_set(exprs, child);
             }
             // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
-            if gate && pend.row_change && is_plain_scan(child) {
-                child_pend.output = pend.output.as_ref().map(|(exprs, _)| (read_by(exprs, child), terms_level(child)));
+            if (gate || computes_row) && pend.row_change && is_plain_scan(child) {
+                child_pend.output = pend.output.as_ref().map(|(exprs, _)| {
+                    let read = if gate { read_by(exprs, child) } else { columns_of(exprs) };
+                    (read, terms_level(child))
+                });
             }
         }
         let given = ann(st, child, child_pend, outer, visited);
