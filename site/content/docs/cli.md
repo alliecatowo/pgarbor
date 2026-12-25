@@ -104,7 +104,28 @@ psql 'postgres://developer@127.0.0.1:5432/postgres?sslmode=verify-full' \
 
 Use a private CA dedicated to your database clients. With `--auth cert`, anyone who can issue certificates through that CA can act as any login role, including `postgres`. Never point `ssl_ca_file` at a general-purpose system trust store.
 
-The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Role maps, certificate revocation lists and per-host rules are pending. Restart the listener to replace the trust bundle.
+The policy covers every branch served by this listener. A certificate cannot create a role or grant LOGIN. PGArbor supports a subset of [PostgreSQL certificate authentication](https://www.postgresql.org/docs/18/auth-cert.html). Role maps and per-host rules are pending. Restart the listener to replace the trust bundle.
+
+## Revoke a client certificate
+
+If a device is lost, revoke its certificate by serial number with the issuing CA. Export a fresh signed PEM certificate revocation list (CRL). This lets another certificate for the same role keep working. A CA update alone has no effect on a running listener.
+
+Add `ssl_crl_file` to the client certificate configuration, then restart the listener. Use an absolute path. PGArbor resolves relative paths from its working directory.
+
+```sh
+pgarbor serve dev.pga --auth scram-sha-256 --clientcert verify-full \
+  -c ssl=on \
+  -c ssl_cert_file="$HOME/private/server.crt" \
+  -c ssl_key_file="$HOME/private/server.key" \
+  -c ssl_ca_file="$HOME/private/client-ca.crt" \
+  -c ssl_crl_file="$HOME/private/client-crls.pem"
+```
+
+- **Cover the whole chain.** Include one current list per issuing CA in the bundle, including the issuers of intermediate certificates. The listener refuses empty, expired, future-dated and duplicate-issuer lists at startup. Each new connection checks signatures and coverage. Missing coverage or an invalid signature blocks that connection.
+- **Verify the change.** Connect with an unaffected certificate and run `SHOW ssl_crl_file`. Confirm the revoked certificate fails on a fresh connection. Run `mise run wire-tls` to try the flow with disposable certificates.
+- **Schedule renewal.** Replace the bundle and restart before the earliest `nextUpdate`. An expired list blocks new connections that rely on it. Existing sessions stay open until disconnected. TLS session resumption is disabled while CRL checks are enabled.
+
+The same setting works with `--auth cert` and `--clientcert verify-ca`. Without a CRL file the listener skips revocation checks. PGArbor does not fetch lists or watch a directory for changes.
 
 ## Dump and import
 

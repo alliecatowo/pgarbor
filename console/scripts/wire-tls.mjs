@@ -175,7 +175,9 @@ function issueClient(name, subject, issuer = "clients", usage = "clientAuth") {
   chmodSync(join(dir, name + ".key"), 0o600);
   writeFileSync(
     join(dir, "leaf.ext"),
-    "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=" + usage + "\n",
+    usage === "ca"
+      ? "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n"
+      : "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=" + usage + "\n",
   );
   run(
     "x509",
@@ -196,12 +198,71 @@ function issueClient(name, subject, issuer = "clients", usage = "clientAuth") {
   );
 }
 
-async function checkClients(mode) {
+function makeLists() {
+  for (const issuer of ["clients", "other", "replacement", "intermediate"]) {
+    writeFileSync(join(dir, "index.txt"), "");
+    writeFileSync(join(dir, "crlnumber"), "01\n");
+    writeFileSync(
+      join(dir, "ca.cnf"),
+      `[ca]
+default_ca = local
+[local]
+database = index.txt
+certificate = ${issuer}.crt
+private_key = ${issuer}.key
+default_md = sha256
+default_crl_days = 1
+crlnumber = crlnumber
+`,
+    );
+    const caCommand = (...args) =>
+      execFileSync(
+        "openssl",
+        ["ca", "-batch", "-config", "ca.cnf", ...args],
+        opts,
+      );
+    if (issuer === "clients") {
+      caCommand("-revoke", "revoked.crt");
+      caCommand(
+        "-gencrl",
+        "-out",
+        "expired.pem",
+        "-crl_lastupdate",
+        "20000101000000Z",
+        "-crl_nextupdate",
+        "20000102000000Z",
+      );
+    }
+    caCommand("-gencrl", "-out", issuer + ".pem");
+    if (issuer === "clients") {
+      caCommand("-revoke", "intermediate.crt");
+      caCommand("-gencrl", "-out", "revoked-issuer.pem");
+    }
+  }
+  const list = readFileSync(join(dir, "clients.pem"), "utf8");
+  writeFileSync(join(dir, "duplicate.pem"), list + list);
+  writeFileSync(
+    join(dir, "bundle.pem"),
+    list + readFileSync(join(dir, "intermediate.pem"), "utf8"),
+  );
+  writeFileSync(
+    join(dir, "revoked-chain.pem"),
+    readFileSync(join(dir, "revoked-issuer.pem"), "utf8") +
+      readFileSync(join(dir, "intermediate.pem"), "utf8"),
+  );
+  writeFileSync(
+    join(dir, "broken.pem"),
+    "-----BEGIN X509 CRL-----\nAQID\n-----END X509 CRL-----\n",
+  );
+}
+
+async function checkClients(mode, list) {
   const certOnly = mode === "cert";
   const policy = certOnly
     ? ["--auth", "cert"]
     : [...scram, "--clientcert", mode];
-  await withServer([...ca, ...policy], async (url, port) => {
+  const crl = list ? ["-c", "ssl_crl_file=" + list] : [];
+  await withServer([...ca, ...policy, ...crl], async (url, port) => {
     const withClient = (name, hasPassword = !certOnly) => ({
       ...opts,
       env: {
@@ -220,11 +281,32 @@ async function checkClients(mode) {
           "ON_ERROR_STOP=1",
           dsn,
           "-c",
-          "SHOW ssl_ca_file; SELECT current_user",
+          "SHOW ssl_ca_file; SHOW ssl_crl_file; SELECT current_user",
         ],
         withClient(name, hasPassword),
       ).trim();
-    const ok = "clients.crt\npostgres";
+    if (list === "other.pem" || list === "replacement.pem") {
+      assert.throws(() => query("member"));
+      return;
+    }
+    const ok = "clients.crt\n" + (list ?? "") + "\npostgres";
+    if (
+      list === "intermediate.pem" ||
+      list === "revoked-chain.pem" ||
+      list === "clients.pem"
+    ) {
+      assert.throws(() => query("chained"));
+      return;
+    }
+    assert.equal(query("chained"), ok);
+    // Same role and CA, different serial. Only the configured CRL distinguishes them.
+    if (list) {
+      assert.throws(() => query("revoked"));
+      assert.throws(() => query("revoked", url + "&sslnegotiation=direct"));
+      assert.throws(() =>
+        query("revoked", url + "&ssl_max_protocol_version=TLSv1.2"),
+      );
+    } else assert.equal(query("revoked"), ok);
     assert.equal(query("member"), ok);
     const requireBinding = () =>
       query("member", url + "&channel_binding=require");
@@ -274,6 +356,8 @@ async function checkClients(mode) {
       "postgres",
     );
     assert.throws(() => execFileSync(bin, branchArgs, withClient(undefined)));
+    if (list)
+      assert.throws(() => execFileSync(bin, branchArgs, withClient("revoked")));
     const client = new pg.Client({
       host: "127.0.0.1",
       port,
@@ -299,6 +383,7 @@ async function checkClients(mode) {
     }
     console.log(
       mode,
+      list ?? "without CRL",
       "client certificate, chain, purpose, role policy, branch, direct and Node pg checks passed",
     );
   });
@@ -320,6 +405,7 @@ try {
     "server",
     "other",
     "clients",
+    "replacement",
     ...Object.keys(signatures),
   ]) {
     execFileSync(
@@ -334,7 +420,11 @@ try {
         "-days",
         "1",
         "-subj",
-        "/CN=localhost",
+        name === "other"
+          ? "/CN=other"
+          : ["clients", "replacement"].includes(name)
+            ? "/CN=clients"
+            : "/CN=localhost",
         "-addext",
         "subjectAltName=IP:127.0.0.1",
         "-addext",
@@ -393,6 +483,7 @@ try {
   issueClient("disabled", "/CN=disabled");
   issueClient("absent", "/CN=absent");
   issueClient("member", "/CN=postgres");
+  issueClient("revoked", "/CN=postgres");
   issueClient("different", "/CN=Postgres");
   issueClient("duplicate", "/CN=postgres/CN=postgres");
   issueClient("no-cn", "/O=PGArbor");
@@ -413,8 +504,37 @@ try {
     [...tls, "--auth", "cert", "-c", "ssl_ca_file=member.key"],
     /ssl_ca_file/,
   );
+  issueClient("intermediate", "/CN=intermediate", "clients", "ca");
+  issueClient("chained", "/CN=postgres", "intermediate");
+  writeFileSync(
+    join(dir, "chained.crt"),
+    readFileSync(join(dir, "chained.crt"), "utf8") +
+      readFileSync(join(dir, "intermediate.crt"), "utf8"),
+  );
+  makeLists();
+  rejected(["-c", "ssl_crl_file=clients.pem"], /require -c ssl=on/);
+  rejected([...tls, "-c", "ssl_crl_file=clients.pem"], /--clientcert/);
+  for (const invalid of [
+    "missing.pem",
+    "clients.crt",
+    "expired.pem",
+    "duplicate.pem",
+    "broken.pem",
+  ]) {
+    rejected(
+      [...tls, ...ca, "--auth", "cert", "-c", "ssl_crl_file=" + invalid],
+      /ssl_crl_file/,
+    );
+  }
+  await checkClients("cert");
+  await checkClients("cert", "other.pem");
+  await checkClients("cert", "clients.pem");
+  await checkClients("cert", "intermediate.pem");
+  await checkClients("cert", "revoked-chain.pem");
+  // Same issuer name as the trusted CA but a different signing key.
+  await checkClients("cert", "replacement.pem");
   for (const mode of ["cert", "verify-ca", "verify-full"])
-    await checkClients(mode);
+    await checkClients(mode, "bundle.pem");
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

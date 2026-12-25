@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use pgarbor_common::{PgError, Result, SqlState};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+use rustls::pki_types::{CertificateDer, CertificateRevocationListDer, PrivateKeyDer, pem::PemObject};
 
 use crate::config::{ServerConfig, TlsPolicy};
 use crate::consts::{GSSENC_REQUEST_CODE, SSL_REQUEST_CODE};
@@ -32,6 +32,7 @@ pub struct Identity {
     key: String,
     minimum: String,
     client: Option<(ClientCert, String)>,
+    crl: Option<String>,
 }
 
 // RFC 5929 §4. Hash the complete DER leaf using its signature digest.
@@ -76,13 +77,14 @@ impl Identity {
         self.client.as_ref().map(|(policy, _)| *policy)
     }
 
-    pub(crate) fn settings(&self) -> [(String, String); 6] {
+    pub(crate) fn settings(&self) -> [(String, String); 7] {
         [
             ("ssl".into(), "on".into()),
             ("ssl_cert_file".into(), self.cert.clone()),
             ("ssl_key_file".into(), self.key.clone()),
             ("ssl_min_protocol_version".into(), self.minimum.clone()),
             ("ssl_ca_file".into(), self.client.as_ref().map(|(_, path)| path.clone()).unwrap_or_default()),
+            ("ssl_crl_file".into(), self.crl.clone().unwrap_or_default()),
             ("ssl_library".into(), "rustls".into()),
         ]
     }
@@ -98,6 +100,35 @@ fn invalid(message: &str) -> PgError {
     PgError::new(SqlState::INVALID_PARAMETER_VALUE, message)
 }
 
+struct ClientTrust<'a> {
+    policy: ClientCert,
+    ca: &'a Path,
+    crl: Option<&'a Path>,
+}
+
+// Accept one current list per issuer. Overlapping lists could make verification
+// depend on file order. rustls checks signatures and chain coverage at handshake.
+fn revocation_lists(path: &Path) -> Result<Vec<CertificateRevocationListDer<'static>>> {
+    let mut lists = Vec::new();
+    let mut issuers = std::collections::HashSet::new();
+    let now = x509_parser::time::ASN1Time::now();
+    for item in CertificateRevocationListDer::pem_file_iter(path).map_err(|_| invalid("cannot open ssl_crl_file"))? {
+        let der = item.map_err(|_| invalid("invalid PEM in ssl_crl_file"))?;
+        let Ok(([], list)) = x509_parser::parse_x509_crl(der.as_ref()) else {
+            return Err(invalid("invalid revocation list in ssl_crl_file"));
+        };
+        if list.last_update() > now || list.next_update().is_none_or(|end| end <= now) {
+            return Err(invalid("ssl_crl_file requires current lists with a future nextUpdate"));
+        }
+        if !issuers.insert(list.issuer().as_raw().to_vec()) {
+            return Err(invalid("duplicate issuer in ssl_crl_file"));
+        }
+        lists.push(der);
+    }
+    if lists.is_empty() { return Err(invalid("ssl_crl_file requires at least one PEM revocation list")); }
+    Ok(lists)
+}
+
 impl ServerConfig {
     /// Load and check PEM material once, before any listener starts.
     pub fn require_tls(&mut self, cert: &Path, key: &Path, minimum: &str) -> Result<()> {
@@ -108,11 +139,18 @@ impl ServerConfig {
     pub fn require_mutual_tls(
         &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert,
     ) -> Result<()> {
-        self.configure_tls(cert, key, minimum, Some((policy, ca)))
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy, ca, crl: None }))
+    }
+
+    /// Require a current signed revocation list for every issuer in the client chain.
+    pub fn require_mutual_tls_with_crl(
+        &mut self, cert: &Path, key: &Path, minimum: &str, ca: &Path, policy: ClientCert, crl: &Path,
+    ) -> Result<()> {
+        self.configure_tls(cert, key, minimum, Some(ClientTrust { policy, ca, crl: Some(crl) }))
     }
 
     fn configure_tls(
-        &mut self, cert: &Path, key: &Path, minimum: &str, client: Option<(ClientCert, &Path)>,
+        &mut self, cert: &Path, key: &Path, minimum: &str, client: Option<ClientTrust<'_>>,
     ) -> Result<()> {
         self.tls = TlsPolicy::Required;
         self.tls_identity = None;
@@ -143,14 +181,19 @@ impl ServerConfig {
         let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(versions)
             .map_err(|_| invalid("unsupported TLS version"))?;
-        let builder = if let Some((_, ca)) = client {
+        let crl = client.as_ref().and_then(|trust| trust.crl);
+        let builder = if let Some(trust) = &client {
             let mut roots = rustls::RootCertStore::empty();
-            for item in CertificateDer::pem_file_iter(ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
+            for item in CertificateDer::pem_file_iter(trust.ca).map_err(|_| invalid("cannot open ssl_ca_file"))? {
                 let anchor = item.map_err(|_| invalid("invalid PEM in ssl_ca_file"))?;
                 roots.add(anchor).map_err(|_| invalid("invalid certificate in ssl_ca_file"))?;
             }
-            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
-                .build().map_err(|_| invalid("ssl_ca_file must contain trusted client CA certificates"))?;
+            if roots.is_empty() { return Err(invalid("ssl_ca_file must contain trusted client CA certificates")); }
+            let mut verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider);
+            if let Some(path) = crl {
+                verifier = verifier.with_crls(revocation_lists(path)?).enforce_revocation_expiration();
+            }
+            let verifier = verifier.build().map_err(|_| invalid("unsupported revocation list in ssl_crl_file"))?;
             builder.with_client_cert_verifier(verifier)
         } else {
             builder.with_no_client_auth()
@@ -158,6 +201,11 @@ impl ServerConfig {
         let endpoint = chain.first().and_then(server_endpoint);
         let mut config = builder.with_single_cert(chain, private_key)
             .map_err(|_| invalid("invalid TLS certificate chain or mismatched private key"))?;
+        if crl.is_some() {
+            // Resumed sessions could outlive the list used for the original handshake.
+            config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+            config.send_tls13_tickets = 0;
+        }
         config.alpn_protocols = vec![b"postgresql".to_vec()];
         self.tls_identity = Some(Identity {
             endpoint,
@@ -165,7 +213,8 @@ impl ServerConfig {
             cert: cert.to_string_lossy().into_owned(),
             key: key.to_string_lossy().into_owned(),
             minimum: minimum.to_owned(),
-            client: client.map(|(policy, path)| (policy, path.to_string_lossy().into_owned())),
+            client: client.map(|trust| (trust.policy, trust.ca.to_string_lossy().into_owned())),
+            crl: crl.map(|path| path.to_string_lossy().into_owned()),
         });
         Ok(())
     }
