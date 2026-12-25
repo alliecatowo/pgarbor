@@ -337,7 +337,7 @@ pub(crate) fn satisfies_hash_partition(ex: &mut Executor, args: &[Datum], arg_ty
 }
 
 /// Call a btree operator class comparison function (PG `FunctionCall2Coll(&partsupfunc[i], ...)`).
-fn call_cmp_proc(ex: &mut Executor, proc: Oid, collation: Oid, ty: TypeId, a: &Datum, b: &Datum) -> Result<Ordering> {
+pub(crate) fn call_cmp_proc(ex: &mut Executor, proc: Oid, collation: Oid, ty: TypeId, a: &Datum, b: &Datum) -> Result<Ordering> {
     if proc >= FIRST_USER_OID && ex.cx.se.env.is_icu_collation(collation) {
         let has_body = ex
             .cx

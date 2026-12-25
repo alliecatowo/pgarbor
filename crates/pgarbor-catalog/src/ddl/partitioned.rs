@@ -3,6 +3,7 @@
 //! `check_default_partition_contents`). Amendment pgarbor-catalog-09.
 use super::alter_column::kind_plural;
 use super::spec::*;
+use crate::CatalogEnv;
 use crate::errors;
 use crate::model::*;
 use crate::naming::choose_constraint_name;
@@ -13,6 +14,83 @@ use pgarbor_types::names::format_type;
 
 const FINALIZE_HINT: &str =
     "Use ALTER TABLE ... DETACH PARTITION ... FINALIZE to complete the pending detach operation.";
+
+std::thread_local! {
+    static PREVALIDATED_CUSTOM_BOUNDS: std::cell::RefCell<Vec<(Oid, Oid, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `f` with the given `(parent, namespace, partition_name)` bounds marked as already
+/// validated by [`check_partition_bound_with`] using an executor callback for non-default
+/// operator class comparison functions.
+pub fn with_prevalidated_custom_bounds<T>(validated: &[(Oid, Oid, String)], f: impl FnOnce() -> T) -> T {
+    if validated.is_empty() {
+        return f();
+    }
+    struct Restore(Vec<(Oid, Oid, String)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PREVALIDATED_CUSTOM_BOUNDS.with(|cell| {
+                *cell.borrow_mut() = std::mem::take(&mut self.0);
+            });
+        }
+    }
+    let prev = PREVALIDATED_CUSTOM_BOUNDS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let prev = guard.clone();
+        guard.extend_from_slice(validated);
+        prev
+    });
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Whether `parent` is a partitioned table whose partition key uses a non-default operator class
+/// comparison function (PG `RelationBuildPartitionKey`).
+pub fn has_custom_partition_cmp(env: &CatalogEnv, parent: Oid) -> bool {
+    env.snapshot()
+        .relation(parent)
+        .filter(|r| r.kind == RelKind::PartitionedTable && r.partition_key.is_some())
+        .is_some_and(|prel| partition::key_orders(env, prel).iter().any(|k| k.cmp_proc != 0))
+}
+
+/// Validate `bound` of partition `name` (existing OID `table`, if any) under `parent` using `cmp`
+/// for non-default operator class comparison functions, appending any `extra` sibling bounds from
+/// earlier sub-commands in the same `ALTER TABLE`. Returns the resolved bound and any DEFAULT
+/// partition whose rows must be rechecked.
+pub fn check_partition_bound_with(
+    env: &CatalogEnv,
+    table: Option<Oid>,
+    name: &str,
+    parent: Oid,
+    bound: &PartitionBound,
+    positions: &partition::BoundPositions,
+    extra: &[(String, ResolvedBound)],
+    cmp: &mut partition::CmpFn<'_>,
+) -> Result<(ResolvedBound, Option<Oid>)> {
+    let snap = env.snapshot();
+    let prel = snap.relation(parent).ok_or_else(|| errors::cache_lookup_failed("relation", parent))?;
+    if prel.kind != RelKind::PartitionedTable || prel.partition_key.is_none() {
+        return Err(PgError::new(SqlState::WRONG_OBJECT_TYPE, format!("\"{}\" is not partitioned", prel.name)));
+    }
+    let types = partition::key_types(prel);
+    let new_bound = bound.resolve(env, &types)?;
+    let mut existing: Vec<(String, ResolvedBound)> = Vec::new();
+    let mut default_part: Option<Oid> = None;
+    for (oid, b) in partition::all_partitions_of(snap, parent)? {
+        if Some(oid) == table {
+            continue;
+        }
+        let n = snap.relation(oid).map(|r| r.name.clone()).unwrap_or_default();
+        if b.is_default() {
+            default_part = Some(oid);
+        }
+        existing.push((n, b.resolve(env, &types)?));
+    }
+    existing.extend_from_slice(extra);
+    partition::check_new_partition_bound_with(env, &partition::key_orders(env, prel), name, &new_bound, &existing, positions, cmp)?;
+    Ok((new_bound, default_part.filter(|_| !bound.is_default())))
+}
 
 impl<'a> CatalogTxn<'a> {
     /// Temporary relations may be created in the session's temp schema only.
@@ -194,7 +272,15 @@ impl<'a> CatalogTxn<'a> {
             }
             existing.push((n, b.resolve(&env, &types)?));
         }
-        partition::check_new_partition_bound(&env, &partition::key_orders(&env, &prel), name, &new_bound, &existing, positions)?;
+        let keys = partition::key_orders(&env, &prel);
+        let ns = self.data().relations.get(&table).map(|r| r.namespace).unwrap_or(0);
+        let prevalidated = keys.iter().any(|k| k.cmp_proc != 0)
+            && PREVALIDATED_CUSTOM_BOUNDS.with(|cell| {
+                cell.borrow().iter().any(|(p, n_oid, n)| *p == parent && *n_oid == ns && n == name)
+            });
+        if !prevalidated {
+            partition::check_new_partition_bound(&env, &keys, name, &new_bound, &existing, positions)?;
+        }
         Ok(default_part.filter(|_| !bound.is_default()))
     }
 
