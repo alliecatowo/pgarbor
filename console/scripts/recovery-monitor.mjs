@@ -12,12 +12,17 @@ import {
 } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
+import { storage } from "./storage-health.mjs";
 import { health, healthy, render } from "./backup-health.mjs";
 
 const home = resolve(
   process.env.PGARBOR_STACK_HOME || join(homedir(), ".pgarbor-private"),
 );
-if (process.argv[2] === "backup-health") {
+if (process.argv[2] === "storage-health") {
+  const report = storage(home);
+  console.log(JSON.stringify(report));
+  if (report.storage_unknown || report.storage_pressure) process.exitCode = 1;
+} else if (process.argv[2] === "backup-health") {
   const report = health(home);
   console.log(JSON.stringify(report));
   if (!healthy(report)) process.exitCode = 1;
@@ -43,7 +48,7 @@ if (process.argv[2] === "backup-health") {
   // The read-only container mount begins below the private parent.
   const update = () => {
     const path = join(dir, "backup.prom");
-    writeFileSync(path + ".tmp", render(health(home)));
+    writeFileSync(path + ".tmp", render({ ...health(home), ...storage(home) }));
     chmodSync(path + ".tmp", 0o644);
     renameSync(path + ".tmp", path);
   };

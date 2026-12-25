@@ -152,6 +152,21 @@ try {
     { mode: 0o600 },
   );
   await start();
+  const disk = spawnSync(
+    process.execPath,
+    ["scripts/recovery-monitor.mjs", "storage-health"],
+    { env, encoding: "utf8" },
+  );
+  const space = JSON.parse(disk.stdout);
+  expect(space.storage_unknown).toBe(0);
+  expect(disk.status).toBe(space.storage_pressure ? 1 : 0);
+  for (const key of ["stack", "data", "wal"]) {
+    expect(space[key + "_available_percent"]).toBeGreaterThanOrEqual(0);
+    expect(space[key + "_available_bytes"]).toBeGreaterThanOrEqual(0);
+  }
+  console.log(
+    "Running stack home, PostgreSQL data and WAL filesystem probes passed",
+  );
   for (const component of ["web", "database", "worker", "runner"])
     await expect.poll(() => serviceEvents(component, "started")).toBe(1);
   for (let attempt = 0; attempt < 2; attempt++) {

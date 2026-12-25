@@ -191,6 +191,19 @@ mise run stack backup-status
 
 The first command records the operator's assertion. It compares the archive identity, checksum, timing, project count and byte count with the latest receipt. The report has no digital signature. Accept it only from a trusted operator. A new archive needs its own check. The second command rechecks the stored ciphertext. Recording a drill cannot refresh an overdue archive or clear a failed checksum.
 
+## Check storage before a recovery incident
+
+Run `mise run stack storage-health` as the stack account. Set `PGARBOR_STACK_HOME` to the same private directory used by the stack. The command checks available space at the stack home, PostgreSQL data directory and write-ahead log directory. It works with PostgreSQL stopped and reads no database contents. The [recovery dashboard](#monitor-backups-and-restore-drills) samples the same measurements every ten seconds.
+
+| Reading | Interpretation |
+| --- | --- |
+| `stack_available_bytes`, `data_available_bytes`, `wal_available_bytes` | Space available to an unprivileged writer at each path. Paths can share a volume. Never sum these readings. |
+| Matching `_available_percent` fields | Available blocks as a share of total blocks, rounded down to two decimal places. Thresholds use the original counts. |
+| `storage_pressure` | Highest level across known readings. Zero means normal, 1 means low and 2 means critical. |
+| `storage_unknown` | Count of paths without a reliable reading. Each unavailable measurement is −1 and appears as unavailable in Grafana. |
+
+The command exits nonzero for any pressure or unknown reading. Keep the three directories private and owned by the stack user. The check rejects symlinks at each of those paths. Check the expected mount is present separately, since an unmounted path can still be a valid directory. Monitor filesystem quotas, inodes, external tablespaces, Docker storage, archive capacity and off-host recovery space independently. Measure your own growth rate and provision headroom for peak writes, maintenance and recovery well before a threshold fires.
+
 ## Monitor backups and restore drills
 
 Run `mise run stack backup-health` under the stack account for a local check. It prints six numeric fields and exits nonzero when backup or restore evidence is missing, invalid, failed or overdue. It reads private files, so it works while PostgreSQL is stopped. Continue scheduling `backup` and `backup-status` for the remote work. This check performs no network requests and cannot detect remote changes since the last read-back.
@@ -201,13 +214,16 @@ The host checks the private files every ten seconds. A read-only directory conta
 
 | Alert | Action |
 | --- | --- |
+| StackStorageLow | A filesystem has at most 10% or 5 GiB available for 15 seconds. Check growth, verify mounts and schedule expansion. |
+| StackStorageCritical | At most 2% or 1 GiB remains. Escalate immediately. Pause new work where possible, verify independent backups and increase capacity. Do not remove PostgreSQL data or WAL files. The alert does not pause writes. |
+| StackStorageUnknown | A measurement has been unavailable for 15 seconds. Run `mise run stack storage-health` and check directory ownership, mode, mounts and monitor version. Other locations can still trigger pressure alerts. |
 | BackupUnavailable | Run `mise run stack backup-status`. Check archive permissions, receipt binding, disk space and writer schedule. The earlier of the current and recorded `maxAgeHours` limits applies, measured from the start of the dump. |
 | RestoreDrillOverdue | Run [a restore drill](#test-recovery-on-a-separate-host) and [record the result](#record-a-successful-restore). The default interval is seven days. Set `maxRestoreAgeHours` in `archive.json` to a whole number from 1 to 2160 to change it. |
 | RecoveryMonitorStale | Check the host process, clock, textfile collector and scrape. Treat all displayed measurements as unknown while the source is stale. Monitor the host independently for complete outages. |
 
 Recording a drill now saves `last-tested-backup.json` next to its private per-archive evidence. After upgrading, record a trusted drill for the latest backup to initialize this history. A newer backup preserves the previous drill deadline. Changing origin, issuer, recipient or archive destination requires a fresh drill. A recent drill demonstrates recovery of the tested snapshot only. Check individual files in team coverage.
 
-For an isolated alert and dashboard drill run `mise run stack monitor-check`. It uses synthetic evidence, temporary containers and no operator destination. Run `mise run stack check` for the full encrypted backup and restore exercise.
+For an isolated alert and dashboard drill run `mise run stack monitor-check`. It checks real filesystem readings, then simulates disk pressure and failed probes in a disposable process. It uses synthetic backup evidence, temporary containers and no operator destination. Run `mise run stack check` for the full encrypted backup and restore exercise.
 
 ## Check team coverage
 
