@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
-#MISE description="Exercise SQL, branch isolation, pricing and mobile layouts in a browser"
+#MISE description="Verify the running Next.js site, docs and SQL workspace"
 set -euo pipefail
-exec uv run --no-project --with playwright==1.66.0 python site/smoke.py "$@"
+cd console
+base="${1:-http://127.0.0.1:8149}"
+node scripts/site.mjs "$base"
+node scripts/playground.mjs "${base%/}/demo"

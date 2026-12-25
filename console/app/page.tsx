@@ -1,20 +1,6 @@
-import Console from "@/components/console";
-import { tenantFor } from "@/lib/tenants";
-import { headers } from "next/headers";
-import { Suspense } from "react";
+import Product from "./(site)/home";
+import Workspace from "./console/page";
 
-function workspace(host: string | null) {
-  const tenant = tenantFor(host);
-  return <Console identity={tenant?.provider ?? null} pilot={!!tenant} />;
-}
-async function HostedWorkspace() {
-  return workspace((await headers()).get("host"));
-}
 export default function Home() {
-  if (process.env.PGARBOR_TENANTS === undefined) return workspace(null);
-  return (
-    <Suspense fallback={<p className="p-5">Opening workspace…</p>}>
-      <HostedWorkspace />
-    </Suspense>
-  );
+  return process.env.PGARBOR_SURFACE === "site" ? <Product /> : <Workspace />;
 }

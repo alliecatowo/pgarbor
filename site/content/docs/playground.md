@@ -3,7 +3,7 @@ title = "SQL playground"
 weight = 12
 +++
 
-[Open the SQL workspace](https://pgarbor-console.vercel.app/?playground=festival). The festival database has four related tables. Each show links an artist to a stage, and each sale records how many tickets a channel sold for a show. The engine runs locally in a browser worker. Use disposable data.
+[Open the SQL workspace](/demo/). The festival database has four related tables. Each show links an artist to a stage, and each sale records how many tickets a channel sold for a show. The engine runs locally in a browser worker. Use disposable data.
 
 ## Try a pricing change
 
@@ -29,10 +29,9 @@ ORDER BY sold DESC;
 
 ## Take the database offline
 
-Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private. Choose **Files → Open a trusted .pga file** and **Replace workspace** to reopen it on main. [Verify a branch with the CLI](@/docs/platform.md).
+Choose **Files → Save .pga copy**. The file contains every branch, including historical data. It leaves out editor text and query history. Keep it private. Choose **Files → Open a trusted .pga file** and **Replace workspace** to reopen it on main. [Verify a branch with the CLI](/docs/platform/).
 
-Using the [compact site demo](@/demo.md) instead? Select **Save .pga** there, then open `festival.pga` in the full workspace using **Files**. The demo and full editor run in separate tabs. The file carries your changes between them.
 
 ## Limits
 
-SQL results and JSON exports include up to 100 rows per statement. The catalog refreshes outside transactions. Run `ROLLBACK` alone after a failed transaction. The compact demo stops its worker after 15 seconds per query. Reset restarts it and discards every branch and query. Reloading also clears the workspace. For persistent data, use the [local dashboard](@/docs/dashboard.md).
+SQL results and JSON exports include up to 100 rows per statement. The catalog refreshes outside transactions. Run `ROLLBACK` alone after a failed transaction. Reset restarts it and discards every branch and query. Reloading also clears the workspace. For persistent data, use the [local dashboard](/docs/dashboard/).

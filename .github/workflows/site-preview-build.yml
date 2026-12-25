@@ -4,7 +4,19 @@ name: Build site preview
 on:
   pull_request:
     branches: [main]
-    paths: ['site/**']
+    paths:
+      - 'site/content/**'
+      - 'console/app/**'
+      - 'console/components/**'
+      - 'console/lib/**'
+      - 'console/public/**'
+      - 'console/runtime/**'
+      - 'console/scripts/runtime.mjs'
+      - 'console/package.json'
+      - 'console/pnpm-lock.yaml'
+      - 'console/next.config.ts'
+      - 'dashboard/console.png'
+      - '.mise/tasks/site*'
     types: [opened, synchronize, reopened]
 
 permissions:
@@ -24,18 +36,22 @@ jobs:
       - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
           version: 2026.11.2
-          install_args: rust node zola github:wasm-bindgen/wasm-bindgen
+          install_args: rust node pnpm github:wasm-bindgen/wasm-bindgen
           cache: false
       - env:
           MISE_AUTO_INSTALL: "false"
+        id: site
         run: |
-          mise run site -- --base-url https://preview.invalid
-          find site/public -name '*.html' -exec sed -i 's|https://preview.invalid/|/|g;s|https://preview.invalid|/|g' {} +
-          printf 'User-agent: *\nDisallow: /\n' > site/public/robots.txt
-          rm -f site/public/sitemap.xml
+          mise run site
+          (cd console && PGARBOR_SURFACE=site mise exec -- pnpm start --hostname 127.0.0.1 --port 8149) &
+          server=$!
+          trap 'kill "$server" || true' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 -sS http://127.0.0.1:8149/ >/dev/null
+          mise run site-smoke
+          echo "source=$(mise run site-package)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: static-preview
-          path: site/public/
+          name: next-preview
+          path: ${{ steps.site.outputs.source }}
           retention-days: 1
           if-no-files-found: error
