@@ -444,6 +444,32 @@ pub(crate) static CONTROLS: &[Control] = &[
         ..NOTHING
     },
     Control {
+        name: "bloom",
+        versions: &["1.0"],
+        comment: "bloom access method - signature file based index",
+        trusted: false,
+        scripts: scripts::bloom::SCRIPTS,
+        sql: scripts::bloom::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "intagg",
+        versions: &["1.1"],
+        comment: "integer aggregator and enumerator (obsolete)",
+        scripts: scripts::intagg::SCRIPTS,
+        sql: scripts::intagg::SQL,
+        ..NOTHING
+    },
+    Control {
+        name: "postgres_fdw",
+        versions: &["1.0", "1.1", "1.2"],
+        comment: "foreign-data wrapper for remote PostgreSQL servers",
+        trusted: false,
+        scripts: scripts::postgres_fdw::SCRIPTS,
+        sql: scripts::postgres_fdw::SQL,
+        ..NOTHING
+    },
+    Control {
         name: "uuid-ossp",
         versions: &["1.1"],
         comment: "generate universally unique identifiers (UUIDs)",

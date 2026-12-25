@@ -29,6 +29,7 @@ mod pathnodes;
 mod placeholder;
 pub(crate) mod planner;
 mod prepjointree;
+pub(crate) mod prepunion;
 mod relids;
 mod relnode;
 
