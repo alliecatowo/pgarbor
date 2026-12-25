@@ -227,6 +227,11 @@ pub(crate) fn seq_scan_name(s: &SeqScan) -> &'static str {
     }
 }
 
+fn scans_sub_query(node: &PlanNode, name: &str) -> bool {
+    matches!(&node.kind, NodeKind::Project(p) if matches!(&p.shown, Some(ShownProject::Subquery { alias }) if alias == name))
+        || node.children().into_iter().any(|child| scans_sub_query(child, name))
+}
+
 fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
     let text = match &node.kind {
         NodeKind::Gather(g) => if g.merge.is_empty() { "Gather" } else { "Gather Merge" }.to_string(),
@@ -342,7 +347,13 @@ fn label_of(node: &PlanNode, verbose: bool) -> Result<String> {
                 ModifyOp::Delete => "Delete on",
                 ModifyOp::Merge => "Merge on",
             };
-            format!("{head} {}", rel_display(&m.target.table, verbose)?)
+            // A view whose triggers do the work is in the range table twice, as the relation written to and as the rows
+            // read (PG `rewriteTargetView`, `rewriteTargetListIU`): the names are told apart (`set_rtable_names`).
+            let mut table = m.target.table.clone();
+            if scans_sub_query(&m.input, &table.alias) {
+                table.alias.push_str("_1");
+            }
+            format!("{head} {}", rel_display(&table, verbose)?)
         }
     };
     Ok(text)
