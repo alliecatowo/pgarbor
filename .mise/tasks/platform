@@ -48,7 +48,16 @@ if [[ "${1:-}" == database ]]; then
   exec node scripts/control.mjs "$@"
 fi
 if [[ "${1:-}" == monitor ]]; then
-  exec docker compose -p pgarbor-monitor -f console/ops/compose.yml up
+  args=(-p pgarbor-monitor -f console/ops/compose.yml)
+  if [[ -n "${PGARBOR_ALERT_WEBHOOK_FILE:-}" ]]; then
+    [[ "$PGARBOR_ALERT_WEBHOOK_FILE" = /* && -f "$PGARBOR_ALERT_WEBHOOK_FILE" ]] || {
+      echo 'Use an absolute path to the operator webhook file' >&2
+      exit 2
+    }
+    node console/ops/check-webhook.mjs
+    args+=(-f console/ops/notify.yml)
+  fi
+  exec docker compose "${args[@]}" up
 fi
 if [[ "${1:-}" == operator ]]; then
   cargo build --locked -p pgarbor-cli

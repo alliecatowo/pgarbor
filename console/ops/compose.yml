@@ -7,6 +7,12 @@ services:
     environment:
       - PGARBOR_METRICS_DSN=${PGARBOR_METRICS_DSN:?Set the aggregate reader DSN}
     networks: [control, default]
+  alertmanager:
+    image: prom/alertmanager:v0.35.1@sha256:4e3d029e69c7f61dd53a2b31a3dc427a2b81736cffca185c0854075e07969e36
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager", "--cluster.listen-address="]
+    volumes:
+      - ./alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - notifications:/alertmanager
   prometheus:
     image: prom/prometheus@sha256:a6f2ddb4d32d78318cb4b13444db5bc15121785be19b74599ae1067a9a20761c
     volumes:
@@ -34,3 +40,5 @@ networks:
     name: ${PGARBOR_CONTROL_NETWORK:-pgarbor-private}
   default:
     internal: true
+volumes:
+  notifications: {}
