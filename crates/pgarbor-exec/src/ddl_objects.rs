@@ -846,6 +846,11 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
         crate::rel_locks::lock_queried(cx, &query.depends_on, true)?;
     }
     crate::after::check_not_in_use(cx, cx.se.env.snapshot(), view, "REFRESH MATERIALIZED VIEW")?;
+    let folded_usable = if concurrently {
+        crate::ctas::has_usable_matview_index(cx, view).unwrap_or(false)
+    } else {
+        false
+    };
     let (_, outcome) = run_ddl(cx, |ddl| {
         if concurrently {
             // PG (`ExecRefreshMatView`): not-populated is checked first, then the option conflict (42601),
@@ -860,7 +865,15 @@ pub fn exec_refresh_matview(cx: &mut ExecContext, view: Oid, with_data: bool, co
                     ));
                 }
             }
-            ddl.check_refresh_concurrently(view)?;
+            ddl.check_refresh_concurrently_with(view, |ix| {
+                pgarbor_catalog::ddl::view::is_usable_unique_index(ix)
+                    || (folded_usable
+                        && ix.unique
+                        && ix.immediate
+                        && ix.valid
+                        && !ix.keys.is_empty()
+                        && ix.keys.iter().all(|k| matches!(k.column, Some(a) if a > 0)))
+            })?;
         }
         ddl.refresh_matview(view, with_data)
     })?;

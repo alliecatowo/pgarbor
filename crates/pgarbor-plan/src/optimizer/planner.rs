@@ -928,7 +928,11 @@ pub(crate) fn create_distinct_paths(
     // `create_partial_distinct_paths` gated off until `driving_scans` descends into `Distinct`.
     let input_check = create_partial_distinct_paths(st, &Rel::new(goal.first_rows(), Rc::default()), d.on);
     debug_assert!(input_check.is_none());
-    crate::sort_limit::distinct_paths(st, d, goal)
+    let saved = st.parallel_mode_ok;
+    st.parallel_mode_ok = false;
+    let res = crate::sort_limit::distinct_paths(st, d, goal);
+    st.parallel_mode_ok = saved;
+    res
 }
 
 // ---------------------------------------------------------------------------------------------

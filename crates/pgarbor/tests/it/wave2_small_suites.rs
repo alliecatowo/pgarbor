@@ -106,11 +106,12 @@ fn refresh_matview_concurrently_accepts_constant_true_predicate() {
     execute(&mut s, "CREATE UNIQUE INDEX mv_u4 ON mv (a) WHERE (a > 0)");
     let err = s.simple_query("REFRESH MATERIALIZED VIEW CONCURRENTLY mv").expect_err("partial index");
     assert_eq!(err.sqlstate.code(), "55000");
-    assert_eq!(err.message, "could not find suitable unique index on materialized view \"mv\"");
+    assert_eq!(err.message, "cannot refresh materialized view \"public.mv\" concurrently");
     execute(&mut s, "DROP INDEX mv_u4");
     execute(&mut s, "CREATE UNIQUE INDEX mv_u5 ON mv (a) WHERE false");
     let err = s.simple_query("REFRESH MATERIALIZED VIEW CONCURRENTLY mv").expect_err("false predicate");
     assert_eq!(err.sqlstate.code(), "55000");
+    assert_eq!(err.message, "cannot refresh materialized view \"public.mv\" concurrently");
 }
 
 #[test]

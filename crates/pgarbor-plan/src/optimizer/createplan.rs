@@ -186,7 +186,13 @@ impl PlannerInfo {
             let plan = entry.plan.clone();
             let node = match &entry.node {
                 Some(node) => node.clone(),
-                None => crate::planner::plan_logical(st, &plan)?,
+                None => {
+                    let saved_in_no_rows = st.in_no_rows;
+                    st.in_no_rows = true;
+                    let built = crate::planner::plan_logical(st, &plan);
+                    st.in_no_rows = saved_in_no_rows;
+                    built?
+                }
             };
             crate::unscanned::require_scans(st, &node);
             // Catalogs are checked by name, which only the node can ask of the executor.

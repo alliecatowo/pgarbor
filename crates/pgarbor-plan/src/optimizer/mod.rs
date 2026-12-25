@@ -50,6 +50,9 @@ use pathnodes::{PathKey, PlannerInfo};
 /// parts that this planner does not know, or is one table whose rows are all read in any order, for which
 /// [`crate::index::choose_scan`] is enough.
 pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal: &Rc<Equal>) -> Result<Option<Rel>> {
+    if st.in_no_rows {
+        return Ok(None);
+    }
     let mut seen = Vec::new();
     if !is_known(lp, lp.level, &mut seen) || seen.len() > prepjointree::MOST {
         return Ok(None);

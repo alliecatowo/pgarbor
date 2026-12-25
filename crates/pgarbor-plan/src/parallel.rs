@@ -444,8 +444,15 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     let cx = Cx { st, subplans: &subplans };
     let mut gathered = false;
     for def in plan.subplans.iter_mut().filter(|def| def.is_initplan && def.n_params == 0) {
+        if contains_distinct(&def.plan) {
+            strip_markers(&mut def.plan, true);
+            if !contains_gather(&def.plan) {
+                gathered |= descend(cx, &mut def.plan, st.orders_rows)?;
+            }
+            continue;
+        }
         let (mat, handled) = materialize_deferred(cx, &mut def.plan, None);
-        if mat || (handled && !contains_distinct(&def.plan)) {
+        if mat || handled {
             clear_dangling_parallel_hash(&mut def.plan, false);
             gathered |= mat;
         } else if !contains_gather(&def.plan) {
@@ -457,14 +464,22 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
     }
     let subplans = plan.subplans.clone();
     let cx = Cx { st, subplans: &subplans };
-    let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
-    if mat || (handled && !contains_distinct(&plan.root)) {
-        clear_dangling_parallel_hash(&mut plan.root, false);
-        gathered |= mat;
-    } else if !contains_gather(&plan.root) {
-        // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
-        // (including `DISTINCT`, legacy `join.rs` fallbacks, and unhandled upper shapes).
-        gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+    if contains_distinct(&plan.root) {
+        // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths (`DISTINCT`).
+        strip_markers(&mut plan.root, true);
+        if !contains_gather(&plan.root) {
+            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+        }
+    } else {
+        let (mat, handled) = materialize_deferred(cx, &mut plan.root, None);
+        if mat || handled {
+            clear_dangling_parallel_hash(&mut plan.root, false);
+            gathered |= mat;
+        } else if !contains_gather(&plan.root) {
+            // Fallback for shapes not yet handled by `optimizer/planner.rs` partial paths
+            // (including legacy `join.rs` fallbacks and unhandled upper shapes).
+            gathered |= descend(cx, &mut plan.root, st.orders_rows)?;
+        }
     }
     mark_serial(cx, &mut plan.root);
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {

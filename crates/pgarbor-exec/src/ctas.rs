@@ -259,6 +259,18 @@ pub(crate) fn refresh_matview_data(cx: &mut ExecContext, relation: Oid) -> Resul
 /// rows without null columns (PG `refresh_by_match_merge`).
 /// Fold a partial-index predicate using three-valued logic so constant-TRUE predicates match PG 18.7
 /// `is_usable_unique_index`, where `eval_const_expressions` drops constant TRUE to `NIL`.
+pub(crate) fn has_usable_matview_index(cx: &mut ExecContext, relation: Oid) -> Result<bool> {
+    let td = tabledesc::table_desc(&*cx, relation)?;
+    Ok(td.indexes.iter().any(|i| {
+        i.unique
+            && !i.deferrable
+            && i.valid
+            && !i.keys.is_empty()
+            && i.keys.iter().all(|k| matches!(k.column, Some(a) if a > 0))
+            && i.predicate.as_ref().is_none_or(|p| fold_const_bool(cx, p) == Some(true))
+    }))
+}
+
 fn fold_const_bool(cx: &mut ExecContext, expr: &pgarbor_sql::ir::BoundExpr) -> Option<bool> {
     use pgarbor_sql::ir::{BoolOp, ExprKind};
     match &expr.kind {
@@ -461,10 +473,8 @@ fn populate(cx: &mut ExecContext, relation: Oid, concurrently: bool) -> Result<(
         }
         // The rows are matched by a unique index that is still there once the query has run, which may have dropped it.
         if concurrently {
-            let snapshot = cx.se.env.snapshot();
-            let matched = snapshot.indexes_of(relation).iter().any(|ix| pgarbor_catalog::ddl::view::is_usable_unique_index(ix));
-            if !matched {
-                let name = snapshot.relation(relation).map_or_else(String::new, |r| r.name.clone());
+            if !has_usable_matview_index(cx, relation)? {
+                let name = cx.se.env.snapshot().relation(relation).map_or_else(String::new, |r| r.name.clone());
                 return Err(PgError::new(
                     SqlState::FEATURE_NOT_SUPPORTED,
                     format!("could not find suitable unique index on materialized view \"{name}\""),

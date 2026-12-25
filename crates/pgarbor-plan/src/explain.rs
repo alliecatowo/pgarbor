@@ -759,14 +759,19 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>) -> Resul
         _ => written,
     };
     let collation = if k.collation != 0 { k.collation } else { written };
-    // If a lower node (e.g. HashAggregate Group Key) already computed the collated expression, reuse its text
-    // so PG's `((t1.c)::text) COLLATE "C"` is preserved.
+    // If a lower aggregate/group node computed a collated expression (e.g. `Group Key: (c)::text`),
+    // keep its exact text; bare columns sorted directly with COLLATE (e.g. `Sort Key: x COLLATE "C"`) stay uncast.
+    let in_group_keys = st.group_keys.get(&sc.level).is_some_and(|ks| ks.iter().any(|g| *g == k.expr));
     let has_computed = matches!(&k.expr.kind, ExprKind::Collate(_))
+        && (in_group_keys || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
         && sc.below.iter().any(|known| known.level == sc.level && known.expr == k.expr);
     let mut text = key_text(st, if has_computed { &k.expr } else { base }, sc)?;
     // PG `show_sortorder_options`: COLLATE unless the collation is the default of the key's type.
     let type_collation = st.ctx.env.type_info(k.expr.ty.oid).map_or(0, |t| t.collation);
     if collation != 0 && collation != type_collation {
+        if !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)) && !encloses_whole(&text) {
+            text = format!("({text})");
+        }
         let name = st.ctx.env.format_collation(collation).ok_or_else(|| PgError::internal("collation not found"))?;
         text.push_str(" COLLATE ");
         text.push_str(&name);

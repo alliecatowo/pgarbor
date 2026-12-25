@@ -1124,10 +1124,10 @@ fn cmd_add_column(
         };
         return Err(syntax_at(kw));
     }
-    // IF NOT EXISTS skips an existing column before looking at its default and constraints (PG
-    // `ATExecAddColumn`), which may well name that very column.
+    // Existing column: skip binding its default/constraints so 42701 is deferred past CheckTableNotInUse (55006),
+    // and IF NOT EXISTS skips them before evaluating expressions that may name that column (PG `ATExecAddColumn`).
     let mut bare;
-    let cd = if if_not_exists && ev.find(&b.ident(&cd.name)).is_some() {
+    let cd = if ev.find(&b.ident(&cd.name)).is_some() {
         bare = cd.clone();
         bare.options.clear();
         &bare

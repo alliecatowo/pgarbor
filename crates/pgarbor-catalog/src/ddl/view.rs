@@ -468,6 +468,16 @@ impl<'a> CatalogTxn<'a> {
     /// Precondition checks for `REFRESH MATERIALIZED VIEW CONCURRENTLY` (module docs).
     // CONTRACT
     pub fn check_refresh_concurrently(&mut self, matview: Oid) -> Result<()> {
+        self.check_refresh_concurrently_with(matview, is_usable_unique_index)
+    }
+
+    /// Like [`Self::check_refresh_concurrently`], using a caller-supplied usability check (e.g.
+    /// after folding constant-TRUE partial-index predicates per PG 18.7 `eval_const_expressions`).
+    pub fn check_refresh_concurrently_with(
+        &mut self,
+        matview: Oid,
+        mut usable: impl FnMut(&Index) -> bool,
+    ) -> Result<()> {
         let snap = self.snapshot()?;
         let rel = snap.relation(matview).ok_or_else(|| errors::cache_lookup_failed("relation", matview))?;
         matview_kind_check(rel)?;
@@ -478,7 +488,7 @@ impl<'a> CatalogTxn<'a> {
                 "CONCURRENTLY cannot be used when the materialized view is not populated",
             ));
         }
-        let has_unique = snap.indexes_of(matview).iter().any(|ix| is_usable_unique_index(*ix));
+        let has_unique = snap.indexes_of(matview).iter().any(|ix| usable(*ix));
         if has_unique {
             return Ok(());
         }

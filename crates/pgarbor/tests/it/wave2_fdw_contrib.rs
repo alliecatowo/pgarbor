@@ -83,7 +83,7 @@ fn tablesample_system_rows_and_time_bind_against_installed_extensions() {
     // After installing extensions: arg count is checked and valid calls return explicit 0A000 naming IR hook.
     s.simple_query("CREATE EXTENSION tsm_system_rows; CREATE EXTENSION tsm_system_time").expect("exts");
     let bad_args = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_rows(1, 2)").expect_err("arity");
-    assert_eq!(bad_args.sqlstate.code(), "22023");
+    assert_eq!(bad_args.sqlstate.code(), "2202H");
     assert_eq!(bad_args.message, "tablesample method system_rows requires 1 argument, not 2");
 
     let unimpl_rows = s.simple_query("SELECT * FROM ts_t TABLESAMPLE system_rows(5)").expect_err("ir hook");

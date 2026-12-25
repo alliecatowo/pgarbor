@@ -60,11 +60,11 @@ fn hash_agg_spills_to_disk_and_matches_pg187() {
     s.simple_query(SETUP).expect("setup");
     s.simple_query("SET work_mem = '64kB'; SET enable_sort = off").expect("set");
 
-    let plan = explain(&mut s, "SELECT k, count(*), sum(v::bigint) FROM spill_t GROUP BY k");
+    let plan = explain(&mut s, "SELECT k, count(*), sum(v) FROM spill_t GROUP BY k");
     assert!(plan.contains("HashAggregate"), "expected HashAggregate:\n{plan}");
     assert!(plan.contains("Batches:"), "expected Batches line:\n{plan}");
 
-    let grouped = rows(&mut s, "SELECT k, count(*), sum(v::bigint) FROM spill_t GROUP BY k");
+    let grouped = rows(&mut s, "SELECT k, count(*), sum(v) FROM spill_t GROUP BY k");
     assert_eq!(grouped.len(), 25000);
     let mut total_count: i64 = 0;
     let mut total_sum: i64 = 0;
