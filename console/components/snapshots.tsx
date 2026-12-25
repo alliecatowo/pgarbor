@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+"use client";
+import { useState } from "react";
+import { Camera, GitBranch, History } from "lucide-react";
+import { Button } from "./ui/button";
+import { Input } from "./ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "./ui/dialog";
+
+export type Branch = {
+  name: string;
+  from: string;
+  snapshots: { label: string; sequence: string }[];
+};
+type Point = { branch: string; label: string };
+
+export default function Snapshots({
+  branches,
+  active,
+  disabled,
+  inTransaction,
+  save,
+  restore,
+}: {
+  branches: Branch[];
+  active: string;
+  disabled: boolean;
+  inTransaction: boolean;
+  save: (label: string) => void;
+  restore: (point: Point, name: string) => void;
+}) {
+  const [dialog, open] = useState<Point | "save" | null>(null);
+  const [name, rename] = useState("");
+  const source = dialog && dialog !== "save" ? dialog : null;
+  const points = branches
+    .flatMap((b) => b.snapshots.map((s) => ({ ...s, branch: b.name })))
+    .sort(
+      (a, b) =>
+        b.sequence.length - a.sequence.length ||
+        b.sequence.localeCompare(a.sequence),
+    );
+  const duplicate = source
+    ? branches.some((b) => b.name === name)
+    : points.some((p) => p.branch === active && p.label === name);
+  return (
+    <section className="panel mt-4" aria-label="Named snapshots">
+      <div className="flex flex-wrap items-center justify-between gap-3 bg-emerald-50/60 p-4">
+        <div className="min-w-0 flex-1 basis-64">
+          <h2 className="flex items-center gap-2">
+            <History className="size-5" />
+            Snapshots
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground break-all">
+            {inTransaction ? (
+              "Commit or roll back before using snapshots."
+            ) : (
+              <>
+                Save a point on <strong>{active}</strong> and recover it as a
+                separate branch.
+              </>
+            )}
+          </p>
+        </div>
+        <Button
+          disabled={disabled}
+          onClick={() => {
+            rename("");
+            open("save");
+          }}
+        >
+          <Camera />
+          New snapshot
+        </Button>
+      </div>
+      {points.map((p) => (
+        <div
+          key={JSON.stringify([p.branch, p.label])}
+          className="flex flex-wrap items-center gap-3 border-t p-4"
+        >
+          <div className="min-w-0 flex-1 basis-40 break-all">
+            <strong className="text-sm">{p.label}</strong>
+            <p className="text-xs text-muted-foreground">
+              {p.branch} · Commit {p.sequence}
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            disabled={disabled}
+            aria-label={"Restore " + p.label + " from " + p.branch}
+            onClick={() => {
+              rename("");
+              open(p);
+            }}
+          >
+            <GitBranch />
+            Restore as branch
+          </Button>
+        </div>
+      ))}
+      <p className="border-t p-4 text-xs text-muted-foreground">
+        Snapshots stay in this tab. Choose Files → Save .pga copy before
+        refreshing to keep them.
+      </p>
+      <Dialog
+        open={!!dialog}
+        onOpenChange={(v) => {
+          if (!v) open(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {source ? "Restore as a new branch" : "New snapshot"}
+            </DialogTitle>
+            <DialogDescription className="break-words">
+              {source ? (
+                <>
+                  Open <strong>{source.label}</strong> from{" "}
+                  <strong>{source.branch}</strong> on a new branch. The source
+                  stays unchanged. Only the postgres database returns to the
+                  saved state.
+                </>
+              ) : (
+                <>
+                  Capture committed data and schema in the postgres database on{" "}
+                  <strong>{active}</strong>. Editor text and session settings
+                  stay out of the snapshot.
+                </>
+              )}
+            </DialogDescription>
+          </DialogHeader>
+          <form
+            className="space-y-4"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (disabled || duplicate) return;
+              if (source) restore(source, name);
+              else save(name);
+              open(null);
+            }}
+          >
+            <label className="grid gap-2 text-sm font-medium">
+              {source ? "Recovery branch name" : "Snapshot name"}
+              <Input
+                required
+                value={name}
+                onChange={(e) => rename(e.target.value)}
+                placeholder={source ? "restored-prices" : "before-price-change"}
+                maxLength={64}
+                pattern="[a-zA-Z0-9_][a-zA-Z0-9_.\-]{0,63}"
+                title="Start with a letter, digit or underscore. Dots and dashes are also allowed after that."
+              />
+            </label>
+            {duplicate && (
+              <p role="alert" className="text-sm text-destructive">
+                {source
+                  ? "That branch already exists."
+                  : "That snapshot already exists on this branch."}
+              </p>
+            )}
+            <Button type="submit" disabled={disabled || duplicate || !name}>
+              {source ? "Restore and switch" : "Save snapshot"}
+            </Button>
+          </form>
+        </DialogContent>
+      </Dialog>
+    </section>
+  );
+}

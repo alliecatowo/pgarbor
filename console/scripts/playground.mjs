@@ -24,6 +24,18 @@ try {
     expect(
       await page.evaluate(() => document.documentElement.scrollWidth),
     ).toBe(width);
+    await button("Branches").click();
+    await button("New snapshot").click();
+    await page.getByLabel("Snapshot name").fill("before-prices");
+    await button("Save snapshot").click();
+    const recover = button("Restore before-prices from preview");
+    await expect(recover).toBeEnabled();
+    await button("New snapshot").click();
+    await page.getByLabel("Snapshot name").fill("before-prices");
+    await expect(button("Save snapshot")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    await button("SQL editor").click();
+    await expect(result).toContainText("72675");
     await example("Raise ticket prices");
     await expect(result.locator("tbody tr")).toHaveCount(2);
     await example("Sales by stage");
@@ -100,6 +112,54 @@ try {
         "SQL link review, explicit execution and invalid link passed",
       );
     }
+    await button("Files").click();
+    const saving = page.waitForEvent("download");
+    await button("Save .pga copy").click();
+    const file = await (await saving).path();
+    await button("Files").click();
+    await page.getByLabel("Open a trusted .pga file").setInputFiles(file);
+    await button("Replace workspace").click();
+    await expect(page.getByText("LOCAL COPY", { exact: true })).toBeVisible();
+    await button("Branches").click();
+    await expect(recover).toBeEnabled();
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth),
+    ).toBe(width);
+    await recover.click();
+    const name = page.getByLabel("Recovery branch name");
+    await name.fill("preview");
+    await expect(button("Restore and switch")).toBeDisabled();
+    await name.fill("recovered");
+    await button("Restore and switch").click();
+    await expect(button("recovered")).toBeEnabled();
+    await button("Compare").click();
+    await page.locator("select[name=branch]").selectOption("preview");
+    await page.locator("select[name=table]").selectOption("shows");
+    await button("Compare rows").click();
+    await expect(result.getByText("+ recovered", { exact: true })).toHaveCount(
+      2,
+    );
+    await expect(result.getByText("− preview", { exact: true })).toHaveCount(2);
+    await expect(
+      result
+        .locator("tr")
+        .filter({ hasText: "+ recovered" })
+        .filter({ hasText: "17:00" })
+        .locator("td")
+        .last(),
+    ).toHaveText("35");
+    await expect(
+      result
+        .locator("tr")
+        .filter({ hasText: "− preview" })
+        .filter({ hasText: "17:00" })
+        .locator("td")
+        .last(),
+    ).toHaveText("40");
+    console.log(
+      width,
+      "saved, reopened and recovered preview prices without changing the source",
+    );
     if (width === 1370 && process.argv[3]) {
       const lab = await browser.newPage();
       await lab.goto(new URL("demo/", process.argv[3]).href);

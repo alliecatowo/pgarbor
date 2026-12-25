@@ -104,6 +104,32 @@ pub fn save_image() -> Result<Vec<u8>, String> {
     ffi::db_image(DATABASE.get()).map_err(|e| e.message)
 }
 
+/// Read live branches, parents and named snapshots.
+#[wasm_bindgen]
+pub fn branch_directory() -> Result<String, String> {
+    ffi::branch_directory_json(DATABASE.get()).map_err(|e| e.message)
+}
+
+fn change_snapshot(change: impl FnOnce(Handle) -> Result<(), FfiError>) -> String {
+    if transaction_status() != "I" {
+        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before using snapshots"}}"#.into();
+    }
+    match change(DATABASE.get()) {
+        Ok(()) => r#"{"ok":true}"#.into(),
+        Err(e) => error_json(&e),
+    }
+}
+
+#[wasm_bindgen]
+pub fn create_snapshot(branch: &str, label: &str) -> String {
+    change_snapshot(|db| ffi::snapshot_create(db, branch, label))
+}
+
+#[wasm_bindgen]
+pub fn fork_snapshot(name: &str, branch: &str, label: &str) -> String {
+    change_snapshot(|db| ffi::branch_from_snapshot(db, name, branch, label))
+}
+
 /// Fork committed data. The caller chooses when to switch sessions.
 #[wasm_bindgen]
 pub fn fork_branch(name: &str, from: &str) -> String {

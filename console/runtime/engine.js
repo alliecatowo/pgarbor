@@ -1,4 +1,4 @@
-import init, {open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
+import init, {branch_directory, create_snapshot, fork_snapshot, open_image, save_image, exec, fork_branch, switch_branch, transaction_status} from './demo/pkg/pgarbor_wasm.js'
 
 const seed = `CREATE TABLE artists (id int PRIMARY KEY, name text, genre text);
 INSERT INTO artists VALUES (1,'Velvet Circuit','House'),(2,'Sunset Atlas','Indie'),
@@ -18,6 +18,7 @@ INSERT INTO sales VALUES (1,1,'web',185),(2,1,'box office',42),(3,2,'web',720),
 const catalog = `SELECT table_name, column_name, data_type FROM information_schema.columns
 WHERE table_schema = 'public' ORDER BY table_name, ordinal_position`
 let active = 'main'
+const directory = () => JSON.parse(branch_directory())
 
 function check(json) {
   const response = JSON.parse(json)
@@ -74,7 +75,7 @@ self.onmessage = async ({data}) => {
       await init()
       const branches = open_image(new Uint8Array(data.image))
       const schema = check(exec(catalog))[0].rows
-      postMessage({branches, schema, active, txn: transaction_status()})
+      postMessage({branches, directory: directory(), schema, active, txn: transaction_status()})
       return
     }
     if (data.save) {
@@ -86,12 +87,14 @@ self.onmessage = async ({data}) => {
       await init()
       check(exec(seed))
     }
-    if ((data.fork || data.branch || data.compare) && transaction_status() !== 'I') {
+    if ((data.snapshot || data.fork || data.branch || data.compare) && transaction_status() !== 'I') {
       throw Error('Commit or roll back before changing or comparing branches.')
     }
-    if (data.fork) check(fork_branch(data.fork, active))
-    if (data.fork || data.branch) connect(data.fork || data.branch)
     const then = performance.now()
+    if (data.snapshot) check(create_snapshot(active, data.snapshot))
+    if (data.restore) check(fork_snapshot(data.fork, data.restore.branch, data.restore.label))
+    else if (data.fork) check(fork_branch(data.fork, active))
+    if (data.fork || data.branch) connect(data.fork || data.branch)
     const results = data.compare ? compare(data.table, data.compare) : data.sql ? check(exec(data.sql)) : []
     const ms = (performance.now() - then).toFixed(1)
     for (const result of results) {
@@ -101,7 +104,7 @@ self.onmessage = async ({data}) => {
     const txn = transaction_status()
     // Avoid changing the outcome of a user's open transaction with a metadata query.
     const schema = txn === 'I' ? JSON.parse(exec(catalog)).results?.[0]?.rows : undefined
-    postMessage({active, results, ms, txn, schema})
+    postMessage({active, results, ms, txn, schema, directory: txn === "I" ? directory() : undefined})
   } catch (error) {
     const fatal = Boolean(data.start || data.image || error instanceof WebAssembly.RuntimeError)
     const message = typeof error === 'string' ? error : [error.sqlstate,error.message,error.hint].filter(Boolean).join(' · ')

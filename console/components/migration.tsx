@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import type { Branch } from "./snapshots";
 import { useEffect, useRef, useState } from "react";
 import { Download, GitBranch, Play, Upload } from "lucide-react";
 import { Button } from "./ui/button";
@@ -14,6 +15,7 @@ import {
 import ResultView, { type Result } from "./result-view";
 
 export type Preview = {
+  directory: Branch[];
   active: string;
   schema: string[][];
   results: Result[];
