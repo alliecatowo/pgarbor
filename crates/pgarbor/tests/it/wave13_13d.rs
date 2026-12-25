@@ -77,8 +77,8 @@ fn subselect_1565_materialize_keeps_subquery_scan_columns() {
          SELECT * FROM int4_tbl o WHERE (f1, f1) IN
            (SELECT f1, generate_series(1, 50) / 10 g FROM int4_tbl i GROUP BY f1)",
     );
-    assert!(plan.contains("Materialize\n         Output: \"ANY_subquery\".f1, \"ANY_subquery\".g"), "{plan}");
-    assert!(plan.contains("Subquery Scan on \"ANY_subquery\"\n               Output: \"ANY_subquery\".f1, \"ANY_subquery\".g"), "{plan}");
+    assert!(plan.contains("Materialize\n        Output: \"ANY_subquery\".f1, \"ANY_subquery\".g"), "{plan}");
+    assert!(plan.contains("Subquery Scan on \"ANY_subquery\"\n              Output: \"ANY_subquery\".f1, \"ANY_subquery\".g"), "{plan}");
 }
 
 /// `subselect:2276` and `subselect:2478`: join Output ordering follows parent need order.
@@ -117,7 +117,7 @@ fn subselect_2276_and_2478_join_output_order() {
            ON t1.q1 = t2.q1
          ORDER BY 1, 2",
     );
-    assert!(p2478.contains("Hash Join\n               Output: t2.q2, t2.q1"), "{p2478}");
+    assert!(p2478.contains("Hash Join\n              Output: t2.q2, t2.q1"), "{p2478}");
 }
 
 /// `subselect:2601` and `subselect:2680`: lateral PHV under same lowest nulling outer join

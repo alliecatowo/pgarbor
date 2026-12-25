@@ -63,11 +63,18 @@ fn partition_join_hashagg_keeps_single_group_key_and_exact_rows() {
     ];
     assert_eq!(rows(&mut s, q), expected);
 
-    // Forcing Nested Loop exercises `HashAggregate` unique-ification with `by.same` containing
-    // compound EC expression `((t2_i.a + t2_i.b) / 2)`.
+    // With `iprt1_e_p*_ab2` present (and Lane 13E expression-index EC matching), `Nested Loop Semi Join`
+    // uses `iprt1_e_p1_ab2` matching live PG 18.7 on `p1`.
     execute(&mut s, "SET enable_seqscan = off");
     execute(&mut s, "SET enable_hashjoin = off");
     execute(&mut s, "SET enable_mergejoin = off");
+    let lines_idx = plan_lines(&mut s, q);
+    assert!(lines_idx.iter().any(|l| l.contains("Index Scan using iprt1_e_p1_ab2")), "expected iprt1_e_p1_ab2 scan: {lines_idx:?}");
+    assert_eq!(rows(&mut s, q), expected);
+
+    // Dropping `iprt1_e_p*_ab2` forces `HashAggregate` unique-ification with `by.same` containing
+    // compound EC expression `((t2_i.a + t2_i.b) / 2)`.
+    execute(&mut s, "DROP INDEX iprt1_e_p1_ab2, iprt1_e_p2_ab2, iprt1_e_p3_ab2");
     let lines = plan_lines(&mut s, q);
     let group_keys: Vec<&str> = lines.iter().filter_map(|l| l.strip_prefix("Group Key: ")).collect();
     assert_eq!(group_keys, vec!["t1_5.b", "t1_6.b", "t1_7.b"], "unexpected Group Key lines: {lines:?}");

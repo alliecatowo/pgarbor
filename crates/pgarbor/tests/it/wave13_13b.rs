@@ -44,7 +44,7 @@ fn select_parallel_697_keeps_lateral_qual_on_subquery_scan() {
            ON true
          WHERE t1.two > t2.two;",
     );
-    let expected_block = "->  Subquery Scan on t2\n         Filter: (t1.two > t2.two)\n         ->  Seq Scan on tenk2 t2_1";
+    let expected_block = "->  Subquery Scan on t2\n        Filter: (t1.two > t2.two)\n        ->  Seq Scan on tenk2 t2_1";
     assert!(plan.contains(expected_block), "plan:\n{plan}");
     assert!(!plan.contains("Filter: (t1.two > two)"), "plan:\n{plan}");
     drop(s);

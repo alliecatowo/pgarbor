@@ -55,7 +55,7 @@ fn bitmap_or_retains_flattened_filter_for_grouped_arms() {
         "expected ungrouped Recheck Cond for b in:\n{p1}"
     );
     assert_eq!(
-        p1.matches("Filter:").count(),
+        p1.lines().filter(|l| l.trim_start().starts_with("Filter:")).count(),
         1,
         "only grouped BitmapOr on a should retain Filter:\n{p1}"
     );

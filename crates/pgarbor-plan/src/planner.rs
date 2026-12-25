@@ -59,7 +59,7 @@ use crate::cost;
 use crate::explain;
 use crate::explain_scan;
 use crate::index;
-use crate::join;
+use crate::join::{self, MARK_LEVEL};
 use crate::logical::{LockedTable, LogicalFilter, LogicalNode, LogicalPlan, LogicalProject, LogicalScan, LogicalSetKind, Policy, ScanSource};
 use crate::plan::{
     CteBodyPlan,
@@ -895,7 +895,7 @@ fn push_into_subquery(
                 _ => false,
             })
             && (!volatile || takes_volatile(child))
-            && goes_into(st, q, scan.1, child, None)
+            && goes_into(st, q, scan.1, child, None, false)
     };
     let (down, rest): (Vec<_>, Vec<_>) = std::mem::take(quals).into_iter().partition(movable);
     *quals = rest;
@@ -1000,13 +1000,13 @@ fn takes_volatile(node: &LogicalPlan) -> bool {
 
 /// Whether the condition `q` on the sub-select `rt_index` can be checked in `node`, a part of it that gives its columns.
 /// Only the columns `keys` may be read, if there is a node above that allows no others.
-fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan, keys: Option<&[u32]>) -> bool {
+fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan, keys: Option<&[u32]>, allow_outer: bool) -> bool {
     let tells_apart = || crate::same_value::tells_apart(st, q, &|c| c.levels_up == 0 && c.rt_index == rt_index);
     let project = match &node.node {
-        LogicalNode::Sort(sort) => return goes_into(st, q, rt_index, &sort.input, keys),
+        LogicalNode::Sort(sort) => return goes_into(st, q, rt_index, &sort.input, keys, allow_outer),
         LogicalNode::Distinct(distinct) => {
             let keys = if distinct.on { Some(distinct.key_slots.as_slice()) } else { keys };
-            return !tells_apart() && goes_into(st, q, rt_index, &distinct.input, keys);
+            return !tells_apart() && goes_into(st, q, rt_index, &distinct.input, keys, allow_outer);
         }
         LogicalNode::SetOp(s) => {
             let except = matches!(s.kind, LogicalSetKind::Setop(SetOpCmd::Except | SetOpCmd::ExceptAll));
@@ -1015,8 +1015,8 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
             return !except
                 && (all || !tells_apart())
                 && types(&s.left) == types(&s.right)
-                && goes_into(st, q, rt_index, &s.left, keys)
-                && goes_into(st, q, rt_index, &s.right, keys);
+                && goes_into(st, q, rt_index, &s.left, keys, allow_outer || all)
+                && goes_into(st, q, rt_index, &s.right, keys, allow_outer || all);
         }
         LogicalNode::Project(project) => project,
         _ => return false,
@@ -1048,16 +1048,20 @@ fn goes_into(st: &PlannerState, q: &BoundExpr, rt_index: u32, node: &LogicalPlan
     let fixed = |e: &BoundExpr| {
         let ExprKind::Column(c) = &e.kind else { return false };
         let slot = usize::try_from(c.attnum).ok().and_then(|n| n.checked_sub(1));
-        let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else { return true };
-        // PG `allpaths.c` `qual_is_pushdown_safe`: punt on lateral references (vars not belonging
-        // to the subquery, including `MARK_LEVEL` outer-row references from join pushdown).
-        c.levels_up != 0
-            || c.rt_index != rt_index
-            || value.contains_sublink()
-            || value.contains_srf()
-            || crate::cte::expr_volatile(value)
-            || keys.is_some_and(|keys| !keys.iter().any(|k| *k as usize == slot))
-            || partitions.iter().any(|by| !by.contains(value))
+        let Some((slot, value)) = slot.and_then(|i| project.exprs.get(i).map(|value| (i, value))) else {
+            return !(allow_outer && c.levels_up == MARK_LEVEL);
+        };
+        // PG `allpaths.c` `qual_is_pushdown_safe`: punt on lateral references (including `MARK_LEVEL`
+        // outer-row references) for non-flattened subqueries, while allowing parameterized join pushdown
+        // into flattened `UNION ALL` branches (`prepjointree.c` `flatten_simple_union_all`).
+        !(allow_outer && c.levels_up == MARK_LEVEL)
+            && (c.levels_up != 0
+                || c.rt_index != rt_index
+                || value.contains_sublink()
+                || value.contains_srf()
+                || crate::cte::expr_volatile(value)
+                || keys.is_some_and(|keys| !keys.iter().any(|k| *k as usize == slot))
+                || partitions.iter().any(|by| !by.contains(value)))
     };
     !q.any(&mut |e| fixed(e))
 }
@@ -1948,8 +1952,8 @@ mod tests {
             ExprKind::Op(Box::new(OpExpr { op: gt, args: vec![inner_col, BoundExpr::constant(pgarbor_types::Datum::Int4(0), TypeId::INT4)] })),
             TypeId::BOOL,
         );
-        assert!(!super::goes_into(&st, &lateral_qual, 2, &child_scan, None));
-        assert!(super::goes_into(&st, &local_qual, 2, &child_scan, None));
+        assert!(!super::goes_into(&st, &lateral_qual, 2, &child_scan, None, false));
+        assert!(super::goes_into(&st, &local_qual, 2, &child_scan, None, false));
         let mut quals = vec![lateral_qual.clone(), local_qual];
         let restricted = super::push_into_subquery(&mut st, (0, 2), &mut quals, &child_scan)?;
         assert!(restricted.is_some());
