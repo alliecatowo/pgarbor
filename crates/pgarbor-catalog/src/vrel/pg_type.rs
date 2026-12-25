@@ -48,6 +48,7 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_types::catalog_data::{BuiltinType, TYPES};
 use pgarbor_types::registry::TypeInfo;
 use pgarbor_types::{io, Datum, TypeId};
+use std::ops::ControlFlow;
 
 /// Depth limit when following domain base chains (corrupt data must not recurse forever).
 const MAX_DOMAIN_DEPTH: u32 = 64;
@@ -62,15 +63,30 @@ impl VirtualRelation for PgType {
     }
 
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snapshot = ctx.env.snapshot();
         let want_oid = req.oid_eq_on(0);
-        let mut rows = Vec::new();
         for t in TYPES.iter() {
             if !keep_oid(want_oid, t.oid) || !keep_name(req, 1, t.name) || !keep_oid_col(req, 2, t.namespace) {
                 continue;
             }
-            rows.push(builtin_row(schema, snapshot, t)?);
+            if emit(builtin_row(schema, snapshot, t)?)?.is_break() {
+                return Ok(());
+            }
         }
         // A join on the oid asks for one type at a time, so that one is not searched for among them all.
         let user_types = &snapshot.indexes().user_types;
@@ -91,9 +107,11 @@ impl VirtualRelation for PgType {
             if !keep_name(req, 1, name) || !keep_oid_col(req, 2, info.namespace) {
                 continue;
             }
-            rows.push(user_row(schema, ctx.env, snapshot, oid, uref, &info)?);
+            if emit(user_row(schema, ctx.env, snapshot, oid, uref, &info)?)?.is_break() {
+                return Ok(());
+            }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
@@ -107,9 +125,22 @@ impl VirtualRelation for PgEnum {
     }
 
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let want_type = req.oid_eq_on(1);
-        let mut rows = Vec::new();
         // BTreeMap iteration: ascending enum type OID; labels sorted by enumsortorder within a type.
         for (type_oid, obj) in ctx.env.snapshot().data().types.iter() {
             if !keep_oid(want_type, *type_oid) {
@@ -127,10 +158,12 @@ impl VirtualRelation for PgEnum {
                     .set("enumtypid", d::oid(*type_oid))
                     .set("enumsortorder", d::float4(l.sort_order))
                     .set("enumlabel", d::name(&l.label));
-                rows.push(b.finish()?);
+                if emit(b.finish()?)?.is_break() {
+                    return Ok(());
+                }
             }
         }
-        Ok(rows)
+        Ok(())
     }
 }
 
