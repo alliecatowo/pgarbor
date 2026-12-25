@@ -93,9 +93,10 @@ fn stats_pg_stat_io_temp_relation_real_counters() {
     assert_eq!(datum_i64(&a[3]), writes * 8192);
     assert_eq!(datum_i64(&a[4]), extends * 8192);
     assert!(datum_i64(&a[0]) >= br, "expected temp reads >= before: {before:?} -> {after:?}");
-    // No fake checkpointer PID in pg_stat_activity.
+    // Real background checkpointer thread runs on writable file-backed containers (Wave 6B).
     let cp = rows(s, "SELECT pid FROM pg_stat_activity WHERE backend_type = 'checkpointer'");
-    assert!(cp.is_empty(), "must not fabricate a checkpointer PID");
+    assert_eq!(cp.len(), 1, "expected real checkpointer row on file-backed container");
+    assert!(datum_i64(&cp[0][0]) > 0, "expected positive checkpointer PID");
     // Backend IO matches real counters for our own PID.
     let bio = rows(
         s,
