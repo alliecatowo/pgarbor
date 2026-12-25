@@ -570,4 +570,5 @@ mod quick_regress_near;
 mod explain_returning_whole_row;
 mod explain_constant_group_key;
 mod explain_row_null_test;
+mod explain_dummy_names;
 mod catalog_small_rules;
