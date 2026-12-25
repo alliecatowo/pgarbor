@@ -252,7 +252,7 @@ An organization owner can open **Teams → Monthly usage** for this month or las
 
 **Capacity today** compares current measurements with proposed workspace plans. `capacity.members` counts everyone in the active organization once, including people outside your teams. `capacity.previews` counts unexpired review links in visible teams. A shared link for several repositories uses one slot. Last month's statement returns `capacity: null` because historical membership and concurrency are unavailable.
 
-The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build times suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
+The public sandbox offers the same comparison under **Teams** with editable local inputs. Try changing one seat to four to see the Team threshold. Amber starts at 80%, an exact limit still fits and exceeding either plan never incurs an overage. Missing build or server SQL timings suppress the recommendation. The comparison uses decimal GB. The yearly switch changes the displayed term while allowances remain monthly. Actual pilot provisioning limits still apply independently.
 
 The report uses half-open UTC calendar months. The current month ends at the database query timestamp. Each row represents one verified file retained at the cutoff, including copies. Project names and team names reflect the current directory. There is no invoice, payment or Stripe request.
 
@@ -260,7 +260,10 @@ The report uses half-open UTC calendar months. The current month ends at the dat
 | --- | --- |
 | `bytes` and `byteSeconds` | File payload size, and payload size multiplied by seconds held within the period, rounded down per file. Divide total byte-seconds by 3,686,400 for KiB-hours. Excludes physical database overhead and backups. |
 | `exports` and `exportBytes` | Each committed export preparation counts, including repeats. Multiply by payload size. The client may disconnect before receiving the file. |
+| `sqlDays` | One entry per active UTC start day per project. `runs` counts admissions, `failed` counts paired failures and `missing` counts admissions without a paired outcome. Successful runs equal runs minus failed and missing. `elapsedMs` and its subset `failedMs` are decimal strings. No SQL, results or actor IDs are exported. |
 | `builtInPeriod` and `buildMs` | New files and wall time spent creating and verifying each successful file. Excludes queue time, failed attempts and idle capacity. A null timing means an older file or an unmeasured build. |
+
+**Server SQL** appears when the visible projects have admissions in the selected month. The day filter changes just the run breakdown. The plan estimate and download always cover the entire selected period. Compute hours combine successful build time with elapsed server SQL time, including failed runs and response handling. The [operator ledger](#organization-ledger) also covers teams outside your view and separately measures failed build attempts.
 
 Run `mise run platform projects browser` to check the signed-in report against a downloaded file. The regular projects test also exercises month boundaries, access changes and repeated exports. Encrypted recovery includes timings in the existing project table.
 
