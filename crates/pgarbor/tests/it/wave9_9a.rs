@@ -93,3 +93,18 @@ fn pk_update_fast_path_key_change_and_trigger_fallback_stay_exact() {
         (threads * per_thread).to_string()
     );
 }
+
+#[test]
+fn track_activities_off_clears_query_id_on_simple_cache_miss() {
+    let db = Database::in_memory().expect("in-memory database");
+    let mut s1 = session(&db, "main");
+    let mut s2 = session(&db, "main");
+    execute(&mut s1, "SET compute_query_id = on");
+    execute(&mut s1, "SET track_activities = on");
+    let q = "SELECT query_id IS NOT NULL AS qid_set FROM pg_stat_activity WHERE pid = pg_backend_pid()";
+    assert_eq!(seen(&mut s1, q), "t");
+    // Bump catalog version so `s1` misses the simple-plan cache on the next execution of `q`.
+    execute(&mut s2, "CREATE TABLE bump_cat_ver(x int)");
+    execute(&mut s1, "SET track_activities = off");
+    assert_eq!(seen(&mut s1, q), "f");
+}

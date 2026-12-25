@@ -535,6 +535,7 @@ impl Session {
             self.log_memory_contexts();
         }
         shared.update_activity(|a| {
+            a.query_id = None;
             a.state = BackendState::Active;
             a.query = sql.to_string();
             a.query_start_us = Some(started);
