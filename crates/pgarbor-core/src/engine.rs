@@ -988,9 +988,12 @@ impl Engine {
         self.sessions.get(pid).is_some()
     }
 
-    /// `pg_log_backend_memory_contexts(pid)`; false when no such session.
+    /// `pg_log_backend_memory_contexts(pid)`; false when no such session or live auxiliary process.
     pub fn request_memory_log(&self, pid: SessionId) -> bool {
-        self.sessions.get(pid).inspect(|s| s.interrupts.request_memory_log()).is_some()
+        if self.sessions.get(pid).inspect(|s| s.interrupts.request_memory_log()).is_some() {
+            return true;
+        }
+        self.checkpointer.info().is_some_and(|(cp_pid, _)| cp_pid == pid.0)
     }
 
     /// `pg_terminate_backend(pid)`: request terminate + wake; false when no such session.
@@ -1338,5 +1341,33 @@ mod tests {
         assert_eq!(s.interrupts().check().unwrap_err().sqlstate.code(), "57014");
         assert!(e.terminate_backend(s.id()).unwrap());
         assert_eq!(s.interrupts().check().unwrap_err().sqlstate.code(), "57P01");
+    }
+
+    #[test]
+    fn request_memory_log_handles_sessions_and_unknown_pids() {
+        let e = engine();
+        let s = e.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert!(e.request_memory_log(s.id()));
+        assert!(!e.request_memory_log(SessionId(424242)));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // In-memory engine does not spawn a checkpointer thread.
+            assert!(e.checkpointer_info().is_none());
+            assert!(!e.request_memory_log(SessionId(CHECKPOINTER_PID)));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn request_memory_log_accepts_live_checkpointer_pid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cp.pga");
+        let e = Engine::create(&path, &EngineOptions { sync: SyncMode::Off, ..Default::default() }).unwrap();
+        let (cp_pid, _) = e.checkpointer_info().expect("file-backed engine runs checkpointer");
+        assert_eq!(cp_pid, CHECKPOINTER_PID);
+        assert!(e.request_memory_log(SessionId(cp_pid)));
+        assert!(!e.request_memory_log(SessionId(cp_pid - 10)));
+        e.close().unwrap();
+        assert!(!e.request_memory_log(SessionId(cp_pid)));
     }
 }
