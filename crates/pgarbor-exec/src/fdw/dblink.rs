@@ -354,7 +354,12 @@ fn run(cx: &mut ExecContext, links: &mut Links, symbol: &str, args: &[Datum]) ->
         }
         "dblink_error_message" => {
             let link = take_link(links, Some(text(args, 0)?))?;
-            let message = link.conn.last_error.trim_end();
+            let message = link
+                .conn
+                .last_error
+                .strip_prefix("invalid connection string syntax: ")
+                .unwrap_or(&link.conn.last_error)
+                .trim_end();
             say(if message.is_empty() { "OK" } else { message })
         }
         "dblink_get_connections" => Ok(CallOutput::Scalar(match links.named.is_empty() {

@@ -165,12 +165,20 @@ impl Session {
         shared.update_activity(|a| {
             a.query_id = query_id;
             a.state = BackendState::Active;
-            a.query = text;
+            a.query = text.clone();
             a.query_start_us = Some(started);
             a.state_change_ms = started / 1000;
         });
 
+        let pgss = crate::pg_stat_statements::global();
+        let pgss_t0 = (pgss.is_enabled() && !text.is_empty()).then(Instant::now);
         let outcome = self.run_statement_inner(raw, params);
+        if let (Some(t0), Ok(out)) = (pgss_t0, &outcome) {
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let qid = query_id.unwrap_or_else(|| crate::query_id::query_id(&text));
+            let rows = out.result.rows().len() as i64;
+            pgss.record_exec(self.user_oid, self.database_oid, qid, true, &text, elapsed_ms, rows);
+        }
 
         shared.interrupts.end_statement();
         let finished = now_unix_ms();
@@ -603,7 +611,15 @@ impl Session {
         // Step 5 (plannable statements) and step 6 (execute).
         // A generic plan (EXPLAIN EXECUTE under force_generic_plan) shows `$n`, not the supplied values.
         let plan_values: &[Datum] = if generic_explain.is_some() { &[] } else { &values };
+        let pgss = crate::pg_stat_statements::global();
+        let plan_t0 = pgss.is_enabled().then(Instant::now);
         let plan = self.plan_statement(&statement, &types, plan_values)?;
+        if let (Some(t0), Some(_)) = (plan_t0, plan.as_ref()) {
+            let plan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let text = raw.source.text();
+            let qid = pgarbor_sql::jumble::query_id(&statement);
+            pgss.record_plan(self.user_oid, self.database_oid, qid, true, text, plan_ms);
+        }
         let env = self
             .env
             .clone()
@@ -652,6 +668,16 @@ impl Session {
         let (exec_result, side) = executed?;
         notices.extend(side.notices);
         self.set_rule_results(&env, rule_rows)?;
+        // Enable in-process `pg_stat_statements` collection once the extension is loaded.
+        if let BoundStatement::Ext(ext) = &statement {
+            if matches!(
+                ext.as_ref(),
+                pgarbor_catalog::ddl::ext_spec::ExtDdl::CreateExtension { name, .. }
+                    if name == "pg_stat_statements"
+            ) {
+                crate::pg_stat_statements::global().set_enabled(true);
+            }
+        }
 
         match exec_result {
             ExecResult::Empty => Ok(StatementResult::Empty),

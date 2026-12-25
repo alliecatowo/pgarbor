@@ -13,10 +13,6 @@ use crate::context::ExecContext;
 use crate::plfunc::{composite_fields, CallOutput};
 use crate::spi;
 
-const LEASE: &str = "CAT-EXT-05";
-/// The rows `normal_rand` makes before it is refused: they are all held in memory.
-const MAX_RANDOM_ROWS: i32 = 10_000_000;
-
 type Columns = Vec<(String, TypeId)>;
 
 /// `None` when `f` is not a function of `tablefunc`.
@@ -30,7 +26,7 @@ pub(crate) fn call(cx: &mut ExecContext, f: &Function, args: &[Datum]) -> Result
     let columns: Option<Columns> = if f.ret == oids::RECORD { described } else { composite_fields(cx, f.ret) };
     let rows = match f.body.as_str() {
         "normal_rand" => normal_rand(cx, args)?,
-        "crosstab" => crosstab(cx, text(args, 0)?, columns)?,
+        "crosstab" => crosstab(cx, text(args, 0)?, f.ret, columns)?,
         "crosstab_hash" => crosstab_by_categories(cx, text(args, 0)?, text(args, 1)?, columns)?,
         _ => connectby(cx, f.body == "connectby_text_serial", args, columns)?,
     };
@@ -56,9 +52,7 @@ fn normal_rand(cx: &mut ExecContext, args: &[Datum]) -> Result<Vec<Datum>> {
     if count < 0 {
         return Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, "number of rows cannot be negative"));
     }
-    if count > MAX_RANDOM_ROWS {
-        return Err(PgError::unimplemented(LEASE, format!("normal_rand of more than {MAX_RANDOM_ROWS} rows")));
-    }
+    // PostgreSQL 18.7 `normal_rand` has no hard row-count ceiling; guard only against allocator OOM.
     // PostgreSQL draws these from the backend's own generator, which `setseed` does not set.
     let mut state = RandomState::new().build_hasher().finish();
     let mut uniform = move || {
@@ -69,7 +63,8 @@ fn normal_rand(cx: &mut ExecContext, args: &[Datum]) -> Result<Vec<Datum>> {
         ((z ^ (z >> 31)) >> 11) as f64 / (1u64 << 53) as f64
     };
     let count = count as usize;
-    let mut rows = Vec::with_capacity(count);
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(count).map_err(|_| PgError::new(SqlState(*b"53200"), "out of memory"))?;
     while rows.len() < count {
         cx.check_interrupts()?;
         let (v1, v2, s) = loop {
@@ -151,7 +146,7 @@ fn no_description() -> PgError {
 }
 
 /// `crosstab(sql)`: consecutive rows of a row name fill its columns from the left.
-fn crosstab(cx: &mut ExecContext, sql: &str, columns: Option<Columns>) -> Result<Vec<Datum>> {
+fn crosstab(cx: &mut ExecContext, sql: &str, ret_oid: Oid, columns: Option<Columns>) -> Result<Vec<Datum>> {
     let (types, rows) = source(cx, sql)?;
     if rows.is_empty() {
         return Ok(Vec::new());
@@ -159,7 +154,14 @@ fn crosstab(cx: &mut ExecContext, sql: &str, columns: Option<Columns>) -> Result
     let &[name_type, _, value_type] = types.as_slice() else {
         return Err(source_error("The query must return 3 columns: row_name, category, and value."));
     };
-    let columns = columns.ok_or_else(no_record)?;
+    // PG `crosstab` (`tablefunc.c`): `TYPEFUNC_RECORD` -> 0A000, non-composite -> 42804.
+    let columns = columns.ok_or_else(|| {
+        if ret_oid == oids::RECORD {
+            no_record()
+        } else {
+            PgError::new(SqlState::DATATYPE_MISMATCH, "return type must be a row type")
+        }
+    })?;
     const INVALID: &str = "invalid crosstab return type";
     let [(_, first), values @ ..] = columns.as_slice() else {
         return Err(mismatch(INVALID, "Return row must have at least two columns.".into()));

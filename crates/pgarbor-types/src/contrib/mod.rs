@@ -4,6 +4,7 @@
 //! The values of an extension's base type are held as text ([`Datum::Text`]) in the canonical form
 //! its output function prints, so equal texts are equal values.
 
+pub mod bloom;
 pub mod btree_gist;
 pub mod citext;
 pub mod cube;
@@ -12,6 +13,7 @@ mod dmetaphone;
 pub mod earthdistance;
 pub mod fuzzystrmatch;
 pub mod hstore;
+pub mod intagg;
 pub mod intarray;
 pub mod isn;
 mod isn_tables;
@@ -233,6 +235,12 @@ fn call_io(session: &Session, symbol: &str, args: &[Datum]) -> Result<Option<Out
 /// Run the extension function `symbol`; strictness is the caller's.
 pub fn call(session: &Session, symbol: &str, args: &[Datum]) -> Result<Output> {
     if let Some(out) = call_io(session, symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = bloom::call(symbol, args)? {
+        return Ok(out);
+    }
+    if let Some(out) = intagg::call(symbol, args)? {
         return Ok(out);
     }
     if let Some(out) = seg::call(symbol, args)? {

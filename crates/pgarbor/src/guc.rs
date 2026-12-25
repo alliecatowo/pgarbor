@@ -270,6 +270,17 @@ impl GucTable {
     pub fn apply_command_line(&self, name: &str, value: &str) -> Result<()> {
         let mut guard = self.inner.borrow_mut();
         let inner: &mut GucInner = &mut guard;
+        if is_placeholder_name(name) {
+            check_new_custom_name(inner, name)?;
+            let su = ParameterRights { superuser: true, granted: Vec::new() };
+            check_library_value_as(name, Some(value), &su)?;
+            let stored = normalize_library_value(name, value);
+            inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
+                value: stored.clone(),
+                reset: stored,
+            });
+            return Ok(());
+        }
         let idx = lookup(inner, name)?;
         let text = validate_value(inner, idx, value)?;
         let slot = &mut inner.slots[idx];
@@ -357,6 +368,9 @@ impl GucTable {
             if let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
                 return Ok(slot.value.clone());
             }
+            if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+                return Ok("on".to_string());
+            }
         }
         let idx = lookup(&inner, name)?;
         Ok(display_value(&inner.slots, &inner.slots[idx]))
@@ -371,6 +385,7 @@ impl GucTable {
             check_new_custom_name(inner, name)?;
             let value = values.join(", ");
             check_library_value(inner, name, Some(&value))?;
+            let value = normalize_library_value(name, &value);
             assign_placeholder(inner, name, value.clone(), scope);
             return Ok(value);
         }
@@ -907,16 +922,28 @@ fn is_library_setting(name: &str) -> bool {
 
 /// What pgcrypto says about its one setting when it defines it: only a superuser sets it, to one of three words.
 fn check_library_value(inner: &GucInner, name: &str, value: Option<&str>) -> Result<()> {
+    check_library_value_as(name, value, &inner.rights)
+}
+
+fn check_library_value_as(name: &str, value: Option<&str>, rights: &ParameterRights) -> Result<()> {
     if !name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
         return Ok(());
     }
-    check_superuser_context(name, &inner.rights)?;
+    check_superuser_context(name, rights)?;
     match value {
         Some(value) if !["on", "off", "fips"].iter().any(|word| word.eq_ignore_ascii_case(value)) => {
             let message = format!("invalid value for parameter \"{name}\": \"{value}\"");
             Err(PgError::new(SqlState::INVALID_PARAMETER_VALUE, message).with_hint("Available values: on, off, fips."))
         }
         _ => Ok(()),
+    }
+}
+
+fn normalize_library_value(name: &str, value: &str) -> String {
+    if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+        value.to_ascii_lowercase()
+    } else {
+        value.to_string()
     }
 }
 
@@ -1016,9 +1043,11 @@ fn check_superuser_context(name: &str, rights: &ParameterRights) -> Result<()> {
 fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSource, rights: &ParameterRights) -> Result<()> {
     if is_placeholder_name(name) {
         check_new_custom_name(inner, name)?;
+        check_library_value_as(name, Some(value), rights)?;
+        let value = normalize_library_value(name, value);
         inner.placeholders.insert(name.to_ascii_lowercase(), Placeholder {
-            value: value.to_string(),
-            reset: value.to_string(),
+            value: value.clone(),
+            reset: value,
         });
         return Ok(());
     }

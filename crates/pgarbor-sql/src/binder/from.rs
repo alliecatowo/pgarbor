@@ -1174,11 +1174,67 @@ fn bind_tablesample(b: &mut Binder, item: &FromItem, rel_pos: Option<u32>, claus
     let method = match parts.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         ["bernoulli"] | ["pg_catalog", "bernoulli"] => SampleMethod::Bernoulli,
         ["system"] | ["pg_catalog", "system"] => SampleMethod::System,
-        _ => {
+        other => {
+            // Check installed `tsm_system_rows` / `tsm_system_time` extension handlers.
+            let (target_schema, target_name) = match other {
+                [name] => (None, *name),
+                [schema, name] => (Some(*schema), *name),
+                _ => {
+                    return Err(at(
+                        PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                        method_pos,
+                    ));
+                }
+            };
+            let snap = b.env.snapshot();
+            let handler_sym = b.env.path().effective_for_relations.iter().find_map(|ns_oid| {
+                let ns_match = match target_schema {
+                    Some(s) => snap.namespace(*ns_oid).is_some_and(|n| n.name == s),
+                    None => true,
+                };
+                if !ns_match {
+                    return None;
+                }
+                snap.functions_in_namespace(*ns_oid, target_name).into_iter().find_map(|f| {
+                    if matches!(f.body.as_str(), "tsm_system_rows_handler" | "tsm_system_time_handler") {
+                        Some(f.body.as_str())
+                    } else {
+                        None
+                    }
+                })
+            });
+            let Some(sym) = handler_sym else {
+                return Err(at(
+                    PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                    method_pos,
+                ));
+            };
+            let args = sample_args(clause.method)?;
+            let [limit] = args.as_slice() else {
+                return Err(at(
+                    PgError::new(
+                        SqlState::INVALID_TABLESAMPLE_ARGUMENT,
+                        format!("tablesample method {target_name} requires 1 argument, not {}", args.len()),
+                    ),
+                    method_pos,
+                ));
+            };
+            let wanted_ty = if sym == "tsm_system_rows_handler" {
+                TypeId::of(oids::INT8)
+            } else {
+                TypeId::of(oids::FLOAT8)
+            };
+            let bound_arg = expr::bind_arg(b, limit, ExprCtx::function_in_from())?;
+            coerce::coerce_to_specific(b, &bound_arg, wanted_ty, "TABLESAMPLE")?;
             return Err(at(
-                PgError::new(SqlState::UNDEFINED_OBJECT, format!("tablesample method {} does not exist", parts.join("."))),
+                PgError::unimplemented(
+                    "SQL-23",
+                    format!(
+                        "TABLESAMPLE {target_name} requires SampleMethod::{{SystemRows, SystemTime}} IR variants in pgarbor-sql/src/ir/query.rs"
+                    ),
+                ),
                 method_pos,
-            ))
+            ));
         }
     };
     let args = sample_args(clause.method)?;

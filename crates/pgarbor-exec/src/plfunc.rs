@@ -603,8 +603,55 @@ pub fn call_sql_function(
                 let _stored = f.sql_body.as_ref().map(|body| {
                     (cx.se.env.enter_stored(&body.sql, &body.depends_on), cx.se.env.enter_stored_casts(&body))
                 });
-                let transform = spi::transform_null_equals(cx);
-                spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?
+                let cache_key = f.sql_body.is_none().then(|| {
+                    let mut body_hash = DefaultHasher::new();
+                    f.body.hash(&mut body_hash);
+                    let key = crate::context::PlStatementKey {
+                        function: f.oid,
+                        body: body_hash.finish(),
+                        arg_types: arg_types.to_vec(),
+                        trigger: 0,
+                        site: i,
+                        text: raw.text.clone(),
+                    };
+                    let path = cx.se.env.path();
+                    let search_path = (path.effective_for_relations.clone(), path.creation_namespace);
+                    (key, search_path)
+                });
+                let cached_transform = cache_key.as_ref().and_then(|(key, sp)| {
+                    cx.se.services.plpgsql_analysis(key, sp, cx.se.env.snapshot())
+                });
+                let transform = cached_transform.unwrap_or_else(|| spi::transform_null_equals(cx));
+                let bound = spi::analyze(cx, raw, arg_types, Some(Rc::clone(&hook)), transform).map_err(analysis)?;
+                if cached_transform.is_none() {
+                    if let Some((key, search_path)) = cache_key {
+                        let mut deps = pgarbor_catalog::invalidation::PlanDeps {
+                            relations: bound.views.clone(),
+                            uses_search_path: true,
+                            ..pgarbor_catalog::invalidation::PlanDeps::default()
+                        };
+                        if let Ok(objects) = pgarbor_sql::deparse::query::statement_dependencies(&cx.se.env, &bound.statement) {
+                            for obj in objects {
+                                match obj.class {
+                                    pgarbor_catalog::model::ObjClass::Relation => deps.relations.push(obj.oid),
+                                    pgarbor_catalog::model::ObjClass::Type => deps.types.push(obj.oid),
+                                    pgarbor_catalog::model::ObjClass::Proc => deps.functions.push(obj.oid),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        cx.se.services.plpgsql_analyzed(
+                            key,
+                            crate::context::PlAnalysis {
+                                search_path,
+                                transform_null_equals: transform,
+                                snapshot: cx.se.env.snapshot().clone(),
+                                deps,
+                            },
+                        );
+                    }
+                }
+                bound
             };
             spi::lock_views(cx, &bound)?;
             check_sql_statement(f, &bound.statement).map_err(in_statement)?;
