@@ -487,6 +487,44 @@ pub enum ExtObject {
     // Appended after Subscription (persisted encoding).
     TsParser(TsParser),
     TsTemplate(TsTemplate),
+    // Appended last (persisted encoding).
+    DependEdits(DependEdits),
+}
+
+/// A row of `pg_depend` as it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DependRow {
+    pub classid: Oid,
+    pub objid: Oid,
+    pub objsubid: i32,
+    pub refclassid: Oid,
+    pub refobjid: Oid,
+    pub refobjsubid: i32,
+    pub deptype: u8,
+}
+
+/// A row of `pg_shdepend` as it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SharedDependRow {
+    pub dbid: Oid,
+    pub classid: Oid,
+    pub objid: Oid,
+    pub objsubid: i32,
+    pub refclassid: Oid,
+    pub refobjid: Oid,
+    pub deptype: u8,
+}
+
+/// What a superuser's writes to `pg_depend` and `pg_shdepend` changed. The rows of both are derived from the
+/// objects; these are taken from the derived rows and added to them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependEdits {
+    /// The key of the entry: an OID of its own.
+    pub oid: Oid,
+    pub removed: std::collections::BTreeSet<DependRow>,
+    pub added: Vec<DependRow>,
+    pub shared_removed: std::collections::BTreeSet<SharedDependRow>,
+    pub shared_added: Vec<SharedDependRow>,
 }
 
 /// One `pg_publication` row (CREATE PUBLICATION). Membership is in [`PublicationRel`] and
@@ -601,6 +639,7 @@ impl ExtObject {
             ExtObject::BuiltinRelationAcl(a) => a.oid,
             ExtObject::BuiltinSchemaAcl(a) => a.oid,
             ExtObject::BuiltinObjectAcl(a) => a.oid,
+            ExtObject::DependEdits(e) => e.oid,
         }
     }
     /// The object that the value describes; `None` for entries that are not objects of their own.
@@ -640,7 +679,7 @@ impl ExtObject {
             ExtObject::ForeignServer(_) => ObjClass::ForeignServer,
             ExtObject::UserMapping(_) => ObjClass::UserMapping,
             ExtObject::BuiltinRelationAcl(_) => ObjClass::Relation,
-            ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) => return None,
+            ExtObject::DefaultAcl(_) | ExtObject::RoleSetting(_) | ExtObject::DroppedBuiltin(_) | ExtObject::DependEdits(_) => return None,
         };
         Some(super::ObjectAddress::new(class, self.oid()))
     }
