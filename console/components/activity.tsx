@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 "use client";
+import { outcomeLabels } from "@/lib/sql-outcomes";
 import TeamTrends from "./trends";
 import { useState } from "react";
 import useSWR, { SWRConfig } from "swr";
@@ -179,7 +180,12 @@ function Timeline({
             <option value="all">All events</option>
             <option value="builds">Builds</option>
             <option value="queries">Server SQL</option>
-            <option value="disconnects">SQL disconnects</option>
+            {Object.entries(outcomeLabels).map(([key, label]) => (
+              <option key={key} value={key}>
+                {label}
+              </option>
+            ))}
+            <option value="timed">Timed SQL successes</option>
             <option value="failures">Failures</option>
             <option value="reviews">PR reviews</option>
             <option value="exports">Exports</option>

@@ -224,10 +224,12 @@ In **Teams → Trends**, choose a project or keep the whole team selected. Compa
 | --- | --- |
 | Build outcomes | Ready and failed builds shown side by side. A manual retry produces a separate outcome. An automatic attempt that recovers before publication adds no failed build. |
 | Worker p95 | The smallest duration covering at least 95% of measured worker attempts, including failures. The window uses all samples across days. With fewer than 20 measurements, this is the slowest attempt. A day without timed attempts shows **No data**. Queue time and unrecorded crashes are excluded. |
+| SQL outcomes | Successes, failures and disconnects by UTC completion day. Filter by outcome or failure reason to inspect its daily counts and events. Unclassified failures have no recorded reason. Admissions without a result have no outcome. |
+| SQL p95 | The 95th percentile across all measured successful server requests in the window. Includes runner startup. Excludes failures, disconnects and successes without a duration. Open a day to see that day's timed successes. |
 | Exports | Files prepared for download, CI or review. This counts events even when the recipient disconnects. |
 | Review events | Link creation, manual retirement, expiration cleanup and retirement after a change. A single link can produce several events. |
 
-Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. These are project operations, separate from database query latency or application uptime.
+Bars scale to the largest daily value of the selected metric. The chart refreshes every 30 seconds while open. Use **Activity log** for event details and individual timestamps. SQL trends use the timestamp of the outcome event. Monthly usage tracks the admission instead, which may fall in a different day or month. Apply migration 017 before starting this version of the console.
 
 ### Investigate project activity
 

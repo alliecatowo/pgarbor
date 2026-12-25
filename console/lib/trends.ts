@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import type { PoolClient } from "pg";
 
-export type Metrics = {
+import type { Outcome } from "./sql-outcomes.ts";
+
+export type Metrics = Record<Outcome, number> & {
+  sqlP95: string | null;
+  timed: number;
   ready: number;
   failed: number;
   attempts: number;
@@ -31,13 +35,25 @@ export async function trends(
     ), calendar AS (
       SELECT today-i AS day FROM bounds,generate_series(0,$4::int-1) i
     ), events AS (
-      SELECT (at AT TIME ZONE 'UTC')::date AS day,action,attempt_ms
+      SELECT (at AT TIME ZONE 'UTC')::date AS day,action,attempt_ms,query_ms,query_failure
       FROM public.pga_events,bounds
       WHERE team=$1 AND organization_id=$2 AND ($3::uuid IS NULL OR project=$3)
         AND at >= ((today-($4::int-1))::timestamp AT TIME ZONE 'UTC')
         AND at <= transaction_timestamp()
     )
     SELECT to_char(c.day,'YYYY-MM-DD') AS day,
+      count(*) FILTER(WHERE action IN ('query-finished','query-failed','query-disconnected'))::int AS outcomes,
+      count(*) FILTER(WHERE action='query-finished')::int AS successes,
+      count(*) FILTER(WHERE action='query-disconnected')::int AS disconnects,
+      count(*) FILTER(WHERE action='query-failed')::int AS "sqlFailures",
+      count(*) FILTER(WHERE action='query-failed' AND query_failure IS NULL)::int AS unknown,
+      count(*) FILTER(WHERE query_failure='statement')::int AS statement,
+      count(*) FILTER(WHERE query_failure='busy')::int AS busy,
+      count(*) FILTER(WHERE query_failure='stopped')::int AS stopped,
+      count(*) FILTER(WHERE query_failure='unavailable')::int AS unavailable,
+      count(query_ms) FILTER(WHERE action='query-finished')::int AS timed,
+      (percentile_disc(0.95) WITHIN GROUP (ORDER BY query_ms)
+        FILTER(WHERE action='query-finished'))::text AS "sqlP95",
       count(*) FILTER(WHERE action='ready')::int AS ready,
       count(*) FILTER(WHERE action='failed')::int AS failed,
       count(attempt_ms)::int AS attempts,
@@ -51,11 +67,8 @@ export async function trends(
     [team, org, project, days],
   );
   const summary = rows.pop();
-  if (!summary || summary.day !== null || rows.length !== days)
-    throw Error("Unexpected trend window");
-  const { ready, failed, attempts, errors, p95, exports, reviews } = summary;
-  return {
-    days: rows as Trends["days"],
-    total: { ready, failed, attempts, errors, p95, exports, reviews },
-  };
+  if (!summary || rows.length !== days) throw Error("Unexpected trend window");
+  const { day, ...total } = summary;
+  if (day !== null) throw Error("Unexpected trend total");
+  return { days: rows as Trends["days"], total };
 }
