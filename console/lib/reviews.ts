@@ -3,37 +3,41 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { access } from "./projects.ts";
 
+import { numeric, resolve, type Rule, type Pin } from "./review-github.ts";
 type Actor = { organizationId: string; userId: string };
-type Rule = {
-  repository: string;
-  repository_id: string;
-  repository_owner_id: string;
-};
-type Pin = Rule & { number: number; sha: string };
 const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
 const fail = (message: string, status = 404) =>
   Response.json({ message }, { status, headers });
 const missing = () =>
   fail("Review unavailable. Check your active organization and team access.");
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
-function policy(team: string, organization: string) {
+export function policy(team: string, organization: string) {
   const rules = new Map<string, Rule>();
   try {
     const config = JSON.parse(process.env.PGARBOR_REVIEW_REPOS || "[]");
     if (!Array.isArray(config)) return rules;
     for (const r of config) {
       if (r?.team !== team || r.organization !== organization) continue;
-      const { repository, repository_id, repository_owner_id } = r;
+      const {
+        repository,
+        repository_id,
+        repository_owner_id,
+        installation_id,
+      } = r;
       if (
         typeof repository !== "string" ||
         !/^[-a-z0-9]+\/[a-z0-9_-][a-z0-9_.-]*$/.test(repository) ||
         rules.has(repository) ||
-        ![repository_id, repository_owner_id].every(
-          (id) => typeof id === "string" && /^[1-9]\d*$/.test(id),
-        )
+        (installation_id !== undefined && !numeric(installation_id)) ||
+        ![repository_id, repository_owner_id].every(numeric)
       )
         return new Map<string, Rule>();
-      rules.set(repository, { repository, repository_id, repository_owner_id });
+      rules.set(repository, {
+        repository,
+        repository_id,
+        repository_owner_id,
+        installation_id,
+      });
     }
   } catch {
     rules.clear();
@@ -50,36 +54,6 @@ async function permitted(
   const grant = await access(db, team, actor, lock);
   return grant?.role === "admin" || grant?.role === "owner";
 }
-async function resolve(pin: Pin, request: typeof fetch) {
-  const res = await request(
-    "https://api.github.com/repos/" + pin.repository + "/pulls/" + pin.number,
-    {
-      redirect: "error",
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000),
-      headers: {
-        "User-Agent": "PGArbor-Reviews",
-        Accept: "application/vnd.github+json",
-      },
-    },
-  );
-  if (!res.ok) throw Error("GitHub unavailable");
-  const pull = await res.json();
-  const repo = pull.base?.repo;
-  if (
-    pull.number !== pin.number ||
-    pull.state !== "open" ||
-    repo?.full_name?.toLowerCase() !== pin.repository ||
-    String(repo.id) !== pin.repository_id ||
-    String(repo.owner?.id) !== pin.repository_owner_id ||
-    pull.head?.repo?.id !== repo.id ||
-    !/^([0-9a-f]{40})$/.test(pull.head.sha) ||
-    (pin.sha && pin.sha !== pull.head.sha)
-  )
-    return null;
-  return { ...pin, sha: pull.head.sha };
-}
-
 export async function reviews(
   pool: Pool,
   team: string,
@@ -99,7 +73,8 @@ export async function reviews(
     return (
       rule &&
       rule.repository_id === pin.repository_id &&
-      rule.repository_owner_id === pin.repository_owner_id
+      rule.repository_owner_id === pin.repository_owner_id &&
+      rule.installation_id === pin.installation_id
     );
   }
   if (request.method === "GET") {
@@ -108,9 +83,21 @@ export async function reviews(
     return Response.json(
       {
         repositories: [...rules.keys()],
+        appRepositories: [...rules.values()]
+          .filter((rule) => rule.installation_id)
+          .map((rule) => rule.repository),
         reviews: rows
           .filter((r) => r.pins.every(allowed))
-          .map(({ id, name, pins, expires }) => ({ id, name, pins, expires })),
+          .map(({ id, name, pins, expires }) => ({
+            id,
+            name,
+            pins: pins.map(({ repository, number, sha }: Pin) => ({
+              repository,
+              number,
+              sha,
+            })),
+            expires,
+          })),
       },
       { headers },
     );
