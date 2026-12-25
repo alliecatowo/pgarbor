@@ -39,6 +39,10 @@ Run `python3 cloud/billing.py`. Model a US domestic card at [2.9% + $0.30](https
 
 At 70% Builder and 30% Team, all monthly, weighted contribution is $13.16. At $5,000 monthly fixed operating expense, break-even is 381 paid workspaces using unrounded contributions. A three-month acquisition payback caps blended acquisition cost near $39. These calculations exclude tax, refunds, chargebacks, bad debt, credits, currency conversion and churn. They estimate contribution and a scenario for fixed-cost coverage, not profit. At $60/hour the Team support allowance buys 90 seconds per workspace per month. If measured support exceeds that budget, automate onboarding or reprice before expansion.
 
+### Archive costs and credits
+
+For [R2 recovery checks](../console/STACK.md#use-cloudflare-r2-for-the-archive), record retained ciphertext bytes over time, uploads, read-backs, restore reads and failed retries. Allocate the full [provider cost](https://developers.cloudflare.com/r2/pricing/) to the plan and include recovery-host compute and operator time. Track promotional credits separately in cash forecasts after checking program eligibility, balance and expiration. Require the margin targets to hold after credits expire.
+
 ## License boundary
 
 Adopt [PolyForm Small Business 1.0.0](https://polyformproject.org/licenses/small-business/1.0.0) prospectively for new first-party work across the engine, SDKs, tools, plugins and hosted code. Describe it as source-available. The company test includes controlled affiliates, fewer than 100 employees and contractors, and less than USD 1 million of prior-tax-year revenue adjusted from 2019 dollars using the license's CPI rule. Do not assume that all hobby, education, public-sector or nonprofit uses qualify.

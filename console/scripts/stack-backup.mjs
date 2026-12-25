@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
+import { inventory, inventoryQuery } from "./image-inventory.mjs";
 import { Client } from "pg";
 
 function publish(path, data) {
@@ -99,7 +100,7 @@ export async function archiveStack({
     const path = file(role + ".pgpass");
     const expires = new Date(Date.now() + 5 * 60000).toISOString();
     const started = new Date().toISOString();
-    let result, included;
+    let result, included, images;
     await db.query(`BEGIN;
       CREATE ROLE ${role} LOGIN PASSWORD '${pass}' VALID UNTIL '${expires}';
       GRANT USAGE ON SCHEMA public TO ${role};
@@ -116,11 +117,13 @@ export async function archiveStack({
         const {
           rows: [{ snapshot }],
         } = await db.query("SELECT pg_export_snapshot() AS snapshot");
-        included = (
-          await db.query(
-            "SELECT id,team,generation FROM public.pga_projects WHERE status='ready'",
-          )
-        ).rows;
+        const { rows } = await db.query(inventoryQuery);
+        included = rows.map(({ id, team, generation }) => ({
+          id,
+          team,
+          generation,
+        }));
+        images = inventory(rows);
         result = execFileSync("bash", ["scripts/recovery.sh", "backup"], {
           env: {
             ...env,
@@ -161,6 +164,7 @@ export async function archiveStack({
       recipient,
       object,
       digest,
+      images,
     };
     const record = file(object + ".json");
     writeFileSync(record, JSON.stringify(receipt) + "\n", {

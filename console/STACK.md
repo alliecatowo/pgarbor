@@ -69,6 +69,29 @@ The backup command checks the database binding, serializes writers and creates a
 
 The status command checks the current identity, destination, recipient and age since the dump began. It reads the entire encrypted object back and compares SHA-256, so budget for storage reads and egress. An unavailable or stale backup exits nonzero. A successful read-back cannot prove the recovery key works. Run the [isolated restore procedure](README.md#recover-private-projects) regularly with the independently retained `object` and `digest`. The stack check exercises this procedure on disposable storage and compares the restored project with the browser download byte for byte.
 
+### Test recovery on a separate host
+
+Use a newly generated stack receipt from an independently protected log. The receipt includes an aggregate fingerprint of ready files captured in the same transaction snapshot as the dump. Older receipts still work with manual quarantine. An empty snapshot cannot demonstrate file recovery.
+
+Run this on an isolated recovery machine with an encrypted scratch volume. Use a trusted matching checkout and a non-root account. Supply absolute paths to a private receipt and an age identity owned by that account with mode 0600. Keep the decryption key off the writer. Set the same archive name as the writer, with a separate read-only rclone configuration. For example, from the repository root run
+
+```sh
+export PGARBOR_ARCHIVE=vault:pgarbor/studio
+export RCLONE_CONFIG="$HOME/private/rclone.conf"
+export PGARBOR_IDENTITY="$HOME/private/restore-key"
+mise run platform restore-check "$HOME/private/latest-backup.json"
+```
+
+The command initializes a temporary PostgreSQL 18.7 cluster on a private Unix socket. It ignores ambient database settings, checks the downloaded ciphertext, decrypts into quarantine and runs the native verifier over each ready file. It compares a SHA-256 inventory of ordered project IDs, team IDs, generations, byte counts and file digests with the original receipt. It stops and removes the scratch cluster before printing JSON. If startup or shutdown fails, inspect the recovery machine for a remaining cluster before retiring the scratch volume.
+
+Retain the object and digest with the execution date, project count, recovered bytes, `snapshotAgeMs` and `elapsedMs`. The first duration measures time since the snapshot when the check began. The second includes cluster startup, remote reads, verification and teardown. Neither measures full service cutover or establishes an SLA. A separate exercise must recover access control, reconcile jobs and verify application traffic. Keep the receipt itself private.
+
+### Use Cloudflare R2 for the archive
+
+Use a private bucket dedicated to one recovery boundary and [configure rclone for R2](https://developers.cloudflare.com/r2/examples/rclone/). Configure the same remote name on both hosts. Set `type = s3`, `provider = Cloudflare`, the bucket's S3 endpoint and `no_check_bucket = true` for object-scoped credentials. Use separate [bucket-scoped credentials](https://developers.cloudflare.com/r2/api/tokens/) for the writer and recovery host. Configure retention at the provider and test it before relying on the archive.
+
+Run `mise run stack backup` and `mise run stack backup-status` on the writer. Transfer the independent receipt through a trusted channel and run the recovery check above on the other machine. Confirm project counts and bytes against the original inventory. Repeat with disposable fixtures after credential rotation. The automated stack test uses an authenticated loopback S3 server. Live R2 recovery remains a deployment check.
+
 ## Check team coverage
 
 In **Teams → Database projects**, owners and admins who belong to the team can expand the backup summary. Choose **Refresh projects** after an operator check. Times use UTC. Only ready projects count toward coverage.
