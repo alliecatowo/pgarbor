@@ -640,7 +640,9 @@ pub fn build_range_scan(st: &mut PlannerState, entries: &[RangeEntry], rt_index:
                 let only = matches!(&entry.kind, RangeKind::Relation { only: true, .. });
                 // A partitioned table stores nothing itself, so without a partition nothing is scanned.
                 let partitioned = rel.kind == RelKind::PartitionedTable;
-                if !only && (partitioned || env.inheritance_members(*oid).len() > 1) {
+                // PG `has_subclass`: `rte->inh` follows `relhassubclass`, which outlives the last child until
+                // ANALYZE; `expand_inherited_rtentry` then makes the table a child of itself.
+                if !only && (partitioned || rel.had_subclass || env.inheritance_members(*oid).len() > 1) {
                     let key = (st.current_level(), rt_index);
                     if !st.inherit_scans.contains(&key) {
                         st.inherit_scans.push(key);
