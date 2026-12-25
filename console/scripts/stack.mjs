@@ -312,6 +312,7 @@ async function main() {
     {
       ...base,
       PGARBOR_TENANTS: tenants(exportOnly),
+      PGARBOR_SENTRY_DSN: process.env.PGARBOR_SENTRY_DSN,
       PGARBOR_COMPUTE_SOCKET: socket,
       PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,

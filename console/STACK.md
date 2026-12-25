@@ -42,6 +42,10 @@ Replace all four example values. Use the canonical origin without a trailing sla
 - To override defaults, export `PGARBOR_STACK_HOME` (absolute private directory), `PGARBOR_STACK_PORT` (3019) or `PGARBOR_STACK_DB_PORT` (55439) consistently in both terminals. Use distinct ports per stack.
 - This pilot runs a single worker and stores team snapshots. It has no high availability, built-in scheduling, live billing or hosted SQL endpoints. For dedicated infrastructure and optional GitHub integrations see the [operator guide](README.md#team-project-pilot).
 
+### Optional server error reporting
+
+Set `PGARBOR_SENTRY_DSN` on the stack host before startup to enable [Sentry reporting and the delivery drill](README.md#report-server-errors-to-sentry). The supervisor passes it to the Next.js server only. Use a dedicated operator project for each stack. Leave the variable unset for local development.
+
 ## Pause one organization
 
 Keep the stack running. Copy the organization ID from **Teams**, verify the target and use a second terminal with the same stack settings. Replace `ORG_ID` with that identifier.
