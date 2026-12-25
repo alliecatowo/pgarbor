@@ -17,6 +17,7 @@ from authlib.integrations.base_client.errors import OAuthError
 from authlib.integrations.flask_client import OAuth
 from flask import Flask, abort, g, redirect, render_template, request, session, url_for
 from flask_wtf.csrf import CSRFProtect
+from markupsafe import escape
 from opentelemetry import trace
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -115,7 +116,7 @@ def app_for(root, *, local=False):
     def login():
         if local:
             abort(404)
-        return identity.authorize_redirect(origin + "/callback")
+        return identity.authorize_redirect(origin + url_for("callback"))
 
     @app.get("/callback")
     def callback():
@@ -124,18 +125,19 @@ def app_for(root, *, local=False):
         try:
             claims = identity.authorize_access_token()["userinfo"]
         except OAuthError:
-            return 'Sign-in was canceled or failed. <a href="/login">Try again</a>', 401
+            retry = escape(url_for("login"))
+            return f'Sign-in was canceled or failed. <a href="{retry}">Try again</a>', 401
         if claims["iss"] != issuer or not claims["sub"]:
             abort(403)
         session.clear()
         session.permanent = True
         session["actor"] = json.dumps([issuer, claims["sub"]], separators=(",", ":"))
-        return redirect("/")
+        return redirect(url_for("home"))
 
     @app.post("/logout")
     def logout():
         session.clear()
-        return redirect("/")
+        return redirect(url_for("home"))
 
     @app.before_request
     def scope():
@@ -143,7 +145,7 @@ def app_for(root, *, local=False):
             return
         g.actor = "operator" if local else session.get("actor")
         if not g.actor:
-            return redirect("/login")
+            return redirect(url_for("login"))
         g.db = sqlite3.connect(root / "teams.sqlite")
         g.team = (request.view_args or {}).get("team")
         if g.team:

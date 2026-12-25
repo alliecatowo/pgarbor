@@ -71,6 +71,8 @@ function dispatch(req) {
   }
   const {method,id,params}=req;
   if (id===undefined) return;
+  if (typeof id!=='string' && !Number.isSafeInteger(id))
+    return response({id:null,error:{code:-32600,message:'Invalid request ID'}});
   switch (method) {
     case 'initialize':
       return response({id,result:{protocolVersion:versions.includes(params?.protocolVersion)?params.protocolVersion:versions[0],
