@@ -49,6 +49,7 @@ import {
   DropdownMenuItem,
 } from "@/components/ui/dropdown-menu";
 import { Toaster, toast } from "sonner";
+import { ShareSql } from "./share-sql";
 import Ridge from "./ridge";
 import Migration, { type Preview } from "./migration";
 import Files, { type Opened } from "./files";
@@ -100,9 +101,11 @@ const subscribeNavigation = (change: () => void) => {
   return () => window.removeEventListener("popstate", change);
 };
 export default function Console({
+  demo = false,
   identity,
   pilot,
 }: {
+  demo?: boolean;
   identity: "github" | "workforce" | null;
   pilot: boolean;
 }) {
@@ -110,6 +113,7 @@ export default function Console({
   return (
     <Workspace
       key={epoch}
+      demo={demo}
       identity={identity}
       pilot={pilot}
       reset={() => reset(epoch + 1)}
@@ -117,10 +121,12 @@ export default function Console({
   );
 }
 function Workspace({
+  demo,
   identity,
   pilot,
   reset,
 }: {
+  demo?: boolean;
   identity: "github" | "workforce" | null;
   pilot: boolean;
   reset: () => void;
@@ -214,7 +220,7 @@ function Workspace({
           ...b,
           { name: d.active, from: task.branch || "main" },
         ]);
-        toast.success("Switched to " + d.active);
+        if (!task.start) toast.success("Switched to " + d.active);
       }
       log((h) =>
         [{ job: task, branch: d.active, ms: d.ms, error: d.error }, ...h].slice(
@@ -545,6 +551,18 @@ function Workspace({
                   >
                     <Copy />
                   </Button>
+                  {demo && !identity && !filename && (
+                    <ShareSql
+                      text={text}
+                      locked={locked}
+                      load={(sql) => {
+                        edit(sql);
+                        show([]);
+                        select(0);
+                        setError("");
+                      }}
+                    />
+                  )}
                 </div>
                 <Editor
                   key={revision}

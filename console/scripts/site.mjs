@@ -72,6 +72,19 @@ try {
     await page.getByRole("link", { name: "Console", exact: true }).click();
     await expect(page.locator(".cm-content")).toBeVisible();
     await layout();
+    await expect(page.getByRole("button", { name: "Share SQL" })).toHaveCount(
+      0,
+    );
+    await page.goto("/docs/playground");
+    await page.getByRole("link", { name: "Open in playground" }).click();
+    await expect(page.getByRole("dialog").locator("pre")).toContainText(
+      "GROUP BY a.genre",
+    );
+    await page
+      .getByRole("button", { name: "Load into editor" })
+      .click({ timeout: 60000 });
+    await page.getByRole("button", { name: "Run SQL" }).click();
+    await expect(page.locator(".results th").first()).toContainText("genre");
     expect(errors).toEqual([]);
     await page.close();
     console.log(

@@ -250,6 +250,13 @@
     font: 14px/1.72 var(--font-geist-mono);
     letter-spacing: -0.015em;
   }
+  .snippet a {
+    position: absolute;
+    left: 20px;
+    top: 12px;
+    color: #baf4cb;
+    font-size: 12px;
+  }
   .snippet button {
     position: absolute;
     right: 8px;
