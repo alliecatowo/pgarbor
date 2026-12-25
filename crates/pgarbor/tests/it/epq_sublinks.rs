@@ -161,3 +161,17 @@ fn a_table_may_name_its_own_row_type() {
     assert_eq!(rows(&mut s, "SELECT a FROM rowself_tbl_1"), vec![vec![Datum::Int4(7)]]);
     execute(&mut s, "DROP TABLE rowself_def, rowself_tbl");
 }
+
+#[test]
+fn check_and_generated_expressions_may_name_their_row_type() {
+    let db = Database::in_memory().expect("create");
+    let mut s = session(&db, "main");
+    execute(&mut s, "CREATE TABLE cs2 (a int CHECK (a <> ('(5,6)'::cs2).a), b int)");
+    execute(&mut s, "CREATE TABLE gs (a int, b int GENERATED ALWAYS AS (a + ('(5,6)'::gs).a) STORED)");
+    execute(&mut s, "INSERT INTO cs2 VALUES (1, 2)");
+    let refused = s.query("INSERT INTO cs2 VALUES (5, 2)", &[]).map(|_| ()).map_err(|e| e.message.to_string());
+    assert_eq!(refused, Err("new row for relation \"cs2\" violates check constraint \"cs2_a_check\"".to_string()));
+    execute(&mut s, "INSERT INTO gs (a) VALUES (1)");
+    assert_eq!(rows(&mut s, "SELECT b FROM gs"), vec![vec![Datum::Int4(6)]]);
+    execute(&mut s, "DROP TABLE cs2, gs");
+}
