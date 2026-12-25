@@ -38,6 +38,9 @@ class WebTest(unittest.TestCase):
         )
         c = app.test_client()
         self.assertEqual(c.get(self.url).location, "/login")
+        failure = c.get("/callback?error=access_denied")
+        self.assertEqual(failure.status_code, 401)
+        self.assertEqual(failure.headers["Referrer-Policy"], "same-origin")
         with c.session_transaction() as s:
             s["actor"] = "reviewer"
         self.assertEqual(c.get(self.url).status_code, 404)
@@ -87,6 +90,17 @@ class WebTest(unittest.TestCase):
         rows = list(aggregate(self.root, 0, 4000000000))
         self.assertEqual(sum(row["operations"] for row in rows), 4)
         self.assertNotIn(self.team, str(rows))
+
+    def test_failed_restore_cleans_up(self):
+        w = Workspace(self.root + "/" + self.team, "team")
+        self.addCleanup(w.close)
+        snapshot = w.root / "export-invalid.pga"
+        snapshot.write_bytes(b"truncated fixture")
+        with patch.object(w, "run", side_effect=RuntimeError("verify failed")):
+            with self.assertRaisesRegex(RuntimeError, "verify failed"):
+                w.restore_copy(snapshot)
+        self.assertEqual(list(w.root.glob("*.pga")), [snapshot])
+        self.assertEqual(w.db.execute("SELECT count(*) FROM projects").fetchone()[0], 0)
 
     def test_csrf(self):
         self.app.config["WTF_CSRF_ENABLED"] = True

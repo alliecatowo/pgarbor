@@ -20,8 +20,13 @@ try {
     call('tables',{branch:'--help'})].map(([method,params],id)=>JSON.stringify({jsonrpc:'2.0',method,id,params})).join('\n')+'\n';
   mkdirSync(join(dir,'.pgarbor'));
   writeFileSync(join(dir,'.pgarbor','agent-db'),db+'\n');
+  const batch = [{method:'ping',id:1},{method:'notifications/initialized'},{method:'tools/list',id:2}];
+  const replies=execFileSync(process.execPath,[fileURLToPath(new URL('server.mjs',import.meta.url))],
+    {input:JSON.stringify(batch.map(req=>({jsonrpc:'2.0',...req})))+'\n',encoding:'utf8',
+     env:{...process.env,HOME:dir,USERPROFILE:dir,PGARBOR_AGENT_DB:''}});
+  assert.deepEqual(JSON.parse(replies).map(r=>r.id),[1,2]);
   const result=execFileSync(process.execPath,[fileURLToPath(new URL('server.mjs',import.meta.url))],
-    {input,encoding:'utf8',env:{...process.env,HOME:dir,PGARBOR_AGENT_DB:''}}).trim().split('\n').map(x=>JSON.parse(x).result);
+    {input,encoding:'utf8',env:{...process.env,HOME:dir,USERPROFILE:dir,PGARBOR_AGENT_DB:''}}).trim().split('\n').map(x=>JSON.parse(x).result);
   assert.equal(result[0].protocolVersion,'2025-06-18');
   assert.equal(result[1].tools.length,4);
   for(const i of [2,3,4,6]) assert.ok(!result[i].isError,result[i].content[0].text);
