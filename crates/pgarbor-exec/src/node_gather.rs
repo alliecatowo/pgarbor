@@ -242,6 +242,8 @@ struct Leader<'a> {
 
 #[derive(Default)]
 struct Output {
+    /// Worker index `0..launched`, or `None` for the leader.
+    worker: Option<usize>,
     /// The rows, each with its place in the scan order as a last column.
     rows: Option<RowSpool>,
     groups: Vec<PartialGroups>,
@@ -370,11 +372,12 @@ fn run_participants(leader: &Leader, launched: usize, lead: bool) -> Result<Vec<
             let thread = std::thread::Builder::new()
                 .name(format!("parallel worker {i}"))
                 .stack_size(pgarbor_common::stack::STACK_SIZE)
-                .spawn_scoped(scope, || {
+                .spawn_scoped(scope, move || {
                     let before = iocounts::current();
                     let (mut output, stopped) = participate(leader, true);
                     if let Ok(output) = &mut output {
                         output.io = iocounts::current().minus(before);
+                        output.worker = Some(i);
                     }
                     (output, stopped)
                 })
@@ -874,7 +877,7 @@ impl GatherOp {
                 }
                 for (at, start, end) in parts {
                     for (total, one) in stats.iter_mut().skip(at).zip(output.actuals.get(start..end).unwrap_or_default()) {
-                        add_actual(total, one);
+                        add_actual(total, one, output.worker);
                     }
                 }
             }
@@ -934,7 +937,7 @@ impl Source {
     }
 }
 
-fn add_actual(total: &mut NodeActual, one: &NodeActual) {
+fn add_actual(total: &mut NodeActual, one: &NodeActual, worker: Option<usize>) {
     let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
         (None, None) => None,
         (a, b) => Some(a.unwrap_or(0) + b.unwrap_or(0)),
@@ -948,11 +951,34 @@ fn add_actual(total: &mut NodeActual, one: &NodeActual) {
         *total.removed_by_filter.get_or_insert(0.0) += removed;
     }
     let (t, o) = (&mut total.scan, &one.scan);
+    let mut sort = t.sort;
+    let mut worker_sorts = std::mem::take(&mut t.worker_sorts);
+    match worker {
+        None => {
+            if o.sort.is_some() {
+                sort = o.sort;
+            }
+        }
+        Some(idx) => {
+            if let Some(report) = o.sort {
+                if report.method != pgarbor_plan::explain_fmt::SortMethod::InProgress {
+                    if let Some(entry) = worker_sorts.iter_mut().find(|(w, _)| *w == idx) {
+                        entry.1 = report;
+                    } else {
+                        worker_sorts.push((idx, report));
+                    }
+                }
+            }
+        }
+    }
+    worker_sorts.sort_by_key(|(w, _)| *w);
     *t = ScanCounters {
         index_searches: add(t.index_searches, o.index_searches),
         removed_by_recheck: add(t.removed_by_recheck, o.removed_by_recheck),
         removed_by_join_filter: add(t.removed_by_join_filter, o.removed_by_join_filter),
-        ..*o
+        sort,
+        worker_sorts,
+        ..o.clone()
     };
 }
 
@@ -1086,5 +1112,37 @@ mod tests {
         assert!(excluded.contains(&(std::ptr::from_ref(driving[0]) as usize)));
         assert!(excluded.contains(&(std::ptr::from_ref(driving[1]) as usize)));
         assert!(!excluded.contains(&(std::ptr::from_ref(driving[2]) as usize)));
+    }
+
+    #[test]
+    fn add_actual_preserves_leader_and_per_worker_sort_reports() {
+        use pgarbor_plan::explain_fmt::{SortMethod, SortReport, Space};
+
+        let report = |method, kilobytes| SortReport { method, space: Space { disk: false, kilobytes } };
+        let node = |sort| NodeActual {
+            rows: 100.0,
+            loops: 1,
+            scan: ScanCounters { sort: Some(sort), ..ScanCounters::default() },
+            ..NodeActual::default()
+        };
+        let mut total = NodeActual::default();
+        add_actual(&mut total, &node(report(SortMethod::Quicksort, 50)), Some(2));
+        add_actual(&mut total, &node(report(SortMethod::Quicksort, 60)), None);
+        add_actual(&mut total, &node(report(SortMethod::Quicksort, 45)), Some(0));
+        add_actual(&mut total, &node(report(SortMethod::InProgress, 0)), Some(1));
+        add_actual(&mut total, &node(report(SortMethod::Quicksort, 55)), Some(1));
+        // Second loop updates worker 0 without duplicating or dropping worker 1/2 or leader.
+        add_actual(&mut total, &node(report(SortMethod::Quicksort, 48)), Some(0));
+        add_actual(&mut total, &node(report(SortMethod::InProgress, 0)), Some(2));
+
+        assert_eq!(total.scan.sort, Some(report(SortMethod::Quicksort, 60)));
+        assert_eq!(
+            total.scan.worker_sorts,
+            vec![
+                (0, report(SortMethod::Quicksort, 48)),
+                (1, report(SortMethod::Quicksort, 55)),
+                (2, report(SortMethod::Quicksort, 50)),
+            ]
+        );
     }
 }

@@ -164,10 +164,43 @@ impl PlannerInfo {
         let own = Relids::one(id);
         let known = own.or(required_outer);
         let joins = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
-        let mut pclauses: Vec<usize> = joins.into_iter().filter(|c| self.join_clause_is_movable_into(*c, own, known)).collect();
+        let mut pclauses: Vec<usize> = joins
+            .into_iter()
+            .filter(|c| self.join_clause_is_movable_into(*c, own, known) && !self.redundant_with_ec_const(*c, id, own))
+            .collect();
         pclauses.extend(self.p.join_equalities(st, known, required_outer, own, false));
         pclauses.retain(|c| !self.p.unmovable_plan(*c, own));
         pclauses
+    }
+
+    /// True when join clause `c` belongs to a constant-bearing (typically broken) EC and `id`
+    /// already carries a base equality from that same EC constraining the same `id`-side operand
+    /// to a constant. Leaving `c` as a join filter avoids redundant parameterized index quals
+    /// (PG 18.7 `equivclass.sql`: `((ff + 2) + 1) = '42'::bigint` without `AND ... = ec1.f1`).
+    fn redundant_with_ec_const(&self, c: usize, id: u32, own: Relids) -> bool {
+        let clause = &self.p.clauses[c];
+        let (Some(ec_id), Some(rc)) = (clause.left_class, clause.right_class) else { return false };
+        if ec_id != rc || !self.p.classes.get(ec_id).has_const {
+            return false;
+        }
+        let Some((lhs, rhs)) = clause.operands() else { return false };
+        let own_op = if self.p.relids(lhs) == own {
+            lhs
+        } else if self.p.relids(rhs) == own {
+            rhs
+        } else {
+            return false;
+        };
+        let Some(entry) = self.p.entry(id) else { return false };
+        entry.quals.iter().any(|&q| {
+            let base = &self.p.clauses[q];
+            if base.left_class != Some(ec_id) || base.right_class != Some(ec_id) {
+                return false;
+            }
+            let Some((bl, br)) = base.operands() else { return false };
+            (self.p.relids(bl).is_empty() && strip_relabel(br) == strip_relabel(own_op))
+                || (self.p.relids(br).is_empty() && strip_relabel(bl) == strip_relabel(own_op))
+        })
     }
 
     /// Entry `id` with these conditions. Columns of outer rows are marked in them.
@@ -730,6 +763,104 @@ mod tests {
         // When `by.hashes` is false (`DistinctNode` fallback keeps all input vars), do not reject.
         let sort_root = mk_root(false);
         assert!(!sort_root.reads_dropped_semijoin_col(1, 2, rhs));
+        Ok(())
+    }
+
+    #[test]
+    fn get_baserel_parampathinfo_skips_redundant_broken_const_ec_join() -> Result<()> {
+        use super::super::initsplan::Entry;
+        use pgarbor_types::Datum;
+
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        });
+        let mk_entry = |quals: Vec<usize>, joins: Vec<usize>| {
+            Some(Entry {
+                plan: (*lp).clone(),
+                quals,
+                joins,
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows: 1.0,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })
+        };
+        let mut p = Problem {
+            level: 0,
+            entries: vec![None, mk_entry(vec![], vec![0]), mk_entry(vec![1], vec![0])],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let ec1_f1 = BoundExpr::column(0, 1, 2, TypeId::INT8);
+        let ss1_x = BoundExpr::column(0, 2, 1, TypeId::INT8);
+        let c42 = BoundExpr::constant(Datum::Int8(42), TypeId::INT8);
+        let join_expr = super::super::equivclass::operation(&env, 410, 0, ss1_x.clone(), ec1_f1)
+            .ok_or_else(|| PgError::internal("missing int8eq"))?;
+        let const_expr = super::super::equivclass::operation(&env, 410, 0, ss1_x, c42)
+            .ok_or_else(|| PgError::internal("missing int8eq"))?;
+        let j = p.condition(&st, join_expr, Relids::one(1).with(2));
+        let k = p.condition(&st, const_expr, Relids::one(2));
+        assert!(p.equate(&st, j, 0)?.is_none());
+        assert!(p.equate(&st, k, 0)?.is_none());
+        p.clauses[0].left_class = Some(0);
+        p.clauses[0].right_class = Some(0);
+        p.clauses[1].left_class = Some(0);
+        p.clauses[1].right_class = Some(0);
+        p.entries[1].as_mut().expect("e1").joins = vec![0];
+        p.entries[2].as_mut().expect("e2").joins = vec![0];
+        p.entries[2].as_mut().expect("e2").quals = vec![1];
+        let root = PlannerInfo::new(p, Rc::clone(&lp), &crate::paths::Goal::default());
+        // Rel 2 already has `ss1.x = 42` in the same has_const EC -> join clause 0 is redundant.
+        assert!(root.redundant_with_ec_const(0, 2, Relids::one(2)));
+        // Rel 1 has no base qual from that EC -> join clause 0 must NOT be dropped (equivclass:210).
+        assert!(!root.redundant_with_ec_const(0, 1, Relids::one(1)));
         Ok(())
     }
 }

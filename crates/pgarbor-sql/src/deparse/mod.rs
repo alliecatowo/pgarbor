@@ -89,6 +89,10 @@ pub trait ColumnNamer {
     fn subplan_is_initplan(&self, _plan_id: u32) -> Option<bool> {
         None
     }
+    /// Inlined test expression for an `ANY`/`ALL` sub-plan (with `Param(0)` standing for `(plan).col1`).
+    fn subplan_test(&self, _plan_id: u32) -> Option<&crate::ir::BoundExpr> {
+        None
+    }
     /// Whether a `RECORD`-typed field select sits on a dummy `Result` whose subquery was eliminated
     /// (PG `ruleutils.c` prints `fN` because the subquery plan is gone).
     fn dummy_record_fields(&self) -> bool {

@@ -770,6 +770,10 @@ pub struct GroupingExpr {
     /// Indexes into `GroupBy::exprs` of the (validated) arguments (bind time) / into the
     /// `Aggregate` node's `group_keys` (plan time: setrefs translates them).
     pub args: Vec<usize>,
+    /// Argument expressions parallel to `args` (owned per `GROUPING(...)` occurrence, matching PG
+    /// `GroupingFunc.args`), so sub-links inside `GROUPING(...)` receive their own `SubPlan` IDs
+    /// for EXPLAIN without disturbing runtime mask evaluation. Empty for the internal mask sentinel.
+    pub exprs: Vec<BoundExpr>,
     /// Plan time only: input slot holding the `Aggregate` node's grouping mask column (`int8`; bit
     /// `k` set = group key `k` is NOT part of the current grouping set). `None` at bind time. The
     /// executor evaluates `GROUPING` from this slot; it is the only bind-time node kind that may

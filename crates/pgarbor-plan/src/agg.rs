@@ -43,7 +43,7 @@ use std::rc::Rc;
 use crate::paths::{Goal, Path, Rel};
 use crate::plan::AppendNode;
 use pgarbor_common::{PgError, Result, SqlState};
-use pgarbor_sql::binder::rule_walk::walk_expr;
+use pgarbor_sql::binder::rule_walk::{walk_expr, walk_query};
 use pgarbor_sql::ir::{Aggref, BoundExpr, BoundSelect, ColumnRef, ExprKind, GroupingExpr, SortExpr};
 use pgarbor_types::anon_record::has_key_shape;
 use pgarbor_types::{compare, oids, registry::base_type, TypeEnv, TypeId};
@@ -421,6 +421,7 @@ pub fn build_aggregate(
     let level = input.level;
     if st.ctx.options.for_explain {
         st.group_keys.insert(level, group_exprs.iter().map(|g| key_expr(st, g).clone()).collect());
+        preplan_grouping_sublinks(st, level, sel, &group_exprs)?;
     }
     let mut vars: Vec<BoundExpr> = group_exprs.clone();
     vars.extend(aggrefs.iter().cloned());
@@ -501,7 +502,25 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let deciding: Vec<BoundExpr> =
         a.group_exprs.iter().enumerate().filter(|(i, _)| !dependent.contains(i)).map(|(_, e)| e.clone()).collect();
     let distinct = equal.distinct(&deciding);
-    let keys = group_sort_keys(&distinct, &goal.order_by);
+    // Single-row/uncorrelated-scalar-sublink keys need no sort when there are no aggregates (PG `groupingsets:2363`).
+    let single_scalar_key = a.aggrefs.is_empty()
+        && a.grouping_sets.is_none()
+        && distinct.len() == 1
+        && match &distinct[0].kind {
+            ExprKind::SubLink(sl) if sl.kind == pgarbor_sql::ir::SubLinkKind::Scalar => {
+                let mut outer = false;
+                let mut q = (*sl.subquery).clone();
+                let _ = walk_query(&mut q, 0, &mut |e, depth| {
+                    if matches!(&e.kind, ExprKind::Column(c) if c.levels_up > depth) {
+                        outer = true;
+                    }
+                    Ok(false)
+                });
+                !outer
+            }
+            _ => false,
+        };
+    let keys = if single_scalar_key { Vec::new() } else { group_sort_keys(&distinct, &goal.order_by) };
     // PostgreSQL drops the keys that are always equal to others from the grouping itself.
     // A key equal to a constant is in no group clause (`make_pathkeys_for_sortclauses_extended`, `remove_redundant`);
     // it can be all of them, which leaves groups that are told apart by nothing.
@@ -1161,10 +1180,75 @@ fn output_cols(st: &PlannerState, level: u32, group_exprs: &[BoundExpr], aggrefs
     out
 }
 
+/// Preplan sub-links inside `GROUPING(...)` arguments and outer `GROUPING(...)`-bearing scalar
+/// sub-queries before `compute_keys` allocates sub-plan numbers for the grouping keys (matching PG
+/// `SS_process_sublinks` target-list-before-group-keys order in `groupingsets:599,632,2343,2363,2396,2446`).
+fn preplan_grouping_sublinks(
+    st: &mut PlannerState,
+    level: u32,
+    sel: &BoundSelect,
+    group_exprs: &[BoundExpr],
+) -> Result<()> {
+    let saved_level = st.cur_level;
+    st.cur_level = level;
+    let res = (|| -> Result<()> {
+        let mut scan_expr = |e: &BoundExpr| -> Result<()> {
+            let top_is_grouping = matches!(e.kind, ExprKind::Grouping(_));
+            e.clone().transform(&mut |n: BoundExpr| -> Result<BoundExpr> {
+                match &n.kind {
+                    ExprKind::Grouping(g) => {
+                        for arg in &g.exprs {
+                            if !subplan::has_sublink(arg) {
+                                continue;
+                            }
+                            let planned = {
+                                let saved = std::mem::replace(&mut st.in_grouping, true);
+                                let p = subplan::process_sublinks(st, arg.clone());
+                                st.in_grouping = saved;
+                                p?
+                            };
+                            st.grouping_subplans.push((level, !top_is_grouping, arg.clone(), planned));
+                        }
+                        Ok(n)
+                    }
+                    ExprKind::SubLink(sl) if !group_exprs.contains(&n) => {
+                        let mut has_outer_grouping = false;
+                        let mut q = (*sl.subquery).clone();
+                        let _ = walk_query(&mut q, 0, &mut |e, _| {
+                            if let ExprKind::Column(c) = &e.kind
+                                && let Some(idx) = c.rt_index.checked_sub(OUTER_AGG_RT)
+                                && matches!(st.outer_aggs.get(idx as usize).map(|x| &x.kind), Some(ExprKind::Grouping(_)))
+                            {
+                                has_outer_grouping = true;
+                            }
+                            Ok(false)
+                        });
+                        if has_outer_grouping {
+                            let _ = subplan::plan_ahead(st, group_exprs, n.clone())?;
+                        }
+                        Ok(n)
+                    }
+                    _ => Ok(n),
+                }
+            })?;
+            Ok(())
+        };
+        for t in &sel.target_list {
+            scan_expr(&t.expr)?;
+        }
+        if let Some(h) = &sel.having {
+            scan_expr(h)?;
+        }
+        Ok(())
+    })();
+    st.cur_level = saved_level;
+    res
+}
+
 /// The var of the grouping mask column of an aggregation with grouping sets. No query can write a
 /// `GROUPING` without arguments, so it equals no other expression.
 pub fn grouping_mask() -> BoundExpr {
-    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), mask_slot: None, levels_up: 0 })), TypeId::INT8)
+    BoundExpr::new(ExprKind::Grouping(Box::new(GroupingExpr { args: Vec::new(), exprs: Vec::new(), mask_slot: None, levels_up: 0 })), TypeId::INT8)
 }
 
 /// Name of a plain local column from the range table of `level`; `?column?` otherwise.

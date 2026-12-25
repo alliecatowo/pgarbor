@@ -290,13 +290,166 @@ fn is_distinct_arm(lp: &LogicalPlan) -> bool {
     }
 }
 
+/// Push a simple outer `Project` down through a `Subquery(UnionAll)` branch so nested
+/// `SELECT expr(ss0.col) FROM (A UNION ALL B) ss0` flattens into single-level `UNION ALL`
+/// branches whose expressions (e.g. `(ff + 2) + 1`, `(ff + 3) + 1`) match expression indexes
+/// directly inside a 3-branch `Merge Append` (PG `equivclass.sql:304, 369`).
+fn flatten_projected_union<'p>(
+    st: &PlannerState,
+    lp: &'p LogicalPlan,
+    out: &mut Vec<std::borrow::Cow<'p, LogicalPlan>>,
+) {
+    if let Some(pushed) = try_push_project_into_union_all(st, lp) {
+        for branch in pushed {
+            if let Some(nested) = try_push_project_into_union_all(st, &branch) {
+                for leaf in nested {
+                    flatten_projected_union_owned(st, leaf, out);
+                }
+            } else {
+                out.push(std::borrow::Cow::Owned(branch));
+            }
+        }
+        return;
+    }
+    out.push(std::borrow::Cow::Borrowed(lp));
+}
+
+fn flatten_projected_union_owned<'p>(
+    st: &PlannerState,
+    lp: LogicalPlan,
+    out: &mut Vec<std::borrow::Cow<'p, LogicalPlan>>,
+) {
+    if let Some(pushed) = try_push_project_into_union_all(st, &lp) {
+        for branch in pushed {
+            flatten_projected_union_owned(st, branch, out);
+        }
+    } else {
+        out.push(std::borrow::Cow::Owned(lp));
+    }
+}
+
+fn is_pure_pushable_expr(e: &BoundExpr) -> bool {
+    !e.contains_sublink()
+        && !crate::cte::expr_volatile(e)
+        && !e.contains_srf()
+        && !e.any(&mut |x| matches!(&x.kind, ExprKind::SubPlan(_)))
+}
+
+fn try_push_project_into_union_all(st: &PlannerState, lp: &LogicalPlan) -> Option<Vec<LogicalPlan>> {
+    if st.setop_inputs.get(&lp.level) == Some(&false) {
+        return None;
+    }
+    let LogicalNode::Project(outer) = &lp.node else { return None };
+    if outer.has_srf || outer.n_visible != outer.exprs.len() || outer.exprs.len() != lp.out.len() {
+        return None;
+    }
+    let LogicalNode::Scan(scan) = &outer.input.node else { return None };
+    if !scan.quals.is_empty() || !scan.policies.is_empty() || scan.with_rowid || !scan.system.is_empty() {
+        return None;
+    }
+    let crate::logical::ScanSource::Subquery(sub) = &scan.source else { return None };
+    let LogicalNode::SetOp(inner) = &sub.node else { return None };
+    if inner.kind != LogicalSetKind::UnionAll || sub.vars.is_empty() {
+        return None;
+    }
+    // Outer projection must reference only columns of `scan.rt_index` at level 0 and stay pure.
+    let valid_outer = outer.exprs.iter().zip(&lp.out).all(|(e, col)| {
+        e.ty == col.ty
+            && is_pure_pushable_expr(e)
+            && !e.any(&mut |x| match &x.kind {
+                ExprKind::Column(c) => {
+                    c.levels_up != 0
+                        || c.rt_index != scan.rt_index
+                        || usize::try_from(c.attnum).ok().is_none_or(|n| n == 0 || n > sub.vars.len())
+                }
+                _ => false,
+            })
+    });
+    if !valid_outer {
+        return None;
+    }
+    let mut inner_leaves = Vec::new();
+    union_leaves(inner, false, &mut inner_leaves);
+    if inner_leaves.len() < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(inner_leaves.len());
+    for branch in inner_leaves {
+        if st.setop_inputs.get(&branch.level) == Some(&false) {
+            return None;
+        }
+        let LogicalNode::Project(bp) = &branch.node else { return None };
+        if bp.has_srf || bp.n_visible != bp.exprs.len() || bp.exprs.len() != sub.vars.len() || branch.out.len() != sub.vars.len() {
+            return None;
+        }
+        let pure_branch = bp.exprs.iter().zip(&sub.out).all(|(e, col)| e.ty == col.ty && is_pure_pushable_expr(e));
+        if !pure_branch {
+            return None;
+        }
+        let mut exprs = Vec::with_capacity(outer.exprs.len());
+        for e in &outer.exprs {
+            let mapped = e.clone().transform(&mut |x: BoundExpr| match &x.kind {
+                ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index => {
+                    let idx = usize::try_from(c.attnum - 1).map_err(|_| PgError::internal("invalid union column index"))?;
+                    let mut replacement = bp.exprs.get(idx).cloned().ok_or_else(|| PgError::internal("union column out of bounds"))?;
+                    let coll = inner.collations.get(idx).copied().unwrap_or(0);
+                    if coll != 0 {
+                        replacement = replacement.collated(coll);
+                    }
+                    if x.collation != 0 {
+                        replacement = replacement.collated(x.collation);
+                    }
+                    Ok(replacement)
+                }
+                _ => Ok(x),
+            }).ok()?;
+            exprs.push(mapped);
+        }
+        out.push(LogicalPlan {
+            node: LogicalNode::Project(Box::new(crate::logical::LogicalProject {
+                input: bp.input.clone(),
+                exprs: exprs.clone(),
+                n_visible: outer.n_visible,
+                has_srf: false,
+            })),
+            vars: exprs,
+            out: lp.out.clone(),
+            rels: branch.rels.clone(),
+            level: branch.level,
+        });
+    }
+    Some(out)
+}
+
 /// `UNION ALL`, whose inputs PostgreSQL treats like the members of an inheritance tree (`flatten_simple_union_all`).
 fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPlan], goal: &Goal) -> Result<Rel> {
+    let orig_first = *leaves.first().ok_or_else(|| PgError::internal("UNION ALL without children (planner)"))?;
+    let orig_vars = distinguishable(collated(orig_first.vars.clone(), &s.collations));
+    let mut flat: Vec<std::borrow::Cow<'_, LogicalPlan>> = Vec::with_capacity(leaves.len());
+    for lp in leaves {
+        flatten_projected_union(st, lp, &mut flat);
+    }
+    let flat_refs: Vec<&LogicalPlan> = flat.iter().map(|c| c.as_ref()).collect();
+    let leaves = flat_refs.as_slice();
     let first = *leaves.first().ok_or_else(|| PgError::internal("UNION ALL without children (planner)"))?;
     let vars = distinguishable(collated(first.vars.clone(), &s.collations));
     let shape = Shape { vars, out: first.out.clone(), ..Shape::default() };
-    // The keys that are columns of the result.
-    let slots: Vec<usize> = goal.order.iter().map_while(|k| shape.vars.iter().position(|v| k.orders(v))).collect();
+    // The keys that are columns of the result (matched against the pre-flattening first branch
+    // so callers asking for the outer projection's sort key still drive Merge Append below).
+    let slots: Vec<usize> = goal.order.iter().map_while(|k| orig_vars.iter().position(|v| k.orders(v))).collect();
+    let flattened = orig_vars != shape.vars;
+    let remapped_order: Vec<SortKeySpec> = slots
+        .iter()
+        .zip(&goal.order)
+        .filter_map(|(slot, k)| shape.vars.get(*slot).map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() }))
+        .collect();
+    let append_goal = if flattened && !remapped_order.is_empty() {
+        let mut g = goal.clone();
+        g.order = remapped_order;
+        g
+    } else {
+        goal.clone()
+    };
     let mut read: Vec<&LogicalPlan> = leaves.iter().copied().filter(|lp| !crate::append::is_empty(lp)).collect();
     if read.is_empty() {
         read.push(first);
@@ -360,7 +513,32 @@ fn union_all_paths(st: &mut PlannerState, s: &LogicalSetOp, leaves: &[&LogicalPl
         }
         inputs.push(Input { rel, keys });
     }
-    let mut rel = crate::append::paths(st, &inputs, goal, shape)?;
+    let shape_vars = shape.vars.clone();
+    let mut rel = crate::append::paths(st, &inputs, &append_goal, shape)?;
+    if flattened {
+        let remap = |order: &[SortKeySpec]| -> Vec<SortKeySpec> {
+            order
+                .iter()
+                .map_while(|k| {
+                    shape_vars
+                        .iter()
+                        .position(|v| k.orders(v))
+                        .and_then(|i| orig_vars.get(i))
+                        .map(|expr| SortKeySpec { expr: expr.clone(), ..k.clone() })
+                })
+                .collect()
+        };
+        for path in &mut rel.paths {
+            if !path.order.is_empty() {
+                *path = Rc::new(Path { order: remap(&path.order), ..Path::clone(path) });
+            }
+        }
+        for path in &mut rel.partial {
+            if !path.order.is_empty() {
+                *path = Rc::new(Path { order: remap(&path.order), ..Path::clone(path) });
+            }
+        }
+    }
     // PG `generate_union_paths` for UNION ALL: also offer Gather over the partial/parallel Append path.
     // Only safe when every child carries a driving scan, because `Gather`'s `serial` list indexes
     // `driving_scans()` and would otherwise execute scanless children (e.g. `Result`) in every worker.
@@ -1032,6 +1210,98 @@ mod tests {
         let p_keep = input(&mut st, &mk_wrapped(implicit_cast, false, "unnamed_subquery"))?;
         assert_eq!(st.setop_inputs.get(&p_flat.level), Some(&true));
         assert_eq!(st.setop_inputs.get(&p_keep.level), Some(&false));
+        Ok(())
+    }
+
+    #[test]
+    fn flatten_projected_union_all_pushes_outer_expr_into_inner_branches() -> Result<()> {
+        use crate::logical::{LogicalProject, LogicalScan, ScanSource};
+        use pgarbor_sql::ir::{OpExpr, OpRef};
+
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let op_ref = crate::index::op_ref(&env, 684, 0).ok_or_else(|| PgError::internal("missing int8pl"))?;
+        let add = |l: BoundExpr, r: i64| {
+            let op: OpRef = op_ref.clone();
+            BoundExpr::new(
+                ExprKind::Op(Box::new(OpExpr { op, args: vec![l, BoundExpr::constant(Datum::Int8(r), TypeId::INT8)] })),
+                TypeId::INT8,
+            )
+        };
+        let scan_branch = |level: u32, delta: i64| {
+            let scan = LogicalPlan {
+                node: LogicalNode::Scan(Box::new(LogicalScan {
+                    rt_index: 1,
+                    source: ScanSource::OneRow,
+                    quals: Vec::new(),
+                    policies: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    reads: None,
+                })),
+                vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT8)],
+                out: vec![OutCol { name: "ff".into(), ty: TypeId::INT8 }],
+                rels: vec![1],
+                level,
+            };
+            let expr = add(BoundExpr::column(0, 1, 1, TypeId::INT8), delta);
+            LogicalPlan {
+                node: LogicalNode::Project(Box::new(LogicalProject { input: scan, exprs: vec![expr.clone()], n_visible: 1, has_srf: false })),
+                vars: vec![expr],
+                out: vec![OutCol { name: "ff".into(), ty: TypeId::INT8 }],
+                rels: vec![1],
+                level,
+            }
+        };
+        let inner = wrap_setop(SetOpKind::Union, true, &[TypeId::INT8], &[0], scan_branch(1, 2), scan_branch(2, 3))?;
+        let sub_scan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::Subquery(inner),
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT8)],
+            out: vec![OutCol { name: "ff".into(), ty: TypeId::INT8 }],
+            rels: vec![1],
+            level: 3,
+        };
+        let outer_expr = add(BoundExpr::column(0, 1, 1, TypeId::INT8), 1);
+        let projected = LogicalPlan {
+            node: LogicalNode::Project(Box::new(LogicalProject { input: sub_scan, exprs: vec![outer_expr.clone()], n_visible: 1, has_srf: false })),
+            vars: vec![outer_expr],
+            out: vec![OutCol { name: "x".into(), ty: TypeId::INT8 }],
+            rels: vec![1],
+            level: 3,
+        };
+        st.setop_inputs.insert(3, true);
+        let mut flat = Vec::new();
+        flatten_projected_union(&st, &projected, &mut flat);
+        assert_eq!(flat.len(), 2);
+        let expected_0 = add(add(BoundExpr::column(0, 1, 1, TypeId::INT8), 2), 1);
+        let expected_1 = add(add(BoundExpr::column(0, 1, 1, TypeId::INT8), 3), 1);
+        assert_eq!(flat[0].vars, vec![expected_0]);
+        assert_eq!(flat[1].vars, vec![expected_1]);
+        assert_eq!(flat[0].level, 1);
+        assert_eq!(flat[1].level, 2);
+
+        // When marked non-flattenable (e.g. implicit coercion wrapper), keep unflattened.
+        st.setop_inputs.insert(3, false);
+        let mut kept = Vec::new();
+        flatten_projected_union(&st, &projected, &mut kept);
+        assert_eq!(kept.len(), 1);
         Ok(())
     }
 }

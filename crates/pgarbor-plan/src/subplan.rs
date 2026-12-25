@@ -76,6 +76,9 @@ fn process_sublinks_with_top(
     if matches!(e.kind, ExprKind::Aggref(_) | ExprKind::WindowFunc(_)) {
         return Ok(e);
     }
+    if let ExprKind::Grouping(g) = e.kind {
+        return process_grouping_exprs(st, *g, e.ty, true);
+    }
     let child_top = top_qual && matches!(&e.kind, ExprKind::Bool(b) if matches!(b.op, BoolOp::And | BoolOp::Or));
     // Bottom-up: the `test` expression of a sub-link is already processed when the sub-link itself
     // is turned into a sub-plan (`map_children` visits `SubLink::test`).
@@ -90,20 +93,35 @@ fn process_sublinks_with_top(
     })
 }
 
-/// Does `e` hold a sub-select that is not a sub-plan yet?
+/// Does `e` hold a sub-select that is not a sub-plan yet (including inside `GroupingExpr::exprs`,
+/// which `expr_walk.rs` does not traverse)?
 pub(crate) fn has_sublink(e: &BoundExpr) -> bool {
-    e.any(&mut |x| matches!(x.kind, ExprKind::SubLink(_)))
+    e.any(&mut |x| match &x.kind {
+        ExprKind::SubLink(_) => true,
+        ExprKind::Grouping(g) => g.exprs.iter().any(has_sublink),
+        _ => false,
+    })
 }
 
 /// [`process_sublinks`] for an expression over rows with the columns `vars`. Those are known by the expressions they are
 /// the values of, so what is one of them stays as it is: `max((select x.a)) + 1` reads the result of the aggregate.
 pub fn process_sublinks_over(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr) -> Result<BoundExpr> {
+    process_sublinks_over_at(st, vars, e, false)
+}
+
+fn process_sublinks_over_at(st: &mut PlannerState, vars: &[BoundExpr], e: BoundExpr, nested: bool) -> Result<BoundExpr> {
     pgarbor_common::stack::check()?;
+    if let ExprKind::Grouping(g) = e.kind {
+        if g.exprs.iter().any(has_sublink) {
+            return process_grouping_exprs(st, *g, e.ty, nested);
+        }
+        return Ok(BoundExpr { kind: ExprKind::Grouping(g), ..e });
+    }
     if !has_sublink(&e) || vars.contains(&e) {
         return Ok(e);
     }
     sharing_row(st, row_comparison(&e), |st| {
-        let BoundExpr { kind, ty, collation } = process_parts_over(st, vars, e)?;
+        let BoundExpr { kind, ty, collation } = e.map_children(&mut |part| process_sublinks_over_at(st, vars, part, true))?;
         match kind {
             ExprKind::SubLink(sl) => Ok(make_subplan(st, *sl, ty)?.keep_collation(collation)),
             kind => Ok(BoundExpr { kind, ty, collation }),
@@ -179,6 +197,47 @@ fn make_subplan(st: &mut PlannerState, sl: SubLink, ty: TypeId) -> Result<BoundE
     make_subplan_with_top(st, sl, ty, false, &[])
 }
 
+/// Process sub-links inside `GroupingExpr::exprs`, reusing any preplanned entry created before
+/// `compute_keys` or planning them fresh with `in_grouping = true` so they never collide with `preplanned`.
+pub(crate) fn process_grouping_exprs(
+    st: &mut PlannerState,
+    mut g: pgarbor_sql::ir::GroupingExpr,
+    ty: TypeId,
+    nested: bool,
+) -> Result<BoundExpr> {
+    let saved = std::mem::replace(&mut st.in_grouping, true);
+    let res = (|| -> Result<()> {
+        for arg in &mut g.exprs {
+            if !has_sublink(arg) {
+                continue;
+            }
+            let matches: Vec<usize> = st
+                .grouping_subplans
+                .iter()
+                .enumerate()
+                .filter(|(_, (l, n, w, _))| *l == st.cur_level && *n == nested && w == arg)
+                .map(|(i, _)| i)
+                .collect();
+            if let Some(&pos) = matches.first() {
+                // Keep a unique entry so an upper projection revisiting the same target entry reuses it
+                // instead of allocating an orphan SubPlan (`groupingsets:599,2396,2446`).
+                *arg = if matches.len() == 1 {
+                    st.grouping_subplans[pos].3.clone()
+                } else {
+                    st.grouping_subplans.remove(pos).3
+                };
+                continue;
+            }
+            let taken = std::mem::replace(arg, BoundExpr::bool_const(false));
+            *arg = process_sublinks_with_top(st, taken, false, &[])?;
+        }
+        Ok(())
+    })();
+    st.in_grouping = saved;
+    res?;
+    Ok(BoundExpr::new(ExprKind::Grouping(Box::new(g)), ty))
+}
+
 fn make_subplan_with_top(
     st: &mut PlannerState,
     sl: SubLink,
@@ -186,6 +245,9 @@ fn make_subplan_with_top(
     top_qual: bool,
     sibling_quals: &[BoundExpr],
 ) -> Result<BoundExpr> {
+    if st.in_grouping {
+        return plan_sublink_with_top(st, sl, ty, top_qual, sibling_quals);
+    }
     let ahead = std::mem::take(&mut st.planning_ahead);
     if !ahead && st.preplanned.is_empty() && !st.ctx.options.for_explain {
         return plan_sublink_with_top(st, sl, ty, top_qual, sibling_quals);
@@ -347,11 +409,16 @@ fn plan_one_sublink_with_top(
     for arg in &mut corr.args {
         let ExprKind::Column(c) = &arg.kind else { continue };
         let Some(index) = c.rt_index.checked_sub(OUTER_AGG_RT).filter(|_| c.levels_up == 0) else { continue };
-        *arg = st
+        let mut outer = st
             .outer_aggs
             .get(index as usize)
             .cloned()
             .ok_or_else(|| PgError::internal("aggregate of an enclosing query was not collected"))?;
+        // PG `build_subplan` (`subselect.c:371`): process SubLinks inside an outer GroupingFunc's args now.
+        if let ExprKind::Grouping(g) = outer.kind {
+            outer = process_grouping_exprs(st, *g, outer.ty, false)?;
+        }
+        *arg = outer;
     }
     let n_params = corr.args.len() as u32;
     // PG `build_subplan`: `splan->parParam` contains only parameters from the level that owns the sub-plan.
@@ -369,11 +436,14 @@ fn plan_one_sublink_with_top(
         }
     }
     let (mut test, mut ops) = (test, ops);
-    if matches!(kind, SubLinkKind::Any | SubLinkKind::All)
-        && let Some((new_test, new_op)) = simplify_quantified_test(st, test.as_deref(), &ops, &root)?
-    {
-        test = Some(Box::new(new_test));
-        ops = vec![new_op];
+    let mut inlined_test: Option<BoundExpr> = None;
+    if matches!(kind, SubLinkKind::Any | SubLinkKind::All) {
+        let (simplified, inlined) = simplify_quantified_test(st, test.as_deref(), &ops, &root)?;
+        inlined_test = inlined;
+        if let Some((new_test, new_op)) = simplified {
+            test = Some(Box::new(new_test));
+            ops = vec![new_op];
+        }
     }
     let use_hash = kind == SubLinkKind::Any && unrelated && hash_ok(st, test.as_deref(), &ops, &root)?;
     // PG `build_subplan`: rows read again for every outer row are kept, unless the plan's top keeps them itself.
@@ -404,6 +474,9 @@ fn plan_one_sublink_with_top(
     let id = st.subplans.len() as u32;
     let plan_num = st.next_plan_num;
     st.next_plan_num += 1;
+    if let Some(inlined) = inlined_test {
+        st.subplan_tests.insert(id, inlined);
+    }
     st.subplans.push(SubPlanDef {
         id,
         plan_num,
@@ -433,42 +506,44 @@ fn simplify_quantified_test(
     test: Option<&BoundExpr>,
     ops: &[OpRef],
     root: &PlanNode,
-) -> Result<Option<(BoundExpr, OpRef)>> {
+) -> Result<(Option<(BoundExpr, OpRef)>, Option<BoundExpr>)> {
     let (Some(test_expr), [op], [col]) = (test, ops, root.out.as_slice()) else {
-        return Ok(None);
+        return Ok((None, None));
     };
     if op.proc < pgarbor_common::FIRST_NORMAL_OID {
-        return Ok(None);
+        return Ok((None, None));
     }
     let param = BoundExpr::new(ExprKind::Param(SUBLINK_TEST_PARAM), col.ty);
     let op_expr = OpExpr { op: op.clone(), args: vec![test_expr.clone(), param] };
     let Some(inlined) = crate::inline::simplify_operator(st.ctx, &op_expr, TypeId::BOOL, op.collation)? else {
-        return Ok(None);
+        return Ok((None, None));
     };
-    let conjuncts = crate::simplify::split_conjuncts(inlined);
+    let conjuncts = crate::simplify::split_conjuncts(inlined.clone());
     let Some((first, rest)) = conjuncts.split_first() else {
-        return Ok(None);
+        return Ok((None, Some(inlined)));
     };
-    if !rest.is_empty() && !rest.iter().all(|c| c == first) {
-        return Ok(None);
+    let multi = !rest.is_empty();
+    let display = |keep: bool| keep.then_some(inlined.clone());
+    if multi && !rest.iter().all(|c| c == first) {
+        return Ok((None, display(true)));
     }
     let ExprKind::Op(inner) = &first.kind else {
-        return Ok(None);
+        return Ok((None, display(true)));
     };
     if inner.args.len() != 2 {
-        return Ok(None);
+        return Ok((None, display(true)));
     }
     let lhs = &inner.args[0];
     let rhs = &inner.args[1];
     let is_param = matches!(rhs.kind, ExprKind::Param(SUBLINK_TEST_PARAM));
     let leaks_param = lhs.any(&mut |x| matches!(x.kind, ExprKind::Param(SUBLINK_TEST_PARAM)));
     if !is_param || leaks_param {
-        return Ok(None);
+        return Ok((None, display(true)));
     }
-    if !rest.is_empty() && (inner.op.volatility == Volatility::Volatile || lhs.volatility() == Volatility::Volatile) {
-        return Ok(None);
+    if multi && (inner.op.volatility == Volatility::Volatile || lhs.volatility() == Volatility::Volatile) {
+        return Ok((None, display(true)));
     }
-    Ok(Some((lhs.clone(), inner.op.clone())))
+    Ok((Some((lhs.clone(), inner.op.clone())), display(multi)))
 }
 
 /// `ANY`/`IN` may use a hash set when the sub-plan is uncorrelated, every operator is `=`, and the
