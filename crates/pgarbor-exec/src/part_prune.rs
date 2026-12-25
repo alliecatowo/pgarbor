@@ -5,7 +5,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 
-use pgarbor_common::{Oid, Result};
+use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_plan::partprune::{PruneCalls, PruneTree};
 use pgarbor_plan::plan::{CteBodyPlan, NodeKind, PlanNode};
 use pgarbor_plan::Plan;
@@ -14,7 +14,27 @@ use pgarbor_types::{Datum, TypeId};
 
 use crate::context::ExecContext;
 use crate::eval;
+use crate::plfunc::{call_checked_function, FIRST_USER_OID};
 use crate::runtime::Executor;
+
+/// Call a user-defined opclass support function without checking EXECUTE privilege (PG asks for none here).
+fn call_user_support(
+    cx: &mut ExecContext,
+    proc: Oid,
+    collation: Oid,
+    args: [(Datum, TypeId); 2],
+    result: TypeId,
+) -> Result<Datum> {
+    let f = cx
+        .se
+        .env
+        .snapshot()
+        .function(proc)
+        .cloned()
+        .ok_or_else(|| PgError::internal(format!("cache lookup failed for function {proc}")))?;
+    let (arg_vals, arg_types): (Vec<Datum>, Vec<TypeId>) = args.into_iter().unzip();
+    call_checked_function(cx, f, arg_vals, arg_types, result, false, false, collation).map(|o| o.into_scalar())
+}
 
 /// Steps run before the operators exist.
 struct AtStart<'c, 'a>(&'c mut ExecContext<'a>);
@@ -24,9 +44,12 @@ impl PruneCalls for AtStart<'_, '_> {
         eval::eval_standalone(self.0, e, &[]).map(Some)
     }
 
-    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Option<Datum>> {
+        if proc >= FIRST_USER_OID {
+            return call_user_support(self.0, proc, collation, args, result).map(Some);
+        }
         let call = pgarbor_plan::support_call(&self.0.se.env, proc, collation, args, result);
-        eval::eval_standalone(self.0, &call, &[])
+        eval::eval_standalone(self.0, &call, &[]).map(Some)
     }
 }
 
@@ -38,9 +61,12 @@ impl PruneCalls for InScan<'_, '_, '_, '_> {
         eval::eval(self.0, e, &[]).map(Some)
     }
 
-    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Datum> {
+    fn call(&mut self, proc: Oid, collation: Oid, args: [(Datum, TypeId); 2], result: TypeId) -> Result<Option<Datum>> {
+        if proc >= FIRST_USER_OID {
+            return call_user_support(&mut *self.0.cx, proc, collation, args, result).map(Some);
+        }
         let call = pgarbor_plan::support_call(&self.0.cx.se.env, proc, collation, args, result);
-        eval::eval(self.0, &call, &[])
+        eval::eval(self.0, &call, &[]).map(Some)
     }
 }
 
