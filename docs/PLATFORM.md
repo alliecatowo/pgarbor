@@ -31,7 +31,7 @@ Read against the [Neon product tour](https://neon.com/docs/introduction), [plan 
 
 ## One environment for many repositories
 
-The Octeto-inspired target is an environment per change set. Example: a web PR consumes an API PR that changes a queue worker and its schema. Model a manifest with repository IDs, immutable commit SHAs, service dependency edges, migration checksums, sanitized seed ID, tenant, owner, expiry and spend cap. Today's form only records references and forks a database.
+The Octeto-inspired target is an environment per change set. Example: a web PR consumes an API PR that changes a queue worker and its schema. Model a manifest with repository IDs, immutable commit SHAs, service dependency edges, migration checksums, sanitized seed ID, tenant, owner, expiry and spend cap. The local operator can [resolve GitHub revisions](../cloud/README.md#resolve-github-revisions) for allowlisted repos. It forks a database and retires the tracked preview on manual reconciliation. App builds and webhook automation are pending.
 
 1. **Commit A · reconcile GitHub events.** Authenticate installations by tenant. Verify signed deliveries, reject forks by default, deduplicate event IDs, resolve exact heads and require explicit approval before executing repository code. A PR edited during build must never inherit a stale green result.
 2. **Commit B · allocate the graph.** Topologically sort dependencies, reject cycles, assign isolated compute and DNS, inject short-lived credentials per service, then run migrations once. Static previews on Vercel today are for the PGArbor site only.

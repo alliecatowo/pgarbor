@@ -28,6 +28,7 @@ from prometheus_client import (
 )
 
 from control import Workspace
+from repositories import resolve
 
 
 def app_for(root, *, local=False):
@@ -62,6 +63,9 @@ def app_for(root, *, local=False):
             + "/.well-known/openid-configuration",
             client_kwargs={"scope": "openid"},
         )
+    allowed = (
+        set(os.getenv("PGARBOR_GITHUB_REPOS", "").lower().split()) if local else set()
+    )
     CSRFProtect(app)
     registry = CollectorRegistry()
     operations = Counter(
@@ -76,7 +80,7 @@ def app_for(root, *, local=False):
         ["action"],
         registry=registry,
     )
-    for name in ("project", "preview", "grant", "recover", "expire"):
+    for name in ("project", "preview", "grant", "recover", "expire", "sync"):
         for state in ("ok", "error"):
             operations.labels(name, state)
     tracer = trace.get_tracer("pgarbor.control")
@@ -87,6 +91,8 @@ def app_for(root, *, local=False):
             CREATE TABLE IF NOT EXISTS events(team TEXT, at REAL, actor TEXT, action TEXT, outcome TEXT, ms INTEGER);
             CREATE TABLE IF NOT EXISTS environments(team TEXT, project TEXT, branch TEXT, refs TEXT,
               PRIMARY KEY(team,project,branch));
+            CREATE TABLE IF NOT EXISTS tracked(team TEXT, project TEXT, refs TEXT, revisions TEXT, branch TEXT,
+              PRIMARY KEY(team,project,refs));
             CREATE INDEX IF NOT EXISTS recent ON events(team,at);
         """)
 
@@ -126,7 +132,10 @@ def app_for(root, *, local=False):
             claims = identity.authorize_access_token()["userinfo"]
         except OAuthError:
             retry = escape(url_for("login"))
-            return f'Sign-in was canceled or failed. <a href="{retry}">Try again</a>', 401
+            return (
+                f'Sign-in was canceled or failed. <a href="{retry}">Try again</a>',
+                401,
+            )
         if claims["iss"] != issuer or not claims["sub"]:
             abort(403)
         session.clear()
@@ -182,6 +191,7 @@ def app_for(root, *, local=False):
         context = {
             "local": local,
             "teams": teams,
+            "allowed": sorted(allowed),
             "can_create": local or g.actor in app.config["CREATORS"],
         }
         if team:
@@ -190,6 +200,18 @@ def app_for(root, *, local=False):
                 g.db.execute(
                     "SELECT branch,refs FROM environments WHERE team=?", (team,)
                 )
+            )
+            refs.update(
+                {
+                    branch: " · ".join(
+                        f"{ref} @ {sha}"
+                        for ref, sha in zip(names.split(), heads.split(), strict=True)
+                    )
+                    for branch, names, heads in g.db.execute(
+                        "SELECT branch,refs,revisions FROM tracked WHERE team=?",
+                        (team,),
+                    )
+                }
             )
             previews = g.ws.db.execute(
                 "SELECT project,name,expires FROM previews WHERE closed=0 ORDER BY expires"
@@ -333,6 +355,53 @@ def app_for(root, *, local=False):
             g.db.execute(
                 "INSERT OR IGNORE INTO environments VALUES(?,?,?,?)",
                 (g.team, project, name, manifest),
+            )
+
+    @action("sync")
+    def sync():
+        if not local or not allowed or g.role != "owner":
+            abort(403)
+        project = request.form["project"]
+        g.ws.path(project)
+        names, heads = resolve(request.form["refs"], allowed)
+        key = (g.team, project, names)
+        prior = g.db.execute(
+            "SELECT revisions,branch FROM tracked WHERE team=? AND project=? AND refs=?",
+            key,
+        ).fetchone()
+        if prior and prior[0] == heads:
+            try:
+                g.ws._check(project, prior[1])
+                return
+            except KeyError:
+                pass
+        if prior:
+            # Only retire a branch created by this integration, never a manual fork.
+            if heads is None:
+                g.ws.retire(project, prior[1])
+            else:
+                with g.db:
+                    g.db.execute(
+                        "INSERT OR IGNORE INTO environments VALUES(?,?,?,?)",
+                        (
+                            g.team,
+                            project,
+                            prior[1],
+                            names + " · previous revision " + prior[0],
+                        ),
+                    )
+        if heads is None:
+            with g.db:
+                g.db.execute(
+                    "DELETE FROM tracked WHERE team=? AND project=? AND refs=?", key
+                )
+            return
+        name = g.ws.fork(
+            project, "github:" + names + "@" + heads + ":" + secrets.token_hex(8), 86400
+        )
+        with g.db:
+            g.db.execute(
+                "INSERT OR REPLACE INTO tracked VALUES(?,?,?,?,?)", (*key, heads, name)
             )
 
     @action("expire")

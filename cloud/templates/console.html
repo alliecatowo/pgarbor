@@ -39,6 +39,13 @@
 <label>Related pull requests<input name="refs" placeholder="org/api#7 org/web#8" maxlength="1800" required></label>
 <label>Revision<input name="revision" placeholder="cafe123" maxlength="64" required></label><button>Fork preview</button></form>
 {% endif %}
+{% if allowed and g.role=='owner' %}
+<form class="row" action="{{ url_for('sync',team=g.team) }}" method="post">{{ csrf() }}
+<input type="hidden" name="project" value="{{ project }}">
+<label>GitHub PRs · {{ allowed|join(', ') }}<input name="refs" placeholder="{{ allowed[0] }}#1" maxlength="1800" required></label>
+<button>Sync GitHub heads</button></form>
+<small>Sync creates a preview for exact revisions. Syncing a closed PR retires its current preview. Earlier revisions keep their original expiry.</small>
+{% endif %}
 </details>
 {% else %}<p>Create a project to provision a real PGArbor file. Add repository references to group related changes. Code stays in your repositories.</p>{% endfor %}
 {% if g.role=='owner' and previews %}<form action="{{ url_for('expire',team=g.team) }}" method="post">{{ csrf() }}<button>Retire expired branches</button></form>{% endif %}
