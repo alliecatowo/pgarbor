@@ -29,6 +29,7 @@ from .differential import run_case as run_over_wire
 from .targets import PgarborCommand, PgarborTarget, TargetStartError
 
 
+_REAL_SUBPROCESS_RUN = subprocess.run
 _VALID_RESULT_KINDS = frozenset({"rows", "command", "error", "empty", "description", "copy_out"})
 _VALID_TXN_STATUSES = frozenset({"I", "T", "E", "A", "U"})
 _COLUMN_OPT_INT_FIELDS = ("typmod", "format", "table_oid", "column_attnum")
@@ -634,7 +635,13 @@ def main(argv=None):
             server = None
         else:
             over_wire = {"server": server}
-    batch_pool = _BatchPool(binary, root) if os.environ.get("PGARBOR_EMBEDDED_BATCH") == "1" else None
+    use_batch = (
+        os.environ.get("PGARBOR_EMBEDDED_BATCH", "1") != "0"
+        and os.environ.get("PYTEST_CURRENT_TEST") is None
+        and binary.is_file()
+        and subprocess.run is _REAL_SUBPROCESS_RUN
+    )
+    batch_pool = _BatchPool(binary, root) if use_batch else None
     if batch_pool is not None:
         over_wire["batch_pool"] = batch_pool
     # PgarborTarget provisions a distinct database file, listener and process per

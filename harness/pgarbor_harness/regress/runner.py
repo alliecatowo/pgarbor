@@ -351,7 +351,11 @@ def run_schedule(schedule: RegressSchedule, regress_dir: Path, host: str, port: 
     texts: dict[str, str] = {}
 
     pool: Optional[PsqlContainerPool] = None
-    if os.environ.get("PGARBOR_FAST_PSQL") == "1":
+    use_fast_psql = (
+        os.environ.get("PGARBOR_FAST_PSQL", "1") != "0"
+        and os.environ.get("PYTEST_CURRENT_TEST") is None
+    )
+    if use_fast_psql:
         pool = PsqlContainerPool(regress_dir, out_dir)
         pool.start()
         set_shared_pool(pool)

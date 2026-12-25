@@ -63,7 +63,6 @@ because every spec's teardown drops its objects.
 
 from __future__ import annotations
 
-import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -284,10 +283,16 @@ class _Run:
 
     # -- connections -----------------------------------------------------------------------
     def connect_all(self) -> None:
-        # The isolation suite is run by pg_regress too: libpq reads its settings from here, and the
-        # settings of the differential corpus, which would win over them, do not belong here.
-        self.endpoint = replace(self.endpoint, gucs=())
-        os.environ.update({k: config.REGRESS_ENV[k] for k in ("PGTZ", "PGDATESTYLE", "PGOPTIONS")})
+        # The isolation suite is run by pg_regress too: apply its settings per-connection so
+        # concurrent worker threads never mutate process-global os.environ.
+        self.endpoint = replace(
+            self.endpoint,
+            gucs=(
+                ("TimeZone", "America/Los_Angeles"),
+                ("DateStyle", "Postgres, MDY"),
+                ("IntervalStyle", "postgres_verbose"),
+            ),
+        )
         try:
             self.ctrl = Session(self.endpoint, "control connection", self.max_wait)
             self.ctrl.connect()
