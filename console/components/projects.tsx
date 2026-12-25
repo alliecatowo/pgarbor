@@ -38,10 +38,11 @@ export default function Projects({
   const url = "/api/teams/" + encodeURIComponent(team) + "/projects";
   const [create, setCreate] = useState<Project | "new" | null>(null);
   const [saving, setSaving] = useState(false);
-  const { data, error, mutate, isValidating } = useSWR<Data>(
+  const { data, error, mutate, isValidating } = useSWR<Data | null>(
     [url, org, user],
     async () => {
       const response = await fetch(url, { cache: "no-store" });
+      if (response.status === 404) return null;
       if (!response.ok)
         throw Error("Projects are unavailable. Check your team access.");
       return response.json();
@@ -90,6 +91,7 @@ export default function Projects({
         .
       </div>
     );
+  if (data === null) return <small>Project access is off for this team.</small>;
   if (!data) return <p>Loading team projects…</p>;
   const full = data.projects.length >= 5;
   return (

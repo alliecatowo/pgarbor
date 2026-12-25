@@ -12,7 +12,14 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   export PGARBOR_BIN="$PWD/target/debug/pgarbor"
   cd console
   pnpm install --frozen-lockfile
-  if [[ "$1" == projects ]]; then exec pnpm run projects; fi
+  if [[ "$1" == projects ]]; then
+    if [[ "${2:-}" == browser ]]; then
+      (cd .. && mise run wasm)
+      node scripts/runtime.mjs
+      exec pnpm run projects browser
+    fi
+    exec pnpm run projects
+  fi
   exec node worker/start.mjs start
 fi
 case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator|worker|projects]" >&2; exit 2;; esac

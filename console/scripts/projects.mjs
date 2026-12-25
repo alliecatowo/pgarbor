@@ -50,6 +50,7 @@ try {
     secret: randomBytes(32).toString("hex"),
     baseURL: origin,
     emailAndPassword: { enabled: true },
+    rateLimit: { enabled: true, storage: "database" },
     plugins: [directory()],
   };
   await (await getMigrations(opts)).runMigrations();
@@ -219,6 +220,18 @@ try {
     ).rowCount,
     3,
   );
+  if (process.argv.includes("browser")) {
+    const { check } = await import("./pilot-local.mjs");
+    await check({
+      opts,
+      dir,
+      connectionString,
+      userId,
+      organizationId,
+      team: other,
+      worker,
+    });
+  }
   console.log(
     "Provision, restart, copy, CLI export, quota, membership and revocation passed",
   );

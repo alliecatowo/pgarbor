@@ -29,6 +29,8 @@ Use disposable data. This path provisions downloadable, immutable PGArbor files.
 
 Run `mise run platform projects` with Docker running to exercise the flow without cloud credentials. The test starts a disposable PostgreSQL 18 container on loopback, installs the real identity and queue schemas, restarts the worker, verifies a downloaded file with PGArbor, and checks sibling team access, permissions, revocation and quota races. GitHub Actions runs it with platform checks.
 
+With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
+
 ### Set up a private worker
 
 1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) with your migration tool. Graphile requires a direct connection with session support.
