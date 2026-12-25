@@ -28,18 +28,20 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
-use pgarbor_common::{PgError, Result};
+use pgarbor_common::{PgError, Result, FIRST_NORMAL_OID};
 use pgarbor_plan::explain_fmt::{HashTableReport, ScanCounters};
 use pgarbor_plan::plan::{HashJoinNode, JoinType, PlanNode};
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::context::TypeEnv;
 use pgarbor_types::join_key::{join_key_type, widen_join_key};
 use pgarbor_types::keycodec::{encode_key_vec, KeyColumn};
+use pgarbor_types::physical::max_align;
 use pgarbor_types::{Datum, TypeId};
 
 use crate::build::BuildCtx;
 use crate::eval::{eval, eval_exprs, eval_opt_qual};
 use crate::hash_join_space::{self, Size};
-use crate::memory_model::raw_minimal_tuple;
+use crate::memory_model::{hash_mem, raw_minimal_tuple};
 use crate::runtime::{Executor, Row, RowSource};
 
 /// One inner (build side) row.
@@ -349,6 +351,58 @@ struct HashJoinOp {
     /// With statistics: the types of an inner row and the table planned for them.
     measured: Option<(Vec<TypeId>, Size)>,
     report: Option<HashTableReport>,
+    /// Single-worker FULL JOIN bucket count (PG `ExecChooseHashTableSize`) used to emit unmatched
+    /// inner rows in bucket order (PG `ExecScanHashTableForUnmatched`).
+    tail_nbuckets: Option<usize>,
+    /// Inner entry indexes sorted by `(bucketno, Reverse(entry_idx))` when `tail_nbuckets` is set.
+    tail_order: Vec<usize>,
+}
+
+/// Resolve a user-defined base type (e.g. `int8alias1` with `input = int8in`) to its underlying
+/// builtin type so hash joins over user-defined alias operators can share the builtin key encoding.
+fn alias_builtin_type(env: &dyn TypeEnv, ty: TypeId) -> Option<TypeId> {
+    if ty.oid < FIRST_NORMAL_OID {
+        return None;
+    }
+    let info = env.type_info(ty.oid)?;
+    if info.typtype != b'b' {
+        return None;
+    }
+    pgarbor_types::io::builtin_with_input(&info.input).map(|b| TypeId::of(b.oid))
+}
+
+fn resolve_hash_key_type(env: &dyn TypeEnv, o: TypeId, i: TypeId) -> Option<TypeId> {
+    if let Some(ty) = join_key_type(o, i) {
+        return Some(ty);
+    }
+    let oa = alias_builtin_type(env, o).unwrap_or(o);
+    let ia = alias_builtin_type(env, i).unwrap_or(i);
+    if oa == o && ia == i {
+        return None;
+    }
+    join_key_type(oa, ia)
+}
+
+/// Bucket count chosen by PG `ExecChooseHashTableSize` (mirrors `hash_join_space::Size::choose`).
+fn choose_hash_buckets(rows: f64, width: usize, base_allowed: usize, skew: bool) -> usize {
+    const BUCKET: usize = 8;
+    const LARGEST_ALLOC: usize = 0x3fff_ffff;
+    let rows = if rows <= 0.0 { 1000.0 } else { rows };
+    let tuple = hash_join_space::TUPLE_OVERHEAD + 16 + max_align(width);
+    let bytes = rows * tuple as f64;
+    let mut table = base_allowed;
+    if skew {
+        let value = tuple + 8 * 8 + 4 + 16;
+        table = table.saturating_sub(table / value * 2 / 100 * value);
+    }
+    let raw_most = (table / BUCKET).min(LARGEST_ALLOC / BUCKET);
+    let most = if raw_most == 0 { 1 } else { 1usize << raw_most.ilog2() }.min(1 << 30);
+    let mut buckets = (rows.ceil().min(most as f64) as usize).max(1024).next_power_of_two();
+    if bytes + (buckets * BUCKET) as f64 > table as f64 {
+        let row = tuple + BUCKET;
+        buckets = if table <= row { 1 } else { (table / row).next_power_of_two() }.min(most).next_power_of_two();
+    }
+    buckets.max(1)
 }
 
 impl HashJoinOp {
@@ -366,12 +420,37 @@ impl HashJoinOp {
         outer_width: usize,
         inner_width: usize,
     ) -> Result<HashJoinOp> {
+        Self::new_with_key_types(
+            join_type,
+            outer,
+            inner,
+            outer_keys,
+            inner_keys,
+            qual,
+            outer_width,
+            inner_width,
+            |o, i| join_key_type(o, i),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_key_types(
+        join_type: JoinType,
+        outer: Box<dyn RowSource>,
+        inner: Box<dyn RowSource>,
+        outer_keys: Vec<BoundExpr>,
+        inner_keys: Vec<BoundExpr>,
+        qual: Option<BoundExpr>,
+        outer_width: usize,
+        inner_width: usize,
+        mut key_type: impl FnMut(TypeId, TypeId) -> Option<TypeId>,
+    ) -> Result<HashJoinOp> {
         if outer_keys.len() != inner_keys.len() {
             return Err(PgError::internal("hash join key count differs"));
         }
         let mut key_cols = Vec::with_capacity(outer_keys.len());
         for (o, i) in outer_keys.iter().zip(inner_keys.iter()) {
-            let Some(ty) = join_key_type(o.ty, i.ty) else {
+            let Some(ty) = key_type(o.ty, i.ty) else {
                 return Err(PgError::internal("hash join key types differ"));
             };
             key_cols.push(KeyColumn::asc(ty));
@@ -401,6 +480,8 @@ impl HashJoinOp {
             first_outer: None,
             measured: None,
             report: None,
+            tail_nbuckets: None,
+            tail_order: Vec::new(),
         })
     }
 
@@ -469,21 +550,40 @@ impl HashJoinOp {
         }
         let mut table: HashMap<Vec<u8>, Vec<usize>> = HashMap::new();
         let mut entries: Vec<InnerEntry> = Vec::new();
+        let tail_nbuckets = self.tail_nbuckets.filter(|_| !self.keyless_inner_first() && self.need_tail);
+        let key_types: Vec<TypeId> = self.key_cols.iter().map(|k| k.ty).collect();
+        let mut tail_buckets: Vec<(usize, usize)> = Vec::new();
         while let Some(row) = self.inner.next(ex)? {
             ex.tick(&mut self.ticks)?;
-            match eval_key(ex, &self.inner_keys, &self.key_cols, &row)? {
+            let (encoded, values) = eval_key_with_values(ex, &self.inner_keys, &self.key_cols, &row)?;
+            match encoded {
                 Some(key) => {
                     let idx = entries.len();
                     entries.push(InnerEntry { row, matched: false });
                     table.entry(key).or_default().push(idx);
+                    if let Some(nbuckets) = tail_nbuckets {
+                        let hash = hash_join_space::hash_keys(ex, &key_types, &values)?;
+                        tail_buckets.push(((hash as usize) & (nbuckets - 1), idx));
+                    }
                 }
                 None => {
                     if self.need_tail {
+                        let idx = entries.len();
                         entries.push(InnerEntry { row, matched: false });
+                        if tail_nbuckets.is_some() {
+                            // PG `ExecHashTableInsert` assigns hashvalue = 0 (bucket 0) to NULL keys.
+                            tail_buckets.push((0, idx));
+                        }
                     }
                 }
             }
         }
+        self.tail_order = if tail_nbuckets.is_some() {
+            tail_buckets.sort_unstable_by_key(|&(bucket, idx)| (bucket, std::cmp::Reverse(idx)));
+            tail_buckets.into_iter().map(|(_, idx)| idx).collect()
+        } else {
+            Vec::new()
+        };
         self.built = true;
         self.built_epoch = ex.epoch();
         if self.measured.is_some() {
@@ -524,8 +624,9 @@ impl RowSource for HashJoinOp {
                     continue;
                 }
                 Phase::Tail => {
-                    while self.tail_pos < self.data.len() {
-                        let i = self.tail_pos;
+                    let limit = if self.tail_order.is_empty() { self.data.len() } else { self.tail_order.len() };
+                    while self.tail_pos < limit {
+                        let i = if self.tail_order.is_empty() { self.tail_pos } else { self.tail_order[self.tail_pos] };
                         self.tail_pos += 1;
                         if !self.data.is_matched(i) {
                             let inner = self.data.row(i);
@@ -673,6 +774,7 @@ impl RowSource for HashJoinOp {
         } else {
             self.built = false;
             self.data.clear_local();
+            self.tail_order.clear();
             self.inner.rescan(ex, params)?;
         }
         self.phase = if self.keyless_inner_first() { Phase::InnerFirst } else { Phase::Probe };
@@ -723,6 +825,10 @@ fn measure_rows(
 /// Key bytes of `row` under `exprs` (module docs), `None` when any key value is NULL. Every key
 /// expression is evaluated even after a NULL, as PG evaluates the whole key list.
 fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[Datum]) -> Result<Option<Vec<u8>>> {
+    Ok(eval_key_with_values(ex, exprs, cols, row)?.0)
+}
+
+fn eval_key_with_values(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[Datum]) -> Result<(Option<Vec<u8>>, Vec<Datum>)> {
     let mut values: Vec<Datum> = Vec::with_capacity(exprs.len());
     let mut has_null = false;
     for (e, col) in exprs.iter().zip(cols) {
@@ -731,11 +837,11 @@ fn eval_key(ex: &mut Executor, exprs: &[BoundExpr], cols: &[KeyColumn], row: &[D
         values.push(v);
     }
     if has_null {
-        return Ok(None);
+        return Ok((None, values));
     }
     pgarbor_types::keycodec::refuse_indeterminate_hash(cols, &values)?;
     let bytes = encode_key_vec(&ex.se().env, cols, &values)?;
-    Ok(Some(bytes))
+    Ok((Some(bytes), values))
 }
 
 /// `left ++ right` as a new row.
@@ -750,7 +856,8 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
     let _ = node;
     let outer = b.child(&n.outer)?;
     let inner = b.child(&n.inner)?;
-    let mut op = HashJoinOp::new(
+    let mut idx = 0;
+    let mut op = HashJoinOp::new_with_key_types(
         n.join_type,
         outer,
         inner,
@@ -759,6 +866,19 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
         n.qual.clone(),
         n.outer.width(),
         n.inner.width(),
+        |o, i| {
+            let eq = n.eq_ops.get(idx);
+            idx += 1;
+            if let Some(ty) = join_key_type(o, i) {
+                return Some(ty);
+            }
+            let eq = eq?;
+            if b.cx.se.env.families_of(eq.op, 405, 1).is_empty() {
+                return None;
+            }
+            let ty = resolve_hash_key_type(&b.cx.se.env, o, i)?;
+            pgarbor_types::compare::has_equality_key(&b.cx.se.env, ty).ok()?.then_some(ty)
+        },
     )?;
     op.outer_first = n.outer.est.startup_cost < n.inner.est.total_cost;
     if n.parallel {
@@ -767,6 +887,10 @@ pub fn build_hash_join(node: &PlanNode, n: &HashJoinNode, b: &mut BuildCtx) -> R
             build_done: false,
             probe_done: false,
         });
+    }
+    if n.join_type == JoinType::Full && op.shared.is_none() && !n.outer_keys.is_empty() {
+        let skew = matches!(n.outer_keys.as_slice(), [key] if matches!(key.kind, ExprKind::InputRef(_)));
+        op.tail_nbuckets = Some(choose_hash_buckets(n.inner.est.rows, n.inner.est.width as usize, hash_mem(b.cx), skew));
     }
     let participants = op.shared.as_ref().map(|h| h.table.participants());
     op.measured = b.stats.is_some().then(|| (n.inner.out_types(), Size::new(b.cx, n, participants)));
@@ -1216,6 +1340,122 @@ mod tests {
             shared.abort();
             assert!(t.join().expect("waiter").is_err());
         });
+        Ok(())
+    }
+
+    #[test]
+    fn full_join_tail_follows_pg_bucket_order() -> Result<()> {
+        let nulls = || vec![Datum::Null, Datum::Null];
+        let outer = vec![int_row(Some(3), 20), int_row(Some(4), 40)];
+        let inner = vec![int_row(Some(1), 10), int_row(Some(2), 20), int_row(Some(3), 30)];
+
+        // 1024 buckets (analyzed small table, merge:1000,1013): hash(2)&1023=246 < hash(1)&1023=838.
+        let mut op_1024 = join(JoinType::Full, outer.clone(), inner.clone(), None)?;
+        op_1024.tail_nbuckets = Some(1024);
+        assert_eq!(
+            with_executor(|ex| drain(&mut op_1024, ex))?,
+            vec![
+                cat(int_row(Some(3), 20), int_row(Some(3), 30)),
+                cat(int_row(Some(4), 40), nulls()),
+                cat(nulls(), int_row(Some(2), 20)),
+                cat(nulls(), int_row(Some(1), 10)),
+            ]
+        );
+
+        // 4096 buckets (unanalyzed default estimate): hash(1)&4095=1862 < hash(2)&4095=3318.
+        let mut op_4096 = join(JoinType::Full, outer, inner, None)?;
+        op_4096.tail_nbuckets = Some(4096);
+        assert_eq!(
+            with_executor(|ex| drain(&mut op_4096, ex))?,
+            vec![
+                cat(int_row(Some(3), 20), int_row(Some(3), 30)),
+                cat(int_row(Some(4), 40), nulls()),
+                cat(nulls(), int_row(Some(1), 10)),
+                cat(nulls(), int_row(Some(2), 20)),
+            ]
+        );
+
+        // NULL keys land in bucket 0 ahead of non-NULL unmatched buckets.
+        let mut with_null = join(
+            JoinType::Full,
+            vec![int_row(Some(1), 10), int_row(Some(3), 11), int_row(None, 12)],
+            vec![int_row(Some(1), 20), int_row(Some(2), 21), int_row(None, 22)],
+            None,
+        )?;
+        with_null.tail_nbuckets = Some(1024);
+        assert_eq!(
+            with_executor(|ex| drain(&mut with_null, ex))?,
+            vec![
+                cat(int_row(Some(1), 10), int_row(Some(1), 20)),
+                cat(int_row(Some(3), 11), nulls()),
+                cat(int_row(None, 12), nulls()),
+                cat(nulls(), int_row(None, 22)),
+                cat(nulls(), int_row(Some(2), 21)),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_hash_key_type_handles_user_alias_base_type() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let qn = |name: &str| QName { schema: Some("public".to_string()), name: name.to_string() };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let tn = |name: &str| TypeName {
+            schema: None,
+            name: name.to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let mut alias_oid = 0;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            let shell = t.create_shell_type(&qn("int8alias1"))?;
+            let mk_io = |name: &str, arg: u32, ret: u32, body: &str| pgarbor_catalog::model::Function {
+                oid: 0,
+                name: name.to_string(),
+                namespace: 2200,
+                owner: 10,
+                kind: pgarbor_catalog::model::FuncKind::Function,
+                language: 12,
+                args: vec![pgarbor_catalog::model::FuncArg { name: String::new(), type_oid: arg, mode: pgarbor_catalog::model::ArgMode::In, default: None }],
+                ret,
+                retset: false,
+                volatility: pgarbor_catalog::model::FuncVolatility::Immutable,
+                strict: true,
+                security_definer: false,
+                leakproof: false,
+                parallel: b's',
+                cost: 1.0,
+                rows: 0.0,
+                support: 0,
+                body: body.to_string(),
+                probin: None,
+                sql_body: None,
+                extensions: Vec::new(),
+                config: Vec::new(),
+                acl: None,
+                depends_on: Vec::new(),
+            };
+            t.create_function(&mk_io("int8alias1in", 2275, shell, "int8in"), false)?;
+            t.create_function(&mk_io("int8alias1out", shell, 2275, "int8out"), false)?;
+            alias_oid = t.create_base_type(
+                &qn("int8alias1"),
+                &[
+                    def("input", Some(DefVal::Oper(qn("int8alias1in")))),
+                    def("output", Some(DefVal::Oper(qn("int8alias1out")))),
+                    def("like", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+                ],
+            )?;
+            Ok(())
+        })?;
+        assert_eq!(resolve_hash_key_type(&env, TypeId::INT8, TypeId::of(alias_oid)), Some(TypeId::INT8));
+        assert_eq!(resolve_hash_key_type(&env, TypeId::INT4, TypeId::TEXT), None);
         Ok(())
     }
 }

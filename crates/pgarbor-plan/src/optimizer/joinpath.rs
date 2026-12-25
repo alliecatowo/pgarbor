@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
+use pgarbor_types::TypeEnv;
 
 use super::initsplan::{Kind, Special};
 use super::pathkeys::{get_cheapest_parallel_safe_total_inner, get_cheapest_path_for_pathkeys, pathkeys_contained_in, pathkeys_count_contained_in};
@@ -49,6 +50,53 @@ fn node_is_volatile_for_memoize(st: &PlannerState, node: &crate::plan::PlanNode)
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
     exprs.into_iter().any(|e| memoize_is_volatile(st, e))
         || node.children().into_iter().any(|c| node_is_volatile_for_memoize(st, c))
+}
+
+/// Whether `e` unwraps through casts/relabels to a SQL NULL constant.
+fn is_null_const(e: &BoundExpr) -> bool {
+    let mut cur = e;
+    loop {
+        match &cur.kind {
+            ExprKind::Const(pgarbor_types::Datum::Null) => return true,
+            ExprKind::Cast(c) => cur = &c.arg,
+            _ => return false,
+        }
+    }
+}
+
+/// Resolve a user-defined base type (e.g. `int8alias1` with `input = int8in`) to its underlying
+/// builtin type when checking hash-join eligibility for user-defined hash operators.
+fn user_alias_builtin_type(env: &pgarbor_catalog::CatalogEnv, ty: pgarbor_types::TypeId) -> Option<pgarbor_types::TypeId> {
+    if ty.oid < pgarbor_common::FIRST_NORMAL_OID {
+        return None;
+    }
+    let info = env.type_info(ty.oid)?;
+    if info.typtype != b'b' {
+        return None;
+    }
+    pgarbor_types::io::builtin_with_input(&info.input).map(|b| pgarbor_types::TypeId::of(b.oid))
+}
+
+fn user_alias_hashable(st: &PlannerState, c: &super::initsplan::Clause) -> bool {
+    if c.expr.is_volatile_around_sublinks() {
+        return false;
+    }
+    let ExprKind::Op(o) = &c.expr.kind else { return false };
+    if o.op.name != "=" {
+        return false;
+    }
+    let Some((a, b)) = c.operands() else { return false };
+    let env = st.ctx.env;
+    if !env.operator_info(o.op.op).is_some_and(|info| info.can_hash) || env.families_of(o.op.op, 405, 1).is_empty() {
+        return false;
+    }
+    let oa = user_alias_builtin_type(env, a.ty).unwrap_or(a.ty);
+    let ob = user_alias_builtin_type(env, b.ty).unwrap_or(b.ty);
+    if oa == a.ty && ob == b.ty {
+        return false;
+    }
+    pgarbor_types::join_key::join_key_type(oa, ob)
+        .is_some_and(|ty| ty.oid != pgarbor_types::oids::RECORD && pgarbor_types::compare::has_equality_key(env, ty).unwrap_or(false))
 }
 
 /// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
@@ -138,7 +186,10 @@ impl PlannerInfo {
         let Some(resolved) = resolve(&self.p, expr, 0) else {
             return false;
         };
-        self.p.relids(&resolved).is_empty()
+        // PG keeps Memoize on outer-join/removed-Var NULL placeholder keys (`join.out` 6990, 7020,
+        // 7239), only skipping non-NULL constant placeholders (`join.out` 4768).
+        !is_null_const(&resolved)
+            && self.p.relids(&resolved).is_empty()
             && !resolved.any(&mut |e| matches!(e.kind, ExprKind::Param(_) | ExprKind::SubPlan(_)))
     }
 
@@ -247,7 +298,54 @@ impl PlannerInfo {
         if param_exprs.is_empty() {
             return Ok(None);
         }
-        Ok(Some(Rc::new(self.create_memoize_path(st, inner_path, param_exprs, binary_mode, outer_path.rows)?)))
+        let mut path = self.create_memoize_path(st, inner_path, param_exprs.clone(), binary_mode, outer_path.rows)?;
+        // PG `estimate_num_groups` caps each key's distinct count by its owning relation's filtered
+        // or limited row estimate (e.g. `LIMIT 1` subquery in `join.out` 6163 or filtered `tt4` in
+        // `join.out` 6217). Recompute `rescan` with that tighter bound when available.
+        let calls = outer_path.rows.max(1.0);
+        let mut bound = 1.0f64;
+        let mut tightened = false;
+        for expr in &param_exprs {
+            let Ok(plain) = self.p.plain(expr) else {
+                tightened = false;
+                break;
+            };
+            // Collect base relids from `plain` so outer-join nulling relids in `self.p.relids`
+            // (e.g. `tt4.f1` under `tt3 LEFT JOIN tt4` in `join.out` 6217) do not mask the owning
+            // base relation's filtered row estimate.
+            let mut cols = Vec::new();
+            plain.collect_columns(0, &mut cols);
+            let base_relids = cols
+                .iter()
+                .filter(|c| c.levels_up == 0)
+                .fold(Relids::EMPTY, |all, c| all.with(super::relids::NullSets::entry(c.rt_index)));
+            let all_local = cols.iter().all(|c| c.levels_up == 0);
+            let rel_cap = if all_local {
+                base_relids.single().and_then(|id| self.find_join_rel(Relids::one(id))).map(|r| self.rels[r].rows.max(1.0))
+            } else {
+                None
+            };
+            let (groups, guess) = self.estimate_num_groups(st, &[plain], calls)?;
+            let est = match (guess, rel_cap) {
+                (false, Some(cap)) => groups.min(cap),
+                (false, None) => groups,
+                (true, Some(cap)) => cap,
+                (true, None) => calls,
+            };
+            bound *= est;
+            if rel_cap.is_some_and(|cap| cap < calls) {
+                tightened = true;
+            }
+        }
+        if tightened {
+            let ndistinct = bound.ceil().min(calls).max(1.0);
+            let input = crate::join_cost::Input { cost: inner_path.cost, again: inner_path.rescan, rows: inner_path.rows, width: inner_path.width };
+            let again = crate::join_cost::remembered(input, calls, ndistinct, st.ctx.options.hash_mem).input.again;
+            if again.total < path.rescan.total {
+                path.rescan = again;
+            }
+        }
+        Ok(Some(Rc::new(path)))
     }
 
     /// PG `try_nestloop_path`.
@@ -636,7 +734,10 @@ impl PlannerInfo {
         let (outer, inner) = (self.rels[outerrel].relids, self.rels[innerrel].relids);
         let usable = |p: &mut PlannerInfo, c: &usize| {
             let c = &p.p.clauses[*c];
-            if (save_jointype.is_outer_join() && c.filters_in(relids)) || !c.hashes || !super::createplan::can_compare(st, c) {
+            if (save_jointype.is_outer_join() && c.filters_in(relids))
+                || !c.hashes
+                || !(super::createplan::can_compare(st, c) || user_alias_hashable(st, c))
+            {
                 return false;
             }
             let Some(outer_is_left) = c.sides(outer, inner) else { return false };
@@ -927,6 +1028,13 @@ mod tests {
             .paraminfo_get_equal_hashops(&st, &empty_path, Relids::one(2), Relids::one(1), vec![const_phv])
             .unwrap();
         assert!(const_keys.is_empty());
+        // NULL placeholder keys (e.g. outer-join removed Var `NULL::integer`) remain cache keys.
+        let null_phv = BoundExpr::null(TypeId::INT4);
+        let (null_keys, null_binary) = root
+            .paraminfo_get_equal_hashops(&st, &empty_path, Relids::one(2), Relids::one(1), vec![null_phv.clone()])
+            .unwrap();
+        assert_eq!(null_keys, vec![null_phv]);
+        assert!(null_binary);
         Ok(())
     }
 
@@ -1133,6 +1241,301 @@ mod tests {
         let (r_t1_t2, allowed_t1_t2) = info.select_mergejoin_clauses(&st, both, (Relids::one(1), Relids::one(2)), &[0], JoinType::Full);
         assert!(r_t1_t2.is_empty());
         assert!(!allowed_t1_t2, "expected outer_is_left=false without commutator to disallow FULL MERGE JOIN");
+        Ok(())
+    }
+
+    #[test]
+    fn user_alias_hashable_requires_hashes_and_hash_opfamily() -> Result<()> {
+        use pgarbor_catalog::ddl::ext_spec::{DefItem, DefVal, QName};
+        use pgarbor_types::names::TypeName;
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let tn = |name: &str| TypeName {
+            schema: if name == "int8" { None } else { Some("public".to_string()) },
+            name: name.to_string(),
+            quoted: false,
+            typmods: Vec::new(),
+            deferred_typmod: None,
+            array_dims: 0,
+            interval_range: None,
+        };
+        let def = |name: &str, value: Option<DefVal>| DefItem { name: name.to_string(), value, pos: None, arg_pos: None };
+        let qn = |name: &str| QName { schema: Some("public".to_string()), name: name.to_string() };
+        let mk_fn = |name: &str, args: Vec<pgarbor_common::Oid>, ret: pgarbor_common::Oid, body: &str| pgarbor_catalog::model::Function {
+            oid: 0,
+            name: name.to_string(),
+            namespace: 2200,
+            owner: 10,
+            kind: pgarbor_catalog::model::FuncKind::Function,
+            language: 12,
+            args: args
+                .into_iter()
+                .map(|type_oid| pgarbor_catalog::model::FuncArg {
+                    name: String::new(),
+                    type_oid,
+                    mode: pgarbor_catalog::model::ArgMode::In,
+                    default: None,
+                })
+                .collect(),
+            ret,
+            retset: false,
+            volatility: pgarbor_catalog::model::FuncVolatility::Immutable,
+            strict: true,
+            security_definer: false,
+            leakproof: false,
+            parallel: b's',
+            cost: 1.0,
+            rows: 0.0,
+            support: 0,
+            body: body.to_string(),
+            probin: None,
+            sql_body: None,
+            extensions: Vec::new(),
+            config: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        };
+        let mut a1 = 0;
+        let mut op_oid = 0;
+        let (_, env_no_hash) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            let s1 = t.create_shell_type(&qn("int8alias1"))?;
+            t.create_function(&mk_fn("int8alias1in", vec![2275], s1, "int8in"), false)?;
+            t.create_function(&mk_fn("int8alias1out", vec![s1], 2275, "int8out"), false)?;
+            a1 = t.create_base_type(
+                &qn("int8alias1"),
+                &[
+                    def("input", Some(DefVal::Oper(qn("int8alias1in")))),
+                    def("output", Some(DefVal::Oper(qn("int8alias1out")))),
+                    def("like", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+                ],
+            )?;
+            t.create_function(&mk_fn("int8alias1eq", vec![20, a1], 16, "int8eq"), false)?;
+            op_oid = t.create_operator(
+                &qn("="),
+                &[
+                    def("procedure", Some(DefVal::Oper(qn("int8alias1eq")))),
+                    def("leftarg", Some(DefVal::Type { tn: tn("int8"), setof: false, qname: None })),
+                    def("rightarg", Some(DefVal::Type { tn: tn("int8alias1"), setof: false, qname: None })),
+                    def("merges", None),
+                ],
+            )?;
+            Ok(())
+        })?;
+        let make_clause = |env: &pgarbor_catalog::CatalogEnv, st: &PlannerState| -> Result<super::super::initsplan::Clause> {
+            let mut p = super::super::initsplan::Problem {
+                level: 0,
+                entries: Vec::new(),
+                nulls: super::super::relids::NullSets::new(),
+                base: Relids::one(1).with(2),
+                outer: Relids::EMPTY,
+                specials: Vec::new(),
+                fixed: Relids::EMPTY,
+                clauses: Vec::new(),
+                domains: vec![Relids::one(1).with(2)],
+                classes: Default::default(),
+                ops: Default::default(),
+                computed: Vec::new(),
+                join_scopes: Vec::new(),
+                seen: Default::default(),
+                needed: Default::default(),
+                needed_order: Vec::new(),
+                security: 0,
+                last_serial: 0,
+                waiting: [Vec::new(), Vec::new(), Vec::new()],
+                limits: (8, 8),
+                shares: None,
+                view: None,
+            };
+            let expr = super::super::equivclass::operation(
+                env,
+                op_oid,
+                0,
+                BoundExpr::column(0, 1, 1, TypeId::INT8),
+                BoundExpr::column(0, 2, 1, TypeId::of(a1)),
+            )
+            .ok_or_else(|| pgarbor_common::PgError::internal("missing op"))?;
+            let mut c = p.condition(st, expr, Relids::one(1).with(2));
+            c.filters = false;
+            Ok(c)
+        };
+        let ctx1 = PlanContext {
+            env: &env_no_hash,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st1 = PlannerState::new(&ctx1);
+        assert!(!user_alias_hashable(&st1, &make_clause(&env_no_hash, &st1)?));
+
+        let (_, env_with_hash) = pgarbor_catalog::testing::run(&mut kv, &env_no_hash, |t| {
+            t.alter_operator_set(
+                &pgarbor_catalog::ddl::ext_spec::OperRef {
+                    name: qn("="),
+                    left: Some(tn("int8")),
+                    right: Some(tn("int8alias1")),
+                },
+                &[def("hashes", None)],
+            )?;
+            t.alter_opfamily_add(
+                &QName { schema: Some("pg_catalog".to_string()), name: "integer_ops".to_string() },
+                "hash",
+                &[pgarbor_catalog::ddl::ext_spec::OpClassItemSpec::Operator {
+                    number: 1,
+                    op: qn("="),
+                    types: Some((Some(tn("int8")), Some(tn("int8alias1")))),
+                    order_family: None,
+                }],
+            )?;
+            Ok(())
+        })?;
+        let ctx2 = PlanContext {
+            env: &env_with_hash,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st2 = PlannerState::new(&ctx2);
+        assert!(user_alias_hashable(&st2, &make_clause(&env_with_hash, &st2)?));
+        Ok(())
+    }
+
+    #[test]
+    fn get_memoize_path_tightens_rescan_using_nullable_base_rel_rows() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_memoize: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 0,
+                source: crate::logical::ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        });
+        let mut p = super::super::initsplan::Problem {
+            level: 0,
+            entries: vec![
+                None,
+                Some(super::super::initsplan::Entry {
+                    plan: lp.as_ref().clone(),
+                    rows: 2.0,
+                    inherits: false,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    reads_directly: Relids::EMPTY,
+                    reads_all: Relids::EMPTY,
+                    reads: Vec::new(),
+                    read_by: Relids::EMPTY,
+                    nulled_by: Relids::one(3),
+                }),
+                Some(super::super::initsplan::Entry {
+                    plan: lp.as_ref().clone(),
+                    rows: 1.0,
+                    inherits: false,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    reads_directly: Relids::one(1),
+                    reads_all: Relids::one(1),
+                    reads: Vec::new(),
+                    read_by: Relids::EMPTY,
+                    nulled_by: Relids::EMPTY,
+                }),
+            ],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        // Simulate `tt4.f1` nulled by outer join relid 3, so `self.p.relids(expr)` is {1, 3}.
+        let nulled_rt = p.nulls.index(1, Relids::one(3));
+        let nulled_col = BoundExpr::column(0, nulled_rt, 1, TypeId::TEXT);
+        if let Some(Some(entry2)) = p.entries.get_mut(2) {
+            entry2.reads.push(nulled_col.clone());
+        }
+        assert_eq!(p.relids(&nulled_col), Relids::one(1).with(3));
+        let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let r1 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(1),
+            1.0,
+            11.0,
+        ));
+        info.join_rel_hash.insert(Relids::one(1), r1);
+        let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(2),
+            1.0,
+            32.0,
+        ));
+        info.join_rel_hash.insert(Relids::one(2), r2);
+        let outer_rel = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::JoinRel,
+            Relids::one(1).with(3),
+            2.0,
+            11.0,
+        ));
+        let outer_path = info.blank_path(outer_rel, super::super::pathnodes::PathNode::Dummy);
+        let mut inner_path = info.blank_path(r2, super::super::pathnodes::PathNode::Dummy);
+        inner_path.cost = Cost { startup: 0.0, total: 0.52 };
+        inner_path.rescan = Cost { startup: 0.0, total: 0.52 };
+        let inner_path = Rc::new(inner_path);
+        let sj = super::super::joinrels::init_dummy_sjinfo(Relids::one(1), Relids::one(2));
+        let extra = JoinPathExtraData {
+            restrictlist: &[],
+            mergeclause_list: Vec::new(),
+            inner_unique: false,
+            sjinfo: &sj,
+            special: None,
+            semifactors: None,
+            param_source_rels: Relids::EMPTY,
+        };
+        let mpath = info
+            .get_memoize_path(&st, r2, outer_rel, &inner_path, &outer_path, JoinType::Inner, &extra)?
+            .expect("expected Memoize path");
+        assert!(mpath.rescan.total < inner_path.cost.total, "expected rel_cap to lower rescan cost: {:?}", mpath.rescan);
         Ok(())
     }
 }
