@@ -162,6 +162,18 @@ Run `mise run platform projects` with Docker running to exercise the flow withou
 
 With Chrome and OpenSSL installed, `mise run platform projects browser` also builds the app and exercises the signed-in project flow over loopback HTTPS. This test uses the Better Auth test plugin only in the fixture process. It verifies a browser download through the CLI, then removes its test database. This rebuilds the local Next output with fixture settings. Rebuild normally before serving a production build.
 
+### Investigate project activity
+
+Open **Teams → Activity log** on an enabled team. Select a project and **Failures** to find failed builds or individual worker attempts. Switch to **Builds** to see the queue, retries and eventual publication. A successful worker attempt can still be followed by a failed publication when permissions change. Event times use UTC. Duration is the measured worker time, so a ready event and its successful attempt can show the same duration.
+
+Choose **Exports** and enter a numeric GitHub Actions run ID to find files prepared for that run. Prepared bytes measure server output, even when the client disconnects. For review link creation, retirement, expiration and stale revisions, select **PR reviews**. Use the date filter for a single UTC calendar day. Combine filters or clear them to restart at the latest event.
+
+Each page holds up to 20 events. The first refreshes every 30 seconds while open. **Older** and **Newer** navigate by event time and ID. For events with the same timestamp, ID order is stable and does not imply execution order. Late arrivals can change an earlier page. Refresh before drawing conclusions.
+
+**Save page .jsonl** downloads only the displayed events, one JSON object per line, for use with local log tools. Deduplicate by the event's `id` when combining pages. Handle the file as private team data. Saving this metadata creates no snapshot export.
+
+All current members of an enabled team can inspect its activity. Entries include project names and identifiers, worker timing, file size and GitHub run numbers where available. Actor IDs, account details, SQL and file contents are excluded. This is project history only. Directory changes and capacity decisions are separate.
+
 ### Retry a failed build
 
 In **Teams**, find a failed project. Confirm the worker is healthy and you still have access. Select **Retry build** to use the original name, template, source and project slot. An owner or admin on that team can retry even when the original creator has left. The worker checks the requester’s current access before building and before publishing. An existing ready file cannot be replaced.

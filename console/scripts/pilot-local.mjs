@@ -205,6 +205,35 @@ export async function check({
       /[1-9].* KiB/,
     ]);
     await expect(page.getByText(/has waited over two minutes/)).toHaveCount(0);
+    await page.setViewportSize({ width: 320, height: 850 });
+    await research.getByRole("button", { name: "Activity log" }).click();
+    const log = page.getByRole("dialog", { name: "Team activity" });
+    await expect(log.getByText("Snapshot ready")).toBeVisible();
+    await expect(log.getByText("Retry queued")).toBeVisible();
+    await log.getByLabel("Event type").selectOption("failures");
+    await expect(log.getByRole("listitem")).toHaveCount(1);
+    await expect(log.getByText("Build failed")).toBeVisible();
+    expect(await log.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
+    const eventDownload = page.waitForEvent("download");
+    await log.getByRole("button", { name: "Save page .jsonl" }).click();
+    const eventFile = await readFile(
+      await (await eventDownload).path(),
+      "utf8",
+    );
+    const failure = JSON.parse(eventFile);
+    expect(failure.action).toBe("failed");
+    expect(failure.name).toBe("Browser check");
+    expect(failure.actor).toBeUndefined();
+    expect(failure.id).toBeTruthy();
+    await log.getByLabel("GitHub run ID").fill("900");
+    await expect(log.getByText("No events match these filters.")).toBeVisible();
+    await log.getByRole("button", { name: "Clear filters" }).click();
+    await expect(log.getByText("Snapshot ready")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await page.setViewportSize({ width: 1280, height: 900 });
+    console.log("Mobile team activity, failed build and retry timeline passed");
     await context.grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy CI URL" }).click();
     const endpoint = await page.evaluate(() => navigator.clipboard.readText());
@@ -467,6 +496,13 @@ export async function check({
         (
           await forest.request.get(
             secondOrigin + "/api/organizations/" + organizationId + "/usage",
+          )
+        ).status(),
+      ).toBe(404);
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/teams/" + team.id + "/activity",
           )
         ).status(),
       ).toBe(404);
