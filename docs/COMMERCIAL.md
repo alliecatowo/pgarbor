@@ -53,6 +53,12 @@ Use [monthly usage](../console/README.md#monthly-usage) to check prepared export
 
 Use the [organization ledger](../console/README.md#organization-ledger) for operator reconciliation across membership changes. It captures snapshot sizes, prepared exports and worker attempts including failed retries. Each attempt is keyed by project, job and attempt number. Check reconstructed history separately. Before a shadow invoice, account for interrupted builds, idle reservations, backup overhead, actual transfer and deletion. Reconcile with provider statements and freeze each closed month. Investigate any unexplained variance before enabling checkout.
 
+### Monthly margin review
+
+[Compare a month against provider costs](../console/README.md#compare-a-month-against-provider-costs) for each pilot organization. Run the proposed plan against allocated compute, storage, transfer, operations and support. Document unit differences, save a private baseline, then verify it after provider settlement. Investigate any change. Missing a margin target is a business result to record even when the usage agrees. For the cohort, divide total contribution by total recognized revenue before rounding. Averaging organization percentages would overweight smaller plans.
+
+A passing comparison still needs a human check of allocations and price eligibility, independent retention of records and a full cycle with real design partners. The operator command has no payment capability.
+
 ## Launch gates in order
 
 1. **Internal rehearsal.** Run [the prototype](../cloud/README.md) with generated data. Record provisioning time, cancellation, expiry, export and actual allocated bytes. The local SQLite ledger is for experiments.

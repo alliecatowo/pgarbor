@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
+import { checkOpen, checkShadow } from "./shadow-check.mjs";
 import { ledger } from "./ledger.mjs";
 import { tasks } from "../worker/provision.mjs";
 
@@ -71,6 +72,7 @@ export async function checkLedger(pool, organization, urls, id) {
   );
   assert.equal(output.measured_attempt_ms, report.measured_attempt_ms);
   assert.equal(output.prepared_bytes, report.prepared_bytes);
+  const evidence = await checkOpen(url.href, report);
   const db = await pool.connect();
   try {
     await db.query("BEGIN");
@@ -104,6 +106,7 @@ export async function checkLedger(pool, organization, urls, id) {
       (await ledger(db, organization, month)).prepared_bytes,
       report.prepared_bytes,
     );
+    await checkShadow(db, evidence, historical);
   } finally {
     await db.query("ROLLBACK");
     db.release();

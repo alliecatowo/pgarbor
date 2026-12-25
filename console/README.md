@@ -259,6 +259,50 @@ The command returns a single JSON report. No supporting events means the command
 
 The trigger stamps new events at insertion. Runtime roles can append events and cannot edit or erase them. This still trusts the producing services and database administrator. Keep operator reports private. Reconcile independently with provider records. Run `mise run platform projects recovery` to exercise retries, revocation, ledger migration, reporting and restoration. Quarantine keeps the event data and omits the live attribution trigger.
 
+### Compare a month against provider costs
+
+Use the same read-only ledger login. Prepare an independent evidence file for **one organization, one UTC month and one full-term plan**. Use absolute paths outside the checkout. These sample totals illustrate the format. Replace them with your own records.
+
+```json
+{
+  "organization": "org_example",
+  "month": "2026-11",
+  "reference": "allocation-2026-11-v1",
+  "plan": "builder",
+  "term": "month",
+  "observed": {
+    "measured_attempt_ms": "108000000",
+    "byte_seconds": "5184000000000000",
+    "prepared_bytes": "2000000000"
+  },
+  "cost_cents": {
+    "compute": "75",
+    "storage": "36",
+    "transfer": "16",
+    "shared": "35",
+    "support": "50"
+  },
+  "explanations": {}
+}
+```
+
+Use `builder` or `team` with `month` or `year`. Supply unsigned whole numbers as decimal strings. Use a short internal allocation reference with letters, digits, dots, hyphens or underscores. Keep account numbers, credentials and customer data out of these files.
+
+1. Attribute provider compute time in milliseconds, storage over time in byte-seconds and outbound bytes to the organization. Record the corresponding monthly costs in USD cents plus allocated shared operations and loaded support. Include idle time, backups and other overhead exactly once. Keep the source invoices and allocation rules separately.
+2. Compare independent totals with ledger values. Each variance is observed minus recorded. For every nonzero variance investigate the cause and add a note under the matching key, for example `"explanations": {"byte_seconds": "Backup retention included in storage allocation"}`. Unsupported explanations need human review. Reconstructed events, missing sizes, untimed publications and open periods block closing.
+3. Save a baseline after allowing time for late arrivals. Use a private directory with restricted access. The command requests mode 0600 and refuses to replace an existing path. Store the result, evidence and source revision in protected versioned storage. The local file alone provides no tamper protection.
+4. Run verification after settlement. It recomputes the report against the current ledger, evidence and price catalog. Any report change or blocker fails verification. Review differences and use a new path for an approved correction. Keep the previous version.
+
+```sh
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json"
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" close "$HOME/private/baseline.json"
+mise run platform ledger org_example 2026-11 "$HOME/private/evidence.json" verify "$HOME/private/baseline.json"
+```
+
+The report compares the proposed full subscription price with allocated spend. The annual model spreads one payment and its estimated fee over twelve months. It uses the [commercial assumptions](../docs/COMMERCIAL.md#will-it-make-money) of 3.6% plus 30 cents per payment. It rounds only for display. `margin_bps` uses 100 basis points per percentage point. Targets are 70% at reported costs and 50% at double allocated costs, with the payment fee held constant. A loss can still be recorded. These estimates omit taxes, churn, refunds, discounts, plan changes and proration.
+
+This is a local comparison of aggregate totals. It cannot verify the source records, determine plan eligibility, detect offsetting errors or lock a database period. No Stripe calls, customer invoices, charges or overages occur. The reported amount due is always zero.
+
 ## Containerized worker
 
 Run `mise run platform projects image` with Docker. It builds the Linux x86-64 worker with the released PGArbor CLI from v0.1.0-pre-alpha.3, then runs the PostgreSQL integration suite using the container for every queue consumer. A separate pnpm workspace keeps the web dependencies out of the worker. Repeat this test before changing the engine digest or the file format.
