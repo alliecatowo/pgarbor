@@ -206,7 +206,7 @@ fn apply_delete_cached(
         rowid,
         old_row,
     )?;
-    crate::stat_counts::changed(ex, td.oid, [0, 0, 1]);
+    crate::stat_counts::changed(ex, td, [0, 0, 1]);
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)
 }
