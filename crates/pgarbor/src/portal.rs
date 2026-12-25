@@ -337,23 +337,35 @@ impl Session {
         if !portal_name.is_empty() && self.name_taken(portal_name) {
             return Err(PgError::new(SqlState(*b"42P03"), format!("cursor \"{portal_name}\" already exists")));
         }
-        if self.prepared.get(stmt_name).is_none() {
-            return Err(crate::prepared::missing_statement(stmt_name));
-        }
         // Fast path: when already current (e.g. immediately after `bind_message` checked/revalidated),
         // avoid a second `ensure_current()` + `refresh_env()` + full `PreparedStatement` clone.
-        if let Some(mode) = self.portal_stmt_current_mode(stmt_name, cached_guc) {
-            let (is_cursor_read, param_len, col_len, has_query_generic, uses_generic) = {
-                let ps = self.prepared.get(stmt_name).ok_or_else(|| crate::prepared::missing_statement(stmt_name))?;
+        let (is_current_mode, meta) = {
+            let mode = self.portal_stmt_current_mode(stmt_name, cached_guc);
+            let ps = self
+                .prepared
+                .get(stmt_name)
+                .ok_or_else(|| crate::prepared::missing_statement(stmt_name))?;
+            let meta = mode.map(|m| {
                 let is_cursor_read = matches!(
                     ps.cursor.as_deref(),
                     Some(SimpleStatement::Read { moving: false, .. })
                 );
                 let has_query_generic = ps.generic_plan.is_some()
                     && ps.bound.as_ref().is_some_and(BoundStatement::starts_query);
-                let uses_generic = ps.uses_generic(mode);
-                (is_cursor_read, ps.param_types.len(), ps.columns.as_ref().map(Vec::len), has_query_generic, uses_generic)
-            };
+                let uses_generic = ps.uses_generic(m);
+                (
+                    is_cursor_read,
+                    ps.param_types.len(),
+                    ps.columns.as_ref().map(Vec::len),
+                    has_query_generic,
+                    uses_generic,
+                )
+            });
+            (mode, meta)
+        };
+        if let (Some(_), Some((is_cursor_read, param_len, col_len, has_query_generic, uses_generic))) =
+            (is_current_mode, meta)
+        {
             if params.values.len() != param_len {
                 return Err(PgError::new(
                     SqlState::PROTOCOL_VIOLATION,
@@ -659,26 +671,27 @@ impl Session {
         self.follow_server_settings()?;
         let guc_snap = self.plan_cache_guc_snapshot();
         let limits = guc_snap.wait_limits();
-        let shared = std::sync::Arc::clone(self.handle.shared());
-        if shared.interrupts.take_memory_log() {
+        if self.handle.shared().interrupts.take_memory_log() {
             self.log_memory_contexts();
         }
         let started = pgarbor_common::time::SystemTime::now()
             .duration_since(pgarbor_common::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
         let query_id = guc_snap.identifies_queries.then_some(portal.query_id).flatten();
-        shared.update_activity(|a| {
-            a.query_id = query_id;
-            a.state = pgarbor_core::BackendState::Active;
-            if a.query != portal.text {
-                a.query.clear();
-                a.query.push_str(&portal.text);
-            }
-            a.query_start_us = Some(started);
-            a.state_change_ms = started / 1000;
-        });
-
-        shared.interrupts.begin_statement(limits.statement_deadline);
+        {
+            let shared = self.handle.shared();
+            shared.update_activity(|a| {
+                a.query_id = query_id;
+                a.state = pgarbor_core::BackendState::Active;
+                if a.query != portal.text {
+                    a.query.clear();
+                    a.query.push_str(&portal.text);
+                }
+                a.query_start_us = Some(started);
+                a.state_change_ms = started / 1000;
+            });
+            shared.interrupts.begin_statement(limits.statement_deadline);
+        }
         if let Some(txn) = self.txn.as_mut() {
             txn.set_limits(limits);
         }
@@ -707,7 +720,12 @@ impl Session {
                 }
                 let env = self.fast_refresh_env(guc_snap.planner_guc_epoch)?;
                 if attempt == 1 {
-                    self.replan_portal(portal, &env)?;
+                    let unchanged = portal.bound_with.as_ref().is_some_and(|old| {
+                        old.ptr_eq(env.snapshot()) && old.reads_same_partitions(env.snapshot())
+                    });
+                    if !unchanged {
+                        self.replan_portal(portal, &env)?;
+                    }
                 } else {
                     let Some(raw) = portal.raw.as_ref() else {
                         return Ok(None);
@@ -743,14 +761,17 @@ impl Session {
                     .take()
                     .ok_or_else(|| PgError::internal("the portal has no plan"))?;
                 let command = plan_command(plan.kind);
-                let param_values = portal.params.values.clone();
-                let param_types = portal.params.types.clone();
+                // Move params into `with_exec` without cloning; restore them only if execution
+                // requests a catalog retry (portal params are never read again after completion).
+                let param_values = std::mem::take(&mut portal.params.values);
+                let param_types = std::mem::take(&mut portal.params.types);
+                let mut saved_params: Option<(Vec<Datum>, Vec<TypeId>)> = None;
                 let mut channel = self.copy_channel.take();
                 let exec = self.with_exec(command, &env, param_values, param_types, |cx| {
                     cx.stmt.for_cursor = false;
                     cx.stmt.rule_rows = None;
                     cx.stmt.generic_plan = None;
-                    match channel.as_deref_mut() {
+                    let res = match channel.as_deref_mut() {
                         Some(chan) => pgarbor_exec::execute_with_channel(&stmt, Some(&plan), cx, chan),
                         None => pgarbor_exec::execute_with_channel(
                             &stmt,
@@ -758,11 +779,22 @@ impl Session {
                             cx,
                             &mut pgarbor_exec::execute::NoCopyChannel,
                         ),
+                    };
+                    if matches!(&res, Err(e) if is_catalog_retry(e)) {
+                        saved_params = Some((
+                            std::mem::take(&mut cx.se.params),
+                            std::mem::take(&mut cx.se.param_types),
+                        ));
                     }
+                    res
                 });
                 self.copy_channel = channel;
                 portal.statement = Some(stmt);
                 portal.plan = Some(plan);
+                if let Some((vals, types)) = saved_params {
+                    portal.params.values = vals;
+                    portal.params.types = types;
+                }
                 let (exec_result, side) = exec?;
                 retry_notices.extend(side.notices);
                 Ok(Some(exec_result))
@@ -787,7 +819,6 @@ impl Session {
         if let Some(txn) = self.txn.as_mut() {
             txn.unpin_snapshot();
         }
-        shared.interrupts.end_statement();
         let finished = pgarbor_common::time::SystemTime::now()
             .duration_since(pgarbor_common::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
@@ -799,11 +830,15 @@ impl Session {
                 self.txn.as_ref().map_or(pgarbor_core::types::TxnState::Idle, |t| t.state()),
             ),
         };
-        shared.update_activity(|a| {
-            a.state = state;
-            a.state_change_ms = finished;
-            a.wait = None;
-        });
+        {
+            let shared = self.handle.shared();
+            shared.interrupts.end_statement();
+            shared.update_activity(|a| {
+                a.state = state;
+                a.state_change_ms = finished;
+                a.wait = None;
+            });
+        }
 
         if fallback {
             self.pending_notices.truncate(queued);
@@ -1307,6 +1342,30 @@ mod tests {
             s.handle.shared().activity().query_id,
             None,
             "planned DML must clear query_id when track_activities=off"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn planned_dml_portal_preserves_params_across_catalog_retry() -> Result<()> {
+        let db = crate::database::Database::in_memory()?;
+        let mut s = db.session("main", crate::types::SessionOptions::default())?;
+        let mut other = db.session("main", crate::types::SessionOptions::default())?;
+        s.simple_query("CREATE TABLE pdml_r (id int PRIMARY KEY, b int NOT NULL); INSERT INTO pdml_r VALUES (1, 10), (2, 20)")?;
+        let sql = "UPDATE pdml_r SET b = b + $2 WHERE id = $1";
+        s.parse("u", sql, &[23, 23])?;
+        // Sync releases Parse's RowExclusive lock so `other` can run ALTER TABLE between Bind and Execute.
+        s.sync()?;
+        s.bind("", "u", &[], &[Some(b"2".to_vec()), Some(b"5".to_vec())], &[])?;
+        // Trigger a catalog change after Bind so Execute must replan/retry with params preserved.
+        other.simple_query("ALTER TABLE pdml_r ADD COLUMN note text DEFAULT ''")?;
+        let out = s.execute("", 0)?;
+        assert_eq!(out.status, PortalStatus::Complete { tag: "UPDATE 1".into() });
+        s.sync()?;
+        let res = s.query("SELECT id, b FROM pdml_r ORDER BY id", &[])?;
+        assert_eq!(
+            res.rows(),
+            &[vec![Datum::Int4(1), Datum::Int4(10)], vec![Datum::Int4(2), Datum::Int4(25)]]
         );
         Ok(())
     }

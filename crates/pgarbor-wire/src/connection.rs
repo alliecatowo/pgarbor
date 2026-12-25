@@ -278,4 +278,39 @@ mod duplex_e2e {
         assert_eq!(out.iter().filter(|f|f.0==b'Z').count(),2);
         for tag in *b"12TDC" {assert!(out.iter().any(|f|f.0==tag));}
     }
+    #[test]
+    fn pipelined_extended_update_error_skip_and_notify_over_wire() {
+        let mut input = startup();
+        for sql in [
+            "CREATE TABLE b11_w (id int PRIMARY KEY, b int NOT NULL)",
+            "INSERT INTO b11_w VALUES (1, 10), (2, 20)",
+            "LISTEN b11_ch",
+        ] {
+            query(&mut input, sql);
+        }
+        let mut p_body = b"\0UPDATE b11_w SET b = b + 1 WHERE id = $1\0\x00\x01".to_vec();
+        p_body.extend_from_slice(&23u32.to_be_bytes());
+        frame(&mut input, b'P', &p_body);
+        frame(&mut input, b'B', b"\0\0\0\0\0\x01\0\0\0\x011\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'P', b"\0NOTIFY b11_ch, 'hi'\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        // Error followed by ignored Execute before Sync.
+        frame(&mut input, b'P', b"\0SELECT 1/0\0\0\0");
+        frame(&mut input, b'B', b"\0\0\0\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'E', b"\0\0\0\0\0");
+        frame(&mut input, b'S', b"");
+        query(&mut input, "SELECT b FROM b11_w WHERE id = 1");
+
+        let out = exchange(input);
+        assert!(
+            out.iter().any(|(t, b)| *t == b'A' && b.windows(6).any(|w| w == b"b11_ch")),
+            "notification must be delivered before ReadyForQuery on Sync"
+        );
+        assert_eq!(rows(&out), vec![vec![Some("11".into())]]);
+        assert_eq!(out.iter().filter(|(t, _)| *t == b'E').count(), 1, "only 1/0 should error");
+    }
 }

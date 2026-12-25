@@ -266,6 +266,15 @@ pub trait ExecTxn: KvWrite {
         false
     }
 
+    /// Whether bulk sorted-run inserts (`put_sorted_*`) are currently safe (implicit transaction,
+    /// no open read views, no savepoints/subxacts, no speculative token, not SERIALIZABLE).
+    /// Takes `&mut self` to match [`ExecTxn::can_bulk_write`] and `TxnKv::can_bulk_insert`
+    /// (`Overlay::has_open_views` prunes dead weak views). Unlike `can_bulk_write`, attempt undo
+    /// logging is permitted because sorted runs record an O(1) undo sentinel.
+    fn can_bulk_insert(&mut self) -> bool {
+        false
+    }
+
     /// Whether any other session currently holds or waits on a key lock under any of `prefixes`.
     fn has_other_key_locks_with_prefixes(&self, _prefixes: &[&[u8]]) -> bool {
         true
@@ -1301,6 +1310,9 @@ impl ExecTxn for TxnKv<'_> {
     }
     fn can_bulk_write(&mut self) -> bool {
         TxnKv::can_bulk_write(self)
+    }
+    fn can_bulk_insert(&mut self) -> bool {
+        TxnKv::can_bulk_insert(self)
     }
     fn has_other_key_locks_with_prefixes(&self, prefixes: &[&[u8]]) -> bool {
         TxnKv::has_other_key_locks_with_prefixes(self, prefixes)
