@@ -1079,7 +1079,7 @@ impl Interp {
                 }
                 let mismatch = if var.is_some() { "wrong record type supplied in RETURN NEXT" } else { RETURNED_RECORD_MISMATCH };
                 let fields = var.and_then(|i| self.var(i)).and_then(|v| v.rec_fields);
-                let v = self.coerce_result(cx, v, t, fields, mismatch)?;
+                let v = self.coerce_result(cx, v, t, fields, mismatch, true)?;
                 self.ret_rows.push(v);
             }
         }
@@ -1104,6 +1104,7 @@ impl Interp {
         t: TypeId,
         var_fields: Option<Vec<(String, TypeId)>>,
         mismatch: &str,
+        check_version: bool,
     ) -> Result<Datum> {
         let rt = self.ret_type;
         if rt.oid == oids::VOID {
@@ -1111,9 +1112,11 @@ impl Interp {
         }
         // A domain over a composite type takes a row as its base type does, then checks it.
         let base = base_type(&cx.se.env, rt.oid);
-        // PG returns a datum of the exact declared composite type without deforming/re-stamping it,
+        // PG scalar `RETURN` returns a datum of the exact declared composite type without deforming/re-stamping it,
         // so an outdated datum fails in the caller rather than under "while casting return value".
-        if t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some() {
+        // `RETURN NEXT` (`pl_exec.c:exec_stmt_return_next`) deconstructs the datum into the tuplestore immediately,
+        // so version mismatches raise 22P07 at the `RETURN NEXT` statement.
+        if !check_version && t.oid == rt.oid && rt.oid == base && plfunc::composite_fields(cx, base).is_some() {
             if let Datum::Record(r) = &v {
                 if r.stamp().is_some_and(|s| s.type_oid() == base) {
                     return Ok(v);
@@ -1453,7 +1456,7 @@ impl Interp {
         let (v, t) = self.retval.take().unwrap_or((Datum::Null, TypeId::UNKNOWN));
         let _ = (f, arg_types);
         let fields = self.retval_fields.take();
-        match self.coerce_result(cx, v, t, fields, RETURNED_RECORD_MISMATCH) {
+        match self.coerce_result(cx, v, t, fields, RETURNED_RECORD_MISMATCH, false) {
             Ok(v) => Ok(CallOutput::Scalar(v)),
             Err(e) => Err(e.with_context_line(format!("PL/pgSQL function {} while casting return value to function's return type", self.sig))),
         }

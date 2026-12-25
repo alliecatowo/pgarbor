@@ -868,8 +868,15 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>, wrap_con
     // If a lower aggregate/group node computed a collated expression (e.g. `Group Key: (c)::text`),
     // keep its exact text; bare columns sorted directly with COLLATE (e.g. `Sort Key: x COLLATE "C"`) stay uncast.
     let in_group_keys = st.group_keys.get(&sc.level).is_some_and(|ks| ks.iter().any(|g| *g == k.expr));
+    let relabeled_col = matches!(&k.expr.kind, ExprKind::Collate(c) if match &c.arg.kind {
+        ExprKind::Column(col) if col.levels_up == 0 => {
+            let cc = column_collation(st, sc.level, col.rt_index, col.attnum);
+            cc != 0 && cc != c.collation && c.arg.collation == cc
+        }
+        _ => false,
+    });
     let has_computed = matches!(&k.expr.kind, ExprKind::Collate(_))
-        && (in_group_keys || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
+        && (in_group_keys || relabeled_col || !matches!(key_expr(st, base).kind, ExprKind::Column(_) | ExprKind::InputRef(_)))
         && sc.below.iter().any(|known| known.level == sc.level && known.expr == k.expr);
     let mut text = key_text(st, if has_computed { &k.expr } else { base }, sc)?;
     if wrap_const && matches!(key_expr(st, base).kind, ExprKind::Const(_)) && !encloses_whole(&text) {
@@ -2195,7 +2202,40 @@ fn ann_shown(
             under.extend(named);
         }
     }
+    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
+        under.retain(|k| !matches!(k.expr.kind, ExprKind::Aggref(_)) && !k.bare.starts_with("(PARTIAL "));
+    }
     let reads = only_reads(node);
+    if matches!(&node.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const))
+        && pend.scans.is_empty()
+        && let Some(cur) = st.range_names.get(level as usize)
+        && cur.len() == 1
+        && let Some(next) = st.range_names.get(level as usize + 1)
+        && next.len() == 1
+        && cur[0].1.len() == next[0].1.len()
+        && !cur[0].1.is_empty()
+        && !st.ctes.is_empty()
+        && st.ctes.iter().any(|c| c.name == next[0].0)
+        && !st.scan_terms.contains_key(&(level, 1))
+    {
+        // An inlined pass-through CTE (`cte2(c) AS (SELECT * FROM cte)`) eliminated under
+        // `WHERE false` loses its `HiddenScan`, so record the underlying materialized CTE's
+        // name so `Output: (cte.c).f1` matches PG 18.7's pulled-up range entry.
+        let cte_name = &next[0].0;
+        let terms: Vec<Option<Term>> = next[0]
+            .1
+            .iter()
+            .map(|col| {
+                Some(Term {
+                    bare: col.clone(),
+                    qualified: format!("{cte_name}.{col}"),
+                    simple: true,
+                    merged: true,
+                })
+            })
+            .collect();
+        st.scan_terms.insert((level, 1), terms);
+    }
     let windows = window_texts(st, node, Scope { level, qualify, outer: outer.as_slice(), below: &under, reads })?;
     for scan in std::mem::take(&mut pend.scans).iter().rev() {
         note_terms(st, scan, Scope { level: scan.within, qualify, outer: outer.as_slice(), below: &under, reads }, &windows)?;
@@ -2219,11 +2259,19 @@ fn ann_shown(
             }
         }
     }
-    if let NodeKind::HashJoin(h) = &node.kind
+    if let NodeKind::HashJoin(h) = &mut node.kind
         && st.ctx.options.verbose
     {
+        let parent_out = pend.output.as_ref().map(|(exprs, _)| exprs.as_slice()).unwrap_or(&node.vars);
+        let ordered_outer = reorder_hash_scan_output(&mut h.outer, parent_out, &h.outer_keys, &h.inner_keys, h.qual.as_ref());
+        let ordered_inner = reorder_hash_scan_output(&mut h.inner, parent_out, &h.outer_keys, &h.inner_keys, h.qual.as_ref());
+        let _ = ordered_outer;
         let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
-        props.extend(hash_output(st, &h.inner, scope)?);
+        if let Some(items) = ordered_inner {
+            props.push(Prop { key: HASH_OUTPUT.into(), value: PropValue::List(items) });
+        } else {
+            props.extend(hash_output(st, &h.inner, scope)?);
+        }
     }
     // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
     for p in node.props.iter() {
@@ -2242,9 +2290,6 @@ fn ann_shown(
         NodeKind::Materialize(_) | NodeKind::Memoize(_) => false,
         _ => true,
     };
-    if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Final) {
-        under.retain(|k| !matches!(k.expr.kind, ExprKind::Aggref(_)) && !k.bare.starts_with("(PARTIAL "));
-    }
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
     let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
     if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial) {
@@ -2280,6 +2325,96 @@ fn ann_shown(
         under.push(known);
     }
     Ok(Given { under, out, windows, reads })
+}
+
+/// When a `SeqScan` beneath a `HashJoin` exposes `tableoid` (and no row identity `ctid`), reorder its
+/// `Output` list to match PostgreSQL's `build_base_rel_tlists` order: parent target list columns first,
+/// then `Hash Cond` (including `SubPlan` args), then `Join Filter`, then the scan's own `Filter`.
+fn hidden_seq_scan_mut(node: &mut PlanNode) -> Option<&mut PlanNode> {
+    if matches!(&node.kind, NodeKind::SeqScan(_)) {
+        return Some(node);
+    }
+    match &mut node.kind {
+        NodeKind::Project(p) if p.shown.is_none() => hidden_seq_scan_mut(&mut p.input),
+        _ => None,
+    }
+}
+
+fn reorder_hash_scan_output(
+    child: &mut PlanNode,
+    parent_vars: &[BoundExpr],
+    outer_keys: &[BoundExpr],
+    inner_keys: &[BoundExpr],
+    join_qual: Option<&BoundExpr>,
+) -> Option<Vec<String>> {
+    let child_vars = child.vars.clone();
+    let has_tableoid = child_vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == -6));
+    let has_rowid = child_vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && (c.attnum == crate::planner::ROWID_ATTNUM || c.attnum == -1)));
+    if !has_tableoid || has_rowid {
+        return None;
+    }
+    let rt = child_vars
+        .iter()
+        .find_map(|v| match &v.kind {
+            ExprKind::Column(c) if c.levels_up == 0 && c.attnum == -6 => Some(c.rt_index),
+            _ => None,
+        })?;
+    let scan = hidden_seq_scan_mut(child)?;
+    let NodeKind::SeqScan(seq) = &scan.kind else { return None };
+    let mut order: Vec<i16> = Vec::new();
+    let mut collect = |e: &BoundExpr| {
+        e.walk(&mut |x: &BoundExpr| {
+            if let ExprKind::Column(c) = &x.kind
+                && c.levels_up == 0
+                && c.rt_index == rt
+                && !order.contains(&c.attnum)
+            {
+                order.push(c.attnum);
+            }
+            true
+        });
+    };
+    for e in parent_vars {
+        collect(e);
+    }
+    for (l, r) in outer_keys.iter().zip(inner_keys) {
+        collect(l);
+        collect(r);
+    }
+    if let Some(q) = join_qual {
+        collect(q);
+    }
+    if let Some(f) = &seq.filter {
+        collect(f);
+    }
+    let visible_attnums: Vec<Option<i16>> = child_vars
+        .iter()
+        .filter(|e| !crate::index::is_unread(e) && **e != crate::agg::grouping_mask())
+        .map(|expr| match &expr.kind {
+            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == rt => Some(c.attnum),
+            _ => None,
+        })
+        .collect();
+    let prop = scan.props.iter_mut().find(|p| p.key == "Output")?;
+    let PropValue::List(items) = &mut prop.value else { return None };
+    if visible_attnums.len() != items.len() {
+        return None;
+    }
+    let mut ranked: Vec<(usize, String)> = visible_attnums
+        .into_iter()
+        .zip(items.iter().cloned())
+        .enumerate()
+        .map(|(orig, (attnum, text))| {
+            let pos = attnum
+                .and_then(|a| order.iter().position(|&x| x == a))
+                .unwrap_or(order.len() + orig);
+            (pos, text)
+        })
+        .collect();
+    ranked.sort_by_key(|(pos, _)| *pos);
+    let reordered: Vec<String> = ranked.into_iter().map(|(_, text)| text).collect();
+    *items = reordered.clone();
+    Some(reordered)
 }
 
 /// The output of the `Hash` node over `inner`: the same columns, by the names that `scope` has for what is computed there.
@@ -2499,7 +2634,26 @@ fn node_props(
             }
             let sc_cond = Scope { below: &read, ..sc_scan };
             if !s.index_cond.is_empty() {
-                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_cond)?;
+                // When a parameterized index cond compares a text OuterRef under a different
+                // collation than the outer column's own collation, PG prints `(outer.col)::text`.
+                let mut cond_outer = sc_cond.outer.to_vec();
+                for cond in &s.index_cond {
+                    if let ExprKind::Op(op) = &cond.kind
+                        && op.op.collation != 0
+                        && let Some(rhs) = op.args.get(1)
+                        && rhs.ty == TypeId::TEXT
+                        && rhs.collation != 0
+                        && rhs.collation != op.op.collation
+                        && let ExprKind::OuterRef(oref) = &rhs.kind
+                        && let Some(frame_idx) = cond_outer.len().checked_sub(1 + oref.levels_up as usize)
+                        && let Some(slot) = cond_outer.get_mut(frame_idx).and_then(|f| f.get_mut(oref.index as usize))
+                        && !slot.ends_with("::text")
+                    {
+                        *slot = format!("({slot})::text");
+                    }
+                }
+                let sc_idx = Scope { outer: &cond_outer, ..sc_cond };
+                let text = render_one(st, &BoundExpr::and_all(s.index_cond.clone()), sc_idx)?;
                 props.push(prop_text("Index Cond", text));
             }
             if let Some(m) = s.method.as_ref().filter(|m| !m.order_by.is_empty()) {
@@ -3129,6 +3283,157 @@ mod tests {
         assert!(lines.iter().any(|l| l == "  Workers Planned: 2"), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("Parallel Hash Right Semi Join")), "{lines:?}");
         assert!(lines.iter().any(|l| l.contains("->  Parallel Hash")), "{lines:?}");
+    }
+
+    #[test]
+    fn reorder_hash_scan_output_places_tableoid_in_target_order() {
+        let col = |attnum: i16, ty: TypeId| BoundExpr::column(0, 1, attnum, ty);
+        let mut scan = seq("hjtest_1", "hjtest_1");
+        scan.vars = vec![col(1, TypeId::TEXT), col(2, TypeId::INT4), col(3, TypeId::INT4), col(4, TypeId::BOOL)];
+        scan.props.push(prop_list(
+            "Output",
+            vec![
+                "hjtest_1.a".into(),
+                "hjtest_1.b".into(),
+                "hjtest_1.id".into(),
+                "hjtest_1.tableoid".into(),
+            ],
+        ));
+        let mut proj = PlanNode::new(
+            NodeKind::Project(Box::new(ProjectNode::new(scan, vec![col(1, TypeId::TEXT), col(2, TypeId::INT4), col(3, TypeId::INT4), col(-6, TypeId::OID)]))),
+            Vec::new(),
+        );
+        proj.vars = vec![col(1, TypeId::TEXT), col(2, TypeId::INT4), col(3, TypeId::INT4), col(-6, TypeId::OID)];
+        let parent_vars = vec![col(1, TypeId::TEXT), col(-6, TypeId::OID)];
+        let outer_keys = vec![col(3, TypeId::INT4), col(2, TypeId::INT4)];
+        let inner_keys = vec![BoundExpr::column(0, 2, 2, TypeId::INT4), BoundExpr::column(0, 2, 4, TypeId::INT4)];
+        let reordered = reorder_hash_scan_output(&mut proj, &parent_vars, &outer_keys, &inner_keys, None).expect("reordered");
+        assert_eq!(reordered, vec!["hjtest_1.a", "hjtest_1.tableoid", "hjtest_1.id", "hjtest_1.b"]);
+    }
+
+    #[test]
+    fn finalize_hash_agg_strips_partial_before_note_terms() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let options = PlanOptions { for_explain: true, verbose: true, ..PlanOptions::default() };
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default(), functions: Default::default() };
+        let mut st = PlannerState::new(&ctx);
+        st.enter_level(vec![("pagg_test".to_string(), vec!["y".to_string(), "x".to_string()])]);
+        st.enter_level(vec![("a1".to_string(), vec!["y".to_string(), "t".to_string()])]);
+        let y = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let x = BoundExpr::column(0, 1, 2, TypeId::INT4);
+        let agg = BoundExpr::new(
+            ExprKind::Aggref(Box::new(pgarbor_sql::ir::Aggref {
+                agg: 3538,
+                name: "string_agg".to_string(),
+                args: vec![x],
+                direct_args: Vec::new(),
+                kind: pgarbor_types::catalog_data::AggKind::Normal,
+                distinct: false,
+                filter: None,
+                order_by: Vec::new(),
+                star: false,
+                variadic: false,
+                levels_up: 0,
+            })),
+            TypeId::TEXT,
+        );
+        let call = AggCall {
+            agg: 3538,
+            name: "string_agg".to_string(),
+            args: Vec::new(),
+            direct_args: Vec::new(),
+            distinct: false,
+            filter: None,
+            order_by: Vec::new(),
+            star: false,
+            result_type: TypeId::TEXT,
+            arg_types: vec![TypeId::TEXT],
+        };
+        let mut partial = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                input: seq("pagg_test", "pagg_test"),
+                strategy: AggStrategy::Hashed,
+                split: AggSplit::Partial,
+                group_keys: vec![y.clone()],
+                aggs: vec![call.clone()],
+                having: None,
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+            })),
+            Vec::new(),
+        );
+        partial.vars = vec![y.clone(), agg.clone()];
+        let mut final_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                input: partial,
+                strategy: AggStrategy::Hashed,
+                split: AggSplit::Final,
+                group_keys: vec![y.clone()],
+                aggs: vec![call],
+                having: None,
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+            })),
+            Vec::new(),
+        );
+        final_agg.vars = vec![y.clone(), agg.clone()];
+        let mut pend = Pending::default();
+        pend.scans.push(HiddenScan {
+            level: 1,
+            rt_index: 1,
+            merged: true,
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 1, 2, TypeId::TEXT)],
+            exprs: vec![y, agg],
+            within: 0,
+        });
+        let mut outer = Vec::new();
+        let given = ann_shown(&mut st, &mut final_agg, pend, &mut outer, &mut []).expect("ann_shown");
+        let term = st.scan_terms.get(&(1, 1)).and_then(|v| v.get(1)).and_then(|o| o.as_ref()).expect("recorded term");
+        assert!(!term.bare.contains("PARTIAL"), "term leaked PARTIAL: {term:?}");
+        assert!(!term.qualified.contains("PARTIAL"), "term leaked PARTIAL: {term:?}");
+        assert!(given.out.iter().all(|k| !k.bare.contains("PARTIAL")), "out leaked PARTIAL");
+    }
+
+    #[test]
+    fn dummy_result_over_inlined_cte_uses_materialized_cte_name() {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        let options = PlanOptions { for_explain: true, verbose: true, ..PlanOptions::default() };
+        let ctx = PlanContext { env: &env, param_types: Vec::new(), param_values: None, options, rows_written: None, notices: Default::default(), functions: Default::default() };
+        let mut st = PlannerState::new(&ctx);
+        st.range_names = vec![
+            vec![],
+            vec![("t".to_string(), vec!["c".to_string()])],
+            vec![("cte".to_string(), vec!["c".to_string()])],
+        ];
+        st.ctes.push(crate::plan::CteDef {
+            id: 0,
+            name: "cte".to_string(),
+            columns: vec![crate::plan::OutCol { name: "c".to_string(), ty: TypeId::RECORD }],
+            body: CteBodyPlan::Query(PlanNode::new(NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }), Vec::new())),
+            materialize: true,
+        });
+        let mut node = PlanNode::new(
+            NodeKind::Result(ResultNode {
+                exprs: vec![BoundExpr::null(TypeId::RECORD)],
+                one_time_filter: Some(BoundExpr::bool_const(false)),
+                unscanned: Vec::new(),
+            }),
+            Vec::new(),
+        );
+        node.level = 1;
+        node.vars = vec![BoundExpr::column(0, 1, 1, TypeId::RECORD)];
+        let mut pend = Pending::default();
+        pend.output = Some((vec![BoundExpr::column(0, 1, 1, TypeId::RECORD)], 1));
+        let mut outer = Vec::new();
+        ann_shown(&mut st, &mut node, pend, &mut outer, &mut []).expect("ann_shown");
+        let out_prop = node.props.iter().find(|p| p.key == "Output").expect("Output");
+        assert_eq!(out_prop.value, PropValue::List(vec!["cte.c".to_string()]));
     }
 }
 
