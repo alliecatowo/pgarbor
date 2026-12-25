@@ -1,5 +1,5 @@
 "use client";
-import { ReviewLink } from "./reviews";
+import { WorkspaceLink } from "./reviews";
 import { useEffect, useRef, useState } from "react";
 import { Download, FolderOpen } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -111,7 +111,7 @@ export default function Files({
   return (
     <>
       {pilot && !open && (
-        <ReviewLink
+        <WorkspaceLink
           disabled={disabled || loading}
           load={load}
           error={error}

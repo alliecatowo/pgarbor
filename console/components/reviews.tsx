@@ -14,6 +14,7 @@ import {
   DialogTitle,
   DialogDescription,
 } from "./ui/dialog";
+import type { Project, ProjectList } from "./projects";
 type Review = {
   scriptBytes: number | null;
   id: string;
@@ -256,7 +257,7 @@ function subscribe(cb: () => void) {
   window.addEventListener("hashchange", cb);
   return () => window.removeEventListener("hashchange", cb);
 }
-export function ReviewLink({
+export function WorkspaceLink({
   disabled,
   load,
   error,
@@ -272,12 +273,15 @@ export function ReviewLink({
     () => location.hash,
     () => "",
   );
-  const match = /^#review=([a-zA-Z0-9_-]+)\/([0-9a-f-]{36})$/.exec(hash);
+  const match = /^#(review|snapshot)=([a-zA-Z0-9_-]+)\/([0-9a-f-]{36})$/.exec(
+    hash,
+  );
   return match ? (
     <SWRConfig key={hash} value={{ provider: () => new Map() }}>
-      <ReviewDialog
-        team={match[1]}
-        id={match[2]}
+      <WorkspaceDialog
+        snapshot={match[1] === "snapshot"}
+        team={match[2]}
+        id={match[3]}
         disabled={disabled}
         load={load}
         error={error}
@@ -286,7 +290,8 @@ export function ReviewLink({
     </SWRConfig>
   ) : null;
 }
-function ReviewDialog({
+function WorkspaceDialog({
+  snapshot,
   team,
   id,
   disabled,
@@ -294,6 +299,7 @@ function ReviewDialog({
   error,
   cancel,
 }: {
+  snapshot: boolean;
   team: string;
   id: string;
   disabled: boolean;
@@ -301,24 +307,46 @@ function ReviewDialog({
   error: string;
   cancel: () => void;
 }) {
-  const url = endpoint(team);
-  const { data, error: unavailable } = useSWR([url, id], () => list(url), {
-    shouldRetryOnError: false,
-  });
-  const review = data?.reviews.find((r) => r.id === id);
+  const url = snapshot
+    ? "/api/teams/" + encodeURIComponent(team) + "/projects"
+    : endpoint(team);
+  const { data, error: unavailable } = useSWR(
+    [url, id],
+    async () => {
+      if (!snapshot) {
+        const result = await list(url);
+        return result?.reviews.find((r) => r.id === id) ?? null;
+      }
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) return null;
+      const result: ProjectList = await res.json();
+      return result.manage
+        ? (result.projects.find((p) => p.id === id && p.status === "ready") ??
+            null)
+        : null;
+    },
+    { shouldRetryOnError: false },
+  );
   const [fetching, setFetching] = useState(false);
   const [message, setMessage] = useState("");
-  async function start(r: Review) {
+  async function start(r: Review | Project) {
+    const hash = location.hash;
     setFetching(true);
     setMessage("");
     try {
-      const response = await post(url, {
-        action: "open",
-        id,
-        includeMigration: true,
-      });
+      const response = snapshot
+        ? await fetch(url + "?download=" + id, { cache: "no-store" })
+        : await post(url, {
+            action: "open",
+            id,
+            includeMigration: true,
+          });
+      if (!response.ok)
+        throw Error(
+          "Snapshot unavailable. Check your team access and try again.",
+        );
       let image: Blob, migration: string | undefined;
-      if (r.scriptBytes) {
+      if ("scriptBytes" in r && r.scriptBytes) {
         const bundle = await response.formData();
         const snapshot = bundle.get("snapshot"),
           script = bundle.get("migration");
@@ -332,8 +360,14 @@ function ReviewDialog({
         migration = await script.text();
       } else image = await response.blob();
       const file = new File([image], r.name + ".pga");
-      if (location.hash === "#review=" + team + "/" + id)
-        load(file, "review-" + id.slice(0, 8), migration);
+      if ("bytes" in r && file.size !== r.bytes)
+        throw Error("Snapshot size changed. Reopen the link to try again.");
+      if (location.hash === hash)
+        load(
+          file,
+          (snapshot ? "work-" : "review-") + id.slice(0, 8),
+          migration,
+        );
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "Review unavailable");
     } finally {
@@ -349,32 +383,52 @@ function ReviewDialog({
     >
       <DialogContent className="max-h-[90dvh] overflow-y-auto">
         <DialogHeader>
-          <DialogTitle>Review a database change</DialogTitle>
+          <DialogTitle>
+            {snapshot ? "Open a team snapshot" : "Review a database change"}
+          </DialogTitle>
           <DialogDescription>
             Compare your changes on a private branch. Opening replaces this
             tab’s workspace and history. Save any work first.
           </DialogDescription>
         </DialogHeader>
-        {unavailable || (data !== undefined && !review) ? (
+        {unavailable || data === null ? (
           <p role="alert">
             Link unavailable. Sign in through Teams, select the right
             organization and reopen the link. Only team members with export
-            access can open active reviews.
+            access can open this link.
           </p>
-        ) : review ? (
+        ) : data ? (
           <>
-            <Pins review={review} />
-            <p className="text-sm">
-              We’ll verify each revision with GitHub.{" "}
-              {review.scriptBytes
-                ? "The attached SQL opens in the editor. Inspect it before testing. No SQL runs automatically."
-                : "No PR code or migrations will run."}
-            </p>
-            <Button
-              disabled={disabled || fetching}
-              onClick={() => start(review)}
-            >
-              {fetching ? "Checking revisions…" : "Open private branch"}
+            {"bytes" in data ? (
+              <div className="grid gap-2 text-sm">
+                <b className="break-all">{data.name}</b>
+                <span>
+                  main → work-{id.slice(0, 8)} ·{" "}
+                  {Math.ceil((data.bytes ?? 0) / 1024)} KiB
+                </span>
+                <p>
+                  Opening counts as one export. Edits stay in this tab. Save a
+                  .pga copy to keep them, or reopen the team snapshot to start
+                  over.
+                </p>
+              </div>
+            ) : (
+              <>
+                <Pins review={data} />
+                <p className="text-sm">
+                  We’ll verify each revision with GitHub.{" "}
+                  {data.scriptBytes
+                    ? "The attached SQL opens in the editor. Inspect it before testing. No SQL runs automatically."
+                    : "No PR code or migrations will run."}
+                </p>
+              </>
+            )}
+            <Button disabled={disabled || fetching} onClick={() => start(data)}>
+              {fetching
+                ? snapshot
+                  ? "Opening snapshot…"
+                  : "Checking revisions…"
+                : "Open private branch"}
             </Button>
           </>
         ) : (

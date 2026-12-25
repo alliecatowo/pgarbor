@@ -70,6 +70,21 @@ export async function onboarding({
     ).toHaveCount(0);
     await expect(view.getByRole("button", { name: "Add team" })).toHaveCount(0);
     await expect(view.getByText("Download", { exact: true })).toHaveCount(0);
+    await expect(view.getByRole("link", { name: "Open in SQL" })).toHaveCount(
+      0,
+    );
+    const direct = await guest.newPage();
+    await direct.goto(
+      origin +
+        (await page
+          .getByRole("link", { name: "Open in SQL" })
+          .getAttribute("href")),
+    );
+    await expect(direct.getByText(/Link unavailable/)).toBeVisible();
+    await expect(
+      direct.getByRole("button", { name: "Open private branch" }),
+    ).toHaveCount(0);
+    await direct.close();
     const people = view.getByRole("region", { name: "Organization members" });
     expect(
       await people.evaluate((el) => el.scrollWidth <= el.clientWidth),
