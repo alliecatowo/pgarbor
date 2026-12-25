@@ -480,8 +480,15 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
         let (type_oid, typmod) =
             if stored == 0 || stored == declared.oid { (declared.oid, declared.typmod) } else { (stored, -1) };
         let info = type_meta(ctx, type_oid)?;
-        // A column key has the column's dimensions, an expression has none.
-        let ndims = key.column.and_then(|a| table.and_then(|t| t.column(a))).map_or(0, |c| c.ndims as i16);
+        // A column key has the column's dimensions and storage (PG `ConstructTupleDescriptor` /
+        // `SetIndexStorageProperties`); an expression key or type-changing opclass uses the key type's defaults.
+        let src_col = key.column.and_then(|a| table.and_then(|t| t.column(a)));
+        let ndims = src_col.map_or(0, |c| c.ndims as i16);
+        let storage = if stored == 0 || stored == declared.oid {
+            src_col.and_then(|c| c.storage).unwrap_or(info.storage)
+        } else {
+            info.storage
+        };
         out.push(attr_row(
             schema,
             AttrFields {
@@ -493,7 +500,7 @@ fn push_index_rows(ctx: &ScanContext, schema: &'static SystemRel, ix: &Index, ou
                 len: info.len,
                 byval: info.byval,
                 align: info.align,
-                storage: info.storage,
+                storage,
                 compression: 0,
                 ndims,
                 not_null: false,
