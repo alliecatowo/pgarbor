@@ -1251,6 +1251,7 @@ fn preplan_grouping_sublinks(
 ) -> Result<()> {
     let saved_level = st.cur_level;
     st.cur_level = level;
+    let before = st.subplans.len();
     let res = (|| -> Result<()> {
         let mut scan_expr = |e: &BoundExpr| -> Result<()> {
             let top_is_grouping = matches!(e.kind, ExprKind::Grouping(_));
@@ -1298,6 +1299,64 @@ fn preplan_grouping_sublinks(
         }
         if let Some(h) = &sel.having {
             scan_expr(h)?;
+        }
+        // PG 18.7 (`groupingsets:2343`): when `VALUES ((SELECT ...))` is pulled up for grouping sets,
+        // `placeholder::register` already created `InitPlan 1` before `preplan_grouping_sublinks`
+        // allocated `SubPlan 2`; give the grouping key its own subsequent `InitPlan 3` clone so both
+        // `InitPlan 1` and `InitPlan 3` appear on `MixedAggregate` just like PG 18.7.
+        if sel.group_by.sets.is_some() && st.subplans.len() > before {
+            let mut cloned_rts: Vec<(u32, i16)> = Vec::new();
+            for g in group_exprs {
+                let ExprKind::Column(c) = &g.kind else { continue };
+                if c.levels_up != 0 || cloned_rts.contains(&(c.rt_index, c.attnum)) {
+                    continue;
+                }
+                let Some(computed) = st.computed.get(&(level, c.rt_index)).cloned() else {
+                    continue;
+                };
+                let Some((_, expr)) = computed.exprs.iter().find(|(a, _)| *a == c.attnum) else {
+                    continue;
+                };
+                let ExprKind::SubPlan(sp) = &expr.kind else {
+                    continue;
+                };
+                if sp.plan_id as usize >= before || !sp.args.is_empty() {
+                    continue;
+                }
+                let Some(orig) = st.subplans.get(sp.plan_id as usize).cloned() else {
+                    continue;
+                };
+                if !orig.is_initplan || orig.n_params != 0 {
+                    continue;
+                }
+                let new_id = st.subplans.len() as u32;
+                let new_num = st.next_plan_num;
+                st.next_plan_num += 1;
+                let mut dup = orig;
+                dup.id = new_id;
+                dup.plan_num = new_num;
+                st.subplans.push(dup);
+                let mut new_exprs = computed.exprs.clone();
+                for (attnum, val) in &mut new_exprs {
+                    if *attnum == c.attnum {
+                        let mut new_sp = (**sp).clone();
+                        new_sp.plan_id = new_id;
+                        *val = BoundExpr {
+                            kind: ExprKind::SubPlan(Box::new(new_sp)),
+                            ty: val.ty,
+                            collation: val.collation,
+                        };
+                    }
+                }
+                st.computed.insert(
+                    (level, c.rt_index),
+                    std::rc::Rc::new(crate::placeholder::Computed {
+                        exprs: new_exprs,
+                        members: computed.members.clone(),
+                    }),
+                );
+                cloned_rts.push((c.rt_index, c.attnum));
+            }
         }
         Ok(())
     })();
@@ -1754,6 +1813,56 @@ mod tests {
             panic!("expected Result for GROUP BY () HAVING false, got {:?}", built_having.kind);
         };
         assert!(res_h.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
+        Ok(())
+    }
+
+    #[test]
+    fn wave13_13c_groupingsets_2343_keeps_initplan_1_and_3() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let sql = "explain (costs off) select (select grouping(v1)) from (values ((select 1))) v(v1) group by cube(v1)";
+        let raw = pgarbor_sql::parse_one(sql)?;
+        let bctx = pgarbor_sql::BindContext {
+            env: &env,
+            session: pgarbor_sql::BindSession { database: "postgres".into() },
+            io_config: pgarbor_types::IoConfig::default(),
+            statement_timestamp: 0,
+            declared_params: Vec::new(),
+            transform_null_equals: false,
+        };
+        let bound = pgarbor_sql::bind(&raw, &bctx)?;
+        let inner = match bound.statement {
+            pgarbor_sql::ir::BoundStatement::Explain(e) => *e.statement,
+            other => panic!("expected Explain, got {other:?}"),
+        };
+        let opts = PlanOptions { for_explain: true, ..PlanOptions::default() };
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let plan = crate::plan(&inner, &ctx)?;
+        let rendered = crate::explain_fmt::render(&plan, &pgarbor_sql::ir::ExplainOptions {
+            costs: false,
+            ..Default::default()
+        }, &crate::explain_fmt::ExplainSession::default())?.join("\n");
+        let expected = [
+            "MixedAggregate",
+            "  Hash Key: (InitPlan 3).col1",
+            "  Group Key: ()",
+            "  InitPlan 1",
+            "    ->  Result",
+            "  InitPlan 3",
+            "    ->  Result",
+            "  ->  Result",
+            "  SubPlan 2",
+            "    ->  Result",
+        ]
+        .join("\n");
+        assert_eq!(rendered, expected, "subplans={:#?}", plan.subplans);
         Ok(())
     }
 }
