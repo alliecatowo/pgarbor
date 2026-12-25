@@ -96,6 +96,13 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
     use crate::cli::{AuthArg, ClientCertArg};
     use pgarbor_wire::tls::ClientCert;
     use std::path::Path;
+    if let Some(path) = setting("hba_file") {
+        if opts.auth != AuthArg::Auto || opts.clientcert.is_some() {
+            return Err(CliError::refused("hba_file selects authentication; omit --auth and --clientcert"));
+        }
+        cfg.hba = Some(pgarbor_wire::hba::Rules::load(Path::new(path)).map_err(|e| CliError::refused(e.message))?);
+    }
+    let hba_certs = cfg.hba.as_ref().is_some_and(|rules| rules.needs_client_ca());
     let policy = match (opts.auth, opts.clientcert) {
         (AuthArg::Cert, Some(_)) => return Err(CliError::refused("--auth cert already requires verify-full; omit --clientcert")),
         (AuthArg::Cert, None) => Some(ClientCert::VerifyFull),
@@ -108,10 +115,12 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
         let key = Path::new(setting("ssl_key_file").unwrap_or("server.key"));
         let minimum = setting("ssl_min_protocol_version").unwrap_or("TLSv1.2");
         let crl = setting("ssl_crl_file").map(Path::new);
-        if crl.is_some() && policy.is_none() {
+        if crl.is_some() && policy.is_none() && !hba_certs {
             return Err(CliError::refused("ssl_crl_file requires --clientcert or --auth cert"));
         }
         match (policy, setting("ssl_ca_file")) {
+            (None, Some(ca)) if hba_certs => cfg.require_hba_tls(cert, key, minimum, Path::new(ca), crl),
+            (None, None) if hba_certs => return Err(CliError::refused("hba_file certificate rules require -c ssl_ca_file=FILE")),
             (Some(mode), Some(ca)) => match crl {
                 Some(file) => cfg.require_mutual_tls_with_crl(cert, key, minimum, Path::new(ca), mode, file),
                 None => cfg.require_mutual_tls(cert, key, minimum, Path::new(ca), mode),
@@ -120,7 +129,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
             (None, Some(_)) => return Err(CliError::refused("ssl_ca_file requires --clientcert or --auth cert")),
             (None, None) => cfg.require_tls(cert, key, minimum),
         }.map_err(|e| CliError::refused(e.message))?;
-    } else if policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file"]
+    } else if hba_certs || policy.is_some() || ["ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file"]
         .iter().any(|n| setting(n).is_some()) {
         return Err(CliError::refused("TLS settings require -c ssl=on"));
     }
@@ -234,7 +243,7 @@ pub fn run_serve(ctx: &mut Ctx, params: ServeParams) -> CliResult<Exit> {
 /// Server-level settings that serve applies itself (`command_line_settings`, `run_serve`).
 const SERVED_SERVER_SETTINGS: &[&str] = &[
     "max_connections", "max_prepared_transactions", "listen_addresses",
-    "ssl", "ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file",
+    "hba_file", "ssl", "ssl_cert_file", "ssl_key_file", "ssl_min_protocol_version", "ssl_ca_file", "ssl_crl_file",
 ];
 
 /// Validate `-c name=value` settings the way the server applies them at start, and return them in

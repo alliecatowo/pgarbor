@@ -49,6 +49,7 @@
 #![allow(dead_code)]
 
 pub mod auth;
+pub mod hba;
 pub mod backend;
 pub mod buf;
 pub mod cancel;

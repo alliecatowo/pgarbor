@@ -309,6 +309,153 @@ crlnumber = crlnumber
   );
 }
 
+async function checkRules() {
+  const file = join(dir, "pg_hba.conf");
+  const hba = ["-c", "hba_file=pg_hba.conf"];
+  const write = (text) => writeFileSync(file, text);
+  rejected(hba, /hba_file/);
+  write("host all all all reject\nhost all all 127.0.0.1/45 trust");
+  rejected(hba, /line 2/);
+  write(`# hostssl rules are skipped on plain TCP
+hostssl all all all reject
+hostnossl postgres postgres 127.0.0.1/32 scram-sha-256
+local all all reject
+host all all all trust
+`);
+  rejected([...hba, ...scram], /hba_file/);
+  const query = (url, role, name, pass = password) =>
+    execFileSync(
+      "psql",
+      [
+        "-XAtw",
+        url.replace("postgres@", role + "@"),
+        "-c",
+        "SELECT current_user",
+      ],
+      {
+        ...opts,
+        env: {
+          ...opts.env,
+          PGPASSWORD: pass,
+          PGSSLCERT: name && join(dir, name + ".crt"),
+          PGSSLKEY: name && join(dir, name + ".key"),
+        },
+      },
+    ).trim();
+  await withServer(
+    [...hba, "--socket-dir", dir],
+    async (url, port) => {
+      assert.equal(query(url, "postgres"), "postgres");
+      assert.throws(
+        () => query(url, "postgres", undefined, "wrong"),
+        /password authentication failed/,
+      );
+      assert.throws(
+        () =>
+          execFileSync(
+            "psql",
+            [
+              "-XAtw",
+              "-h",
+              dir,
+              "-p",
+              String(port),
+              "-U",
+              "postgres",
+              "-d",
+              "postgres",
+              "-c",
+              "SELECT 1",
+            ],
+            opts,
+          ),
+        /pg_hba.conf rejects/,
+      );
+    },
+    false,
+  );
+  write(`hostnossl all all all reject
+hostssl postgres blocked 127.0.0.0/8 reject
+hostssl postgres postgres 127.0.0.1/32 cert
+hostssl postgres managed 127.0.0.1/32 scram-sha-256 clientcert=verify-full
+hostssl postgres trusted 127.0.0.1/32 scram-sha-256 clientcert=verify-ca
+hostssl postgres all ::1/128 reject
+hostssl postgres all 127.0.0.1/32 scram-sha-256
+`);
+  rejected(hba, /require -c ssl=on/);
+  rejected([...hba, ...tls], /ssl_ca_file/);
+  rejected([...hba, ...tls, ...ca, "--clientcert", "verify-ca"], /hba_file/);
+  await withServer(
+    [...hba, ...ca, "-c", "ssl_crl_file=bundle.pem"],
+    async (url) => {
+      assert.equal(query(url, "postgres", "member", ""), "postgres");
+      assert.throws(
+        () => query(url, "postgres"),
+        /certificate authentication failed/,
+      );
+      assert.throws(
+        () => query(url, "postgres", "different"),
+        /certificate authentication failed/,
+      );
+      assert.throws(() => query(url, "postgres", "revoked"));
+      assert.equal(
+        query(url + "&sslnegotiation=direct", "managed", "managed"),
+        "managed",
+      );
+      assert.throws(
+        () => query(url, "managed", "member"),
+        /certificate authentication failed/,
+      );
+      assert.throws(
+        () => query(url, "managed", "managed", "wrong"),
+        /password authentication failed/,
+      );
+      assert.equal(query(url, "trusted", "member"), "trusted");
+      assert.throws(
+        () => query(url, "trusted"),
+        /certificate authentication failed/,
+      );
+      assert.equal(query(url, "ordinary"), "ordinary");
+      assert.throws(() => query(url, "blocked"), /pg_hba.conf rejects/);
+      assert.throws(
+        () => query(url.replace("/postgres?", "/other?"), "ordinary"),
+        /no pg_hba.conf entry/,
+      );
+      const branch = [
+        "branch",
+        "exec",
+        "preview",
+        "--db",
+        db,
+        "--",
+        "sh",
+        "-ec",
+        'psql -XAtw "$DATABASE_URL" -c "SHOW hba_file"',
+      ];
+      assert.throws(() => cli(...branch), /certificate authentication failed/);
+      assert.equal(
+        execFileSync(bin, branch, {
+          ...opts,
+          env: {
+            ...opts.env,
+            PGSSLCERT: join(dir, "member.crt"),
+            PGSSLKEY: join(dir, "member.key"),
+          },
+        }).trim(),
+        "pg_hba.conf",
+      );
+      write("host all all all reject");
+      assert.equal(query(url, "ordinary"), "ordinary");
+    },
+  );
+  await withServer(hba, async (url) => {
+    assert.throws(() => query(url, "ordinary"), /pg_hba.conf rejects/);
+  });
+  console.log(
+    "HBA first match, rejection, TLS, certificates, branch policy and restart passed",
+  );
+}
+
 async function checkClients(mode, list) {
   const certOnly = mode === "cert";
   const policy = certOnly
@@ -500,6 +647,14 @@ try {
       password +
       "';\n",
   });
+  execFileSync(bin, ["exec", db], {
+    ...opts,
+    input: ["managed", "trusted", "ordinary", "blocked"]
+      .map(
+        (role) => "CREATE ROLE " + role + " LOGIN PASSWORD '" + password + "';",
+      )
+      .join("\n"),
+  });
   cli("branch", "create", "preview", "--from", "main", "--db", db);
   rejected(["-c", "ssl_key_file=server.key"], /require -c ssl=on/);
   rejected([...tls, "-c", "ssl_key_file=other.key"], /mismatched/);
@@ -583,6 +738,7 @@ try {
   issueClient("disabled", "/CN=disabled");
   issueClient("absent", "/CN=absent");
   issueClient("member", "/CN=postgres");
+  issueClient("managed", "/CN=managed");
   issueClient("revoked", "/CN=postgres");
   issueClient("different", "/CN=Postgres");
   issueClient("duplicate", "/CN=postgres/CN=postgres");
@@ -626,6 +782,7 @@ try {
       /ssl_crl_file/,
     );
   }
+  await checkRules();
   await checkClients("cert");
   await checkClients("cert", "other.pem");
   await checkClients("cert", "clients.pem");

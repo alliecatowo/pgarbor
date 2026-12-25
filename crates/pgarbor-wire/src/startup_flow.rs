@@ -171,6 +171,9 @@ pub fn negotiate(io: &mut ConnIo, shared: &Shared, deadline: Instant) -> WireRes
                     startup_gucs,
                     command_line_gucs: {
                         let mut settings = shared.config.command_line_gucs.clone();
+                        if let Some(rules) = &shared.config.hba {
+                            settings.push(("hba_file".into(), rules.path.clone()));
+                        }
                         if let Some(identity) = &shared.config.tls_identity {
                             settings.extend(identity.settings());
                         }
