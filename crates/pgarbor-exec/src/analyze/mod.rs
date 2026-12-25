@@ -852,6 +852,7 @@ fn process(cx: &mut ExecContext, v: &BoundVacuum, work: &VacuumWork) -> Result<(
     if (v.analyze || v.process_main)
         && cx.se.env.snapshot().has_stale_class_flags(oid)
         && cx.txn.try_lock_ddl(false)?
+        && !cx.txn.catalog_moved_on()?
     {
         crate::ddl_driver::run_ddl(cx, move |d| d.clear_sticky_flags(oid))?;
     }

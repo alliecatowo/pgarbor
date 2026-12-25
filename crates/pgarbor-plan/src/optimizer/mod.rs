@@ -101,6 +101,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
     let of = |path: &Rc<pathnodes::Path>| (Rc::clone(path), order_of(&root, path, &specs, &spec_keys));
     let pathlist: Vec<_> = pathlist.iter().map(of).collect();
     let partial_pathlist: Vec<_> = partial_pathlist.iter().map(of).collect();
+    let has_partial = !partial_pathlist.is_empty();
     let root = Rc::new(RefCell::new(root));
     let made = |st: &mut PlannerState, path: Rc<pathnodes::Path>, order: Vec<SortKeySpec>, rows: f64, is_partial: bool| -> Result<crate::paths::Path> {
         let flat = match &path.node {
@@ -138,7 +139,7 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal, equal:
                 }
             }
         }
-        let mark_handled = parallel_ok && consider_parallel && !is_partial;
+        let mark_handled = parallel_ok && consider_parallel && has_partial && !is_partial;
         let (root_c, chosen) = (Rc::clone(&root), Rc::clone(&path));
         let made = crate::paths::Path::new(st, path.cost, rows, width, move |st| {
             let mut node = root_c.borrow_mut().create_plan(st, &chosen)?;

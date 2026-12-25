@@ -333,9 +333,7 @@ impl Problem {
             let mut quals = Vec::with_capacity(entry.quals.len());
             for c in &entry.quals {
                 let q = self.spread(&self.clauses[*c].expr, &|_| false)?;
-                if is_volatile(&q) || !quals.contains(&q) {
-                    quals.push(q);
-                }
+                quals.push(q);
             }
             let derived = self.restrictions_from_ors(st, id)?;
             let Some(entry) = self.entry(id) else { continue };

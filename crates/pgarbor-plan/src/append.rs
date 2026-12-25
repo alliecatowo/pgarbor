@@ -16,7 +16,7 @@ use crate::logical::{LogicalNode, LogicalPlan, LogicalSetKind, ScanSource};
 use crate::ordered_append::PartitionOrder;
 use crate::partprune::{PruneMember, PruneTree};
 use crate::paths::{Goal, Path, Rel};
-use crate::plan::{AppendNode, GatherNode, NodeKind, OutCol, Prop, PropValue, SortKeySpec};
+use crate::plan::{AppendNode, Estimate, NodeKind, OutCol, SortKeySpec};
 use crate::relstats::clamp_rows;
 use crate::scan_cost::Cost;
 
@@ -463,25 +463,29 @@ pub(crate) fn gather_path(st: &PlannerState, subpath: &Rc<Path>) -> Option<Path>
     let startup = subpath.cost.startup + p.setup_cost;
     let total = startup + (subpath.cost.total - subpath.cost.startup) + p.tuple_cost * rows;
     let below = Rc::clone(subpath);
+    let width = subpath.width as u32;
     let path = Path::new(st, Cost { startup, total }, rows, subpath.width, move |st| {
-        let input = below.build(st)?;
+        let mut input = below.build(st)?;
         let prev = std::mem::take(&mut st.below);
-        let (out, vars) = (input.out.clone(), input.vars.clone());
-        let mut node = st.new_node(
-            NodeKind::Gather(Box::new(GatherNode {
-                input,
+        crate::parallel::attach_deferred_gather(
+            &mut input,
+            &crate::parallel::DeferredGatherSpec {
                 workers,
                 single_copy: false,
-                merge: Vec::new(),
+                is_merge: false,
                 hidden: false,
                 serial: prev.serial,
                 append_aware: prev.append_aware,
-            })),
-            out,
+                est: Estimate {
+                    startup_cost: startup,
+                    total_cost: total,
+                    rows: rows.round().max(1.0),
+                    width,
+                },
+                split_agg: None,
+            },
         );
-        node.vars = vars;
-        node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
-        Ok(node)
+        Ok(input)
     });
     Some(Path { disabled: subpath.disabled, safe: false, workers: 0, ..path })
 }
@@ -553,7 +557,7 @@ mod tests {
         let g = gather_path(&st, &rel.partial[0]);
         assert!(g.is_some());
         let built = g.ok_or_else(|| PgError::internal("expected gather path"))?.build(&mut st)?;
-        assert!(matches!(built.kind, NodeKind::Gather(_)));
+        assert!(built.props.iter().any(|p| p.key == crate::parallel::DEFERRED_GATHER_PROP));
         Ok(())
     }
 }
