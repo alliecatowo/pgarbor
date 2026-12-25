@@ -55,13 +55,18 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
             send(ctx, Backend::ParseComplete)
         }
         Frontend::Bind { portal, statement, param_formats, params, result_formats } => {
-            let pf = match formats(&param_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
-            let rf = match formats(&result_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
-            if let Err(e) = session.bind(&portal, &statement, &pf, &params, &rf) { return report_error(ctx, session, e); }
+            let pf = match SmallFormats::from_raw(&param_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
+            let rf = match SmallFormats::from_raw(&result_formats) { Ok(v) => v, Err(e) => return report_error(ctx, session, e) };
+            if let Err(e) = session.bind(&portal, &statement, pf.as_slice(), &params, rf.as_slice()) { return report_error(ctx, session, e); }
             if rf.is_empty() {
-                ctx.portal_formats.remove(&portal);
+                if !ctx.portal_formats.is_empty() {
+                    ctx.portal_formats.remove(&portal);
+                }
+            } else if let Some(existing) = ctx.portal_formats.get_mut(&portal) {
+                existing.clear();
+                existing.extend_from_slice(rf.as_slice());
             } else {
-                ctx.portal_formats.insert(portal, rf);
+                ctx.portal_formats.insert(portal, rf.into_vec());
             }
             send(ctx, Backend::BindComplete)
         }
@@ -111,7 +116,9 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
                 TargetKind::Portal => session.close_portal(&name),
             };
             if let Err(e) = result { return report_error(ctx, session, e); }
-            if kind == TargetKind::Portal { ctx.portal_formats.remove(&name); }
+            if kind == TargetKind::Portal && !ctx.portal_formats.is_empty() {
+                ctx.portal_formats.remove(&name);
+            }
             send(ctx, Backend::CloseComplete)
         }
         Frontend::Sync => {
@@ -139,6 +146,43 @@ pub fn handle(ctx: &mut SessionCtx<'_>, session: &mut Session, msg: Frontend) ->
         }
         Frontend::Flush => ctx.io.borrow_mut().flush(),
         _ => Err(WireError::Pg(PgError::internal("unexpected message passed to extended protocol handler"))),
+    }
+}
+
+enum SmallFormats {
+    Inline { buf: [FormatCode; 8], len: usize },
+    Heap(Vec<FormatCode>),
+}
+
+impl SmallFormats {
+    fn from_raw(raw: &[i16]) -> Result<Self, PgError> {
+        if raw.len() <= 8 {
+            let mut buf = [FormatCode::Text; 8];
+            for (i, &code) in raw.iter().enumerate() {
+                buf[i] = FormatCode::from_i16(code)?;
+            }
+            Ok(SmallFormats::Inline { buf, len: raw.len() })
+        } else {
+            Ok(SmallFormats::Heap(formats(raw)?))
+        }
+    }
+
+    fn as_slice(&self) -> &[FormatCode] {
+        match self {
+            SmallFormats::Inline { buf, len } => &buf[..*len],
+            SmallFormats::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.as_slice().is_empty()
+    }
+
+    fn into_vec(self) -> Vec<FormatCode> {
+        match self {
+            SmallFormats::Inline { buf, len } => buf[..len].to_vec(),
+            SmallFormats::Heap(v) => v,
+        }
     }
 }
 
@@ -182,5 +226,11 @@ mod tests {
         let err = formats(&[2]).expect_err("invalid format code");
         assert_eq!(err.sqlstate.code(), "08P01");
         assert_eq!(err.message, "unsupported format code: 2");
+        let small = SmallFormats::from_raw(&[0, 1, 0]).expect("inline formats");
+        assert!(matches!(small, SmallFormats::Inline { len: 3, .. }));
+        assert_eq!(small.as_slice(), &[FormatCode::Text, FormatCode::Binary, FormatCode::Text]);
+        let wide = SmallFormats::from_raw(&[0, 1, 0, 1, 0, 1, 0, 1, 0]).expect("heap formats");
+        assert!(matches!(wide, SmallFormats::Heap(_)));
+        assert_eq!(wide.into_vec().len(), 9);
     }
 }

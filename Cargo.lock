@@ -1037,6 +1037,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "hmac",
+ "libc",
  "md-5",
  "pbkdf2",
  "pgarbor",

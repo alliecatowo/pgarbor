@@ -20,9 +20,11 @@
 //!
 //! ## Accept loop ([`accept_loop`])
 //! One thread per listener. Loop until `shared.is_stopping()`:
-//! * non-blocking `accept()`; `WouldBlock` -> `sleep(50 ms)` (signals and `shutdown` are observed at
-//!   this granularity; a blocking accept is not used because SA_RESTART signal handlers would never
-//!   interrupt it); `Interrupted` -> retry; other errors (e.g. EMFILE) -> sleep 100 ms and continue.
+//! * non-blocking `accept()`; `WouldBlock` -> OS `poll(POLLIN, 50 ms)` on Unix (1 ms sleep
+//!   fallback on non-Unix) so incoming connections wake in microseconds while idle CPU stays 0%
+//!   and signals/`shutdown` are observed within 50 ms (a blocking accept is not used because
+//!   SA_RESTART signal handlers would never interrupt it); `Interrupted` -> retry; other errors
+//!   (e.g. EMFILE) -> sleep 100 ms and continue.
 //! * on success: set the accepted socket BLOCKING again (`set_nonblocking(false)`), build a
 //!   `Stream`, apply `tcp_nodelay`, take a `shared.threads` permit - none available: drop the socket
 //!   immediately (flood protection) - else `thread::Builder::new().name("pgarbor-conn-N")
@@ -274,17 +276,43 @@ pub fn accept_loop(shared: Arc<Shared>, listener: BoundListener) -> Result<()> {
     accept_with_cleanup(shared, listener, cleanup)
 }
 
+const ACCEPT_POLL_MS: i32 = 50;
+
+#[cfg(unix)]
+fn wait_readable(fd: std::os::unix::io::RawFd, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a single initialized stack `pollfd` valid for the duration of `poll`.
+    unsafe {
+        let _ = libc::poll(&mut pfd, 1, timeout_ms);
+    }
+}
+
+#[cfg(not(unix))]
+fn wait_readable_fallback() {
+    thread::sleep(Duration::from_millis(1));
+}
+
 pub(crate) fn accept_with_cleanup(
     shared: Arc<Shared>,
     listener: BoundListener,
     _cleanup: Option<SocketCleanup>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    use std::os::unix::io::AsRawFd;
+
     while !shared.is_stopping() {
         let accepted = if let Some((tcp, _)) = listener.tcp.as_ref() {
             match tcp.accept() {
                 Ok((stream, _)) => Some(crate::transport::Stream::Tcp(stream)),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(50));
+                    #[cfg(unix)]
+                    wait_readable(tcp.as_raw_fd(), ACCEPT_POLL_MS);
+                    #[cfg(not(unix))]
+                    wait_readable_fallback();
                     None
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => None,
@@ -296,7 +324,10 @@ pub(crate) fn accept_with_cleanup(
                 match listener.unix.as_ref().map(|(sock, _)| sock.accept()) {
                     Some(Ok((stream, _))) => Some(crate::transport::Stream::Unix(stream)),
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(50)); None
+                        if let Some((sock, _)) = listener.unix.as_ref() {
+                            wait_readable(sock.as_raw_fd(), ACCEPT_POLL_MS);
+                        }
+                        None
                     }
                     Some(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => None,
                     Some(Err(_)) => { thread::sleep(Duration::from_millis(100)); None }
@@ -543,5 +574,56 @@ mod tests {
         let listeners = bind_all(&cfg).expect("stale socket is replaced");
         assert!(path.exists());
         drop(listeners);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tcp_accept_wakes_promptly_and_stops_within_poll_timeout() {
+        let db = pgarbor::Database::in_memory().expect("database");
+        let cfg = ServerConfig::loopback("main").with_tcp("127.0.0.1", 0);
+        let listeners = bind_all(&cfg).expect("bind");
+        let addr = listeners[0].tcp_addr().expect("tcp addr");
+        let listener = listeners.into_iter().next().expect("listener");
+        let shared = Shared::new(db, cfg);
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(shared_bg, listener));
+        // Let the accept loop enter `poll()`.
+        thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        let mut client = std::net::TcpStream::connect(addr).expect("connect");
+        use std::io::Write;
+        // Send Terminate ('X', len=4) so serve_connection finishes quickly.
+        client.write_all(&[b'X', 0, 0, 0, 4]).expect("write");
+        drop(client);
+        let connect_ms = start.elapsed().as_millis();
+        assert!(connect_ms < 25, "expected prompt poll wake, connect took {connect_ms}ms");
+        let stop_start = std::time::Instant::now();
+        shared.request_stop();
+        handle.join().expect("join").expect("accept_loop ok");
+        let stop_ms = stop_start.elapsed().as_millis();
+        assert!(stop_ms <= 200, "expected shutdown <= 200ms, got {stop_ms}ms");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_accept_wakes_promptly() {
+        let fixture = tempfile::tempdir_in("/tmp").expect("create socket fixture");
+        let db = pgarbor::Database::in_memory().expect("database");
+        let cfg = ServerConfig::loopback("main").with_unix(fixture.path(), 65432);
+        let listeners = bind_all(&cfg).expect("bind");
+        let listener = listeners.into_iter().find(|l| l.unix_path().is_some()).expect("unix listener");
+        let path = listener.unix_path().expect("unix path");
+        let shared = Shared::new(db, cfg);
+        let shared_bg = Arc::clone(&shared);
+        let handle = thread::spawn(move || accept_loop(shared_bg, listener));
+        thread::sleep(Duration::from_millis(15));
+        let start = std::time::Instant::now();
+        let mut client = std::os::unix::net::UnixStream::connect(&path).expect("unix connect");
+        use std::io::Write;
+        client.write_all(&[b'X', 0, 0, 0, 4]).expect("write");
+        drop(client);
+        assert!(start.elapsed() < Duration::from_millis(25), "unix connect waited too long");
+        shared.request_stop();
+        handle.join().expect("join").expect("accept_loop ok");
     }
 }

@@ -199,6 +199,10 @@ pub struct GucInner {
     temp_buffers_used: bool,
     /// Value of the last `seed` assignment the session PRNG has not applied yet.
     pending_seed: Option<f64>,
+    /// Monotonic counter bumped whenever any slot, placeholder, or prefix state changes.
+    generation: u64,
+    /// Cached `(client, server)` text encoding codec, kept in sync whenever either encoding slot changes.
+    cached_codec: TextCodec,
 }
 
 /// The table (module docs).
@@ -234,8 +238,13 @@ impl GucTable {
         let mut inner = GucInner {
             slots,
             rights: ParameterRights { superuser, granted: Vec::new() },
+            generation: 1,
+            cached_codec: TextCodec::default(),
             ..GucInner::default()
         };
+        if let (Ok(client), Ok(server)) = (encoding_setting(&inner, "client_encoding"), encoding_setting(&inner, "server_encoding")) {
+            inner.cached_codec = TextCodec { client, server };
+        }
         // `is_superuser` reflects the session user (read-only, reported at startup).
         let su = if superuser { "on" } else { "off" };
         if let Some(idx) = inner.slots.iter().position(|s| s.def.name == "is_superuser") {
@@ -253,6 +262,16 @@ impl GucTable {
             slot.reset_source = GucSource::ConfigurationFile;
         }
         GucTable { inner: RefCell::new(inner) }
+    }
+
+    /// Monotonic mutation generation for fast cache-invalidation checks.
+    pub fn generation(&self) -> u64 {
+        self.inner.borrow().generation
+    }
+
+    /// Whether any custom placeholder parameter (`a.b`) has been defined or set in this session.
+    pub fn has_placeholders(&self) -> bool {
+        !self.inner.borrow().placeholders.is_empty()
     }
 
     /// Apply startup assignments (`application_name`, `options -c`, role/database settings) as the
@@ -279,6 +298,7 @@ impl GucTable {
                 value: stored.clone(),
                 reset: stored,
             });
+            inner.generation = inner.generation.wrapping_add(1);
             return Ok(());
         }
         let idx = lookup(inner, name)?;
@@ -287,6 +307,7 @@ impl GucTable {
         slot.value = text.clone();
         slot.reset_val = text;
         slot.reset_source = GucSource::CommandLine;
+        refresh_codec_if_encoding(inner, idx);
         set_source(inner, idx, GucSource::CommandLine);
         Ok(())
     }
@@ -322,6 +343,7 @@ impl GucTable {
                 if let Some(value) = value {
                     let placeholder = Placeholder { value: value.clone(), reset: value.clone() };
                     inner.placeholders.entry(name.to_ascii_lowercase()).or_insert(placeholder);
+                    inner.generation = inner.generation.wrapping_add(1);
                 }
                 continue;
             }
@@ -340,6 +362,7 @@ impl GucTable {
             slot.reset_source = source;
             if follows {
                 slot.value = text;
+                refresh_codec_if_encoding(inner, idx);
                 set_source(inner, idx, source);
             }
         }
@@ -364,16 +387,18 @@ impl GucTable {
     /// Current value in SHOW form; unknown -> 42704.
     pub fn show(&self, name: &str) -> Result<String> {
         let inner = self.inner.borrow();
-        if find_def(name).is_none() {
+        if let Some(idx) = lookup_opt(name) {
+            return Ok(display_value(&inner.slots, &inner.slots[idx]));
+        }
+        if !inner.placeholders.is_empty() {
             if let Some(slot) = inner.placeholders.get(&name.to_ascii_lowercase()) {
                 return Ok(slot.value.clone());
             }
-            if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
-                return Ok("on".to_string());
-            }
         }
-        let idx = lookup(&inner, name)?;
-        Ok(display_value(&inner.slots, &inner.slots[idx]))
+        if name.eq_ignore_ascii_case("pgcrypto.builtin_crypto_enabled") {
+            return Ok("on".to_string());
+        }
+        Err(unrecognized(name))
     }
 
     /// `SET [LOCAL] name = values...` (values already rendered, `SetValue::Values`). Returns the new
@@ -646,11 +671,7 @@ impl GucTable {
 
     /// How text goes between the client and the database.
     pub fn text_codec(&self) -> Result<TextCodec> {
-        let inner = self.inner.borrow();
-        Ok(TextCodec {
-            client: encoding_setting(&inner, "client_encoding")?,
-            server: encoding_setting(&inner, "server_encoding")?,
-        })
+        Ok(self.inner.borrow().cached_codec)
     }
 
     /// The ParameterStatus set for a new connection, in `STARTUP_REPORT_ORDER`.
@@ -824,6 +845,7 @@ impl pgarbor_exec::GucAccess for GucTable {
             .iter()
             .map(|name| {
                 inner.placeholders.remove(name);
+                inner.generation = inner.generation.wrapping_add(1);
                 let mut warning = invalid_reserved_name(name);
                 warning.message.push_str(", removing it");
                 warning.with_severity(Severity::Warning).with_detail(format!("\"{prefix}\" is now a reserved prefix."))
@@ -837,6 +859,7 @@ impl pgarbor_exec::GucAccess for GucTable {
             let inner: &mut GucInner = &mut guard;
             check_new_custom_name(inner, name)?;
             inner.placeholders.entry(name.to_ascii_lowercase()).or_default();
+            inner.generation = inner.generation.wrapping_add(1);
         }
         Ok(())
     }
@@ -969,6 +992,7 @@ fn assign_placeholder(inner: &mut GucInner, name: &str, value: String, scope: Gu
     let prior = (slot.value.clone(), GucSource::Session);
     if record_assignment(&mut inner.saved, inner.levels.len(), key, prior, scope) {
         slot.value = value;
+        inner.generation = inner.generation.wrapping_add(1);
     }
 }
 
@@ -976,14 +1000,47 @@ fn unrecognized(name: &str) -> PgError {
     PgError::new(SqlState::UNDEFINED_OBJECT, format!("unrecognized configuration parameter \"{name}\""))
 }
 
+/// O(1) slot index lookup (zero allocation when `name` is already lowercase ASCII).
+fn lookup_opt(name: &str) -> Option<usize> {
+    use std::collections::HashMap;
+    use std::sync::OnceLock;
+    static SLOT_INDEX: OnceLock<HashMap<String, usize>> = OnceLock::new();
+    let map = SLOT_INDEX.get_or_init(|| {
+        crate::guc_def::GUC_DEFS
+            .iter()
+            .chain(crate::guc_def::HIDDEN_DEFS.iter())
+            .enumerate()
+            .map(|(idx, def)| (def.name.to_ascii_lowercase(), idx))
+            .collect()
+    });
+    if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+        map.get(name).copied()
+    } else {
+        map.get(&name.to_ascii_lowercase()).copied()
+    }
+}
+
 /// Slot index of a parameter (case-insensitive name, hidden parameters included).
 fn lookup(inner: &GucInner, name: &str) -> Result<usize> {
-    let def = find_def(name).ok_or_else(|| unrecognized(name))?;
-    inner
-        .slots
-        .iter()
-        .position(|s| std::ptr::eq(s.def, def))
-        .ok_or_else(|| PgError::internal(format!("no GUC slot for \"{}\"", def.name)))
+    let idx = lookup_opt(name).ok_or_else(|| unrecognized(name))?;
+    if idx < inner.slots.len() {
+        Ok(idx)
+    } else {
+        Err(PgError::internal(format!("no GUC slot for \"{name}\"")))
+    }
+}
+
+fn refresh_codec_if_encoding(inner: &mut GucInner, idx: usize) {
+    let name = inner.slots[idx].def.name;
+    if name == "client_encoding" {
+        if let Some(id) = encoding::encoding_id(&inner.slots[idx].value) {
+            inner.cached_codec.client = id;
+        }
+    } else if name == "server_encoding" {
+        if let Some(id) = encoding::encoding_id(&inner.slots[idx].value) {
+            inner.cached_codec.server = id;
+        }
+    }
 }
 
 fn is_hidden(def: &GucDef) -> bool {
@@ -1049,6 +1106,7 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
             value: value.clone(),
             reset: value,
         });
+        inner.generation = inner.generation.wrapping_add(1);
         return Ok(());
     }
     let idx = lookup(inner, name)?;
@@ -1059,6 +1117,7 @@ fn apply_startup_as(inner: &mut GucInner, name: &str, value: &str, source: GucSo
     slot.value = text.clone();
     slot.reset_val = text;
     slot.reset_source = source;
+    refresh_codec_if_encoding(inner, idx);
     set_source(inner, idx, source);
     Ok(())
 }
@@ -1362,6 +1421,7 @@ fn put(inner: &mut GucInner, idx: usize, value: String, source: GucSource) {
         inner.reported.push((slot.def.name.to_string(), value.clone()));
     }
     slot.value = value;
+    refresh_codec_if_encoding(inner, idx);
     set_source(inner, idx, source);
 }
 
@@ -1372,6 +1432,7 @@ fn set_source(inner: &mut GucInner, idx: usize, source: GucSource) {
     } else if !inner.nondefault.contains(&idx) {
         inner.nondefault.push(idx);
     }
+    inner.generation = inner.generation.wrapping_add(1);
 }
 
 /// The value is the built-in default, whatever its source.
@@ -1459,6 +1520,7 @@ fn restore(inner: &mut GucInner, entry: GucSaved) -> Result<()> {
 fn restore_value(inner: &mut GucInner, name: &str, value: String, source: GucSource) -> Result<()> {
     if let Some(slot) = inner.placeholders.get_mut(name) {
         slot.value = value;
+        inner.generation = inner.generation.wrapping_add(1);
     } else {
         let idx = lookup(inner, name)?;
         put(inner, idx, value, source);
@@ -2050,5 +2112,38 @@ mod tests {
         let err = table.set("default_with_oids", &["on".to_string()], GucScope::Session).expect_err("on is refused");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         assert_eq!(err.message, "tables declared WITH OIDS are not supported");
+    }
+
+    #[test]
+    fn generation_and_has_placeholders_track_mutations() {
+        let table = GucTable::new(true);
+        let g0 = table.generation();
+        assert!(g0 >= 1);
+        assert!(!table.has_placeholders());
+        table.set("work_mem", &["16MB".to_string()], GucScope::Session).expect("set work_mem");
+        let g1 = table.generation();
+        assert!(g1 > g0);
+        assert!(!table.has_placeholders());
+        table.set("app.tenant", &["acme".to_string()], GucScope::Session).expect("set placeholder");
+        let g2 = table.generation();
+        assert!(g2 > g1);
+        assert!(table.has_placeholders());
+        table.reset("app.tenant", GucScope::Session).expect("reset placeholder");
+        assert!(table.generation() > g2);
+        assert!(table.has_placeholders());
+    }
+
+    #[test]
+    fn cached_codec_and_case_insensitive_lookup_stay_exact() {
+        let table = GucTable::new(true);
+        let initial = table.text_codec().expect("initial codec");
+        assert_eq!(initial.client, encoding::encoding_id("UTF8").expect("utf8"));
+        assert_eq!(initial.server, encoding::encoding_id("UTF8").expect("utf8"));
+        table.set("client_encoding", &["LATIN1".to_string()], GucScope::Session).expect("set latin1");
+        let updated = table.text_codec().expect("updated codec");
+        assert_eq!(updated.client, encoding::encoding_id("LATIN1").expect("latin1"));
+        assert_eq!(updated.server, initial.server);
+        assert_eq!(table.show("DateStyle").expect("DateStyle"), table.show("datestyle").expect("datestyle"));
+        assert_eq!(table.show("CLIENT_ENCODING").expect("CLIENT_ENCODING"), "LATIN1");
     }
 }

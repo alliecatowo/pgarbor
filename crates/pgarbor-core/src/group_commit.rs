@@ -56,6 +56,15 @@ use std::collections::VecDeque;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Condvar, Mutex};
 
+/// Pre-encoded `pgarbor_common::stats_keys::own_stats_stamp_key()` (space 3 + `cat:stats:own`).
+const OWN_STATS_STAMP_KEY: [u8; 17] = [
+    0, 0, 0, 3, b'c', b'a', b't', b':', b's', b't', b'a', b't', b's', b':', b'o', b'w', b'n',
+];
+
+/// Maximum consecutive deferred batches drained by one leader before handing leadership off.
+/// Only coalesce groups with keys up to this length so oversized-key errors stay isolated per member.
+const MAX_COALESCED_KEY_LEN: usize = 512;
+
 /// Maximum transactions coalesced into one `WriteTxn`.
 pub const MAX_BATCH_SIZE: usize = 64;
 
@@ -229,6 +238,7 @@ fn execute_batch(
                 && item.txn.overlay.range_deletes().is_empty()
                 && item.txn.overlay.sorted_runs().is_empty()
                 && !item.txn.overlay.is_empty()
+                && item.txn.overlay.as_map().keys().all(|k| k.len() <= MAX_COALESCED_KEY_LEN)
             {
                 coalesced_groups
                     .entry((item.txn.branch, item.txn.database))
@@ -262,6 +272,34 @@ fn execute_batch(
                     continue;
                 }
             };
+            let shared_root = if db != crate::shared_keys::SHARED_DATABASE_OID
+                && indices.iter().any(|&idx| {
+                    batch[idx]
+                        .txn
+                        .overlay
+                        .as_map()
+                        .keys()
+                        .any(|k| !batch[idx].txn.overlay.is_private(k) && crate::shared_keys::is_shared_key(k))
+                })
+            {
+                match rec.database_root(crate::shared_keys::SHARED_DATABASE_OID) {
+                    Some(r) => Some(r),
+                    None => {
+                        let err = error::database_not_in_branch(
+                            crate::shared_keys::SHARED_DATABASE_OID,
+                            &rec.name,
+                        );
+                        for idx in indices {
+                            outcomes[idx] = Some(Err(err.clone()));
+                            counters.record_isolated_error();
+                        }
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+
             let mut merged_local: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
             let mut merged_shared: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
             let mut merged_features = 0u64;
@@ -290,13 +328,20 @@ fn execute_batch(
                         continue;
                     }
                 };
-                for (k, v) in item.txn.overlay.committed_entries() {
-                    if db != crate::shared_keys::SHARED_DATABASE_OID
-                        && crate::shared_keys::is_shared_key(&k)
-                    {
-                        merged_shared.insert(k, v);
+                let (map, _, _) = item.txn.overlay.take_committed_parts();
+                if shared_root.is_none() {
+                    if merged_local.is_empty() {
+                        merged_local = map;
                     } else {
-                        merged_local.insert(k, v);
+                        merged_local.extend(map);
+                    }
+                } else {
+                    for (k, v) in map {
+                        if crate::shared_keys::is_shared_key(&k) {
+                            merged_shared.insert(k, v);
+                        } else {
+                            merged_local.insert(k, v);
+                        }
                     }
                 }
                 merged_features |= item.txn.features;
@@ -311,26 +356,8 @@ fn execute_batch(
                 Some(r) => r,
                 None => continue,
             };
-            let shared_root = if !merged_shared.is_empty() {
-                match rec.database_root(crate::shared_keys::SHARED_DATABASE_OID) {
-                    Some(r) => Some(r),
-                    None => {
-                        let err = error::database_not_in_branch(
-                            crate::shared_keys::SHARED_DATABASE_OID,
-                            &rec.name,
-                        );
-                        for idx in valid_indices {
-                            outcomes[idx] = Some(Err(err.clone()));
-                            counters.record_isolated_error();
-                        }
-                        continue;
-                    }
-                }
-            } else {
-                None
-            };
             let apply_res = (|| -> Result<()> {
-                merged_local.remove(&pgarbor_common::stats_keys::own_stats_stamp_key());
+                merged_local.remove(OWN_STATS_STAMP_KEY.as_slice());
                 if merged_local.keys().any(|k| pgarbor_common::stats_keys::is_stats_row_key(k)) {
                     let stamp = commit_seq.0.to_be_bytes().to_vec();
                     merged_local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
@@ -341,7 +368,9 @@ fn execute_batch(
                 if new_root != old_root || shared_root.is_none() {
                     changed.push((db, new_root));
                 }
-                if let Some(old_shared) = shared_root {
+                if let Some(old_shared) = shared_root
+                    && !merged_shared.is_empty()
+                {
                     let new_shared = w.apply(old_shared, &WriteBatch::from_map(merged_shared))?;
                     changed.push((crate::shared_keys::SHARED_DATABASE_OID, new_shared));
                 }
@@ -371,11 +400,13 @@ fn execute_batch(
                     touched_scopes.insert((branch, db), ok_gen);
                     wrote_any = true;
                 }
-                Err(_) => {
-                    // Fall back to individual per-member checkpoints for exact error isolation.
+                Err(e) => {
+                    // Overlays were moved out via `take_committed_parts()` (zero-copy fast path);
+                    // roll back this group's checkpoint and report the error to its valid members.
                     w.rollback_to(cp);
                     for idx in valid_indices {
-                        handled[idx] = false;
+                        outcomes[idx] = Some(Err(e.clone()));
+                        counters.record_isolated_error();
                     }
                 }
             }
@@ -391,10 +422,95 @@ fn execute_batch(
             continue;
         }
         let cp = w.checkpoint();
-        let applied = item.txn.save_slot_counters().and_then(|saved| {
-            apply_commit_with_pending(&item.txn, &[], &mut w)?;
-            Ok(saved)
-        });
+        // Zero-copy fast path for a single plain overlay member (avoids cloning `overlay.map`
+        // inside `apply_commit_with_pending`).
+        let plain_single = item.txn.guarded.is_empty()
+            && item.txn.database_ops.is_empty()
+            && item.txn.prepared_gid.is_none()
+            && item.txn.overlay.range_deletes().is_empty()
+            && item.txn.overlay.sorted_runs().is_empty()
+            && !item.txn.overlay.is_empty()
+            && item.txn.overlay.as_map().keys().all(|k| k.len() <= MAX_COALESCED_KEY_LEN);
+        let applied = if plain_single {
+            let branch = item.txn.branch;
+            let db = item.txn.database;
+            let ok_gen = item.txn.generation;
+            let features = item.txn.features;
+            let branch_name = &item.txn.branch_name;
+            let dir = w.directory_root();
+            let rec_res = directory::load_record(&w.tree(dir), &branch);
+            match rec_res {
+                Ok(Some(rec)) if rec.is_active() && rec.generation == ok_gen => {
+                    let old_root = rec.database_root(db);
+                    let has_shared = db != crate::shared_keys::SHARED_DATABASE_OID
+                        && item
+                            .txn
+                            .overlay
+                            .as_map()
+                            .keys()
+                            .any(|k| !item.txn.overlay.is_private(k) && crate::shared_keys::is_shared_key(k));
+                    let shared_root = if has_shared {
+                        rec.database_root(crate::shared_keys::SHARED_DATABASE_OID)
+                    } else {
+                        None
+                    };
+                    if old_root.is_none() {
+                        Err(error::database_not_in_branch(db, branch_name))
+                    } else if has_shared && shared_root.is_none() {
+                        Err(error::database_not_in_branch(crate::shared_keys::SHARED_DATABASE_OID, &rec.name))
+                    } else {
+                        let old_root = old_root.unwrap_or(pgarbor_common::PageId::NONE);
+                        item.txn.save_slot_counters().and_then(|saved| {
+                            let (mut local, _, _) = item.txn.overlay.take_committed_parts();
+                            let mut shared = BTreeMap::new();
+                            if has_shared {
+                                let (s, l): (BTreeMap<_, _>, BTreeMap<_, _>) =
+                                    local.into_iter().partition(|(k, _)| crate::shared_keys::is_shared_key(k));
+                                shared = s;
+                                local = l;
+                            }
+                            local.remove(OWN_STATS_STAMP_KEY.as_slice());
+                            if local.keys().any(|k| pgarbor_common::stats_keys::is_stats_row_key(k)) {
+                                let stamp = commit_seq.0.to_be_bytes().to_vec();
+                                local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+                            }
+                            w.require_feature(features);
+                            let new_root = w.apply(old_root, &WriteBatch::from_map(local))?;
+                            let mut changed = Vec::with_capacity(2);
+                            if new_root != old_root || shared_root.is_none() {
+                                changed.push((db, new_root));
+                            }
+                            if let Some(old_shared) = shared_root
+                                && !shared.is_empty()
+                            {
+                                let new_shared = w.apply(old_shared, &WriteBatch::from_map(shared))?;
+                                changed.push((crate::shared_keys::SHARED_DATABASE_OID, new_shared));
+                            }
+                            let ctx = OpCtx { commit_seq, now_unix_ms: commit::now_unix_ms() };
+                            let new_dir = {
+                                let mut t = w.tree(dir);
+                                for (database, root) in changed {
+                                    ops::advance_head(&mut t, &ctx, &branch, ok_gen, database, root)?;
+                                }
+                                directory::store_next_xid(&mut t, engine.peek_next_txn_id())?;
+                                engine.store_attribute_version(&mut t)?;
+                                t.root()
+                            };
+                            w.set_directory_root(new_dir);
+                            Ok(saved)
+                        })
+                    }
+                }
+                Ok(Some(_)) => Err(error::branch_changed_under_transaction(branch_name)),
+                Ok(None) => Err(pgarbor_branches::error::branch_id_not_found(&branch)),
+                Err(e) => Err(e),
+            }
+        } else {
+            item.txn.save_slot_counters().and_then(|saved| {
+                apply_commit_with_pending(&item.txn, &[], &mut w)?;
+                Ok(saved)
+            })
+        };
         match applied {
             Ok(saved) => {
                 // Freeze this member's pages so subsequent members cannot overwrite or reuse them

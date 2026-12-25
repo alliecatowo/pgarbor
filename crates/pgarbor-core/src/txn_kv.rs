@@ -123,12 +123,24 @@ impl<'t> TxnKv<'t> {
         Ok(())
     }
 
-    /// Whether bulk overlay operations (`delete_range`, `put_sorted_fresh`) are currently safe
+    /// Whether bulk overlay operations (`delete_range`) are currently safe
     /// (implicit single-statement transaction so `Exclusive` lock never persists across statements,
     /// no undo logging / savepoints, no open read views, no speculative token, not SERIALIZABLE).
     pub fn can_bulk_write(&mut self) -> bool {
         self.txn.kind == crate::types::TxnKind::Implicit
             && !self.txn.overlay.is_logging()
+            && !self.txn.overlay.has_open_views()
+            && self.txn.savepoints.is_empty()
+            && self.txn.speculative.is_empty()
+            && self.txn.isolation != crate::types::IsolationLevel::Serializable
+    }
+
+    /// Whether bulk sorted-run inserts (`put_sorted_*`) are currently safe. Unlike `delete_range`,
+    /// `Overlay::put_sorted_run` records an O(1) undo sentinel when attempt undo logging is active,
+    /// so `is_logging()` is permitted as long as no explicit savepoint, open read view, speculative
+    /// token, or SERIALIZABLE isolation is active.
+    pub fn can_bulk_insert(&mut self) -> bool {
+        self.txn.kind == crate::types::TxnKind::Implicit
             && !self.txn.overlay.has_open_views()
             && self.txn.savepoints.is_empty()
             && self.txn.speculative.is_empty()
@@ -657,5 +669,57 @@ mod tests {
         k.extend_from_slice(b"x");
         assert!(k.starts_with(&SpaceId::SEQUENCES.prefix()));
         assert!(!SpaceId::CATALOG.prefix().starts_with(&SpaceId::SEQUENCES.prefix()));
+    }
+
+    #[test]
+    fn can_bulk_insert_allows_attempt_logging_while_can_bulk_write_stays_strict() {
+        let vfs: std::sync::Arc<dyn pgarbor_storage::Vfs> = std::sync::Arc::new(pgarbor_storage::MemVfs::new());
+        let engine = crate::engine::Engine::create(
+            std::path::Path::new("/t/bulk_flags.pga"),
+            &crate::options::EngineOptions {
+                vfs: Some(vfs),
+                sync: pgarbor_storage::SyncMode::Off,
+                ..Default::default()
+            },
+        )
+        .expect("engine");
+        let session = engine
+            .attach_session(&crate::options::SessionRequest::embedded("main"))
+            .expect("session");
+        let mut txn = engine
+            .begin(
+                &session,
+                &crate::types::TxnOptions {
+                    kind: crate::types::TxnKind::Implicit,
+                    isolation: crate::types::IsolationLevel::ReadCommitted,
+                    ..Default::default()
+                },
+            )
+            .expect("begin");
+        txn.begin_statement().expect("begin_statement");
+        assert!(txn.kv("INSERT").can_bulk_write());
+        assert!(txn.kv("INSERT").can_bulk_insert());
+
+        txn.overlay.set_logging(true).expect("set_logging");
+        assert!(!txn.kv("DELETE").can_bulk_write());
+        assert!(txn.kv("INSERT").can_bulk_insert());
+        txn.rollback().expect("rollback implicit");
+
+        let mut explicit = engine
+            .begin(
+                &session,
+                &crate::types::TxnOptions {
+                    kind: crate::types::TxnKind::Explicit,
+                    isolation: crate::types::IsolationLevel::ReadCommitted,
+                    ..Default::default()
+                },
+            )
+            .expect("begin explicit");
+        explicit.begin_statement().expect("begin_statement");
+        assert!(!explicit.kv("INSERT").can_bulk_insert());
+        assert!(!explicit.kv("DELETE").can_bulk_write());
+        explicit.savepoint("sp1").expect("savepoint");
+        assert!(!explicit.kv("INSERT").can_bulk_insert());
+        assert!(!explicit.kv("DELETE").can_bulk_write());
     }
 }

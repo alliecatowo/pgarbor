@@ -239,12 +239,23 @@ pub(crate) fn leave(cx: &mut ExecContext, relid: Oid, version: &RowHeader) -> Re
 
 /// Forget the places of all rows of `relid`, whose storage is replaced.
 pub(crate) fn forget(cx: &mut ExecContext, relid: Oid, latest: bool) -> Result<()> {
-    delete_range(cx, Bound::Included(positions_key(relid)), Bound::Included(position_key(relid, u64::MAX)), latest)?;
-    delete_range(cx, Bound::Included(vacated_key(relid, 0)), Bound::Included(vacated_key(relid, u64::MAX)), latest)
+    let pos_end = relid
+        .checked_add(1)
+        .map_or_else(|| Bound::Excluded(b"\0\0\0\x03pos;".to_vec()), |r| Bound::Excluded(positions_key(r)));
+    let gap_end = relid
+        .checked_add(1)
+        .map_or_else(|| Bound::Excluded(b"\0\0\0\x03gap;".to_vec()), |r| Bound::Excluded(vacated_key(r, 0)));
+    delete_range(cx, Bound::Included(positions_key(relid)), pos_end, latest)?;
+    delete_range(cx, Bound::Included(vacated_key(relid, 0)), gap_end, latest)
 }
 
-/// Delete the keys of a range in batches.
+/// Delete the keys of a range in O(log N) via `RangeDelete` when safe, else in batches.
 pub(crate) fn delete_range(cx: &mut ExecContext, mut lower: Bound<Vec<u8>>, upper: Bound<Vec<u8>>, latest: bool) -> Result<()> {
+    if latest && cx.txn.can_bulk_write() {
+        if let (Bound::Included(start), Bound::Excluded(end)) = (&lower, &upper) {
+            return cx.txn.delete_range(start, end);
+        }
+    }
     loop {
         cx.txn.check_interrupts()?;
         let (from, to) = (lower.as_ref().map(Vec::as_slice), upper.as_ref().map(Vec::as_slice));

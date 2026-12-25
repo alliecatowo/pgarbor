@@ -299,7 +299,7 @@ pub(crate) fn check_not_self_modified(ex: &Executor, relid: Oid, rowid: u64, cha
 /// (takes the key lock if not yet held).
 pub fn write_row(ex: &mut Executor, td: &TableDesc, rowid: u64, row: &[Datum]) -> Result<()> {
     let anywhere = Placement { heap_only: false };
-    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[])
+    write_row_locked(ex, td, rowid, row, LockMode::ForUpdate, anywhere, &[], None, false)
 }
 
 /// Where an UPDATE may put the new version.
@@ -318,7 +318,11 @@ impl Placement {
 }
 
 /// Store a row using the mode selected by the current UPDATE: `ForNoKeyUpdate` if the key stays, which the
-/// replaced version tells others.
+/// replaced version tells others. When the caller already locked `rowid` and read its header, pass
+/// `known_header` to skip the redundant `current_version` lookup; pass `lock_held = true` only when
+/// the caller already holds a lock on `row_key(td.oid, rowid)` at least as strong as `mode` and no
+/// nested command can have modified the row since locking.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn write_row_locked(
     ex: &mut Executor,
     td: &TableDesc,
@@ -327,9 +331,14 @@ pub(crate) fn write_row_locked(
     mode: LockMode,
     placement: Placement,
     computed: &[i16],
+    known_header: Option<RowHeader>,
+    lock_held: bool,
 ) -> Result<()> {
     let tuple = encode_for_storage(ex, td, row)?;
-    let old = current_version(ex, td.oid, rowid)?;
+    let old = match known_header {
+        Some(header) => Some(header),
+        None => current_version(ex, td.oid, rowid)?,
+    };
     let key = row_key(td.oid, rowid);
     let values = toast::long_values(ex, td, row, tuple.len(), Some(&key), computed)?;
     let cid = ex.output_command()?;
@@ -361,9 +370,17 @@ pub(crate) fn write_row_locked(
         }
     }
     // Both writes take the same lock: a plain `put` would raise a no-key-update lock.
-    let put = |ex: &mut Executor, value: &[u8]| match mode {
-        LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
-        _ => ex.txn().put(&key, value),
+    // When the caller already holds a lock at least as strong as `mode`, `put_fresh` skips the
+    // redundant `lock_key` (and its fresh-head B+tree comparison on concurrent commits).
+    let put = |ex: &mut Executor, value: &[u8]| {
+        if lock_held {
+            ex.txn().put_fresh(&key, value)
+        } else {
+            match mode {
+                LockMode::ForNoKeyUpdate => ex.txn().put_no_key_update(&key, value),
+                _ => ex.txn().put(&key, value),
+            }
+        }
     };
     put(ex, &stored(&header, rowid, &values, &tuple))?;
     // Now that this transaction holds the row, tell others that the old version ends.
@@ -769,6 +786,13 @@ fn delete_keys_of(ex: &mut Executor, relid: Oid) -> Result<u64> {
     };
     crate::heap_space::forget(ex.cx, relid, true)?;
     row_order::forget(ex.cx, relid, true)?;
+    if let Some(next_bytes) = &next
+        && ex.txn().can_bulk_write()
+    {
+        let deleted = ex.txn().count_prefix_range(&prefix, next_bytes)?;
+        ex.txn().delete_range(&prefix, next_bytes)?;
+        return Ok(deleted);
+    }
     let mut last: Option<Vec<u8>> = None;
     let mut deleted: u64 = 0;
     loop {

@@ -89,15 +89,18 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
         return Err(error);
     }
 
-    let peer = io.peer().clone();
+    let client_addr = io.peer().client_addr();
+    let client_port = io.peer().client_port();
+    let local = io.local_addr();
+    let user = startup.user.clone();
     let options = SessionOptions {
         user: startup.user,
         database: startup.database,
         application_name: startup.application_name,
-        client_addr: peer.client_addr(),
-        client_port: peer.client_port(),
-        server_addr: io.local_addr().map(|a| a.ip().to_string()),
-        server_port: io.local_addr().map(|a| i32::from(a.port())),
+        client_addr,
+        client_port,
+        server_addr: local.map(|a| a.ip().to_string()),
+        server_port: local.map(|a| i32::from(a.port())),
         cancel_key_len: startup.cancel_key_len,
         startup_gucs: startup.startup_gucs,
         command_line_gucs: startup.command_line_gucs,
@@ -111,7 +114,7 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
             issuer_dn: t.issuer_dn,
         }),
     };
-    let mut session = match shared.db.session_on(&shared.config.branch_ref(), options.clone()) {
+    let mut session = match shared.db.session_on(&shared.config.branch_ref(), options) {
         Ok(session) => session,
         Err(error) => {
             send_fatal(&mut io, error);
@@ -145,14 +148,14 @@ fn run_connection_inner(shared: &Arc<Shared>, stream: Stream, conn_id: u64) -> W
     }
     let (pid, secret) = session.backend_key();
     let startup_messages = io.send(&Backend::BackendKeyData { pid, secret })
-        .and_then(|_| io.send(&Backend::ReadyForQuery(TxnStatus::Idle)))
+        .and_then(|_| io.send_ready(TxnStatus::Idle))
         .and_then(|_| io.flush());
     if let Err(error) = startup_messages {
         session.close();
         io.shutdown();
         return Err(error);
     }
-    shared.registry.set_session(conn_id, session.cancel_token(), &options.user);
+    shared.registry.set_session(conn_id, session.cancel_token(), &user);
     if let Err(error) = io.writer.end_on_terminate(session.cancel_token()) {
         session.close();
         io.shutdown();

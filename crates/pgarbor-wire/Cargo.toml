@@ -19,6 +19,9 @@ rand = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
 [dev-dependencies]
 rcgen = { workspace = true }
 tempfile = { workspace = true }
