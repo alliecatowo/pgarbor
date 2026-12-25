@@ -58,11 +58,7 @@ use pgarbor_catalog::model::{GeneratedKind, IdentityKind};
 use pgarbor_common::{Oid, PgError, Result, SqlState};
 use pgarbor_sql::binder::stored::spell_out_row;
 use pgarbor_sql::ir::{
-    CaseArm, CaseExpr, NullTest, RowExpr,
-    AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate,
-    ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn,
-    TargetEntry, TargetTable,
-    WcoKind, WCO_SYSTEM_COLUMNS,
+    CaseArm, CaseExpr, NullTest, RowExpr, AssignTarget, Assignment, BoundCreateTableAs, BoundCte, BoundDelete, BoundExpr, BoundInsert, BoundQuery, BoundStatement, BoundUpdate, ColumnRef, ConflictAction, ExprKind, FieldSelect, FromItem, InsertSource, Overriding, RangeEntry, RangeKind, SubLink, SubLinkKind, TargetColumn, TargetEntry, TargetTable, WcoKind, WCO_SYSTEM_COLUMNS, BoundSelect,
 };
 use pgarbor_types::{Datum, TypeId};
 
@@ -108,12 +104,77 @@ pub fn plan_insert(st: &mut PlannerState, ins: &BoundInsert) -> Result<PlanNode>
 
 /// UPDATE.
 pub fn plan_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<PlanNode> {
-    with_ctes(st, &upd.ctes, |st| in_level(st, &upd.range_table, |st| plan_update_inner(st, upd)))
+    with_ctes(st, &upd.ctes, |st| {
+        let pulled = pull_up_update(st, upd)?;
+        let upd = pulled.as_ref().unwrap_or(upd);
+        in_level(st, &upd.range_table, |st| {
+            crate::placeholder::register(st, &upd.range_table)?;
+            plan_update_inner(st, upd)
+        })
+    })
 }
 
 /// DELETE.
 pub fn plan_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<PlanNode> {
-    with_ctes(st, &del.ctes, |st| in_level(st, &del.range_table, |st| plan_delete_inner(st, del)))
+    with_ctes(st, &del.ctes, |st| {
+        let pulled = pull_up_delete(st, del)?;
+        let del = pulled.as_ref().unwrap_or(del);
+        in_level(st, &del.range_table, |st| {
+            crate::placeholder::register(st, &del.range_table)?;
+            plan_delete_inner(st, del)
+        })
+    })
+}
+
+/// The simple sub-queries of `FROM` / `USING` become part of the statement (PG `pull_up_subqueries`, which treats them as
+/// those of a `SELECT`; the result relation is not in the join tree it walks). `exprs` are the other expressions of the
+/// statement, which `perform_pullup_replace_vars` rewrites with the conditions.
+fn pull_up_sources(
+    st: &mut PlannerState,
+    entries: &mut Vec<RangeEntry>,
+    from: &mut Vec<FromItem>,
+    where_: &mut Option<BoundExpr>,
+    exprs: Vec<&mut BoundExpr>,
+) -> Result<bool> {
+    if from.is_empty() {
+        return Ok(false);
+    }
+    let mut sel = BoundSelect::empty();
+    sel.range_table = entries.clone();
+    sel.from = from.clone();
+    sel.where_ = where_.clone();
+    sel.target_list =
+        exprs.iter().map(|e| TargetEntry { expr: (**e).clone(), name: String::new(), junk: false, origin: None }).collect();
+    let Some(out) = crate::pull_up::pull_up_subqueries(st, &sel)? else { return Ok(false) };
+    // The input of UPDATE and DELETE computes no value below an outer join (PG `PlaceHolderVar`): such a sub-query stays.
+    if out.range_table.iter().any(|e| matches!(&e.kind, RangeKind::Computed { exprs, .. } if !exprs.is_empty())) {
+        return Ok(false);
+    }
+    for (e, t) in exprs.into_iter().zip(out.target_list) {
+        *e = t.expr;
+    }
+    (*entries, *from, *where_) = (out.range_table, out.from, out.where_);
+    Ok(true)
+}
+
+fn pull_up_update(st: &mut PlannerState, upd: &BoundUpdate) -> Result<Option<BoundUpdate>> {
+    if upd.from.is_empty() {
+        return Ok(None);
+    }
+    let mut out = upd.clone();
+    let exprs = out.assignments.iter_mut().map(|a| &mut a.value).chain(out.returning.iter_mut().map(|t| &mut t.expr)).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.from, &mut out.where_, exprs)?;
+    Ok(pulled.then_some(out))
+}
+
+fn pull_up_delete(st: &mut PlannerState, del: &BoundDelete) -> Result<Option<BoundDelete>> {
+    if del.using.is_empty() {
+        return Ok(None);
+    }
+    let mut out = del.clone();
+    let exprs = out.returning.iter_mut().map(|t| &mut t.expr).collect();
+    let pulled = pull_up_sources(st, &mut out.range_table, &mut out.using, &mut out.where_, exprs)?;
+    Ok(pulled.then_some(out))
 }
 
 /// CREATE TABLE AS source query.
