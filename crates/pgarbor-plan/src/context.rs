@@ -200,6 +200,9 @@ pub struct PlannerState<'a> {
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
     pub subplans: Vec<SubPlanDef>,
+    /// Inlined `ANY`/`ALL` test expressions for EXPLAIN, keyed by `plan_id` (with `Param(0)` standing
+    /// for `(plan).col1`). Stored here rather than on `SubPlanDef` to avoid widening its literal shape.
+    pub subplan_tests: HashMap<u32, BoundExpr>,
     /// Next 0-based PG `glob->subplans` sequence number (shared between sub-plans and materialized CTEs).
     pub next_plan_num: u32,
     /// CTEs planned so far (index = `cte_id`).
@@ -212,6 +215,13 @@ pub struct PlannerState<'a> {
     pub converted: Vec<(u32, BoundExpr, BoundExpr)>,
     /// Sub-links planned before their node is made, so that a path can be costed with them: level, as written, planned.
     pub(crate) preplanned: Vec<(u32, BoundExpr, BoundExpr)>,
+    /// Preplanned `GROUPING(...)` argument expressions `(level, nested, written_arg, planned_arg)` allocated
+    /// before `compute_keys` so `GROUPING`'s own sub-plans get PG's earlier `SubPlan N` numbers
+    /// without being stolen by grouping keys. `nested` distinguishes `GROUPING(...)` inside a
+    /// compound expression (e.g. `CASE WHEN GROUPING(...) = 0`) from a top-level target entry.
+    pub(crate) grouping_subplans: Vec<(u32, bool, BoundExpr, BoundExpr)>,
+    /// True while processing sub-links inside `GroupingExpr::exprs` so they never collide with `preplanned`.
+    pub(crate) in_grouping: bool,
     /// Set while a row comparison with a sub-select is planned: the sub-plan its fields read, once one of them
     /// has been planned.
     pub(crate) row_shared: Option<Option<(std::sync::Arc<pgarbor_sql::ir::BoundQuery>, pgarbor_sql::ir::SubPlanRef)>>,
@@ -337,6 +347,7 @@ impl<'a> PlannerState<'a> {
             below: Below::default(),
             ctx,
             subplans: Vec::new(),
+            subplan_tests: HashMap::new(),
             next_plan_num: 0,
             initplan_cost: 0.0,
             recursion_seeds: Default::default(),
@@ -344,6 +355,8 @@ impl<'a> PlannerState<'a> {
             cte_binds: Vec::new(),
             converted: Vec::new(),
             preplanned: Vec::new(),
+            grouping_subplans: Vec::new(),
+            in_grouping: false,
             row_shared: None,
             planning_ahead: false,
             wanted: None,

@@ -309,6 +309,14 @@ struct References<'f> {
 
 impl References<'_> {
     fn visit(&mut self, e: &mut BoundExpr, depth: u32, at: Seen) -> Result<bool> {
+        if let ExprKind::Grouping(g) = &mut e.kind {
+            if g.levels_up == depth {
+                for expr in &mut g.exprs {
+                    walk_expr(expr, 0, &mut |inner, d| self.visit(inner, d, at))?;
+                }
+            }
+            return Ok(false);
+        }
         let ExprKind::Column(c) = &e.kind else { return Ok(false) };
         if c.levels_up != depth || c.rt_index != self.rt {
             return Ok(false);
@@ -883,6 +891,7 @@ mod tests {
                         expr: BoundExpr::new(
                             ExprKind::Grouping(Box::new(pgarbor_sql::ir::GroupingExpr {
                                 args: vec![0],
+                                exprs: Vec::new(),
                                 mask_slot: None,
                                 levels_up: 1,
                             })),
@@ -999,5 +1008,41 @@ mod tests {
             assert!(out.range_table.iter().all(|r| r.alias != "*RESULT*"));
             Ok(())
         })
+    }
+
+    #[test]
+    fn references_visit_descends_into_grouping_exprs() -> Result<()> {
+        let mut grp = BoundExpr::new(
+            ExprKind::Grouping(Box::new(pgarbor_sql::ir::GroupingExpr {
+                args: vec![0],
+                exprs: vec![BoundExpr::column(0, 2, 1, TypeId::INT4)],
+                mask_slot: None,
+                levels_up: 0,
+            })),
+            TypeId::INT4,
+        );
+        let mut hits = 0usize;
+        let mut refs = References {
+            rt: 2,
+            f: &mut |e, depth, _| {
+                assert_eq!(depth, 0);
+                assert!(matches!(&e.kind, ExprKind::Column(c) if c.rt_index == 2 && c.attnum == 1));
+                hits += 1;
+                Ok(false)
+            },
+        };
+        refs.visit(&mut grp, 0, Seen::Plain)?;
+        assert_eq!(hits, 1);
+
+        let mut other = References {
+            rt: 9,
+            f: &mut |_, _, _| {
+                hits += 1;
+                Ok(false)
+            },
+        };
+        other.visit(&mut grp, 0, Seen::Plain)?;
+        assert_eq!(hits, 1);
+        Ok(())
     }
 }

@@ -687,6 +687,7 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
     let level = aggregate_level(&bound, None)?;
     let owner = b.scopes.len().checked_sub(level as usize + 1).ok_or_else(|| PgError::internal("GROUPING owner scope missing"))?;
     let mut idxs: Vec<usize> = Vec::with_capacity(args.len());
+    let mut own_exprs: Vec<BoundExpr> = Vec::with_capacity(args.len());
     for (mut arg, arg_pos) in args {
         if level > 0 {
             walk_expr(&mut arg, 0, &mut |e, depth| {
@@ -698,6 +699,7 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
                 Ok(false)
             })?;
         }
+        own_exprs.push(arg.clone());
         let scope = b.scopes.get_mut(owner).ok_or_else(|| PgError::internal("GROUPING owner scope missing"))?;
         let found = scope.pending_grouping.iter().position(|x| *x == arg);
         let idx = match found {
@@ -718,7 +720,7 @@ pub fn bind_grouping(b: &mut Binder, f: &Function, ec: ExprCtx) -> Result<BoundE
         }
         scope.has_aggs = true;
     }
-    let grouping = GroupingExpr { args: idxs, mask_slot: None, levels_up: level };
+    let grouping = GroupingExpr { args: idxs, exprs: own_exprs, mask_slot: None, levels_up: level };
     Ok(BoundExpr::new(ExprKind::Grouping(Box::new(grouping)), TypeId::INT4))
 }
 

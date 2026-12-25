@@ -339,7 +339,8 @@ fn translate_step(node: BoundExpr, ctx: &Ctx<'_>) -> Result<(BoundExpr, bool)> {
         }
         ExprKind::Grouping(g) => {
             let args = g.args.clone();
-            return Ok((grouping_expr(args, ctx)?, false));
+            let exprs = g.exprs.clone();
+            return Ok((grouping_expr(args, exprs, ctx)?, false));
         }
         ExprKind::SetToDefault { .. } => {
             return Err(PgError::new(SqlState::SYNTAX_ERROR, "DEFAULT is not allowed in this context"));
@@ -454,12 +455,12 @@ fn system_column_name(attnum: i16) -> &'static str {
 }
 
 /// `GROUPING(args)` evaluated over an aggregate's output (PG `set_upper_references`, `Grouping`).
-fn grouping_expr(args: Vec<usize>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
+fn grouping_expr(args: Vec<usize>, exprs: Vec<BoundExpr>, ctx: &Ctx<'_>) -> Result<BoundExpr> {
     match ctx.grouping {
         GroupingMode::Absent => Err(PgError::internal("GROUPING is not allowed in this context")),
         GroupingMode::Zero => Ok(BoundExpr::constant(Datum::Int4(0), TypeId::INT4)),
         GroupingMode::Slot(slot) => Ok(BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args, mask_slot: Some(slot), levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args, exprs, mask_slot: Some(slot), levels_up: 0 })),
             TypeId::INT4,
         )),
     }
@@ -1398,7 +1399,7 @@ mod tests {
         );
         agg.vars = vec![col(1, 1), agg_expr.clone()];
         let grouping = BoundExpr::new(
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: None, levels_up: 0 })),
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], exprs: Vec::new(), mask_slot: None, levels_up: 0 })),
             TypeId::INT4,
         );
         let root = project(agg, vec![agg_expr.clone(), grouping], outs(2));
@@ -1410,7 +1411,7 @@ mod tests {
         assert_eq!(p.exprs[0].kind, ExprKind::InputRef(1));
         assert_eq!(
             p.exprs[1].kind,
-            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], mask_slot: Some(2), levels_up: 0 }))
+            ExprKind::Grouping(Box::new(GroupingExpr { args: vec![0], exprs: Vec::new(), mask_slot: Some(2), levels_up: 0 }))
         );
         let NodeKind::Aggregate(a) = &p.input.kind else {
             panic!("input is not an aggregate");
@@ -1879,5 +1880,64 @@ mod tests {
         // Mismatched node type vs default type must stay wrapped.
         let diff_ty = mk_case(x.clone(), false, x, TypeId::TEXT);
         assert_eq!(unwrap_redundant_null_case(diff_ty.clone()), diff_ty);
+    }
+
+    #[test]
+    fn grouping_expr_preserves_exprs_through_finalize() {
+        let s = scan(1, 2);
+        let agg_expr = count_expr(col(1, 2));
+        let mut agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                strategy: AggStrategy::Hashed,
+                split: Default::default(),
+                input: s,
+                group_keys: vec![col(1, 1)],
+                aggs: vec![AggCall {
+                    agg: 2108,
+                    name: "sum".into(),
+                    args: vec![col(1, 2)],
+                    direct_args: Vec::new(),
+                    distinct: false,
+                    filter: None,
+                    order_by: Vec::new(),
+                    star: false,
+                    result_type: TypeId::INT8,
+                    arg_types: vec![TypeId::INT4],
+                }],
+                grouping_sets: Some(vec![vec![0], vec![]]),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                expected_groups: vec![1.0],
+                having: None,
+            })),
+            outs(3),
+        );
+        agg.vars = vec![col(1, 1), agg_expr];
+        let carried = vec![BoundExpr::constant(Datum::Int4(42), TypeId::INT4)];
+        let grouping = BoundExpr::new(
+            ExprKind::Grouping(Box::new(GroupingExpr {
+                args: vec![0],
+                exprs: carried.clone(),
+                mask_slot: None,
+                levels_up: 0,
+            })),
+            TypeId::INT4,
+        );
+        let root = project(agg, vec![grouping], outs(1));
+        let mut plan = plan_of(root);
+        finalize(&mut plan).expect("finalize");
+        let NodeKind::Project(p) = &plan.root.kind else {
+            panic!("root is not a project");
+        };
+        assert_eq!(
+            p.exprs[0].kind,
+            ExprKind::Grouping(Box::new(GroupingExpr {
+                args: vec![0],
+                exprs: carried,
+                mask_slot: Some(2),
+                levels_up: 0,
+            }))
+        );
     }
 }

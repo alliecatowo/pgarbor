@@ -545,6 +545,17 @@ impl ColumnNamer for PropNamer<'_, '_> {
                 let fields: Vec<String> = (1i16..).zip(columns).map(|(attnum, _)| self.base.column(&ColumnRef { attnum, ..*col })).collect::<Option<_>>()?;
                 return Some(format!("ROW({})", fields.join(", ")));
             }
+            // PG `EXPLAIN` wraps a whole-row Var of a partitioned table with live child partitions as
+            // `((t1.*)::pagg_tab1)` (`ConvertRowtypeExpr`, `partition_aggregate:490`).
+            if let Some(&rel_oid) = self.st.range_tables.get(&(self.sc.level, col.rt_index))
+                && self.st.ctx.env.snapshot().is_partitioned(rel_oid)
+                && self.st.append_rels.iter().any(|((lvl, _), ar)| *lvl == self.sc.level && ar.parent == col.rt_index)
+                && let Some(rel) = self.st.ctx.env.snapshot().relation(rel_oid)
+                && rel.rowtype != 0
+                && let Ok(ty_name) = pgarbor_types::names::format_type(self.st.ctx.env, rel.rowtype, -1)
+            {
+                return Some(format!("(({alias}.*)::{ty_name})"));
+            }
             return Some(format!("{alias}.*"));
         }
         let system = match col.attnum {
@@ -575,6 +586,9 @@ impl ColumnNamer for PropNamer<'_, '_> {
     fn subplan_is_initplan(&self, plan_id: u32) -> Option<bool> {
         let def = self.st.subplans.get(plan_id as usize)?;
         Some(def.is_initplan && !matches!(def.kind, SubLinkKind::Any | SubLinkKind::All))
+    }
+    fn subplan_test(&self, plan_id: u32) -> Option<&BoundExpr> {
+        self.st.subplan_tests.get(&plan_id)
     }
     fn dummy_record_fields(&self) -> bool {
         self.sc.level == 0 && self.st.scratch.contains_key(DUMMY_SINGLE_REL)
@@ -667,10 +681,33 @@ fn render_with_windows(
 fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, Vec<String>)> {
     let names = st.range_names.get(level as usize).map(Vec::as_slice).unwrap_or_default();
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    collect_ranges(st, e, names, level, &mut out);
+    out
+}
+
+fn collect_ranges(
+    st: &PlannerState<'_>,
+    e: &BoundExpr,
+    names: &[(String, Vec<String>)],
+    level: u32,
+    out: &mut Vec<(String, Vec<String>)>,
+) {
     e.walk(&mut |part| {
         let (rt_index, levels_up) = match &part.kind {
             ExprKind::Column(c) => (c.rt_index, c.levels_up),
             ExprKind::SqlValue(pgarbor_sql::ir::SqlValueOp::LostColumn { rt_index, levels_up, .. }) => (*rt_index, *levels_up),
+            ExprKind::Grouping(g) => {
+                for arg in &g.exprs {
+                    collect_ranges(st, arg, names, level, out);
+                }
+                return true;
+            }
+            ExprKind::SubPlan(sp) => {
+                if let Some(inlined) = st.subplan_tests.get(&sp.plan_id) {
+                    collect_ranges(st, inlined, names, level, out);
+                }
+                return true;
+            }
             _ => return true,
         };
         let place = |rt: u32| (rt as usize).checked_sub(1).filter(|at| *at < names.len());
@@ -690,7 +727,6 @@ fn ranges_of(st: &PlannerState<'_>, e: &BoundExpr, level: u32) -> Vec<(String, V
         }
         true
     });
-    out
 }
 
 fn render_all(st: &PlannerState<'_>, exprs: &[BoundExpr], sc: Scope<'_>) -> Result<Vec<String>> {
@@ -1106,6 +1142,14 @@ fn agg_key_props(st: &PlannerState<'_>, props: &mut Vec<Prop>, a: &AggregateNode
             }
         }
     } else if !a.group_keys.is_empty() {
+        let skip_single_initplan = a.strategy == AggStrategy::Sorted
+            && a.aggs.is_empty()
+            && a.group_keys.len() == 1
+            && matches!(&a.group_keys[0].kind, ExprKind::SubPlan(sp)
+                if st.subplans.get(sp.plan_id as usize).is_some_and(|d| d.is_initplan && !matches!(d.kind, SubLinkKind::Any | SubLinkKind::All)));
+        if skip_single_initplan {
+            return Ok(());
+        }
         let mut items: Vec<String> = Vec::with_capacity(a.group_keys.len());
         let stored: Vec<usize> = (0..a.group_keys.len()).collect();
         let sequence = if a.key_order.is_empty() { &stored } else { &a.key_order };
@@ -1692,16 +1736,33 @@ fn ann(
                 }
                 let (level, rt_index, merged) = (scan.level, scan.rt_index, scan.merged);
                 pend.merged = merged;
-                pend.scans.push(HiddenScan { level, rt_index, merged, vars: node.vars.clone(), exprs: exprs.clone(), within });
+                let in_merge = pend.merge_cols.is_some();
+                if !in_merge || merged {
+                    pend.scans.push(HiddenScan { level, rt_index, merged, vars: node.vars.clone(), exprs: exprs.clone(), within });
+                }
                 let mut given = ann(st, input, pend, outer, visited)?;
-                let value = |(v, e): (&BoundExpr, &BoundExpr)| {
-                    let known = given.out.iter().find(|k| k.level == within && k.expr == *e)?;
-                    Some(Known { level, expr: v.clone(), ..known.clone() })
-                };
-                given.out = node.vars.iter().zip(&exprs).filter_map(value).collect();
+                if in_merge && !merged {
+                    given.out = Vec::new();
+                } else {
+                    let value = |(v, e): (&BoundExpr, &BoundExpr)| {
+                        let known = given.out.iter().find(|k| k.level == within && k.expr == *e)?;
+                        Some(Known { level, expr: v.clone(), ..known.clone() })
+                    };
+                    given.out = node.vars.iter().zip(&exprs).filter_map(value).collect();
+                }
                 given
             } else {
                 let named = computed_columns(st, within, &node.vars, &exprs);
+                let grouping_planned: Vec<(BoundExpr, BoundExpr)> = node
+                    .vars
+                    .iter()
+                    .zip(&exprs)
+                    .filter(|(v, e)| {
+                        v != e
+                            && v.any(&mut |x| matches!(&x.kind, ExprKind::Grouping(g) if g.exprs.iter().any(crate::subplan::has_sublink)))
+                    })
+                    .map(|(v, e)| (v.clone(), e.clone()))
+                    .collect();
                 if !drops_junk && pend.output.is_none() {
                     let output = if is_plain_scan(input) {
                         exprs
@@ -1718,6 +1779,22 @@ fn ann(
                         exprs
                     };
                     pend.output = Some((output, within));
+                } else if let Some((existing, _)) = &mut pend.output {
+                    // Preserve planned SubPlan IDs inside `GroupingExpr::exprs` when an upper
+                    // junk-dropping `Project` passed `Project #1`'s unresolved `vars` (`groupingsets:599`).
+                    for o in existing.iter_mut() {
+                        if let ExprKind::Grouping(og) = &o.kind
+                            && og.exprs.iter().any(crate::subplan::has_sublink)
+                            && let Some(planned) = exprs.iter().find(|e| {
+                                matches!(&e.kind, ExprKind::Grouping(eg)
+                                    if eg.args == og.args
+                                        && !eg.exprs.is_empty()
+                                        && eg.exprs.iter().any(|x| x.any(&mut |p| matches!(p.kind, ExprKind::SubPlan(_)))))
+                            })
+                        {
+                            *o = planned.clone();
+                        }
+                    }
                 }
                 let merged = std::mem::take(&mut pend.merged);
                 let mut given = ann(st, input, pend, outer, visited)?;
@@ -1737,6 +1814,10 @@ fn ann(
                         let (bare, qualified) = both_texts(st, &e, scope, &given.windows)?;
                         let texts = if matches!(e.kind, ExprKind::Column(_)) { (bare, qualified) } else { (format!("({bare})"), format!("({qualified})")) };
                         out.push(Known { level: within, expr: v, bare: texts.0, qualified: texts.1 });
+                    }
+                    for (v, e) in grouping_planned {
+                        let (bare, qualified) = both_texts(st, &e, scope, &given.windows)?;
+                        out.push(Known { level: within, expr: v, bare: format!("({bare})"), qualified: format!("({qualified})") });
                     }
                     out.extend(values_of(st, &node.vars, &given.out, scope, &given.windows, &|_| true)?);
                     out
@@ -2306,7 +2387,8 @@ fn dml_join_output(
         for (_, value) in sorted {
             push_unique(&mut output, over_input(value, &m.input));
         }
-        // PG's INSTEAD OF trigger join carries the view's whole-row tuple as `ROW(col1, col2, ...)`.
+        // PG's INSTEAD OF trigger join carries the view's whole-row tuple as `ROW(col1, col2, ...)`,
+        // followed by base-table row identities (`foo.ctid, joinme.ctid, foo.tableoid` in `returning:782`).
         let ncols = m.target.meta.columns.len();
         let row_args: Vec<BoundExpr> = m.input.vars.iter().take(ncols).cloned().collect();
         if !row_args.is_empty() && row_args.len() == ncols {
@@ -2325,7 +2407,38 @@ fn dml_join_output(
                 ),
             );
         }
-        let needed = columns_of(&output);
+        for v in &child.vars {
+            if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::planner::ROWID_ATTNUM) {
+                push_unique(&mut output, v.clone());
+            }
+        }
+        for v in &child.vars {
+            if matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == crate::build_dml::TABLEOID_ATTNUM) {
+                push_unique(&mut output, v.clone());
+            }
+        }
+        let mut needed = columns_of(&output);
+        let mut add_expr = |e: &BoundExpr| {
+            for c in columns_of(std::slice::from_ref(e)) {
+                if !needed.contains(&c) {
+                    needed.push(c);
+                }
+            }
+        };
+        match &child.kind {
+            NodeKind::NestedLoop(n) => {
+                if let Some(q) = &n.qual { add_expr(q); }
+            }
+            NodeKind::HashJoin(h) => {
+                for k in h.outer_keys.iter().chain(&h.inner_keys) { add_expr(k); }
+                if let Some(q) = &h.qual { add_expr(q); }
+            }
+            NodeKind::MergeJoin(mj) => {
+                for k in mj.left_keys.iter().chain(&mj.right_keys) { add_expr(&k.expr); }
+                if let Some(q) = &mj.qual { add_expr(q); }
+            }
+            _ => {}
+        }
         return Some((output, needed));
     }
     let rowid = m.input.vars.get(m.rowid_slot? as usize)?.clone();
@@ -2377,6 +2490,14 @@ fn dml_join_output(
             });
         }
     }
+    // Non-table `FROM`/`USING` relations (e.g. `wcte` in `with:3622,3637`) carry `ROW_MARK_COPY` whole-row output.
+    if m.op == ModifyOp::Delete && m.returning.is_empty() {
+        let mut copy_rts = Vec::new();
+        collect_copy_rowmark_rts(child, m.target.rt, &mut copy_rts);
+        for rt in copy_rts {
+            push_unique(&mut output, BoundExpr::column(0, rt, 0, TypeId::of(pgarbor_types::oids::RECORD)));
+        }
+    }
     // Carry any `tableoid` already present in `child.vars` (or needed for an inherited target) plus `rowid`.
     if inherited {
         push_unique(&mut output, BoundExpr::column(0, rowid_col.rt_index, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
@@ -2422,14 +2543,92 @@ fn dml_join_output(
     Some((output, needed))
 }
 
+/// Collect range entries of non-table `FROM`/`USING` scans (`CteScan`, `SubqueryScan`, `ValuesScan`,
+/// `FunctionScan`) under `node` that require a `ROW_MARK_COPY` whole-row output (`wcte.*`).
+fn collect_copy_rowmark_rts(node: &PlanNode, target_rt: u32, out: &mut Vec<u32>) {
+    match &node.kind {
+        NodeKind::CteScan(_) | NodeKind::ValuesScan(_) | NodeKind::FunctionScan(_) => {
+            for v in &node.vars {
+                if let ExprKind::Column(c) = &v.kind
+                    && c.levels_up == 0
+                    && c.rt_index != target_rt
+                    && c.attnum > 0
+                    && !out.contains(&c.rt_index)
+                {
+                    out.push(c.rt_index);
+                }
+            }
+        }
+        NodeKind::Project(p) if p.scan.is_some() => {
+            for v in &node.vars {
+                if let ExprKind::Column(c) = &v.kind
+                    && c.levels_up == 0
+                    && c.rt_index != target_rt
+                    && c.attnum > 0
+                    && !out.contains(&c.rt_index)
+                {
+                    out.push(c.rt_index);
+                }
+            }
+        }
+        _ => {
+            for child in node.children() {
+                collect_copy_rowmark_rts(child, target_rt, out);
+            }
+        }
+    }
+}
+
 /// Filter `needed` to columns exposed by `child.vars`, plus any columns read by `child`'s own join/scan quals.
-fn dml_child_cols(child: &PlanNode, needed: &[BoundExpr]) -> Vec<BoundExpr> {
+fn dml_child_cols(st: &PlannerState<'_>, child: &PlanNode, needed: &[BoundExpr]) -> Vec<BoundExpr> {
+    let level = terms_level(child);
     let mut out: Vec<BoundExpr> = Vec::new();
+    let resolve_var = |e: &BoundExpr| -> Option<BoundExpr> {
+        if child.vars.contains(e) {
+            return Some(e.clone());
+        }
+        let ExprKind::Column(ec) = &e.kind else { return None };
+        if ec.levels_up != 0 {
+            return None;
+        }
+        if ec.attnum == 0 {
+            let has_rt = child.vars.iter().any(|v| {
+                matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == ec.rt_index && vc.attnum > 0)
+            });
+            return has_rt.then(|| e.clone());
+        }
+        // Match inheritance/partition child scans back to the parent `rt_index` in `needed`.
+        for v in &child.vars {
+            let ExprKind::Column(vc) = &v.kind else { continue };
+            if vc.levels_up != 0 || vc.attnum != ec.attnum {
+                continue;
+            }
+            if st.append_rels.get(&(level, vc.rt_index)).is_some_and(|ar| ar.parent == ec.rt_index) {
+                return Some(v.clone());
+            }
+        }
+        None
+    };
     let push_unique = |dst: &mut Vec<BoundExpr>, e: &BoundExpr| {
-        if child.vars.contains(e) && !dst.contains(e) {
-            dst.push(e.clone());
+        if let Some(resolved) = resolve_var(e)
+            && !dst.contains(&resolved)
+        {
+            dst.push(resolved);
         }
     };
+    let is_child_rel = child.vars.iter().any(|v| {
+        matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0
+            && (st.append_rels.contains_key(&(level, vc.rt_index))
+                || st.append_rels.values().any(|ar| ar.parent == vc.rt_index)))
+    });
+    if is_child_rel {
+        // PG puts non-system join/filter columns before `tableoid`/`ctid` on inheritance child scans (`with:3637`).
+        for c in needed {
+            if matches!(&c.kind, ExprKind::Column(ec) if ec.attnum > 0) {
+                push_unique(&mut out, c);
+            }
+        }
+    }
     for c in needed {
         push_unique(&mut out, c);
     }
@@ -2487,9 +2686,7 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
     }
     let vars = &m.input.vars;
     let marker_expr = vars.get(spec.source_marker_slot as usize)?;
-    if !matches!(&marker_expr.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM) {
-        return None;
-    }
+    let has_table_marker = matches!(&marker_expr.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM);
     let has_members = !m.target.members.is_empty();
     let partitioned = has_members || m.target.meta.kind == pgarbor_catalog::model::RelKind::PartitionedTable;
     let rowid_rt = m.rowid_slot.and_then(|slot| vars.get(slot as usize)).and_then(|v| match &v.kind {
@@ -2510,6 +2707,39 @@ fn dml_merge_output(m: &crate::plan::ModifyTableNode) -> Option<(Vec<BoundExpr>,
         && let Some(rowid) = vars.get(slot as usize)
     {
         push_unique(&mut output, rowid);
+    }
+    if !has_table_marker {
+        // Non-table MERGE source (`SubqueryScan`, `CteScan`, ...): PG emits source columns followed
+        // by whole-row `src.*` (`with:3241, 3290, 3334`).
+        let mut src_rts: Vec<u32> = Vec::new();
+        for v in vars {
+            if let ExprKind::Column(c) = &v.kind
+                && c.levels_up == 0
+                && c.attnum > 0
+                && c.rt_index != m.target.rt
+                && Some(c.rt_index) != rowid_rt
+            {
+                push_unique(&mut output, v);
+                if !src_rts.contains(&c.rt_index) {
+                    src_rts.push(c.rt_index);
+                }
+            }
+        }
+        for rt in src_rts {
+            push_unique(&mut output, &BoundExpr::column(0, rt, 0, TypeId::of(pgarbor_types::oids::RECORD)));
+        }
+        let mut join_cols: Vec<BoundExpr> = Vec::new();
+        if let Some(on) = &spec.on_condition {
+            on.walk(&mut |x: &BoundExpr| {
+                if let ExprKind::InputRef(slot) = &x.kind
+                    && let Some(v) = vars.get(*slot as usize)
+                {
+                    push_unique(&mut join_cols, v);
+                }
+                true
+            });
+        }
+        return (!output.is_empty()).then_some((output, join_cols, partitioned));
     }
     let collect_expr = |e: &BoundExpr, dst: &mut Vec<BoundExpr>, skip_target_data: bool| {
         e.walk(&mut |x: &BoundExpr| {
@@ -2567,6 +2797,8 @@ fn merge_child_output(child: &PlanNode, merge_out: &[BoundExpr], join_cols: &[Bo
     let mut out = Vec::new();
     let child_has = |e: &BoundExpr| {
         child.vars.contains(e)
+            || matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum == 0
+                && child.vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum > 0)))
             || matches!(&e.kind, ExprKind::Column(c) if c.attnum == crate::build_dml::TABLEOID_ATTNUM
                 && child.vars.iter().any(|v| matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == crate::planner::ROWID_ATTNUM)))
     };
@@ -2658,7 +2890,7 @@ fn ann_shown(
     };
     let is_join = matches!(&node.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_));
     let propagates_merge = is_join || matches!(&node.kind, NodeKind::Sort(_));
-    let propagates_dml = propagates_merge || matches!(&node.kind, NodeKind::Materialize(_) | NodeKind::Memoize(_));
+    let propagates_dml = propagates_merge || matches!(&node.kind, NodeKind::Materialize(_) | NodeKind::Memoize(_) | NodeKind::Append(_));
     let own_grouping_sets = matches!(&node.kind, NodeKind::Aggregate(a) if a.grouping_sets.is_some());
     // Under a grouping-sets `GroupAggregate`, PG includes constant grouping sort keys in the
     // `Sort` node's `Output:` (parenthesized) and its scan child's `Output:` (bare).
@@ -2869,7 +3101,7 @@ fn ann_shown(
                     merged_needed.push(c.clone());
                 }
             }
-            let cols = dml_child_cols(child, &merged_needed);
+            let cols = dml_child_cols(st, child, &merged_needed);
             if !cols.is_empty() {
                 child_pend.output = Some((cols, terms_level(child)));
             }
@@ -2954,6 +3186,16 @@ fn ann_shown(
     for scan in std::mem::take(&mut pend.scans).iter().rev() {
         note_terms(st, scan, Scope { level: scan.within, qualify, outer: outer.as_slice(), below: &under, reads }, &windows)?;
     }
+    if pend.merge_cols.is_some()
+        && let NodeKind::Project(p) = &node.kind
+        && matches!(p.shown, Some(ShownProject::Subquery { .. }))
+    {
+        for v in &node.vars {
+            if let ExprKind::Column(c) = &v.kind && c.levels_up == 0 {
+                st.result_outputs.remove(&(level, c.rt_index));
+            }
+        }
+    }
     let mut props = node_props(st, node, &pend, outer.as_slice(), &under, &input, &windows)?;
     if push_gather_target
         && let Some((exprs, _)) = &pend.output
@@ -2984,7 +3226,7 @@ fn ann_shown(
         if let Some(items) = ordered_inner {
             props.push(Prop { key: HASH_OUTPUT.into(), value: PropValue::List(items) });
         } else {
-            props.extend(hash_output(st, &h.inner, scope, pend.dml_cols.is_some())?);
+            props.extend(hash_output(st, &h.inner, scope, pend.dml_cols.is_some() || pend.merge_cols.is_some())?);
         }
     }
     // Preserve internal planner-to-parallelize marker props across EXPLAIN annotation.
@@ -3005,7 +3247,13 @@ fn ann_shown(
         _ => true,
     };
     let scope = Scope { level, qualify, outer: outer.as_slice(), below: &under, reads: false };
-    let mut out = values_of(st, &node.vars, &under, scope, &windows, &computed)?;
+    let mut out = if pend.merge_cols.is_some()
+        && matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })))
+    {
+        Vec::new()
+    } else {
+        values_of(st, &node.vars, &under, scope, &windows, &computed)?
+    };
     if matches!(&node.kind, NodeKind::Aggregate(a) if a.split == AggSplit::Partial) {
         for known in &mut out {
             if matches!(known.expr.kind, ExprKind::Aggref(_)) {
@@ -3253,6 +3501,10 @@ fn node_props(
             let scope_below = if is_final_agg {
                 final_below = sc_up.below.iter().filter(|k| !matches!(k.expr.kind, ExprKind::Aggref(_))).cloned().collect();
                 final_below.as_slice()
+            } else if pend.merge_cols.is_some()
+                && matches!(&node.kind, NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Subquery { .. })))
+            {
+                &[]
             } else {
                 sc_up.below
             };
@@ -3295,6 +3547,83 @@ fn node_props(
                 items.push(text);
             }
             if !items.is_empty() {
+                if let NodeKind::Aggregate(a) = &node.kind
+                    && a.strategy == AggStrategy::Sorted
+                    && a.grouping_sets.is_none()
+                {
+                    for key in &a.group_keys {
+                        if !key.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_))) {
+                            continue;
+                        }
+                        let text = render_with_windows(st, key, scope, windows.to_vec())?;
+                        // PG wraps a resjunk SubPlan group key in `GroupAggregate`'s `Output:` (`groupingsets:599,632`).
+                        let wrapped = if !text.starts_with("((") && (matches!(&key.kind, ExprKind::SubPlan(_)) || !encloses_whole(&text)) {
+                            format!("({text})")
+                        } else {
+                            text
+                        };
+                        let already = exprs.iter().any(|e| e == key) || items.iter().any(|it| *it == wrapped);
+                        if !already {
+                            items.push(wrapped);
+                        }
+                    }
+                }
+                if matches!(&node.kind, NodeKind::SeqScan(_)) {
+                    let mut extra_cols: Vec<BoundExpr> = Vec::new();
+                    for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
+                        e.walk(&mut |x: &BoundExpr| {
+                            if let ExprKind::SubPlan(sp) = &x.kind {
+                                for arg in &sp.args {
+                                    if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
+                                        && !extra_cols.contains(arg)
+                                        && !exprs.contains(arg)
+                                    {
+                                        extra_cols.push(arg.clone());
+                                    }
+                                }
+                            }
+                            true
+                        });
+                    }
+                    for col in extra_cols {
+                        let text = render_with_windows(st, &col, scope, windows.to_vec())?;
+                        if !items.iter().any(|it| *it == text) {
+                            items.push(text);
+                        }
+                    }
+                }
+                if let NodeKind::Sort(s) = &node.kind
+                    && {
+                        let mut cur = &s.input;
+                        while let NodeKind::Project(p) = &cur.kind && p.shown.is_none() {
+                            cur = &p.input;
+                        }
+                        matches!(&cur.kind, NodeKind::SeqScan(_))
+                    }
+                {
+                    let mut extra_cols: Vec<BoundExpr> = Vec::new();
+                    for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
+                        e.walk(&mut |x: &BoundExpr| {
+                            if let ExprKind::SubPlan(sp) = &x.kind {
+                                for arg in &sp.args {
+                                    if matches!(&arg.kind, ExprKind::Column(c) if c.levels_up == 0 && c.attnum > 0)
+                                        && !extra_cols.contains(arg)
+                                        && !exprs.contains(arg)
+                                    {
+                                        extra_cols.push(arg.clone());
+                                    }
+                                }
+                            }
+                            true
+                        });
+                    }
+                    for col in extra_cols {
+                        let text = render_with_windows(st, &col, scope, windows.to_vec())?;
+                        if !items.iter().any(|it| *it == text) {
+                            items.push(text);
+                        }
+                    }
+                }
                 let wrap_merge_on_self = matches!(&node.kind, NodeKind::Sort(_)) && !pend.merge_sort_exprs.is_empty();
                 let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
                 let gs_sort_consts: Vec<BoundExpr> = if pend.wrap_const_sort {
@@ -4490,6 +4819,130 @@ mod tests {
         assert!(upd_const.contains("Output: matest0_1.tableoid, matest0_1.ctid"), "upd_const:\n{upd_const}");
         assert!(upd_const.contains("Output: matest0_2.tableoid, matest0_2.ctid"), "upd_const:\n{upd_const}");
         assert!(!upd_const.contains("ROW("), "upd_const:\n{upd_const}");
+    }
+
+    #[test]
+    fn wave11_11d_explain_shapes() {
+        let (mut kv, mut env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        for ddl in [
+            "create table int8_tbl (q1 int8, q2 int8)",
+            "create table gstest5 (id integer primary key, v integer)",
+            "create table pagg_tab1 (x int, y int) partition by range (x)",
+            "create table pagg_tab1_p1 partition of pagg_tab1 for values from (0) to (10)",
+            "create table pagg_tab1_p2 partition of pagg_tab1 for values from (10) to (20)",
+            "create table m (k int, v text)",
+            "create table a_star (class char, a int, aa int)",
+            "create table b_star (b text) inherits (a_star)",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = pgarbor_catalog::testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                pgarbor_sql::ir::BoundStatement::CreateIndex(s) => t.create_index(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("ddl");
+            env = next;
+        }
+
+        // groupingsets:599 & 632 (resjunk SubPlan group key + SubPlan arg column)
+        let gs599 = render_explain(
+            &env,
+            "select grouping(ss.x) from int8_tbl i1 cross join lateral (select (select i1.q1) as x) ss group by ss.x",
+            true,
+            |o| o.enable_hashagg = false,
+        );
+        assert!(gs599.contains("Output: GROUPING((SubPlan 1)), ((SubPlan 2))"), "gs599:\n{gs599}");
+        assert!(gs599.contains("Group Key: ((SubPlan 2))"), "gs599:\n{gs599}");
+        assert!(gs599.contains("Output: ((SubPlan 2)), i1.q1"), "gs599:\n{gs599}");
+        assert!(gs599.contains("Output: (SubPlan 2), i1.q1"), "gs599:\n{gs599}");
+
+        let gs632 = render_explain(
+            &env,
+            "select (select grouping(ss.x)) from int8_tbl i1 cross join lateral (select (select i1.q1) as x) ss group by ss.x",
+            true,
+            |o| o.enable_hashagg = false,
+        );
+        assert!(gs632.contains("Output: (SubPlan 2), ((SubPlan 3))"), "gs632:\n{gs632}");
+        assert!(gs632.contains("Group Key: ((SubPlan 3))"), "gs632:\n{gs632}");
+
+        // groupingsets:2363 (GroupAggregate instead of HashAggregate)
+        let gs2363 = render_explain(
+            &env,
+            "select (select grouping(v1)) from (values ((select 1))) v(v1) group by v1",
+            false,
+            |_| {},
+        );
+        assert!(gs2363.starts_with("GroupAggregate\n"), "gs2363:\n{gs2363}");
+        assert!(!gs2363.contains("Group Key:"), "gs2363:\n{gs2363}");
+
+        // groupingsets:2396 (GROUPING(SubPlan 1) and GROUPING(SubPlan 2) stay distinct)
+        let gs2396 = render_explain(
+            &env,
+            "select grouping((select t1.v from gstest5 t2 where id = t1.id)), \
+             (select t1.v from gstest5 t2 where id = t1.id) as s \
+             from gstest5 t1 group by grouping sets(v, s) \
+             order by case when grouping((select t1.v from gstest5 t2 where id = t1.id)) = 0 \
+             then (select t1.v from gstest5 t2 where id = t1.id) else null end nulls first",
+            true,
+            |_| {},
+        );
+        assert!(gs2396.contains("GROUPING((SubPlan 1))"), "gs2396:\n{gs2396}");
+        assert!(gs2396.contains("GROUPING((SubPlan 2))"), "gs2396:\n{gs2396}");
+        assert!(gs2396.contains("Hash Key: (SubPlan 3)"), "gs2396:\n{gs2396}");
+
+        // partition_aggregate:490 (live partitioned whole-row cast vs pruned dummy Result)
+        let pagg_live = render_explain(&env, "select count(t1) from pagg_tab1 t1", true, |_| {});
+        assert!(pagg_live.contains("count(((t1.*)::pagg_tab1))"), "pagg_live:\n{pagg_live}");
+        let pagg_pruned = render_explain(&env, "select count(t1) from pagg_tab1 t1 where t1.x = 100", true, |_| {});
+        assert!(pagg_pruned.contains("Output: count(t1.*)"), "pagg_pruned:\n{pagg_pruned}");
+        assert!(!pagg_pruned.contains("::pagg_tab1"), "pagg_pruned:\n{pagg_pruned}");
+
+        // with:3241 (non-table MERGE source keeps o.k, o.v, o.*)
+        let w3241 = render_explain(
+            &env,
+            "with cte_basic as materialized (select 1 a, 'cte_basic val' b) \
+             merge into m using (select 0 k, 'merge source SubPlan' v offset 0) o on m.k = o.k \
+             when matched then update set v = (select b || ' merge update' from cte_basic where a = m.k limit 1) \
+             when not matched then insert values (o.k, o.v)",
+            true,
+            |_| {},
+        );
+        assert!(w3241.contains("Output: m.ctid, o.k, o.v, o.*"), "w3241:\n{w3241}");
+        assert!(w3241.contains("Output: o.k, o.v, o.*"), "w3241:\n{w3241}");
+
+        // with:3334 (CTE MERGE source keeps merge_source_cte.*)
+        let w3334 = render_explain(
+            &env,
+            "with merge_source_cte as materialized (select 15 a, 'merge_source_cte val' b) \
+             merge into m using (select * from merge_source_cte) o on m.k = o.a \
+             when matched then update set v = (select b || merge_source_cte.*::text || ' merge update' from merge_source_cte where a = 15) \
+             when not matched then insert values (o.a, o.b || (select merge_source_cte.*::text || ' merge insert' from merge_source_cte))",
+            true,
+            |_| {},
+        );
+        assert!(w3334.contains("Output: m.ctid, merge_source_cte.a, merge_source_cte.b, merge_source_cte.*"), "w3334:\n{w3334}");
+        assert!(w3334.contains("Output: merge_source_cte.a, merge_source_cte.b, merge_source_cte.*"), "w3334:\n{w3334}");
+
+        // with:3622 (DELETE ... USING wcte carries wcte.* and inheritance child column order)
+        let w3622 = render_explain(
+            &env,
+            "with wcte as (insert into int8_tbl values (42, 47) returning q2) \
+             delete from a_star using wcte where aa = q2",
+            true,
+            |_| {},
+        );
+        assert!(w3622.contains("Output: wcte.*, a_star.tableoid, a_star.ctid"), "w3622:\n{w3622}");
+        assert!(w3622.contains("Output: a_star_1.aa, a_star_1.tableoid, a_star_1.ctid"), "w3622:\n{w3622}");
+        assert!(w3622.contains("Output: wcte.*, wcte.q2"), "w3622:\n{w3622}");
     }
 }
 
