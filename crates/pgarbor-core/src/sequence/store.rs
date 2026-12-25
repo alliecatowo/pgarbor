@@ -14,20 +14,21 @@
 //! 3. Created-in-this-transaction case: the txn's overlay holds `Some(state)` for `seq_key(relid)`
 //!    and the latest head has no such key → advance that overlay state and write it back with
 //!    `overlay.put_unlogged` (the sequence vanishes on rollback; nextval survives ROLLBACK TO).
-//! 4. Else lock `entries` (one Mutex; mini-commits for different sequences serialize — acceptable
-//!    in v1), load the entry if absent (`force_log = true` on first load in this process),
-//!    `state::advance(..)`; if `persist` is Some → MINI-COMMIT before returning the value:
-//!    `w = container.begin_write()`; read the branch record (`directory::load_record`) — deleted →
-//!    `branch_deleted`; `new_root = w.apply(rec.database_root(db), {seq_key → persist.encode()})`;
-//!    `ops::advance_head(.., rec.generation, db, new_root)` (refused with 55000 when the record's
-//!    generation is no longer the transaction's: the branch was reset meanwhile); `w.commit()`. Commit failure → error,
-//!    in-memory state unchanged (no value handed out).
-//! 5. Update the entry, push extras into the session CACHE range, record currval/lastval.
+//! 4. Else lock `entries` (one Mutex), load the entry if absent (`force_log = true` on first load
+//!    in this process), `state::advance(..)`; if `persist` is Some, check the branch state and
+//!    generation against the latest directory snapshot (55000 if reset/deleted) and record `persist`
+//!    in `SeqEntry.pending_persist` without running a mini-commit. The pending ceiling is bundled
+//!    into the next durable commit on `(branch, database)` (row commit, standalone `nextval` commit
+//!    that observed a pending ceiling, `PREPARE TRANSACTION`, or `setval`), keeping `entries` held
+//!    across `w.commit()` so a failed commit leaves the pending ceiling intact.
+//! 5. Update the entry, push extras into the session CACHE range, record currval/lastval (and
+//!    `pending_txn` when the sequence has a pending ceiling).
 //!
 //! # setval(txn, relid, params, value, is_called)
 //! Read-only → 25006 `cannot execute setval() in a read-only transaction`. `validate_setval`;
-//! persist immediately via mini-commit (PG WAL-logs every setval); clear this session's CACHE range
-//! for the sequence; record currval (PG sets currval to the setval value, lastval is untouched).
+//! persist immediately via mini-commit (PG WAL-logs every setval), piggybacking any other pending
+//! ceilings on `(branch, database)`; clear this session's CACHE range for the sequence; record
+//! currval (PG sets currval to the setval value, lastval is untouched).
 //!
 //! # Transactional DDL helpers (write into the txn overlay through `TxnKv`, NOT mini-commits)
 //! `create(txn, relid, params)` → put `initial(start)`; `restart(txn, relid, value)` (ALTER SEQUENCE
@@ -138,6 +139,9 @@ pub struct SeqCacheKey {
 pub struct SeqEntry {
     /// Visible state.
     pub state: SequenceState,
+    /// Deferred durability ceiling produced by `state::advance` (PG SEQ_LOG_VALS), flushed into
+    /// the next durable commit for `(branch, database)` instead of issuing a mini-commit.
+    pub(crate) pending_persist: Option<SequenceState>,
 }
 
 // CONTRACT
@@ -201,6 +205,58 @@ impl SequenceStore {
         let mut m = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         for relid in keys {
             m.remove(&SeqCacheKey { branch: *branch, database, relid: *relid });
+        }
+    }
+
+    /// Pending durability ceilings for `(branch, database)`, excluding `exclude` (keys written by
+    /// the committing transaction's own overlay or `setval`).
+    pub(crate) fn pending_for(
+        entries: &SeqEntries,
+        branch: &BranchId,
+        database: Oid,
+        exclude: &[RelId],
+    ) -> Vec<(RelId, SequenceState)> {
+        let mut out = Vec::new();
+        for (k, e) in entries.iter() {
+            if k.branch == *branch
+                && k.database == database
+                && !exclude.contains(&k.relid)
+                && let Some(p) = e.pending_persist
+            {
+                out.push((k.relid, p));
+            }
+        }
+        if out.len() > 1 {
+            out.sort_by_key(|(relid, _)| *relid);
+        }
+        out
+    }
+
+    /// Clear pending ceilings after the storage commit that persisted them succeeded.
+    /// Caller must hold the same `entries` guard taken before `pending_for`.
+    pub(crate) fn clear_pending(
+        entries: &mut SeqEntries,
+        branch: &BranchId,
+        database: Oid,
+        flushed: &[(RelId, SequenceState)],
+    ) {
+        for &(relid, _) in flushed {
+            if let Some(e) = entries.get_mut(&SeqCacheKey { branch: *branch, database, relid }) {
+                e.pending_persist = None;
+            }
+        }
+    }
+
+    /// Whether `txn`'s session observed a pending sequence ceiling during `txn`.
+    pub(crate) fn session_has_pending(&self, txn: &Txn) -> bool {
+        lock_session(txn).pending_txn == Some(txn.id)
+    }
+
+    /// Clear `txn`'s pending-sequence marker on its session after commit or prepare.
+    pub(crate) fn clear_session_pending(&self, txn: &Txn) {
+        let mut s = lock_session(txn);
+        if s.pending_txn == Some(txn.id) {
+            s.pending_txn = None;
         }
     }
 
@@ -289,15 +345,33 @@ fn keep_detached(txn: &mut Txn, relid: RelId, state: SequenceState) {
     }
 }
 
-/// Durably write the given sequence states in one storage commit onto the head of `branch`,
-/// provided it was not reset since the transaction began (`generation`). Caller holds the
-/// `entries` lock.
+/// Verify the branch is active, still at `generation`, and contains `db` without taking the writer.
+/// Caller holds the `entries` lock so this is serialized with branch reset and delete.
+fn check_branch_generation(engine: &Engine, branch: &BranchId, generation: u64, db: Oid) -> Result<()> {
+    let snap = engine.container().snapshot();
+    let rec = directory::load_record(&snap.directory(), branch)?.ok_or_else(|| branch_error::branch_id_not_found(branch))?;
+    if rec.state != BranchState::Active {
+        return Err(branch_error::branch_deleted(&rec.name, &rec.id));
+    }
+    if rec.generation != generation {
+        return Err(core_error::branch_changed_under_transaction(&rec.name));
+    }
+    if rec.database_root(db).is_none() {
+        return Err(core_error::database_not_in_branch(db, &rec.name));
+    }
+    Ok(())
+}
+
+/// Durably write `primary` plus any existing `pending` sequence states in one storage commit onto
+/// the head of `branch`, provided it was not reset since the transaction began (`generation`).
+/// Caller holds the `entries` lock.
 fn mini_commit(
     engine: &Engine,
     branch: &BranchId,
     generation: u64,
     db: Oid,
-    writes: &[(RelId, SequenceState)],
+    primary: (RelId, SequenceState),
+    pending: &[(RelId, SequenceState)],
 ) -> Result<CommitSeq> {
     let mut w = engine.container().begin_write()?;
     let dir = w.directory_root();
@@ -310,9 +384,13 @@ fn mini_commit(
     }
     let root = rec.database_root(db).ok_or_else(|| core_error::database_not_in_branch(db, &rec.name))?;
     let mut batch = WriteBatch::new();
-    for (relid, st) in writes {
-        batch.put(&seq_key(*relid), &st.encode()?);
+    for &(relid, st) in pending {
+        let key = seq_key(relid);
+        if w.get(root, &key)?.is_some() {
+            batch.put(&key, &st.encode()?);
+        }
     }
+    batch.put(&seq_key(primary.0), &primary.1.encode()?);
     let new_root = w.apply(root, &batch)?;
     let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
     let new_dir = {
@@ -360,9 +438,12 @@ fn flush_roots(entries: &SeqEntries, w: &mut WriteTxn<'_>, rec: &BranchRecord) -
 }
 
 /// Record the result of a nextval in the session memory (currval / lastval / CACHE range).
-fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance, revocation: u64) {
+fn record_advance(txn: &Txn, skey: (Oid, RelId), adv: &Advance, has_pending: bool, revocation: u64) {
     let mut guard = lock_session(txn);
     let s = &mut *guard;
+    if has_pending {
+        s.pending_txn = Some(txn.id);
+    }
     if !adv.cached.is_empty() {
         s.cached_at.insert(skey, revocation);
         s.cached.entry(skey).or_default().extend(adv.cached.iter().copied());
@@ -444,27 +525,32 @@ fn advance(txn: &mut Txn, relid: RelId, params: &SequenceParams) -> Result<i64> 
     if let Some(cur) = overlay_state(txn, relid)? {
         let adv = state::advance(&cur, params, false)?;
         txn.overlay.put_unlogged(&seq_key(relid), &adv.state.encode()?)?;
-        record_advance(txn, skey, &adv, txn.engine.sequences().revocation(&ckey));
+        record_advance(txn, skey, &adv, false, txn.engine.sequences().revocation(&ckey));
         return Ok(adv.value);
     }
 
     let engine = Arc::clone(&txn.engine);
-    let (adv, revocation) = {
+    let (adv, has_pending, revocation) = {
         let mut entries = engine.sequences().lock_entries();
-        let (cur, force_log) = match entries.get(&ckey) {
-            Some(e) => (e.state, false),
-            None => (load_from_head(&engine, &ckey.branch, ckey.database, relid)?, true),
+        let (cur, prev_pending, force_log) = match entries.get(&ckey) {
+            Some(e) => (e.state, e.pending_persist, false),
+            None => (load_from_head(&engine, &ckey.branch, ckey.database, relid)?, None, true),
         };
         let adv = state::advance(&cur, params, force_log)?;
-        if let Some(p) = adv.persist {
-            // Durable before the value is handed out; on failure nothing changes in memory.
-            mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, p)])?;
-        }
-        entries.insert(ckey, SeqEntry { state: adv.state });
+        let pending_persist = if adv.persist.is_some() {
+            // Check branch liveness/generation before handing out values; durability is deferred
+            // to the next commit on (branch, database) (no mini-commit fsync per 32 nextvals).
+            check_branch_generation(&engine, &ckey.branch, txn.generation, ckey.database)?;
+            adv.persist
+        } else {
+            prev_pending
+        };
+        let has_pending = pending_persist.is_some();
+        entries.insert(ckey, SeqEntry { state: adv.state, pending_persist });
         // Read under `entries`, so a merge cannot fall between the reservation and this count.
-        (adv, engine.sequences().revocation(&ckey))
+        (adv, has_pending, engine.sequences().revocation(&ckey))
     };
-    record_advance(txn, skey, &adv, revocation);
+    record_advance(txn, skey, &adv, has_pending, revocation);
     Ok(adv.value)
 }
 
@@ -495,8 +581,10 @@ pub fn setval(txn: &mut Txn, relid: RelId, params: &SequenceParams, value: i64, 
         if !entries.contains_key(&ckey) {
             load_from_head(&engine, &ckey.branch, ckey.database, relid)?;
         }
-        mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, &[(relid, new_state)])?;
-        entries.insert(ckey, SeqEntry { state: new_state });
+        let pending = SequenceStore::pending_for(&entries, &ckey.branch, ckey.database, &[relid]);
+        mini_commit(&engine, &ckey.branch, txn.generation, ckey.database, (relid, new_state), &pending)?;
+        SequenceStore::clear_pending(&mut entries, &ckey.branch, ckey.database, &pending);
+        entries.insert(ckey, SeqEntry { state: new_state, pending_persist: None });
     }
 
     if !repeated && !discarded {
@@ -744,5 +832,189 @@ mod tests {
         let c = engine.attach_session(&SessionRequest::embedded("child")).unwrap();
         assert_eq!(next(&engine, &c), 4);
         assert_eq!(next(&engine, &s), 4);
+    }
+
+    #[test]
+    fn bulk_nextval_in_one_txn_uses_single_commit_and_exact_log_cnt() {
+        let (vfs, engine) = setup();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let before = engine.container().commit_seq().0;
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        for want in 1..=50_000 {
+            assert_eq!(nextval(&mut t, REL, &params()).unwrap(), want);
+        }
+        assert_eq!(engine.container().commit_seq().0, before, "no mini-commits during nextval");
+        assert_eq!(read_state(&t, REL).unwrap(), SequenceState { last_value: 50_000, log_cnt: 28, is_called: true });
+        let row_key = 20001u32.to_be_bytes();
+        t.kv("INSERT").put(&row_key, b"ok").unwrap();
+        assert!(matches!(t.commit().unwrap(), CommitOutcome::Committed { seq: Some(_) }));
+        assert_eq!(engine.container().commit_seq().0, before + 1, "one commit bundles rows and ceiling");
+
+        // Crash reopen skips past the flushed ceiling (50000 + 28 = 50028).
+        std::mem::drop(s);
+        std::mem::drop(engine);
+        let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(next(&engine, &s), 50_029);
+    }
+
+    #[test]
+    fn autocommit_inserts_piggyback_pending_ceiling_with_zero_extra_commits() {
+        let (_vfs, engine) = setup();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let before = engine.container().commit_seq().0;
+        for i in 1u32..=100 {
+            let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+            t.begin_statement().unwrap();
+            let v = nextval(&mut t, REL, &params()).unwrap();
+            assert_eq!(v, i as i64);
+            let mut key = 20001u32.to_be_bytes().to_vec();
+            key.extend_from_slice(&i.to_be_bytes());
+            t.kv("INSERT").put(&key, b"r").unwrap();
+            assert!(matches!(t.commit().unwrap(), CommitOutcome::Committed { seq: Some(_) }));
+        }
+        assert_eq!(engine.container().commit_seq().0, before + 100, "zero extra commits across 100 inserts");
+    }
+
+    #[test]
+    fn concurrent_standalone_nextval_flushes_inherited_pending_ceiling() {
+        let (vfs, engine) = setup();
+        let a = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let b = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+
+        let mut ta = engine.begin(&a, &TxnOptions::default()).unwrap();
+        ta.begin_statement().unwrap();
+        assert_eq!(nextval(&mut ta, REL, &params()).unwrap(), 1);
+
+        // Session B advances while A's pending ceiling is still unflushed, then commits first.
+        assert_eq!(next(&engine, &b), 2);
+        let after_b = engine.container().commit_seq().0;
+        // A's ceiling was already persisted by B, so A's commit takes the zero-write shortcut.
+        assert!(matches!(ta.commit().unwrap(), CommitOutcome::Committed { seq: None }));
+        assert_eq!(engine.container().commit_seq().0, after_b);
+
+        std::mem::drop(a);
+        std::mem::drop(b);
+        std::mem::drop(engine);
+        let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(next(&engine, &s), 34);
+    }
+
+    #[test]
+    fn setval_restart_drop_and_cycle_interplay() {
+        // setval piggybacks another sequence's pending ceiling.
+        let (vfs, engine) = setup();
+        let rel2: RelId = 20002;
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        create(&mut t, rel2, &params()).unwrap();
+        t.commit().unwrap();
+
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 1);
+        assert_eq!(setval(&mut t, rel2, &params(), 50, true).unwrap(), 50);
+        t.rollback().unwrap();
+        std::mem::drop(s);
+        std::mem::drop(engine);
+        let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(next(&engine, &s), 34);
+        let mut r2 = engine.begin(&s, &TxnOptions::default()).unwrap();
+        r2.begin_statement().unwrap();
+        assert_eq!(nextval(&mut r2, rel2, &params()).unwrap(), 51);
+        r2.commit().unwrap();
+        std::mem::drop(s);
+        std::mem::drop(engine);
+
+        // ALTER SEQUENCE RESTART and DROP SEQUENCE in the same txn win over pending_persist.
+        let (_vfs, engine) = setup();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        create(&mut t, rel2, &params()).unwrap();
+        t.commit().unwrap();
+
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 1);
+        restart(&mut t, REL, 500).unwrap();
+        assert_eq!(nextval(&mut t, rel2, &params()).unwrap(), 1);
+        drop(&mut t, rel2).unwrap();
+        t.commit().unwrap();
+        assert_eq!(next(&engine, &s), 500);
+        let mut check = engine.begin(&s, &TxnOptions::default()).unwrap();
+        check.begin_statement().unwrap();
+        assert!(read_state(&check, rel2).is_err());
+
+        // Cycling and descending sequences persist their latest pending ceiling cleanly.
+        let desc = SequenceParams {
+            name: "d".into(),
+            increment: -1,
+            min_value: -100,
+            max_value: -1,
+            start: -1,
+            cache: 1,
+            cycle: false,
+        };
+        let cyc = SequenceParams {
+            name: "c".into(),
+            increment: 1,
+            min_value: 1,
+            max_value: 5,
+            start: 1,
+            cache: 1,
+            cycle: true,
+        };
+        let (vfs, engine) = setup();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        create(&mut t, 20003, &desc).unwrap();
+        create(&mut t, 20004, &cyc).unwrap();
+        t.commit().unwrap();
+
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        assert_eq!(nextval(&mut t, 20003, &desc).unwrap(), -1);
+        for _ in 0..35 {
+            let _ = nextval(&mut t, 20004, &cyc).unwrap();
+        }
+        let expected_cyc_next = nextval(&mut t, 20004, &cyc).unwrap();
+        assert!((1..=5).contains(&expected_cyc_next));
+        let cyc_visible = read_state(&t, 20004).unwrap();
+        assert!(t.commit().unwrap() == CommitOutcome::Committed { seq: Some(engine.container().commit_seq()) });
+        std::mem::drop(s);
+        std::mem::drop(engine);
+        let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(next(&engine, &s), 1); // original REL untouched
+        let mut r = engine.begin(&s, &TxnOptions::default()).unwrap();
+        r.begin_statement().unwrap();
+        assert_eq!(nextval(&mut r, 20003, &desc).unwrap(), -34);
+        let after_cyc = read_state(&r, 20004).unwrap();
+        assert_eq!(after_cyc.log_cnt, 0);
+        assert!(after_cyc.is_called);
+        assert_ne!(cyc_visible.last_value, 0);
+    }
+
+    #[test]
+    fn prepare_transaction_flushes_pending_sequence_ceiling() {
+        let (vfs, engine) = setup();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        let mut t = engine.begin(&s, &TxnOptions::default()).unwrap();
+        t.begin_statement().unwrap();
+        assert_eq!(nextval(&mut t, REL, &params()).unwrap(), 1);
+        t.kv("INSERT").put(&20001u32.to_be_bytes(), b"prepared").unwrap();
+        t.prepare_two_phase("gid-seq-1", 10, 4).unwrap();
+
+        std::mem::drop(s);
+        std::mem::drop(engine);
+        let engine = Engine::open(Path::new("seq.pga"), &opts(&vfs)).unwrap();
+        let s = engine.attach_session(&SessionRequest::embedded("main")).unwrap();
+        assert_eq!(next(&engine, &s), 34, "crash before COMMIT PREPARED never reissues 1");
     }
 }

@@ -129,25 +129,52 @@ impl Txn {
         for merge in merges {
             engine.sequences().revoke_reservations(SeqCacheKey { branch: self.branch, database: self.database, relid: merge.relid });
         }
-        // 3. Nothing to write: no storage access at all. A queued database operation is a write.
-        if self.prepared_gid.is_none() && self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty() {
-            crate::ssi::finish_txn(&self, true);
-            self.stop_needing_rows();
-            self.stats.finish(true);
-            let r = self.release_all();
-            self.clear_activity();
-            r?;
-            return Ok((CommitOutcome::Committed { seq: None }, merged));
-        }
         let seq_relids = sequence_relids(self.overlay.as_map().keys());
+        let copies = self.database_ops.iter().any(|op| matches!(op, DatabaseOp::Create { source: DatabaseSource::Copy(_), .. }));
+        let nothing_staged = self.prepared_gid.is_none() && self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty();
+        // 3. Nothing to write: no storage access at all, unless this transaction observed a
+        //    pending sequence ceiling that still needs to become durable.
+        let mut pending = Vec::new();
+        let mut session_had_pending = false;
+        if nothing_staged {
+            if !engine.is_read_only() && engine.sequences().session_has_pending(&self) {
+                session_had_pending = true;
+                let guard = entries.get_or_insert_with(|| engine.sequences().lock_entries());
+                pending = SequenceStore::pending_for(guard, &self.branch, self.database, &seq_relids);
+                if pending.is_empty() && merges.is_empty() {
+                    entries = None;
+                }
+            }
+            if pending.is_empty() {
+                drop(entries);
+                if session_had_pending {
+                    engine.sequences().clear_session_pending(&self);
+                }
+                crate::ssi::finish_txn(&self, true);
+                self.stop_needing_rows();
+                self.stats.finish(true);
+                let r = self.release_all();
+                self.clear_activity();
+                r?;
+                return Ok((CommitOutcome::Committed { seq: None }, merged));
+            }
+        } else if copies {
+            // A database copy needs the template's visible sequence state in its tree.
+            // The entries are locked before the writer.
+            if entries.is_none() {
+                entries = Some(engine.sequences().lock_entries());
+            }
+        } else if !engine.is_read_only() {
+            let guard = entries.get_or_insert_with(|| engine.sequences().lock_entries());
+            pending = SequenceStore::pending_for(guard, &self.branch, self.database, &seq_relids);
+            if pending.is_empty() && merges.is_empty() {
+                entries = None;
+            }
+        }
 
         // 4. Apply onto the current head inside the single writer and make it durable.
-        // A database copy needs the template's sequence state in its tree. The entries are locked
-        // before the writer.
-        let copies = self.database_ops.iter().any(|op| matches!(op, DatabaseOp::Create { source: DatabaseSource::Copy(_), .. }));
-        if copies && entries.is_none() {
-            entries = Some(engine.sequences().lock_entries());
-        }
+        // When `pending` is non-empty, `entries` remains locked across `w.commit()` so a failed
+        // commit leaves `pending_persist` intact (including for cycling sequences).
         let mut w = match engine.container().begin_write() {
             Ok(w) => w,
             Err(e) => {
@@ -156,7 +183,7 @@ impl Txn {
             }
         };
         let applied = self.save_slot_counters().and_then(|saved| {
-            flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &mut w)?;
+            flush_and_apply(&self, entries.as_deref_mut().filter(|_| copies), &pending, &mut w)?;
             Ok(saved)
         });
         let slot_counters = match applied {
@@ -178,9 +205,13 @@ impl Txn {
             }
         };
 
-        // 5. Durable: SSI commit record, invalidate cached sequence state, then release locks.
+        // 5. Durable: SSI commit record, clear flushed pending ceilings, invalidate cached
+        //    sequence state, then release locks.
         crate::ssi::finish_txn(&self, true);
         if let Some(mut guard) = entries.take() {
+            if !pending.is_empty() {
+                SequenceStore::clear_pending(&mut guard, &self.branch, self.database, &pending);
+            }
             if copies {
                 SequenceStore::forget_entries(&mut guard, &self.branch);
             }
@@ -190,6 +221,7 @@ impl Txn {
         } else if !seq_relids.is_empty() {
             engine.sequences().invalidate_keys(&self.branch, self.database, &seq_relids);
         }
+        engine.sequences().clear_session_pending(&self);
         self.slot_counters_saved(&slot_counters);
         self.finish_versions(Some(seq));
         // The changed relations are still locked, so the newest head has them as this commit left them.
@@ -209,15 +241,29 @@ impl Txn {
 
 /// Steps 4a-4d inside an open storage write (shared with tests that inject faults). Returns the new
 /// database root; does not commit `w`.
-fn flush_and_apply(txn: &Txn, seqs: Option<&mut SeqEntries>, w: &mut WriteTxn<'_>) -> Result<()> {
+fn flush_and_apply(
+    txn: &Txn,
+    seqs: Option<&mut SeqEntries>,
+    pending: &[(RelId, sequence::SequenceState)],
+    w: &mut WriteTxn<'_>,
+) -> Result<()> {
     if let Some(seqs) = seqs {
         let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
         SequenceStore::flush_branch(seqs, w, &ctx, &txn.branch)?;
     }
-    apply_commit(txn, w).map(|_| ())
+    apply_commit_with_pending(txn, pending, w).map(|_| ())
 }
 
+#[allow(dead_code)]
 pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_common::PageId> {
+    apply_commit_with_pending(txn, &[], w)
+}
+
+fn apply_commit_with_pending(
+    txn: &Txn,
+    pending: &[(RelId, sequence::SequenceState)],
+    w: &mut WriteTxn<'_>,
+) -> Result<pgarbor_common::PageId> {
     let dir = w.directory_root();
     let branch = txn.branch;
     let db: Oid = txn.database;
@@ -266,6 +312,12 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     if local.keys().any(|key| pgarbor_common::stats_keys::is_stats_row_key(key)) {
         let stamp = w.commit_seq().0.to_be_bytes().to_vec();
         local.insert(pgarbor_common::stats_keys::stats_stamp_key(), Some(stamp));
+    }
+    for &(relid, st) in pending {
+        let key = sequence::seq_key(relid);
+        if !local.contains_key(key.as_slice()) && w.get(old_root, &key)?.is_some() {
+            local.insert(key.to_vec(), Some(st.encode()?));
+        }
     }
     let local = WriteBatch::from_map(local);
     w.require_feature(txn.features);
