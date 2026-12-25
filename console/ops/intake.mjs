@@ -16,6 +16,10 @@ const names = [
   "sql_disconnects",
   "sql_unpaired",
   "sql_p95_ms",
+  "sql_statement",
+  "sql_busy",
+  "sql_stopped",
+  "sql_unavailable",
 ]
   .map((n) => "pgarbor_" + n)
   .sort();
@@ -66,6 +70,10 @@ createServer(async (req, res) => {
         ready: values.pgarbor_ready,
         disconnected: values.pgarbor_sql_disconnects,
         unpaired: values.pgarbor_sql_unpaired,
+        statement: values.pgarbor_sql_statement,
+        busy: values.pgarbor_sql_busy,
+        stopped: values.pgarbor_sql_stopped,
+        unavailable: values.pgarbor_sql_unavailable,
         p95: values.pgarbor_sql_p95_ms,
       }),
     );

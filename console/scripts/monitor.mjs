@@ -106,14 +106,41 @@ export async function checkMonitoring({
      RETURNING event_id`,
     [project.team, project.id, actor],
   );
-  const finish = (index, action, ms) =>
+  const finish = (index, action, ms, failure = null) =>
     pool.query(
-      `INSERT INTO pga_events(team,project,actor,action,query_start,query_ms)
-     VALUES($1,$2,$3,$4,$5,$6)`,
-      [project.team, project.id, actor, action, starts[index].event_id, ms],
+      `INSERT INTO pga_events(team,project,actor,action,query_start,query_ms,query_failure)
+     VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        project.team,
+        project.id,
+        actor,
+        action,
+        starts[index].event_id,
+        ms,
+        failure,
+      ],
     );
   await finish(0, "query-finished", 75);
-  await finish(1, "query-failed", 320);
+  await finish(1, "query-failed", 320, "statement");
+  // Keep one legacy failure unclassified and age out only runner failures.
+  const reasons = [
+    null,
+    ...Array(5).fill("busy"),
+    ...Array(3).fill("stopped"),
+    ...Array(2).fill("unavailable"),
+  ];
+  const runnerIds = [];
+  for (const reason of reasons) {
+    const {
+      rows: [entry],
+    } = await pool.query(
+      "INSERT INTO pga_events(team,project,actor,action) VALUES($1,$2,$3,'query-started') RETURNING event_id",
+      [project.team, project.id, actor],
+    );
+    starts.push(entry);
+    if (reason) runnerIds.push(entry.event_id);
+    await finish(starts.length - 1, "query-failed", 40, reason);
+  }
   await finish(4, "query-disconnected", 135);
   await pool.query(`CREATE ROLE observer LOGIN PASSWORD '${password}';
     GRANT SELECT ON public.pga_health TO observer`);
@@ -261,16 +288,20 @@ export async function checkMonitoring({
       });
     await poll(async () => {
       const { dashboard } = await get("dashboards/uid/pgarbor-projects");
-      assert.equal(dashboard.panels.length, 11);
+      assert.equal(dashboard.panels.length, 15);
       for (const panel of dashboard.panels) {
         const { result } = await query(
           "query?query=" + encodeURIComponent(panel.targets[0].expr),
         );
         assert.equal(result.length, 1);
         const sample = {
-          pgarbor_sql_runs: "4",
+          pgarbor_sql_runs: "15",
           pgarbor_sql_disconnects: "1",
-          pgarbor_sql_failures: "1",
+          pgarbor_sql_failures: "12",
+          pgarbor_sql_statement: "1",
+          pgarbor_sql_busy: "5",
+          pgarbor_sql_stopped: "3",
+          pgarbor_sql_unavailable: "2",
           pgarbor_sql_unpaired: "1",
           pgarbor_sql_p95_ms: "320",
         }[panel.targets[0].expr];
@@ -291,10 +322,19 @@ export async function checkMonitoring({
           "ProjectProvisioningFailed",
           "ProjectQueueStalled",
           "ServerSqlOutcomeMissing",
+          "ServerSqlRunnerBusy",
+          "ServerSqlRunnerUnavailable",
+          "ServerSqlRunsStopped",
         ],
       );
     });
+    const runnerAlerts = [
+      "ServerSqlRunnerBusy",
+      "ServerSqlRunnerUnavailable",
+      "ServerSqlRunsStopped",
+    ];
     for (const alert of [
+      ...runnerAlerts,
       "ServerSqlOutcomeMissing",
       "ProjectProvisioningFailed",
       "ProjectQueueStalled",
@@ -322,7 +362,11 @@ export async function checkMonitoring({
             m.ready === 2 &&
             m.disconnected === 1 &&
             m.unpaired === 1 &&
-            m.p95 === 320,
+            m.p95 === 320 &&
+            m.busy === 5 &&
+            m.stopped === 3 &&
+            m.unavailable === 2 &&
+            m.statement === 1,
         ),
         "Missing initial OTLP metrics",
       );
@@ -330,6 +374,10 @@ export async function checkMonitoring({
     compose("stop", "-t", "1", "intake");
     const outage = Date.now();
     await finish(2, "query-finished", 38);
+    await pool.query(
+      "UPDATE pga_events SET at=now()-interval '16 minutes' WHERE event_id=ANY($1::uuid[])",
+      [runnerIds],
+    );
     worker("once");
     await poll(async () => {
       const { result } = await query("query?query=pgarbor_ready");
@@ -340,14 +388,25 @@ export async function checkMonitoring({
         ),
       );
     });
-    for (const alert of ["ServerSqlOutcomeMissing", "ProjectQueueStalled"])
+    for (const alert of [
+      ...runnerAlerts,
+      "ServerSqlOutcomeMissing",
+      "ProjectQueueStalled",
+    ])
       await delivered(alert, "resolved");
     await delay(Math.max(0, 11500 - (Date.now() - outage)));
     compose("start", "intake");
     await poll(async () => {
       assert.ok(
         metrics().some(
-          (m) => m.code === 200 && m.ready === 3 && m.unpaired === 0,
+          (m) =>
+            m.code === 200 &&
+            m.ready === 3 &&
+            m.unpaired === 0 &&
+            m.unavailable === 0 &&
+            m.busy === 0 &&
+            m.stopped === 0 &&
+            m.statement === 1,
         ),
         "Missing updated OTLP metrics",
       );

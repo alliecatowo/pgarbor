@@ -40,6 +40,19 @@ SELECT sum(stock) AS total FROM varieties;
 
 The last statement returns **0**. Highlight just the SELECT and press Cmd/Ctrl+Enter. The next run returns **269** from the original snapshot. Each request has an eight-second engine limit. The console shows up to 100 rows of the final result.
 
+## Diagnose a failed server run
+
+Open **Activity log → Event type → Failures**. Match the project and UTC time to your request. For recent failures the event includes a reason.
+
+| Reason | What to do |
+| --- | --- |
+| Statement error | Check the editor’s error, schema and supported SQL before editing the query. |
+| Runner busy | Another request was using the runner. Wait for it to finish before trying again. |
+| Run stopped | Try a smaller result or shorter query. Ask the operator to check container errors and limits if the problem persists. |
+| Runner unavailable | Ask the operator to check the service and its response. Avoid repeated retries while it is unavailable. |
+
+Each accepted attempt consumes a slot. A team already at its cap can receive the same HTTP 429 status as a busy runner. Check the message and the allowance. A cap rejection creates no run. Older failure records may have no reason. Activity excludes SQL, result rows and raw error messages.
+
 ## Stop a server query
 
 Choose **Stop query** while the query is running. The editor keeps your SQL. Closing the dialog also requests a stop. Check **Activity log → Server SQL** if you need to know whether the run finished first.

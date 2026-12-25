@@ -56,6 +56,13 @@ function savePage(events: ActivityEvent[]) {
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 5000);
 }
+const explanations = {
+  statement: "Statement error · Check SQL and engine support.",
+  busy: "Runner busy · Wait before retrying.",
+  stopped: "Run stopped · Check time and output limits with the operator.",
+  unavailable:
+    "Runner unavailable · Ask the operator to check connectivity and responses.",
+};
 function Row({ event: e }: { event: ActivityEvent }) {
   const failed =
     e.action === "query-failed" ||
@@ -99,6 +106,7 @@ function Row({ event: e }: { event: ActivityEvent }) {
           </time>
         </div>
         <div className="break-words">{e.name}</div>
+        {e.failure && <p className="my-1 text-xs">{explanations[e.failure]}</p>}
         <div className="flex flex-wrap gap-x-3 text-xs text-muted-foreground tabular-nums">
           {e.generation > 0 && <span>Retry {e.generation}</span>}
           {e.ms !== null && <span>{e.ms.toLocaleString()} ms</span>}

@@ -67,6 +67,7 @@ export async function checkActivity({
       "action",
       "at",
       "bytes",
+      "failure",
       "generation",
       "id",
       "ms",

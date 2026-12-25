@@ -23,6 +23,7 @@ const files = [
   "014-fixture-access",
   "015-query-disconnects",
   "016-team-run-limits",
+  "017-sql-failure-reasons",
 ];
 async function control(mode) {
   if (
@@ -160,6 +161,9 @@ async function control(mode) {
  AND EXISTS (SELECT FROM pg_trigger WHERE tgrelid='public.pga_events'::regclass
    AND tgname='pga_check_query' AND tgfoid='public.pga_check_query_v2()'::regprocedure AND tgenabled IN ('O','A'))
  AND to_regclass('public.pga_query_outcome') IS NOT NULL
+ AND EXISTS (SELECT FROM pg_constraint WHERE conrelid='public.pga_events'::regclass AND conname='pga_failure_kind' AND convalidated)
+ AND has_column_privilege('pgarbor_web','public.pga_events','query_failure','INSERT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_events','query_failure','INSERT')
  AND has_column_privilege('pgarbor_web','public.pga_events','query_start','INSERT')
  AND has_column_privilege('pgarbor_web','public.pga_events','query_ms','INSERT')
  AND NOT has_column_privilege('pgarbor_worker','public.pga_events','query_ms','INSERT')

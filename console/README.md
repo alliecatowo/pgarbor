@@ -158,7 +158,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [016](migrations/016-team-run-limits.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [017](migrations/017-sql-failure-reasons.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -343,6 +343,8 @@ Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` *
 
 Apply [013](migrations/013-query-ledger.sql) before rolling out the SQL meter and refresh the reporting grants below. An old web process can still finish requests, but its admissions lack paired timing and will block reconciliation. Drain requests before upgrading.
 
+For [017](migrations/017-sql-failure-reasons.sql), drain web requests, apply and verify migrations, then upgrade every web instance. For monitored deployments, reapply the optional health view before restarting the collector, Prometheus, Grafana and any Datadog relay. Verify the four new gauges. Older web processes leave failure reasons blank. The ledger keeps earlier outcomes unchanged.
+
 For [016](migrations/016-team-run-limits.sql), see [monthly server run limits](STACK.md#monthly-server-run-limits) for rollout, audit history and recovery.
 
 For [015](migrations/015-query-disconnects.sql), drain the web processes, run `mise run platform database apply` and `mise run platform database verify`, then upgrade every web process and reporting client together. Reload existing dashboards. Older clients can mistake a disconnected run for a success. Earlier failures keep their original classification.
@@ -513,19 +515,24 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 
 ### Connect the operator dashboard
 
-1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 015. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
+1. On a trusted private host, apply [002-monitoring.sql](migrations/002-monitoring.sql) after migration 017. Reapply this optional view before updating the collector. It adds an index for recent SQL admissions. Schedule the index build during a quiet period because it blocks event writes. Create a dedicated login with database connect, public schema usage and `GRANT SELECT ON public.pga_health TO observer`. Ensure it inherits no other data access. Keep the view owner separate. This optional view returns one row across all teams.
 2. Supply `PGARBOR_METRICS_DSN` for the reader and a dedicated random `GF_SECURITY_ADMIN_PASSWORD` from a secret manager. Use verified TLS for a remote database. Set `PGARBOR_CONTROL_NETWORK` to an existing private Docker network that can reach PostgreSQL. It defaults to `pgarbor-private`. Only trusted operator services may share that network. The collector serves unauthenticated metrics on port 9464 inside its networks.
 3. Run `mise run platform monitor`. Open [Project operations](http://127.0.0.1:3001/d/pgarbor-projects) and sign in as admin. Only Grafana publishes a host port, bound to IPv4 loopback. Stop with Ctrl+C. Treat Docker access and Compose output as privileged. Credentials are in the container environment.
-4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining eleven gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
+4. The [collector](ops/collector.yaml) reads the aggregate view every ten seconds. [Prometheus](ops/prometheus.yml) scrapes every five seconds, retaining fifteen gauges with fixed labels. Snapshot storage measures file payloads only. The query scans projects and aggregates the last 15 minutes of SQL admissions. Measure its cost before increasing pilot limits.
 
 | Alert | Operator response |
 | --- | --- |
 | ProjectMetricsStale | Check scrape status, database connectivity, reader grants and clock synchronization. An absent sample or one over 45 seconds old must persist for 30 seconds. Treat other values as unknown until fresh data arrives. |
 | ProjectQueueStalled | Check worker availability, queue attempts and disk space when the oldest queued project exceeds two minutes. Confirm recovery from the ready count and project events before retrying. |
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
+| ServerSqlRunnerUnavailable | Critical at two unusable responses in 15 minutes. Check the runner process, Unix socket, transport deadlines and image compatibility. Pause new requests if service is unreliable. |
+| ServerSqlRunnerBusy | Warning at five busy responses in 15 minutes. Look for competing requests, stagger retries and check the single active job before expanding capacity. |
+| ServerSqlRunsStopped | Warning at three stopped executions in 15 minutes. Check container startup, engine deadlines, output size and resource pressure. |
 | ServerSqlOutcomeMissing | Check runner availability, recent deployments, access revocations during execution and final event writes. Use the [ledger](#organization-ledger) to reconcile the affected month. Never infer success from the alert clearing. |
 
-The SQL panels count runs by admission time across the fleet. Failed runs include invalid SQL, runner timeouts and busy responses. The `pgarbor_sql_disconnects` gauge separately counts paired client disconnects. Compare it with proxy logs and rollout times if multiple teams report dropped requests. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
+The SQL panels count runs by admission time across the fleet. The three new runner alerts require samples less than 45 seconds from the Prometheus clock. A quiet window or a stale collector can clear an alert. Confirm recovery with an authorized test on a disposable project. Revisit the pilot thresholds as traffic grows.
+
+The failure total includes earlier unclassified events. New failures contribute to one of four gauges. `pgarbor_sql_statement` counts explicit statement errors and triggers no runner alert. `pgarbor_sql_busy` counts admitted requests that encountered an occupied runner. `pgarbor_sql_stopped` counts execution failures reported by the runner. `pgarbor_sql_unavailable` counts communication failures, unexpected responses and unusable output. No raw errors, actor IDs, tenant names or statements are included in the extra gauges. The `pgarbor_sql_disconnects` gauge separately counts paired client disconnects. Compare it with proxy logs and rollout times if multiple teams report dropped requests. Inspect the trend before escalating. The p95 panel uses the nearest ranked elapsed millisecond value across paired runs, including failures. Zero can mean there are no measurements. The missing outcome gauge counts admissions older than two minutes within the same 15-minute window. An older incident ages out even if the ledger still lacks a measurement. Stale data can also clear this alert.
 
 ### Report server errors to Sentry
 
@@ -541,7 +548,7 @@ Each server instance attempts one event per group per minute, with two in flight
 
 ### Send fleet metrics to Datadog
 
-Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the eleven fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
+Enable this only for an operator-owned [Datadog US1 OTLP metrics intake](https://docs.datadoghq.com/opentelemetry/setup/otlp_ingest/metrics/). The [relay](ops/datadog.yaml) scrapes the collector every ten seconds. It exports the fifteen fleet gauges over HTTPS with only the service name and fleet alias as resource attributes. A fleet spans **all teams**. Never connect a customer's account here. Check ingestion costs before enabling delivery.
 
 Keep the dashboard settings above. Store a dedicated API key as 32 lowercase hexadecimal characters without a trailing newline (use `printf %s`) in a regular file outside the checkout. Grant the collector user (UID 10001) read access and restrict access to its parent directory. Choose a unique opaque alias starting with a letter and containing up to 32 lowercase letters, digits or hyphens. Keep customer and project names out of it.
 
