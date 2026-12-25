@@ -36,7 +36,12 @@ case "$1" in
     [[ $# == 3 && "$2" =~ ^pgarbor-[0-9a-f-]{36}\.dump\.age$ && "$3" =~ ^[0-9a-f]{64}$ ]] || exit 2
     rclone copyto "$PGARBOR_ARCHIVE/$2" "$archive"
     [[ "$(hash <"$archive")" == "$3" ]] || { echo "Archive digest mismatch" >&2; exit 1; }
-    age -d -i "$PGARBOR_IDENTITY" "$archive" >/dev/null
+    # A table-only dump contains the trigger but omits its function. Quarantine
+    # preserves the original measurements and never installs live event writers.
+    # Drain the archive after reading the TOC so age authenticates every byte.
+    age -d -i "$PGARBOR_IDENTITY" "$archive" |
+      { pg_restore --list && cat >/dev/null; } |
+      sed '/ TRIGGER public pga_events pga_attribute_event /d' >"$work/restore.list"
     db="quarantine_$(node -p 'crypto.randomUUID().replaceAll("-", "")')"
     createdb -w -T template0 --maintenance-db="$PGDATABASE" "$db"
     echo "Inspect and retire isolated database $db even if validation fails" >&2
@@ -44,7 +49,8 @@ case "$1" in
     sql() { psql -wXqAt -v ON_ERROR_STOP=1 -c "$1"; }
     sql "REVOKE CONNECT ON DATABASE $db FROM PUBLIC"
     age -d -i "$PGARBOR_IDENTITY" "$archive" |
-      pg_restore -w --single-transaction --no-owner --no-privileges --no-tablespaces -d "$db"
+      pg_restore -w --single-transaction --no-owner --no-privileges --no-tablespaces \
+        --use-list="$work/restore.list" -d "$db"
     sql "SELECT id FROM public.pga_projects WHERE status='ready'" >"$work/ids"
     count=0
     while IFS= read -r id; do

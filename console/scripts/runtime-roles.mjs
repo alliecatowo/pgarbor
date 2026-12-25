@@ -41,6 +41,10 @@ export async function setup(pool, port) {
   const web = new Pool({ connectionString: urls.pgarbor_web });
   try {
     for (const [service, sql] of [
+      [worker, "UPDATE pga_events SET payload_bytes=0 WHERE false"],
+      [web, "INSERT INTO pga_events(organization_id) VALUES ('other')"],
+      [web, "INSERT INTO pga_events(attempt_ms) VALUES (1)"],
+      [worker, "INSERT INTO pga_events(payload_bytes) VALUES (1)"],
       [worker, "SELECT migration_sql FROM pga_reviews"],
       [worker, "SELECT * FROM session"],
       [worker, "SELECT * FROM account"],

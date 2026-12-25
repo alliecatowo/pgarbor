@@ -116,14 +116,29 @@ export function tasks(pool) {
         return;
       }
       let image;
+      const attempt = async (action, elapsed) =>
+        pool.query(
+          `INSERT INTO pga_events(team,project,actor,action,attempt_key,attempt_ms)
+           VALUES($1,$2,'worker',$3,$4,$5) ON CONFLICT DO NOTHING`,
+          [row.team, row.id, action, job.id + ":" + job.attempts, elapsed],
+        );
       const started = performance.now();
       try {
         image = await build(row);
       } catch {
-        if (job.attempts >= job.max_attempts) await finish(pool, row, null);
+        try {
+          await attempt(
+            "attempt-error",
+            Math.round(performance.now() - started),
+          );
+        } finally {
+          if (job.attempts >= job.max_attempts) await finish(pool, row, null);
+        }
         throw Error("PGArbor file creation or verification failed");
       }
-      await finish(pool, row, image, Math.round(performance.now() - started));
+      const elapsed = Math.round(performance.now() - started);
+      await attempt("attempt-built", elapsed);
+      await finish(pool, row, image, elapsed);
     },
   };
 }
