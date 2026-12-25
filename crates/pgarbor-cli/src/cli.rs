@@ -224,6 +224,12 @@ pub enum Command {
     /// Promote a streaming standby to a writable primary.
     #[command(after_help = "Examples:\n  pgarbor promote standby.pga\n  pgarbor promote --data standby.pga --no-verify")]
     Promote(crate::cmd::promote::PromoteArgs),
+    /// Run a command with DATABASE_URL pointing at an expiring branch.
+    #[command(after_help = "Examples:\n  pgarbor run --ephemeral -- npm test\n  pgarbor run --branch pr-42 --from main --expires 2d -- pytest")]
+    Run(RunArgs),
+    /// Show recorded commit timestamps and LSNs of a branch.
+    #[command(after_help = "Examples:\n  pgarbor history main\n  pgarbor history feature/login --db app.pga")]
+    History(HistoryArgs),
     /// Create, list, compare, reset, copy and delete branches.
     #[command(subcommand, after_help = "Examples:\n  pgarbor branch list\n  pgarbor branch create feature/login --from main\n  pgarbor branch compare main feature/login")]
     Branch(BranchCommand),
@@ -573,6 +579,49 @@ pub struct ImportArgs {
     pub single_transaction: bool,
 }
 
+/// Arguments for `pgarbor history`.
+#[derive(Args, Debug)]
+pub struct HistoryArgs {
+    /// Branch whose recorded history to show.
+    pub branch: String,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor run`.
+#[derive(Args, Debug)]
+pub struct RunArgs {
+    /// Use (or create) this named branch (default expiry: 7d).
+    #[arg(short = 'b', long, value_name = "NAME", conflicts_with = "ephemeral")]
+    pub branch: Option<String>,
+    /// Create a temporary ephemeral branch (default expiry: 24h).
+    #[arg(long)]
+    pub ephemeral: bool,
+    /// Source branch to fork from when creating a branch (default: the default branch).
+    #[arg(long, value_name = "BRANCH")]
+    pub from: Option<String>,
+    /// Expiry duration (e.g. `2h`, `7d`; default: 24h for --ephemeral, 7d otherwise).
+    #[arg(long, value_name = "DURATION")]
+    pub expires: Option<String>,
+    /// Role put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub user: String,
+    /// Database name put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub database: String,
+    /// Name of the environment variable to set.
+    #[arg(long, default_value = "DATABASE_URL")]
+    pub env_name: String,
+    /// Replace the environment variable if it is already set (refused by default).
+    #[arg(long)]
+    pub force_env: bool,
+    #[command(flatten)]
+    pub db: DbFlag,
+    /// The command to run, after `--`.
+    #[arg(last = true, required = true, value_name = "COMMAND")]
+    pub command: Vec<OsString>,
+}
+
 // `pgarbor branch ...`
 // CONTRACT
 #[derive(Subcommand, Debug)]
@@ -634,6 +683,55 @@ pub enum BranchCommand {
     /// Change the default branch.
     #[command(after_help = "Examples:\n  pgarbor branch set-default feature/login")]
     SetDefault(BranchSetDefaultArgs),
+    /// Protect a branch from deletion and reset.
+    #[command(after_help = "Examples:\n  pgarbor branch protect main\n  pgarbor branch protect release --db app.pga")]
+    Protect(BranchNameArgs),
+    /// Remove protection from a branch so it can be deleted or reset.
+    #[command(after_help = "Examples:\n  pgarbor branch unprotect main\n  pgarbor branch unprotect release --db app.pga")]
+    Unprotect(BranchNameArgs),
+    /// Delete expired branches and purge those past their history window.
+    #[command(after_help = "Examples:\n  pgarbor branch sweep\n  pgarbor branch sweep --db app.pga")]
+    Sweep(BranchSweepArgs),
+    /// Print the connection URL for a branch's listener.
+    #[command(after_help = "Examples:\n  pgarbor branch url main\n  pgarbor branch url feature/login --user app --database mydb")]
+    Url(BranchUrlArgs),
+}
+
+/// Arguments for branch commands that take only a branch name and `--db`.
+#[derive(Args, Debug)]
+pub struct BranchNameArgs {
+    /// Branch name.
+    pub name: String,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor branch sweep`.
+#[derive(Args, Debug)]
+pub struct BranchSweepArgs {
+    /// Override the current time (Unix milliseconds; for scripts and tests).
+    #[arg(long, value_name = "UNIX_MS")]
+    pub now: Option<u64>,
+    #[command(flatten)]
+    pub db: DbFlag,
+}
+
+/// Arguments for `pgarbor branch url`.
+#[derive(Args, Debug)]
+pub struct BranchUrlArgs {
+    /// Branch name.
+    pub name: String,
+    /// Role put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub user: String,
+    /// Database name put in the connection URL.
+    #[arg(long, default_value = "postgres")]
+    pub database: String,
+    /// Host to use when reporting a stored (non-live) branch port.
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    #[command(flatten)]
+    pub db: DbFlag,
 }
 
 // CONTRACT
@@ -650,6 +748,12 @@ pub struct BranchCreateArgs {
     /// Copy the source branch's named snapshots to the new branch.
     #[arg(long)]
     pub copy_snapshots: bool,
+    /// Create from the source branch at this timestamp (with offset) or LSN.
+    #[arg(long, value_name = "TIME_OR_LSN", conflicts_with_all = ["snapshot", "copy_snapshots"])]
+    pub at: Option<String>,
+    /// Allow non-superuser roles to connect to a branch created with --at.
+    #[arg(long, requires = "at")]
+    pub open_to_roles: bool,
     #[command(flatten)]
     pub db: DbFlag,
 }
@@ -800,6 +904,15 @@ pub struct BranchResetArgs {
     /// Undo this branch's own changes: go back to the state it was forked from.
     #[arg(long)]
     pub to_fork: bool,
+    /// Reset to this past timestamp (with offset) or LSN (preserves old head as an undo branch).
+    #[arg(long, value_name = "TIME_OR_LSN")]
+    pub at: Option<String>,
+    /// Confirm a destructive --at reset.
+    #[arg(long)]
+    pub confirm: bool,
+    /// Name for the undo branch created by --at (default: `<NAME>-undo-<TIMESTAMP>`).
+    #[arg(long, value_name = "NAME", requires = "at")]
+    pub undo_name: Option<String>,
     /// Save the current head under this snapshot label first.
     #[arg(long, value_name = "LABEL")]
     pub recovery_snapshot: Option<String>,

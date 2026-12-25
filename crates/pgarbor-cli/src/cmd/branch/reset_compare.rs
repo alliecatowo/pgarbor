@@ -62,6 +62,21 @@ fn select_reset_target(args: &BranchResetArgs) -> Result<ResetTarget, CliError> 
 }
 
 pub fn reset(ctx: &mut Ctx, args: &BranchResetArgs) -> CliResult<Exit> {
+    if let Some(at) = &args.at {
+        if args.to_snapshot.is_some() || args.to_branch.is_some() || args.to_parent || args.to_fork {
+            return Err(CliError::usage(
+                "specify exactly one of --to-snapshot, --to-branch, --to-parent, --to-fork, --at",
+            ));
+        }
+        return crate::cmd::branch::dx::reset_at(
+            ctx,
+            &args.db,
+            &args.name,
+            at,
+            args.confirm,
+            args.undo_name.as_deref(),
+        );
+    }
     let target = select_reset_target(args)?;
     let target_text = match &target {
         ResetTarget::Snapshot(label) => format!("snapshot \"{label}\""),
@@ -324,6 +339,9 @@ mod tests {
             to_branch: branch.map(str::to_string),
             to_parent: parent,
             to_fork: false,
+            at: None,
+            confirm: false,
+            undo_name: None,
             recovery_snapshot: None,
             force: false,
             yes: true,
