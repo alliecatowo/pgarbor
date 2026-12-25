@@ -971,15 +971,16 @@ impl<'a> Builder<'a> {
                     _ => NodeActual::default(),
                 });
                 let text = self.opts.format == ExplainFormat::Text;
+                let hash_parallel = aware && matches!(&node.kind, NodeKind::HashJoin(h) if h.parallel);
                 children.push(TNode {
-                    label: "Hash".to_string(),
+                    label: if hash_parallel { "Parallel Hash" } else { "Hash" }.to_string(),
                     node_type: "Hash".to_string(),
                     extra: Vec::new(),
                     rel: "Inner",
                     heading: None,
                     cost,
                     actual: filled,
-                    aware: false,
+                    aware: hash_parallel,
                     disabled: false,
                     members: Vec::new(),
                     // It returns the rows of its input as they are, named as the values that this one computed.
@@ -1247,6 +1248,8 @@ fn join_name(join: JoinType) -> &'static str {
         JoinType::Full => "Full",
         JoinType::Semi => "Semi",
         JoinType::Anti => "Anti",
+        JoinType::RightSemi => "Right Semi",
+        JoinType::RightAnti => "Right Anti",
     }
 }
 
@@ -1267,7 +1270,13 @@ fn parallel_aware(node: &PlanNode, found: &mut Vec<*const PlanNode>) {
             found.push(node);
             node.children().into_iter().for_each(|c| parallel_aware(c, found));
         }
-        NodeKind::HashJoin(n) => parallel_aware(&n.outer, found),
+        NodeKind::HashJoin(n) => {
+            if n.parallel {
+                found.push(node);
+                parallel_aware(&n.inner, found);
+            }
+            parallel_aware(&n.outer, found);
+        }
         NodeKind::NestedLoop(n) => parallel_aware(&n.outer, found),
         NodeKind::MergeJoin(n) => parallel_aware(&n.left, found),
         _ => node.children().into_iter().for_each(|c| parallel_aware(c, found)),

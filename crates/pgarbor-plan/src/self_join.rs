@@ -11,7 +11,7 @@ use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKi
 
 use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
-use crate::joins::classes::may_test_null;
+use crate::optimizer::equivclass::may_test_null;
 use crate::pull_up::put;
 use crate::pushdown::{expr_relids, is_strict_for_rels, is_volatile};
 use crate::semijoin::{conjunction, ranges_of, PulledUp};

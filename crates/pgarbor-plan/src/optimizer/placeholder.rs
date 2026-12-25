@@ -1,11 +1,13 @@
-//! Where the values of merged sub-queries are computed, and how joins carry them (PG `placeholder.c`,
+//! Ported from PostgreSQL's `src/backend/optimizer/util/placeholder.c` under the PostgreSQL License (THIRD_PARTY_NOTICES.md).
+//!
+//! Where the values of merged sub-queries are computed, and how joins carry them (
 //! `add_placeholders_to_base_rels`, `add_placeholders_to_joinrel`; [`crate::placeholder`] tells what they are).
 use pgarbor_common::Result;
 use pgarbor_sql::ir::{BoundExpr, ExprKind};
 
-use super::problem::{Problem, Visible};
+use super::initsplan::{Problem, Visible};
 use super::relids::{NullSets, Relids};
-use super::search::Search;
+use super::pathnodes::PlannerInfo;
 use crate::context::PlannerState;
 use crate::logical::LogicalPlan;
 use crate::plan::{NodeKind, OutCol, PlanNode, ProjectNode};
@@ -145,6 +147,11 @@ impl Problem {
         self.computed.iter().filter(move |c| c.at.within(relids) && !c.needed.within(relids))
     }
 
+    /// The columns that stand for the values that the rows of `relids` have for something outside.
+    pub(super) fn computed_columns(&self, relids: Relids) -> Vec<BoundExpr> {
+        self.passed_on(relids).map(|c| BoundExpr::column(0, c.entry, c.attnum, c.expr.ty).collated(c.expr.collation)).collect()
+    }
+
     /// Bytes of the values that the rows of `relids` have.
     pub(super) fn computed_width(&self, st: &PlannerState, relids: Relids) -> f64 {
         self.passed_on(relids).map(|c| pgarbor_types::physical::typical_width(st.ctx.env, c.expr.ty) as f64).sum()
@@ -176,7 +183,7 @@ impl Problem {
     }
 }
 
-impl Search {
+impl PlannerInfo {
     /// `node`, the rows of `relids`, with the values that are computed there.
     pub(super) fn with_computed(&self, st: &PlannerState, node: PlanNode, relids: Relids) -> Result<PlanNode> {
         let column = |c: &Computed| BoundExpr::column(0, c.entry, c.attnum, c.expr.ty).collated(c.expr.collation);
@@ -188,7 +195,8 @@ impl Search {
         // One that is computed from other members than these is a value of an outer row.
         let there = |c: &Computed| !c.at.meets(relids) || node.vars.contains(&column(c));
         for c in missing {
-            exprs.push(self.p.spread(&c.expr, &there)?);
+            let e = self.p.spread(&c.expr, &there)?;
+            exprs.push(if self.p.view.is_some() { self.p.in_view(&e)? } else { e });
             vars.push(column(c));
             out.push(OutCol { name: "?column?".into(), ty: c.expr.ty });
         }

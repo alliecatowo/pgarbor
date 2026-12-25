@@ -165,12 +165,32 @@ impl Translation {
         })
     }
 
-    fn all(&self, exprs: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
+    /// `e`, in the terms of the member, in those of the other table. `None` if it reads a column that this does not have.
+    pub(crate) fn back(&self, e: BoundExpr) -> Result<Option<BoundExpr>> {
+        let mut known = true;
+        let e = e.transform(&mut |mut x: BoundExpr| -> Result<BoundExpr> {
+            if let ExprKind::Column(c) = &mut x.kind {
+                if c.levels_up == 0 && c.rt_index == self.to {
+                    c.rt_index = self.from;
+                    if c.attnum > 0 {
+                        match self.map.iter().position(|a| *a == Some(c.attnum)) {
+                            Some(at) => c.attnum = at as i16 + 1,
+                            None => known = false,
+                        }
+                    }
+                }
+            }
+            Ok(x)
+        })?;
+        Ok(known.then_some(e))
+    }
+
+    pub(crate) fn all(&self, exprs: &[BoundExpr]) -> Result<Vec<BoundExpr>> {
         exprs.iter().map(|e| self.apply(e.clone())).collect()
     }
 
     /// First by `self`, then by `next`.
-    fn then(&self, next: &Translation) -> Translation {
+    pub(crate) fn then(&self, next: &Translation) -> Translation {
         let through = |a: &Option<i16>| a.and_then(|a| next.map.get(usize::try_from(a - 1).ok()?).copied().flatten());
         let row = match (&self.row, &next.row) {
             (Some(up), Some(down)) => Some(CastPlan { from: down.from, ..up.clone() }),
@@ -194,6 +214,8 @@ pub(crate) struct Member {
     pub columns: Translation,
     /// The partitions of a partitioned member.
     pub parts: Vec<Member>,
+    /// From the columns of the table above it.
+    pub from_parent: Translation,
     /// What the executor can do about the partitions of a partitioned member.
     run: prune::RunTimeSteps,
 }
@@ -276,6 +298,7 @@ fn expand(st: &mut PlannerState, rel: &Relation, rt: u32, quals: &[BoundExpr], p
             quals: own.all(quals)?,
             policies: policies.iter().map(|p| Ok(Policy { level: p.level, qual: own.apply(p.qual.clone())? })).collect::<Result<_>>()?,
             columns: columns.map_or_else(|| own.clone(), |c| c.then(&own)),
+            from_parent: own.clone(),
             parts: Vec::new(),
             run: prune::RunTimeSteps::default(),
         };
@@ -433,7 +456,7 @@ pub(crate) fn members(st: &mut PlannerState, scan: &LogicalScan, parent: &TableR
 }
 
 /// [`members`], and the conditions by which they were chosen. These are made only once: they plan their sub-queries.
-fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<(Vec<Member>, Vec<BoundExpr>)> {
+pub(crate) fn members_and_conditions(st: &mut PlannerState, scan: &LogicalScan, parent: &TableRef) -> Result<(Vec<Member>, Vec<BoundExpr>)> {
     let snap = st.ctx.env.snapshot().clone();
     let rel = snap.relation(parent.oid).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", parent.oid)))?;
     let (policies, quals) = crate::planner::scan_conditions(st, st.cur_level, scan)?;
@@ -596,7 +619,7 @@ fn by_partition(
 }
 
 /// Whether the condition `q` leaves only one value of the boolean `key`.
-fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
+pub(crate) fn fixes_boolean(q: &BoundExpr, key: &BoundExpr) -> bool {
     let q = match &q.kind {
         ExprKind::Bool(b) if b.op == BoolOp::Not => b.args.first().unwrap_or(q),
         _ => q,
@@ -646,7 +669,7 @@ fn partition_order_of(
 }
 
 /// The run-time pruning of the `Append` over the members `tree` of a partitioned table, if there is something to do.
-fn prune_tree_of(st: &mut PlannerState, rt: u32, parent: &TableRef, quals: &[BoundExpr], tree: &[Member]) -> Result<Option<Box<PruneTree>>> {
+pub(crate) fn prune_tree_of(st: &mut PlannerState, rt: u32, parent: &TableRef, quals: &[BoundExpr], tree: &[Member]) -> Result<Option<Box<PruneTree>>> {
     let snap = st.ctx.env.snapshot().clone();
     let Some(rel) = snap.relation(parent.oid).filter(|r| snap.is_partitioned(r.oid)) else { return Ok(None) };
     let bounds = st.partition_bounds(rel)?;
@@ -681,7 +704,7 @@ fn prune_level(
 }
 
 /// What the scan of a tree gives: the columns of `lp`, and the identity of each row if that is asked for.
-fn layout(lp: &LogicalPlan, scan: &LogicalScan) -> (Vec<BoundExpr>, Vec<OutCol>) {
+pub(crate) fn layout(lp: &LogicalPlan, scan: &LogicalScan) -> (Vec<BoundExpr>, Vec<OutCol>) {
     let (mut vars, mut out) = (lp.vars.clone(), lp.out.clone());
     if scan.with_rowid {
         let (var, col) = rowid_slot(scan.rt_index);
@@ -691,45 +714,97 @@ fn layout(lp: &LogicalPlan, scan: &LogicalScan) -> (Vec<BoundExpr>, Vec<OutCol>)
     (vars, out)
 }
 
+/// What a table with members is in the query: its plan, its scan and its name.
+pub(crate) type Whole = (LogicalPlan, LogicalScan, TableRef);
+
+/// The members `tree` of the table `parent` with the conditions `extra` too, which are in the terms of that table and are
+/// not known before the statement runs.
+pub(crate) fn with_conditions(st: &mut PlannerState, tree: &[Member], extra: &[BoundExpr]) -> Result<Vec<Member>> {
+    pgarbor_common::stack::check()?;
+    let mut out = Vec::with_capacity(tree.len());
+    for m in tree {
+        let mut member = m.clone();
+        let own = m.from_parent.all(extra)?;
+        member.quals.extend(own.iter().cloned());
+        if !m.parts.is_empty() {
+            member.parts = with_conditions(st, &m.parts, &own)?;
+            let snap = st.ctx.env.snapshot().clone();
+            if let Some(rel) = snap.relation(m.table) {
+                let bounds = st.partition_bounds(rel)?;
+                member.run = prune::run_time(st, rel, m.rt, &bounds, &member.quals)?.unwrap_or_default();
+            }
+        }
+        out.push(member);
+    }
+    Ok(out)
+}
+
 /// The scan of one member, projected to the columns of the table the query names.
-fn plan_member(st: &mut PlannerState, whole: &(LogicalPlan, LogicalScan, TableRef), member: &Member, wanted: Wanted) -> Result<PlanNode> {
+fn plan_member(st: &mut PlannerState, whole: &Whole, member: &Member, wanted: Wanted) -> Result<PlanNode> {
+    let node = member_node(st, whole, member, wanted)?;
+    in_parent_layout(st, node, whole, &member.columns, member.table, &[])
+}
+
+/// The scan of one member of the table `whole`, with the member's own columns.
+pub(crate) fn member_node(st: &mut PlannerState, whole: &Whole, member: &Member, wanted: Wanted) -> Result<PlanNode> {
     let (lp, scan, parent) = whole;
     let snap = st.ctx.env.snapshot().clone();
     let mrel = snap.relation(member.table).ok_or_else(|| PgError::internal(format!("could not open relation with OID {}", member.table)))?;
     let mscan = member_scan(st, scan, parent, member)?;
-    let identity = lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6));
-    let shown = lp.vars.len() - usize::from(identity);
-    let width = shown.saturating_sub(scan.system.len());
+    let (width, shown) = shown_columns(lp, scan);
     let mut node = index::choose_scan(st, &mscan, &wanted)?;
     narrow::set_scan_width(st, &mut node, member.table, &mscan)?;
     let ty = |c: &pgarbor_catalog::model::Column| if c.dropped { TypeId::of(0) } else { c.type_id };
     node.vars = mrel.columns.iter().map(|c| BoundExpr::column(0, member.rt, c.attnum, ty(c))).collect();
     node.out = mrel.columns.iter().map(|c| OutCol { name: c.name.clone(), ty: ty(c) }).collect();
     index::mark_unread(&mut node, member.rt);
-    let (rowid, rowid_col) = rowid_slot(member.rt);
     if scan.with_rowid {
-        node.vars.push(rowid.clone());
+        let (rowid, rowid_col) = rowid_slot(member.rt);
+        node.vars.push(rowid);
         node.out.push(rowid_col);
     }
-    let system = member.columns.all(&lp.vars[width..shown])?;
-    node.vars.extend_from_slice(&system);
+    node.vars.extend(member.columns.all(&lp.vars[width..shown])?);
     node.out.extend_from_slice(&lp.out[width..shown]);
+    Ok(node)
+}
+
+/// How many of the columns of `lp`, the scan `scan`, are those of the table, and how many are there with system columns.
+fn shown_columns(lp: &LogicalPlan, scan: &LogicalScan) -> (usize, usize) {
+    let shown = lp.vars.len() - usize::from(shows_identity(lp));
+    (shown.saturating_sub(scan.system.len()), shown)
+}
+
+fn shows_identity(lp: &LogicalPlan) -> bool {
+    lp.vars.last().is_some_and(|e| matches!(&e.kind, ExprKind::Column(c) if c.attnum == -6))
+}
+
+/// `node`, rows of `table` with their own columns, which `columns` leads to, with the columns of the table `whole` above it
+/// and then the columns `more`.
+pub(crate) fn in_parent_layout(st: &mut PlannerState, node: PlanNode, whole: &Whole, columns: &Translation, table: Oid, more: &[(BoundExpr, OutCol)]) -> Result<PlanNode> {
+    let (lp, scan, parent) = whole;
+    let (width, shown) = shown_columns(lp, scan);
     let mut exprs: Vec<BoundExpr> = Vec::with_capacity(lp.vars.len() + 1);
     for (i, v) in lp.vars[..width].iter().enumerate() {
         match &v.kind {
-            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum > 0 => exprs.push(member.columns.apply(v.clone())?),
+            ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == scan.rt_index && c.attnum > 0 => exprs.push(columns.apply(v.clone())?),
             _ => exprs.push(BoundExpr::null(lp.out.get(i).map(|o| o.ty).unwrap_or(v.ty))),
         }
     }
     index::name_unread(&mut exprs, &node.vars);
-    exprs.extend(system);
-    if identity {
-        exprs.push(BoundExpr::constant(Datum::Oid(member.table), TypeId::OID));
+    exprs.extend(columns.all(&lp.vars[width..shown])?);
+    if shows_identity(lp) {
+        exprs.push(BoundExpr::constant(Datum::Oid(table), TypeId::OID));
     }
     if scan.with_rowid {
-        exprs.push(if member.table == parent.oid { rowid } else { member_rowid(member.table, rowid) });
+        let (rowid, _) = rowid_slot(columns.entry());
+        exprs.push(if table == parent.oid { rowid } else { member_rowid(table, rowid) });
     }
-    let (vars, out) = layout(lp, scan);
+    let (mut vars, mut out) = layout(lp, scan);
+    for (var, col) in more {
+        exprs.push(var.clone());
+        vars.push(var.clone());
+        out.push(col.clone());
+    }
     let est = node.est;
     let mut projected = st.new_node(NodeKind::Project(Box::new(ProjectNode::new(node, exprs))), out);
     projected.vars = vars;

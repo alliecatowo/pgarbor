@@ -274,6 +274,8 @@ pub(crate) fn join_rows(st: &PlannerState<'_>, join: JoinType, quals: &[BoundExp
         JoinType::Full => (l * r * pairs(false)?).max(l).max(r),
         JoinType::Semi => l * pairs(true)?,
         JoinType::Anti => l * (1.0 - pairs(true)?),
+        JoinType::RightSemi => r * selectivity(st, quals, (sides.1, sides.0), (r, l), true)?,
+        JoinType::RightAnti => r * (1.0 - selectivity(st, quals, (sides.1, sides.0), (r, l), true)?),
     }))
 }
 
@@ -378,9 +380,9 @@ pub(crate) fn spans_of(join: JoinType, (left, right): (&Values<'_>, &Values<'_>)
 }
 
 /// The estimate of the stored table that entry `rt` of `input` scans, if it scans one.
-fn stored_of<'a>(st: &PlannerState<'a>, input: &LogicalPlan, rt: u32) -> Result<Option<RelEstimate<'a>>> {
-    let Some(scan) = scan_of(input, rt) else { return Ok(None) };
-    if let Some(rel) = tree_of(st, input.level, scan)? {
+fn stored_of<'a>(st: &PlannerState<'a>, level: u32, scan: Option<&LogicalScan>) -> Result<Option<RelEstimate<'a>>> {
+    let Some(scan) = scan else { return Ok(None) };
+    if let Some(rel) = tree_of(st, level, scan)? {
         return Ok(Some(rel));
     }
     estimated_table(scan).map_or(Ok(None), |table| RelEstimate::of(st, table.oid))
@@ -406,13 +408,28 @@ fn tree_of<'a>(st: &PlannerState<'a>, level: u32, scan: &LogicalScan) -> Result<
 
 /// Groups that `rows` rows of `input` form on `exprs` (`estimate_num_groups`), and whether that is a guess.
 pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
+    let input = from_part(input);
+    groups_among(st, input.level, &|rt| scan_of(input, rt), exprs, rows)
+}
+
+/// The scan of range entry `rt` in the FROM clause of `input`.
+pub(crate) fn scan_in(input: &LogicalPlan, rt: u32) -> Option<&LogicalScan> {
+    scan_of(from_part(input), rt)
+}
+
+/// The share of the most common value.
+pub(crate) fn most_common(key: &Values<'_>) -> f64 {
+    key.common().and_then(|(_, f)| f.first()).map_or(0.0, |f| f64::from(*f))
+}
+
+/// [`groups`] of the rows of the scans at query level `level` that `find` gives by their range entries.
+pub(crate) fn groups_among<'p>(st: &PlannerState<'_>, level: u32, find: &dyn Fn(u32) -> Option<&'p LogicalScan>, exprs: &[BoundExpr], rows: f64) -> Result<(f64, bool)> {
     let rows = clamp_rows(rows);
     if exprs.is_empty() {
         return Ok((1.0, false));
     }
     let mut total = 1.0;
     let mut guess = false;
-    let input = from_part(input);
     let mut columns: Vec<ColumnRef> = Vec::new();
     let add = |columns: &mut Vec<ColumnRef>, c: ColumnRef| {
         if !columns.iter().any(|o| (o.rt_index, o.attnum) == (c.rt_index, c.attnum)) {
@@ -431,7 +448,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
         }
         // An expression that statistics were made over is one value of its own.
         if let Some(rt) = found.first().map(|c| c.rt_index).filter(|rt| found.iter().all(|c| c.rt_index == *rt)) {
-            if let Some(id) = stored_of(st, input, rt)?.and_then(|rel| rel.expression_id(e)) {
+            if let Some(id) = stored_of(st, level, find(rt))?.and_then(|rel| rel.expression_id(e)) {
                 add(&mut columns, ColumnRef { levels_up: 0, rt_index: rt, attnum: id, pos: 0 });
                 continue;
             }
@@ -444,10 +461,10 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
     for rt in rels {
         let of_rel: Vec<i16> = columns.iter().filter(|c| c.rt_index == rt).map(|c| c.attnum).collect();
         let (mut tuples, mut left) = (rows, rows);
-        let factors = match (scan_of(input, rt), stored_of(st, input, rt)?) {
+        let factors = match (find(rt), stored_of(st, level, find(rt))?) {
             (Some(scan), Some(rel)) => {
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
+                    let v = values_of_scan(st, level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     guess |= v.distinct().1;
                 }
@@ -456,7 +473,7 @@ pub(crate) fn groups(st: &PlannerState<'_>, input: &LogicalPlan, exprs: &[BoundE
             (Some(scan), None) => {
                 let mut factors = Vec::new();
                 for attnum in &of_rel {
-                    let v = values_of_scan(st, input.level, scan, *attnum)?;
+                    let v = values_of_scan(st, level, scan, *attnum)?;
                     (tuples, left) = (v.tuples, v.rows);
                     let (n, guessed) = v.distinct();
                     guess |= guessed;

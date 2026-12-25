@@ -227,7 +227,7 @@ fn family_equality(env: &CatalogEnv, like: Oid, left: BoundExpr, right: BoundExp
     let family = *env.families_of(like, btree, 3).first()?;
     let types = (left.ty.oid, right.ty.oid);
     let member = env.family_operators(family).into_iter().find(|m| m.purpose == b's' && m.strategy == 3 && (m.lefttype, m.righttype) == types)?;
-    crate::joins::classes::operation(env, member.operator, 0, left, right)
+    crate::optimizer::equivclass::operation(env, member.operator, 0, left, right)
 }
 
 /// Remove `a = b` among conjuncts that already compare `a` and `b` with the same constant, which leaves nothing for
@@ -383,9 +383,9 @@ pub(crate) fn reduce_outer_joins(st: &PlannerState, plan: &mut LogicalPlan, ctx:
             // only matched against the condition loses nothing but partners, so it holds for that side too.
             // A side whose every row is kept is not filtered by it.
             let (for_left, for_right) = match j.join_type {
-                JoinType::Inner | JoinType::Semi => (true, true),
+                JoinType::Inner | JoinType::Semi | JoinType::RightSemi => (true, true),
                 JoinType::Left | JoinType::Anti => (false, true),
-                JoinType::Right => (true, false),
+                JoinType::Right | JoinType::RightAnti => (true, false),
                 JoinType::Full => (false, false),
             };
             let mark = ctx.len();
@@ -514,7 +514,7 @@ fn distribute_join(j: LogicalJoin, quals: Vec<BoundExpr>) -> Result<(LogicalJoin
                 }
             }
         }
-        JoinType::Right => {
+        JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => {
             for q in quals {
                 match pushable_ids(&q) {
                     Some(ids) if subset(&ids, &rrels) => to_right.push(q),
@@ -602,7 +602,7 @@ fn collect_implied_sources(p: &LogicalPlan, nullable: bool, out: &mut Vec<BoundE
             let (ln, rn) = match j.join_type {
                 JoinType::Inner => (nullable, nullable),
                 JoinType::Left | JoinType::Semi | JoinType::Anti => (nullable, true),
-                JoinType::Right => (true, nullable),
+                JoinType::Right | JoinType::RightSemi | JoinType::RightAnti => (true, nullable),
                 JoinType::Full => (true, true),
             };
             collect_implied_sources(&j.left, ln, out);

@@ -179,9 +179,21 @@ pub struct CteScope {
     pub parent_level: Option<u32>,
 }
 
+/// What a `Gather` has to know of the plan below it.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Below {
+    /// Places among the driving scans of the node built last of those that one participant reads as a whole.
+    pub serial: Vec<usize>,
+    pub append_aware: bool,
+}
+
 /// Mutable state threaded through the planner modules for one statement.
 pub struct PlannerState<'a> {
     pub ctx: &'a PlanContext<'a>,
+    /// The statement may use workers (PG `parallelModeOK`).
+    pub(crate) parallel_mode_ok: bool,
+    /// Of the node that a path built last.
+    pub(crate) below: Below,
     /// FROM lists met so far (`LogicalJoin::from_list`).
     pub(crate) from_lists: u32,
     /// Sub-plans created so far (index = `plan_id`).
@@ -313,6 +325,8 @@ impl<'a> PlannerState<'a> {
     pub fn new(ctx: &'a PlanContext<'a>) -> PlannerState<'a> {
         PlannerState {
             from_lists: 0,
+            parallel_mode_ok: false,
+            below: Below::default(),
             ctx,
             subplans: Vec::new(),
             initplan_cost: 0.0,
