@@ -72,13 +72,164 @@ fn parent_member_rows(
     Ok(total)
 }
 
+fn split_and_conjuncts<'a>(quals: &'a [BoundExpr], out: &mut Vec<&'a BoundExpr>) {
+    for q in quals {
+        if let ExprKind::Bool(b) = &q.kind {
+            if b.op == BoolOp::And {
+                split_and_conjuncts(&b.args, out);
+                continue;
+            }
+        }
+        out.push(q);
+    }
+}
+
+fn collect_non_outer_conjuncts<'a>(lp: &'a LogicalPlan, under_outer: bool, out: &mut Vec<&'a BoundExpr>) {
+    match &lp.node {
+        LogicalNode::Filter(f) => {
+            if !under_outer {
+                split_and_conjuncts(&f.quals, out);
+            }
+            collect_non_outer_conjuncts(&f.input, under_outer, out);
+        }
+        LogicalNode::Join(j) => match j.join_type {
+            JoinType::Inner | JoinType::Semi | JoinType::RightSemi => {
+                if !under_outer {
+                    split_and_conjuncts(&j.quals, out);
+                }
+                collect_non_outer_conjuncts(&j.left, under_outer, out);
+                collect_non_outer_conjuncts(&j.right, under_outer, out);
+            }
+            JoinType::Left | JoinType::Anti => {
+                collect_non_outer_conjuncts(&j.left, under_outer, out);
+                collect_non_outer_conjuncts(&j.right, true, out);
+            }
+            JoinType::Right | JoinType::RightAnti => {
+                collect_non_outer_conjuncts(&j.left, true, out);
+                collect_non_outer_conjuncts(&j.right, under_outer, out);
+            }
+            JoinType::Full => {
+                collect_non_outer_conjuncts(&j.left, true, out);
+                collect_non_outer_conjuncts(&j.right, true, out);
+            }
+        },
+        _ => {}
+    }
+}
+
+fn same_eq_operands(lhs: &BoundExpr, rhs: &BoundExpr, q: &BoundExpr) -> bool {
+    let ExprKind::Op(o) = &q.kind else { return false };
+    let [a, b] = o.args.as_slice() else { return false };
+    (same(bare(a), bare(lhs)) && same(bare(b), bare(rhs)))
+        || (same(bare(a), bare(rhs)) && same(bare(b), bare(lhs)))
+}
+
+/// Derive equivalence-class implied single-table equality quals (e.g. `t2.a = t2.b` from
+/// `t1.a = t2.a AND t1.a = t2.b`) for non-nullable parent tables so `parent_member_rows`
+/// matches PG 18.7's parent base-rel row estimates.
+fn implied_single_table_quals(st: &PlannerState, lp: &LogicalPlan, found: &[Table]) -> Vec<Vec<BoundExpr>> {
+    let mut out = vec![Vec::new(); found.len()];
+    let mut conjuncts = Vec::new();
+    collect_non_outer_conjuncts(lp, false, &mut conjuncts);
+    let mut classes: Vec<(Oid, Oid, Vec<BoundExpr>)> = Vec::new();
+    let add_member = |members: &mut Vec<BoundExpr>, e: &BoundExpr| {
+        if !members.iter().any(|m| same(bare(m), bare(e))) {
+            members.push(e.clone());
+        }
+    };
+    for q in conjuncts {
+        if q.is_volatile_around_sublinks() || has_subquery(q) {
+            continue;
+        }
+        let ExprKind::Op(o) = &q.kind else { continue };
+        let [a, b] = o.args.as_slice() else { continue };
+        if !crate::optimizer::equivclass::may_test_null(st.ctx.env, o) {
+            continue;
+        }
+        let families = st.ctx.env.families_of(o.op.op, 403, 3);
+        if families.is_empty() {
+            continue;
+        }
+        let collation = clause_collation(st, found, o.op.collation, &o.args);
+        for family in families {
+            let hit_a = classes.iter().position(|(f, c, ms)| *f == family && *c == collation && ms.iter().any(|m| same(bare(m), bare(a))));
+            let hit_b = classes.iter().position(|(f, c, ms)| *f == family && *c == collation && ms.iter().any(|m| same(bare(m), bare(b))));
+            match (hit_a, hit_b) {
+                (Some(ia), Some(ib)) if ia == ib => {}
+                (Some(ia), Some(ib)) => {
+                    let (keep, drop_idx) = if ia < ib { (ia, ib) } else { (ib, ia) };
+                    let moved = classes.swap_remove(drop_idx).2;
+                    let members = &mut classes[keep].2;
+                    for m in &moved {
+                        add_member(members, m);
+                    }
+                }
+                (Some(ia), None) => add_member(&mut classes[ia].2, b),
+                (None, Some(ib)) => add_member(&mut classes[ib].2, a),
+                (None, None) => {
+                    let mut members = Vec::with_capacity(2);
+                    add_member(&mut members, a);
+                    add_member(&mut members, b);
+                    classes.push((family, collation, members));
+                }
+            }
+        }
+    }
+    let eq_op = |family: Oid, left: Oid, right: Oid| -> Option<Oid> {
+        st.ctx
+            .env
+            .family_operators(family)
+            .into_iter()
+            .find(|e| e.purpose == b's' && e.strategy == 3 && (e.lefttype, e.righttype) == (left, right))
+            .map(|e| e.operator)
+    };
+    for (family, collation, members) in classes {
+        if members.len() < 2 {
+            continue;
+        }
+        let constant = members
+            .iter()
+            .find(|m| crate::pushdown::expr_relids(m).is_empty() && !m.is_volatile_around_sublinks());
+        for (ti, t) in found.iter().enumerate() {
+            if t.nullable {
+                continue;
+            }
+            let rt = t.scan.rt_index;
+            let single: Vec<&BoundExpr> = members
+                .iter()
+                .filter(|m| crate::pushdown::expr_relids(m).as_slice() == [rt])
+                .collect();
+            let push_pair = |out_t: &mut Vec<BoundExpr>, lhs: &BoundExpr, rhs: &BoundExpr| {
+                let Some(op_oid) = eq_op(family, lhs.ty.oid, rhs.ty.oid) else { return };
+                let Some(expr) = crate::optimizer::equivclass::operation(st.ctx.env, op_oid, collation, lhs.clone(), rhs.clone()) else {
+                    return;
+                };
+                if !out_t.iter().any(|existing| same_eq_operands(lhs, rhs, existing)) {
+                    out_t.push(expr);
+                }
+            };
+            if let Some(c) = constant {
+                for m in single {
+                    push_pair(&mut out[ti], m, c);
+                }
+            } else if single.len() >= 2 {
+                let first = single[0];
+                for other in &single[1..] {
+                    push_pair(&mut out[ti], first, other);
+                }
+            }
+        }
+    }
+    out
+}
+
 use pgarbor_catalog::index_am;
 use pgarbor_catalog::model::Relation;
 use pgarbor_types::{oids::DEFAULT_COLLATION, TypeEnv};
 use pgarbor_catalog::partition::{keeps_byte_order, key_items, key_orders};
 use pgarbor_catalog::CatalogEnv;
 use pgarbor_common::{Oid, PgError, Result};
-use pgarbor_sql::ir::{BoundExpr, ColumnRef, ExprKind};
+use pgarbor_sql::ir::{BoolOp, BoundExpr, ColumnRef, ExprKind};
 use pgarbor_types::TypeId;
 
 use crate::append::{Input, Shape};
@@ -587,11 +738,24 @@ pub(crate) fn paths(st: &mut PlannerState, lp: &LogicalPlan, goal: &Goal) -> Res
     if joins.is_empty() {
         return Ok(None);
     }
+    let implied = implied_single_table_quals(st, lp, &found);
     let mut parent_rows: Vec<f64> = Vec::with_capacity(found.len());
-    for ((t, of), fquals) in found.iter().zip(&members).zip(&filter_quals) {
+    for (((t, of), fquals), imp) in found.iter().zip(&members).zip(&filter_quals).zip(&implied) {
         let rows = match parent_outer_rows(lp.level, t.scan.rt_index) {
             Some(existing) => existing,
-            None => parent_member_rows(st, t.scan, t.table, of, fquals)?.max(1.0),
+            None => {
+                let mut combined: Vec<&BoundExpr> = fquals.clone();
+                for q in imp {
+                    let dup = match &q.kind {
+                        ExprKind::Op(o) => matches!(o.args.as_slice(), [lhs, rhs] if combined.iter().any(|e| same_eq_operands(lhs, rhs, e))),
+                        _ => false,
+                    };
+                    if !dup {
+                        combined.push(q);
+                    }
+                }
+                parent_member_rows(st, t.scan, t.table, of, &combined)?.max(1.0)
+            }
         };
         parent_rows.push(rows);
     }
@@ -1204,6 +1368,132 @@ mod tests {
         assert_eq!(members.len(), 2);
         let total = parent_member_rows(&st, &base_scan, table, &members, &[])?;
         assert_eq!(total, 75.0);
+        Ok(())
+    }
+
+    #[test]
+    fn implied_single_table_quals_derives_inner_eq_and_skips_left_join() -> Result<()> {
+        use pgarbor_catalog::ddl::spec::{
+            ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec,
+        };
+        use pgarbor_catalog::model::{Persistence, RelKind};
+
+        let (mut kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let (_, env) = pgarbor_catalog::testing::run(&mut kv, &env, |t| {
+            t.create_table(&CreateTableSpec {
+                namespace: 2200,
+                name: "istq_parent".into(),
+                owner: 10,
+                kind: RelKind::PartitionedTable,
+                persistence: Persistence::Permanent,
+                columns: vec![ColumnSpec::new("a", TypeId::INT4), ColumnSpec::new("b", TypeId::INT4)],
+                constraints: Vec::new(),
+                options: Vec::new(),
+                if_not_exists: false,
+                inherits: Vec::new(),
+                extra: CreateTableExtra {
+                    partition_key: Some(PartitionKeySpec { strategy: b'l', items: vec![PartitionKeyItemSpec::column("a".into())] }),
+                    ..CreateTableExtra::default()
+                },
+            })
+            .map(|_| ())
+        })?;
+        let parent_rel = env.snapshot().user_relations().find(|r| r.name == "istq_parent").expect("istq_parent");
+        let parent_oid = parent_rel.oid;
+        let ctx = crate::context::PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: crate::context::PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let bounds = st.partition_bounds(parent_rel)?;
+        let mk_table = |oid: Oid, name: &str| TableRef {
+            oid,
+            schema: "public".into(),
+            name: name.into(),
+            alias: name.into(),
+            ncols: 2,
+            col_types: vec![TypeId::INT4, TypeId::INT4],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let t1_ref = mk_table(parent_oid, "t1");
+        let t2_ref = mk_table(parent_oid, "t2");
+        let scan1 = LogicalScan {
+            rt_index: 1,
+            source: ScanSource::Table { table: t1_ref.clone(), is_virtual: false },
+            quals: Vec::new(),
+            policies: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            reads: None,
+        };
+        let scan2 = LogicalScan {
+            rt_index: 2,
+            source: ScanSource::Table { table: t2_ref.clone(), is_virtual: false },
+            quals: Vec::new(),
+            policies: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            reads: None,
+        };
+        let int4eq = env
+            .family_operators(1976)
+            .into_iter()
+            .find(|e| e.purpose == b's' && e.strategy == 3 && e.lefttype == TypeId::INT4.oid && e.righttype == TypeId::INT4.oid)
+            .expect("int4 = operator")
+            .operator;
+        let t1_a = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let t2_a = BoundExpr::column(0, 2, 1, TypeId::INT4);
+        let t2_b = BoundExpr::column(0, 2, 2, TypeId::INT4);
+        let eq1 = crate::optimizer::equivclass::operation(&env, int4eq, 0, t1_a.clone(), t2_a.clone()).expect("t1.a = t2.a");
+        let eq2 = crate::optimizer::equivclass::operation(&env, int4eq, 0, t1_a, t2_b.clone()).expect("t1.a = t2.b");
+        let lp_for = |join_type: JoinType, nullable_t2: bool| {
+            let lp = LogicalPlan {
+                node: LogicalNode::Join(Box::new(crate::logical::LogicalJoin {
+                    join_type,
+                    left: LogicalPlan {
+                        node: LogicalNode::Scan(Box::new(scan1.clone())),
+                        vars: Vec::new(),
+                        out: Vec::new(),
+                        rels: vec![1],
+                        level: 0,
+                    },
+                    right: LogicalPlan {
+                        node: LogicalNode::Scan(Box::new(scan2.clone())),
+                        vars: Vec::new(),
+                        out: Vec::new(),
+                        rels: vec![2],
+                        level: 0,
+                    },
+                    quals: vec![eq1.clone(), eq2.clone()],
+                    lateral: false,
+                    above: None,
+                    from_list: None,
+                })),
+                vars: Vec::new(),
+                out: Vec::new(),
+                rels: vec![1, 2],
+                level: 0,
+            };
+            let found = vec![
+                Table { scan: &scan1, table: &t1_ref, keys: Vec::new(), bounds: Rc::clone(&bounds), collations: Vec::new(), nullable: false },
+                Table { scan: &scan2, table: &t2_ref, keys: Vec::new(), bounds: Rc::clone(&bounds), collations: Vec::new(), nullable: nullable_t2 },
+            ];
+            implied_single_table_quals(&st, &lp, &found)
+        };
+        let inner = lp_for(JoinType::Inner, false);
+        assert!(inner[0].is_empty(), "t1 should have no implied single-table quals: {:?}", inner[0]);
+        assert_eq!(inner[1].len(), 1, "expected t2.a = t2.b derived for INNER JOIN, got {:?}", inner[1]);
+        assert!(same_eq_operands(&t2_a, &t2_b, &inner[1][0]), "unexpected implied qual: {:?}", inner[1][0]);
+
+        let left = lp_for(JoinType::Left, true);
+        assert!(left[0].is_empty() && left[1].is_empty(), "LEFT JOIN must not derive implied quals: {:?}", left);
         Ok(())
     }
 }

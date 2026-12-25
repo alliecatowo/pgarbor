@@ -221,5 +221,11 @@ fn join_3660_3709_zero_column_outer_join_results() {
     let q2 = "select t1.q1, t1.q2, f \
         from i8 t1 left join ((select from i4 where f1 = 0) t2 left join (select from i4 where f1 = 0) t3 on true) t23 on (t1.q1 = 123), length(t23::text) f \
         order by 1, 2";
-    assert_eq!(rows(&mut s, q2), vec![vec![Datum::Int8(123), Datum::Int8(456), Datum::Int4(2)]]);
+    assert_eq!(
+        rows(&mut s, q2),
+        vec![
+            vec![Datum::Int8(123), Datum::Int8(456), Datum::Int4(2)],
+            vec![Datum::Int8(789), Datum::Int8(101), Datum::Null],
+        ]
+    );
 }

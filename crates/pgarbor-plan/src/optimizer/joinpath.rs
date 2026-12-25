@@ -320,17 +320,27 @@ impl PlannerInfo {
                 .filter(|c| c.levels_up == 0)
                 .fold(Relids::EMPTY, |all, c| all.with(super::relids::NullSets::entry(c.rt_index)));
             let all_local = cols.iter().all(|c| c.levels_up == 0);
-            let rel_cap = if all_local {
-                base_relids.single().and_then(|id| self.find_join_rel(Relids::one(id))).map(|r| self.rels[r].rows.max(1.0))
+            let rel_info = if all_local {
+                base_relids.single().and_then(|id| self.find_join_rel(Relids::one(id))).map(|r| (self.rels[r].rows.max(1.0), self.rels[r].tuples))
             } else {
                 None
             };
+            let rel_cap = rel_info.map(|(rows, _)| rows);
+            // Per PG 18.7 `selfuncs.c:6415` (`get_variable_numdistinct`) + `costsize.c:2592`,
+            // `SELFLAG_USED_DEFAULT` forces `ndistinct = calls` when the owning rel has >= 200 tuples.
+            let small_rel = rel_info.is_some_and(|(rows, tuples)| {
+                let n = if tuples > 0.0 { tuples } else { rows };
+                n < 200.0
+            });
             let (groups, guess) = self.estimate_num_groups(st, &[plain], calls)?;
             let est = match (guess, rel_cap) {
                 (false, Some(cap)) => groups.min(cap),
                 (false, None) => groups,
-                (true, Some(cap)) => cap,
-                (true, None) => calls,
+                (true, Some(cap)) if small_rel => cap,
+                (true, _) => {
+                    tightened = false;
+                    break;
+                }
             };
             bound *= est;
             if rel_cap.is_some_and(|cap| cap < calls) {
@@ -1536,6 +1546,140 @@ mod tests {
             .get_memoize_path(&st, r2, outer_rel, &inner_path, &outer_path, JoinType::Inner, &extra)?
             .expect("expected Memoize path");
         assert!(mpath.rescan.total < inner_path.cost.total, "expected rel_cap to lower rescan cost: {:?}", mpath.rescan);
+        Ok(())
+    }
+
+    #[test]
+    fn get_memoize_path_does_not_tighten_large_unanalyzed_rel_when_guess_true() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions { enable_memoize: true, ..PlanOptions::default() },
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                rt_index: 0,
+                source: crate::logical::ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1, 2],
+            level: 0,
+        });
+        let col = BoundExpr::column(0, 1, 1, TypeId::INT4);
+        let p = super::super::initsplan::Problem {
+            level: 0,
+            entries: vec![
+                None,
+                Some(super::super::initsplan::Entry {
+                    plan: lp.as_ref().clone(),
+                    rows: 2550.0,
+                    inherits: false,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    reads_directly: Relids::EMPTY,
+                    reads_all: Relids::EMPTY,
+                    reads: Vec::new(),
+                    read_by: Relids::EMPTY,
+                    nulled_by: Relids::EMPTY,
+                }),
+                Some(super::super::initsplan::Entry {
+                    plan: lp.as_ref().clone(),
+                    rows: 1.0,
+                    inherits: false,
+                    node: None,
+                    others: Vec::new(),
+                    partial: Vec::new(),
+                    quals: Vec::new(),
+                    joins: Vec::new(),
+                    reads_directly: Relids::one(1),
+                    reads_all: Relids::one(1),
+                    reads: vec![col],
+                    read_by: Relids::EMPTY,
+                    nulled_by: Relids::EMPTY,
+                }),
+            ],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut info = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let mut rel1 = super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(1),
+            2550.0,
+            4.0,
+        );
+        rel1.tuples = 2550.0;
+        let r1 = info.add_rel(rel1);
+        info.join_rel_hash.insert(Relids::one(1), r1);
+        let r2 = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::BaseRel,
+            Relids::one(2),
+            1.0,
+            4.0,
+        ));
+        info.join_rel_hash.insert(Relids::one(2), r2);
+        let outer_rel = info.add_rel(super::super::pathnodes::RelOptInfo::new(
+            super::super::pathnodes::RelOptKind::JoinRel,
+            Relids::one(1),
+            10000.0,
+            4.0,
+        ));
+        let outer_path = info.blank_path(outer_rel, super::super::pathnodes::PathNode::Dummy);
+        let mut inner_path = info.blank_path(r2, super::super::pathnodes::PathNode::Dummy);
+        inner_path.cost = Cost { startup: 0.0, total: 0.52 };
+        inner_path.rescan = Cost { startup: 0.0, total: 0.52 };
+        let inner_path = Rc::new(inner_path);
+        let sj = super::super::joinrels::init_dummy_sjinfo(Relids::one(1), Relids::one(2));
+        let extra = JoinPathExtraData {
+            restrictlist: &[],
+            mergeclause_list: Vec::new(),
+            inner_unique: false,
+            sjinfo: &sj,
+            special: None,
+            semifactors: None,
+            param_source_rels: Relids::EMPTY,
+        };
+        let mpath = info
+            .get_memoize_path(&st, r2, outer_rel, &inner_path, &outer_path, JoinType::Inner, &extra)?
+            .expect("expected Memoize path");
+        assert!(
+            mpath.rescan.total >= inner_path.cost.total,
+            "large unanalyzed rel with guess=true must not lower rescan cost: {:?}",
+            mpath.rescan
+        );
         Ok(())
     }
 }

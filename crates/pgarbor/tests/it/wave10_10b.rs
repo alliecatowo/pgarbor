@@ -231,6 +231,7 @@ fn heap_space_updates_preserve_vacuum_size_ctid_and_recovery() {
         drop(s);
         db.close().expect("close");
     }
+    drop(db);
 
     let reopened = Database::open(
         path,

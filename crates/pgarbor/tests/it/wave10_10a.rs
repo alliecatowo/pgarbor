@@ -81,6 +81,7 @@ fn wave10_10a_concurrent_8_client_sync_off_updates_remain_consistent_and_durable
     check.simple_query("CHECKPOINT;").unwrap();
     drop(check);
     db.close().unwrap();
+    drop(db);
 
     let reopened = Database::open(
         &path,
