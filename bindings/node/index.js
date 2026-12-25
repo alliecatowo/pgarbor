@@ -12,6 +12,8 @@ function findLib() {
   if (process.env.PGARBOR_LIB) return process.env.PGARBOR_LIB;
   const name = process.platform === 'darwin' ? 'libpgarbor_ffi.dylib'
     : process.platform === 'win32' ? 'pgarbor_ffi.dll' : 'libpgarbor_ffi.so';
+  const packaged = path.join(__dirname, name);
+  if (fs.existsSync(packaged)) return packaged;
   let dir = __dirname;
   for (let i = 0; i < 6; i++, dir = path.dirname(dir)) {
     for (const profile of ['release', 'debug']) {

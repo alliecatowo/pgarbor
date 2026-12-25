@@ -1,0 +1,92 @@
+name: GitHub prerelease packages
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: pgarbor-prerelease
+  cancel-in-progress: false
+env:
+  TAG: v0.1.0-pre-alpha.3
+  IMAGE: ghcr.io/alliecatowo/pgarbor
+jobs:
+  native:
+    if: github.ref == 'refs/heads/main' && github.repository == 'alliecatowo/pgarbor'
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: |
+          pipx install uv==0.13.7
+          cargo build --release --locked -p pgarbor-cli -p pgarbor-ffi
+          python3 packaging/native.py target/release target/assets
+          packaging/verify.sh target/assets
+          export PGARBOR_BIN="$PWD/target/release/pgarbor"
+          cd bindings/go
+          go test ./...
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: packages-${{ matrix.os }}
+          path: target/assets/*
+          if-no-files-found: error
+          retention-days: 3
+  image:
+    if: github.ref == 'refs/heads/main' && github.repository == 'alliecatowo/pgarbor'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          docker build --label org.opencontainers.image.revision="$GITHUB_SHA" -t "$IMAGE:$TAG" .
+          packaging/test-image.sh "$IMAGE:$TAG"
+          docker save "$IMAGE:$TAG" | gzip > pgarbor-image-linux-x64.tar.gz
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: packages-container
+          path: pgarbor-image-linux-x64.tar.gz
+          retention-days: 3
+  publish:
+    needs: [native, image]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53
+        with:
+          pattern: packages-*
+          merge-multiple: true
+          path: assets
+      - name: Publish tested binaries and language packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd assets
+          test "$(find . -type f | wc -l)" -eq 7
+          sha256sum ./* > SHA256SUMS
+          gh release create "$TAG" --target "$GITHUB_SHA" --prerelease --title "PGArbor $TAG" \
+            --notes "Pre-alpha for disposable local data. Read LICENSING.md and packaging/README.md before use. Includes native CLI/C libraries, Node tarballs, Python wheels and a Docker archive. No public npm, PyPI or crates.io publication." ./*
+          gh api -X POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/bindings/go/$TAG" -f sha="$GITHUB_SHA"
+      - name: Push the tested image to GitHub Container Registry
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker load -i assets/pgarbor-image-linux-x64.tar.gz
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$IMAGE:$TAG"

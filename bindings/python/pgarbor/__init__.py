@@ -59,6 +59,9 @@ def _find_lib() -> str:
     if env:
         return env
     here = Path(__file__).resolve()
+    packaged = here.with_name(_lib_name())
+    if packaged.is_file():
+        return str(packaged)
     for parent in here.parents:
         for profile in ("release", "debug"):
             cand = parent / "target" / profile / _lib_name()
