@@ -95,6 +95,8 @@ async function main() {
   const mode = process.argv[2];
   if (
     ![
+      "export-only",
+      "resume",
       "capacity",
       "start",
       "backup",
@@ -129,17 +131,19 @@ async function main() {
     "@127.0.0.1:" +
     dbPort +
     "/postgres";
-  const tenants = JSON.stringify([
-    {
-      BETTER_AUTH_URL,
-      BETTER_AUTH_SECRET: values.session,
-      PGARBOR_OIDC_CLIENT_ID,
-      PGARBOR_OIDC_CLIENT_SECRET,
-      PGARBOR_OIDC_ISSUER,
-      DATABASE_URL: db("pgarbor_web"),
-    },
-  ]);
-  directoryForHosts(tenants);
+  const tenants = (exportOnly = false) =>
+    JSON.stringify([
+      {
+        BETTER_AUTH_URL,
+        BETTER_AUTH_SECRET: values.session,
+        PGARBOR_OIDC_CLIENT_ID,
+        PGARBOR_OIDC_CLIENT_SECRET,
+        PGARBOR_OIDC_ISSUER,
+        DATABASE_URL: db("pgarbor_web"),
+        PGARBOR_EXPORT_ONLY: exportOnly ? "1" : undefined,
+      },
+    ]);
+  directoryForHosts(tenants());
   if (mode === "capacity" || mode === "backup") {
     stage = "locate running stack on configured database port";
     privatePath(data, true);
@@ -175,7 +179,10 @@ async function main() {
       stdio: "inherit",
       timeout: 90000,
     });
+  const marker = file("export-only");
   if (mode === "capacity") {
+    stage = "change capacity while projects are paused";
+    if (lstatSync(marker, { throwIfNoEntry: false })) throw Error();
     stage = "set capacity on running stack";
     control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
     control("capacity", ...process.argv.slice(3));
@@ -260,8 +267,26 @@ async function main() {
   control("apply");
   control("bind", BETTER_AUTH_URL, PGARBOR_OIDC_ISSUER);
   running();
+  // Change the persisted mode only after this process owns the database
+  // and the database has been matched to the configured origin and issuer.
+  stage = "check export-only mode";
+  const paused = lstatSync(marker, { throwIfNoEntry: false });
+  if (paused) privatePath(marker);
+  if (mode === "export-only" && !paused)
+    writeFileSync(marker, "Paused project operations\n", {
+      flag: "wx",
+      mode: 0o600,
+    });
+  if (mode === "resume") {
+    stage = "resume a paused stack";
+    if (!paused) throw Error();
+    unlinkSync(marker);
+  }
+  const exportOnly = mode === "export-only" || (mode !== "resume" && !!paused);
+  if (exportOnly)
+    console.log("Export-only mode. Project worker and server SQL paused.");
   let socket;
-  if (process.env.PGARBOR_STACK_COMPUTE === "docker") {
+  if (!exportOnly && process.env.PGARBOR_STACK_COMPUTE === "docker") {
     stage = "start isolated SQL runner";
     socket = file("sql-" + randomBytes(5).toString("hex") + ".sock");
     launch(process.execPath, ["scripts/compute.mjs"], {
@@ -272,17 +297,18 @@ async function main() {
     await waitUntil(() => existsSync(socket), 1350);
   }
   stage = "start worker and console";
-  launch(process.execPath, ["worker/start.mjs", "start"], {
-    ...base,
-    DATABASE_URL: db("pgarbor_worker"),
-    PGARBOR_BIN: process.env.PGARBOR_BIN,
-  });
+  if (!exportOnly)
+    launch(process.execPath, ["worker/start.mjs", "start"], {
+      ...base,
+      DATABASE_URL: db("pgarbor_worker"),
+      PGARBOR_BIN: process.env.PGARBOR_BIN,
+    });
   launch(
     process.execPath,
     ["node_modules/next/dist/bin/next", "start", "-H", "127.0.0.1", "-p", port],
     {
       ...base,
-      PGARBOR_TENANTS: tenants,
+      PGARBOR_TENANTS: tenants(exportOnly),
       PGARBOR_COMPUTE_SOCKET: socket,
       PGARBOR_COVERAGE: file("coverage.json"),
       NODE_EXTRA_CA_CERTS: process.env.NODE_EXTRA_CA_CERTS,

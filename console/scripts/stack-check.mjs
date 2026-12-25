@@ -38,8 +38,8 @@ const env = {
 };
 let browser, provider, server, child;
 const script = "scripts/stack.mjs";
-async function start() {
-  child = spawn(process.execPath, [script, "start"], {
+async function start(mode = "start") {
+  child = spawn(process.execPath, [script, mode], {
     env,
     stdio: ["ignore", "pipe", "inherit"],
   });
@@ -274,7 +274,84 @@ try {
     file("identity.json"),
     JSON.stringify({ BETTER_AUTH_URL: origin, ...provider.env }),
   );
+  async function openSnapshot() {
+    const tab = context.waitForEvent("page");
+    await page.locator('a[href="' + href + '"]').click();
+    const snapshot = await tab;
+    await snapshot.getByRole("button", { name: "Open private branch" }).click();
+    await expect(
+      snapshot.getByRole("heading", { name: "Canopy.pga" }),
+    ).toBeVisible({ timeout: 20000 });
+    await snapshot.close();
+  }
+  await start("export-only");
+  await page.goto(origin);
+  await click("Teams");
+  await expect(
+    page.getByText("Export-only mode", { exact: true }),
+  ).toBeVisible();
+  await expect(link).toHaveAttribute("href", href);
+  for (const name of ["New project", "Copy", "Run on server", "Copy CI URL"]) {
+    await expect(page.getByRole("button", { name, exact: true })).toHaveCount(
+      0,
+    );
+  }
+  await openSnapshot();
+  const capacity = spawnSync(
+    process.execPath,
+    [script, "capacity", id.split(" · ")[1], "2"],
+    { env, encoding: "utf8" },
+  );
+  expect(capacity.status).toBe(1);
+  expect(capacity.stderr).toContain("while projects are paused");
+  const paused = await context.request.get(api + "/projects");
+  const state = await paused.json();
+  expect(state.exportOnly).toBe(true);
+  expect(state.serverSql).toBe(false);
+  expect((await query(read)).status()).toBe(404);
+  for (const [method, path, data] of [
+    ["POST", "", { name: "During pause", template: "orchard" }],
+    ["POST", "", { action: "retry", id: project, generation: 0 }],
+    ["PUT", "/activation", {}],
+    ["DELETE", "/activation", {}],
+  ]) {
+    const blocked = await context.request.fetch(api + "/projects" + path, {
+      method,
+      headers: { origin },
+      data,
+    });
+    expect(blocked.status()).toBe(409);
+    expect((await blocked.json()).message).toContain("paused");
+  }
+  const url = api + "/projects?download=" + project;
+  const download = await context.request.get(url);
+  expect(download.status()).toBe(200);
+  const bytes = await download.body();
+  await writeFile(file("paused.pga"), bytes);
+  execFileSync(process.env.PGARBOR_BIN, [
+    "--json",
+    "verify",
+    file("paused.pga"),
+  ]);
+  const signedOut = await browser.newContext({ ignoreHTTPSErrors: true });
+  expect((await signedOut.request.get(url)).status()).toBe(401);
+  await signedOut.close();
+  await stop();
   await start();
+  expect(
+    (await (await context.request.get(api + "/projects")).json()).exportOnly,
+  ).toBe(true);
+  expect((await (await context.request.get(url)).body()).equals(bytes)).toBe(
+    true,
+  );
+  await stop();
+  await start("resume");
+  expect(
+    (await (await context.request.get(api + "/projects")).json()).serverSql,
+  ).toBe(true);
+  console.log(
+    "Export-only mode, blocked changes, verified download, persistent pause and resume passed",
+  );
   await page.goto(origin);
   await click("Teams");
   await expect(link).toHaveAttribute("href", href);
@@ -325,13 +402,7 @@ try {
     },
   });
 
-  const tab = context.waitForEvent("page");
-  await page.locator('a[href="' + href + '"]').click();
-  const snapshot = await tab;
-  await snapshot.getByRole("button", { name: "Open private branch" }).click();
-  await expect(
-    snapshot.getByRole("heading", { name: "Canopy.pga" }),
-  ).toBeVisible({ timeout: 20000 });
+  await openSnapshot();
   console.log(
     "Verified OIDC login, team capacity, worker, restart and persistent project",
   );
