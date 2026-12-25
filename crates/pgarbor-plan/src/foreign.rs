@@ -27,6 +27,32 @@ pub(crate) fn scan_node(
                 (vec![("Foreign File", file)], size)
             }
         },
+        Handler::Postgres => {
+            let rel = snap.relation(table.oid)?;
+            let ns_name = snap.namespace(rel.namespace).map(|n| n.name.as_str()).unwrap_or("public");
+            let remote_schema = option("schema_name").unwrap_or_else(|| ns_name.to_string());
+            let remote_table = option("table_name").unwrap_or_else(|| table.name.clone());
+            let cols: Vec<String> = rel
+                .columns
+                .iter()
+                .filter(|c| !c.dropped)
+                .map(|c| {
+                    let name = foreign
+                        .columns
+                        .get(&c.attnum)
+                        .and_then(|opts| opts.iter().find(|(k, _)| k == "column_name").map(|(_, v)| v.as_str()))
+                        .unwrap_or(&c.name);
+                    pgarbor_types::text::format::quote_identifier(name).unwrap_or_else(|_| name.to_string())
+                })
+                .collect();
+            let select_list = if cols.is_empty() { "NULL".to_string() } else { cols.join(", ") };
+            let rel_sql = format!(
+                "{}.{}",
+                pgarbor_types::text::format::quote_identifier(&remote_schema).unwrap_or(remote_schema),
+                pgarbor_types::text::format::quote_identifier(&remote_table).unwrap_or(remote_table),
+            );
+            (vec![("Remote SQL", format!("SELECT {select_list} FROM {rel_sql}"))], None)
+        }
     };
     let node = ForeignScan {
         table: table.clone(),

@@ -261,12 +261,14 @@ impl RangeEntry {
     }
 }
 
-/// Built-in tablesample methods.
+/// Built-in and bundled contrib tablesample methods.
 // CONTRACT
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SampleMethod {
     Bernoulli,
     System,
+    SystemRows,
+    SystemTime,
 }
 
 impl SampleMethod {
@@ -274,19 +276,21 @@ impl SampleMethod {
         match self {
             SampleMethod::Bernoulli => "bernoulli",
             SampleMethod::System => "system",
+            SampleMethod::SystemRows => "system_rows",
+            SampleMethod::SystemTime => "system_time",
         }
     }
 }
 
-/// `TABLESAMPLE method (percent) [REPEATABLE (seed)]`. Both expressions are evaluated when the scan
+/// `TABLESAMPLE method (arg) [REPEATABLE (seed)]`. Both expressions are evaluated when the scan
 /// starts (and again on each rescan).
 // CONTRACT
 #[derive(Clone, Debug, PartialEq)]
 pub struct TableSample {
     pub method: SampleMethod,
-    /// `float4`.
+    /// `float4` for `bernoulli`/`system`, `int8` for `system_rows`, `float8` for `system_time`.
     pub percent: BoundExpr,
-    /// `float8`.
+    /// `float8` (`bernoulli`/`system` only).
     pub repeatable: Option<BoundExpr>,
 }
 
