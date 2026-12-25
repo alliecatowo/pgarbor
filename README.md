@@ -29,6 +29,7 @@ PGArbor is an embedded relational database. Put your app's data in a `.pga` file
 For a persistent database, clone this repo and build the CLI with [mise](https://mise.jdx.dev/) and the pinned Rust toolchain. Run the example in a fresh checkout.
 
 ```sh
+mise install
 mise exec -- cargo build --locked -p pgarbor-cli
 export PATH="$PWD/target/debug:$PATH"
 
@@ -48,6 +49,19 @@ Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run 
 Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.
 
 <a href="https://pgarbor.vercel.app/docs/dashboard/"><img src="dashboard/console.png" alt="PGArbor local dashboard with branch navigation and SQL results" width="100%"></a>
+
+## From a checkout
+
+[mise](mise.toml) manages the development tools used by the local app and CI. Rust follows [rust-toolchain.toml](rust-toolchain.toml). Run `mise install` once from the root. Docker requires a running container engine.
+
+| Command | What it does |
+|---|---|
+| `mise run dashboard` | Open the local database console |
+| `mise run platform` | Start the [private team rehearsal](cloud/) on loopback |
+| `mise run rehearse` | Exercise Go, MCP, team previews, telemetry and recovery |
+| `mise run site` | Assemble the Zola site, editor and WASM engine |
+| `mise run native` | Package and verify the CLI, Node and Python bindings |
+| `mise run pricing` | Compare the plan catalog with an authenticated Stripe sandbox |
 
 ## Pick your workflow
 
@@ -128,10 +142,8 @@ console.log(c.exec('SELECT 1 AS one').rows);        // [ [ '1' ] ]
 **WebAssembly** (`crates/pgarbor-wasm`, in-memory database on `MemVfs`; see [`docs/WASM.md`](docs/WASM.md) for limits).
 
 ```sh
-rustup target add wasm32-unknown-unknown
-cargo install wasm-bindgen-cli --version 0.2.129 --locked
-demo/build.sh                                      # builds demo/web/pkg (about 34 MiB wasm, unoptimised)
-node demo/test-node.mjs                            # SELECT / CREATE / INSERT / duplicate key under Node
+mise install
+mise run wasm                                      # builds demo/web/pkg and runs the Node smoke test
 python3 -m http.server -d demo/web 8000            # then open http://localhost:8000
 ```
 

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build the wasm demo into demo/web/pkg. Needs: rustup target wasm32-unknown-unknown,
-# wasm-bindgen-cli 0.2.129 (cargo install wasm-bindgen-cli --version 0.2.129 --locked).
+# wasm-bindgen 0.2.129. From a checkout run mise run wasm.
 set -e
 cd "$(dirname "$0")/.."
 cargo build --locked -p pgarbor-wasm --target wasm32-unknown-unknown --release
