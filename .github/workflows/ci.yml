@@ -30,6 +30,7 @@ jobs:
     outputs:
       engine: ${{ steps.select.outputs.engine }}
       corpus: ${{ steps.select.outputs.corpus }}
+      platform: ${{ steps.select.outputs.platform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -42,7 +43,7 @@ jobs:
           # Only PRs are filtered. A newer push to main replaces a pending run, so every run there
           # must test everything or the replaced push's changes may never be tested.
           if [[ "$GITHUB_EVENT_NAME" != pull_request ]]; then
-            printf 'engine=true\ncorpus=true\n' | tee -a "$GITHUB_OUTPUT"
+            printf 'engine=true\nplatform=true\ncorpus=true\n' | tee -a "$GITHUB_OUTPUT"
             exit
           fi
           # A PR checks out the merge commit, whose first parent is the base branch.
@@ -54,7 +55,8 @@ jobs:
           }
           # contracts/reference: pgarbor-catalog include_str!s from there.
           common='^(dashboard|crates|include|\.cargo|contracts/reference)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|mise\.toml|\.github/workflows/ci\.yml)$'
-          select_jobs engine "$common"
+          select_jobs platform "$common|^(cloud|plugins/pgarbor|bindings/go)/|^\.mise/tasks/test$"
+          select_jobs engine "$common|^\.mise/tasks/test$"
           select_jobs corpus "$common|^(bindings|demo|harness|tests|contracts)/"
 
   workspace:
@@ -78,10 +80,10 @@ jobs:
           install_args: rust github:nextest-rs/nextest
           cache: false
       - name: Test engine, bindings and wire protocol from a clean target
-        run: cargo nextest run --locked --workspace --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
-      - name: Doctests (nextest does not run them)
-        if: ${{ !cancelled() }}
-        run: cargo test --locked --workspace --doc --no-fail-fast --target-dir "$RUNNER_TEMP/engine"
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/engine
+          MISE_AUTO_INSTALL: "false"
+        run: mise run test rust
       - name: Lints denied in Cargo.toml
         if: runner.os == 'Linux'
         run: cargo clippy --locked --workspace --lib --bins --target-dir "$RUNNER_TEMP/engine" -- -A warnings
@@ -315,9 +317,27 @@ jobs:
             artifacts/embedded-ci/results.jsonl
           retention-days: 14
 
+  platform:
+    needs: changes
+    if: needs.changes.outputs.platform == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
+        with:
+          version: 2026.11.2
+          install_args: rust node python uv go
+          cache: false
+      - env:
+          MISE_AUTO_INSTALL: "false"
+        run: mise run test platform
+
   tests:
     name: Tests
-    needs: [changes, workspace, wasm-demo, harness-offline]
+    needs: [changes, platform, workspace, wasm-demo, harness-offline]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -325,6 +345,8 @@ jobs:
       - name: Every job this change needed succeeded
         env:
           CHANGES: ${{ needs.changes.result }}
+          PLATFORM: ${{ needs.platform.result }}
+          NEED_PLATFORM: ${{ needs.changes.outputs.platform }}
           ENGINE: ${{ needs.changes.outputs.engine }}
           CORPUS: ${{ needs.changes.outputs.corpus }}
           WORKSPACE: ${{ needs.workspace.result }}
@@ -337,6 +359,7 @@ jobs:
           # passed RESULT NEEDED: success, or skipped because the change did not need the job.
           passed() { [[ "$1" == success || ( "$1" == skipped && "$2" == false ) ]]; }
           [[ "$CHANGES" == success ]]
+          passed "$PLATFORM" "$NEED_PLATFORM"
           passed "$WORKSPACE" "$ENGINE"
           passed "$WASM" "$CORPUS"
           passed "$HARNESS" "$CORPUS"

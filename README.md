@@ -57,8 +57,8 @@ Run `pgarbor dashboard start` in a trusted directory of disposable databases. [S
 | Command | What it does |
 |---|---|
 | `mise run dashboard` | Open the local database console |
-| `mise run platform` | Start the [private team rehearsal](cloud/) on loopback |
-| `mise run rehearse` | Exercise Go, MCP, team previews, telemetry and recovery |
+| `mise run platform` | Start the [local team console](cloud/) on loopback |
+| `mise run test` | Test the Rust workspace, Go bindings, MCP and team console |
 | `mise run site` | Assemble the Zola site, editor and WASM engine |
 | `mise run native` | Package and verify the CLI, Node and Python bindings |
 | `mise run pricing` | Compare the plan catalog with an authenticated Stripe sandbox |

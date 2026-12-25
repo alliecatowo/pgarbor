@@ -52,17 +52,6 @@ cd cloud
 uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
 """
 
-[tasks.rehearse]
-description = "Verify Go, MCP, team access, telemetry and recovery"
-run = """
-cargo build --locked -p pgarbor-cli
-export PGARBOR_BIN="$PWD/target/debug/pgarbor"
-node plugins/pgarbor/test.mjs
-(cd bindings/go && go test ./...)
-cd cloud
-uv run --locked python -m unittest discover -v
-"""
-
 [tasks.native]
 description = "Build and verify this host's prerelease packages"
 run = """

@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+#MISE description="Run Rust and platform tests, or select rust or platform"
+set -euo pipefail
+
+suite=${1-all}
+if [[ $# -gt 1 || ! "$suite" =~ ^(all|rust|platform)$ ]]; then
+  echo "Usage: mise run test [rust|platform]" >&2
+  exit 2
+fi
+
+status=0
+if [[ "$suite" != platform ]]; then
+  cargo nextest run --locked --workspace --no-fail-fast || status=1
+  cargo test --locked --workspace --doc --no-fail-fast || status=1
+fi
+if [[ "$suite" != rust ]]; then
+  cargo build --locked -p pgarbor-cli
+  export PGARBOR_BIN="${CARGO_TARGET_DIR:-$PWD/target}/debug/pgarbor"
+  if [[ "$PGARBOR_BIN" != /* ]]; then export PGARBOR_BIN="$PWD/$PGARBOR_BIN"; fi
+  node plugins/pgarbor/test.mjs
+  (cd bindings/go && go test ./...)
+  cd cloud
+  uv run --locked python -m unittest discover -v
+fi
+exit "$status"
