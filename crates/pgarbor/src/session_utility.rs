@@ -697,6 +697,7 @@ impl Session {
         let r = match stmt {
             S::AlterSystem { name, values } => {
                 self.alter_system(name.as_deref(), values.as_deref())?;
+                crate::guc_system::sync_auto_conf_file(&self.db)?;
                 StatementResult::Command { tag: "ALTER SYSTEM".to_string() }
             }
             S::Set(s) => self.exec_set(s)?,

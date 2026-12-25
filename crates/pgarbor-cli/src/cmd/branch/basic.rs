@@ -67,6 +67,16 @@ fn emit_branch(ctx: &mut Ctx, row: &crate::reports::BranchRow, action: &str) -> 
 }
 
 pub fn create(ctx: &mut Ctx, args: &BranchCreateArgs) -> CliResult<Exit> {
+    if let Some(at) = &args.at {
+        return crate::cmd::branch::dx::create_at(
+            ctx,
+            &args.db,
+            &args.name,
+            args.from.as_deref(),
+            at,
+            args.open_to_roles,
+        );
+    }
     branch_ops::run(ctx, &args.db, BranchOp::Create { name: args.name.clone(), from: args.from.clone(), snapshot: args.snapshot.clone(), copy_snapshots: args.copy_snapshots })
 }
 

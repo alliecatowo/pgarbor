@@ -462,6 +462,31 @@ impl SystemConfigState {
     }
 }
 
+/// Return the sidecar `postgresql.auto.conf` path when `db` lives inside a data directory with
+/// that file (skipping custom/in-memory VFS databases).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn active_auto_conf_path(db: &Database) -> Option<PathBuf> {
+    if db.options().vfs.is_some() {
+        return None;
+    }
+    let dir = db.path().parent().filter(|p| !p.as_os_str().is_empty())?;
+    let path = dir.join("postgresql.auto.conf");
+    path.is_file().then_some(path)
+}
+
+/// Mirror the database's stored `auto_conf` settings to `postgresql.auto.conf` when a data
+/// directory containing that file is active. No-op for single-file `.pga` and in-memory databases.
+pub fn sync_auto_conf_file(db: &Database) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = active_auto_conf_path(db) {
+        let entries = db.engine().branches().auto_conf()?;
+        write_auto_conf_atomic(&path, &entries)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = db;
+    Ok(())
+}
+
 /// Apply an `ALTER SYSTEM` mutation to a [`Database`] and optionally mirror it to
 /// `postgresql.auto.conf` on disk.
 #[cfg(not(target_arch = "wasm32"))]
