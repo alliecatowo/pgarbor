@@ -59,6 +59,40 @@ pub(crate) fn pull_up_subqueries(st: &mut PlannerState, sel: &BoundSelect) -> Re
 /// Like [`pull_up_subqueries`], leaving range entry `skip_rt` untouched (used by [`pull_up_merge`] so a
 /// trigger-updatable view target is never pulled up as if it were a source subquery).
 fn pull_up_subqueries_except(st: &mut PlannerState, sel: &BoundSelect, skip_rt: Option<u32>) -> Result<Option<BoundSelect>> {
+    pull_up_subqueries_filtered(st, sel, skip_rt.is_some(), |rt, _| skip_rt != Some(rt))
+}
+
+/// Pull up simple table-less subqueries (e.g. `(SELECT 1 AS x)`) in a query with locking clauses,
+/// leaving all range entries that carry table locks or read base tables untouched.
+pub(crate) fn pull_up_tableless_subqueries(
+    st: &mut PlannerState,
+    sel: &BoundSelect,
+    locked_rts: &[u32],
+) -> Result<Option<BoundSelect>> {
+    pull_up_subqueries_filtered(st, sel, false, |rt, entry| {
+        if locked_rts.contains(&rt) {
+            return false;
+        }
+        let RangeKind::Subquery { query } = &entry.kind else { return false };
+        subquery_reads_no_table(query)
+    })
+}
+
+fn subquery_reads_no_table(query: &BoundQuery) -> bool {
+    let Some(sel) = simple_select(query) else { return false };
+    sel.range_table.iter().all(|e| match &e.kind {
+        RangeKind::Relation { .. } => false,
+        RangeKind::Subquery { query } => subquery_reads_no_table(query),
+        _ => true,
+    })
+}
+
+fn pull_up_subqueries_filtered(
+    st: &mut PlannerState,
+    sel: &BoundSelect,
+    keep_one_row: bool,
+    allow: impl Fn(u32, &RangeEntry) -> bool,
+) -> Result<Option<BoundSelect>> {
     pgarbor_common::stack::check()?;
     let candidate = |e: &RangeEntry| matches!(&e.kind, RangeKind::Subquery { .. } | RangeKind::Values { .. } | RangeKind::Function { .. });
     if !sel.range_table.iter().any(candidate) {
@@ -68,14 +102,14 @@ fn pull_up_subqueries_except(st: &mut PlannerState, sel: &BoundSelect, skip_rt: 
     let mut found = Vec::new();
     sel.from.iter().for_each(|item| places(item, &Place::default(), &mut found));
     for place in found {
-        if skip_rt == Some(place.rt) {
-            continue;
-        }
         let Some(entry) = (place.rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i)) else {
             return Err(PgError::internal("FROM item without a range table entry"));
         };
         // An entry pulled up before can have changed what this one refers to.
         let entry = out.as_ref().and_then(|s| s.range_table.get(place.rt as usize - 1)).unwrap_or(entry).clone();
+        if !allow(place.rt, &entry) {
+            continue;
+        }
         let Some(part) = simple_part(st, &entry)? else { continue };
         let target = out.as_ref().unwrap_or(sel);
         if !can_replace(target, &entry, &part, &place)? {
@@ -94,7 +128,7 @@ fn pull_up_subqueries_except(st: &mut PlannerState, sel: &BoundSelect, skip_rt: 
                 false
             });
         }
-        merge(out.get_or_insert_with(|| sel.clone()), part, &place, skip_rt.is_some())?;
+        merge(out.get_or_insert_with(|| sel.clone()), part, &place, keep_one_row)?;
     }
     if let Some(out) = &out {
         let reads = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::Column(_)));

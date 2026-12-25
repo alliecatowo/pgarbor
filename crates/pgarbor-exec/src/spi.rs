@@ -286,6 +286,7 @@ pub(crate) fn in_own_snapshot<T>(
         // Where rows have left the query around it, only this statement can be run again.
         let left = cx.txn.set_output_left(false);
         let writes = cx.txn.writes_so_far();
+        let inval_before = cx.stmt.inval_epoch;
         let attempted = crate::restart::attempt(cx, |cx| left || cx.txn.writes_so_far() == writes, &mut statement);
         cx.txn.set_output_left(left);
         let (out, again) = match attempted {
@@ -295,8 +296,10 @@ pub(crate) fn in_own_snapshot<T>(
         cx.stmt.catalog_behind = behind;
         let popped = outer.map_or(Ok(()), |o| cx.txn.pop_statement_snapshot(o));
         let out = out.and_then(|value| popped.map(|()| value));
-        // What the statement itself did to the catalog stays.
+        // What the statement itself did to the catalog stays, as do invalidations accepted by a
+        // relation lock (`LOCK TABLE`, PG `AcceptInvalidationMessages`).
         if let Some((env, followed)) = caller
+            && cx.stmt.inval_epoch == inval_before
             && cx.se.env.snapshot().ptr_eq(&followed)
         {
             cx.se.env = cx.se.env.with_snapshot(env);

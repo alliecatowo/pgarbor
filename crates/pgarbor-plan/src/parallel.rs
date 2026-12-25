@@ -459,6 +459,7 @@ fn ensure_gather_props(node: &mut PlanNode) {
             if g.single_copy && !node.props.iter().any(|p| p.key == "Single Copy") {
                 node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });
             }
+            apply_gather_input_props(&mut node.props, &mut g.input);
         }
         NodeKind::Aggregate(a) if a.split == AggSplit::Final && matches!(a.input.kind, NodeKind::Gather(_)) => {
             for prop in &mut node.props {
@@ -877,6 +878,57 @@ fn take(node: &mut PlanNode) -> PlanNode {
     placeholder
 }
 
+/// Align `Gather`'s `Output:` with PostgreSQL `show_plan_tlist` and push projected expressions
+/// from a hidden `Project` onto the underlying plain scan (PG `apply_scanjoin_target_to_paths`).
+fn apply_gather_input_props(props: &mut [Prop], input: &mut PlanNode) {
+    // Push the unparenthesized projected `Output:` onto the underlying plain scan first.
+    if let NodeKind::Project(p) = &mut input.kind
+        && p.shown.is_none()
+        && let Some(out_prop) = props.iter().find(|prop| prop.key == "Output").cloned()
+    {
+        let mut target = &mut p.input;
+        loop {
+            match target.kind {
+                NodeKind::Filter(ref f) if !f.gate => {
+                    let NodeKind::Filter(f) = &mut target.kind else { unreachable!() };
+                    target = &mut f.input;
+                }
+                _ => break,
+            }
+        }
+        if matches!(target.kind, NodeKind::SeqScan(_) | NodeKind::IndexScan(_) | NodeKind::BitmapHeapScan(_)) {
+            if let Some(existing) = target.props.iter_mut().find(|prop| prop.key == "Output") {
+                existing.value = out_prop.value;
+            }
+        }
+    }
+    // The entries of the Gather are PG Vars over those of its input, and a Var of what is no Var itself prints in
+    // parentheses. A `Result` or hidden `Project` has its expressions at hand, one for each entry.
+    let projected_exprs = match &input.kind {
+        NodeKind::Result(r) => Some(r.exprs.as_slice()),
+        NodeKind::Project(p) if p.shown.is_none() => Some(p.exprs.as_slice()),
+        _ => None,
+    };
+    if let Some(exprs) = projected_exprs {
+        for prop in props {
+            if prop.key != "Output" {
+                continue;
+            }
+            if let PropValue::List(items) = &mut prop.value
+                && items.len() == exprs.len()
+            {
+                for (item, expr) in items.iter_mut().zip(exprs) {
+                    if !matches!(expr.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_))
+                        && !(item.starts_with('(') && item.ends_with(')'))
+                    {
+                        *item = format!("({item})");
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortKeySpec>, hidden: bool, append: bool) -> PlanNode {
     // Only a parallel Append takes its members in another order than a serial one.
     if !single_copy && append {
@@ -884,21 +936,7 @@ fn gather(mut input: PlanNode, workers: u32, single_copy: bool, merge: Vec<SortK
     }
     let mut node = input.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
     node.props = input.props.iter().filter(|p| p.key == "Output").cloned().collect();
-    // The entries of the Gather are PG Vars over those of its input, and a Var of what is no Var itself prints in
-    // parentheses. Only a `Result` has its expressions at hand, one for each entry.
-    if let NodeKind::Result(r) = &input.kind {
-        for prop in &mut node.props {
-            if let PropValue::List(items) = &mut prop.value
-                && items.len() == r.exprs.len()
-            {
-                for (item, expr) in items.iter_mut().zip(&r.exprs) {
-                    if !matches!(expr.kind, ExprKind::Column(_) | ExprKind::InputRef(_) | ExprKind::Const(_)) {
-                        *item = format!("({item})");
-                    }
-                }
-            }
-        }
-    }
+    apply_gather_input_props(&mut node.props, &mut input);
     node.props.push(Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(workers)) });
     if single_copy {
         node.props.push(Prop { key: "Single Copy".to_string(), value: PropValue::Bool(true) });

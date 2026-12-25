@@ -96,9 +96,28 @@ fn same_col(v: &BoundExpr, c: &ColumnRef) -> bool {
     matches!(&v.kind, ExprKind::Column(vc) if vc.levels_up == 0 && vc.rt_index == c.rt_index && vc.attnum == c.attnum)
 }
 
+/// When the MERGE source is a single plain heap table (not a catalog, view, or partitioned/inherited
+/// table), its own `ctid` serves as the source presence marker instead of a synthetic `true` column.
+/// This matches PostgreSQL and lets the optimizer plan the source scan directly (including index-ordered
+/// `Merge Left Join`).
+fn plain_source_table(st: &PlannerState, m: &BoundMerge) -> Option<u32> {
+    let pgarbor_sql::ir::FromItem::Range(rt) = m.source else { return None };
+    let entry = m.range_table.get(rt.checked_sub(1)? as usize)?;
+    let pgarbor_sql::ir::RangeKind::Relation { oid, .. } = entry.kind else { return None };
+    if oid < pgarbor_common::FIRST_NORMAL_OID || is_triggered_view(&m.range_table, rt) {
+        return None;
+    }
+    let snap = st.ctx.env.snapshot();
+    let rel = snap.relation(oid)?;
+    if !rel.kind.has_storage() || snap.is_partitioned(oid) || snap.inheritance_tree(oid).len() > 1 {
+        return None;
+    }
+    Some(rt)
+}
+
 /// System columns that the join, the actions and RETURNING take from the MERGE input. RETURNING reads those
 /// of the target from the changed row.
-fn input_extras(m: &BoundMerge) -> Result<build::ScanExtras> {
+fn input_extras(m: &BoundMerge, source_rowid_rt: Option<u32>) -> Result<build::ScanExtras> {
     let mut read: Vec<&BoundExpr> = vec![&m.join_condition];
     read.extend(&m.target_quals);
     for w in &m.whens {
@@ -115,6 +134,9 @@ fn input_extras(m: &BoundMerge) -> Result<build::ScanExtras> {
     extras.system.extend(returned.system.into_iter().filter(|(rt, _)| *rt != m.target_rt));
     extras.identity.extend(returned.identity.into_iter().filter(|(rt, _)| *rt != m.target_rt));
     extras.rowid.push(m.target_rt);
+    if let Some(src_rt) = source_rowid_rt {
+        extras.rowid.push(src_rt);
+    }
     Ok(extras)
 }
 
@@ -126,8 +148,10 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
     let by_source = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedBySource);
     let by_target = m.whens.iter().any(|w| w.match_kind == MergeMatchKind::NotMatchedByTarget);
 
-    // Target scan (with rowid) and the source with its marker column.
-    let extras = input_extras(m)?;
+    // Target scan (with rowid) and the source (using `src.ctid` as presence marker when possible,
+    // otherwise wrapped with a synthetic `true` marker column).
+    let source_rowid_rt = plain_source_table(st, m);
+    let extras = input_extras(m, source_rowid_rt)?;
     let mut scan = build::build_range_scan(st, &m.range_table, m.target_rt, &extras)?;
     if is_triggered_view(&m.range_table, m.target_rt) {
         let quals = m.target_quals.iter().cloned().flat_map(crate::simplify::split_conjuncts).collect();
@@ -186,7 +210,11 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         wrapped.ordering = ordering;
         wrapped
     } else {
-        let source_lp = with_marker(st, source_lp, marker.clone(), "?merge_source?");
+        let source_lp = if source_rowid_rt.is_some() {
+            source_lp
+        } else {
+            with_marker(st, source_lp, marker.clone(), "?merge_source?")
+        };
         let (left, right, join_type) = match (by_source, by_target) {
             (false, false) => (target_lp, source_lp, JoinType::Inner),
             (true, false) => (target_lp, source_lp, JoinType::Left),
@@ -229,7 +257,12 @@ fn plan_merge_inner(st: &mut PlannerState, m: &BoundMerge) -> Result<PlanNode> {
         .ok_or_else(|| PgError::unimplemented("PLN-17", "MERGE with this join shape (target on the nullable side of a swapped join)"))? as u32;
     let marker_slot = in_vars
         .iter()
-        .position(|v| *v == marker)
+        .position(|v| match source_rowid_rt {
+            Some(src_rt) if !bare_one_row => {
+                matches!(&v.kind, ExprKind::Column(c) if c.levels_up == 0 && c.rt_index == src_rt && c.attnum == planner::ROWID_ATTNUM)
+            }
+            _ => *v == marker,
+        })
         .ok_or_else(|| PgError::unimplemented("PLN-17", "MERGE with this join shape (source marker not exposed)"))? as u32;
     let input_map = |c: &ColumnRef| -> Result<u32> {
         if c.levels_up != 0 {
