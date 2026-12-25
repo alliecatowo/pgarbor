@@ -76,6 +76,61 @@ function minus(left, right) {
   })
 }
 
+// Only the disposable migration worker holds row values. Never send them in
+// inspection messages, and release the baseline before adopting the worker.
+let baseline
+function inventory() {
+  const [tables] = check(exec(`SELECT c.relname
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND c.relkind='r' ORDER BY c.relname LIMIT 33`))
+  if (tables.rows.length > 32) return null
+  const entries = new Map()
+  let remaining = 2000
+  for (const [name] of tables.rows) {
+    const from = ' FROM ONLY public."' + name.replaceAll('"','""') + '"'
+    const [count] = check(exec('SELECT count(*)' + from))
+    const size = Number(count.rows[0][0])
+    if (!Number.isSafeInteger(size) || size < 0) throw Error('Could not count table rows.')
+    const entry = {size}
+    if (size <= Math.min(remaining, 500)) {
+      const [result] = check(exec('SELECT *' + from + ' LIMIT 501'))
+      if (result.rows.length !== size) throw Error('Row count changed during inspection.')
+      entry.result = result
+      remaining -= size
+    }
+    entries.set(name, entry)
+  }
+  return entries
+}
+
+function rowImpact(phase) {
+  if (phase === 'before') {
+    baseline = inventory()
+    return
+  }
+  const before = baseline
+  baseline = undefined
+  if (before === undefined) throw Error('Missing row comparison baseline.')
+  const after = before && inventory()
+  if (!after) return {state:'limit'}
+  const tables = []
+  for (const table of new Set([...before.keys(), ...after.keys()])) {
+    const left = before.get(table)
+    const right = after.get(table)
+    const item = {table, before:left?.size ?? null, after:right?.size ?? null}
+    if (!left || !right) {
+      item.removed = left?.size ?? 0
+      item.added = right?.size ?? 0
+    } else if (left.result && right.result &&
+      JSON.stringify(left.result.columns) === JSON.stringify(right.result.columns)) {
+      item.removed = minus(left.result.rows, right.result.rows).length
+      item.added = minus(right.result.rows, left.result.rows).length
+    }
+    tables.push(item)
+  }
+  return {state:'compared', tables}
+}
+
 function compare(table, reference) {
   const current = active
   const after = snapshot(table)
@@ -127,6 +182,7 @@ self.onmessage = async ({data}) => {
     const txn = transaction_status()
     // Avoid changing the outcome of a user's open transaction with a metadata query.
     const inspection = data.inspect && txn === 'I' ? inspectSchema() : undefined
+    if (inspection && data.rowPhase) inspection.impact = rowImpact(data.rowPhase)
     const schema = txn === 'I' ? JSON.parse(exec(catalog)).results?.[0]?.rows : undefined
     postMessage({active, results, ms, txn, schema, inspection, directory: txn === "I" ? directory() : undefined})
   } catch (error) {

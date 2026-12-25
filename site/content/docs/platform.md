@@ -86,7 +86,20 @@ Choose **Test on copy** or press Cmd/Ctrl+Enter. Both run the entire script, inc
 3. Choose **Save report** for a local JSON file with all changes, even those hidden by filters. It includes SHA-256 checksums for the exact source workspace image and tested SQL. It excludes result rows and the full script. Inspect definitions for sensitive literals before sharing. The report is unsigned.
 4. Choose **Discard preview** to return to the unchanged workspace or **Keep branch** to continue on the tested copy. Save a .pga file before closing the tab to keep that branch.
 
-The comparison covers columns, constraints and indexes in the public schema. Renames appear as removals and additions. For changes to rows, use **Compare** on tables with matching columns. Review permissions, view bodies and other schemas separately.
+The schema comparison covers columns, constraints and indexes in the public schema. Renames appear as removals and additions. Review permissions, view bodies and other schemas separately.
+
+## Catch row loss before keeping a branch
+
+On a fresh festival workspace, open **Preview SQL** and leave **Compare rows in public tables** checked. Try this script on the copy.
+
+```sql
+DELETE FROM sales WHERE id = 1;
+UPDATE shows SET price = price + 5 WHERE id = 1;
+```
+
+The schema stays the same, yet `sales` falls from 10 rows to 9. The six rows in `shows` include a price change. Look for one removal and one addition. The comparison uses displayed values, counts duplicates and ignores row order. It cannot distinguish an update from a delete followed by an insert. Choose **Discard preview** to leave both tables intact.
+
+The report includes table names and counts without the row values. **Counts only** means that columns differ or the value comparison exceeded 500 rows per table or 2,000 rows per branch. Equal totals can hide edits. With more than 32 ordinary public tables on either branch, the preview skips row comparison. You can also turn it off for a faster schema check.
 
 ## Review two pull requests together
 
