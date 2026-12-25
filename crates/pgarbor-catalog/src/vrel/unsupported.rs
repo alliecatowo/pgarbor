@@ -79,11 +79,11 @@ mod tests {
         let io = IoConfig::default();
         let session = NullSessionInfo;
         let ctx = ScanContext { env: &env, session: &session, io_config: &io };
-        let rel = UnsupportedRelation(relid::PG_TS_CONFIG);
+        let rel = UnsupportedRelation(relid::IS_SQL_FEATURES);
         let err = rel.scan(&ctx, &ScanRequest::all()).expect_err("sql_features must not scan");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         assert!(err.message.contains("information_schema.sql_features"), "message: {}", err.message);
-        assert!(err.message.contains("asynchronous I/O is not implemented"), "message: {}", err.message);
+        assert!(err.message.contains("static SQL feature table not materialized"), "message: {}", err.message);
         assert!(err.is_unimplemented());
     }
 
@@ -93,7 +93,7 @@ mod tests {
         let io = IoConfig::default();
         let session = NullSessionInfo;
         let ctx = ScanContext { env: &env, session: &session, io_config: &io };
-        let err = super::super::scan(&ctx, relid::PG_TS_PARSER, &ScanRequest::all()).expect_err("sql_parts must not scan");
+        let err = super::super::scan(&ctx, relid::IS_SQL_PARTS, &ScanRequest::all()).expect_err("sql_parts must not scan");
         assert_eq!(err.sqlstate, SqlState::FEATURE_NOT_SUPPORTED);
         assert!(err.message.contains("information_schema.sql_parts"), "message: {}", err.message);
     }
