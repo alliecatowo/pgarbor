@@ -57,6 +57,7 @@ use crate::snapshot::{CatalogSnapshot, ClassRef};
 use pgarbor_common::{Oid, Result};
 use pgarbor_types::registry::TypeInfo;
 use pgarbor_types::{io, Datum, TypeEnv, TypeId};
+use std::ops::ControlFlow;
 
 /// Producer for `pg_attribute`.
 #[derive(Clone, Copy, Debug)]
@@ -67,12 +68,31 @@ impl VirtualRelation for PgAttribute {
         relid::PG_ATTRIBUTE
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let mut out = Vec::new();
         for oid in candidate_relids(ctx.env.snapshot(), req.oid_eq_on(0)) {
+            out.clear();
             push_attribute_rows(ctx, schema, oid, &mut out)?;
+            for row in out.drain(..) {
+                if emit(row)?.is_break() {
+                    return Ok(());
+                }
+            }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -85,6 +105,19 @@ impl VirtualRelation for PgAttrdef {
         relid::PG_ATTRDEF
     }
     fn scan(&self, ctx: &ScanContext, req: &ScanRequest) -> Result<Vec<Row>> {
+        let mut rows = Vec::new();
+        self.scan_stream(ctx, req, &mut |row| {
+            rows.push(row);
+            Ok(ControlFlow::Continue(()))
+        })?;
+        Ok(rows)
+    }
+    fn scan_stream(
+        &self,
+        ctx: &ScanContext,
+        req: &ScanRequest,
+        emit: &mut dyn FnMut(Row) -> Result<ControlFlow<()>>,
+    ) -> Result<()> {
         let schema = self.schema()?;
         let snap = ctx.env.snapshot();
         let mut out = Vec::new();
@@ -92,15 +125,26 @@ impl VirtualRelation for PgAttrdef {
             Some(adrelid) => {
                 if let Some(rel) = snap.relation(adrelid) {
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
+                    for row in out.drain(..) {
+                        if emit(row)?.is_break() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
             None => {
                 for rel in snap.user_relations() {
+                    out.clear();
                     push_attrdef_rows(ctx.env, schema, rel, &mut out)?;
+                    for row in out.drain(..) {
+                        if emit(row)?.is_break() {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 

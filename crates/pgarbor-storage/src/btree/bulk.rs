@@ -2,14 +2,16 @@
 #[allow(unused_imports)]
 use crate::btree::long_key::max_stored_key_len;
 use crate::btree::node::{
-    encode_node, max_inline_value, node_capacity, InternalEntry, InternalNode, LeafEntry,
-    LeafNode, LeafValue, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
+    decode_node, encode_node, internal_spans, leaf_spans, max_inline_value,
+    node_capacity, span_key, underflow_threshold, InternalEntry, InternalNode, LeafEntry, LeafNode,
+    LeafValue, Node, INTERNAL_CELL_OVERHEAD, INTERNAL_HEADER_LEN, LEAF_HEADER_LEN, SLOT_LEN,
 };
 #[allow(unused_imports)]
 use crate::btree::{delete::delete_sorted, insert::put, overflow::write_overflow};
 use crate::batch::WriteBatch;
 use crate::error;
-use crate::pager::{PageSink};
+use crate::format::consts::PageKind;
+use crate::pager::{PageSink, PageSource};
 use pgarbor_common::{PageId, PgError, Result};
 
 // CONTRACT
@@ -19,6 +21,10 @@ pub const BULK_FILL_PERCENT: usize = 90;
 
 /// From this many operations on, a batch is applied in one walk of the tree.
 const ONE_WALK_MIN: usize = 16;
+
+/// From this many strictly ascending inserts past the current max key, build a bottom-up subtree
+/// and splice it onto the right edge of the existing tree in O(height) writes.
+const SUBTREE_SPLICE_MIN: usize = 256;
 
 fn check_sizes(page_size: u32, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
     let max_key = max_stored_key_len(page_size);
@@ -34,16 +40,266 @@ fn check_sizes(page_size: u32, ops: &[(&[u8], Option<&[u8]>)]) -> Result<()> {
     Ok(())
 }
 
+/// Return the maximum key currently in `root`, or `None` if `root` is empty.
+fn max_key_in(src: &dyn PageSource, root: PageId) -> Result<Option<Vec<u8>>> {
+    if root.is_none() {
+        return Ok(None);
+    }
+    let mut id = root;
+    for _ in 0..64 {
+        let page = src.read_page(id)?;
+        match page.kind {
+            PageKind::Leaf => {
+                let spans = leaf_spans(id, &page.payload)?;
+                return Ok(spans.last().map(|s| span_key(&page.payload, s).to_vec()));
+            }
+            PageKind::Internal => {
+                let (_level, first_child, spans) = internal_spans(id, &page.payload)?;
+                id = spans.last().map_or(first_child, |s| s.child);
+            }
+            _ => return Err(error::invalid_page(id, "expected a b-tree node")),
+        }
+    }
+    Err(error::invalid_page(id, "b-tree too deep, possible cycle"))
+}
+
+/// Return `(level, first_key)` of a non-empty tree root.
+fn tree_meta(src: &dyn PageSource, root: PageId) -> Result<(u16, Vec<u8>)> {
+    let page = src.read_page(root)?;
+    let level = match page.kind {
+        PageKind::Leaf => 0,
+        PageKind::Internal => internal_spans(root, &page.payload)?.0,
+        _ => return Err(error::invalid_page(root, "expected a b-tree node")),
+    };
+    let mut id = root;
+    for _ in 0..64 {
+        let p = src.read_page(id)?;
+        match p.kind {
+            PageKind::Leaf => {
+                let spans = leaf_spans(id, &p.payload)?;
+                let first = spans
+                    .first()
+                    .ok_or_else(|| error::invalid_page(id, "empty leaf in subtree splice"))?;
+                return Ok((level, span_key(&p.payload, first).to_vec()));
+            }
+            PageKind::Internal => {
+                let (_lvl, first_child, _spans) = internal_spans(id, &p.payload)?;
+                id = first_child;
+            }
+            _ => return Err(error::invalid_page(id, "expected a b-tree node")),
+        }
+    }
+    Err(error::invalid_page(id, "b-tree too deep, possible cycle"))
+}
+
+/// Splice `right` (level `right_level`, strictly greater than every key in `left`) onto the
+/// right edge of `left` (level `left_level`) in O(height) writes.
+fn join_right(
+    sink: &mut dyn PageSink,
+    left: PageId,
+    left_level: u16,
+    right: PageId,
+    right_level: u16,
+    right_first_key: Vec<u8>,
+) -> Result<PageId> {
+    let ps = sink.page_size();
+    let cap = node_capacity(ps);
+    if left_level == right_level {
+        let new_root = InternalNode {
+            level: left_level
+                .checked_add(1)
+                .ok_or_else(|| error::corrupt("b-tree level overflow"))?,
+            first_child: left,
+            entries: vec![InternalEntry { key: right_first_key, child: right }],
+        };
+        let (kind, payload) = encode_node(&Node::Internal(new_root), ps)?;
+        return sink.write_new(kind, payload);
+    }
+    if left_level > right_level {
+        let (new_left, split) =
+            append_right_spine(sink, left, left_level, right, right_level, right_first_key, cap)?;
+        return match split {
+            None => Ok(new_left),
+            Some((sep, extra)) => {
+                let new_root = InternalNode {
+                    level: left_level
+                        .checked_add(1)
+                        .ok_or_else(|| error::corrupt("b-tree level overflow"))?,
+                    first_child: new_left,
+                    entries: vec![InternalEntry { key: sep, child: extra }],
+                };
+                let (kind, payload) = encode_node(&Node::Internal(new_root), ps)?;
+                sink.write_new(kind, payload)
+            }
+        };
+    }
+    // right_level > left_level: insert `left` onto the leftmost spine of `right`.
+    let (new_right, split) =
+        prepend_left_spine(sink, right, right_level, left, left_level, right_first_key, cap)?;
+    match split {
+        None => Ok(new_right),
+        Some((sep, extra)) => {
+            let new_root = InternalNode {
+                level: right_level
+                    .checked_add(1)
+                    .ok_or_else(|| error::corrupt("b-tree level overflow"))?,
+                first_child: new_right,
+                entries: vec![InternalEntry { key: sep, child: extra }],
+            };
+            let (kind, payload) = encode_node(&Node::Internal(new_root), ps)?;
+            sink.write_new(kind, payload)
+        }
+    }
+}
+
+fn split_internal_node(
+    sink: &mut dyn PageSink,
+    old_id: PageId,
+    level: u16,
+    first_child: PageId,
+    mut entries: Vec<InternalEntry>,
+    cap: usize,
+) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+    let ps = sink.page_size();
+    let node = InternalNode { level, first_child, entries };
+    if node.encoded_len() <= cap {
+        let (kind, payload) = encode_node(&Node::Internal(node), ps)?;
+        let id = sink.cow_write(old_id, kind, payload)?;
+        return Ok((id, None));
+    }
+    entries = node.entries;
+    let sizes: Vec<usize> = entries.iter().map(InternalEntry::encoded_len).collect();
+    let mid = crate::btree::delete::pick_split(&sizes, INTERNAL_HEADER_LEN, cap, 1, &|_| true)
+        .ok_or_else(|| PgError::internal("internal node split failed during subtree splice"))?;
+    let mut right_entries = entries.split_off(mid);
+    let promoted = right_entries.remove(0);
+    let left_node = InternalNode { level, first_child, entries };
+    let right_node = InternalNode { level, first_child: promoted.child, entries: right_entries };
+    let (lk, lp) = encode_node(&Node::Internal(left_node), ps)?;
+    let (rk, rp) = encode_node(&Node::Internal(right_node), ps)?;
+    let left_id = sink.cow_write(old_id, lk, lp)?;
+    let right_id = sink.write_new(rk, rp)?;
+    Ok((left_id, Some((promoted.key, right_id))))
+}
+
+fn append_right_spine(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    level: u16,
+    right: PageId,
+    right_level: u16,
+    right_first_key: Vec<u8>,
+    cap: usize,
+) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+    let pg = sink.read_page(page)?;
+    let Node::Internal(mut node) = decode_node(&pg)? else {
+        return Err(error::invalid_page(page, "expected internal node in subtree splice"));
+    };
+    drop(pg);
+    if level == right_level + 1 {
+        node.entries.push(InternalEntry { key: right_first_key, child: right });
+        return split_internal_node(sink, page, level, node.first_child, node.entries, cap);
+    }
+    let last_idx = node.num_children() - 1;
+    let child_id = node.child_at(last_idx);
+    let (new_child, split) =
+        append_right_spine(sink, child_id, level - 1, right, right_level, right_first_key, cap)?;
+    node.set_child(last_idx, new_child);
+    if let Some((sep, extra)) = split {
+        node.entries.push(InternalEntry { key: sep, child: extra });
+    }
+    split_internal_node(sink, page, level, node.first_child, node.entries, cap)
+}
+
+fn prepend_left_spine(
+    sink: &mut dyn PageSink,
+    page: PageId,
+    level: u16,
+    left: PageId,
+    left_level: u16,
+    right_first_key: Vec<u8>,
+    cap: usize,
+) -> Result<(PageId, Option<(Vec<u8>, PageId)>)> {
+    let pg = sink.read_page(page)?;
+    let Node::Internal(mut node) = decode_node(&pg)? else {
+        return Err(error::invalid_page(page, "expected internal node in subtree splice"));
+    };
+    drop(pg);
+    if level == left_level + 1 {
+        let old_first = node.first_child;
+        node.first_child = left;
+        node.entries.insert(0, InternalEntry { key: right_first_key, child: old_first });
+        return split_internal_node(sink, page, level, node.first_child, node.entries, cap);
+    }
+    let child_id = node.first_child;
+    let (new_child, split) =
+        prepend_left_spine(sink, child_id, level - 1, left, left_level, right_first_key, cap)?;
+    node.first_child = new_child;
+    if let Some((sep, extra)) = split {
+        node.entries.insert(0, InternalEntry { key: sep, child: extra });
+    }
+    split_internal_node(sink, page, level, node.first_child, node.entries, cap)
+}
+
+/// Build a new tree from strictly ascending borrowed `(key, value)` slices without extra copying.
+pub fn build_from_sorted_slices(sink: &mut dyn PageSink, items: &[(&[u8], &[u8])]) -> Result<PageId> {
+    let mut it = items.iter().map(|(k, v)| Ok((k.to_vec(), v.to_vec())));
+    build_from_sorted(sink, &mut it)
+}
+
+/// Try to apply a large append-only batch by building a fresh bottom-up B+tree subtree and
+/// splicing it onto the right edge of `root` in O(height) writes. Returns `Ok(None)` if the batch
+/// does not strictly follow `root`'s maximum key or if either tree is a single small leaf.
+fn try_splice_right_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) -> Result<Option<PageId>> {
+    let Some((first_key, _)) = batch.iter().next() else {
+        return Ok(Some(root));
+    };
+    let Some(max_existing) = max_key_in(&*sink, root)? else {
+        return Ok(None);
+    };
+    if first_key <= max_existing.as_slice() {
+        return Ok(None);
+    }
+    let (left_level, _) = tree_meta(&*sink, root)?;
+    if left_level == 0 {
+        let pg = sink.read_page(root)?;
+        if pg.payload.len() < underflow_threshold(sink.page_size()) {
+            return Ok(None);
+        }
+    }
+    let mut items = batch.iter().map(|(k, v)| -> Result<(Vec<u8>, Vec<u8>)> {
+        match v {
+            Some(v) => Ok((k.to_vec(), v.to_vec())),
+            None => Err(PgError::internal("bulk splice fast path received a delete")),
+        }
+    });
+    let right = build_from_sorted(sink, &mut items)?;
+    if right.is_none() {
+        return Ok(Some(root));
+    }
+    let (right_level, right_first_key) = tree_meta(&*sink, right)?;
+    if right_level == 0 {
+        let pg = sink.read_page(right)?;
+        if pg.payload.len() < underflow_threshold(sink.page_size()) {
+            sink.release_page(right)?;
+            return Ok(None);
+        }
+    }
+    Ok(Some(join_right(sink, root, left_level, right, right_level, right_first_key)?))
+}
+
 // CONTRACT
 /// Apply every operation of `batch` (ascending key order) to the tree at `root`; returns the new
-/// root. `Some(v)` → `put`, `None` → `delete` (absent keys are fine). Fast path: when
-/// `root == NONE` and the batch has no deletes, use `build_from_sorted` (identical logical
-/// result). Errors propagate from put/delete (e.g. 54000 key too large); on error the sink may
-/// hold partially written private pages — callers abandon the whole write txn.
-///
-/// This is how pgarbor-core commits a transaction overlay (`BTreeMap<Vec<u8>, Option<Vec<u8>>>`)
-/// onto a branch head.
+/// root. `Some(v)` → `put`, `None` → `delete` (absent keys are fine). Fast paths:
+/// - `root == NONE` with no deletes → `build_from_sorted` directly;
+/// - large append-only batch strictly past `max(root)` → bottom-up `build_from_sorted` + O(height)
+///   right-edge splice (`ADD PRIMARY KEY` / `CREATE INDEX` fast path);
+/// - delete-only batch >= `ONE_WALK_MIN` → single-pass `delete_sorted`;
+/// - mixed batch >= `ONE_WALK_MIN` → single-pass `apply_sorted`.
 pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) -> Result<PageId> {
+    if batch.is_empty() {
+        return Ok(root);
+    }
     if root.is_none() && !batch.has_deletes() {
         let mut items = batch.iter().map(|(k, v)| -> Result<(Vec<u8>, Vec<u8>)> {
             match v {
@@ -53,6 +309,15 @@ pub fn apply_batch(sink: &mut dyn PageSink, root: PageId, batch: &WriteBatch) ->
             }
         });
         return build_from_sorted(sink, &mut items);
+    }
+    if !root.is_none() && batch.len() >= ONE_WALK_MIN && batch.is_all_deletes() {
+        let keys: Vec<&[u8]> = batch.iter().map(|(k, _)| k).collect();
+        return Ok(delete_sorted(sink, root, &keys)?.0);
+    }
+    if !root.is_none() && batch.len() >= SUBTREE_SPLICE_MIN && !batch.has_deletes()
+        && let Some(spliced) = try_splice_right_batch(sink, root, batch)?
+    {
+        return Ok(spliced);
     }
     // Many operations are applied page by page.
     if !root.is_none() && batch.len() >= ONE_WALK_MIN {
@@ -100,13 +365,13 @@ pub fn build_from_sorted(
     let max_key = max_stored_key_len(page_size);
     let max_inline = max_inline_value(page_size);
     let mut builder = Builder::new(page_size);
-    let mut last_key: Option<Vec<u8>> = None;
     for item in items {
         let (key, value) = item?;
-        if let Some(prev) = &last_key
-            && key.as_slice() <= prev.as_slice() {
-                return Err(PgError::internal("bulk build input keys are not strictly ascending"));
-            }
+        if let Some(prev) = builder.last_leaf_key()
+            && key.as_slice() <= prev
+        {
+            return Err(PgError::internal("bulk build input keys are not strictly ascending"));
+        }
         if key.len() > max_key {
             return Err(error::key_too_large(key.len(), max_key));
         }
@@ -119,7 +384,6 @@ pub fn build_from_sorted(
         } else {
             LeafValue::Inline(value)
         };
-        last_key = Some(key.clone());
         builder.push(sink, 0, Item::Leaf(LeafEntry { key, value: stored }))?;
     }
     builder.finish(sink)
@@ -311,6 +575,15 @@ impl Builder {
             min_fill: cap / 2,
             levels: Vec::new(),
         }
+    }
+
+    /// Return the most recently pushed leaf key without cloning.
+    fn last_leaf_key(&self) -> Option<&[u8]> {
+        let lv = self.levels.first()?;
+        lv.open
+            .last()
+            .or_else(|| lv.held.as_deref().and_then(|h| h.last()))
+            .map(Item::key)
     }
 
     /// Add `item` to level `lvl`, closing the open node first when the item would overflow the
@@ -721,6 +994,33 @@ mod tests {
                 batch.delete(key);
             }
             assert!(apply_batch(&mut sink, root, &batch).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn apply_batch_right_append_splice_matches_model() {
+        for (ps, left_n, right_n) in [
+            (4096u32, 300usize, 1000usize),
+            (4096u32, 3000usize, 500usize),
+            (4096u32, 3000usize, 5000usize),
+            (8192u32, 5000usize, 10000usize),
+        ] {
+            let mut sink = MemSink::new(ps);
+            let left_data: Vec<_> = (0..left_n)
+                .map(|i| (format!("a{i:08}").into_bytes(), vec![(i % 251) as u8; 16]))
+                .collect();
+            let root = build(&mut sink, &left_data).unwrap();
+            let mut batch = WriteBatch::new();
+            let mut expected = left_data;
+            for i in 0..right_n {
+                let k = format!("b{i:08}").into_bytes();
+                let v = vec![(i % 199) as u8; 16];
+                batch.put(&k, &v);
+                expected.push((k, v));
+            }
+            let merged = apply_batch(&mut sink, root, &batch).unwrap();
+            check_tree(&sink, merged).unwrap();
+            assert_eq!(scan(&sink, merged).unwrap(), expected);
         }
     }
 }

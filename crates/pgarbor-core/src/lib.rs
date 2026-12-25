@@ -26,6 +26,7 @@ mod speculative;
 pub mod alloc;
 pub mod commit;
 pub mod diag;
+pub mod durability;
 pub mod engine;
 pub mod error;
 pub mod group_commit;
