@@ -41,6 +41,8 @@ pub struct ConnIo {
     pub(crate) codec: TextCodec,
     /// The last message read belongs to the extended protocol.
     pub(crate) extended: bool,
+    /// Reusable encode buffer so a response batch avoids per-message heap allocations.
+    scratch: Vec<u8>,
 }
 
 impl ConnIo {
@@ -62,6 +64,7 @@ impl ConnIo {
             transcript: cfg.transcript.clone(),
             codec: TextCodec::default(),
             extended: false,
+            scratch: Vec::with_capacity(1024),
         })
     }
 
@@ -77,14 +80,28 @@ impl ConnIo {
         self.conn_id
     }
 
-    /// Queue a backend message (module docs). Encode with `backend::encode_backend` into a scratch
-    /// buffer first so the transcript can record the exact body (`bytes[5..]`), then
-    /// `FrameWriter::push_raw`-style append and auto-flush past `AUTO_FLUSH_BYTES`.
+    /// Queue a backend message (module docs). Encodes with `backend::encode_backend` into the
+    /// reusable scratch buffer so a response batch avoids per-message allocations and flushes once
+    /// at `ReadyForQuery` (or past `AUTO_FLUSH_BYTES` for large streams).
     pub fn send(&mut self, msg: &Backend) -> WireResult<()> {
-        let mut bytes = Vec::new();
-        encode_backend(msg, self.codec, &mut bytes)?;
-        self.record(TranscriptDirection::ServerToClient, Some(msg.tag()), msg.name(), &bytes[5..]);
-        self.writer.push_raw(&bytes);
+        self.scratch.clear();
+        encode_backend(msg, self.codec, &mut self.scratch)?;
+        if self.transcript.is_some() {
+            let entry = TranscriptEntry {
+                conn_id: self.conn_id,
+                seq: self.seq,
+                direction: TranscriptDirection::ServerToClient,
+                tag: Some(msg.tag()),
+                name: msg.name().to_string(),
+                body: self.scratch.get(5..).unwrap_or_default().to_vec(),
+                elapsed_us: self.started.elapsed().as_micros() as u64,
+            };
+            if let Some(t) = &self.transcript {
+                t.0.record(entry);
+            }
+        }
+        self.seq += 1;
+        self.writer.push_raw(&self.scratch);
         if self.writer.pending() > crate::framing::AUTO_FLUSH_BYTES {
             self.writer.flush()?;
         }

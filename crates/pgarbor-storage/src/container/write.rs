@@ -47,6 +47,7 @@ use crate::pager::{PageSink, PageSource, Pager};
 use pgarbor_common::{CommitSeq, KvIter, PageId, PgError, Result};
 use std::collections::{HashMap, HashSet};
 use std::ops::Bound;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard};
 
 // CONTRACT
@@ -112,6 +113,7 @@ impl<'c> WriteTxn<'c> {
         inner.check_writable()?;
         let st = inner.current();
         guard.sync_after_compaction(&st);
+        inner.has_pending.store(guard.pending_durable.is_some(), Ordering::Release);
         if st.sb.commit_seq.0 >= u64::MAX - 1 {
             return Err(error::corrupt("commit sequence exhausted"));
         }
@@ -346,13 +348,14 @@ impl<'c> WriteTxn<'c> {
         let page_count = self.base.page_count.max(highest);
         let ps = self.pager.page_size();
 
-        // Step 2: encode and write the still-dirty pages (strictly past `base.page_count`, hence
-        // strictly past `durable_sb.page_count`). Failure does not poison.
+        // Step 2: encode this txn's still-dirty pages and write them together with ALL pending
+        // deferred pages in one sorted, coalesced batch (strictly past `durable_sb.page_count`).
+        // Failure does not poison and leaves the deferred map intact.
         let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
         for (id, page) in self.dirty.iter() {
             images.push((PageId(*id), encode_page(ps, page)?));
         }
-        self.pager.write_pages(&mut images)?;
+        self.pager.flush_deferred_with(&mut images)?;
         drop(images);
 
         // Step 3: make all pages (this txn's and any earlier deferred commits') durable before the
@@ -404,6 +407,7 @@ impl<'c> WriteTxn<'c> {
         self.guard.durable_slot = new_slot;
         self.guard.durable_sb = new_sb;
         self.guard.pending_durable = None;
+        self.inner.has_pending.store(false, Ordering::Release);
         self.inner.publish(crate::container::handle::ContainerState {
             pager: self.pager.clone(),
             sb: new_sb,
@@ -421,10 +425,11 @@ impl<'c> WriteTxn<'c> {
         Ok(new_sb.commit_seq)
     }
 
-    /// Crash-safe deferred commit (`synchronous_commit = off`): writes dirty pages strictly past
-    /// `base.page_count` (never touching pages `<= durable_sb.page_count`), updates the in-memory
-    /// published `ContainerState` so in-process readers see the commit immediately, records
-    /// `pending_durable` for the next barrier, and skips BOTH `sync_data` calls AND `write_slot`.
+    /// Crash-safe deferred commit (`synchronous_commit = off`): buffers dirty pages in the pager's
+    /// pinned in-memory deferred map (skipping CRC32C encoding and `pwrite` until buffered bytes
+    /// exceed `DEFERRED_FLUSH_BYTES` or a durability barrier runs), warms the cache, updates the
+    /// in-memory published `ContainerState` so in-process readers see the commit immediately,
+    /// records `pending_durable`, and skips BOTH `sync_data` calls AND `write_slot`.
     ///
     /// On a hard crash before [`Container::flush_durable`] or a syncing [`WriteTxn::commit`],
     /// disk holds only `durable_sb` whose pages were already synced -> zero corruption.
@@ -444,13 +449,25 @@ impl<'c> WriteTxn<'c> {
         let page_count = self.base.page_count.max(highest);
         let ps = self.pager.page_size();
 
-        // Step 2: encode and write the still-dirty pages. Failure does not poison.
-        let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(self.dirty.len());
-        for (id, page) in self.dirty.iter() {
-            images.push((PageId(*id), encode_page(ps, page)?));
+        // Step 2: pin dirty pages in memory, flushing deferred pages to disk only once the
+        // in-memory buffer would exceed `DEFERRED_FLUSH_BYTES` (16 MiB). Failure before staging
+        // leaves the container unpoisoned and prior commits intact.
+        let dirty = std::mem::take(&mut self.dirty);
+        let incoming_bytes = (dirty.len() as u64).saturating_mul(u64::from(ps));
+        let limit = crate::pager::pager::DEFERRED_FLUSH_BYTES as u64;
+        let mut flushed_to_disk = false;
+        if incoming_bytes > limit {
+            let mut images: Vec<(PageId, Vec<u8>)> = Vec::with_capacity(dirty.len());
+            for (id, page) in dirty.iter() {
+                images.push((PageId(*id), encode_page(ps, page)?));
+            }
+            self.pager.flush_deferred_with(&mut images)?;
+            flushed_to_disk = true;
+        } else if !dirty.is_empty()
+            && self.pager.deferred_bytes().saturating_add(incoming_bytes) > limit
+        {
+            self.pager.flush_deferred()?;
         }
-        self.pager.write_pages(&mut images)?;
-        drop(images);
 
         // Steps 3-5 skipped intentionally: neither superblock slot is touched and no fsync runs.
         let target_slot = 1 - self.guard.durable_slot;
@@ -472,8 +489,20 @@ impl<'c> WriteTxn<'c> {
             c.extend_bytes += grown * u64::from(ps);
         });
 
-        // Step 6: publish in memory and stage pending superblock for the next durability barrier.
+        // Step 6: warm cache and pin pages in deferred map BEFORE publishing `new_sb`, so any
+        // concurrent reader observing `new_sb` sees every page either in memory or already on disk.
+        if flushed_to_disk {
+            for (_, page) in dirty {
+                let _ = self.pager.cache().insert(page);
+            }
+        } else if !dirty.is_empty() {
+            for page in dirty.values() {
+                let _ = self.pager.cache().insert(page.clone());
+            }
+            self.pager.stage_deferred(dirty);
+        }
         self.guard.pending_durable = Some((target_slot, new_sb));
+        self.inner.has_pending.store(true, Ordering::Release);
         self.inner.publish(crate::container::handle::ContainerState {
             pager: self.pager.clone(),
             sb: new_sb,
@@ -481,13 +510,7 @@ impl<'c> WriteTxn<'c> {
         });
         self.guard.commits += 1;
 
-        // Step 7: warm the cache; errors are irrelevant now.
-        let dirty = std::mem::take(&mut self.dirty);
-        for (_, page) in dirty {
-            let _ = self.pager.cache().insert(page);
-        }
-
-        // Step 8.
+        // Step 7.
         Ok(new_sb.commit_seq)
     }
 
