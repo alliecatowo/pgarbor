@@ -183,6 +183,281 @@ pub(crate) fn by_partition(
     split(st, node, merge_ordered, part_key_grouped)
 }
 
+/// Whether `keys` covers every level of a partitioned base relation read by `lp`.
+pub(crate) fn is_all_covered(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+    if keys.is_empty() {
+        return false;
+    }
+    match &lp.node {
+        LogicalNode::Scan(scan) => st
+            .partitioned_scans
+            .get(&(lp.level, scan.rt_index))
+            .is_some_and(|tree| tree.all_covered(st, keys)),
+        LogicalNode::Filter(f) => is_all_covered(st, &f.input, keys),
+        LogicalNode::Project(p) => is_all_covered(st, &p.input, keys),
+        _ => false,
+    }
+}
+
+/// Estimate `Gather Merge -> Sort -> Parallel Append -> [HashAggregate -> Seq Scan]` over leaf `parts`
+/// when `enable_partitionwise_aggregate` is on and all partition levels are covered.
+pub(crate) fn estimate_full_parallel_append(
+    st: &PlannerState,
+    parts: &[std::rc::Rc<Path>],
+    groups: f64,
+    output_rows: f64,
+    keys: usize,
+    work: f64,
+    width: f64,
+    workers: u32,
+) -> Cost {
+    let total_rows: f64 = parts.iter().map(|p| p.rows.max(1.0)).sum::<f64>().max(1.0);
+    let mut max_child = 0.0_f64;
+    let mut sum_child = 0.0_f64;
+    for p in parts {
+        let rows = p.rows.max(1.0);
+        let share = rows / total_rows;
+        let part_groups = (groups * share).ceil().max(1.0).min(rows);
+        let c = Cost { startup: p.cost.startup, total: p.cost.total }.hashed(rows, part_groups, keys, work);
+        max_child = max_child.max(c.total);
+        sum_child += c.total;
+    }
+    let p = &st.ctx.options.parallel;
+    let mut divisor = f64::from(workers.max(1));
+    if p.leader_participation {
+        divisor += (1.0 - 0.3 * divisor).max(0.0);
+    }
+    let pa_total = max_child.max(sum_child / divisor.max(1.0));
+    let sort_rows = output_rows.max(1.0);
+    let sort_cost = Cost { startup: pa_total, total: pa_total }.sorted(crate::scan_cost::SortSize {
+        rows: sort_rows,
+        width,
+        kept: None,
+        memory: st.ctx.options.work_mem,
+    });
+    let merge_cost = sort_rows * 0.005 * f64::from(workers + 1).log2().max(1.0);
+    Cost {
+        startup: sort_cost.startup + p.setup_cost,
+        total: sort_cost.total + merge_cost + p.setup_cost + p.tuple_cost * 1.05 * sort_rows,
+    }
+}
+
+/// Rewrite a native `Partial HashAggregate` over a partitioned `Append` (inside `Gather Merge`)
+/// into per-partition `Finalize GroupAggregate -> Gather Merge -> Partial HashAggregate -> [Append]`
+/// wrapped in `Append` when `group_keys` matches level 1 (but not all sub-partition levels) and
+/// `parallel_setup_cost == 0` (PG 18.7 `partition_aggregate:1207`). Keeping `Partial HashAggregate`
+/// directly below `Gather Merge` lets `setrefs.rs` restore `Finalize`'s keys/aggs and `gather.merge`;
+/// `parallel::push_partial_agg_into_append` then pushes `Partial HashAggregate` below `Append`
+/// (covering `1207` sub-partitions as well as `1281`, `1387`, and `1424`).
+pub(crate) fn split_partial(
+    st: &mut PlannerState,
+    level: u32,
+    partial: PlanNode,
+    workers: u32,
+    merge: &[SortKeySpec],
+    combine_template: &AggregateNode,
+    having: Option<BoundExpr>,
+    append_aware: bool,
+) -> Result<Option<PlanNode>> {
+    if !st.ctx.options.enable_partitionwise_aggregate {
+        return Ok(None);
+    }
+    let NodeKind::Aggregate(a) = &partial.kind else { return Ok(None) };
+    if a.split != AggSplit::Partial || a.strategy != AggStrategy::Hashed || a.group_keys.is_empty() || a.grouping_sets.is_some() {
+        return Ok(None);
+    }
+    let sub_query = |e: &BoundExpr| e.any(&mut |x| matches!(x.kind, ExprKind::SubPlan(_)));
+    if a.aggs.iter().flat_map(|c| c.args.iter().chain(c.filter.iter())).chain(&a.group_keys).chain(&having).any(sub_query) {
+        return Ok(None);
+    }
+    let Some((append_ref, sort_ref)) = partitions(a) else { return Ok(None) };
+    if sort_ref.is_some() || append_ref.children.len() < 2 || append_ref.prune.is_some() || !append_ref.merge.is_empty() {
+        return Ok(None);
+    }
+    let p = &st.ctx.options.parallel;
+    let Some(tree) = divided(st, level, &a.group_keys, append_ref).cloned() else { return Ok(None) };
+    let per_level1 = !merge.is_empty()
+        && p.setup_cost == 0.0
+        && covers(st, &a.group_keys, &tree)
+        && tree.parts.iter().any(|sub| !sub.parts.is_empty() && !sub.all_covered(st, &a.group_keys));
+    if !per_level1 {
+        return Ok(None);
+    }
+    let mut partial = partial;
+    let NodeKind::Aggregate(a_mut) = &mut partial.kind else { return Ok(None) };
+    let (mut append, _sort_shell, proj_shell) = take_append(a_mut)?;
+    let partial_template = a_mut.clone();
+    let total_rows: f64 = append.children.iter().map(|c| c.est.rows.max(1.0)).sum::<f64>().max(1.0);
+    let groups = combine_template.expected_groups.iter().sum::<f64>().max(1.0);
+    let mut divisor = f64::from(workers.max(1));
+    if p.leader_participation {
+        divisor += (1.0 - 0.3 * divisor).max(0.0);
+    }
+    let divisor = divisor.max(1.0);
+    let keys = partial_template.group_keys.len();
+    let work = partial_template.aggs.len() as f64;
+    let width = partial.est.width;
+
+    let mut remaining = std::mem::take(&mut append.children);
+    let mut branches = Vec::with_capacity(tree.parts.len());
+    let mut branch_ests = Vec::with_capacity(tree.parts.len());
+    for part in &tree.parts {
+        let mut leaves = Vec::new();
+        let mut waiting = vec![part];
+        while let Some(next) = waiting.pop() {
+            waiting.extend(next.parts.iter().rev());
+            if next.parts.is_empty() {
+                if let Some(at) = remaining.iter().position(|s| table_of(s) == Some(next.table)) {
+                    leaves.push(remaining.remove(at));
+                }
+            }
+        }
+        if leaves.is_empty() {
+            continue;
+        }
+        let leaf_rows: f64 = leaves.iter().map(|l| l.est.rows.max(1.0)).sum();
+        let share = (leaf_rows / total_rows).min(1.0);
+        let branch_groups = (groups * share).ceil().max(1.0);
+        let raw_input = if leaves.len() == 1 {
+            let Some(only) = leaves.pop() else { continue };
+            only
+        } else {
+            let ests: Vec<Estimate> = leaves.iter().map(|c| c.est).collect();
+            let max_c = ests.iter().map(|e| e.total_cost).fold(0.0_f64, f64::max);
+            let sum_c: f64 = ests.iter().map(|e| e.total_cost).sum();
+            let pa_rows: f64 = ests.iter().map(|e| e.rows).sum();
+            let (leaf_out, leaf_vars) = leaves
+                .first()
+                .map(|l| (l.out.clone(), l.vars.clone()))
+                .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            let leaf_width = ests.first().map_or(width, |e| e.width);
+            let mut sub_app = st.new_node(
+                NodeKind::Append(AppendNode {
+                    children: leaves,
+                    merge: Vec::new(),
+                    rels: Vec::new(),
+                    prune: None,
+                    removed: 0,
+                    partitionwise: false,
+                }),
+                leaf_out,
+            );
+            sub_app.vars = leaf_vars;
+            sub_app.ordering = Vec::new();
+            sub_app.level = partial.level;
+            sub_app.est = Estimate {
+                startup_cost: ests.iter().map(|e| e.startup_cost).fold(f64::INFINITY, f64::min).min(max_c),
+                total_cost: max_c.max(sum_c / divisor),
+                rows: pa_rows,
+                width: leaf_width,
+            };
+            sub_app
+        };
+        let input = match &proj_shell {
+            Some(proj) => {
+                let mut projected = proj.clone();
+                projected.est = Estimate {
+                    rows: raw_input.est.rows,
+                    startup_cost: raw_input.est.startup_cost,
+                    total_cost: raw_input.est.total_cost,
+                    width: projected.est.width,
+                };
+                if let NodeKind::Project(pr) = &mut projected.kind {
+                    pr.input = raw_input;
+                }
+                projected
+            }
+            None => raw_input,
+        };
+        let p_in_est = input.est;
+        let pg = branch_groups.min(p_in_est.rows.max(1.0));
+        let p_cost = step(&p_in_est, AggStrategy::Hashed, p_in_est.rows.max(1.0), pg, keys, work);
+        let mut one = partial_template.clone();
+        one.expected_groups = vec![pg];
+        one.having = None;
+        one.input = input;
+        let mut branch_partial = st.new_node(NodeKind::Aggregate(one), partial.out.clone());
+        branch_partial.vars = partial.vars.clone();
+        branch_partial.ordering = Vec::new();
+        branch_partial.level = partial.level;
+        let p_est = Estimate { startup_cost: p_cost.startup, total_cost: p_cost.total, rows: pg, width };
+        branch_partial.est = p_est;
+
+        let total_groups = (p_est.rows * divisor).max(1.0);
+        let gm_cost = Cost { startup: p_est.total_cost, total: p_est.total_cost }.sorted(crate::scan_cost::SortSize {
+            rows: p_est.rows.max(1.0),
+            width: f64::from(width),
+            kept: None,
+            memory: st.ctx.options.work_mem,
+        });
+        let gm_total = gm_cost.total + p.setup_cost + p.tuple_cost * total_groups;
+        let mut gathered = st.new_node(
+            NodeKind::Gather(Box::new(crate::plan::GatherNode {
+                input: branch_partial,
+                workers,
+                single_copy: false,
+                merge: merge.to_vec(),
+                hidden: false,
+                serial: Vec::new(),
+                append_aware,
+            })),
+            partial.out.clone(),
+        );
+        gathered.vars = partial.vars.clone();
+        gathered.ordering = merge.to_vec();
+        gathered.level = partial.level;
+        gathered.est = Estimate {
+            startup_cost: gm_cost.startup + p.setup_cost,
+            total_cost: gm_total,
+            rows: total_groups,
+            width,
+        };
+        gathered.props = vec![crate::plan::Prop {
+            key: "Workers Planned".to_string(),
+            value: crate::plan::PropValue::Int(i64::from(workers)),
+        }];
+        let f_cost = step(&gathered.est, AggStrategy::Sorted, total_groups, branch_groups, keys, work);
+        let mut fin = combine_template.clone();
+        fin.split = AggSplit::Final;
+        fin.strategy = AggStrategy::Sorted;
+        fin.input = gathered;
+        fin.expected_groups = vec![branch_groups];
+        fin.having.clone_from(&having);
+        let mut fin_node = st.new_node(NodeKind::Aggregate(Box::new(fin)), partial.out.clone());
+        fin_node.vars = partial.vars.clone();
+        fin_node.ordering = merge.to_vec();
+        fin_node.level = partial.level;
+        fin_node.est = Estimate {
+            startup_cost: f_cost.startup,
+            total_cost: f_cost.total,
+            rows: branch_groups,
+            width,
+        };
+        branch_ests.push(fin_node.est);
+        branches.push(fin_node);
+    }
+    if !remaining.is_empty() || branches.len() < 2 {
+        return Ok(None);
+    }
+    let rows: f64 = branch_ests.iter().map(|e| e.rows).sum();
+    let mut top = st.new_node(
+        NodeKind::Append(AppendNode {
+            children: branches,
+            merge: Vec::new(),
+            rels: Vec::new(),
+            prune: None,
+            removed: 0,
+            partitionwise: true,
+        }),
+        partial.out.clone(),
+    );
+    top.vars = partial.vars.clone();
+    top.ordering = Vec::new();
+    top.level = partial.level;
+    top.est = cost::cost_node("append", rows, width, &branch_ests)?;
+    Ok(Some(top))
+}
+
 /// An Append of one aggregate for each partition of `tree`.
 fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode, merge_ordered: bool) -> Result<PlanNode> {
     let NodeKind::Aggregate(a) = &mut node.kind else { return Ok(node) };
@@ -209,11 +484,21 @@ fn full(st: &mut PlannerState, mut node: PlanNode, tree: &PartNode, merge_ordere
     } else {
         append.merge.clear();
     }
+    let total_rows: f64 = append.children.iter().map(|c| c.est.rows.max(1.0)).sum::<f64>().max(1.0);
+    let total_groups = aggregate.expected_groups.iter().sum::<f64>().max(1.0);
     let share = 1.0 / append.children.len().max(1) as f64;
     aggregate.expected_groups.iter_mut().for_each(|g| *g = (*g * share).max(1.0));
     let mut children = std::mem::take(&mut append.children);
     let mut ests = Vec::with_capacity(children.len());
-    let shell = Template { aggregate, sort, project, node: node.clone_without_children(NodeKind::Append(AppendNode::default())), share, merge: sub_merge };
+    let shell = Template {
+        aggregate,
+        sort,
+        project,
+        node: node.clone_without_children(NodeKind::Append(AppendNode::default())),
+        total_rows,
+        total_groups,
+        merge: sub_merge,
+    };
     if tree.parts.iter().any(|p| !p.parts.is_empty() && !p.all_covered(st, &shell.aggregate.group_keys)) {
         for part in &tree.parts {
             shell.part(st, part, &mut children, &mut append.children, &mut ests)?;
@@ -237,7 +522,8 @@ struct Template {
     sort: Option<PlanNode>,
     project: Option<PlanNode>,
     node: PlanNode,
-    share: f64,
+    total_rows: f64,
+    total_groups: f64,
     merge: Vec<SortKeySpec>,
 }
 
@@ -256,11 +542,37 @@ impl Template {
         let child = self.projected(child);
         let Some(shell) = &self.sort else { return child };
         let mut sorted = shell.clone();
-        sorted.est = Estimate { rows: child.est.rows, ..sorted.est };
-        if let NodeKind::Sort(s) = &mut sorted.kind {
-            s.input = child;
+        let s = sort_cost(child.est.rows);
+        let startup = child.est.total_cost + s.startup;
+        sorted.est = Estimate {
+            rows: child.est.rows,
+            startup_cost: startup,
+            total_cost: child.est.total_cost + s.total,
+            width: sorted.est.width,
+        };
+        if let NodeKind::Sort(sn) = &mut sorted.kind {
+            sn.input = child;
         }
         sorted
+    }
+
+    fn part_est(&self, input: &Estimate, leaf_rows: f64) -> Estimate {
+        let share = (leaf_rows / self.total_rows).min(1.0);
+        let groups = (self.total_groups * share).ceil().max(1.0).min(input.rows.max(1.0));
+        let cost = step(
+            input,
+            self.aggregate.strategy,
+            input.rows.max(1.0),
+            groups,
+            self.aggregate.group_keys.len(),
+            self.aggregate.aggs.len() as f64,
+        );
+        Estimate {
+            rows: (self.node.est.rows * share).max(1.0),
+            startup_cost: cost.startup,
+            total_cost: cost.total,
+            width: self.node.est.width,
+        }
     }
 
     fn aggregate_over(&self, st: &mut PlannerState, input: PlanNode, est: Estimate) -> PlanNode {
@@ -274,12 +586,10 @@ impl Template {
     }
 
     fn over(&self, st: &mut PlannerState, child: PlanNode, ests: &mut Vec<Estimate>) -> PlanNode {
-        let mut est = self.node.est;
-        est.rows = (est.rows * self.share).max(1.0);
-        est.startup_cost *= self.share;
-        est.total_cost *= self.share;
-        ests.push(est);
+        let leaf_rows = child.est.rows.max(1.0);
         let input = self.sorted(child);
+        let est = self.part_est(&input.est, leaf_rows);
+        ests.push(est);
         self.aggregate_over(st, input, est)
     }
 
@@ -328,10 +638,7 @@ impl Template {
                     }
                 }
                 let input = self.sorted(below);
-                let mut est = self.node.est;
-                est.rows = (est.rows * self.share).max(1.0);
-                est.startup_cost *= self.share;
-                est.total_cost *= self.share;
+                let est = self.part_est(&input.est, rows.max(1.0));
                 ests.push(est);
                 let whole = self.aggregate_over(st, input, est);
                 out.push(split(st, whole, false, false)?);
@@ -847,4 +1154,93 @@ fn split(st: &mut PlannerState, mut node: PlanNode, merge_ordered: bool, part_ke
     node.kind = NodeKind::Aggregate(combine);
     node.est = Estimate { startup_cost: finish.startup, total_cost: finish.total, ..node.est };
     Ok(node)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::plan::{OutCol, ProjectNode, ResultNode, SortNode};
+    use pgarbor_catalog::testing;
+    use pgarbor_types::TypeId;
+
+    #[test]
+    fn template_costs_follow_leaf_rows_and_full_parallel_append_uses_max_child() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 0.0;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts,
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        fn mk_leaf(rows: f64, total: f64) -> PlanNode {
+            let mut n = PlanNode::new(
+                NodeKind::Result(ResultNode { exprs: Vec::new(), one_time_filter: None, unscanned: Vec::new() }),
+                vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+            );
+            n.est = Estimate { startup_cost: 0.0, total_cost: total, rows, width: 13 };
+            n
+        }
+        let key = SortKeySpec {
+            expr: BoundExpr::column(0, 1, 1, TypeId::INT4),
+            descending: false,
+            nulls_first: false,
+            collation: 0,
+            using_op: None,
+        };
+        let sort_shell = PlanNode::new(
+            NodeKind::Sort(Box::new(SortNode {
+                input: mk_leaf(1.0, 0.0),
+                keys: vec![key],
+                limit: None,
+                presorted: 0,
+            })),
+            vec![OutCol { name: "a".into(), ty: TypeId::INT4 }],
+        );
+        let agg = Box::new(AggregateNode {
+            strategy: AggStrategy::Sorted,
+            input: mk_leaf(1.0, 0.0),
+            group_keys: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            aggs: Vec::new(),
+            grouping_sets: None,
+            expected_groups: vec![10.0],
+            having: None,
+            split: AggSplit::Simple,
+            rollups: Vec::new(),
+            dependent: Vec::new(),
+            key_order: Vec::new(),
+        });
+        let mut base = PlanNode::new(NodeKind::Append(AppendNode::default()), vec![OutCol { name: "a".into(), ty: TypeId::INT4 }]);
+        base.est = Estimate { startup_cost: 0.0, total_cost: 1000.0, rows: 30.0, width: 13 };
+        let tpl = Template {
+            aggregate: agg,
+            sort: Some(sort_shell),
+            project: Some(PlanNode::new(NodeKind::Project(Box::new(ProjectNode::new(mk_leaf(1.0, 0.0), Vec::new()))), Vec::new())),
+            node: base,
+            total_rows: 30_000.0,
+            total_groups: 30.0,
+            merge: Vec::new(),
+        };
+        let mut ests = Vec::new();
+        let p1 = tpl.over(&mut st, mk_leaf(12_000.0, 185.0), &mut ests);
+        let p3 = tpl.over(&mut st, mk_leaf(10_000.0, 205.0), &mut ests);
+        let p2 = tpl.over(&mut st, mk_leaf(8_000.0, 164.0), &mut ests);
+        assert!(p1.est.startup_cost > p3.est.startup_cost && p3.est.startup_cost > p2.est.startup_cost);
+        assert!(p1.est.total_cost > p3.est.total_cost && p3.est.total_cost > p2.est.total_cost);
+
+        let parts: Vec<std::rc::Rc<Path>> = [(12_000.0, 185.0), (7_000.0, 108.0), (6_000.0, 93.0), (3_000.0, 47.0), (2_000.0, 31.0)]
+            .into_iter()
+            .map(|(rows, total)| std::rc::Rc::new(Path::new(&st, Cost { startup: 0.0, total }, rows, 13.0, move |_| Ok(mk_leaf(rows, total)))))
+            .collect();
+        let pw_cost = estimate_full_parallel_append(&st, &parts, 1200.0, 400.0, 3, 2.0, 29.0, 2);
+        assert!(pw_cost.total < 900.0, "expected parallel append cost below serial sum, got {pw_cost:?}");
+        Ok(())
+    }
 }

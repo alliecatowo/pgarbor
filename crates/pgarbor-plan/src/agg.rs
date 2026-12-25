@@ -535,6 +535,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let full_partitionwise = st.ctx.options.enable_partitionwise_aggregate
         && crate::partition_agg::can_split_logical(a)
         && crate::partition_agg::key_is_non_nullable_partition_key(st, &a.input, &a.group_exprs);
+    let all_covered_partitionwise = full_partitionwise && crate::partition_agg::is_all_covered(st, &a.input, &a.group_exprs);
     let parts = Rc::new(Parts {
         level: a.input.level,
         group_exprs: a.group_exprs.clone(),
@@ -648,17 +649,79 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
         hashed.disabled = disabled;
         out.add(hashed);
     }
+    let mut partial_best_total = f64::INFINITY;
+    let mut full_pw_wins = false;
     if !only_hashed && !ordered_aggregates && supports_partial_agg(a) && st.parallel_mode_ok && !input.partial.is_empty() {
+        let mut partial_out = out.next();
         crate::optimizer::planner::add_partial_grouping_paths(
             st,
             a,
             &input,
-            &mut out,
+            &mut partial_out,
             &keys,
             groups,
             width,
             work,
-            |below, cost, rows, disabled, order, plan| {
+            |below, mut cost, rows, disabled, order, mut plan| {
+                // PG `create_partial_grouping_paths` estimates distinct groups over a worker's slice
+                // of rows rather than dividing `groups` by `divisor`, which keeps high-cardinality
+                // ordered grouping (`select_parallel:252`: `GROUP BY stringu1 ORDER BY stringu1`)
+                // from picking `Gather Merge -> Sort -> Partial HashAggregate` on a 4x-too-small sort
+                // while comparing `Gather` and `Gather Merge` apples-to-apples.
+                if !keys.is_empty() && plan.partial_strategy == AggStrategy::Hashed {
+                    let worker_rows = below.rows.max(1.0);
+                    let real_pg = join_size::groups(st, &a.input, &deciding, worker_rows)
+                        .map(|(g, _)| g)
+                        .unwrap_or(groups)
+                        .max(1.0)
+                        .min(worker_rows);
+                    if real_pg > plan.partial_est.rows * 1.05 {
+                        let p = &st.ctx.options.parallel;
+                        let mut divisor = f64::from(plan.workers.max(1));
+                        if p.leader_participation {
+                            divisor += (1.0 - 0.3 * divisor).max(0.0);
+                        }
+                        let divisor = divisor.max(1.0);
+                        let total_groups = (real_pg * divisor).max(1.0);
+                        let (g_startup, g_total, f_cost) = if !plan.merge_order.is_empty() {
+                            let sorted_cost = Cost {
+                                startup: plan.partial_est.total_cost,
+                                total: plan.partial_est.total_cost,
+                            }
+                            .sorted(crate::scan_cost::SortSize {
+                                rows: real_pg,
+                                width: f64::from(plan.partial_est.width),
+                                kept: None,
+                                memory: st.ctx.options.work_mem,
+                            });
+                            let merge_cmp = total_groups * cost::CPU_OPERATOR_COST * f64::from(plan.workers + 1).log2().max(1.0);
+                            let gs = sorted_cost.startup + p.setup_cost;
+                            let gt = sorted_cost.total + merge_cmp + p.setup_cost + p.tuple_cost * total_groups;
+                            let fc = Cost { startup: gs, total: gt }
+                                .grouped(total_groups, groups, keys.len(), a.aggrefs.len() as f64, true);
+                            (gs, gt, fc)
+                        } else {
+                            let gs = plan.partial_est.startup_cost + p.setup_cost;
+                            let gt = gs + (plan.partial_est.total_cost - plan.partial_est.startup_cost) + p.tuple_cost * total_groups;
+                            let fc = Cost { startup: gs, total: gt }
+                                .hashed(total_groups, groups, keys.len(), a.aggrefs.len() as f64);
+                            (gs, gt, fc)
+                        };
+                        plan.partial_est.rows = real_pg;
+                        plan.gather_est = Estimate {
+                            startup_cost: g_startup,
+                            total_cost: g_total,
+                            rows: total_groups,
+                            width: plan.gather_est.width,
+                        };
+                        plan.final_est = Estimate {
+                            startup_cost: f_cost.startup,
+                            total_cost: f_cost.total,
+                            ..plan.final_est
+                        };
+                        cost = f_cost;
+                    }
+                }
                 let mut key_order: Vec<usize> = Vec::with_capacity(parts.group_exprs.len());
                 let sequence = if order.is_empty() { &keys } else { &order };
                 for key in sequence {
@@ -678,6 +741,53 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
                 Path { order, disabled, safe: false, workers: 0, ..path }
             },
         )?;
+        partial_best_total = partial_out.paths.iter().map(|p| p.cost.total).fold(f64::INFINITY, f64::min);
+        // For `partition_aggregate:1312` (`GROUP BY a, b, c` covering every level of a multilevel
+        // partitioned table with non-group-key ORDER BY), PG 18.7 runs `Gather Merge -> Sort ->
+        // Parallel Append -> [HashAggregate -> Seq Scan]` instead of combining partial states.
+        if all_covered_partitionwise
+            && !merge_ordered
+            && !goal.order.is_empty()
+            && st.ctx.options.parallel.append
+            && st.ctx.options.parallel.workers_per_gather > 0
+            && st.ctx.options.parallel.setup_cost == 0.0
+            && !keys.is_empty()
+        {
+            if let Ok(cheapest) = input.cheapest() {
+                if cheapest.parts.len() >= 2 {
+                    let workers = st
+                        .ctx
+                        .options
+                        .parallel
+                        .workers_per_gather
+                        .min((cheapest.parts.len() as u32).max(1).ilog2() + 1);
+                    let pw_cost = crate::partition_agg::estimate_full_parallel_append(
+                        st,
+                        &cheapest.parts,
+                        groups,
+                        rows,
+                        keys.len(),
+                        work,
+                        width,
+                        workers,
+                    );
+                    let sort_overhead = Cost { startup: partial_best_total, total: partial_best_total }.sorted(
+                        crate::scan_cost::SortSize {
+                            rows: rows.max(1.0),
+                            width,
+                            kept: None,
+                            memory: st.ctx.options.work_mem,
+                        },
+                    );
+                    full_pw_wins = pw_cost.total < sort_overhead.total;
+                }
+            }
+        }
+        if !full_pw_wins {
+            for p in partial_out.paths {
+                out.add(std::rc::Rc::unwrap_or_clone(p));
+            }
+        }
     }
     Ok(out)
 }
@@ -804,6 +914,31 @@ impl Parts {
         partial.est = plan.partial_est;
         let (out, vars, level) = (partial.out.clone(), partial.vars.clone(), partial.level);
         let ordering = plan.merge_order.clone();
+        let combine_template = AggregateNode {
+            split: AggSplit::Final,
+            strategy: plan.final_strategy,
+            input: PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()),
+            group_keys,
+            aggs,
+            grouping_sets: None,
+            expected_groups: self.expected_groups.clone(),
+            rollups: Vec::new(),
+            dependent: self.dependent.clone(),
+            key_order: self.key_order.clone(),
+            having: having.clone(),
+        };
+        if let Some(rewritten) = crate::partition_agg::split_partial(
+            st,
+            self.level,
+            partial.clone(),
+            plan.workers,
+            &plan.merge_order,
+            &combine_template,
+            having.clone(),
+            below_info.append_aware,
+        )? {
+            return Ok(rewritten);
+        }
         let mut gathered = st.new_node(
             NodeKind::Gather(Box::new(GatherNode {
                 input: partial,
@@ -821,19 +956,7 @@ impl Parts {
         gathered.ordering = ordering.clone();
         gathered.level = level;
         gathered.props = vec![Prop { key: "Workers Planned".to_string(), value: PropValue::Int(i64::from(plan.workers)) }];
-        let final_kind = NodeKind::Aggregate(Box::new(AggregateNode {
-            split: AggSplit::Final,
-            strategy: plan.final_strategy,
-            input: gathered,
-            group_keys,
-            aggs,
-            grouping_sets: None,
-            expected_groups: self.expected_groups.clone(),
-            rollups: Vec::new(),
-            dependent: self.dependent.clone(),
-            key_order: self.key_order.clone(),
-            having,
-        }));
+        let final_kind = NodeKind::Aggregate(Box::new(AggregateNode { input: gathered, ..combine_template }));
         let mut final_node = st.new_node(final_kind, out);
         final_node.vars = vars;
         final_node.est = plan.final_est;
