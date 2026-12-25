@@ -1,3 +1,4 @@
+import { onboarding } from "./onboarding.mjs";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { sign } from "@octokit/webhooks-methods";
 import { config, pull } from "./reviews.mjs";
@@ -246,6 +247,7 @@ export async function check({
     );
     expect((await list.json()).reviews).toHaveLength(0);
     console.log("Next GitHub App review and signed closure passed");
+    await onboarding({ browser, page, test, origin, team, errors });
     await page.getByRole("button", { name: "Files" }).click();
     await page.locator('input[type="file"]').setInputFiles({
       name: "orchard.pga",

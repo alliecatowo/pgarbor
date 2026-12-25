@@ -1,0 +1,100 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { expect } from "@playwright/test";
+export async function onboarding({
+  browser,
+  page,
+  test,
+  origin,
+  team,
+  errors,
+}) {
+  const email = "lee@example.org";
+  const person = await test.saveUser(
+    test.createUser({ name: "Lee", email, emailVerified: true }),
+  );
+  const invite = async (address) => {
+    await page.getByRole("button", { name: "Invite member" }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByLabel("Email address").fill(address);
+    await dialog.locator('select[name="team"]').selectOption(team.id);
+    await dialog.getByRole("button", { name: "Create invitation" }).click();
+    await expect(
+      page.getByRole("button", { name: "Cancel invitation" }),
+    ).toBeVisible();
+  };
+  await invite("cancel@example.org");
+  await page.getByRole("button", { name: "Cancel invitation" }).click();
+  await expect(page.getByText("cancel@example.org")).toHaveCount(0);
+  await invite(email);
+  const guest = await browser.newContext({
+    ignoreHTTPSErrors: true,
+    viewport: { width: 390, height: 850 },
+  });
+  try {
+    await guest.addCookies(
+      await test.getCookies({ userId: person.id, domain: "127.0.0.1" }),
+    );
+    const view = await guest.newPage();
+    view.on("pageerror", (e) => errors.push(e.message));
+    view.setDefaultTimeout(9000);
+    const teams = async () => {
+      await view.goto(origin);
+      await view.getByRole("button", { name: "Teams" }).click();
+    };
+    await teams();
+    const inbox = view.getByRole("region", { name: "Invitations" });
+    await expect(inbox.getByText("Maple", { exact: true })).toBeVisible();
+    await inbox.getByRole("button", { name: "Review invitation" }).click();
+    const dialog = view.getByRole("dialog");
+    await expect(dialog.getByText("owner@example.org")).toBeVisible();
+    await dialog.getByRole("button", { name: "Accept invitation" }).click();
+    await expect(
+      view.getByText("Browser check", { exact: true }).first(),
+    ).toBeVisible();
+    await expect(
+      view.getByRole("button", { name: "Invite member" }),
+    ).toHaveCount(0);
+    await expect(view.getByRole("button", { name: "Add team" })).toHaveCount(0);
+    await expect(view.getByText("Download", { exact: true })).toHaveCount(0);
+    const people = view.getByRole("region", { name: "Organization members" });
+    expect(
+      await people.evaluate((el) => el.scrollWidth <= el.clientWidth),
+    ).toBe(true);
+    const endpoint = origin + "/api/teams/" + team.id + "/projects";
+    const status = async () => (await guest.request.get(endpoint)).status();
+    expect(await status()).toBe(200);
+    await page.getByRole("button", { name: "Refresh directory" }).click();
+    await page.getByText(/Research members/).click();
+    await page
+      .getByRole("button", { name: "Remove " + email + " from Research" })
+      .click();
+    await page
+      .getByRole("button", { name: "Remove from team", exact: true })
+      .click();
+    await expect.poll(status).toBe(404);
+    await page.getByLabel("Add to Research").selectOption(person.id);
+    await page
+      .getByRole("button", { name: "Add to team", exact: true })
+      .click();
+    await expect.poll(status).toBe(200);
+    await page
+      .getByRole("button", { name: "Remove " + email + " from organization" })
+      .click();
+    await page
+      .getByRole("button", { name: "Remove from organization", exact: true })
+      .click();
+    await expect.poll(status).toBe(404);
+    await teams();
+    await expect(
+      view.getByRole("region", { name: "Invitations" }),
+    ).toBeVisible();
+    await expect(view.getByText("Browser check", { exact: true })).toHaveCount(
+      0,
+    );
+    console.log(
+      "Two-session verified invitation, assignment and revocation passed",
+    );
+  } finally {
+    await guest.close();
+  }
+}
