@@ -93,14 +93,26 @@ impl PlannerInfo {
             self.mark_dummy_rel(rel);
             return Ok(());
         }
-        let node = crate::inherit::member_node(st, &member.root.whole, &member.member, crate::wanted::Wanted::default())?;
+        let lateral = self.rels[rel].lateral_relids;
+        let rt = self.rels[rel].relid;
+        let ppi_clauses = if lateral.is_empty() {
+            Vec::new()
+        } else {
+            self.get_baserel_parampathinfo(st, id, lateral)
+        };
+        let mut member_rel = member.member.as_ref().clone();
+        for c in &ppi_clauses {
+            member_rel.quals.push(self.marked(*c, id, rt, lateral)?);
+        }
+        let node = crate::inherit::member_node(st, &member.root.whole, &member_rel, crate::wanted::Wanted::default())?;
         let r = &self.rels[rel];
         let above = r.target_cost * r.rows;
         let cost = Cost { startup: node.est.startup_cost, total: node.est.total_cost + above };
         let path = Path {
             cost,
             rescan: cost,
-            required_outer: r.lateral_relids,
+            required_outer: lateral,
+            ppi_clauses,
             disabled_nodes: crate::join::disabled(st, &node),
             parallel_safe: false,
             ..self.blank_path(rel, PathNode::Planned(Box::new(node)))
@@ -320,11 +332,19 @@ impl PlannerInfo {
     }
 
     /// PG `get_loop_count`: how often a scan is repeated for the rows of `outer_relids`.
+    /// Uses the parent base rel's rows (never a partition child's smaller count) and ignores dummy rels
+    /// (PG `indxpath.c:2352`).
     pub(crate) fn get_loop_count(&self, st: &PlannerState, id: u32, outer_relids: Relids) -> Result<f64> {
         let mut result: Option<f64> = None;
         for outer in outer_relids.and(self.p.base).iter() {
-            let Some(entry) = self.p.entry(outer) else { continue };
-            let mut rows = entry.rows;
+            let mut rows = match self.find_join_rel(Relids::one(outer)) {
+                Some(outer_rel) if self.rels[outer_rel].is_dummy() => continue,
+                Some(outer_rel) if self.rels[outer_rel].rows > 0.0 => self.rels[outer_rel].rows,
+                _ => match self.p.entry(outer) {
+                    Some(entry) => entry.rows,
+                    None => continue,
+                },
+            };
             // `adjust_rowcount_for_semijoins`.
             for s in self.p.specials.iter().filter(|s| s.kind == Kind::Semi && s.left.has(id) && s.right.has(outer)) {
                 if let Some(by) = &s.unique {
@@ -455,5 +475,95 @@ pub(crate) fn scan_within(plan: &mut LogicalPlan) -> Option<&mut LogicalScan> {
         LogicalNode::Filter(f) => scan_within(&mut f.input),
         LogicalNode::Project(p) => scan_within(&mut p.input),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::optimizer::initsplan::{Entry, Problem};
+    use crate::optimizer::pathnodes::{RelOptInfo, RelOptKind};
+
+    #[test]
+    fn get_loop_count_skips_dummy_and_uses_parent_rel_rows() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let lp = Rc::new(LogicalPlan {
+            node: LogicalNode::Scan(Box::new(LogicalScan {
+                rt_index: 1,
+                source: ScanSource::OneRow,
+                quals: Vec::new(),
+                policies: Vec::new(),
+                with_rowid: false,
+                system: Vec::new(),
+                reads: None,
+            })),
+            vars: Vec::new(),
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        });
+        let mk_entry = |rows| {
+            Some(Entry {
+                plan: (*lp).clone(),
+                quals: Vec::new(),
+                joins: Vec::new(),
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })
+        };
+        let p = Problem {
+            level: 0,
+            entries: vec![None, mk_entry(1.0), mk_entry(25.0), mk_entry(50.0)],
+            nulls: super::super::relids::NullSets::new(),
+            base: Relids::one(1).with(2).with(3),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let mut root = PlannerInfo::new(p, lp, &crate::paths::Goal::default());
+        let r2 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(2), 12.0, 8.0));
+        root.join_rel_hash.insert(Relids::one(2), r2);
+        root.mark_dummy_rel(r2);
+        let r3 = root.add_rel(RelOptInfo::new(RelOptKind::BaseRel, Relids::one(3), 8.0, 8.0));
+        root.join_rel_hash.insert(Relids::one(3), r3);
+        // Dummy rel 2 must be ignored instead of falling back to entry.rows (25.0),
+        // and non-dummy rel 3 uses parent rel rows (8.0) rather than stale entry.rows (50.0).
+        assert_eq!(root.get_loop_count(&st, 1, Relids::one(2))?, 1.0);
+        assert_eq!(root.get_loop_count(&st, 1, Relids::one(2).with(3))?, 8.0);
+        Ok(())
     }
 }

@@ -3,18 +3,22 @@
 //! From a logical plan to the join problem.
 use std::rc::Rc;
 
-use pgarbor_common::Result;
+use pgarbor_catalog::index_am::opclass_family;
+use pgarbor_catalog::model::{acl_mode, IndexKey, RelKind};
+use pgarbor_common::{Oid, Result, FIRST_NORMAL_OID};
 use pgarbor_sql::ir::{
     BoolExpr, BoolOp, BoundExpr, BoundMerge, BoundValues, ColumnRef, ExprKind, FromItem, JoinKind, MergeActionKind,
-    MergeMatchKind, NullTest, RangeEntry, RangeKind,
+    MergeMatchKind, NullTest, RangeEntry, RangeKind, RulePrivilege,
 };
+use pgarbor_sql::predicate::strip_relabel;
 use pgarbor_types::TypeId;
 
 use super::allpaths::conjuncts;
-use super::equivclass::{Classes, Operators};
+use super::equivclass::{may_test_null, Classes, Operators};
 use super::initsplan::{above, forced_null, kind_of, Entry, Kind, Problem, Tree, Visible};
 use super::relids::{NullSets, Relids, LIMIT};
 use crate::context::PlannerState;
+use crate::join::{collations_agree, equality_families};
 use crate::logical::{LogicalFilter, LogicalNode, LogicalPlan, ScanSource};
 use crate::paths::Goal;
 use crate::plan::{PlanNode, TableRef};
@@ -66,6 +70,12 @@ pub(crate) fn problem(st: &mut PlannerState, lp: &LogicalPlan) -> Result<Option<
     let seen = std::mem::take(&mut p.seen);
     p.settle_computed(&seen)?;
     p.reduce_to_anti(&mut tree, &mut Vec::new())?;
+    let anti = collect_anti_ids(&tree);
+    if !anti.is_empty() {
+        p.drop_redundant_nullability_quals(&mut tree, anti);
+    }
+    p.remove_useless_left_joins(st, &mut tree, lp)?;
+    p.remove_self_joins_no_above(st, &mut tree, lp)?;
     Ok(Some((p, tree, visible)))
 }
 
@@ -266,6 +276,462 @@ impl Problem {
         Ok(false)
     }
 
+    /// Drop `x IS NULL` / `x IS UNKNOWN` quals made redundant by an antijoin strictly below them
+    /// (PG `check_redundant_nullability_qual`, fallout from bug #19560).
+    fn drop_redundant_nullability_quals(&self, tree: &mut Tree, anti: Relids) {
+        let keep = |q: &BoundExpr| {
+            !forced_null(q).is_some_and(|rt| self.nulls.joins(rt).meets(anti))
+        };
+        match tree {
+            Tree::Entry(_) => {}
+            Tree::Where { input, quals } => {
+                quals.retain(keep);
+                self.drop_redundant_nullability_quals(input, anti);
+                if quals.is_empty() {
+                    let inner = std::mem::replace(input.as_mut(), Tree::Entry(0));
+                    *tree = inner;
+                }
+            }
+            Tree::Join { left, right, quals, .. } => {
+                quals.retain(keep);
+                self.drop_redundant_nullability_quals(left, anti);
+                self.drop_redundant_nullability_quals(right, anti);
+            }
+        }
+    }
+
+    /// Remove left joins whose right side is a single plain table proved unique by the join
+    /// quals and unreferenced outside the join (PG `remove_useless_joins`). Running this after
+    /// `reduce_to_anti` and `drop_redundant_nullability_quals` handles joins exposed by bug #19560
+    /// (`join.out` 3279, 3294).
+    fn remove_useless_left_joins(&mut self, st: &mut PlannerState, tree: &mut Tree, lp: &LogicalPlan) -> Result<()> {
+        let Some(above_cols) = top_above_cols(lp) else { return Ok(()) };
+        while self.remove_one_left_join(st, tree, above_cols)? {}
+        Ok(())
+    }
+
+    fn remove_one_left_join(&mut self, st: &mut PlannerState, tree: &mut Tree, above_cols: &[(u32, i16)]) -> Result<bool> {
+        let snapshot_tree = tree_quals_refs(tree);
+        self.remove_one_left_join_at(st, tree, above_cols, &snapshot_tree)
+    }
+
+    fn remove_one_left_join_at(
+        &mut self,
+        st: &mut PlannerState,
+        tree: &mut Tree,
+        above_cols: &[(u32, i16)],
+        all_refs: &[(usize, Relids)],
+    ) -> Result<bool> {
+        // Track node preorder index to exclude the candidate join's own quals and right subtree.
+        let mut cursor = 0usize;
+        self.remove_one_left_join_walk(st, tree, above_cols, all_refs, &mut cursor)
+    }
+
+    fn remove_one_left_join_walk(
+        &mut self,
+        st: &mut PlannerState,
+        tree: &mut Tree,
+        above_cols: &[(u32, i16)],
+        all_refs: &[(usize, Relids)],
+        cursor: &mut usize,
+    ) -> Result<bool> {
+        pgarbor_common::stack::check()?;
+        let here = *cursor;
+        *cursor += 1;
+        let remove = match tree {
+            Tree::Entry(_) => return Ok(false),
+            Tree::Where { input, .. } => {
+                return self.remove_one_left_join_walk(st, input, above_cols, all_refs, cursor);
+            }
+            Tree::Join { kind, left, right, quals, id, .. } => {
+                let left_start = *cursor;
+                if self.remove_one_left_join_walk(st, left, above_cols, all_refs, cursor)? {
+                    return Ok(true);
+                }
+                let right_start = *cursor;
+                if self.remove_one_left_join_walk(st, right, above_cols, all_refs, cursor)? {
+                    return Ok(true);
+                }
+                let right_end = *cursor;
+                let _ = left_start;
+                if *kind != Kind::Left {
+                    return Ok(false);
+                }
+                let Some((r, right_quals)) = single_entry_rhs(right) else { return Ok(false) };
+                if above_cols.iter().any(|(rt, _)| *rt == r) {
+                    return Ok(false);
+                }
+                // Any qual outside this join's own ON clause and RHS subtree referencing `r` blocks removal.
+                if all_refs.iter().any(|(idx, rels)| *idx != here && !(*idx >= right_start && *idx < right_end) && rels.has(r)) {
+                    return Ok(false);
+                }
+                if self.other_entry_references(r) {
+                    return Ok(false);
+                }
+                let left_rels = members(left);
+                if self.computed.iter().any(|c| {
+                    if c.reads.has(r) || self.relids(&c.expr).has(r) {
+                        return true;
+                    }
+                    c.within.has(r) && (!c.within.has(*id) || !left_rels.meets(c.within))
+                }) {
+                    return Ok(false);
+                }
+                if quals.iter().chain(right_quals).any(|q| is_volatile(q) || q.contains_sublink()) {
+                    return Ok(false);
+                }
+                let Some(scan) = self.entry(r).and_then(Entry::scan).cloned() else { return Ok(false) };
+                let ScanSource::Table { table, is_virtual: false } = &scan.source else { return Ok(false) };
+                if scan.with_rowid
+                    || st.is_inherit_scan(self.level, r)
+                    || table.oid < FIRST_NORMAL_OID
+                    || !st.ctx.env.snapshot().relation(table.oid).is_some_and(|rel| rel.kind == RelKind::Table)
+                {
+                    return Ok(false);
+                }
+                if scan.policies.iter().any(|p| {
+                    is_volatile(&p.qual)
+                        || p.qual.any(&mut |e| matches!(e.kind, ExprKind::SubPlan(_)))
+                }) {
+                    return Ok(false);
+                }
+                if !quals_prove_unique_entry(st, table.oid, r, quals, right_quals) {
+                    return Ok(false);
+                }
+                Some((r, *id, table.clone(), scan.policies.clone()))
+            }
+        };
+        let Some((r, oj_id, table, policies)) = remove else { return Ok(false) };
+        if let Some(oid) = table.select_acl {
+            st.unscanned.push(RulePrivilege {
+                table: oid,
+                mode: acl_mode::SELECT,
+                columns: table.select_cols.clone(),
+                check_as: table.check_as,
+            });
+        }
+        st.note_relation(table.oid)?;
+        for p in &policies {
+            crate::join_removal::preserve_uncorrelated_sublinks(st, &p.qual)?;
+        }
+        self.base = self.base.without(r);
+        if let Some(slot) = self.entries.get_mut(r as usize) {
+            *slot = None;
+        }
+        self.join_scopes.retain(|(_, jid)| *jid != oj_id);
+        for (scope, _) in &mut self.join_scopes {
+            *scope = scope.without(r);
+        }
+        for c in &mut self.computed {
+            if c.within.has(r) && c.within.has(oj_id) {
+                c.within = c.within.without(r).without(oj_id);
+                c.at = c.at.without(r).without(oj_id);
+            }
+        }
+        if let Tree::Join { left, .. } = tree {
+            let kept = std::mem::replace(left.as_mut(), Tree::Entry(0));
+            *tree = kept;
+        }
+        Ok(true)
+    }
+
+    /// Eliminate self-joined plain table pairs inside inner-join groups when the removed entry
+    /// is unreferenced in `j.above` (e.g. `SELECT count(*) ...` over expression unique indexes in
+    /// PG `join.out` 8860, 8875, 8890). Cases where `target_list` or `LockRows` must be rewritten
+    /// are handled before `build_from_clause` in `self_join.rs`.
+    fn remove_self_joins_no_above(&mut self, st: &mut PlannerState, tree: &mut Tree, lp: &LogicalPlan) -> Result<()> {
+        if !st.ctx.options.enable_self_join_elimination {
+            return Ok(());
+        }
+        let Some(above_cols) = top_above_cols(lp) else { return Ok(()) };
+        loop {
+            let mut groups: Vec<SjGroup> = vec![SjGroup::default()];
+            gather_sj_groups(tree, 0, &mut groups);
+            let mut chosen = None;
+            for group in groups {
+                let mut ids = group.members;
+                ids.sort_unstable();
+                for i in 0..ids.len() {
+                    let a = ids[i];
+                    if above_cols.iter().any(|(rt, _)| *rt == a) || self.other_entry_references(a) {
+                        continue;
+                    }
+                    if self.computed.iter().any(|c| c.reads.has(a) || c.within.has(a) || self.relids(&c.expr).has(a)) {
+                        continue;
+                    }
+                    for &b in &ids[i + 1..] {
+                        if !tree_same_side(tree, a, b) {
+                            continue;
+                        }
+                        if self.self_join_pair_matches(st, a, b, &group.quals)? {
+                            chosen = Some((a, b));
+                            break;
+                        }
+                    }
+                    if chosen.is_some() {
+                        break;
+                    }
+                }
+                if chosen.is_some() {
+                    break;
+                }
+            }
+            let Some((a, b)) = chosen else { break };
+            let Some(scan_a) = self.entry(a).and_then(Entry::scan).cloned() else { break };
+            if let ScanSource::Table { table, is_virtual: false } = &scan_a.source {
+                if let Some(oid) = table.select_acl {
+                    st.unscanned.push(RulePrivilege {
+                        table: oid,
+                        mode: acl_mode::SELECT,
+                        columns: table.select_cols.clone(),
+                        check_as: table.check_as,
+                    });
+                }
+                st.note_relation(table.oid)?;
+            }
+            for p in &scan_a.policies {
+                crate::join_removal::preserve_uncorrelated_sublinks(st, &p.qual)?;
+            }
+            let mut hoisted = Vec::new();
+            if remove_entry_from_tree(tree, a, &mut hoisted) {
+                if !hoisted.is_empty() {
+                    let inner = std::mem::replace(tree, Tree::Entry(0));
+                    *tree = Tree::Where { input: Box::new(inner), quals: hoisted };
+                }
+                self.rename_entry_in_tree(st, tree, a, b)?;
+                self.dedup_tree_quals(st, tree, &mut Vec::new());
+                self.base = self.base.without(a);
+                if let Some(slot) = self.entries.get_mut(a as usize) {
+                    *slot = None;
+                }
+                for (scope, _) in &mut self.join_scopes {
+                    *scope = scope.without(a);
+                }
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn other_entry_references(&self, target: u32) -> bool {
+        for (idx, entry) in self.entries.iter().enumerate() {
+            let Some(entry) = entry else { continue };
+            if idx as u32 == target {
+                continue;
+            }
+            if let Some(scan) = entry.scan() {
+                if let ScanSource::Sample { sample, .. } = &scan.source {
+                    if sample.exprs().any(|e| entry_expr_mentions(e, target)) {
+                        return true;
+                    }
+                }
+                if scan.quals.iter().any(|q| entry_expr_mentions(q, target)) {
+                    return true;
+                }
+            }
+            if let Some(node) = &entry.node {
+                let mut found = false;
+                let mut exprs = Vec::new();
+                crate::setrefs::collect_exprs(&node.kind, &mut exprs);
+                for e in exprs {
+                    found |= entry_expr_mentions(e, target);
+                }
+                if found {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn self_join_pair_matches(&self, st: &mut PlannerState, a: u32, b: u32, quals: &[BoundExpr]) -> Result<bool> {
+        let (Some(scan_a), Some(scan_b)) = (self.entry(a).and_then(Entry::scan), self.entry(b).and_then(Entry::scan)) else {
+            return Ok(false);
+        };
+        let (ScanSource::Table { table: ta, is_virtual: false }, ScanSource::Table { table: tb, is_virtual: false }) =
+            (&scan_a.source, &scan_b.source)
+        else {
+            return Ok(false);
+        };
+        if ta.oid != tb.oid
+            || ta.oid < FIRST_NORMAL_OID
+            || scan_a.with_rowid
+            || scan_b.with_rowid
+            || ta.check_as != tb.check_as
+            || scan_a.policies != scan_b.policies
+            || st.is_inherit_scan(self.level, a)
+            || st.is_inherit_scan(self.level, b)
+        {
+            return Ok(false);
+        }
+        let snap = st.ctx.env.snapshot().clone();
+        let Some(rel) = snap.relation(ta.oid) else { return Ok(false) };
+        if rel.kind != RelKind::Table || !snap.inheritance_children(ta.oid).is_empty() {
+            return Ok(false);
+        }
+        let indexes = snap.indexes_of(ta.oid);
+        for idx in &indexes {
+            if !idx.unique || !idx.valid || !idx.immediate || idx.predicate.is_some() {
+                continue;
+            }
+            let keys = idx.key_columns();
+            if keys.is_empty() {
+                continue;
+            }
+            let mut key_pairs: Vec<(&IndexKey, BoundExpr, BoundExpr)> = Vec::with_capacity(keys.len());
+            let mut ok = true;
+            for k in keys {
+                let (ea, eb) = match (k.column, &k.expr) {
+                    (Some(attnum), _) => (
+                        BoundExpr::column(0, a, attnum, k.type_id),
+                        BoundExpr::column(0, b, attnum, k.type_id),
+                    ),
+                    (None, Some(stored)) => {
+                        let (Some(ea), Some(eb)) = (
+                            crate::bitmap::key_expr(st, stored, ta.oid, a)?,
+                            crate::bitmap::key_expr(st, stored, ta.oid, b)?,
+                        ) else {
+                            ok = false;
+                            break;
+                        };
+                        (ea, eb)
+                    }
+                    (None, None) => {
+                        ok = false;
+                        break;
+                    }
+                };
+                key_pairs.push((k, ea, eb));
+            }
+            if !ok {
+                continue;
+            }
+            let agrees = |k: &IndexKey, coll: Oid, op: Oid| {
+                collations_agree(st, k.collation, coll)
+                    && opclass_family(st.ctx.env, k.opclass)
+                        .is_some_and(|f| equality_families(st, op).contains(&f))
+            };
+            let matches_all = key_pairs.iter().all(|(k, ea, eb)| {
+                let joined = quals.iter().any(|q| {
+                    let Some((o, l, r)) = builtin_eq(q) else { return false };
+                    if is_volatile(q) || !agrees(k, o.op.collation, o.op.op) {
+                        return false;
+                    }
+                    (plain_expr_eq(l, ea) && plain_expr_eq(r, eb))
+                        || (plain_expr_eq(l, eb) && plain_expr_eq(r, ea))
+                });
+                if joined {
+                    return true;
+                }
+                let const_val = |target: &BoundExpr| -> Vec<(Oid, Oid, ExprKind)> {
+                    quals
+                        .iter()
+                        .filter_map(|q| {
+                            let (o, l, r) = builtin_eq(q)?;
+                            if is_volatile(q) || q.contains_sublink() || !agrees(k, o.op.collation, o.op.op) {
+                                return None;
+                            }
+                            let is_const = |e: &BoundExpr| !entry_expr_mentions(e, a) && !entry_expr_mentions(e, b) && !is_volatile(e) && !e.contains_sublink();
+                            if plain_expr_eq(l, target) && is_const(r) {
+                                Some((o.op.op, o.op.collation, strip_relabel(r).kind.clone()))
+                            } else if plain_expr_eq(r, target) && is_const(l) {
+                                Some((o.op.op, o.op.collation, strip_relabel(l).kind.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect()
+                };
+                let (ca, cb) = (const_val(ea), const_val(eb));
+                !ca.is_empty() && ca.iter().any(|x| cb.contains(x))
+            });
+            if matches_all {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn rename_entry_in_tree(&mut self, st: &PlannerState, tree: &mut Tree, a: u32, b: u32) -> Result<()> {
+        let rename_qual = |nulls: &mut NullSets, q: BoundExpr| -> Result<BoundExpr> {
+            let mut q = q.transform(&mut |mut e: BoundExpr| {
+                if let ExprKind::Column(c) = &mut e.kind {
+                    if c.levels_up == 0 && NullSets::entry(c.rt_index) == a {
+                        let joins = nulls.joins(c.rt_index);
+                        c.rt_index = nulls.index(b, joins);
+                    }
+                }
+                Ok(e)
+            })?;
+            if let Some((o, l, r)) = builtin_eq(&q) {
+                if plain_expr_eq(l, r) && !is_volatile(l) && may_test_null(st.ctx.env, o) {
+                    let test = NullTest { arg: l.clone(), is_null: false, row_semantics: false };
+                    q = BoundExpr::new(ExprKind::NullTest(Box::new(test)), TypeId::BOOL);
+                }
+            }
+            Ok(q)
+        };
+        match tree {
+            Tree::Entry(_) => Ok(()),
+            Tree::Where { input, quals } => {
+                for q in quals.iter_mut() {
+                    let old = std::mem::replace(q, BoundExpr::bool_const(true));
+                    *q = rename_qual(&mut self.nulls, old)?;
+                }
+                self.rename_entry_in_tree(st, input, a, b)
+            }
+            Tree::Join { left, right, quals, .. } => {
+                for q in quals.iter_mut() {
+                    let old = std::mem::replace(q, BoundExpr::bool_const(true));
+                    *q = rename_qual(&mut self.nulls, old)?;
+                }
+                self.rename_entry_in_tree(st, left, a, b)?;
+                self.rename_entry_in_tree(st, right, a, b)
+            }
+        }
+    }
+
+    fn dedup_tree_quals(&self, st: &PlannerState, tree: &mut Tree, seen: &mut Vec<ExprKind>) {
+        match tree {
+            Tree::Entry(_) => {}
+            Tree::Where { input, quals } => {
+                quals.retain(|q| {
+                    if is_volatile(q) {
+                        return true;
+                    }
+                    let key = q.kind.clone();
+                    let keep = !seen.contains(&key);
+                    if keep {
+                        seen.push(key);
+                    }
+                    keep
+                });
+                self.dedup_tree_quals(st, input, seen);
+            }
+            Tree::Join { kind, left, right, quals, .. } => {
+                if *kind == Kind::Inner {
+                    self.dedup_tree_quals(st, left, seen);
+                    self.dedup_tree_quals(st, right, seen);
+                    quals.retain(|q| {
+                        if is_volatile(q) {
+                            return true;
+                        }
+                        let key = q.kind.clone();
+                        let keep = !seen.contains(&key);
+                        if keep {
+                            seen.push(key);
+                        }
+                        keep
+                    });
+                } else {
+                    self.dedup_tree_quals(st, left, &mut Vec::new());
+                    self.dedup_tree_quals(st, right, &mut Vec::new());
+                }
+            }
+        }
+    }
+
     /// Bytes of a joined row, of the columns that are read above.
     pub fn width(&self, st: &PlannerState, relids: Relids) -> f64 {
         let read = self.needed_order.iter().filter(|(e, a)| {
@@ -349,6 +815,7 @@ impl Problem {
             if let LogicalNode::Scan(scan) = &mut plan.node {
                 table = match &scan.source {
                     ScanSource::Table { is_virtual: false, .. } => true,
+                    ScanSource::Sample { .. } if st.is_inherit_scan(plan.level, id) => true,
                     // A catalog with indexes is searched as a table is, by the values of outer rows too.
                     ScanSource::Table { table, .. } => crate::system_index::scans_by_index(scan, table),
                     _ => false,
@@ -367,7 +834,8 @@ impl Problem {
                         }
                     }
                     // Those of a table with members are looked at with the members.
-                    inherits = matches!(scan.source, ScanSource::Table { is_virtual: false, .. }) && st.is_inherit_scan(plan.level, id);
+                    inherits = matches!(scan.source, ScanSource::Table { is_virtual: false, .. } | ScanSource::Sample { .. })
+                        && st.is_inherit_scan(plan.level, id);
                     if !inherits {
                         let (policies, all) = crate::planner::scan_conditions(st, plan.level, scan)?;
                         (scan.policies, scan.quals) = (policies, all);
@@ -409,8 +877,17 @@ impl Problem {
                 others = rel.paths.into_iter().filter(|p| !Rc::ptr_eq(p, &best) && !p.order.is_empty()).collect();
             }
             let mut reads = Vec::new();
+            let of_outer = |rt: u32| rt != id && (self.base.has(rt) || self.computed.iter().any(|c| c.entry == rt));
             if let Some(node) = &node {
-                outer_columns(st, node, self.level, &|rt| rt != id && (self.base.has(rt) || self.computed.iter().any(|c| c.entry == rt)), &mut reads);
+                outer_columns(st, node, self.level, &of_outer, &mut reads);
+            } else if inherits {
+                if let LogicalNode::Scan(scan) = &plan.node {
+                    if let ScanSource::Sample { sample, .. } = &scan.source {
+                        for e in sample.exprs() {
+                            outer_columns_in_expr(st, e, plan.level, self.level, &of_outer, &mut reads);
+                        }
+                    }
+                }
             }
             if let Some(entry) = self.entry_mut(id) {
                 (entry.plan, entry.rows, entry.node, entry.reads) = (plan, clamp_rows(rows), node, reads);
@@ -470,20 +947,258 @@ fn outer_columns(st: &PlannerState, node: &PlanNode, owner: u32, of: &dyn Fn(u32
     let mut exprs = Vec::new();
     crate::setrefs::collect_exprs(&node.kind, &mut exprs);
     for e in exprs {
-        e.any(&mut |x| {
-            if let ExprKind::Column(c) = &x.kind {
-                if st.level_above(node.level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of(c.rt_index) {
-                    let column = BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ..x.clone() };
-                    if !out.contains(&column) {
-                        out.push(column);
-                    }
-                }
-            }
-            false
-        });
+        outer_columns_in_expr(st, e, node.level, owner, of, out);
     }
     for child in node.children() {
         outer_columns(st, child, owner, of, out);
+    }
+}
+
+fn outer_columns_in_expr(st: &PlannerState, e: &BoundExpr, level: u32, owner: u32, of: &dyn Fn(u32) -> bool, out: &mut Vec<BoundExpr>) {
+    e.any(&mut |x| {
+        if let ExprKind::Column(c) = &x.kind {
+            if st.level_above(level, c.levels_up) == Some(owner) && c.rt_index < LIMIT && of(c.rt_index) {
+                let column = BoundExpr { kind: ExprKind::Column(ColumnRef { levels_up: 0, ..*c }), ..x.clone() };
+                if !out.contains(&column) {
+                    out.push(column);
+                }
+            }
+        }
+        false
+    });
+}
+
+fn collect_anti_ids(tree: &Tree) -> Relids {
+    match tree {
+        Tree::Entry(_) => Relids::EMPTY,
+        Tree::Where { input, .. } => collect_anti_ids(input),
+        Tree::Join { kind, left, right, id, .. } => {
+            let mut out = collect_anti_ids(left).or(collect_anti_ids(right));
+            if *kind == Kind::Anti && *id != 0 {
+                out = out.with(*id);
+            }
+            out
+        }
+    }
+}
+
+fn top_above_cols(mut lp: &LogicalPlan) -> Option<&[(u32, i16)]> {
+    while let LogicalNode::Filter(f) = &lp.node {
+        lp = &f.input;
+    }
+    match &lp.node {
+        LogicalNode::Join(j) => j.above.as_deref(),
+        _ => None,
+    }
+}
+
+fn single_entry_rhs(tree: &Tree) -> Option<(u32, &[BoundExpr])> {
+    match tree {
+        Tree::Entry(rt) => Some((*rt, &[])),
+        Tree::Where { input, quals } => match input.as_ref() {
+            Tree::Entry(rt) => Some((*rt, quals.as_slice())),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn qual_relids(quals: &[BoundExpr]) -> Relids {
+    let mut out = Relids::EMPTY;
+    for q in quals {
+        let mut cols = Vec::new();
+        q.collect_columns(0, &mut cols);
+        for c in cols {
+            out = out.with(NullSets::entry(c.rt_index));
+        }
+    }
+    out
+}
+
+fn tree_quals_refs(tree: &Tree) -> Vec<(usize, Relids)> {
+    fn visit(tree: &Tree, cursor: &mut usize, out: &mut Vec<(usize, Relids)>) {
+        let idx = *cursor;
+        *cursor += 1;
+        match tree {
+            Tree::Entry(_) => {}
+            Tree::Where { input, quals } => {
+                out.push((idx, qual_relids(quals)));
+                visit(input, cursor, out);
+            }
+            Tree::Join { left, right, quals, .. } => {
+                out.push((idx, qual_relids(quals)));
+                visit(left, cursor, out);
+                visit(right, cursor, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    visit(tree, &mut cursor, &mut out);
+    out
+}
+
+fn builtin_eq(q: &BoundExpr) -> Option<(&pgarbor_sql::ir::OpExpr, &BoundExpr, &BoundExpr)> {
+    let ExprKind::Op(o) = &q.kind else { return None };
+    if o.op.name != "=" || o.op.op >= FIRST_NORMAL_OID {
+        return None;
+    }
+    match o.args.as_slice() {
+        [a, b] => Some((o, a, b)),
+        _ => None,
+    }
+}
+
+fn plain_expr_eq(a: &BoundExpr, b: &BoundExpr) -> bool {
+    let (a, b) = (strip_relabel(a), strip_relabel(b));
+    match (&a.kind, &b.kind) {
+        (ExprKind::Column(ca), ExprKind::Column(cb)) => {
+            ca.levels_up == cb.levels_up
+                && NullSets::entry(ca.rt_index) == NullSets::entry(cb.rt_index)
+                && ca.attnum == cb.attnum
+        }
+        (ExprKind::Op(oa), ExprKind::Op(ob)) => {
+            oa.op.op == ob.op.op
+                && oa.op.collation == ob.op.collation
+                && oa.args.len() == ob.args.len()
+                && oa.args.iter().zip(&ob.args).all(|(x, y)| plain_expr_eq(x, y))
+        }
+        (ExprKind::FuncCall(fa), ExprKind::FuncCall(fb)) => {
+            fa.func == fb.func
+                && fa.input_collation == fb.input_collation
+                && fa.args.len() == fb.args.len()
+                && fa.args.iter().zip(&fb.args).all(|(x, y)| plain_expr_eq(x, y))
+        }
+        _ => a.kind == b.kind,
+    }
+}
+
+fn entry_expr_mentions(e: &BoundExpr, target: u32) -> bool {
+    let mut cols = Vec::new();
+    e.collect_columns(0, &mut cols);
+    cols.iter().any(|c| NullSets::entry(c.rt_index) == target)
+}
+
+fn quals_prove_unique_entry(
+    st: &PlannerState,
+    table_oid: Oid,
+    rt: u32,
+    join_quals: &[BoundExpr],
+    rhs_quals: &[BoundExpr],
+) -> bool {
+    let is_col = |e: &BoundExpr, attnum: i16| {
+        let e = match &strip_relabel(e).kind {
+            ExprKind::Collate(c) => strip_relabel(&c.arg),
+            _ => strip_relabel(e),
+        };
+        matches!(&e.kind, ExprKind::Column(c) if c.levels_up == 0 && NullSets::entry(c.rt_index) == rt && c.attnum == attnum)
+    };
+    let snap = st.ctx.env.snapshot();
+    snap.indexes_of(table_oid).iter().any(|idx| {
+        let keys = idx.key_columns();
+        idx.unique
+            && idx.valid
+            && idx.immediate
+            && idx.predicate.is_none()
+            && !keys.is_empty()
+            && keys.iter().all(|k| {
+                let Some(attnum) = k.column else { return false };
+                let Some(family) = opclass_family(st.ctx.env, k.opclass) else { return false };
+                join_quals.iter().chain(rhs_quals).any(|q| {
+                    let Some((o, a, b)) = builtin_eq(q) else { return false };
+                    if is_volatile(q)
+                        || !collations_agree(st, k.collation, o.op.collation)
+                        || !equality_families(st, o.op.op).contains(&family)
+                    {
+                        return false;
+                    }
+                    (is_col(a, attnum) && !entry_expr_mentions(b, rt))
+                        || (is_col(b, attnum) && !entry_expr_mentions(a, rt))
+                })
+            })
+    })
+}
+
+#[derive(Default)]
+struct SjGroup {
+    members: Vec<u32>,
+    quals: Vec<BoundExpr>,
+}
+
+fn gather_sj_groups(tree: &Tree, group: usize, groups: &mut Vec<SjGroup>) {
+    match tree {
+        Tree::Entry(rt) => {
+            if let Some(here) = groups.get_mut(group) {
+                here.members.push(*rt);
+            }
+        }
+        Tree::Where { input, quals } => {
+            if let Some(here) = groups.get_mut(group) {
+                here.quals.extend(quals.iter().cloned());
+            }
+            gather_sj_groups(input, group, groups);
+        }
+        Tree::Join { kind, left, right, quals, .. } => match kind {
+            Kind::Inner => {
+                if let Some(here) = groups.get_mut(group) {
+                    here.quals.extend(quals.iter().cloned());
+                }
+                gather_sj_groups(left, group, groups);
+                gather_sj_groups(right, group, groups);
+            }
+            Kind::Left | Kind::Semi | Kind::Anti => {
+                gather_sj_groups(left, group, groups);
+                let next = groups.len();
+                groups.push(SjGroup::default());
+                gather_sj_groups(right, next, groups);
+            }
+            Kind::Full => {}
+        },
+    }
+}
+
+fn tree_same_side(tree: &Tree, a: u32, b: u32) -> bool {
+    match tree {
+        Tree::Entry(_) => true,
+        Tree::Where { input, .. } => tree_same_side(input, a, b),
+        Tree::Join { kind, left, right, .. } => {
+            let (lm, rm) = (members(left), members(right));
+            let ok = *kind == Kind::Inner || (lm.has(a) == lm.has(b) && rm.has(a) == rm.has(b));
+            ok && tree_same_side(left, a, b) && tree_same_side(right, a, b)
+        }
+    }
+}
+
+fn remove_entry_from_tree(tree: &mut Tree, target: u32, hoisted: &mut Vec<BoundExpr>) -> bool {
+    match tree {
+        Tree::Entry(_) => false,
+        Tree::Where { input, quals } => {
+            if matches!(input.as_ref(), Tree::Entry(rt) if *rt == target) {
+                hoisted.extend(std::mem::take(quals));
+                return true;
+            }
+            remove_entry_from_tree(input, target, hoisted)
+        }
+        Tree::Join { kind, left, right, quals, .. } if *kind == Kind::Inner => {
+            let left_hit = matches!(left.as_ref(), Tree::Entry(rt) if *rt == target);
+            let right_hit = matches!(right.as_ref(), Tree::Entry(rt) if *rt == target);
+            if left_hit || right_hit {
+                hoisted.extend(std::mem::take(quals));
+                let kept = if left_hit {
+                    std::mem::replace(right.as_mut(), Tree::Entry(0))
+                } else {
+                    std::mem::replace(left.as_mut(), Tree::Entry(0))
+                };
+                *tree = kept;
+                return true;
+            }
+            remove_entry_from_tree(left, target, hoisted)
+                || remove_entry_from_tree(right, target, hoisted)
+        }
+        Tree::Join { left, right, .. } => {
+            remove_entry_from_tree(left, target, hoisted)
+                || remove_entry_from_tree(right, target, hoisted)
+        }
     }
 }
 
@@ -496,7 +1211,7 @@ impl Entry {
 
     pub fn table(&self) -> Option<&TableRef> {
         match self.scan().map(|s| &s.source) {
-            Some(ScanSource::Table { table, .. }) if self.node.is_none() => Some(table),
+            Some(ScanSource::Table { table, .. } | ScanSource::Sample { table, .. }) if self.node.is_none() => Some(table),
             _ => None,
         }
     }
@@ -851,5 +1566,121 @@ mod tests {
         assert!(is_simple_values(&[entry.clone()], &one));
         assert!(!is_simple_values(&[entry.clone(), entry], &one));
         assert!(!is_simple_values_row(&two));
+    }
+
+    #[test]
+    fn entry_table_accepts_sample_scan_when_not_preplanned() {
+        let table = TableRef {
+            oid: 16385,
+            schema: "public".into(),
+            name: "prt1".into(),
+            alias: "t2".into(),
+            ncols: 1,
+            col_types: vec![TypeId::INT4],
+            check_as: None,
+            select_cols: Vec::new(),
+            select_acl: None,
+        };
+        let sample = pgarbor_sql::ir::TableSample {
+            method: pgarbor_sql::ir::SampleMethod::System,
+            percent: BoundExpr::constant(Datum::Float4(10.0), TypeId::FLOAT4),
+            repeatable: None,
+        };
+        let entry = Entry {
+            plan: LogicalPlan {
+                node: LogicalNode::Scan(Box::new(crate::logical::LogicalScan {
+                    rt_index: 2,
+                    source: ScanSource::Sample { table: table.clone(), sample: Box::new(sample) },
+                    quals: Vec::new(),
+                    policies: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    reads: None,
+                })),
+                vars: Vec::new(),
+                out: Vec::new(),
+                rels: vec![2],
+                level: 0,
+            },
+            quals: Vec::new(),
+            joins: Vec::new(),
+            nulled_by: Relids::EMPTY,
+            reads: Vec::new(),
+            reads_directly: Relids::EMPTY,
+            reads_all: Relids::EMPTY,
+            read_by: Relids::EMPTY,
+            rows: 1.0,
+            node: None,
+            others: Vec::new(),
+            partial: Vec::new(),
+            inherits: true,
+        };
+        assert_eq!(entry.table().map(|t| t.oid), Some(16385));
+    }
+
+    #[test]
+    fn drop_redundant_nullability_quals_strips_forced_null_above_antijoin() -> Result<()> {
+        let (_kv, env) = pgarbor_catalog::testing::bootstrapped()?;
+        let mut nulls = NullSets::new();
+        let t2_nulled_by_1 = nulls.index(2, Relids::one(1));
+        let t3_nulled_by_1_2 = nulls.index(3, Relids::one(1).with(2));
+        let p = Problem {
+            level: 0,
+            entries: Vec::new(),
+            nulls,
+            base: Relids::one(1).with(2).with(3),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let is_null = |rt: u32| {
+            BoundExpr::new(
+                ExprKind::NullTest(Box::new(NullTest {
+                    arg: BoundExpr::column(0, rt, 1, TypeId::INT4),
+                    is_null: true,
+                    row_semantics: false,
+                })),
+                TypeId::BOOL,
+            )
+        };
+        let mut tree = Tree::Where {
+            input: Box::new(Tree::Join {
+                kind: Kind::Anti,
+                left: Box::new(Tree::Entry(1)),
+                right: Box::new(Tree::Join {
+                    kind: Kind::Left,
+                    left: Box::new(Tree::Entry(2)),
+                    right: Box::new(Tree::Entry(3)),
+                    quals: Vec::new(),
+                    id: 2,
+                    list: None,
+                }),
+                quals: Vec::new(),
+                id: 1,
+                list: None,
+            }),
+            quals: vec![is_null(t2_nulled_by_1), is_null(t3_nulled_by_1_2)],
+        };
+        let _ = env;
+        let anti = collect_anti_ids(&tree);
+        assert_eq!(anti, Relids::one(1));
+        p.drop_redundant_nullability_quals(&mut tree, anti);
+        assert!(matches!(tree, Tree::Join { kind: Kind::Anti, id: 1, .. }));
+        Ok(())
     }
 }
