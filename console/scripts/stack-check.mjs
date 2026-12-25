@@ -204,6 +204,14 @@ try {
     dialog.getByText("29 of 30 team runs left", { exact: true }),
   ).toBeVisible();
   await expect(dialog.locator("time")).toHaveText(/UTC/);
+  await dialog.getByText("Manage monthly cap").click();
+  await dialog.getByLabel("Runs per month").fill("1");
+  await click("Save cap");
+  await expect(dialog.getByText("1 of 1 used")).toBeVisible();
+  await expect(
+    dialog.getByRole("button", { name: "Run SQL", exact: true }),
+  ).toBeDisabled();
+  await dialog.getByText("Manage monthly cap").click();
   await page.setViewportSize({ width: 390, height: 850 });
   expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
     true,
@@ -223,10 +231,25 @@ try {
     403,
   );
   expect((await query("x".repeat(16385))).status()).toBe(413);
+  const cap = (limit, revision, from = origin) =>
+    context.request.put(api + "/query?project=" + project, {
+      data: { limit, revision },
+      headers: { origin: from },
+    });
+  expect((await query("SELECT 1")).status()).toBe(429);
+  expect((await cap(10, 1, "https://other.example.org")).status()).toBe(403);
+  expect((await cap(-1, 1)).status()).toBe(400);
+  expect((await cap(3, 0)).status()).toBe(409);
+  expect((await cap(2, 1)).status()).toBe(204);
   const read = "SELECT sum(stock) AS total FROM varieties";
-  expect(
-    (await (await query("UPDATE varieties SET stock=0; " + read)).json()).rows,
-  ).toEqual([["0"]]);
+  const lastSlot = await Promise.all([
+    query("UPDATE varieties SET stock=0; " + read),
+    query("UPDATE varieties SET stock=0; " + read),
+  ]);
+  expect(lastSlot.map((r) => r.status()).sort()).toEqual([200, 429]);
+  expect((await lastSlot.find((r) => r.ok()).json()).rows).toEqual([["0"]]);
+  expect((await (await allowance()).json()).monthly.used).toBe(2);
+  expect((await cap(5, 2)).status()).toBe(204);
   expect((await (await query(read)).json()).rows).toEqual([["269"]]);
   expect((await query("SELECT * FROM missing_table")).status()).toBe(422);
   const events = await (
@@ -239,6 +262,15 @@ try {
     1,
   );
   expect(JSON.stringify(events)).not.toContain("missing_table");
+  await click("Run on server");
+  await expect(dialog.getByText(/Near monthly cap/)).toBeVisible();
+  await dialog.getByText("Manage monthly cap").click();
+  await click("Remove cap");
+  await expect(dialog.getByText(/No monthly cap/)).toBeVisible();
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  console.log(
+    "Mobile team cap, last monthly slot, 80 percent warning and removal passed",
+  );
   const exact = await query("SELECT 9007199254740993::bigint AS n");
   expect((await exact.json()).rows).toEqual([["9007199254740993"]]);
   const keys = JSON.parse(await readFile(file("keys.json")));
@@ -307,6 +339,10 @@ try {
     const before = await allowance();
     expect(before.headers()["cache-control"]).toContain("no-store");
     expect((await before.json()).used).toBe(5);
+    await admin.query("UPDATE member SET role='admin' WHERE role='owner'");
+    expect((await (await allowance()).json()).monthly.editable).toBe(false);
+    expect((await cap(5, 4)).status()).toBe(404);
+    await admin.query("UPDATE member SET role='owner' WHERE role='admin'");
     await admin.query("UPDATE member SET role='member' WHERE role='owner'");
     expect((await allowance()).status()).toBe(404);
     expect((await query(read)).status()).toBe(404);

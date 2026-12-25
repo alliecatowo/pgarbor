@@ -18,6 +18,7 @@ import { checkReviews } from "./reviews.mjs";
 import { checkAttempts, checkLedger } from "./ledger-check.mjs";
 import { checkActivity } from "./activity-check.mjs";
 import { checkSlots } from "./capacity.mjs";
+import { runLimits } from "./run-limits.mjs";
 import { checkUsage } from "./usage.mjs";
 import { usage } from "../lib/usage.ts";
 import { tasks } from "../worker/provision.mjs";
@@ -355,9 +356,19 @@ try {
   const clone = await (await call(copy)).json();
   await checkAttempts(urls.pgarbor_worker, clone.id);
   worker("once");
-  windowMode("export-only");
-  const download = await call(null, clone.id);
-  windowMode("active");
+  const download = await runLimits({
+    pool,
+    web,
+    origin,
+    team,
+    actor,
+    sam,
+    id,
+    clone,
+    dir,
+    call,
+    windowMode,
+  });
   assert.equal(download.status, 200);
   const path = join(dir, "restored.pga");
   await writeFile(path, new Uint8Array(await download.arrayBuffer()));

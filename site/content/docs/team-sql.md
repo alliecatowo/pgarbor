@@ -52,6 +52,16 @@ Each team shares 30 attempts across its projects in a rolling hour. An attempt b
 
 An accepted run counts even when the SQL fails or the runner is busy. A request rejected because the team is already at its limit consumes no slot. If a response is interrupted, check **Activity log → Server SQL** before retrying. The pilot has no usage charges.
 
+## Set a monthly team cap
+
+For a team running a migration trial, you might allow 100 server runs each month across all its projects. An organization owner who belongs to the team can open **Run on server → Manage monthly cap**, enter `100` and choose **Save cap**. Admins on the team can see the limit. The console warns at 80 runs and stops new submissions at 100. The separate 30-per-hour limit still applies.
+
+- Usage resets on the first day of each month at midnight UTC. The cap repeats until changed. Lowering it takes effect immediately and keeps this month’s usage.
+- Enter `0` and choose **Pause runs** to stop new requests until an owner changes the setting. Accepted runs can finish. You can still download a snapshot and run SQL locally.
+- Choose **Remove cap** to return to the default hourly limit alone. Refresh the allowance after another owner makes a change.
+
+This setting counts admitted server requests. It does not limit project builds, storage, downloads or browser SQL. The private pilot has no checkout or overage charges.
+
 ## Find the projects using your runs
 
 Organization owners can open **Teams → Monthly usage → Server SQL** after a run. Pick this month or last month, then select an active UTC day to compare projects. Each bar shows the project's share of accepted requests across enabled teams you belong to. The hourly allowance applies separately to each team.

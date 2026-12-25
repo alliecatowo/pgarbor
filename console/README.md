@@ -158,7 +158,7 @@ The pilot accepts up to 12 entries to bound database pools. Each server process 
 
 ### Prepare the control database
 
-Apply all migrations through [014](migrations/014-fixture-access.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply all migrations through [016](migrations/016-team-run-limits.sql) before upgrading any private console or worker. Leave the tenant binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 
@@ -338,6 +338,8 @@ The generated UI primitives retain [shadcn's MIT notice](components/ui/LICENSE.m
 Apply [008](migrations/008-ledger.sql) with `mise run platform database apply` **before** starting a worker that records attempts. Run `mise run platform database verify` afterward. Schedule this upgrade during a quiet period. It locks and backfills the event table, builds indexes and rejects conflicting terminal events. Investigate conflicts before retrying. Old workers continue publishing snapshots but omit attempt telemetry.
 
 Apply [013](migrations/013-query-ledger.sql) before rolling out the SQL meter and refresh the reporting grants below. An old web process can still finish requests, but its admissions lack paired timing and will block reconciliation. Drain requests before upgrading.
+
+For [016](migrations/016-team-run-limits.sql), see [monthly server run limits](STACK.md#monthly-server-run-limits) for rollout, audit history and recovery.
 
 For [015](migrations/015-query-disconnects.sql), drain the web processes, run `mise run platform database apply` and `mise run platform database verify`, then upgrade every web process and reporting client together. Reload existing dashboards. Older clients can mistake a disconnected run for a success. Earlier failures keep their original classification.
 

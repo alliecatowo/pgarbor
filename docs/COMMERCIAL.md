@@ -24,6 +24,8 @@ USD per workspace. **Coming soon**. No card collection, paid signup or current h
 | Team | $29 / $290 | 5 members, 5 projects, 15 previews, 80 compute hours, 5 GB storage, 5 GB outbound, 7-day retention | PR automation, branch access, audit trail, spending caps and restore drills |
 | Commercial | Quote after discovery | Separate software rights and optional managed support | Negotiate redistribution, deployment, support and procurement needs explicitly |
 
+The private pilot already lets owners [cap monthly server runs](../console/STACK.md#monthly-server-run-limits) across one team’s projects. That count cannot establish a compute-hour or dollar ceiling. Measure build and SQL duration separately and reconcile other teams, storage and exports before offering a paid spend cap.
+
 Monthly allowance reset applies to annual plans too. Meter active worker time and measured physical storage, including space retained by deleted branches. Define a compute hour against a fixed worker size before a pilot. Never multiply shared storage by logical branch count. Warn at 80%, stop additional provisioning at 100%, preserve an export window, and require a human upgrade decision. Do not promise free perpetual cloud storage.
 
 ## Will it make money?
