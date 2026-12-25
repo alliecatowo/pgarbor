@@ -133,6 +133,7 @@ pub struct Engine {
     /// See [`Engine::oldest_xid`].
     oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
+    pub(crate) group_commit: crate::group_commit::GroupCommit,
     pub(crate) closed: AtomicBool,
 }
 
@@ -171,6 +172,7 @@ impl Engine {
             oldest_xid: FIRST_TXN_ID,
             aborted: crate::aborted::AbortedXids::new(),
             prepared: Default::default(),
+            group_commit: crate::group_commit::GroupCommit::new(),
             closed: AtomicBool::new(false),
         }
     }
