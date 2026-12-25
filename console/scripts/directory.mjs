@@ -53,6 +53,63 @@ try {
     (await api.listOrganizations({ headers })).map((o) => o.name),
     ["Maple"],
   );
+  const invite = () =>
+    api.createInvitation({
+      headers,
+      body: {
+        organizationId: org.id,
+        email: "second@example.org",
+        role: "member",
+        teamId: team.id,
+      },
+    });
+  const invitation = await invite();
+  const body = { invitationId: invitation.id };
+  const accept = () => api.acceptInvitation({ headers: second, body });
+  const forbidden = (e) => e.statusCode === 403 || e.status === "FORBIDDEN";
+  await assert.rejects(accept, forbidden);
+  await assert.rejects(api.listUserInvitations({ headers: second }), forbidden);
+  database
+    .prepare("UPDATE user SET emailVerified=1 WHERE email=?")
+    .run("second@example.org");
+  assert.equal(
+    (await api.listUserInvitations({ headers: second }))[0].organizationName,
+    "Maple",
+  );
+  const third = await fixture("third");
+  database
+    .prepare("UPDATE user SET emailVerified=1 WHERE email=?")
+    .run("third@example.org");
+  await assert.rejects(
+    api.acceptInvitation({ headers: third, body }),
+    forbidden,
+  );
+  await api.rejectInvitation({ headers: second, body });
+  assert.deepEqual(await api.listUserInvitations({ headers: second }), []);
+  await assert.rejects(accept);
+  const fresh = await invite();
+  await api.acceptInvitation({
+    headers: second,
+    body: { invitationId: fresh.id },
+  });
+  assert.ok(
+    (await api.listUserTeams({ headers: second })).some(
+      (t) => t.id === team.id,
+    ),
+  );
+  await assert.rejects(
+    api.createInvitation({
+      headers: second,
+      body: {
+        organizationId: org.id,
+        email: "third@example.org",
+        role: "member",
+      },
+    }),
+  );
+  console.log(
+    "Verified recipient, decline, team enrollment and member permissions passed",
+  );
   console.log(
     "Better Auth directory, team creation and separate accounts passed",
   );

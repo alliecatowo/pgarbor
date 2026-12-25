@@ -23,7 +23,7 @@ export function pull(url) {
     head: { repo, sha: "a".repeat(40) },
   };
 }
-export async function checkReviews({ pool, team, actor, sam, id, clone }) {
+export async function checkReviews({ web, pool, team, actor, sam, id, clone }) {
   const original = process.env.PGARBOR_REVIEW_REPOS;
   process.env.PGARBOR_REVIEW_REPOS = config(team.id, actor.organizationId);
   const origin = "https://test.local";
@@ -42,7 +42,7 @@ export async function checkReviews({ pool, team, actor, sam, id, clone }) {
   }
   const call = (body, who = actor, from = origin) =>
     reviews(
-      pool,
+      web,
       team.id,
       who,
       new Request(
@@ -67,6 +67,8 @@ export async function checkReviews({ pool, team, actor, sam, id, clone }) {
   assert.equal((await call(create, actor, "https://other.local")).status, 403);
   assert.equal((await call({ ...create, id: clone.id })).status, 404);
   assert.equal((await call({ ...create, refs: ["wrong/api#3"] })).status, 400);
+  for (const migration of [1, " ", "\0", "é".repeat(16385)])
+    assert.equal((await call({ ...create, migration })).status, 400);
   assert.equal(count, 0);
   for (mode of ["fork", "transfer", "closed"])
     assert.equal((await call(create)).status, 409);
@@ -76,6 +78,27 @@ export async function checkReviews({ pool, team, actor, sam, id, clone }) {
     assert.equal(r.status, 201);
     return { action: "open", id: (await r.json()).id };
   };
+  const migration = "-- café\r\nCREATE TABLE new_tickets(id int);";
+  const attached = await call({ ...create, migration });
+  assert.equal(attached.status, 201);
+  const request = {
+    id: (await attached.json()).id,
+    action: "open",
+    includeMigration: true,
+  };
+  const info = await (await call()).json();
+  assert.equal(info.reviews[0].scriptBytes, Buffer.byteLength(migration));
+  assert.ok(!JSON.stringify(info).includes("new_tickets"));
+  assert.equal((await call(request, sam)).status, 404);
+  const bundle = await (await call(request)).formData();
+  assert.equal(await bundle.get("migration").text(), migration);
+  assert.deepEqual(
+    Buffer.from(await bundle.get("snapshot").arrayBuffer()),
+    (await pool.query("SELECT image FROM pga_projects WHERE id=$1", [id]))
+      .rows[0].image,
+  );
+  assert.equal((await call({ ...request, action: "retire" })).status, 204);
+  assert.equal((await call(request)).status, 404);
   const open = await link();
   assert.equal((await (await call()).json()).reviews[0].pins.length, 2);
   assert.equal((await call(open, sam)).status, 404);

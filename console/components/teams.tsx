@@ -1,6 +1,6 @@
 "use client";
-import { createAuthClient } from "better-auth/react";
-import { organizationClient } from "better-auth/client/plugins";
+import { client } from "@/lib/auth-client";
+import { Inbox, People, Roster } from "./membership";
 import {
   Dialog,
   DialogContent,
@@ -17,25 +17,26 @@ import { Users, LogOut, Building2, Plus } from "lucide-react";
 import { useState } from "react";
 import Projects from "./projects";
 import Usage from "./usage";
-import useSWR from "swr";
-const client = createAuthClient({
-  plugins: [organizationClient({ teams: { enabled: true } })],
-});
+import useSWR, { useSWRConfig } from "swr";
 export default function Teams({ pilot }: { pilot: boolean }) {
+  const { mutate } = useSWRConfig();
   const session = client.useSession();
   const orgs = client.useListOrganizations();
   const active = client.useActiveOrganization();
-  const teams = useSWR(active.data?.id, async (id) => {
-    const res = await client.organization.listTeams({
-      query: { organizationId: id },
-    });
-    if (res.error) throw Error(res.error.message);
-    return res.data;
-  });
   const user = session.data?.user.id;
+  const teams = useSWR(
+    user && active.data?.id ? ["teams", user, active.data.id] : null,
+    async ([, , id]) => {
+      const res = await client.organization.listTeams({
+        query: { organizationId: id },
+      });
+      if (res.error) throw Error(res.error.message);
+      return res.data;
+    },
+  );
   const org = active.data?.id;
   const enrolled = useSWR(
-    pilot && user && org ? ["enrolled", org, user] : null,
+    user && org ? ["enrolled", org, user] : null,
     async () => {
       const result = await client.organization.listUserTeams();
       if (result.error) throw Error("Teams unavailable");
@@ -46,22 +47,33 @@ export default function Teams({ pilot }: { pilot: boolean }) {
   const admin = role === "owner" || role === "admin";
   const [busy, setBusy] = useState(false);
   async function submit(
-    work: () => Promise<{ error: { message?: string } | null }>,
+    work?: () => Promise<{ error: { message?: string } | null }>,
   ) {
     setBusy(true);
     try {
-      const result = await work();
-      if (result.error) toast.error(result.error.message || "Request failed");
-      else {
+      const result = await work?.();
+      if (result?.error) {
+        toast.error(result.error.message || "Request failed");
+        return false;
+      } else {
         await Promise.all([
           orgs.refetch(),
           active.refetch(),
           teams.mutate(),
           enrolled.mutate(),
+          mutate(
+            (key) =>
+              Array.isArray(key) &&
+              key[0] === "roster" &&
+              key[1] === org &&
+              key[3] === user,
+          ),
         ]);
+        return true;
       }
     } catch {
       toast.error("Identity service unavailable. Try again.");
+      return false;
     } finally {
       setBusy(false);
     }
@@ -109,33 +121,43 @@ export default function Teams({ pilot }: { pilot: boolean }) {
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
-        <span>{session.data.user.email}</span>
+        <span className="break-all">{session.data.user.email}</span>
         <Button variant="outline" onClick={() => client.signOut()}>
           <LogOut />
           Sign out
         </Button>
       </div>
+      {user && (
+        <Inbox
+          user={user}
+          verified={session.data.user.emailVerified}
+          busy={busy}
+          submit={submit}
+        />
+      )}
       <section className="panel p-5">
         <h2>
           <Building2 />
           Organizations
         </h2>
-        {orgs.data?.map((o) => (
-          <Button
-            key={o.id}
-            disabled={busy}
-            variant={active.data?.id === o.id ? "default" : "outline"}
-            onClick={() =>
-              submit(() =>
-                client.organization.setActive({ organizationId: o.id }),
-              )
-            }
-          >
-            {o.name}
-          </Button>
-        ))}
+        <div className="flex flex-wrap gap-2 mt-3">
+          {orgs.data?.map((o) => (
+            <Button
+              key={o.id}
+              disabled={busy}
+              variant={active.data?.id === o.id ? "default" : "outline"}
+              onClick={() =>
+                submit(() =>
+                  client.organization.setActive({ organizationId: o.id }),
+                )
+              }
+            >
+              {o.name}
+            </Button>
+          ))}
+        </div>
         <form
-          className="flex gap-3 mt-4"
+          className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
           action={async (f) => {
             const name = String(f.get("name")).trim();
             await submit(() =>
@@ -162,6 +184,19 @@ export default function Teams({ pilot }: { pilot: boolean }) {
           </Button>
         </form>
       </section>
+      {active.data && user && org && (
+        <People
+          key={org + ":" + user}
+          user={user}
+          org={org}
+          name={active.data.name}
+          members={active.data.members}
+          admin={admin}
+          busy={busy}
+          submit={submit}
+          teams={teams.data ?? []}
+        />
+      )}
       {pilot && role === "owner" && org && user && (
         <Usage key={org} org={org} user={user} />
       )}
@@ -181,8 +216,7 @@ export default function Teams({ pilot }: { pilot: boolean }) {
                   <b>{team.name}</b>
                   {admin && <small>Team ID · {team.id}</small>}
                 </div>
-                {pilot &&
-                  admin &&
+                {admin &&
                   user &&
                   org &&
                   enrolled.data &&
@@ -204,41 +238,47 @@ export default function Teams({ pilot }: { pilot: boolean }) {
                     </Button>
                   )}
               </div>
+              {user && org && enrolled.data?.includes(team.id) && (
+                <Roster
+                  team={team}
+                  org={org}
+                  user={user}
+                  admin={admin}
+                  busy={busy}
+                  submit={submit}
+                  members={active.data!.members}
+                />
+              )}
               {pilot && user && org && enrolled.data?.includes(team.id) && (
                 <Projects key={team.id} team={team.id} org={org} user={user} />
               )}
             </div>
           ))}
-          <form
-            className="flex gap-3 mt-4"
-            action={async (f) => {
-              await submit(() =>
-                client.organization.createTeam({
-                  name: String(f.get("name")).trim(),
-                  organizationId: active.data!.id,
-                }),
-              );
-            }}
-          >
-            <Input
-              required
-              name="name"
-              aria-label="Team name"
-              placeholder="Team name"
-              maxLength={60}
-            />
-            <Button type="submit" disabled={busy}>
-              <Plus />
-              Add team
-            </Button>
-          </form>
-          <h3 className="my-4">Members</h3>
-          {active.data.members.map((m) => (
-            <div key={m.id} className="flex justify-between">
-              <span>{m.user.name}</span>
-              {m.role}
-            </div>
-          ))}
+          {admin && (
+            <form
+              className="flex flex-wrap gap-3 mt-4 [&_input]:flex-1 [&_input]:min-w-36"
+              action={async (f) => {
+                await submit(() =>
+                  client.organization.createTeam({
+                    name: String(f.get("name")).trim(),
+                    organizationId: active.data!.id,
+                  }),
+                );
+              }}
+            >
+              <Input
+                required
+                name="name"
+                aria-label="Team name"
+                placeholder="Team name"
+                maxLength={60}
+              />
+              <Button type="submit" disabled={busy}>
+                <Plus />
+                Add team
+              </Button>
+            </form>
+          )}
         </section>
       )}
     </div>

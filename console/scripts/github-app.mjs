@@ -7,7 +7,15 @@ import { reviews } from "../lib/reviews.ts";
 import { webhook } from "../lib/review-webhook.ts";
 import { config, pull } from "./reviews.mjs";
 
-export async function checkGitHubApp({ pool, team, other, actor, id, worker }) {
+export async function checkGitHubApp({
+  web,
+  pool,
+  team,
+  other,
+  actor,
+  id,
+  worker,
+}) {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", {
     modulusLength: 2048,
   });
@@ -69,7 +77,7 @@ export async function checkGitHubApp({ pool, team, other, actor, id, worker }) {
     }
     const call = (body) =>
       reviews(
-        pool,
+        web,
         team.id,
         actor,
         new Request(
@@ -109,7 +117,7 @@ export async function checkGitHubApp({ pool, team, other, actor, id, worker }) {
       const body = JSON.stringify(data);
       return (
         await webhook(
-          pool,
+          web,
           new Request(origin, {
             method: "POST",
             body,

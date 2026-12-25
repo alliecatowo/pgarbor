@@ -8,6 +8,23 @@ The Next.js app uses shadcn/ui, CodeMirror and PGArbor compiled to WebAssembly. 
 
 Run the opening query, switch to **Chart** and choose **tickets** as the value to compare attendance with revenue. Filter by artist or genre to narrow the bars. The same filter follows you back to **Table**. Charts use numeric values in query order, with negative values to the left of zero. NULL has no bar. Filters and charts use only loaded rows. Downloading JSON includes all loaded rows for the selected statement, including any hidden by the filter.
 
+## Preview a migration
+
+In the [SQL editor](https://pgarbor-console.vercel.app/), select **Preview SQL**. The preview starts with your current editor text. Paste a script or select **Open .sql** to read a UTF-8 file up to 256 KiB. Use the download icon to save the script for source control. Here is a change to try on the festival data.
+
+```sql
+CREATE TABLE price_changes (show_id int, new_price int);
+INSERT INTO price_changes VALUES (1, 25);
+UPDATE shows SET price = 25 WHERE id = 1;
+SELECT id, price FROM shows WHERE id = 1;
+```
+
+**Test on copy** forks the active branch in a separate browser worker. Inspect returned rows, statement tags and changes to public column names and types. The comparison omits indexes, defaults, constraints and other schemas. A rename appears as removal and addition. **Edit SQL** starts again from the original snapshot. A failed statement, open transaction or 30-second timeout discards that attempt.
+
+**Keep branch** adopts the tested copy without rerunning the script. Use **Compare** on shows to inspect the price change. **Discard preview** leaves the current workspace intact. A preview uses a fresh session with committed data. Finish any transaction first. Session settings and temporary objects are outside the preview. Database snapshots are limited to 16 MiB. The branch stays in memory until you save a .pga copy.
+
+This workflow runs locally. Sharing SQL requires explicitly attaching a file in [PR reviews](#multi-repository-review-links). Verify the public flow with `mise exec -- node console/scripts/migration.mjs http://127.0.0.1:3000` against a running console.
+
 ## Take a database offline
 
 Open **Files** to save a complete `.pga` copy, or select a trusted local file up to 16 MiB and confirm replacement. The original stays on disk. Opening requires a main branch and postgres login and database. Finish open transactions first. Successful replacement discards the old tab state, including editor text and activity. Invalid files leave the old database running.
@@ -20,6 +37,8 @@ Build the CLI with `mise exec -- cargo build --locked -p pgarbor-cli`. Run `mise
 
 From the repository root, run `mise install`, then `mise run platform`. Open [localhost](http://127.0.0.1:3000). Run `mise run test platform` to check the engine, browser bundle, Go binding, MCP, identity fixtures and operator tests. Use `mise run platform build` for a production build. To exercise a running console in Chrome, run `mise exec -- node console/scripts/browser.mjs http://127.0.0.1:3000`.
 
+The platform CI job runs the signed-in browser drill against disposable PostgreSQL, rebuilds with public settings and exercises migrations, charts, branch isolation and CLI file exchange. To run the public suite locally after building the CLI and console, run `cd console && mise exec -- node scripts/smoke.mjs`. It starts and closes its own loopback server.
+
 ## Identity setup for a private deployment
 
 Better Auth handles GitHub sign-in, sessions, organizations and teams. Its directory is separate from the local Python operator. Creating an organization grants no access to worker files. The SQL editor remains a disposable browser sandbox even when signed in. Private team projects use a separate worker and verified snapshots.
@@ -30,14 +49,58 @@ Configure a dedicated managed PostgreSQL database with verified TLS for the dire
 | --- | --- |
 | BETTER_AUTH_URL | Canonical HTTPS origin of this deployment |
 | BETTER_AUTH_SECRET | Dedicated random secret of at least 32 characters |
-| DATABASE_URL | Private connection string for the identity database |
+| DATABASE_URL | Connection URL for the pgarbor_web runtime login |
 | GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET | GitHub OAuth application with callback at `/api/auth/callback/github` on that origin |
 
-From `console/`, with the above environment supplied by your secret manager, run `mise exec -- node scripts/schema.mjs` to print the [Better Auth schema plan](https://better-auth.com/docs/concepts/database). Review it and use your database migration process before enabling sign-in. The app does not apply migrations. The isolated directory test uses temporary in-memory SQLite and test-only email credentials. The deployed app has no password sign-in or shared test user.
+The deployed app has no password sign-in or shared test user. Prepare the control database before enabling identity. The web server never applies migrations at startup.
+
+### Prepare the control database
+
+Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+
+Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
+
+| Login | Where to use it | Access |
+| --- | --- | --- |
+| Non-superuser database owner | Release job only, as `PGARBOR_MIGRATION_URL` | Create and migrate the directory, queue, application objects and runtime grants |
+| `pgarbor_web` | Next.js `DATABASE_URL` | Manage the directory and reviews, submit queued projects and read verified snapshots |
+| `pgarbor_worker` | Private worker `DATABASE_URL` | Consume jobs, read team grants, finish snapshots and clean up expired reviews |
+
+Start with ordinary runtime logins with no inherited roles, schema creation or administrative privileges. The migration command does not create accounts or set passwords. Give the migration URL only to the release job. From the repository root, review the plan, apply and verify in order.
+
+```sh
+mise run platform database plan
+mise run platform database apply
+mise run platform database verify
+```
+
+The plan prints the [Better Auth schema diff](https://better-auth.com/docs/concepts/database) and the repeatable application SQL. The pinned Graphile Worker migrator manages its own queue between those steps. The plan marks where it runs. Apply uses a session advisory lock and independent migration stages. If a stage fails, inspect the failure and rerun the plan before retrying. Do not assume earlier stages rolled back.
+
+[Migration 006](migrations/006-runtime-roles.sql) is required **before upgrading either runtime**. Apply [007](migrations/007-review-migration.sql) before deploying the review attachment UI and API. It restricts public schema creation and Graphile schema access in this dedicated database. The web role uses a fixed [provisioning job](https://worker.graphile.org/docs/sql-add-job) function. The worker checks and locks team grants without permission to edit directory members. Both functions use [restricted search paths](https://www.postgresql.org/docs/18/sql-createfunction.html). Application checks still enforce tenant access. Both services are trusted across the teams they serve.
+
+Verification checks the directory diff, queue revision and selected effective permissions, including the worker's lack of account and session reads. Run a separate privilege audit before admitting customers. Run `mise run platform projects` to test a clean installation, repeat application, permission drift and actual job execution on a disposable database. The browser drill exercises both identities and service roles. The encrypted restore drill restores project data into quarantine and does not recreate live logins.
+
+### Invite and manage teammates
+
+Sign in with GitHub and open **Teams**. Create or select an organization. The active organization appears above its people. Each organization supports five people in the pilot.
+
+1. An owner or admin selects **Invite member**, enters the verified email shown in the recipient’s console, and chooses an optional team. The default role is member. The owner can also invite an admin.
+2. The recipient opens **Teams → Invitations → Review invitation**. Check the inviter’s address, organization slug and role before accepting. Accepting switches the active organization. Invitations expire after 48 hours. They appear in the app only. No email is sent.
+3. Select **Refresh directory** to see new members without reloading the SQL editor. Cancel an outstanding invitation from the people list. To change team access, join the team and expand its members. Removing a member from a team leaves their organization membership in place.
+4. To end organization access, select **Remove** beside the person in the organization list and confirm. Admins can rejoin teams, so team removal alone is insufficient for offboarding. Review pending invitations separately. Revocation cannot recall files already downloaded.
+
+| Access | Organization member | Admin | Owner |
+| --- | --- | --- | --- |
+| View assigned team project status | Yes | Yes | Yes |
+| Create teams, invite members, join teams directly | No | Yes | Yes |
+| Create, export and review snapshots on joined teams | No | Yes | Yes |
+| View monthly usage for joined teams | No | No | Yes |
+
+Project features also require an operator-enabled team. The organization directory uses [Better Auth](https://www.better-auth.com/docs/plugins/organization). Run `mise run platform projects browser` for a two-session drill covering invitation cancellation, verified acceptance on mobile, team removal, reassignment and organization revocation. The drill uses isolated test identities and sends no messages.
 
 ## Team project pilot
 
-Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. No customer SQL or file uploads are accepted. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
+Use disposable data. This path provisions downloadable, immutable PGArbor files. It has no public SQL listener. The service never runs customer SQL or accepts database uploads. An optional review attachment stores SQL text for browser inspection. The web app submits work to [Graphile Worker](https://worker.graphile.org/docs/sql-add-job) in the same PostgreSQL transaction as the project and its activity event. The worker runs the native PGArbor CLI in a fresh directory, verifies the output, then checks membership again before recording the file. It exports the original main branch to make independent copies.
 
 Run `mise run platform projects` with Docker running to exercise the flow without cloud credentials. The test starts a disposable PostgreSQL 18 container on loopback, installs the real identity and queue schemas, restarts the worker, verifies a downloaded file with PGArbor, and checks sibling team access, permissions, revocation and quota races. GitHub Actions runs it with platform checks.
 
@@ -45,7 +108,7 @@ With Chrome and OpenSSL installed, `mise run platform projects browser` also bui
 
 ### Set up a private worker
 
-1. Prepare the identity database above. Use separate deployment credentials for migrations. From `console/`, run `mise exec -- node worker/start.mjs migrate` to install the queue, then apply [the project tables](migrations/001-projects.sql) and [build timing](migrations/003-usage.sql) with your migration tool. Apply 003 before upgrading either the worker or the web app. Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
+1. [Prepare and verify the control database](#prepare-the-control-database). Migration 002 is optional for operator monitoring. Graphile requires a direct connection with session support.
 2. Sign in and create an organization and team. An organization owner or admin can see the team ID in **Teams**. Set `PGARBOR_PROJECT_TEAMS` to a space-separated list of exact team IDs on both the server and worker. Rebuild the app and restart workers after changes. No IDs means no access.
 3. Run `mise run platform worker` from the root in an isolated private environment with a direct `DATABASE_URL` for the same database. This starts a single consumer. Run the exact same PGArbor version on each worker. Do not give the worker OAuth secrets or deploy the worker inside Vercel.
 4. Join the team explicitly. Team members see status and recent activity. Organization owners and admins who also belong to the team can create a blank or sample project, download a verified file and copy a ready project. Check the exported file offline with `pgarbor verify FILE.pga`.
@@ -146,7 +209,11 @@ This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it
 
 For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
 
-Operators must apply [004-reviews.sql](migrations/004-reviews.sql), grant the web role SELECT, INSERT, UPDATE (row locking) and DELETE on pga_reviews, enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
+To propose a change, expand **Attach migration SQL** before creating the link. Select a UTF-8 .sql file up to 32 KiB. The script is supplied by the review creator and may differ from the pinned commits. Exclude credentials and customer data. Only the byte count appears in the list. Authorized reviewers receive the script when they open the snapshot after revision checks. Inspect the text before selecting **Preview SQL**. Opening the link runs no attached SQL.
+
+The control database stores the text in the temporary review row. Retiring the link removes the row. Expiry blocks access until cleanup removes it. The project recovery archive excludes review rows. Infrastructure backups may retain earlier copies. The provisioning worker has no read grant on the SQL column.
+
+After [database setup](#prepare-the-control-database), enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
 
 ```json
 [
@@ -164,7 +231,7 @@ Operators must apply [004-reviews.sql](migrations/004-reviews.sql), grant the we
 
 Use this option for private repositories or automatic retirement on PR changes. The team grant controls who can see repository names, PR numbers and revisions. Reviewers use the installation's access, so grant an installation only to a PGArbor team authorized to see those details. Operators still configure each binding manually.
 
-1. Apply [005-review-deliveries.sql](migrations/005-review-deliveries.sql) after 004. Grant the web role SELECT and INSERT on pga_review_deliveries. Keep both tables outside the snapshot recovery set.
+1. Verify [database setup](#prepare-the-control-database) including reviews and delivery receipts. Keep both tables outside the snapshot recovery set.
 2. Register a dedicated GitHub App with read-only pull request access and subscribe to pull request events. Use the private console's HTTPS origin with path `/api/github/reviews`. Configure a unique random webhook secret of at least 32 characters. Install on selected repositories only.
 3. Set server-only `PGARBOR_REVIEW_APP_ID` (numeric), `PGARBOR_REVIEW_PRIVATE_KEY` (multiline PEM) and `PGARBOR_REVIEW_WEBHOOK_SECRET` through the deployment secret manager. Keep these separate from user OAuth settings. Never pass them to project workers or browser builds.
 4. Add the installation ID to each relevant entry in `PGARBOR_REVIEW_REPOS`. Use this shape, replacing all IDs.
@@ -177,6 +244,6 @@ The **GitHub App** badge identifies a configured rule. Octokit requests a [short
 
 The handler [verifies the signature](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries) over the original payload (1 MiB limit). For matching synchronize and closed events, it checks GitHub again before retiring old revisions. A late event leaves a review of the current open head intact. Receipt, retirement and audit share one database statement. After a 503, redeliver the event from GitHub. The check on open stays in force even when deliveries fail.
 
-For periodic deletion, grant the Graphile worker SELECT and DELETE on pga_reviews and pga_review_deliveries plus INSERT on pga_events. Set `PGARBOR_REVIEW_CLEANUP=true` on all workers for the installation. Every 15 minutes the worker removes expired reviews for its enabled teams and prunes installation-wide delivery receipts older than seven days. Expiry is enforced on access even if the scheduler is down.
+For periodic deletion, set `PGARBOR_REVIEW_CLEANUP=true` on all workers for the installation. Every 15 minutes the worker removes expired reviews for its enabled teams and prunes installation-wide delivery receipts older than seven days. Expiry is enforced on access even if the scheduler is down.
 
 To verify a deployment, create a link for an approved test PR, update the head and check for a successful delivery and a review-stale activity entry before opening the link. Create a fresh link, redeliver the earlier event, then check the new link still opens. Never run untrusted PR code with installation credentials.

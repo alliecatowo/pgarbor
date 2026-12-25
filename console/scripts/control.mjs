@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
+import { execFileSync } from "node:child_process";
+import { readFile } from "node:fs/promises";
+import { Pool } from "pg";
+import { getMigrations } from "better-auth/db/migration";
+import { directory } from "../lib/directory.mjs";
+
+class SetupError extends Error {}
+const files = [
+  "001-projects",
+  "003-usage",
+  "004-reviews",
+  "005-review-deliveries",
+  "006-runtime-roles",
+  "007-review-migration",
+];
+async function control(mode) {
+  if (!["plan", "apply", "verify"].includes(mode))
+    throw new SetupError("Use plan, apply or verify");
+  const connectionString = process.env.PGARBOR_MIGRATION_URL;
+  if (!connectionString) throw new SetupError("Set PGARBOR_MIGRATION_URL");
+  const url = new URL(connectionString);
+  if (
+    !["postgres:", "postgresql:"].includes(url.protocol) ||
+    !url.hostname ||
+    (!["127.0.0.1", "[::1]", "localhost"].includes(url.hostname) &&
+      url.searchParams.get("sslmode") !== "verify-full")
+  )
+    throw new SetupError(
+      "Use a direct PostgreSQL URL with sslmode=verify-full outside loopback",
+    );
+  const db = new Pool({
+    connectionString,
+    connectionTimeoutMillis: 5000,
+    max: 3,
+  });
+  try {
+    const client = await db.connect();
+    try {
+      const {
+        rows: [status],
+      } = await client.query(`SELECT current_schema()='public' AS public_schema,
+ NOT rolsuper AND NOT rolbypassrls AND current_user NOT IN ('pgarbor_web','pgarbor_worker') AS owner,
+ (SELECT count(*)=2 FROM pg_roles r WHERE r.rolname IN ('pgarbor_web','pgarbor_worker')
+ AND r.rolcanlogin AND NOT (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+ AND NOT EXISTS (SELECT FROM pg_auth_members m WHERE m.member=r.oid)
+ AND NOT has_database_privilege(r.oid,current_database(),'CREATE')
+ AND NOT has_schema_privilege(r.oid,'public','CREATE')) AS runtime
+ FROM pg_roles WHERE rolname=current_user`);
+      if (!status.owner || !status.runtime || !status.public_schema)
+        throw new SetupError(
+          "Use a dedicated migration owner and two unprivileged runtime logins in a dedicated database with public as current schema",
+        );
+      if (
+        !(
+          await client.query(
+            "SELECT pg_try_advisory_lock(51219488) AS acquired",
+          )
+        ).rows[0].acquired
+      )
+        throw new SetupError("Database migration already running");
+      const plan = await getMigrations({
+        database: db,
+        plugins: [directory()],
+        rateLimit: { enabled: true, storage: "database" },
+      });
+      if (plan.schemaProblems.length || plan.unsafeChanges.length)
+        throw new SetupError(
+          "Review Better Auth schema conflicts before applying",
+        );
+      const identity = await plan.compileMigrations();
+      if (mode === "plan")
+        console.log(
+          identity,
+          "\n-- Graphile Worker migrations via worker/start.mjs migrate",
+        );
+      if (mode === "apply") {
+        await plan.runMigrations();
+        execFileSync(process.execPath, ["worker/start.mjs", "migrate"], {
+          env: { PATH: process.env.PATH, DATABASE_URL: connectionString },
+          stdio: "pipe",
+          timeout: 60000,
+        });
+      }
+      if (mode === "verify" && identity.trim() !== ";")
+        throw new SetupError("Better Auth migrations pending");
+      if (mode !== "verify")
+        for (const name of files) {
+          const sql = await readFile("migrations/" + name + ".sql", "utf8");
+          if (mode === "plan") console.log(sql);
+          else await client.query(sql);
+        }
+      if (mode === "plan") return;
+      const {
+        rows: [checks],
+      } = await client.query(`SELECT
+ (SELECT max(id)=20 FROM graphile_worker.migrations)
+ AND has_table_privilege('pgarbor_worker','graphile_worker._private_jobs','UPDATE')
+ AND has_table_privilege('pgarbor_worker','graphile_worker._private_known_crontabs','INSERT') AS queue,
+ has_function_privilege('pgarbor_web','public.pga_enqueue_project(uuid)','EXECUTE')
+ AND has_table_privilege('pgarbor_web','public.session','SELECT')
+ AND NOT has_schema_privilege('pgarbor_web','graphile_worker','USAGE')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_projects','image','UPDATE')
+ AND NOT has_column_privilege('pgarbor_web','public.pga_projects','image','INSERT') AS web,
+ has_schema_privilege('pgarbor_worker','graphile_worker','USAGE')
+ AND has_column_privilege('pgarbor_worker','public.pga_projects','build_ms','UPDATE')
+ AND has_function_privilege('pgarbor_worker','public.pga_locked_grant(text,text,text)','EXECUTE')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.session','SELECT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.account','SELECT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.verification','SELECT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.member','INSERT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.member','UPDATE')
+ AND NOT has_table_privilege('pgarbor_worker','public.member','DELETE') AS worker,
+ has_column_privilege('pgarbor_worker','public.pga_review_deliveries','received_at','SELECT')
+ AND has_table_privilege('pgarbor_web','public.pga_reviews','INSERT')
+ AND has_column_privilege('pgarbor_web','public.pga_reviews','migration_sql','SELECT')
+ AND NOT has_column_privilege('pgarbor_worker','public.pga_reviews','migration_sql','SELECT')
+ AND NOT has_table_privilege('pgarbor_web','public.pga_events','DELETE')
+ AND NOT has_table_privilege('pgarbor_worker','public.pga_events','DELETE') AS lifecycle`);
+      const failures = Object.keys(checks).filter((key) => !checks[key]);
+      if (failures.length)
+        throw new SetupError(
+          "Unexpected runtime permissions or schema in " + failures.join(", "),
+        );
+      console.log("Control database runtime grants verified");
+    } finally {
+      client.release(true);
+    }
+  } finally {
+    await db.end();
+  }
+}
+control(process.argv[2]).catch((e) => {
+  // Do not print connection details or external command output.
+  console.error(
+    "Control database:",
+    e instanceof SetupError ? e.message : e.code || "migration failed",
+  );
+  process.exitCode = 1;
+});

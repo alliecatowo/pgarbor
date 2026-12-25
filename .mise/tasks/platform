@@ -21,6 +21,11 @@ if [[ "${1:-}" == backup || "${1:-}" == restore || "${1:-} ${2:-}" == "projects 
   recovery_tools bash scripts/recovery.sh "$@"
   exit
 fi
+if [[ "${1:-}" == database ]]; then
+  cd console
+  env -u PGARBOR_MIGRATION_URL pnpm install --frozen-lockfile
+  exec node scripts/control.mjs "${2:-plan}"
+fi
 if [[ "${1:-}" == monitor ]]; then
   exec docker compose -p pgarbor-monitor -f console/ops/compose.yml up
 fi
@@ -29,6 +34,9 @@ if [[ "${1:-}" == operator ]]; then
   export PGARBOR_BIN="$PWD/target/debug/pgarbor"
   cd cloud
   exec uv run --locked python web.py "$HOME/.pgarbor/rehearsal" --local
+fi
+if [[ "${1:-}" == worker ]]; then
+  unset BETTER_AUTH_SECRET GITHUB_CLIENT_SECRET PGARBOR_REVIEW_PRIVATE_KEY PGARBOR_REVIEW_WEBHOOK_SECRET PGARBOR_MIGRATION_URL
 fi
 if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   cargo build --locked -p pgarbor-cli
@@ -53,7 +61,7 @@ if [[ "${1:-}" == worker || "${1:-}" == projects ]]; then
   fi
   exec node worker/start.mjs start
 fi
-case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|operator|worker|projects|monitor|backup|restore]" >&2; exit 2;; esac
+case "${1:-dev}" in dev|build|check) ;; *) echo "Usage: mise run platform [dev|build|check|database|operator|worker|projects|monitor|backup|restore]" >&2; exit 2;; esac
 mise run wasm
 cd console
 pnpm install --frozen-lockfile
@@ -63,7 +71,12 @@ case "${1:-dev}" in
   check)
     pnpm lint
     node scripts/directory.mjs
-    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then recovery_tools node scripts/projects.mjs recovery; fi
-    pnpm build ;;
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+      recovery_tools node scripts/projects.mjs recovery
+      node scripts/projects.mjs browser
+    fi
+    # Restore public settings after the signed-in fixture build.
+    pnpm build
+    if [[ "${GITHUB_ACTIONS:-}" == true ]]; then node scripts/smoke.mjs; fi ;;
   build) exec pnpm build ;;
 esac
