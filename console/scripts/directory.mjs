@@ -31,6 +31,49 @@ for (const issuer of [
     null,
   );
 }
+import { directoryForHosts } from "../lib/tenants.ts";
+const hosted = (name) => ({
+  BETTER_AUTH_URL: "https://" + name + ".example.org",
+  BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+  DATABASE_URL:
+    "postgres://pgarbor_web@db.example.org/" + name + "?sslmode=verify-full",
+  PGARBOR_OIDC_CLIENT_ID: "console",
+  PGARBOR_OIDC_CLIENT_SECRET: randomBytes(32).toString("hex"),
+  PGARBOR_OIDC_ISSUER: "https://issuer.example.org/" + name,
+});
+const maple = hosted("maple"),
+  forest = hosted("forest");
+const hosts = (second) => directoryForHosts(JSON.stringify([maple, second]));
+assert.equal(hosts(forest).size, 2);
+for (const key of [
+  "BETTER_AUTH_URL",
+  "BETTER_AUTH_SECRET",
+  "PGARBOR_OIDC_ISSUER",
+  "DATABASE_URL",
+]) {
+  assert.throws(() => hosts({ ...forest, [key]: maple[key] }));
+}
+assert.throws(() =>
+  hosts({
+    ...forest,
+    DATABASE_URL: maple.DATABASE_URL + "&application_name=other",
+  }),
+);
+assert.throws(() =>
+  hosts({
+    ...forest,
+    DATABASE_URL: forest.DATABASE_URL.replace("verify-full", "disable"),
+  }),
+);
+assert.throws(() =>
+  hosts({ ...forest, PGARBOR_OIDC_CLIENT_SECRET: undefined }),
+);
+assert.throws(() =>
+  hosts({ ...forest, BETTER_AUTH_URL: forest.BETTER_AUTH_URL + "/other" }),
+);
+assert.throws(() => directoryForHosts("[]"));
+assert.throws(() => directoryForHosts("{"));
+console.log("Independent tenant settings and malformed configurations passed");
 const database = new DatabaseSync(":memory:");
 const opts = {
   database,

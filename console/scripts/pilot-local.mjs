@@ -1,3 +1,4 @@
+import { bindAndCheck } from "./tenant-check.mjs";
 import { keycloak } from "./keycloak.mjs";
 import { onboarding } from "./onboarding.mjs";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
@@ -18,6 +19,7 @@ export async function check({
   admin,
   dir,
   connectionString,
+  migration: migrationURL,
   userId,
   organizationId,
   team,
@@ -53,7 +55,8 @@ export async function check({
   const origin = "https://127.0.0.1:" + port;
   const rules = JSON.parse(config(team.id, organizationId));
   rules[0].installation_id = "51";
-  const provider = await keycloak(file, origin);
+  const secondOrigin = "https://localhost:" + port;
+  const provider = await keycloak(file, origin, secondOrigin);
   const env = {
     PGARBOR_REVIEW_APP_ID: "87",
     PGARBOR_REVIEW_PRIVATE_KEY: generateKeyPairSync("rsa", {
@@ -67,10 +70,21 @@ export async function check({
     PGARBOR_PROJECT_TEAMS: team.id,
     PGARBOR_REVIEW_REPOS: JSON.stringify(rules),
   };
-  Object.assign(process.env, env);
+  process.env.PGARBOR_TENANTS = JSON.stringify([
+    env,
+    {
+      ...provider.second,
+      BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
+      BETTER_AUTH_URL: secondOrigin,
+      DATABASE_URL:
+        connectionString.replace(/\/postgres$/, "/forest") +
+        "?application_name=pgarbor-browser-check",
+    },
+  ]);
   const original = globalThis.fetch;
   let browser, app;
   try {
+    await bindAndCheck(migrationURL, origin, secondOrigin);
     const auth = betterAuth({
       ...opts,
       baseURL: origin,
@@ -296,6 +310,48 @@ export async function check({
       FROM account WHERE "providerId"='workforce'`);
     expect(accounts.rows).toEqual([{ n: "1", discarded: true }]);
     console.log("Repeat login retained one account without provider tokens");
+    const forest = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const view = await forest.newPage();
+      const login = await provider.login(view, "lee", secondOrigin);
+      expect(login.user.email).toBe("lee@example.org");
+      const first = (
+        await admin.query(
+          `SELECT "userId" FROM account WHERE "providerId"='workforce'`,
+        )
+      ).rows[0];
+      expect(login.user.id).not.toBe(first.userId);
+      await view.getByLabel("Organization name").fill("Forest");
+      await view.getByRole("button", { name: "Create", exact: true }).click();
+      await expect(
+        view.getByRole("button", { name: "Forest", exact: true }),
+      ).toBeVisible();
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/teams/" + team.id + "/projects",
+          )
+        ).status(),
+      ).toBe(404);
+      expect(
+        (
+          await forest.request.get(
+            secondOrigin + "/api/organizations/" + organizationId + "/usage",
+          )
+        ).status(),
+      ).toBe(404);
+      const [mapleList, forestList] = await Promise.all([
+        context.request.get(origin + "/api/auth/organization/list"),
+        forest.request.get(secondOrigin + "/api/auth/organization/list"),
+      ]);
+      expect((await mapleList.json()).map((o) => o.name)).toEqual(["Maple"]);
+      expect((await forestList.json()).map((o) => o.name)).toEqual(["Forest"]);
+      console.log(
+        "Two hostnames, realm-specific login, same-email isolation and separate directories passed",
+      );
+    } finally {
+      await forest.close();
+    }
     await page.getByRole("button", { name: "Files" }).click();
     await page.getByLabel("Open a trusted .pga file").setInputFiles({
       name: "orchard.pga",

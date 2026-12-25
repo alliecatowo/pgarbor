@@ -9,7 +9,7 @@ import { expect } from "@playwright/test";
 // Keycloak 26.8.4. Isolated test realm, no host-mounted directories or admin login.
 const image =
   "quay.io/keycloak/keycloak@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165";
-export async function keycloak(file, origin) {
+export async function keycloak(file, origin, secondOrigin) {
   const docker = (...args) =>
     execFileSync("docker", args, { encoding: "utf8", timeout: 180000 }).trim();
   const secret = randomBytes(32).toString("hex");
@@ -43,6 +43,21 @@ export async function keycloak(file, origin) {
     })),
   };
   await writeFile(file("studio-realm.json"), JSON.stringify(realm));
+  const secondSecret = randomBytes(32).toString("hex");
+  await writeFile(
+    file("forest-realm.json"),
+    JSON.stringify({
+      ...realm,
+      realm: "forest",
+      clients: [
+        {
+          ...realm.clients[0],
+          secret: secondSecret,
+          redirectUris: [secondOrigin + "/api/auth/callback/workforce"],
+        },
+      ],
+    }),
+  );
   execFileSync(
     "openssl",
     [
@@ -74,7 +89,7 @@ export async function keycloak(file, origin) {
     "/bin/bash",
     image,
     "-ec",
-    'mkdir -p /opt/keycloak/data/import && cp /tmp/studio-realm.json /opt/keycloak/data/import/ && exec /opt/keycloak/bin/kc.sh "$@"',
+    'mkdir -p /opt/keycloak/data/import && cp /tmp/*-realm.json /opt/keycloak/data/import/ && exec /opt/keycloak/bin/kc.sh "$@"',
     "kc",
     "start-dev",
     "--import-realm",
@@ -88,7 +103,12 @@ export async function keycloak(file, origin) {
     docker("rm", "-f", container);
   };
   try {
-    for (const name of ["kc.pem", "kc.key", "studio-realm.json"]) {
+    for (const name of [
+      "kc.pem",
+      "kc.key",
+      "studio-realm.json",
+      "forest-realm.json",
+    ]) {
       // Files live inside a private mkdtemp directory. The container reads them as uid 1000.
       await chmod(file(name), 0o644);
       docker("cp", file(name), container + ":/tmp/" + name);
@@ -108,29 +128,40 @@ export async function keycloak(file, origin) {
       if (i === 119) throw Error("Keycloak discovery unavailable");
       await delay(1000);
     }
-    const login = async (view, user) => {
-      await view.goto(origin);
+    const login = async (view, user, host = origin) => {
+      await view.goto(host);
       await view.getByRole("button", { name: "Teams" }).click();
+      await expect(
+        view.getByText(new URL(host).host, { exact: true }),
+      ).toBeVisible();
       await view
         .getByRole("button", { name: "Continue with your organization" })
         .click();
       await view.getByRole("button", { name: "Leave and sign in" }).click();
       await view.locator("#username").fill(user);
       expect(new URL(view.url()).origin).toBe(new URL(issuer).origin);
+      expect(new URL(view.url()).pathname).toContain(
+        host === origin ? "/realms/studio/" : "/realms/forest/",
+      );
       await view.locator("#password").fill(password);
       await view.locator("#kc-login").click();
-      await view.waitForURL((url) => url.origin === origin, { timeout: 20000 });
+      await view.waitForURL((url) => url.origin === host, { timeout: 20000 });
       if (user === "guest")
         await expect(view.getByText(/Sign-in didn’t finish/)).toBeVisible();
       else
         await expect(
           view.getByRole("button", { name: "Sign out" }),
         ).toBeVisible();
-      return (await view.request.get(origin + "/api/auth/get-session")).json();
+      return (await view.request.get(host + "/api/auth/get-session")).json();
     };
     return {
       stop,
       login,
+      second: {
+        PGARBOR_OIDC_ISSUER: issuer.replace(/studio$/, "forest"),
+        PGARBOR_OIDC_CLIENT_ID: clientId,
+        PGARBOR_OIDC_CLIENT_SECRET: secondSecret,
+      },
       env: {
         PGARBOR_OIDC_ISSUER: issuer,
         PGARBOR_OIDC_CLIENT_ID: clientId,

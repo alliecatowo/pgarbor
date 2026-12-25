@@ -27,8 +27,9 @@ export async function usage(
   db: Pool | PoolClient,
   actor: { organizationId: string; userId: string },
   period: string,
+  settings: Record<string, string | undefined> = process.env,
 ): Promise<Statement | null> {
-  const allowed = process.env.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
+  const allowed = settings.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
   if (!allowed?.length || !["current", "previous"].includes(period))
     return null;
   const { rows } = await db.query<

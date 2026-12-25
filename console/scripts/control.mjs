@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { getMigrations } from "better-auth/db/migration";
+import { validIssuer } from "../lib/identity.ts";
 import { directory } from "../lib/directory.mjs";
 
 class SetupError extends Error {}
@@ -14,10 +15,11 @@ const files = [
   "006-runtime-roles",
   "007-review-migration",
   "008-ledger",
+  "009-tenant",
 ];
 async function control(mode) {
-  if (!["plan", "apply", "verify"].includes(mode))
-    throw new SetupError("Use plan, apply or verify");
+  if (!["plan", "apply", "verify", "bind"].includes(mode))
+    throw new SetupError("Use plan, apply, verify or bind");
   const connectionString = process.env.PGARBOR_MIGRATION_URL;
   if (!connectionString) throw new SetupError("Set PGARBOR_MIGRATION_URL");
   const url = new URL(connectionString);
@@ -83,9 +85,9 @@ async function control(mode) {
           timeout: 60000,
         });
       }
-      if (mode === "verify" && identity.trim() !== ";")
+      if (["verify", "bind"].includes(mode) && identity.trim() !== ";")
         throw new SetupError("Better Auth migrations pending");
-      if (mode !== "verify")
+      if (mode === "plan" || mode === "apply")
         for (const name of files) {
           const sql = await readFile("migrations/" + name + ".sql", "utf8");
           if (mode === "plan") console.log(sql);
@@ -128,12 +130,47 @@ async function control(mode) {
       OR has_table_privilege(r.name,'public.pga_events','TRUNCATE')
       OR has_table_privilege(r.name,'public.pga_events','TRIGGER')
       OR has_column_privilege(r.name,'public.pga_events','organization_id','INSERT')
-      OR has_column_privilege(r.name,'public.pga_events','payload_bytes','INSERT')) AS ledger`);
+      OR has_column_privilege(r.name,'public.pga_events','payload_bytes','INSERT')) AS ledger,
+ has_table_privilege('pgarbor_web','public.pga_tenant','SELECT')
+ AND NOT has_any_column_privilege('pgarbor_worker','public.pga_tenant','SELECT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) AS r(name)
+   WHERE has_any_column_privilege(r.name,'public.pga_tenant','UPDATE')
+      OR has_any_column_privilege(r.name,'public.pga_tenant','INSERT')
+      OR has_table_privilege(r.name,'public.pga_tenant','DELETE,TRUNCATE')) AS tenant`);
       const failures = Object.keys(checks).filter((key) => !checks[key]);
       if (failures.length)
         throw new SetupError(
           "Unexpected runtime permissions or schema in " + failures.join(", "),
         );
+      if (mode === "bind") {
+        const [origin, issuer] = process.argv.slice(3);
+        if (
+          process.argv.length !== 5 ||
+          !origin?.startsWith("https://") ||
+          !URL.canParse(origin) ||
+          new URL(origin).origin !== origin ||
+          !validIssuer(issuer)
+        )
+          throw new SetupError(
+            "Use bind <canonical HTTPS origin> <HTTPS issuer>",
+          );
+        await client.query(
+          "INSERT INTO public.pga_tenant(origin,issuer) VALUES($1,$2) ON CONFLICT(singleton) DO NOTHING",
+          [origin, issuer],
+        );
+        if (
+          !(
+            await client.query(
+              "SELECT FROM public.pga_tenant WHERE origin=$1 AND issuer=$2",
+              [origin, issuer],
+            )
+          ).rowCount
+        )
+          throw new SetupError(
+            "Control database is already bound to a different tenant",
+          );
+        console.log("Tenant binding verified");
+      }
       console.log("Control database runtime grants verified");
     } finally {
       client.release(true);

@@ -56,7 +56,7 @@ The deployed app has no password sign-in or shared test user. Prepare the contro
 
 ### Workplace sign-in with OpenID Connect
 
-Choose one provider per private deployment. To use an existing employee directory, configure a confidential web client with authorization code flow and PKCE S256. Use the exact callback `https://your-console.example/api/auth/callback/workforce`. In the identity provider, assign this client only to intended users and configure your MFA policy. Use a separate client and database per environment.
+Choose one provider per directory. [Multiple customer domains](#multiple-customer-domains) can share a Next.js deployment. To use an existing employee directory, configure a confidential web client with authorization code flow and PKCE S256. Use the exact callback `https://your-console.example/api/auth/callback/workforce`. In the identity provider, assign this client only to intended users and configure your MFA policy. Use a separate client and database per environment.
 
 Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET` and `DATABASE_URL` before building and running the console.
 
@@ -68,15 +68,51 @@ Set all three server variables alongside `BETTER_AUTH_URL`, `BETTER_AUTH_SECRET`
 
 [Better Auth's OAuth plugin](https://better-auth.com/docs/plugins/generic-oauth) discovers the provider below the issuer at `.well-known/openid-configuration`. It needs signing keys, a token endpoint and an authorization endpoint. The console requests `openid email profile`. The signed ID token must contain a stable subject, an email and boolean `email_verified: true`. Test your claim mapping before onboarding people. A partial OIDC configuration disables sign-in. Remove all three variables to use GitHub. The independent GitHub App for PR reviews still works with workplace sign-in.
 
-In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. Organization-specific identity providers, automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
+In **Teams**, choose **Continue with your organization**. Save any local edits before redirecting. A verified login establishes an identity. Existing organization and team assignments control project access. The console never imports roles from claims. All organizations under one hostname share the same provider. Automatic directory sync and single logout remain outside this pilot. Signing out of PGArbor leaves the provider session active.
 
 The directory identifies a workplace account by issuer and subject. Automatic account linking is disabled. Switching issuers or moving from GitHub requires a planned directory migration and revocation of existing sessions. Disabling a person at the provider alone does not remove an existing PGArbor session. Remove organization access during offboarding. [Account write hooks](https://better-auth.com/docs/concepts/database#database-hooks) discard login tokens. Existing rows and historical backups require separate review.
 
 Run `mise run platform projects browser` with Docker, Chrome and OpenSSL. It starts a short-lived Keycloak realm and PostgreSQL on loopback, signs a teammate in twice, checks an unverified email denial, verifies token disposal and exercises team access changes. It creates no external accounts. The expected denial appears as an invalid provider account subject in the test log. Run `mise run platform build` afterward to restore the normal build settings.
 
+### Multiple customer domains
+
+One Next.js deployment can serve independent customer directories. Each customer gets an exact HTTPS origin, its own OIDC issuer, a separate control database and a separate worker. Teams shows the current hostname before and after login. People can use the same verified email on two customer domains. Their accounts, memberships, invitations and projects remain separate. A directory can hold multiple organizations and teams. Assign separate hostnames to organizations that require different identity policies.
+
+1. Point each customer hostname at the deployment and require HTTPS. Preserve the request Host header. Keep preview domains and customer credentials separate. Do not share caches across hosts. Unknown hosts render the public sandbox and have no private API access.
+2. For each customer, [prepare its database](#prepare-the-control-database) including migration 009. On the migration host set only that customer's `PGARBOR_MIGRATION_URL`. Check the exact hostname and issuer against the customer’s onboarding record. Run the following command once per database.
+
+```sh
+mise run platform database bind https://maple.example.org https://identity.example.org/realms/maple
+```
+
+Binding is a release operation. The same pair can be applied again. A different pair is rejected. Both runtime roles lack permission to modify the binding. Every new web connection checks the origin and issuer using [node-postgres onConnect](https://node-postgres.com/apis/pool). Stop old instances before binding an existing database. Never reassign a directory to another customer. A domain change requires a planned migration and session revocation.
+
+3. Set the server secret `PGARBOR_TENANTS` to a JSON array of objects like this example. Substitute values in your secret manager. The application performs no variable expansion.
+
+```json
+[
+  {
+    "BETTER_AUTH_URL": "https://maple.example.org",
+    "BETTER_AUTH_SECRET": "<unique random secret of at least 32 characters>",
+    "DATABASE_URL": "postgresql://pgarbor_web:<encoded-password>@db.example.org/maple?sslmode=verify-full",
+    "PGARBOR_OIDC_ISSUER": "https://identity.example.org/realms/maple",
+    "PGARBOR_OIDC_CLIENT_ID": "maple-console",
+    "PGARBOR_OIDC_CLIENT_SECRET": "<client secret>",
+    "PGARBOR_PROJECT_TEAMS": "<space-separated team IDs>"
+  }
+]
+```
+
+4. Run `mise run platform tenants` from a trusted host with the web configuration. It checks every database binding using the runtime login and reports by array position. Check each issuer separately with a real sign-in. Rebuild and redeploy with the same configuration. Start one worker per database with its own worker login and team allowlist. Never pass the full tenant list to a worker.
+5. Open each domain in a fresh browser. Create organizations, enroll teams and confirm the correct invitations and snapshots appear. Until teams exist, omit `PGARBOR_PROJECT_TEAMS` to leave project APIs disabled. Set optional review, GitHub App and fixture settings inside the appropriate object using the existing environment variable names and string values. Register each callback and webhook on that customer's own domain.
+
+The pilot accepts up to 12 entries to bound database pools. Each server process can open three connections per customer per pool. Account for separate serverless instances. Origins, database destinations, sign-in secrets and issuers must be distinct. Use direct web URLs with only `sslmode` and optional `application_name` parameters. Invalid lists disable private routes. Multi-host mode ignores single-host settings. Leave `PGARBOR_TENANTS` unset for a single unbound directory. The web process is trusted across its configured customers. Use separate deployments when process isolation is required.
+
+`mise run platform projects browser` checks two hosts, two Keycloak realms and two PostgreSQL databases. It exercises duplicate email addresses across directories, isolated listings, host-specific project access, rejection of mismatched bindings and the original invitation and removal flow.
+
 ### Prepare the control database
 
-Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
+Apply [migration 009](migrations/009-tenant.sql) before upgrading any private console, including single-host deployments. Leave its binding table empty in single-host mode. Use a dedicated PostgreSQL database with the public schema as the current schema. Stop workers and back up the database before upgrading. On an existing deployment, use the role that owns the directory, project and queue objects. Resolve ownership differences before applying changes.
 
 Provision three distinct logins through the database provider. Store their credentials separately in your secret manager. Use direct PostgreSQL URLs with `sslmode=verify-full` and trusted CA certificates. The local Docker test uses loopback instead.
 

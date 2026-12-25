@@ -95,6 +95,9 @@ export default function Teams({
           <Building2 />
         </div>
         <h2>Open your workspace</h2>
+        <p className="mt-1 break-all text-sm font-medium text-emerald-800">
+          {window.location.host}
+        </p>
         <p className="my-3 max-w-lg text-sm leading-relaxed text-muted-foreground">
           Sign in to accept invitations and manage your teams.{" "}
           {pilot &&
@@ -163,7 +166,12 @@ export default function Teams({
   return (
     <div className="space-y-5">
       <div className="flex items-center justify-between">
-        <span className="break-all">{session.data.user.email}</span>
+        <div className="min-w-0 break-all">
+          <p className="text-xs text-muted-foreground">
+            {window.location.host}
+          </p>
+          <span>{session.data.user.email}</span>
+        </div>
         <Button variant="outline" onClick={() => client.signOut()}>
           <LogOut />
           Sign out
