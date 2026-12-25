@@ -110,7 +110,7 @@ struct ModifyTableOp {
 /// (PG `with.sql`: interleaved `INSERT`/`UPDATE` heap ordering).
 fn should_pull_input(op: ModifyOp, streaming: bool, has_view: bool, kind: RelKind) -> bool {
     has_view
-        && kind == RelKind::Table
+        && matches!(kind, RelKind::Table | RelKind::PartitionedTable)
         && (matches!(op, ModifyOp::Update | ModifyOp::Delete | ModifyOp::Merge)
             || (op == ModifyOp::Insert && streaming))
 }
@@ -1521,6 +1521,11 @@ mod tests {
         assert!(!should_pull_input(ModifyOp::Insert, true, false, RelKind::Table));
         assert!(!should_pull_input(ModifyOp::Insert, true, true, RelKind::View));
         assert!(should_pull_input(ModifyOp::Update, false, true, RelKind::Table));
+        assert!(should_pull_input(ModifyOp::Update, false, true, RelKind::PartitionedTable));
+        assert!(should_pull_input(ModifyOp::Delete, false, true, RelKind::PartitionedTable));
+        assert!(should_pull_input(ModifyOp::Merge, false, true, RelKind::PartitionedTable));
+        assert!(!should_pull_input(ModifyOp::Insert, false, true, RelKind::PartitionedTable));
+        assert!(!should_pull_input(ModifyOp::Update, false, false, RelKind::PartitionedTable));
         assert!(should_pull_input(ModifyOp::Delete, false, true, RelKind::Table));
         assert!(should_pull_input(ModifyOp::Merge, false, true, RelKind::Table));
         assert!(!should_pull_input(ModifyOp::Update, true, false, RelKind::Table));

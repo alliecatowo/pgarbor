@@ -1700,4 +1700,18 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn hash_array_int4_matches_pg187_oracle() {
+        run(&[TypeId::of(oids::INT4_ARRAY)], |ctx| {
+            let cases = [
+                (ints(&[1, 2]), -2_087_800_271),
+                (ints(&[1, 3]), 1_044_587_730),
+                (ints(&[1, 4]), 61_604_966),
+            ];
+            for (arr, want) in cases {
+                assert_eq!(hash_array_fn(&[arr], ctx).unwrap(), Datum::Int4(want));
+            }
+        });
+    }
 }

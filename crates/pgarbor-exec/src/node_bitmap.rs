@@ -4,13 +4,15 @@
 //! The ranges travel as ordinary rows `(first rowid, last rowid, recheck)`, so these nodes are
 //! `RowSource`s like all others: EXPLAIN ANALYZE counts them and rescans reach them without a second
 //! protocol. The conditions of an index search are evaluated once per scan start.
+use std::ops::Bound;
 use std::rc::Rc;
 
 use pgarbor_catalog::index_am::KeyRule;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_common::{PgError, Result, RowHeader};
+use pgarbor_core::overlay::ReadView;
 use pgarbor_plan::explain_fmt::ScanCounters;
-use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexProbe, NodeKind, PlanNode, ProbeTest};
+use pgarbor_plan::plan::{BitmapHeapScan, BitmapIndexScan, IndexBounds, IndexProbe, KeyEq, NodeKind, PlanNode, ProbeTest};
 use pgarbor_sql::ir::{BoundExpr, OpRef};
 use pgarbor_types::{registry, Datum, TypeId};
 
@@ -23,9 +25,10 @@ use crate::index_method::{self, Bitmap, Search, SearchTest, Span};
 use crate::node_scan::{assign_cast, lock_scan_relation, needed_mask, require_scannable, RowidSource};
 use crate::perm;
 use crate::row_order::has_moved_rows;
-use crate::rowstore::{get_row_for_query, row_key, HeapCursor};
+use crate::rowstore::{get_row_for_query, row_key, HeapCursor, SCAN_BATCH};
 use crate::runtime::{Executor, Row, RowPosition, RowSource};
 use crate::tabledesc::{IndexDesc, TableDesc};
+use crate::txn::kv_scan_vec;
 
 fn span_row(s: &Span) -> Row {
     vec![Datum::Int8(s.lo as i64), Datum::Int8(s.hi as i64), Datum::Bool(s.recheck)]
@@ -48,21 +51,67 @@ struct BitmapSource {
     out: Option<std::vec::IntoIter<Span>>,
     /// Index searches and row ids found, over all passes (EXPLAIN ANALYZE).
     searches: u64,
+    /// Searches performed solely by the raw-TID inspection pass (excluded from `Index Searches`).
+    extra_searches: u64,
     found: u64,
 }
 
 enum Producer {
-    Range(RowidSource),
+    Range { td: Rc<TableDesc>, source: RowidSource, volatile: bool },
     Index { td: Rc<TableDesc>, index: usize, probes: Vec<IndexProbe> },
     Or(Vec<Box<dyn RowSource>>),
     And(Vec<Box<dyn RowSource>>),
+}
+
+fn bounds_volatile(bounds: &IndexBounds) -> bool {
+    bounds.eq.iter().any(|eq| match eq {
+        KeyEq::Value(e) | KeyEq::AnyOf(e) => pgarbor_plan::pushdown::is_volatile(e),
+        KeyEq::IsNull => false,
+    }) || bounds.lower.as_ref().is_some_and(|r| pgarbor_plan::pushdown::is_volatile(&r.value))
+        || bounds.upper.as_ref().is_some_and(|r| pgarbor_plan::pushdown::is_volatile(&r.value))
+}
+
+/// Merge visible bitmap spans with isolated single-rowid spans for TIDs inserted after `view` opened.
+/// Keeping invisible rows unmerged lets `BitmapHeapSource` count their visited heap blocks without
+/// mixing them into visible spans.
+fn merge_invisible_spans(visible: Vec<Span>, invisible: Vec<u64>) -> Vec<Span> {
+    if invisible.is_empty() {
+        return visible;
+    }
+    let mut out = Vec::with_capacity(visible.len() + invisible.len());
+    let mut vi = visible.into_iter().peekable();
+    let mut ii = invisible.into_iter().peekable();
+    loop {
+        match (vi.peek(), ii.peek()) {
+            (Some(s), Some(&r)) if s.lo <= r => {
+                if let Some(s) = vi.next() {
+                    out.push(s);
+                }
+            }
+            (Some(_), Some(_)) => {
+                if let Some(r) = ii.next() {
+                    out.push(Span { lo: r, hi: r, recheck: false });
+                }
+            }
+            (Some(_), None) => {
+                out.extend(vi);
+                break;
+            }
+            (None, Some(_)) => {
+                out.extend(ii.map(|r| Span { lo: r, hi: r, recheck: false }));
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 impl Producer {
     fn compute(&mut self, ex: &mut Executor) -> Result<Bitmap> {
         match self {
             Producer::Index { td, index, probes } => probed(ex, td, &td.indexes[*index], probes),
-            Producer::Range(source) => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
+            Producer::Range { source, .. } => Ok(Bitmap::from_sorted(source.rowids(ex)?, false)),
             Producer::Or(inputs) => {
                 let mut all = Bitmap::default();
                 for input in inputs {
@@ -195,28 +244,65 @@ impl RowSource for BitmapSource {
         let out = match &mut self.out {
             Some(out) => out,
             None => {
-                let index = match &self.kind {
-                    Producer::Index { td, index, .. } => crate::stat_counts::reads(ex, td.indexes[*index].oid),
-                    _ => None,
-                };
-                let pages = crate::stat_counts::mark_pages();
-                let spans = self.kind.compute(ex)?.spans().to_vec();
-                let td = match &self.kind {
-                    Producer::Index { td, .. } => Some(&**td),
-                    _ => None,
-                };
-                pages.count(&index, td);
-                match &self.kind {
-                    Producer::Range(source) => self.searches = source.searches(),
-                    Producer::Index { .. } => self.searches += 1,
-                    Producer::And(_) | Producer::Or(_) => {}
-                }
-                // A span of a lossy index can be open-ended, so the count stops at the largest number.
-                let found = match &self.kind {
-                    Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
-                        brin::found_rows(ex, td, &td.indexes[*index], &spans)?
+                let (spans, found) = match &mut self.kind {
+                    Producer::Range { td, source, volatile } => {
+                        let pages = crate::stat_counts::mark_pages();
+                        let visible = source.rowids(ex)?;
+                        pages.count(&None, Some(&**td));
+                        let vis_searches = source.searches();
+                        self.searches = vis_searches.saturating_sub(self.extra_searches);
+                        if !*volatile && let Some(view) = ex.cx.stmt.view.clone() {
+                            // PG `MultiExecBitmapIndexScan` (`nodeBitmapIndexscan.c:104`) counts
+                            // every TID returned by `index_getbitmap()`, including rows inserted by
+                            // the current command that `BitmapHeapScan` subsequently skips via its
+                            // snapshot.
+                            let saved = ex.cx.stmt.view.take();
+                            let raw_res = source.rowids(ex);
+                            ex.cx.stmt.view = saved;
+                            let raw = raw_res?;
+                            self.extra_searches = self
+                                .extra_searches
+                                .saturating_add(source.searches().saturating_sub(vis_searches));
+                            let mut invisible = Vec::new();
+                            for &rowid in &raw {
+                                if visible.binary_search(&rowid).is_err()
+                                    && ex.cx.txn.view_get(&view, &row_key(td.oid, rowid))?.is_none()
+                                {
+                                    invisible.push(rowid);
+                                }
+                            }
+                            let found = raw.len().max(visible.len()) as u64;
+                            let vis_spans = Bitmap::from_sorted(visible, false).spans().to_vec();
+                            (merge_invisible_spans(vis_spans, invisible), found)
+                        } else {
+                            let found = visible.len() as u64;
+                            (Bitmap::from_sorted(visible, false).spans().to_vec(), found)
+                        }
                     }
-                    _ => spans.iter().fold(0u64, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1))),
+                    _ => {
+                        let index = match &self.kind {
+                            Producer::Index { td, index, .. } => crate::stat_counts::reads(ex, td.indexes[*index].oid),
+                            _ => None,
+                        };
+                        let pages = crate::stat_counts::mark_pages();
+                        let spans = self.kind.compute(ex)?.spans().to_vec();
+                        let td = match &self.kind {
+                            Producer::Index { td, .. } => Some(&**td),
+                            _ => None,
+                        };
+                        pages.count(&index, td);
+                        if matches!(self.kind, Producer::Index { .. }) {
+                            self.searches += 1;
+                        }
+                        // A span of a lossy index can be open-ended, so the count stops at the largest number.
+                        let found = match &self.kind {
+                            Producer::Index { td, index, .. } if td.indexes[*index].method == IndexMethod::Brin => {
+                                brin::found_rows(ex, td, &td.indexes[*index], &spans)?
+                            }
+                            _ => spans.iter().fold(0u64, |n, s| n.saturating_add((s.hi - s.lo).saturating_add(1))),
+                        };
+                        (spans, found)
+                    }
                 };
                 self.found = self.found.saturating_add(found);
                 self.out.insert(spans.into_iter())
@@ -248,24 +334,32 @@ impl RowSource for BitmapSource {
 
 pub fn build_bitmap_index_scan(n: &BitmapIndexScan, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     if let Some(bounds) = &n.bounds {
+        let td = b.table_desc(n.table.oid)?;
         let source = RowidSource::new(n, bounds, b)?;
-        return Ok(Box::new(BitmapSource { kind: Producer::Range(source), out: None, searches: 0, found: 0 }));
+        let volatile = bounds_volatile(bounds);
+        return Ok(Box::new(BitmapSource {
+            kind: Producer::Range { td, source, volatile },
+            out: None,
+            searches: 0,
+            extra_searches: 0,
+            found: 0,
+        }));
     }
     let td = b.table_desc(n.table.oid)?;
     let index = td.indexes.iter().position(|i| i.oid == n.index.oid).ok_or_else(|| {
         PgError::internal(format!("index \"{}\" of table \"{}\" is not maintained", n.index.name, n.table.name))
     })?;
-    Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None, searches: 0, found: 0 }))
+    Ok(Box::new(BitmapSource { kind: Producer::Index { td, index, probes: n.probes.clone() }, out: None, searches: 0, extra_searches: 0, found: 0 }))
 }
 
 pub fn build_bitmap_and(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let inputs = inputs.iter().map(|i| b.child(i)).collect::<Result<Vec<_>>>()?;
-    Ok(Box::new(BitmapSource { kind: Producer::And(inputs), out: None, searches: 0, found: 0 }))
+    Ok(Box::new(BitmapSource { kind: Producer::And(inputs), out: None, searches: 0, extra_searches: 0, found: 0 }))
 }
 
 pub fn build_bitmap_or(inputs: &[PlanNode], b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let inputs = inputs.iter().map(|i| b.child(i)).collect::<Result<Vec<_>>>()?;
-    Ok(Box::new(BitmapSource { kind: Producer::Or(inputs), out: None, searches: 0, found: 0 }))
+    Ok(Box::new(BitmapSource { kind: Producer::Or(inputs), out: None, searches: 0, extra_searches: 0, found: 0 }))
 }
 
 // ------------------------------------------------------------------------------------- heap side
@@ -290,6 +384,9 @@ struct BitmapHeapSource {
     cursor: HeapCursor,
     /// Whether the rows of the current range need `recheck`; `None` = no current range.
     current: Option<bool>,
+    /// Current span being scanned, and whether `cursor.next_version` yielded a visible row in it.
+    cur_span: Option<Span>,
+    span_visited: bool,
     /// Whether this pass has looked for rows that are not where their row id is.
     started: bool,
     /// With such rows: every row of the bitmap by the position its index entries have (PG `ctid` order),
@@ -316,6 +413,8 @@ impl BitmapHeapSource {
         let Some(row) = ex.tracked(|ex| self.source.next(ex))? else { return Ok(None) };
         let span = row_span(&row)?;
         self.cursor.seek(span.lo, span.hi);
+        self.cur_span = Some(span);
+        self.span_visited = false;
         Ok(Some(span.recheck))
     }
 
@@ -361,10 +460,19 @@ impl BitmapHeapSource {
             pages.count(&self.reads, Some(&self.td));
             match next {
                 Some((rowid, version, row)) => {
+                    self.span_visited = true;
                     crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     return Ok(Some((rowid, version, row, recheck)));
                 }
-                None => self.current = None,
+                None => {
+                    if !self.span_visited
+                        && let (Some(span), Some(view)) = (self.cur_span.take(), ex.cx.stmt.view.clone())
+                    {
+                        count_invisible_blocks(ex, &self.td, &view, span, &mut self.block, &mut self.blocks)?;
+                    }
+                    self.cur_span = None;
+                    self.current = None;
+                }
             }
         }
     }
@@ -397,6 +505,46 @@ impl BitmapHeapSource {
             self.rechecked += 1;
         }
     }
+}
+
+/// Count heap blocks visited for rows in `span` that were written after `view` opened and thus
+/// skipped as invisible by `BitmapHeapScan`.
+fn count_invisible_blocks(
+    ex: &mut Executor,
+    td: &TableDesc,
+    view: &ReadView,
+    span: Span,
+    last_block: &mut Option<u64>,
+    blocks: &mut u64,
+) -> Result<()> {
+    let end = row_key(td.oid, span.hi);
+    let mut lower = Bound::Included(row_key(td.oid, span.lo).to_vec());
+    loop {
+        let batch = kv_scan_vec(&*ex.cx.txn, lower.as_ref().map(Vec::as_slice), Bound::Included(&end), SCAN_BATCH)?;
+        let short = batch.len() < SCAN_BATCH;
+        let last_key = batch.last().map(|(k, _)| k.clone());
+        for (k, v) in batch {
+            if !view.written(&k) || k.len() < 12 {
+                continue;
+            }
+            let rowid_bytes: [u8; 8] = k[4..12].try_into().map_err(|_| PgError::internal("short row key"))?;
+            let rowid = u64::from_be_bytes(rowid_bytes);
+            let (header, _) = RowHeader::split(rowid, &v)?;
+            let block = Some(header.slot.saturating_sub(1) / pgarbor_common::page::ROWS_PER_BLOCK);
+            if block != *last_block {
+                *last_block = block;
+                *blocks += 1;
+            }
+        }
+        if short {
+            break;
+        }
+        match last_key {
+            Some(k) => lower = Bound::Excluded(k),
+            None => break,
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn passes(ex: &mut Executor, conds: &[BoundExpr], row: &[Datum]) -> Result<bool> {
@@ -447,6 +595,8 @@ impl RowSource for BitmapHeapSource {
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.current = None;
+        self.cur_span = None;
+        self.span_visited = false;
         self.started = false;
         self.placed = None;
         self.block = None;
@@ -484,6 +634,8 @@ pub fn build_bitmap_heap_scan(node: &PlanNode, n: &BitmapHeapScan, b: &mut Build
         finds_extra: finds_extra(&td, &n.source),
         td,
         current: None,
+        cur_span: None,
+        span_visited: false,
         started: false,
         placed: None,
         locked: false,
@@ -496,4 +648,32 @@ pub fn build_bitmap_heap_scan(node: &PlanNode, n: &BitmapHeapScan, b: &mut Build
         counter: 0,
         claim,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn merge_invisible_spans_keeps_invisible_rows_unmerged_and_sorted() {
+        let vis = vec![Span { lo: 1, hi: 2, recheck: false }, Span { lo: 5, hi: 6, recheck: true }];
+        let inv = vec![3, 4, 7];
+        assert_eq!(
+            merge_invisible_spans(vis, inv),
+            vec![
+                Span { lo: 1, hi: 2, recheck: false },
+                Span { lo: 3, hi: 3, recheck: false },
+                Span { lo: 4, hi: 4, recheck: false },
+                Span { lo: 5, hi: 6, recheck: true },
+                Span { lo: 7, hi: 7, recheck: false },
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_invisible_spans_handles_empty_sides() {
+        let vis = vec![Span { lo: 2, hi: 3, recheck: false }];
+        assert_eq!(merge_invisible_spans(vis.clone(), vec![]), vis);
+        assert_eq!(merge_invisible_spans(vec![], vec![1]), vec![Span { lo: 1, hi: 1, recheck: false }]);
+    }
 }
