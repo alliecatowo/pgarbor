@@ -68,28 +68,55 @@ impl<'a> FunctionInlining<'a> {
     }
 }
 
-/// What replaces an operator whose function is written in SQL (`text || anynonarray`), as [`simplify_call`] does.
+/// What replaces an operator whose function is written in SQL (built-in such as `text || anynonarray`,
+/// or a user-defined SQL operator function), as [`simplify_call`] does.
 pub(crate) fn simplify_operator(ctx: &PlanContext, op: &OpExpr, result: TypeId, collation: Oid) -> Result<Option<BoundExpr>> {
-    if !is_builtin_with_body(op.op.proc) {
-        return Ok(None);
-    }
-    let Some(proc) = builtin_proc(op.op.proc) else { return Ok(None) };
-    let call = FuncCallExpr {
-        func: proc.oid,
-        name: proc.name.to_string(),
-        args: op.args.clone(),
-        variadic: false,
-        retset: false,
-        volatility: proc.volatility,
-        strict: proc.strict,
-        is_cast_call: false,
-        sql_extract: false,
-        sql_normalize: false,
-        sql_at_time_zone: false,
-        sql_at_local: false,
-        identity_next: false,
-        input_collation: op.op.collation,
-        packed_arg: false, written_args: None,
+    let call = if op.op.proc < FIRST_NORMAL_OID {
+        if !is_builtin_with_body(op.op.proc) {
+            return Ok(None);
+        }
+        let Some(proc) = builtin_proc(op.op.proc) else { return Ok(None) };
+        FuncCallExpr {
+            func: proc.oid,
+            name: proc.name.to_string(),
+            args: op.args.clone(),
+            variadic: false,
+            retset: false,
+            volatility: proc.volatility,
+            strict: proc.strict,
+            is_cast_call: false,
+            sql_extract: false,
+            sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            identity_next: false,
+            input_collation: op.op.collation,
+            packed_arg: false,
+            written_args: None,
+        }
+    } else {
+        let Some(f) = ctx.env.snapshot().function(op.op.proc) else { return Ok(None) };
+        if f.retset {
+            return Ok(None);
+        }
+        FuncCallExpr {
+            func: f.oid,
+            name: f.name.clone(),
+            args: op.args.clone(),
+            variadic: false,
+            retset: false,
+            volatility: f.volatility.to_types(),
+            strict: f.strict,
+            is_cast_call: false,
+            sql_extract: false,
+            sql_normalize: false,
+            sql_at_time_zone: false,
+            sql_at_local: false,
+            identity_next: false,
+            input_collation: op.op.collation,
+            packed_arg: false,
+            written_args: None,
+        }
     };
     simplify_call(ctx, &call, result, collation)
 }
@@ -245,4 +272,85 @@ fn put_arguments(body: BoundExpr, args: &[BoundExpr]) -> Result<BoundExpr> {
         return arg.cloned().ok_or_else(|| PgError::internal(format!("the body of a function has no parameter {n}")));
     }
     body.map_children(&mut |child| put_arguments(child, args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::PlanOptions;
+    use pgarbor_catalog::model::{ArgMode, FuncArg, FuncKind, FuncVolatility, Function};
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::OpRef;
+
+    #[test]
+    fn simplify_operator_inlines_user_defined_sql_operator() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let f = Function {
+            oid: 0,
+            name: "my_int4_eq".into(),
+            namespace: 2200,
+            owner: 10,
+            language: 14, // sql
+            kind: FuncKind::Function,
+            volatility: FuncVolatility::Immutable,
+            strict: true,
+            leakproof: false,
+            security_definer: false,
+            parallel: b's',
+            ret: TypeId::BOOL.oid,
+            retset: false,
+            cost: 100.0,
+            rows: 0.0,
+            args: vec![
+                FuncArg { name: String::new(), type_oid: TypeId::INT4.oid, mode: ArgMode::In, default: None },
+                FuncArg { name: String::new(), type_oid: TypeId::INT4.oid, mode: ArgMode::In, default: None },
+            ],
+            support: 0,
+            config: Vec::new(),
+            body: "select $1 = $2".into(),
+            probin: None,
+            sql_body: None,
+            extensions: Vec::new(),
+            acl: None,
+            depends_on: Vec::new(),
+        };
+        let mut fn_oid = 0;
+        let (_res, env) = testing::run(&mut kv, &env, |ddl| {
+            fn_oid = ddl.create_function(&f, false)?;
+            Ok(())
+        })?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: FunctionInlining::new(|| {
+                Ok(BodySettings {
+                    session: BindSession { database: "postgres".into() },
+                    io_config: IoConfig::default(),
+                    statement_timestamp: 0,
+                    transform_null_equals: false,
+                })
+            }),
+        };
+        let op = OpExpr {
+            op: OpRef {
+                op: fn_oid + 1,
+                proc: fn_oid,
+                name: "=".into(),
+                volatility: Volatility::Immutable,
+                strict: true,
+                collation: 0,
+            },
+            args: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::column(0, 1, 2, TypeId::INT4)],
+        };
+        let inlined = simplify_operator(&ctx, &op, TypeId::BOOL, 0)?;
+        let Some(BoundExpr { kind: ExprKind::Op(inner), .. }) = inlined else {
+            panic!("expected user-defined SQL operator to inline to built-in =, got {inlined:?}");
+        };
+        assert!(inner.op.proc < FIRST_NORMAL_OID, "expected built-in proc after inlining, got {}", inner.op.proc);
+        Ok(())
+    }
 }

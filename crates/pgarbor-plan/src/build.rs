@@ -185,11 +185,24 @@ pub fn build_select(st: &mut PlannerState, sel: &BoundSelect, q: &BoundQuery) ->
         note_tables(st, &sel.range_table);
     }
     let mut pulled = pulled;
-    let single = match q.locking.is_empty() {
-        true => crate::self_join::remove_self_joins(st, sel, &mut pulled)?,
-        false => None,
-    };
+    let single = crate::self_join::remove_self_joins(st, sel, &mut pulled, &q.locking)?;
     let sel = single.as_ref().unwrap_or(sel);
+    let rewritten_q;
+    let q = if single.is_some() && !q.locking.is_empty() {
+        let live = row_marks::ranges(&sel.from);
+        let locking = q
+            .locking
+            .iter()
+            .filter_map(|c| {
+                let of: Vec<u32> = c.of.iter().copied().filter(|rt| live.contains(rt)).collect();
+                (!of.is_empty()).then(|| pgarbor_sql::ir::LockingClause { of, ..c.clone() })
+            })
+            .collect();
+        rewritten_q = BoundQuery { locking, ..q.clone() };
+        &rewritten_q
+    } else {
+        q
+    };
     crate::placeholder::register(st, &sel.range_table)?;
     let extras = if pulled.is_empty() {
         select_extras(sel)?
@@ -1136,10 +1149,6 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
             let left = build_from_item(st, entries, &join_item.left, extras)?;
             let right = build_from_item(st, entries, &join_item.right, extras)?;
             let lateral = item_is_lateral(entries, &join_item.right);
-            let quals = match &join_item.quals {
-                Some(on) => simplify::simplify_quals(st, simplify::split_conjuncts(on.clone()))?,
-                None => Vec::new(),
-            };
             let join_type = match join_item.kind {
                 JoinKind::Inner => JoinType::Inner,
                 JoinKind::Left => JoinType::Left,
@@ -1147,6 +1156,13 @@ pub fn build_from_item(st: &mut PlannerState, entries: &[RangeEntry], item: &Fro
                 JoinKind::Full => JoinType::Full,
                 JoinKind::Semi => JoinType::Semi,
                 JoinKind::Anti => JoinType::Anti,
+            };
+            let quals = match &join_item.quals {
+                Some(on) if matches!(join_type, JoinType::Left | JoinType::Right | JoinType::Full | JoinType::Anti) => {
+                    simplify::simplify_join_quals(st, simplify::split_conjuncts(on.clone()))?
+                }
+                Some(on) => simplify::simplify_quals(st, simplify::split_conjuncts(on.clone()))?,
+                None => Vec::new(),
             };
             let (right, quals) = if matches!(join_type, JoinType::Semi | JoinType::Anti) { with_own_quals(st, right, quals)? } else { (right, quals) };
             let mut plan = make_join(st, left, right, join_type, quals, lateral);

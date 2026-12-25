@@ -92,6 +92,16 @@ pub fn simplify_expr(st: &mut PlannerState, mut e: BoundExpr) -> Result<BoundExp
 /// TRUE conjuncts; a constant FALSE/NULL conjunct collapses the list to the single `false` constant
 /// (callers then emit a `Result` with one-time filter false).
 pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Vec<BoundExpr>> {
+    simplify_quals_inner(st, quals, false)
+}
+
+/// Like [`simplify_quals`], for outer-join `ON` clauses where PG preserves `NULL::boolean`
+/// instead of folding it to `false` (matching `Join Filter: NULL::boolean`).
+pub fn simplify_join_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Vec<BoundExpr>> {
+    simplify_quals_inner(st, quals, true)
+}
+
+fn simplify_quals_inner(st: &mut PlannerState, quals: Vec<BoundExpr>, keep_null: bool) -> Result<Vec<BoundExpr>> {
     let mut out: Vec<BoundExpr> = Vec::with_capacity(quals.len());
     for q in quals {
         for c in split_conjuncts(q) {
@@ -100,7 +110,7 @@ pub fn simplify_quals(st: &mut PlannerState, quals: Vec<BoundExpr>) -> Result<Ve
                 if part.is_true_const() {
                     continue;
                 }
-                if part.is_false_const() || part.is_null_const() {
+                if part.is_false_const() || (!keep_null && part.is_null_const()) {
                     return Ok(vec![BoundExpr::bool_const(false)]);
                 }
                 match without_unmet_arms(part) {
@@ -1448,5 +1458,29 @@ mod tests {
         assert_eq!(split_conjuncts(all), vec![a.clone(), b, c]);
         assert_eq!(make_and(Vec::new()), None);
         assert_eq!(make_and(vec![a.clone()]), Some(a));
+    }
+
+    #[test]
+    fn simplify_join_quals_preserves_null_boolean() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let mut st = PlannerState::new(&ctx);
+        let null_bool = BoundExpr::null(TypeId::BOOL);
+        assert_eq!(simplify_quals(&mut st, vec![null_bool.clone()])?, vec![BoundExpr::bool_const(false)]);
+        assert_eq!(simplify_join_quals(&mut st, vec![null_bool.clone()])?, vec![null_bool.clone()]);
+        // An explicit false still collapses outer-join quals to false.
+        assert_eq!(
+            simplify_join_quals(&mut st, vec![null_bool, BoundExpr::bool_const(false)])?,
+            vec![BoundExpr::bool_const(false)],
+        );
+        Ok(())
     }
 }

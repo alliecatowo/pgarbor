@@ -14,8 +14,11 @@ use pgarbor_catalog::{CatalogEnv, Index};
 use pgarbor_catalog::Relation;
 use pgarbor_common::{Oid, Result};
 use pgarbor_sql::ir::{BoolTestKind, BoolOp, BoundExpr, ExprKind, OpExpr, ScalarArrayOp};
+use pgarbor_types::context::{FuncCtx, IoConfig, TestSession};
+use pgarbor_types::func;
 use pgarbor_types::physical::{rows_of_width, rows_per_page_with_fillfactor, typical_width};
-use pgarbor_types::{tid, Datum};
+use pgarbor_types::text::collate::with_collation;
+use pgarbor_types::{tid, Datum, TypeId};
 
 use crate::context::PlannerState;
 use crate::cost;
@@ -504,6 +507,9 @@ impl<'a> RelEstimate<'a> {
 
     fn comparison(&self, e: &BoundExpr) -> f64 {
         let Some(t) = column_test(self.env, e) else {
+            if let Some(sel) = self.pattern_selectivity(e) {
+                return sel;
+            }
             // Not a column against a value: a user's estimator then has its default to give.
             return match &e.kind {
                 ExprKind::Op(o) if o.op.op >= pgarbor_common::FIRST_NORMAL_OID && o.args.len() == 2 => {
@@ -529,6 +535,107 @@ impl<'a> RelEstimate<'a> {
             }
             _ => self.ordered(&t).unwrap_or(DEFAULT_INEQ_SEL),
         }
+    }
+
+    /// Selectivity of built-in regex (`~`, `!~`, `~*`, `!~*`) and LIKE (`~~`, `!~~`, `~~*`, `!~~*`)
+    /// operators against a constant pattern (PG `like_support.c` `patternsel` / `regex_selectivity` /
+    /// `like_selectivity`). Uses column MCV/histogram only when `may_call` grants stats access.
+    fn pattern_selectivity(&self, e: &BoundExpr) -> Option<f64> {
+        let ExprKind::Op(o) = &e.kind else { return None };
+        if o.op.op >= pgarbor_common::FIRST_NORMAL_OID || o.op.collation == pgarbor_types::oids::INDETERMINATE_COLLATION {
+            return None;
+        }
+        let [l, r] = o.args.as_slice() else { return None };
+        let ExprKind::Column(c) = &strip_relabel(l).kind else { return None };
+        let (is_regex, negated) = match o.op.name.as_str() {
+            "~" | "~*" => (true, false),
+            "!~" | "!~*" => (true, true),
+            "~~" | "~~*" => (false, false),
+            "!~~" | "!~~*" => (false, true),
+            _ => return None,
+        };
+        let patt_datum = self.value(r)?;
+        if patt_datum.is_null() {
+            return Some(0.0);
+        }
+        let patt = patt_datum.as_str()?;
+        let fallback = || {
+            let base = if is_regex {
+                regex_selectivity(patt.as_bytes(), 0)
+            } else {
+                like_selectivity(patt.as_bytes())
+            };
+            if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+        };
+        if !self.may_call(c.attnum, o.op.proc) {
+            return Some(fallback());
+        }
+        let Some(stats) = self.column(c.attnum) else {
+            return Some(fallback());
+        };
+        let Ok(handle) = func::implementation(o.op.proc) else {
+            return Some(fallback());
+        };
+        let io = IoConfig::default();
+        let session = TestSession::default();
+        let arg_types = [strip_relabel(l).ty, strip_relabel(r).ty];
+        let fc = FuncCtx { env: self.env, io: &io, session: &session, arg_types: &arg_types, result_type: TypeId::BOOL, collation: o.op.collation };
+        let eval_match = |val: &Datum| -> Option<bool> {
+            let res = with_collation(fc.env, o.op.collation, |env| {
+                handle.call(&[val.clone(), patt_datum.clone()], &FuncCtx { env, ..fc })
+            }).ok()?;
+            match res {
+                Datum::Bool(b) => Some(b),
+                _ => None,
+            }
+        };
+        let null_frac = f64::from(stats.null_frac);
+        let (mut common, mut matching) = (0.0, 0.0);
+        if let Some(mcv) = stats.slot(KIND_MCV) {
+            for (v, f) in mcv.values.iter().zip(&mcv.numbers) {
+                let f = f64::from(*f);
+                common += f;
+                if eval_match(v)? {
+                    matching += f;
+                }
+            }
+        }
+        let rest = (1.0 - null_frac - common).max(0.0);
+        let rest_sel = match stats.slot(KIND_HISTOGRAM) {
+            Some(h) if h.values.len() > 1 => {
+                let mut hits = 0usize;
+                let mut evaluated = true;
+                for v in &h.values {
+                    match eval_match(v) {
+                        Some(true) => hits += 1,
+                        Some(false) => {}
+                        None => {
+                            evaluated = false;
+                            break;
+                        }
+                    }
+                }
+                if evaluated {
+                    hits as f64 / h.values.len() as f64
+                } else {
+                    let base = if is_regex {
+                        regex_selectivity(patt.as_bytes(), 0)
+                    } else {
+                        like_selectivity(patt.as_bytes())
+                    };
+                    if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+                }
+            }
+            _ => {
+                let base = if is_regex {
+                    regex_selectivity(patt.as_bytes(), 0)
+                } else {
+                    like_selectivity(patt.as_bytes())
+                };
+                if negated { (1.0 - base).clamp(0.0, 1.0) } else { base }
+            }
+        };
+        Some((matching + rest * rest_sel).clamp(0.0, 1.0))
     }
 
     /// Whether `proc` may be shown values from the statistics of `attnum`.
@@ -844,6 +951,134 @@ pub(crate) fn order(a: &Datum, b: &Datum) -> Option<Ordering> {
     }
 }
 
+/// Constants from PG `src/backend/utils/adt/like_support.c`.
+const FIXED_CHAR_SEL: f64 = 0.20;
+const CHAR_RANGE_SEL: f64 = 0.25;
+const ANY_CHAR_SEL: f64 = 0.9;
+const FULL_WILDCARD_SEL: f64 = 5.0;
+const PARTIAL_WILDCARD_SEL: f64 = 2.0;
+
+fn like_selectivity(patt: &[u8]) -> f64 {
+    let mut sel = 1.0_f64;
+    let mut pos = 0usize;
+    while pos < patt.len() && matches!(patt[pos], b'%' | b'_') {
+        pos += 1;
+    }
+    while pos < patt.len() {
+        match patt[pos] {
+            b'%' => sel *= FULL_WILDCARD_SEL,
+            b'_' => sel *= ANY_CHAR_SEL,
+            b'\\' => {
+                pos += 1;
+                if pos >= patt.len() {
+                    break;
+                }
+                sel *= FIXED_CHAR_SEL;
+            }
+            _ => sel *= FIXED_CHAR_SEL,
+        }
+        pos += 1;
+    }
+    sel.clamp(0.0, 1.0)
+}
+
+fn regex_selectivity_sub(patt: &[u8], depth: usize) -> f64 {
+    if depth > 64 {
+        return 1.0;
+    }
+    let mut sel = 1.0_f64;
+    let mut paren_depth = 0usize;
+    let mut paren_pos = 0usize;
+    let mut pos = 0usize;
+    while pos < patt.len() {
+        match patt[pos] {
+            b'(' => {
+                if paren_depth == 0 {
+                    paren_pos = pos;
+                }
+                paren_depth += 1;
+            }
+            b')' if paren_depth > 0 => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    sel *= regex_selectivity_sub(&patt[paren_pos + 1..pos], depth + 1);
+                }
+            }
+            b'|' if paren_depth == 0 => {
+                sel += regex_selectivity_sub(&patt[pos + 1..], depth + 1);
+                break;
+            }
+            b'[' => {
+                let mut negclass = false;
+                pos += 1;
+                if pos < patt.len() && patt[pos] == b'^' {
+                    negclass = true;
+                    pos += 1;
+                }
+                if pos < patt.len() && patt[pos] == b']' {
+                    pos += 1;
+                }
+                while pos < patt.len() && patt[pos] != b']' {
+                    pos += 1;
+                }
+                if paren_depth == 0 {
+                    sel *= if negclass { 1.0 - CHAR_RANGE_SEL } else { CHAR_RANGE_SEL };
+                }
+            }
+            b'.' => {
+                if paren_depth == 0 {
+                    sel *= ANY_CHAR_SEL;
+                }
+            }
+            b'*' | b'?' | b'+' => {
+                if paren_depth == 0 {
+                    sel *= PARTIAL_WILDCARD_SEL;
+                }
+            }
+            b'{' => {
+                while pos < patt.len() && patt[pos] != b'}' {
+                    pos += 1;
+                }
+                if paren_depth == 0 {
+                    sel *= PARTIAL_WILDCARD_SEL;
+                }
+            }
+            b'\\' => {
+                pos += 1;
+                if pos >= patt.len() {
+                    break;
+                }
+                if paren_depth == 0 {
+                    sel *= FIXED_CHAR_SEL;
+                }
+            }
+            _ => {
+                if paren_depth == 0 {
+                    sel *= FIXED_CHAR_SEL;
+                }
+            }
+        }
+        pos += 1;
+    }
+    sel.min(1.0)
+}
+
+fn regex_selectivity(patt: &[u8], fixed_prefix_len: usize) -> f64 {
+    let has_end_anchor = !patt.is_empty() && patt[patt.len() - 1] == b'$' && (patt.len() == 1 || patt[patt.len() - 2] != b'\\');
+    let mut sel = if has_end_anchor {
+        regex_selectivity_sub(&patt[..patt.len() - 1], 0)
+    } else {
+        regex_selectivity_sub(patt, 0) * FULL_WILDCARD_SEL
+    };
+    if fixed_prefix_len > 0 {
+        let prefix_sel = FIXED_CHAR_SEL.powi(fixed_prefix_len.min(i32::MAX as usize) as i32);
+        if prefix_sel > 0.0 {
+            sel /= prefix_sel;
+        }
+    }
+    sel.clamp(0.0, 1.0)
+}
+
 /// Share of the histogram's rows with a value up to and including `value`, and whether `value`
 /// lies within `[bounds[0], bounds[last]]`; `one` is the share of one value.
 fn share_up_to(bounds: &[Datum], value: &Datum, one: f64) -> Option<(f64, bool)> {
@@ -962,5 +1197,23 @@ mod tests {
         assert_eq!(share_up_to(&bounds, &Datum::text("zeta"), 0.25), Some((1.0, true)));
         assert_eq!(share_up_to(&bounds, &Datum::text("zzz"), 0.25), Some((1.0, false)));
         assert_eq!(share_up_to(&bounds, &Datum::text("aaa"), 0.25), Some((0.0, false)));
+    }
+
+    #[test]
+    fn regex_and_like_default_selectivity_match_pg() {
+        // 'a1$' has 2 fixed chars and trailing $, giving 0.20 * 0.20 = 0.04 (inherit.out:3687).
+        assert!((regex_selectivity(b"a1$", 0) - 0.04).abs() < 1e-12);
+        // Without trailing $, PG multiplies by FULL_WILDCARD_SEL (5.0).
+        assert!((regex_selectivity(b"a1", 0) - 0.20).abs() < 1e-12);
+        // Alternation sums branch selectivities, clamped to 1.0.
+        assert!((regex_selectivity(b"ab|cd$", 0) - 0.08).abs() < 1e-12);
+        // Character class and negation.
+        assert!((regex_selectivity(b"[0-9]$", 0) - 0.25).abs() < 1e-12);
+        assert!((regex_selectivity(b"[^0-9]$", 0) - 0.75).abs() < 1e-12);
+        // Escaped dollar is a literal fixed char, no end anchor.
+        assert!((regex_selectivity(b"a\\$", 0) - 0.20).abs() < 1e-12);
+        // LIKE selectivity skips leading wildcards.
+        assert!((like_selectivity(b"%a1") - 0.04).abs() < 1e-12);
+        assert!((like_selectivity(b"%") - 1.0).abs() < 1e-12);
     }
 }
