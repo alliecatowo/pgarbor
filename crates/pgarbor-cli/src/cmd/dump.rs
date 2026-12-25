@@ -165,15 +165,15 @@ fn create_table_statement(qualified: &str, defs: &str, clauses: &str, partition_
         None => format!("CREATE TABLE {qualified} ({defs}){clauses}"),
     }
 }
-/// The ` WITH (...)` clause of a table's storage parameters, or nothing when it has none.
-fn reloptions_clause(s: &mut pgarbor::Session, oid: u32) -> CliResult<String> {
+/// The ` WITH (...)` clause of a relation's storage parameters, or nothing when it has none.
+pub(super) fn reloptions_clause(s: &mut pgarbor::Session, oid: u32) -> CliResult<String> {
     let mut items = Vec::new();
-    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_class c, pg_options_to_table(c.reloptions) o WHERE c.oid={oid}"))? {
+    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_catalog.pg_class c, pg_catalog.pg_options_to_table(c.reloptions) o WHERE c.oid={oid}"))? {
         // A parameter name may be qualified by a namespace, as in toast.autovacuum_enabled.
         let name = required(&row, 0)?.split('.').map(quote_ident).collect::<CliResult<Vec<_>>>()?.join(".");
         items.push(format!("{name}={}", quote_literal(required(&row, 1)?)?));
     }
-    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_class c JOIN pg_class t ON t.oid=c.reltoastrelid, pg_options_to_table(t.reloptions) o WHERE c.oid={oid}"))? {
+    for row in text_rows(s, &format!("SELECT o.option_name, o.option_value FROM pg_catalog.pg_class c JOIN pg_catalog.pg_class t ON t.oid=c.reltoastrelid, pg_catalog.pg_options_to_table(t.reloptions) o WHERE c.oid={oid}"))? {
         items.push(format!("toast.{}={}", quote_ident(required(&row, 0)?)?, quote_literal(required(&row, 1)?)?));
     }
     Ok(if items.is_empty() { String::new() } else { format!(" WITH ({})", items.join(", ")) })
@@ -548,7 +548,8 @@ fn build_dump(s: &mut pgarbor::Session, args: &DumpArgs, ctx: &mut Ctx) -> CliRe
         // A composite type's relation is dumped as its type.
         if kind=="c" {continue;}
         if !matches!(kind,"r"|"i"|"S"|"v"|"m"|"p"|"I") {blockers.push(format!("{object} ({what})"));continue;}
-        if required(r,8)?!="p" || (!matches!(kind,"r"|"p") && r.get(9).is_some_and(Option::is_some)) || required(r,10)?!=if matches!(kind,"r"|"m"|"p") {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
+        // Indexes print reloptions inside pg_get_indexdef(); views and matviews emit WITH (...) via reloptions_clause().
+        if required(r,8)?!="p" || (!matches!(kind,"r"|"p"|"i"|"I"|"v"|"m") && r.get(9).is_some_and(Option::is_some)) || required(r,10)?!=if matches!(kind,"r"|"m"|"p") {"d"} else {"n"} {blockers.push(format!("{object} ({what}): custom ownership, persistence, options or replica identity"));}
     }
     let collations=super::dump_extras::collations(s,&mut blockers)?;
     // Tablespaces are in-place (a PGArbor database is one file), so each is recreated with LOCATION ''.

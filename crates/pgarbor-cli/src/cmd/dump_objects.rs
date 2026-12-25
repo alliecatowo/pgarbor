@@ -267,10 +267,12 @@ pub(super) fn views(s: &mut pgarbor::Session, relations: &[Row], owners: &HashMa
         let definition = rows.first().map(|row| required(row, 0)).transpose()?
             .ok_or_else(|| crate::ctx::CliError::internal("view without a definition"))?;
         let definition = definition.strip_suffix(';').unwrap_or(definition);
+        let oid_num = oid.parse::<u32>().map_err(|_| CliError::internal("invalid view oid"))?;
+        let opts = super::dump::reloptions_clause(s, oid_num)?;
         let ddl = if kind == "m" {
-            format!("CREATE MATERIALIZED VIEW {name} AS\n{definition}\n  WITH NO DATA;\n")
+            format!("CREATE MATERIALIZED VIEW {name}{opts} AS\n{definition}\n  WITH NO DATA;\n")
         } else {
-            format!("CREATE VIEW {name} AS\n{definition};\n")
+            format!("CREATE VIEW {name}{opts} AS\n{definition};\n")
         };
         items.push(Item { oid: oid.to_owned(), name, needs: needs.remove(oid).unwrap_or_default(), ddl });
     }
