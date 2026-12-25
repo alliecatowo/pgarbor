@@ -284,13 +284,63 @@ fn put_or_delete(cx: &mut ExecContext, key: &[u8], value: Option<Vec<u8>>) -> Re
 
 // ---- changes ---------------------------------------------------------------------------------------
 
+/// Whether `relation` currently has any `heap_space` records (map or dead rows).
+pub(crate) fn has_any_records(ex: &mut Executor, relation: Oid) -> Result<bool> {
+    let (start, end) = record_range(relation);
+    Ok(!kv_scan_vec(&*ex.txn(), Bound::Included(start.as_slice()), end.as_ref().map(Vec::as_slice), 1)?.is_empty())
+}
+
 /// The row was deleted; `old` is its last stored image.
 pub(crate) fn deleted(ex: &mut Executor, td: &TableDesc, rowid: u64, old: &[Datum]) -> Result<()> {
-    add_version(ex, td, rowid, old, has_entries(td), 0, &|_| true)
+    let cols = stored_columns(td);
+    deleted_with_cache(ex, td, &cols, has_entries(td), true, false, rowid, old)
+}
+
+/// Fast path for bulk `DELETE`: reuses precomputed `cols`, `has_entries`, `has_toast`, and skips
+/// the per-row `DeadRow` point lookup when `assume_absent` proved no `spc:` records existed for
+/// `td.oid` at statement start.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deleted_with_cache(
+    ex: &mut Executor,
+    td: &TableDesc,
+    cols: &[StoredColumn],
+    entry: bool,
+    has_toast: bool,
+    assume_absent: bool,
+    rowid: u64,
+    old: &[Datum],
+) -> Result<()> {
+    let (size, values) = stored_values(&ex.se().env, cols, old)?;
+    let key = dead_key(td.oid, rowid);
+    let xid = ex.txn().request_xid();
+    let mut dead = if assume_absent {
+        DeadRow::default()
+    } else {
+        match ex.txn().get(&key)? {
+            Some(value) => DeadRow::decode(&value)?,
+            None => DeadRow::default(),
+        }
+    };
+    if dead.xid != xid {
+        dead.hole = dead.hole.saturating_add(dead.bytes);
+        (dead.versions, dead.bytes, dead.stubs) = (0, 0, dead.entries);
+    }
+    dead.xid = xid;
+    dead.versions += 1;
+    dead.bytes = dead.bytes.saturating_add(max_align(size) as u64);
+    dead.entries += u64::from(entry);
+    if has_toast {
+        let external = values.iter().filter_map(|v| v.as_ref().filter(|v| v.external.is_some()));
+        for chunk in external.flat_map(|v| chunk_tuples(v.size)) {
+            dead.chunks = dead.chunks.saturating_add(1);
+            dead.chunk_bytes = dead.chunk_bytes.saturating_add(chunk_space(chunk));
+        }
+    }
+    ex.txn().put_fresh(&key, &dead.encode())
 }
 
 /// Whether an index of the table has an entry for each row version.
-fn has_entries(td: &TableDesc) -> bool {
+pub(crate) fn has_entries(td: &TableDesc) -> bool {
     td.indexes.iter().chain(&td.unfinished).any(|i| i.method != IndexMethod::Brin)
 }
 

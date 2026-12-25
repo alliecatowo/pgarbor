@@ -494,6 +494,28 @@ impl Session {
             }
             "transaction_isolation" => self.apply_txn_isolation(values, scope)?,
             "transaction_read_only" | "transaction_deferrable" => self.apply_txn_bool(name, values, scope)?,
+            "synchronous_commit" => {
+                let mode = match values {
+                    None => {
+                        let stored = self.guc.reset(name, scope)?;
+                        pgarbor_core::durability::SynchronousCommit::parse(&stored)?
+                    }
+                    Some(v) => {
+                        let text = single_value(name, &v)?;
+                        let mode = pgarbor_core::durability::SynchronousCommit::parse(&text)?;
+                        self.guc.set(name, &[mode.as_str().to_string()], scope)?;
+                        mode
+                    }
+                };
+                if let Some(t) = self.txn.as_mut() {
+                    match scope {
+                        GucScope::Local => t.set_synchronous_commit(mode),
+                        GucScope::Session => t.set_session_synchronous_commit(mode),
+                    }
+                } else if scope == GucScope::Session {
+                    self.db.engine().set_session_synchronous_commit(self.handle.id(), mode);
+                }
+            }
             _ => {
                 self.sync_parameter_rights(name)?;
                 if let Some([value]) = values.as_deref() {
@@ -510,6 +532,18 @@ impl Session {
             }
         }
         self.warn_local_outside_block(scope);
+        Ok(())
+    }
+
+    /// Propagate the current `synchronous_commit` GUC value to the live transaction (and session
+    /// override promoted on commit) after `RESET ALL` / `DISCARD ALL`.
+    fn sync_synchronous_commit_from_guc(&mut self) -> Result<()> {
+        let mode = pgarbor_core::durability::SynchronousCommit::parse(&self.guc.show("synchronous_commit")?)?;
+        if let Some(t) = self.txn.as_mut() {
+            t.set_session_synchronous_commit(mode);
+        } else {
+            self.db.engine().set_session_synchronous_commit(self.handle.id(), mode);
+        }
         Ok(())
     }
 
@@ -539,6 +573,7 @@ impl Session {
         self.prepared.clear();
         pgarbor_exec::plpgsql::hook::forget_statements(self.pid());
         self.guc.reset_all()?;
+        self.sync_synchronous_commit_from_guc()?;
         self.listen.borrow_mut().queue_op(ListenOp::UnlistenAll);
         {
             let txn = self.txn.as_mut().ok_or_else(|| PgError::internal("DISCARD ALL without a transaction"))?;
@@ -573,6 +608,7 @@ impl Session {
             None => {
                 self.ensure_txn()?;
                 self.guc.reset_all()?;
+                self.sync_synchronous_commit_from_guc()?;
             }
             Some(n) => {
                 let lower = n.to_ascii_lowercase();

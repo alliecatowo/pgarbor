@@ -89,6 +89,10 @@ impl Txn {
     /// already been updated in `SequenceStore`.
     pub(crate) fn finish_committed(mut self, seq: Option<CommitSeq>, slot_counters: &[(RelId, u64)]) -> Result<CommitOutcome> {
         let engine = Arc::clone(&self.engine);
+        if let Some(mode) = self.session_sync_change.take() {
+            engine.set_session_synchronous_commit(self.session.id, mode);
+        }
+        let checkpoint_flush = engine.flush_checkpoint_if_needed();
         crate::ssi::finish_txn(&self, true);
         engine.sequences().clear_session_pending(&self);
         match seq {
@@ -97,6 +101,7 @@ impl Txn {
                 self.stats.finish(true);
                 let r = self.release_all();
                 self.clear_activity();
+                checkpoint_flush?;
                 r?;
                 Ok(CommitOutcome::Committed { seq: None })
             }
@@ -113,6 +118,7 @@ impl Txn {
                 let _ = self.release_all();
                 // 6. Session activity.
                 self.clear_activity();
+                checkpoint_flush?;
                 // 7.
                 Ok(CommitOutcome::Committed { seq: Some(seq) })
             }

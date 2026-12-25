@@ -368,7 +368,25 @@ fn execute_batch(
         w.abort();
         drop(entries);
     } else {
-        match w.commit() {
+        // Defer superblock/fsync only when the container is syncing AND every live writing member
+        // allows `synchronous_commit = off` (never defer pure sequence-ceiling flushes or any batch
+        // containing a syncing member, which flushes all prior deferred commits in one barrier).
+        let mut live_writers = 0usize;
+        let mut all_deferred = engine.container().is_syncing();
+        for (i, item) in batch.iter().enumerate() {
+            if outcomes[i].is_none() && !item.only_pending {
+                live_writers += 1;
+                if item.txn.synchronous_commit().requires_sync_on_commit() {
+                    all_deferred = false;
+                }
+            }
+        }
+        let commit_res = if all_deferred && live_writers > 0 {
+            w.commit_deferred()
+        } else {
+            w.commit()
+        };
+        match commit_res {
             Ok(seq) => {
                 // Clear flushed pending ceilings and invalidate written sequence keys while still
                 // holding `entries`, before any member wakes and releases its locks.
@@ -670,7 +688,10 @@ mod native {
         ) {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::drain_queue(&mut state, followers, batch, batch_sessions);
-            if batch.len() >= MAX_BATCH_SIZE || !engine.container().is_syncing() {
+            if batch.len() >= MAX_BATCH_SIZE
+                || !engine.container().is_syncing()
+                || batch.iter().all(|r| !r.txn.synchronous_commit().requires_sync_on_commit())
+            {
                 state.last_batch_size = batch.len();
                 return;
             }

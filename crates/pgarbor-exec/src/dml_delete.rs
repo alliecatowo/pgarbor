@@ -13,6 +13,7 @@ use pgarbor_common::{PgError, Result, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
 use pgarbor_sql::ir::BoundExpr;
+use pgarbor_types::physical::StoredColumn;
 use pgarbor_types::Datum;
 
 use crate::dml_update::EpqPolicy;
@@ -23,6 +24,29 @@ use crate::index_maint;
 use crate::rowstore::{self, RowLock};
 use crate::runtime::Executor;
 use crate::tabledesc::TableDesc;
+
+/// Per-statement cached table metadata for bulk `DELETE` so hot loops avoid repeated trigger,
+/// TOAST, and `heap_space` probes.
+pub(crate) struct DeleteCache {
+    pub(crate) has_before: bool,
+    pub(crate) has_toast: bool,
+    pub(crate) has_entries: bool,
+    pub(crate) assume_space_absent: bool,
+    pub(crate) stored_cols: Vec<StoredColumn>,
+}
+
+impl DeleteCache {
+    pub(crate) fn new(ex: &mut Executor, td: &TableDesc) -> Result<Self> {
+        let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
+        let has_before = crate::triggers::has_row_before(ex.cx, td.oid, event);
+        let has_toast = ex.se().env.snapshot().relation(td.oid).is_some_and(|r| r.toast.is_some());
+        let has_entries = crate::heap_space::has_entries(td);
+        let assume_space_absent =
+            !has_before && ex.cx.stmt.view.is_none() && !crate::heap_space::has_any_records(ex, td.oid)?;
+        let stored_cols = crate::heap_space::stored_columns(td);
+        Ok(Self { has_before, has_toast, has_entries, assume_space_absent, stored_cols })
+    }
+}
 
 /// Message of the 40001 raised when a joined or multi-table DELETE meets a concurrently changed row
 /// (PG `heapam_tuple_update` / `ExecDelete` under READ COMMITTED with no EPQ support here).
@@ -46,6 +70,19 @@ pub fn delete_one(
     input: &[Datum],
     rowid: u64,
 ) -> Result<Option<Vec<Datum>>> {
+    let cache = DeleteCache::new(ex, td)?;
+    delete_one_cached(ex, td, policy, input, rowid, &cache)
+}
+
+/// Fast path of [`delete_one`] reusing a statement-level [`DeleteCache`].
+pub(crate) fn delete_one_cached(
+    ex: &mut Executor,
+    td: &TableDesc,
+    policy: &EpqPolicy,
+    input: &[Datum],
+    rowid: u64,
+    cache: &DeleteCache,
+) -> Result<Option<Vec<Datum>>> {
     let ncols = td.ncols();
     if input.len() < ncols {
         return Err(PgError::internal(format!(
@@ -57,11 +94,11 @@ pub fn delete_one(
     }
 
     let change = if policy.merge { "updated or deleted" } else { "deleted" };
-    check_before_delete(ex, td, rowid, change)?;
+    check_before_delete_cached(ex, td, rowid, change, cache.has_before)?;
     ex.txn().write_xid();
-    let old: Vec<Datum> = match rowstore::lock_row(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)
-        .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "deleting"))?
-    {
+    let (lock, header) = rowstore::lock_row_with_header(ex, td, rowid, LockMode::ForUpdate, WaitPolicy::Block)
+        .map_err(|e| rowstore::wait_context(ex, e, td, rowid, "deleting"))?;
+    let old: Vec<Datum> = match lock {
         // Deleted by a concurrent committed transaction (or by this one): nothing to delete.
         RowLock::Gone => return rowstore::check_not_moved(ex, td.oid, rowid).map(|()| None),
         // Cannot happen with WaitPolicy::Block; report it as the PG lock error rather than guessing.
@@ -94,7 +131,7 @@ pub fn delete_one(
         }
     };
 
-    if !apply_delete(ex, td, rowid, &old, change)? {
+    if !apply_delete_cached(ex, td, rowid, &old, change, header, cache)? {
         return Ok(None);
     }
     Ok(Some(old))
@@ -104,7 +141,11 @@ pub fn delete_one(
 /// DELETE triggers finds out while fetching the row for them, where PostgreSQL says "updated".
 pub(crate) fn check_before_delete(ex: &Executor, td: &TableDesc, rowid: u64, change: &str) -> Result<()> {
     let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
-    let change = if crate::triggers::has_row_before(ex.cx, td.oid, event) { "updated" } else { change };
+    check_before_delete_cached(ex, td, rowid, change, crate::triggers::has_row_before(ex.cx, td.oid, event))
+}
+
+fn check_before_delete_cached(ex: &Executor, td: &TableDesc, rowid: u64, change: &str, has_before: bool) -> Result<()> {
+    let change = if has_before { "updated" } else { change };
     rowstore::check_not_self_modified(ex, td.oid, rowid, change)
 }
 
@@ -125,6 +166,46 @@ pub fn apply_delete(ex: &mut Executor, td: &TableDesc, rowid: u64, old_row: &[Da
     }
     index_maint::delete_entries(ex, td, rowid, old_row)?;
     crate::heap_space::deleted(ex, td, rowid, old_row)?;
+    crate::stat_counts::changed(ex, td.oid, [0, 0, 1]);
+    after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
+    Ok(true)
+}
+
+fn apply_delete_cached(
+    ex: &mut Executor,
+    td: &TableDesc,
+    rowid: u64,
+    old_row: &[Datum],
+    change: &str,
+    known_header: Option<pgarbor_common::RowHeader>,
+    cache: &DeleteCache,
+) -> Result<bool> {
+    let known_header = if cache.has_before {
+        let event = pgarbor_catalog::model::object::TriggerEvent::Delete;
+        check_before_delete_cached(ex, td, rowid, change, true)?;
+        if crate::triggers::before_row(ex.cx, td, event, Some(old_row), Vec::new(), &[])?.is_none() {
+            return Ok(false);
+        }
+        rowstore::check_not_self_modified(ex, td.oid, rowid, change)?;
+        None
+    } else {
+        known_header
+    };
+    let existed = rowstore::delete_heap_fast(ex, td.oid, rowid, known_header, cache.has_toast)?;
+    if !existed {
+        return Ok(false);
+    }
+    index_maint::delete_entries(ex, td, rowid, old_row)?;
+    crate::heap_space::deleted_with_cache(
+        ex,
+        td,
+        &cache.stored_cols,
+        cache.has_entries,
+        cache.has_toast,
+        cache.assume_space_absent,
+        rowid,
+        old_row,
+    )?;
     crate::stat_counts::changed(ex, td.oid, [0, 0, 1]);
     after::queue_row_events(ex, td, rowid, Some(old_row), None, &[], &[])?;
     Ok(true)

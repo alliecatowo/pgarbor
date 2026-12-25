@@ -307,6 +307,10 @@ pub struct Txn {
     /// Reads are not those of a SERIALIZABLE transaction ([`Txn::set_untracked_reads`]).
     pub(crate) untracked_reads: bool,
     pub(crate) deferrable: bool,
+    /// Per-transaction `synchronous_commit` setting (initialized from the session setting).
+    pub(crate) synchronous_commit: crate::durability::SynchronousCommit,
+    /// Pending session-level `SET synchronous_commit = ...` promoted on commit (discarded on rollback).
+    pub(crate) session_sync_change: Option<crate::durability::SynchronousCommit>,
     pub(crate) state: TxnState,
     /// None until the first `begin_statement` (PG "FirstSnapshotSet").
     pub(crate) snapshot: Option<TxnSnapshot>,
@@ -439,6 +443,7 @@ impl Txn {
         let id = engine.next_txn_id();
         let now = now_unix_us();
         let read_only = opts.read_only || engine.is_read_only();
+        let synchronous_commit = engine.session_synchronous_commit(session.id);
         let stats = pgarbor_common::relstats::TxnStats::new(Arc::clone(&engine.stats), (session.branch, session.database_oid));
         if !session.internal || session.autovacuum {
             stats.set_backend(session.id.0);
@@ -460,6 +465,8 @@ impl Txn {
             relation_locks_taken: 0,
             untracked_reads: false,
             deferrable: opts.deferrable,
+            synchronous_commit,
+            session_sync_change: None,
             state: TxnState::InProgress,
             snapshot: None,
             passing: false,
@@ -775,6 +782,19 @@ impl Txn {
     }
     pub fn is_deferrable(&self) -> bool {
         self.deferrable
+    }
+    /// Effective `synchronous_commit` mode for this transaction.
+    pub fn synchronous_commit(&self) -> crate::durability::SynchronousCommit {
+        self.synchronous_commit
+    }
+    /// Set `synchronous_commit` for this transaction only (`SET LOCAL`).
+    pub fn set_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
+        self.synchronous_commit = mode;
+    }
+    /// Set `synchronous_commit` for this transaction and promote it to the session on commit.
+    pub fn set_session_synchronous_commit(&mut self, mode: crate::durability::SynchronousCommit) {
+        self.synchronous_commit = mode;
+        self.session_sync_change = Some(mode);
     }
     pub fn state(&self) -> TxnState {
         self.state

@@ -137,6 +137,10 @@ pub struct Engine {
     pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) group_commit: crate::group_commit::GroupCommit,
     pub(crate) reclaim: pgarbor_storage::gc::ReclaimCoordinator,
+    /// Per-session `synchronous_commit` mode (defaults to `On` when absent).
+    session_sync_commit: std::sync::Mutex<std::collections::HashMap<SessionId, crate::durability::SynchronousCommit>>,
+    /// Last `Server::checkpoints` value that triggered `container.flush_durable()`.
+    last_flushed_checkpoint: AtomicU64,
     pub(crate) closed: AtomicBool,
 }
 
@@ -177,6 +181,8 @@ impl Engine {
             prepared: Default::default(),
             group_commit: crate::group_commit::GroupCommit::new(),
             reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
+            session_sync_commit: std::sync::Mutex::new(std::collections::HashMap::new()),
+            last_flushed_checkpoint: AtomicU64::new(0),
             closed: AtomicBool::new(false),
         }
     }
@@ -262,7 +268,8 @@ impl Engine {
     }
 
     /// Clean shutdown: refuse new sessions (`closed = true`), `sequences.flush_all(self)` (skipped
-    /// for read-only engines). Does not wait for sessions; dropping the last `Arc` releases the file.
+    /// for read-only engines), and flush any deferred superblock commits. Does not wait for
+    /// sessions; dropping the last `Arc` releases the file.
     pub fn close(&self) -> Result<()> {
         // Idempotent: only the first call flushes.
         if self.closed.swap(true, Ordering::SeqCst) {
@@ -271,7 +278,46 @@ impl Engine {
         if self.is_read_only() {
             return Ok(());
         }
-        self.sequences.flush_all(self)
+        let seq_res = self.sequences.flush_all(self);
+        let dur_res = self.container.flush_durable();
+        seq_res?;
+        dur_res
+    }
+
+    /// Current session-level `synchronous_commit` setting (defaults to `On`).
+    pub fn session_synchronous_commit(&self, id: SessionId) -> crate::durability::SynchronousCommit {
+        self.session_sync_commit
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+            .unwrap_or(crate::durability::SynchronousCommit::On)
+    }
+
+    /// Update the session-level `synchronous_commit` setting.
+    pub fn set_session_synchronous_commit(&self, id: SessionId, mode: crate::durability::SynchronousCommit) {
+        let mut map = self.session_sync_commit.lock().unwrap_or_else(|e| e.into_inner());
+        if mode == crate::durability::SynchronousCommit::On {
+            map.remove(&id);
+        } else {
+            map.insert(id, mode);
+        }
+    }
+
+    /// Remove any tracked `synchronous_commit` override when a session ends.
+    pub fn clear_session_synchronous_commit(&self, id: SessionId) {
+        self.session_sync_commit.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+    }
+
+    /// Flush deferred commits if a `CHECKPOINT` statement incremented `stats.server().checkpoints`.
+    pub fn flush_checkpoint_if_needed(&self) -> Result<()> {
+        let cur = self.stats.server().server().checkpoints as u64;
+        let last = self.last_flushed_checkpoint.load(Ordering::Acquire);
+        if cur != last {
+            self.container.flush_durable()?;
+            self.last_flushed_checkpoint.store(cur, Ordering::Release);
+        }
+        Ok(())
     }
 
     pub fn path(&self) -> &Path {
