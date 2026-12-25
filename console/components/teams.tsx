@@ -256,11 +256,19 @@ export default function Teams({
             <Users />
             {active.data.name}
           </h2>
+          {role === "owner" && org && (
+            <small className="break-all">Organization ID · {org}</small>
+          )}
           {teams.error || enrolled.error ? (
             <p role="alert">Could not load team memberships.</p>
           ) : null}
           {teams.data?.map((team) => (
-            <div key={team.id} className="py-3 border-b">
+            <div
+              key={team.id}
+              role="group"
+              aria-label={team.name + " team"}
+              className="py-3 border-b"
+            >
               <div className="flex flex-wrap justify-between items-center">
                 <div className="min-w-0 break-all">
                   <b>{team.name}</b>

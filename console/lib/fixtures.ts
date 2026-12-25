@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Small-Business-1.0.0
 import { createRemoteJWKSet, jwtVerify, type JWTVerifyGetKey } from "jose";
 import type { Pool } from "pg";
-import { access } from "./projects.ts";
+import { access, projectEnabled } from "./projects.ts";
 
 const issuer = "https://token.actions.githubusercontent.com";
 const github = createRemoteJWKSet(new URL(issuer + "/.well-known/jwks"), {
@@ -27,7 +27,6 @@ function ruleFor(
   project: string,
   settings: Record<string, string | undefined> = process.env,
 ): Policy | undefined {
-  if (!settings.PGARBOR_PROJECT_TEAMS?.split(/\s+/).includes(team)) return;
   let rules;
   try {
     rules = JSON.parse(settings.PGARBOR_CI_FIXTURES || "[]");
@@ -127,6 +126,8 @@ export async function fixture(
 ) {
   const rule = ruleFor(team, project, settings);
   if (!rule || request.method !== "POST" || !origin.startsWith("https://"))
+    return missing();
+  if (!(await projectEnabled(pool, team, rule.organization, settings)))
     return missing();
   const actor = await authenticate(request, rule, origin, keys);
   if (!actor) return missing();

@@ -30,8 +30,7 @@ export async function usage(
   settings: Record<string, string | undefined> = process.env,
 ): Promise<Statement | null> {
   const allowed = settings.PGARBOR_PROJECT_TEAMS?.trim().split(/\s+/);
-  if (!allowed?.length || !["current", "previous"].includes(period))
-    return null;
+  if (!["current", "previous"].includes(period)) return null;
   const { rows } = await db.query<
     Line & { members: number; previews: number; start: string; end: string }
   >(
@@ -45,7 +44,7 @@ export async function usage(
       FROM clock
     ), scope AS (
       SELECT t.id,t.name FROM public.team t
-      WHERE t."organizationId"=$1 AND t.id=ANY($3::text[])
+      WHERE t."organizationId"=$1 AND (t.id=ANY($3::text[]) OR EXISTS (SELECT FROM public.pga_enabled_teams e WHERE e.team=t.id AND e.organization=$1))
         AND EXISTS (SELECT FROM public.member m WHERE m."organizationId"=$1
                     AND m."userId"=$2 AND m.role='owner')
         AND EXISTS (SELECT FROM public."teamMember" tm
@@ -71,7 +70,7 @@ export async function usage(
     ) e ON true
     ORDER BY t.name,t.id,p.id
   `,
-    [actor.organizationId, actor.userId, allowed, period === "previous"],
+    [actor.organizationId, actor.userId, allowed ?? [], period === "previous"],
   );
   if (!rows.length) return null;
   return {

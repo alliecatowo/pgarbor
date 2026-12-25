@@ -16,10 +16,11 @@ const files = [
   "007-review-migration",
   "008-ledger",
   "009-tenant",
+  "010-team-capacity",
 ];
 async function control(mode) {
-  if (!["plan", "apply", "verify", "bind"].includes(mode))
-    throw new SetupError("Use plan, apply, verify or bind");
+  if (!["plan", "apply", "verify", "bind", "capacity"].includes(mode))
+    throw new SetupError("Use plan, apply, verify, bind or capacity");
   const connectionString = process.env.PGARBOR_MIGRATION_URL;
   if (!connectionString) throw new SetupError("Set PGARBOR_MIGRATION_URL");
   const url = new URL(connectionString);
@@ -85,7 +86,10 @@ async function control(mode) {
           timeout: 60000,
         });
       }
-      if (["verify", "bind"].includes(mode) && identity.trim() !== ";")
+      if (
+        ["verify", "bind", "capacity"].includes(mode) &&
+        identity.trim() !== ";"
+      )
         throw new SetupError("Better Auth migrations pending");
       if (mode === "plan" || mode === "apply")
         for (const name of files) {
@@ -136,12 +140,59 @@ async function control(mode) {
  AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) AS r(name)
    WHERE has_any_column_privilege(r.name,'public.pga_tenant','UPDATE')
       OR has_any_column_privilege(r.name,'public.pga_tenant','INSERT')
-      OR has_table_privilege(r.name,'public.pga_tenant','DELETE,TRUNCATE')) AS tenant`);
+      OR has_table_privilege(r.name,'public.pga_tenant','DELETE,TRUNCATE')) AS tenant,
+ has_function_privilege('pgarbor_web','public.pga_activate(text,text,text,boolean)','EXECUTE')
+ AND NOT has_function_privilege('pgarbor_worker','public.pga_activate(text,text,text,boolean)','EXECUTE')
+ AND has_table_privilege('pgarbor_worker','public.pga_enabled_teams','SELECT')
+ AND has_table_privilege('pgarbor_web','public.pga_enabled_teams','SELECT')
+ AND NOT EXISTS (SELECT FROM unnest(ARRAY['pgarbor_web','pgarbor_worker']) r(name)
+   CROSS JOIN unnest(ARRAY['public.pga_activations','public.pga_capacity','public.pga_enabled_teams','public.pga_capacity_events']) t(rel)
+   WHERE has_any_column_privilege(r.name,t.rel,'UPDATE,INSERT')
+      OR has_table_privilege(r.name,t.rel,'DELETE,TRUNCATE')) AS capacity`);
       const failures = Object.keys(checks).filter((key) => !checks[key]);
       if (failures.length)
         throw new SetupError(
           "Unexpected runtime permissions or schema in " + failures.join(", "),
         );
+      if (mode === "capacity") {
+        const [organization, slots] = process.argv.slice(3);
+        if (
+          process.argv.length !== 5 ||
+          !organization ||
+          !/^[0-5]$/.test(slots)
+        )
+          throw new SetupError(
+            "Use capacity <organization ID> <0-5 team slots>",
+          );
+        await client.query("BEGIN");
+        await client.query(
+          "INSERT INTO public.pga_capacity(organization,slots) VALUES ($1,0) ON CONFLICT DO NOTHING",
+          [organization],
+        );
+        await client.query(
+          "SELECT FROM public.pga_capacity WHERE organization=$1 FOR UPDATE",
+          [organization],
+        );
+        const {
+          rows: [{ used }],
+        } = await client.query(
+          "SELECT count(*)::int AS used FROM public.pga_activations WHERE organization=$1",
+          [organization],
+        );
+        if (used > Number(slots))
+          throw new SetupError(
+            "Release empty team slots before reducing capacity",
+          );
+        await client.query(
+          `WITH changed AS (
+           UPDATE public.pga_capacity SET slots=$2 WHERE organization=$1 AND slots<>$2 RETURNING organization,slots
+          ) INSERT INTO public.pga_capacity_events(organization,actor,action,slots)
+            SELECT organization,current_user,'capacity',slots FROM changed`,
+          [organization, slots],
+        );
+        await client.query("COMMIT");
+        console.log("Team slots in use " + used + " / " + slots);
+      }
       if (mode === "bind") {
         const [origin, issuer] = process.argv.slice(3);
         if (

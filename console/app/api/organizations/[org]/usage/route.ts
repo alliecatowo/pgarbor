@@ -9,8 +9,7 @@ export async function GET(
   const tenant = tenantFor(request.headers.get("host"));
   const headers = { "Cache-Control": "private, no-store", Vary: "Cookie" };
   const missing = () => new Response(null, { status: 404, headers });
-  if (!tenant || !tenant.settings.PGARBOR_PROJECT_TEAMS?.trim())
-    return missing();
+  if (!tenant) return missing();
   const session = await getAuth(tenant).api.getSession({
     headers: request.headers,
   });

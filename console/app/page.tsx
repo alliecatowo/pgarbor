@@ -5,12 +5,7 @@ import { Suspense } from "react";
 
 function workspace(host: string | null) {
   const tenant = tenantFor(host);
-  return (
-    <Console
-      identity={tenant?.provider ?? null}
-      pilot={!!tenant?.settings.PGARBOR_PROJECT_TEAMS?.trim()}
-    />
-  );
+  return <Console identity={tenant?.provider ?? null} pilot={!!tenant} />;
 }
 async function HostedWorkspace() {
   return workspace((await headers()).get("host"));

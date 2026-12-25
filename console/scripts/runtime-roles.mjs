@@ -41,6 +41,10 @@ export async function setup(pool, port) {
   const web = new Pool({ connectionString: urls.pgarbor_web });
   try {
     for (const [service, sql] of [
+      [web, "SELECT * FROM pga_capacity_events"],
+      [web, "DELETE FROM pga_activations WHERE false"],
+      [web, "UPDATE pga_capacity SET slots=5 WHERE false"],
+      [worker, "SELECT pga_activate('a','b','c',true)"],
       [worker, "SELECT * FROM pga_tenant"],
       [web, "DELETE FROM pga_tenant WHERE false"],
       [worker, "UPDATE pga_events SET payload_bytes=0 WHERE false"],
