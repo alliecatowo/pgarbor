@@ -668,15 +668,18 @@ pub fn btree_dedup_pages(groups: impl Iterator<Item = u64>, key_size: usize) -> 
         let ids = usize::try_from(ids).unwrap_or(1);
         (if ids > 1 { max_align(base + 6 * ids) } else { base } + LINE_POINTER) as u64
     };
-    let (mut full, mut rest) = (0u64, 0u64);
+    // How many tuples of each length there are: a page takes a whole number of them.
+    let mut tuples = std::collections::BTreeMap::<u64, u64>::new();
     for group in groups {
-        full += group / max_ids;
+        if group >= max_ids {
+            *tuples.entry(posting(max_ids)).or_default() += group / max_ids;
+        }
         if group % max_ids > 0 {
-            rest += posting(group % max_ids);
+            *tuples.entry(posting(group % max_ids)).or_default() += 1;
         }
     }
-    let per_leaf = (leaf / posting(max_ids)).max(1);
-    let leaves = full / per_leaf + ((full % per_leaf) * posting(max_ids) + rest).div_ceil(leaf);
+    let filled: f64 = tuples.iter().map(|(size, n)| *n as f64 / (leaf / size).max(1) as f64).sum();
+    let leaves = (filled - 1e-9).ceil().max(0.0) as u64;
     if leaves == 0 {
         return 1;
     }
