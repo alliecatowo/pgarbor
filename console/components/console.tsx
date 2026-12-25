@@ -194,7 +194,12 @@ function Workspace({
     w.postMessage(job.current);
     return () => worker.current?.terminate();
   }, []);
-  function replace(candidate: Worker, name: string, data: Opened) {
+  function replace(
+    candidate: Worker,
+    name: string,
+    data: Opened,
+    branch?: string,
+  ) {
     const previous = worker.current;
     if (!previous || inFlight.current) {
       candidate.terminate();
@@ -206,9 +211,11 @@ function Workspace({
     previous.terminate();
     setFilename(name);
     setRevision((value) => value + 1);
-    setBranches(data.branches.map((name) => ({ name, from: "" })));
+    const loaded = data.branches.map((name) => ({ name, from: "" }));
+    if (branch) loaded.push({ name: branch, from: "main" });
+    setBranches(loaded);
     setSchema(data.schema);
-    activate("main");
+    activate(branch || "main");
     show([]);
     expand("");
     select(0);
@@ -218,7 +225,7 @@ function Workspace({
       "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' ORDER BY table_name;",
     );
     go("SQL editor");
-    toast.success("Opened a local copy");
+    toast.success(branch ? "Opened " + branch : "Opened a local copy");
   }
   function run(task: Job) {
     if (inFlight.current || fatal || !worker.current) return;
@@ -351,6 +358,7 @@ function Workspace({
             <h2>{page}</h2>
             <div className="grow" />
             <Files
+              pilot={identity && pilot}
               disabled={branchLocked}
               save={() => run({ save: true })}
               replace={replace}

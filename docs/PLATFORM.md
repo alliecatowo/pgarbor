@@ -31,7 +31,7 @@ Read against the [Neon product tour](https://neon.com/docs/introduction), [plan 
 
 ## One environment for many repositories
 
-The [GitHub fixture action](../.github/actions/fixture/README.md) now gives a trusted main-branch workflow a verified database in runner scratch space. It forks the successful same-repository PR revision locally, accounts for the export and cleans up after the job. Shared hosted previews, multi-repo revision sets and automated close reconciliation remain open.
+The [GitHub fixture action](../.github/actions/fixture/README.md) now gives a trusted main-branch workflow a verified database in runner scratch space. It forks the successful same-repository PR revision locally, accounts for the export and cleans up after the job. The Next.js pilot also supports [multi-repository review links](../console/README.md#multi-repository-review-links). Reviewers share pinned PR heads and a starting snapshot. Each gets a separate browser branch. Changes and closures are checked on open. Shared hosted compute, private repositories and webhook reconciliation remain open.
 
 The Octeto-inspired target is an environment per change set. Example: a web PR consumes an API PR that changes a queue worker and its schema. Model a manifest with repository IDs, immutable commit SHAs, service dependency edges, migration checksums, sanitized seed ID, tenant, owner, expiry and spend cap. The local operator can [resolve GitHub revisions](../cloud/README.md#resolve-github-revisions) for allowlisted repos. It forks a database and retires the tracked preview on manual reconciliation. App builds and webhook automation are pending.
 

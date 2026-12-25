@@ -1,3 +1,4 @@
+import { config, pull } from "./reviews.mjs";
 import { chromium, expect } from "@playwright/test";
 import { createServer } from "node:https";
 import { execFileSync } from "node:child_process";
@@ -52,8 +53,10 @@ export async function check({
     GITHUB_CLIENT_ID: "fixture",
     GITHUB_CLIENT_SECRET: "fixture",
     PGARBOR_PROJECT_TEAMS: team.id,
+    PGARBOR_REVIEW_REPOS: config(team.id, organizationId),
   };
   Object.assign(process.env, env);
+  const original = globalThis.fetch;
   let browser, app;
   try {
     const auth = betterAuth({
@@ -62,6 +65,13 @@ export async function check({
       plugins: [...opts.plugins, testUtils()],
     });
     const { test } = await auth.$context;
+    globalThis.fetch = (input, init) => {
+      const url =
+        typeof input === "string" ? input : input.url || String(input);
+      if (url?.startsWith("https://api.github.com/repos/studio/"))
+        return Promise.resolve(Response.json(pull(url)));
+      return original(input, init);
+    };
     app = next({ dev: false, hostname: "127.0.0.1", port });
     execFileSync("pnpm", ["build"], { stdio: "inherit" });
     const handle = app.getRequestHandler();
@@ -143,6 +153,42 @@ export async function check({
     await expect(
       usage.getByText("No verified snapshots in this period."),
     ).toBeVisible();
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page
+      .getByLabel("Pull requests", { exact: true })
+      .fill("studio/api#42 studio/ui#88");
+    await page.getByRole("button", { name: "Create review link" }).click();
+    await expect(page.getByText("studio/ui#88", { exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "Copy link", exact: true }).click();
+    const link = await page.evaluate(() => navigator.clipboard.readText());
+    expect(link.startsWith(origin + "/#review=" + team.id + "/")).toBe(true);
+    const review = await context.newPage();
+    review.on("pageerror", (e) => errors.push(e.message));
+    await review.goto(link);
+    await review
+      .getByRole("button", { name: "Open private branch" })
+      .click({ timeout: 15000 });
+    await expect(
+      review.getByRole("heading", { name: "Browser check.pga" }),
+    ).toBeVisible({ timeout: 15000 });
+    await expect(
+      review
+        .getByText("review-" + link.split("/").pop().slice(0, 8), {
+          exact: true,
+        })
+        .first(),
+    ).toBeVisible();
+    await review.getByRole("button", { name: "Examples" }).click();
+    await review.getByText("Browse varieties").click();
+    await review.getByRole("button", { name: "Run SQL" }).click();
+    await expect(review.getByText("Honeycrisp")).toBeVisible();
+    await page.getByRole("button", { name: "Retire", exact: true }).click();
+    await expect(page.getByText("studio/ui#88", { exact: true })).toHaveCount(
+      0,
+    );
+    await review.goto(link);
+    await expect(review.getByText(/Link unavailable/)).toBeVisible();
+    await review.close();
     await page.getByRole("button", { name: "Files" }).click();
     await page.locator('input[type="file"]').setInputFiles({
       name: "orchard.pga",
@@ -162,6 +208,7 @@ export async function check({
       "Real Next app, test identity, queued project and download passed",
     );
   } finally {
+    globalThis.fetch = original;
     await browser?.close();
     server.closeAllConnections();
     server.close();

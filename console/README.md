@@ -141,3 +141,21 @@ Run `mise run platform projects monitor` with Docker Compose to test the full op
 | ProjectProvisioningFailed | Review the last 15 minutes of worker logs and grant changes. Access revocation can intentionally fail queued work. Never bypass authorization to clear an alert. |
 
 This stack evaluates [alert rules](ops/alerts.yml) locally. Before relying on it for on-call response, configure an Alertmanager route, confirm notification delivery and test persistent storage and retention. Keep this dashboard private to operators. The aggregate view cannot isolate one customer's metrics for forwarding.
+
+### Multi-repository review links
+
+For a coordinated API and UI change, open **Teams → PR reviews**. Choose a ready blank or orchard snapshot and enter `studio/api#42 studio/ui#88`. Create a link, then send it to another team member with export access. Both of you must belong to the team and be an owner or admin of its active organization. Open the link in a fresh tab to see the exact commits and expiry. **Open private branch** replaces that tab's workspace with a local fork. Run SQL there, compare with main and save your work before closing. Repository code and migrations never run automatically.
+
+Operators must apply [004-reviews.sql](migrations/004-reviews.sql), grant the web role SELECT, INSERT, UPDATE (row locking) and DELETE on pga_reviews, enable the team in PGARBOR_PROJECT_TEAMS and supply PGARBOR_REVIEW_REPOS on the server. Replace the example IDs with your organization, team and GitHub numeric identities. Use lowercase public repository names, one rule per team and repository.
+
+```json
+[
+  {"organization":"org_id","team":"team_id","repository":"studio/api","repository_id":"123","repository_owner_id":"789"},
+  {"organization":"org_id","team":"team_id","repository":"studio/ui","repository_id":"456","repository_owner_id":"789"}
+]
+```
+
+- Each team can have five active links with up to five same-repository PRs per link. Forks are excluded. The server calls [GitHub's pull request API](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) without credentials on creation and on each open. Unavailable or rate-limited lookups block the export. Retry later.
+- On open, a changed head or closed PR retires the link. Removing a repository rule or revoking the creator's export access blocks reopening. **Retire** explicitly deletes a link. Already downloaded files and running tabs stay local.
+- Links expire after 24 hours. Expired rows are pruned on the team's next creation. Recovery excludes all links. Creation and retirement appear in project activity. Opening counts as a snapshot export.
+- Run `mise run platform projects browser` from the repository root for an isolated browser drill with local test identities, simulated GitHub responses, PostgreSQL, the worker and the WASM engine.
