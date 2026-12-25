@@ -37,7 +37,7 @@ prefixes (`fix:`, `feat:`, `docs:`, `ci:`) are welcome but not required.
 
 ## Licence
 
-PGArbor is dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Unless you explicitly state otherwise, any contribution you intentionally submit for inclusion is dual-licensed as above, without any additional terms or conditions.
+New first-party work is under the [PolyForm Small Business License 1.0.0](LICENSE). Submit only work you can license on those terms. Identify third-party material and retain its notices. See [licensing](LICENSING.md) for the earlier grants. Separate permission is needed before offering contributed work under additional commercial terms.
 
 ### Check PostgreSQL behavior
 
