@@ -182,7 +182,7 @@ fn partitionwise_nonsplittable_aggregate_preserves_exact_rows() {
 
     let got = seen(
         s,
-        "SELECT a, sum(b), array_agg(distinct c), count(*) FROM pagg_tab_ml GROUP BY a HAVING avg(b) < 3 ORDER BY 1, 2, 3",
+        "SELECT a, sum(b), array_agg(distinct c)::text, count(*) FROM pagg_tab_ml GROUP BY a HAVING avg(b) < 3 ORDER BY 1, 2, 3",
     );
     assert_eq!(
         got,

@@ -113,8 +113,8 @@ fn grouping_sets_keep_literal_constant_sort_and_mixed_agg() {
         WHERE x = 1 AND q1 = 123",
     );
     assert!(
-        got_gs.windows(2).any(|w| w[0] == "->  Sort" && w[1] == "Sort Key: 1"),
-        "expected Sort Key on literal grouping-set key 1: {got_gs:?}"
+        got_gs.windows(2).any(|w| w[0] == "->  Sort" && w[1] == "Sort Key: (1)"),
+        "expected Sort Key on literal grouping-set key (1): {got_gs:?}"
     );
     assert!(rows(
         &mut s,

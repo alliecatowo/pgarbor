@@ -55,6 +55,6 @@ pub(crate) fn gated(plan: LogicalPlan, quals: Vec<BoundExpr>) -> LogicalPlan {
         return plan;
     }
     let (vars, out, rels, level) = (plan.vars.clone(), plan.out.clone(), plan.rels.clone(), plan.level);
-    let node = LogicalNode::Filter(Box::new(LogicalFilter { input: plan, quals }));
+    let node = LogicalNode::Filter(Box::new(LogicalFilter { input: plan, quals, above: None }));
     LogicalPlan { node, vars, out, rels, level }
 }

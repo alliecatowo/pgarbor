@@ -176,9 +176,25 @@ fn drop_create_bulk_insert_mvcc_and_sequence_crash_recovery() {
     execute(&mut w, "CREATE TABLE bulk_ser (id serial PRIMARY KEY, v int NOT NULL)");
     execute(&mut w, "INSERT INTO bulk_ser (v) SELECT generate_series(1, 500)");
 
+    // Explicit-txn bulk INSERT + SAVEPOINT while concurrent RR reader holds snapshot (no DROP yet).
     execute(&mut r, "BEGIN ISOLATION LEVEL REPEATABLE READ");
     assert_eq!(seen(&mut r, "SELECT count(*) FROM bulk_ser"), "500");
 
+    execute(&mut w, "BEGIN");
+    execute(&mut w, "INSERT INTO bulk_ser (v) SELECT generate_series(501, 1500)");
+    execute(&mut w, "SAVEPOINT sp");
+    execute(&mut w, "INSERT INTO bulk_ser (v) SELECT generate_series(1501, 1700)");
+    assert_eq!(seen(&mut w, "SELECT count(*) FROM bulk_ser"), "1700");
+    execute(&mut w, "ROLLBACK TO SAVEPOINT sp");
+    assert_eq!(seen(&mut w, "SELECT count(*) FROM bulk_ser"), "1500");
+    execute(&mut w, "COMMIT");
+
+    // Concurrent reader still sees its old snapshot until it commits.
+    assert_eq!(seen(&mut r, "SELECT count(*) FROM bulk_ser"), "500");
+    execute(&mut r, "COMMIT");
+    assert_eq!(seen(&mut r, "SELECT count(*) FROM bulk_ser"), "1500");
+
+    // Now that reader committed and released AccessShareLock, test DROP + CREATE + bulk serial INSERT cycle.
     execute(&mut w, "BEGIN");
     execute(&mut w, "DROP TABLE bulk_ser");
     execute(&mut w, "CREATE TABLE bulk_ser (id serial PRIMARY KEY, v int NOT NULL)");
@@ -190,8 +206,6 @@ fn drop_create_bulk_insert_mvcc_and_sequence_crash_recovery() {
     assert_eq!(seen(&mut w, "SELECT count(*) FROM bulk_ser"), "1000");
     execute(&mut w, "COMMIT");
 
-    // Concurrent reader still sees its old snapshot until it commits.
-    execute(&mut r, "COMMIT");
     assert_eq!(seen(&mut r, "SELECT count(*) FROM bulk_ser"), "1000");
 
     // Crash reopen preserves sequence durability (sequences are non-transactional across ROLLBACK TO).

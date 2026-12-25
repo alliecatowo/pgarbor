@@ -10,6 +10,11 @@ impl PlannerInfo {
     /// PG `reduce_unique_semijoins`: a semijoin whose right side is one relation with at most one row for each row of the
     /// left side is an inner join.
     pub(crate) fn reduce_unique_semijoins(&mut self, st: &PlannerState) -> Result<()> {
+        // The rows of an UPDATE, DELETE or a locking clause are read again when another transaction changed them, and
+        // that recheck only knows how to ask a semijoin for a partner.
+        if self.p.entries.iter().flatten().any(|e| e.scan().is_some_and(|s| s.with_rowid)) {
+            return Ok(());
+        }
         let mut at = 0;
         while let Some(special) = self.p.specials.get(at) {
             let (kind, x, y) = (special.kind, special.min_left, special.min_right);
@@ -17,12 +22,6 @@ impl PlannerInfo {
                 at += 1;
                 continue;
             };
-            // PG `reduce_unique_semijoins` does not skip DML targets on the outer side (`ctid`/`with_rowid`).
-            // Only skip if the inner relation itself requires a rowid for recheck/locking.
-            if self.p.entry(id).is_some_and(|e| e.scan().is_some_and(|s| s.with_rowid)) {
-                at += 1;
-                continue;
-            }
             let both = x.or(y);
             let mut clauses = self.p.entry(id).map(|e| e.joins.clone()).unwrap_or_default();
             clauses.retain(|c| self.p.clauses[*c].required.within(both));
@@ -190,11 +189,11 @@ mod tests {
         };
         let mut st = PlannerState::new(&ctx);
 
-        // Outer target scan has `with_rowid = true`: unique inner semi-join must still reduce to inner join.
+        // Outer target scan has `with_rowid = true`: keep semijoin so EPQ recheck can look up partners.
         let mut info = build_info(&mut st, true, false, [base_oid, ref_oid])?;
         assert_eq!(info.p.specials.len(), 1);
         info.reduce_unique_semijoins(&st)?;
-        assert!(info.p.specials.is_empty(), "expected outer with_rowid semijoin to reduce to inner join");
+        assert_eq!(info.p.specials.len(), 1, "expected outer with_rowid semijoin to stay a semijoin");
 
         // Inner scan with `with_rowid = true` stays a semi-join.
         let mut info_inner = build_info(&mut st, false, true, [base_oid, ref_oid])?;

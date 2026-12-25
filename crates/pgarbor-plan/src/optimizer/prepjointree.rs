@@ -130,7 +130,7 @@ impl Problem {
                 Ok((Tree::Join { kind, left: Box::new(left), right: Box::new(right), quals, id, list: j.from_list }, visible))
             }
             LogicalNode::Filter(f) => {
-                let LogicalFilter { input, quals } = f.as_ref();
+                let LogicalFilter { input, quals, .. } = f.as_ref();
                 let (input, visible) = self.convert(st, input, next, outer)?;
                 let quals = subplan::process_sublinks_in(st, quals.clone())?;
                 let mut named = outer.clone();
@@ -984,6 +984,9 @@ fn collect_anti_ids(tree: &Tree) -> Relids {
 
 fn top_above_cols(mut lp: &LogicalPlan) -> Option<&[(u32, i16)]> {
     while let LogicalNode::Filter(f) = &lp.node {
+        if f.above.is_some() {
+            return f.above.as_deref();
+        }
         lp = &f.input;
     }
     match &lp.node {
@@ -1169,20 +1172,31 @@ fn tree_same_side(tree: &Tree, a: u32, b: u32) -> bool {
     }
 }
 
+fn peel_single_entry(node: &Tree, target: u32, hoisted: &mut Vec<BoundExpr>) -> bool {
+    match node {
+        Tree::Entry(rt) => *rt == target,
+        Tree::Where { input, quals } => {
+            if peel_single_entry(input, target, hoisted) {
+                hoisted.extend(quals.iter().cloned());
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 fn remove_entry_from_tree(tree: &mut Tree, target: u32, hoisted: &mut Vec<BoundExpr>) -> bool {
     match tree {
         Tree::Entry(_) => false,
-        Tree::Where { input, quals } => {
-            if matches!(input.as_ref(), Tree::Entry(rt) if *rt == target) {
-                hoisted.extend(std::mem::take(quals));
-                return true;
-            }
-            remove_entry_from_tree(input, target, hoisted)
-        }
+        Tree::Where { input, .. } => remove_entry_from_tree(input, target, hoisted),
         Tree::Join { kind, left, right, quals, .. } if *kind == Kind::Inner => {
-            let left_hit = matches!(left.as_ref(), Tree::Entry(rt) if *rt == target);
-            let right_hit = matches!(right.as_ref(), Tree::Entry(rt) if *rt == target);
+            let mut peeled = Vec::new();
+            let left_hit = peel_single_entry(left, target, &mut peeled);
+            let right_hit = !left_hit && peel_single_entry(right, target, &mut peeled);
             if left_hit || right_hit {
+                hoisted.extend(peeled);
                 hoisted.extend(std::mem::take(quals));
                 let kept = if left_hit {
                     std::mem::replace(right.as_mut(), Tree::Entry(0))

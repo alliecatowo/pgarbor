@@ -466,7 +466,7 @@ pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<Log
             (LogicalNode::Scan(s), keep)
         }
         LogicalNode::Filter(f) => {
-            let LogicalFilter { input, quals: fq } = *f;
+            let LogicalFilter { input, quals: fq, .. } = *f;
             let joinish = matches!(
                 input.node,
                 LogicalNode::Scan(_) | LogicalNode::Join(_) | LogicalNode::Filter(_)
@@ -486,7 +486,7 @@ pub(crate) fn distribute(plan: LogicalPlan, quals: Vec<BoundExpr>) -> Result<Log
             }
             let input = distribute(input, down)?;
             (
-                LogicalNode::Filter(Box::new(LogicalFilter { input, quals: fq })),
+                LogicalNode::Filter(Box::new(LogicalFilter { input, quals: fq, above: None })),
                 keep,
             )
         }
@@ -600,6 +600,7 @@ fn wrap_residual(plan: LogicalPlan, residual: Vec<BoundExpr>) -> LogicalPlan {
         node: LogicalNode::Filter(Box::new(LogicalFilter {
             input: plan,
             quals: residual,
+            above: None,
         })),
         vars,
         out,

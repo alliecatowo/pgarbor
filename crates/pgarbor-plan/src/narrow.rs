@@ -45,6 +45,7 @@ pub(crate) fn note_above(st: &PlannerState, plan: &mut LogicalPlan, mut above: V
             note_above(st, &mut j.right, below);
         }
         LogicalNode::Filter(f) => {
+            f.above = Some(above.clone());
             above.extend(columns(&f.quals));
             note_above(st, &mut f.input, above);
         }

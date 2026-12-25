@@ -460,10 +460,24 @@ pub(crate) fn can_split_logical(a: &LogicalAggregate) -> bool {
 /// Whether `keys` covers the full partition key of at least one partitioned base relation read by `lp`.
 /// In that case each partition holds a disjoint subset of the non-NULL group keys (even across outer joins).
 pub(crate) fn key_is_partition_key(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+    key_is_partition_key_inner(st, lp, keys, false)
+}
+
+/// Whether `keys` covers the full partition key of at least one non-nullable partitioned base relation read by `lp`.
+pub(crate) fn key_is_non_nullable_partition_key(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+    key_is_partition_key_inner(st, lp, keys, true)
+}
+
+fn key_is_partition_key_inner(
+    st: &PlannerState,
+    lp: &LogicalPlan,
+    keys: &[BoundExpr],
+    skip_nullable_join_sides: bool,
+) -> bool {
     if keys.is_empty() {
         return false;
     }
-    fn walk(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundExpr]) -> bool {
+    fn walk(st: &PlannerState, lp: &LogicalPlan, keys: &[BoundExpr], skip_nullable_join_sides: bool) -> bool {
         match &lp.node {
             LogicalNode::Scan(scan) => {
                 let ScanSource::Table { table, is_virtual: false } = &scan.source else { return false };
@@ -490,20 +504,37 @@ pub(crate) fn key_is_partition_key(st: &PlannerState, lp: &LogicalPlan, keys: &[
                     .collect();
                 exprs.len() == key.columns.len() && covers(st, keys, &PartNode::join(Some(exprs)))
             }
-            LogicalNode::Join(j) => walk(st, &j.left, keys) || walk(st, &j.right, keys),
-            LogicalNode::Filter(f) => walk(st, &f.input, keys),
-            LogicalNode::Project(p) => walk(st, &p.input, keys),
-            LogicalNode::Sort(s) => walk(st, &s.input, keys),
-            LogicalNode::Limit(l) => walk(st, &l.input, keys),
-            LogicalNode::Distinct(d) => walk(st, &d.input, keys),
-            LogicalNode::Window(w) => walk(st, &w.input, keys),
-            LogicalNode::Aggregate(a) => walk(st, &a.input, keys),
-            LogicalNode::LockRows(l) => walk(st, &l.input, keys),
-            LogicalNode::BindCtes(b) => walk(st, &b.input, keys),
+            LogicalNode::Join(j) => {
+                if !skip_nullable_join_sides {
+                    walk(st, &j.left, keys, false) || walk(st, &j.right, keys, false)
+                } else {
+                    match j.join_type {
+                        crate::plan::JoinType::Left | crate::plan::JoinType::Anti => walk(st, &j.left, keys, true),
+                        crate::plan::JoinType::Right | crate::plan::JoinType::RightAnti => {
+                            walk(st, &j.right, keys, true)
+                        }
+                        crate::plan::JoinType::Full => false,
+                        crate::plan::JoinType::Inner
+                        | crate::plan::JoinType::Semi
+                        | crate::plan::JoinType::RightSemi => {
+                            walk(st, &j.left, keys, true) || walk(st, &j.right, keys, true)
+                        }
+                    }
+                }
+            }
+            LogicalNode::Filter(f) => walk(st, &f.input, keys, skip_nullable_join_sides),
+            LogicalNode::Project(p) => walk(st, &p.input, keys, skip_nullable_join_sides),
+            LogicalNode::Sort(s) => walk(st, &s.input, keys, skip_nullable_join_sides),
+            LogicalNode::Limit(l) => walk(st, &l.input, keys, skip_nullable_join_sides),
+            LogicalNode::Distinct(d) => walk(st, &d.input, keys, skip_nullable_join_sides),
+            LogicalNode::Window(w) => walk(st, &w.input, keys, skip_nullable_join_sides),
+            LogicalNode::Aggregate(a) => walk(st, &a.input, keys, skip_nullable_join_sides),
+            LogicalNode::LockRows(l) => walk(st, &l.input, keys, skip_nullable_join_sides),
+            LogicalNode::BindCtes(b) => walk(st, &b.input, keys, skip_nullable_join_sides),
             LogicalNode::SetOp(_) => false,
         }
     }
-    walk(st, lp, keys)
+    walk(st, lp, keys, skip_nullable_join_sides)
 }
 
 fn keys_hashable(st: &PlannerState, keys: &[BoundExpr]) -> bool {

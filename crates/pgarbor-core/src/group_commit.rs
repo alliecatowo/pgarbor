@@ -171,13 +171,20 @@ fn execute_batch(
     // If no scope has pending ceilings, drop the guard immediately before taking the writer so
     // concurrent `nextval()` calls never block behind this batch's fsync.
     let mut pending_by_scope: BTreeMap<(BranchId, Oid), Vec<(RelId, SequenceState)>> = BTreeMap::new();
-    let mut entries = Some(engine.sequences().lock_entries());
+    let mut entries = if engine.sequences().has_any_pending() {
+        Some(engine.sequences().lock_entries())
+    } else {
+        None
+    };
     if let Some(guard) = entries.as_ref() {
         for &(branch, db) in &scopes {
             let pending = SequenceStore::pending_for(guard, &branch, db, &[]);
             if !pending.is_empty() {
                 pending_by_scope.insert((branch, db), pending);
             }
+        }
+        if pending_by_scope.is_empty() {
+            engine.sequences().refresh_has_any_pending(guard);
         }
     }
     if pending_by_scope.is_empty() {
@@ -578,6 +585,7 @@ fn execute_batch(
                             }
                         }
                     }
+                    engine.sequences().refresh_has_any_pending(&guard);
                     drop(guard);
                 } else {
                     for (i, item) in batch.iter().enumerate() {

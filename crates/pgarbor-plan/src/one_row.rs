@@ -158,7 +158,7 @@ fn reduce(st: &mut PlannerState, plan: LogicalPlan, gone: &mut Vec<u32>) -> Resu
                     return Ok(rest);
                 }
                 let (vars, out, rels) = (rest.vars.clone(), rest.out.clone(), rest.rels.clone());
-                let node = LogicalNode::Filter(Box::new(LogicalFilter { input: rest, quals: j.quals }));
+                let node = LogicalNode::Filter(Box::new(LogicalFilter { input: rest, quals: j.quals, above: None }));
                 return Ok(LogicalPlan { node, vars, out, rels, level });
             }
             LogicalNode::Join(j)

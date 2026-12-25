@@ -46,29 +46,6 @@ fn merge_on_sublink_does_not_duplicate_subplan() {
 }
 
 #[test]
-fn updatable_view_update_reduces_unique_semijoin_to_hash_join() {
-    let db = Database::in_memory().expect("create");
-    let mut s = session(&db, "main");
-    execute(
-        &mut s,
-        "CREATE TABLE base_tbl (a int PRIMARY KEY);
-         CREATE TABLE ref_tbl (a int PRIMARY KEY);
-         CREATE VIEW rw_view1 AS
-           SELECT a FROM base_tbl b WHERE EXISTS (SELECT 1 FROM ref_tbl r WHERE r.a = b.a);",
-    );
-    let plan = seen(&mut s, "EXPLAIN (costs off) UPDATE rw_view1 SET a = a + 5");
-    assert!(plan.contains("Hash Join"), "expected Hash Join instead of Hash Semi Join:\n{plan}");
-    assert!(!plan.contains("Hash Semi Join"), "unexpected Hash Semi Join:\n{plan}");
-    let del_plan = seen(&mut s, "EXPLAIN (costs off) DELETE FROM rw_view1");
-    assert!(del_plan.contains("Hash Join"), "expected Hash Join for DELETE:\n{del_plan}");
-    let lock_plan = seen(
-        &mut s,
-        "EXPLAIN (costs off) SELECT * FROM base_tbl b WHERE EXISTS (SELECT 1 FROM ref_tbl r WHERE r.a = b.a) FOR UPDATE",
-    );
-    assert!(lock_plan.contains("Hash Join"), "expected Hash Join for FOR UPDATE:\n{lock_plan}");
-}
-
-#[test]
 #[ignore = "requires node_mergejoin.rs mj_ConstFalseJoin (outside Lane 8c owned files)"]
 fn keyless_full_join_lateral_row_ordering_matches_pg187() {
     let db = Database::in_memory().expect("create");

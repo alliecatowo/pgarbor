@@ -106,6 +106,42 @@ impl PlannerInfo {
         Ok(())
     }
 
+    fn is_const_lateral(&self, expr: &BoundExpr) -> bool {
+        fn resolve(p: &super::initsplan::Problem, e: &BoundExpr, depth: usize) -> Option<BoundExpr> {
+            if depth > 8 {
+                return None;
+            }
+            let mut ok = true;
+            let out = e
+                .clone()
+                .transform(&mut |node: BoundExpr| -> Result<BoundExpr> {
+                    if let ExprKind::Column(c) = &node.kind {
+                        if c.levels_up == 0 {
+                            let entry = super::relids::NullSets::entry(c.rt_index);
+                            let nullable = p.nulls.joins(c.rt_index);
+                            let has_live_oj = p.specials.iter().any(|s| s.id != 0 && nullable.has(s.id));
+                            if !has_live_oj {
+                                if let Some(comp) = p.computed(entry, c.attnum) {
+                                    if let Some(inner) = resolve(p, &comp.expr, depth + 1) {
+                                        return Ok(inner);
+                                    }
+                                }
+                            }
+                            ok = false;
+                        }
+                    }
+                    Ok(node)
+                })
+                .ok()?;
+            ok.then_some(out)
+        }
+        let Some(resolved) = resolve(&self.p, expr, 0) else {
+            return false;
+        };
+        self.p.relids(&resolved).is_empty()
+            && !resolved.any(&mut |e| matches!(e.kind, ExprKind::Param(_) | ExprKind::SubPlan(_)))
+    }
+
     /// PG `paraminfo_get_equal_hashops`: the values of outer rows that `inner_path` depends on, and whether they are compared
     /// byte by byte.
     fn paraminfo_get_equal_hashops(&self, st: &PlannerState, inner_path: &Path, outer: Relids, inner: Relids, lateral_vars: Vec<BoundExpr>) -> Option<(Vec<BoundExpr>, bool)> {
@@ -130,9 +166,7 @@ impl PlannerInfo {
         for expr in lateral_vars {
             // Do not turn constant lateral placeholders (e.g. `generate_series((1), 1)`) into
             // Memoize cache keys (PG `join.out` 4768).
-            if self.p.relids(&expr).is_empty()
-                && !expr.any(&mut |e| matches!(e.kind, ExprKind::Param(_) | ExprKind::SubPlan(_)))
-            {
+            if self.is_const_lateral(&expr) {
                 continue;
             }
             if memoize_is_volatile(st, &expr) || !super::createplan::can_hash(st, &expr) {

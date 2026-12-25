@@ -195,6 +195,7 @@ fn groupingsets_constant_sort_and_group_keys_match_pg18() {
     let db = Database::in_memory().expect("db");
     let mut s = session(&db, "main");
     execute(&mut s, "CREATE TABLE int8_tbl (q1 int8, q2 int8)");
+    execute(&mut s, "SET enable_hashagg = off");
     let p1 = explain_text(
         &mut s,
         "EXPLAIN (VERBOSE, COSTS OFF)
@@ -206,6 +207,7 @@ fn groupingsets_constant_sort_and_group_keys_match_pg18() {
     assert!(p1.contains("Group Key: (1)"), "expected Group Key: (1):\n{p1}");
     assert!(p1.contains("Sort Key: (1)"), "expected Sort Key: (1):\n{p1}");
 
+    execute(&mut s, "RESET enable_hashagg");
     let p2 = explain_text(
         &mut s,
         "EXPLAIN (COSTS OFF) SELECT 1 AS one GROUP BY rollup(one) ORDER BY one NULLS FIRST",

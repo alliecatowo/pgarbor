@@ -430,6 +430,9 @@ impl<'t> TxnKv<'t> {
                     pending_persist,
                 },
             );
+            if has_pending {
+                engine.sequences().mark_pending();
+            }
             (vals, last_val, has_pending)
         };
         let mut guard = self.txn.session.sequences.lock().unwrap_or_else(|e| e.into_inner());

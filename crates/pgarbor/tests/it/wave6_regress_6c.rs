@@ -149,11 +149,13 @@ fn merge_subplan_explain_and_partition_tableoid() {
          WHEN MATCHED AND t.c > s.cnt THEN
            UPDATE SET (b, c) = (SELECT s.b, s.cnt)",
     );
-    assert!(plan.contains("SubPlan 5"), "unexpected plan:\n{plan}");
-    assert!(plan.contains("InitPlan 4"), "unexpected plan:\n{plan}");
+    assert!(plan.contains("SubPlan 3"), "unexpected plan:\n{plan}");
+    assert!(plan.contains("InitPlan 2"), "unexpected plan:\n{plan}");
+    assert!(plan.contains("SubPlan 4"), "unexpected plan:\n{plan}");
+    assert!(!plan.contains("SubPlan 5"), "unexpected duplicate SubPlan 5:\n{plan}");
     assert!(
-        plan.find("SubPlan 5") < plan.find("InitPlan 4"),
-        "InitPlan 4 should nest inside SubPlan 5:\n{plan}"
+        plan.find("SubPlan 3") < plan.find("InitPlan 2"),
+        "InitPlan 2 should nest inside SubPlan 3:\n{plan}"
     );
 
     for sql in [

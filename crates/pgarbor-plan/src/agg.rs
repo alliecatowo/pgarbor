@@ -410,7 +410,7 @@ pub fn build_aggregate(
         let rels = input.rels.clone();
         let level = input.level;
         LogicalPlan {
-            node: LogicalNode::Filter(Box::new(LogicalFilter { input, quals: below })),
+            node: LogicalNode::Filter(Box::new(LogicalFilter { input, quals: below, above: None })),
             vars,
             out,
             rels,
@@ -532,6 +532,9 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     let part_key_grouped = st.ctx.options.enable_partitionwise_aggregate
         && crate::partition_agg::can_split_logical(a)
         && crate::partition_agg::key_is_partition_key(st, &a.input, &a.group_exprs);
+    let full_partitionwise = st.ctx.options.enable_partitionwise_aggregate
+        && crate::partition_agg::can_split_logical(a)
+        && crate::partition_agg::key_is_non_nullable_partition_key(st, &a.input, &a.group_exprs);
     let parts = Rc::new(Parts {
         level: a.input.level,
         group_exprs: a.group_exprs.clone(),
@@ -567,6 +570,7 @@ pub(crate) fn aggregate_paths(st: &mut PlannerState, lp: &LogicalPlan, a: &Logic
     };
     let mut out = input.next();
     let price_split = merge_ordered
+        && !full_partitionwise
         && st.ctx.options.enable_partitionwise_aggregate
         && !only_hashed
         && hashable
