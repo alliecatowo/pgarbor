@@ -6,8 +6,12 @@
 use pgarbor_catalog::index_am::opclass_family;
 use pgarbor_catalog::model::{IndexKey, RelKind};
 use pgarbor_common::{Oid, Result};
+use pgarbor_sql::binder::context::{BindContext, BindSession, Binder, ExprCtx};
 use pgarbor_sql::binder::rule_walk::{walk_expr, walk_from, walk_range, walk_select};
-use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, ExprKind, FromItem, JoinKind, NullTest, QueryBody, RangeEntry, RangeKind};
+use pgarbor_sql::binder::stored::bind_stored_expr;
+use pgarbor_sql::ir::{BoolOp, BoundExpr, BoundSelect, CoercionForm, ExprKind, FromItem, JoinKind, LockingClause, NullTest, QueryBody, RangeEntry, RangeKind};
+use pgarbor_sql::source::SourceMap;
+use pgarbor_types::catalog_data::CastContext;
 
 use crate::context::PlannerState;
 use crate::join::{collations_agree, equality_families};
@@ -108,6 +112,76 @@ fn column_of(e: &BoundExpr, rt: u32) -> Option<i16> {
     }
 }
 
+/// A plain column or normalized expression key of a unique index.
+enum KeyMatcher {
+    Column(i16),
+    Expr(BoundExpr),
+}
+
+fn normalize_expr(e: &BoundExpr, rt: Option<u32>) -> Option<BoundExpr> {
+    let mut ok = true;
+    let out = e
+        .clone()
+        .transform(&mut |mut x: BoundExpr| {
+            match &mut x.kind {
+                ExprKind::Column(c) => {
+                    if c.levels_up == 0 {
+                        if rt.is_some_and(|want| c.rt_index != want) {
+                            ok = false;
+                        }
+                        c.rt_index = 0;
+                    } else {
+                        ok = false;
+                    }
+                }
+                ExprKind::Cast(c) => {
+                    c.form = CoercionForm::Implicit;
+                    c.plan.context = CastContext::Implicit;
+                }
+                _ => {}
+            }
+            Ok(x)
+        })
+        .ok()?;
+    ok.then_some(out)
+}
+
+fn bind_index_key(st: &PlannerState, table_oid: Oid, key: &IndexKey) -> Option<KeyMatcher> {
+    if let Some(col) = key.column {
+        return Some(KeyMatcher::Column(col));
+    }
+    let stored = key.expr.as_ref()?;
+    let bind_ctx = BindContext {
+        env: st.ctx.env,
+        session: BindSession { database: String::new() },
+        io_config: st.ctx.options.io_config.clone(),
+        statement_timestamp: 0,
+        declared_params: Vec::new(),
+        transform_null_equals: false,
+    };
+    let src = SourceMap::new(&stored.sql);
+    let mut binder = Binder::new(&bind_ctx, &src);
+    let bound = bind_stored_expr(&mut binder, stored, table_oid, ExprCtx::index_expr()).ok()?;
+    Some(KeyMatcher::Expr(normalize_expr(&bound, None)?))
+}
+
+fn matches_key(e: &BoundExpr, rt: u32, key: &KeyMatcher) -> bool {
+    match key {
+        KeyMatcher::Column(n) => column_of(e, rt) == Some(*n),
+        KeyMatcher::Expr(target) => {
+            if is_volatile(e) || e.contains_sublink() {
+                return false;
+            }
+            let rels = expr_relids(e);
+            if rels.is_empty() || rels.iter().any(|r| *r != rt) {
+                return false;
+            }
+            normalize_expr(e, Some(rt))
+                .is_some_and(|n| n.ty == target.ty && n.collation == target.collation && n.kind == target.kind)
+        }
+    }
+}
+
 /// The two sides of a built-in `=`.
 fn equality(q: &BoundExpr) -> Option<(&BoundExpr, &BoundExpr)> {
     match &q.kind {
@@ -119,21 +193,33 @@ fn equality(q: &BoundExpr) -> Option<(&BoundExpr, &BoundExpr)> {
     }
 }
 
-/// The constants the conditions compare the columns of `rt` with, and the collation and operator of each comparison.
-fn constants(quals: &[BoundExpr], rt: u32) -> Vec<(i16, Oid, &BoundExpr, Oid)> {
+/// The constants or stable pseudoconstants the conditions compare the index keys of `rt` with,
+/// along with the key index, collation, expression, and operator OID of each comparison.
+fn key_constants<'q>(quals: &'q [BoundExpr], rt: u32, matchers: &[(&IndexKey, KeyMatcher)]) -> Vec<(usize, Oid, &'q BoundExpr, Oid)> {
     let constant = |e: &BoundExpr| expr_relids(e).is_empty() && !is_volatile(e) && !e.contains_sublink();
-    quals
-        .iter()
-        .filter_map(|q| {
-            let (a, b) = equality(q)?;
-            let ExprKind::Op(o) = &q.kind else { return None };
-            match (column_of(a, rt), column_of(b, rt)) {
-                (Some(n), _) if constant(b) => Some((n, o.op.collation, b, o.op.op)),
-                (_, Some(n)) if constant(a) => Some((n, o.op.collation, a, o.op.op)),
-                _ => None,
+    let mut out = Vec::new();
+    for q in quals {
+        let Some((a, b)) = equality(q) else { continue };
+        let ExprKind::Op(o) = &q.kind else { continue };
+        for (idx, (_, matcher)) in matchers.iter().enumerate() {
+            if matches_key(a, rt, matcher) && constant(b) {
+                out.push((idx, o.op.collation, b, o.op.op));
+            } else if matches_key(b, rt, matcher) && constant(a) {
+                out.push((idx, o.op.collation, a, o.op.op));
             }
-        })
-        .collect()
+        }
+    }
+    out
+}
+
+/// Two self-joined relations can merge only when they carry identical row marks (PG `kmark->markType == rmark->markType`).
+fn same_row_mark(locking: &[LockingClause], a: u32, b: u32) -> bool {
+    let find = |rt: u32| locking.iter().find(|c| c.of.contains(&rt));
+    match (find(a), find(b)) {
+        (None, None) => true,
+        (Some(ma), Some(mb)) => ma.strength == mb.strength && ma.wait == mb.wait,
+        _ => false,
+    }
 }
 
 /// Whether no outer join has one of `a` and `b` on a side where it does not have the other. One of the two is left
@@ -150,15 +236,15 @@ fn same_side(item: &FromItem, a: u32, b: u32) -> bool {
 }
 
 /// Unwrap a plain table range entry or a simple `rls_wrapper` subquery wrapping a single table,
-/// returning `(oid, only, check_as, rls_where)`.
-fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Option<&BoundExpr>)> {
+/// returning `(oid, only, check_as, rls_where, lock)`.
+fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Option<&BoundExpr>, bool)> {
     if e.lateral {
         return None;
     }
     if !e.access.rls_wrapper {
         return match &e.kind {
-            RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } if !e.access.lock => {
-                Some((*oid, *only, e.access.check_as, None))
+            RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } => {
+                Some((*oid, *only, e.access.check_as, None, e.access.lock))
             }
             _ => None,
         };
@@ -186,7 +272,7 @@ fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Op
         return None;
     }
     let [table] = inner.range_table.as_slice() else { return None };
-    if table.lateral || table.access.lock || table.access.rls_wrapper {
+    if table.lateral || table.access.rls_wrapper {
         return None;
     }
     let RangeKind::Relation { oid, only, pseudo: None, sample: None, .. } = &table.kind else { return None };
@@ -196,19 +282,24 @@ fn relation_or_rls_wrapper(e: &RangeEntry) -> Option<(Oid, bool, Option<Oid>, Op
     if !plain_cols {
         return None;
     }
-    Some((*oid, *only, table.access.check_as, inner.where_.as_ref()))
+    Some((*oid, *only, table.access.check_as, inner.where_.as_ref(), e.access.lock || table.access.lock))
 }
 
 /// Whether at most one row of `b` goes with a row of `a`, that row itself.
-fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[BoundExpr]) -> Result<bool> {
+fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[BoundExpr], locking: &[LockingClause]) -> Result<bool> {
     let entry = |rt: u32| (rt as usize).checked_sub(1).and_then(|i| sel.range_table.get(i));
     let (Some(x), Some(y)) = (entry(a), entry(b)) else { return Ok(false) };
-    let (Some((oid, only, check_as_x, rls_x)), Some((oid_y, only_y, check_as_y, rls_y))) =
+    let (Some((oid, only, check_as_x, rls_x, lock_x)), Some((oid_y, only_y, check_as_y, rls_y, lock_y))) =
         (relation_or_rls_wrapper(x), relation_or_rls_wrapper(y))
     else {
         return Ok(false);
     };
-    if (oid, only) != (oid_y, only_y) || check_as_x != check_as_y || rls_x != rls_y || x.access.lock || y.access.lock {
+    if (oid, only) != (oid_y, only_y)
+        || check_as_x != check_as_y
+        || rls_x != rls_y
+        || lock_x != lock_y
+        || !same_row_mark(locking, a, b)
+    {
         return Ok(false);
     }
     let snapshot = st.ctx.env.snapshot();
@@ -216,36 +307,43 @@ fn is_same_row(st: &PlannerState, sel: &BoundSelect, a: u32, b: u32, quals: &[Bo
     if oid < pgarbor_common::FIRST_NORMAL_OID || !plain || !only && !snapshot.inheritance_children(oid).is_empty() {
         return Ok(false);
     }
-    let joined: Vec<(i16, Oid, Oid)> = quals
-        .iter()
-        .filter_map(|q| {
-            let (l, r) = equality(q)?;
-            let same = |l, r| column_of(l, a).filter(|n| column_of(r, b) == Some(*n));
-            let ExprKind::Op(o) = &q.kind else { return None };
-            same(l, r).or_else(|| same(r, l)).map(|n| (n, o.op.collation, o.op.op))
-        })
-        .collect();
-    if joined.is_empty() {
-        return Ok(false);
-    }
-    let (of_a, of_b) = (constants(quals, a), constants(quals, b));
     // PG takes the first index that shows one row of `b`, and then asks `a` for the constants that index needed. An
     // index shows nothing about an equality of another operator family than its key's (`relation_has_unique_index_for`).
+    // Expression keys and degenerate constant-only matches (without join equality) are supported as in PG 18.7.
     let agrees = |k: &IndexKey, collation: Oid, op: Oid| {
         collations_agree(st, k.collation, collation) && opclass_family(st.ctx.env, k.opclass).is_some_and(|f| equality_families(st, op).contains(&f))
     };
-    let equated = |k: &IndexKey, n: i16| joined.iter().any(|j| j.0 == n && agrees(k, j.1, j.2));
     let indexes = snapshot.indexes_of(oid);
-    let proof = indexes.iter().find(|i| {
+    let unique = indexes.iter().any(|i| {
         let keys = i.key_columns();
-        i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()
-            && keys.iter().all(|k| k.column.is_some_and(|n| equated(k, n) || of_b.iter().any(|c| c.0 == n && agrees(k, c.1, c.3))))
-    });
-    let unique = proof.is_some_and(|i| {
-        // A key that the join equates as the index does needs nothing from `a`. Any other key is proved by a constant on
-        // `b`, and `a` must then have the same constant under the same comparison.
-        i.key_columns().iter().filter_map(|k| k.column.map(|n| (k, n))).filter(|(k, n)| !equated(k, *n)).all(|(_, n)| {
-            of_b.iter().filter(|c| c.0 == n).all(|(_, c, v, o)| of_a.iter().any(|(m, d, w, p)| *m == n && c == d && o == p && w.kind == v.kind))
+        if !(i.unique && i.valid && i.immediate && i.predicate.is_none() && !keys.is_empty()) {
+            return false;
+        }
+        let Some(matchers): Option<Vec<(&IndexKey, KeyMatcher)>> =
+            keys.iter().map(|k| bind_index_key(st, oid, k).map(|m| (k, m))).collect()
+        else {
+            return false;
+        };
+        let joined: Vec<(usize, Oid, Oid)> = quals
+            .iter()
+            .filter_map(|q| {
+                let (l, r) = equality(q)?;
+                let ExprKind::Op(o) = &q.kind else { return None };
+                let idx = matchers.iter().position(|(_, m)| {
+                    (matches_key(l, a, m) && matches_key(r, b, m)) || (matches_key(r, a, m) && matches_key(l, b, m))
+                })?;
+                Some((idx, o.op.collation, o.op.op))
+            })
+            .collect();
+        let equated = |idx: usize, k: &IndexKey| joined.iter().any(|j| j.0 == idx && agrees(k, j.1, j.2));
+        let (of_a, of_b) = (key_constants(quals, a, &matchers), key_constants(quals, b, &matchers));
+        matchers.iter().enumerate().all(|(idx, (k, _))| {
+            equated(idx, k)
+                || of_b.iter().any(|(kb, cb, vb, ob)| {
+                    *kb == idx
+                        && agrees(k, *cb, *ob)
+                        && of_a.iter().any(|(ka, ca, va, oa)| *ka == idx && ca == cb && oa == ob && va.kind == vb.kind)
+                })
         })
     });
     if !unique {
@@ -362,7 +460,7 @@ fn replace(st: &mut PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp]
         .range_table
         .get(a as usize - 1)
         .and_then(relation_or_rls_wrapper)
-        .and_then(|(_, _, _, w)| w.cloned());
+        .and_then(|(_, _, _, w, _)| w.cloned());
     if let Some(w) = removed_rls {
         crate::join_removal::preserve_uncorrelated_sublinks(st, &w)?;
     }
@@ -386,6 +484,8 @@ fn replace(st: &mut PlannerState, sel: &mut BoundSelect, pulled: &mut [PulledUp]
     let Some(removed) = sel.range_table.get(a as usize - 1).map(|e| e.access.clone()) else { return Ok(()) };
     if let Some(kept) = sel.range_table.get_mut(b as usize - 1) {
         kept.access.select |= removed.select;
+        kept.access.lock |= removed.lock;
+        kept.access.update |= removed.update;
         kept.access.select_cols.extend(removed.select_cols);
         kept.access.select_cols.sort_unstable();
         kept.access.select_cols.dedup();
@@ -433,14 +533,14 @@ fn rename_pulled(pulled: &mut [PulledUp], rename: &mut pgarbor_sql::binder::rule
 }
 
 /// Turn an `EXISTS` for the very row of a table of `sel` into a join with it.
-fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<PulledUp>) -> Result<bool> {
+fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<PulledUp>, locking: &[LockingClause]) -> Result<bool> {
     let outer = groups_of(sel).swap_remove(0);
     for (i, p) in pulled.iter().enumerate() {
         let ([FromItem::Range(b)], false, true) = (p.from.as_slice(), p.anti, p.below.is_empty()) else { continue };
         let quals = [outer.quals.as_slice(), &p.quals].concat();
         for a in &outer.members {
             // `b` is read beside every join of `sel`.
-            if sel.from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals)? {
+            if sel.from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals, locking)? {
                 let p = pulled.remove(i);
                 sel.from.extend(p.from);
                 let mut all: Vec<BoundExpr> = sel.where_.take().map(split_conjuncts).unwrap_or_default();
@@ -453,15 +553,15 @@ fn join_same_row(st: &PlannerState, sel: &mut BoundSelect, pulled: &mut Vec<Pull
     Ok(false)
 }
 
-fn next_pair(st: &PlannerState, sel: &BoundSelect, pulled: &[PulledUp]) -> Result<Option<(u32, u32)>> {
-    if let Some(found) = pair_of(st, sel, &sel.from, groups_of(sel))? {
+fn next_pair(st: &PlannerState, sel: &BoundSelect, pulled: &[PulledUp], locking: &[LockingClause]) -> Result<Option<(u32, u32)>> {
+    if let Some(found) = pair_of(st, sel, &sel.from, groups_of(sel), locking)? {
         return Ok(Some(found));
     }
     let mut waiting: Vec<&PulledUp> = pulled.iter().collect();
     while let Some(p) = waiting.pop() {
         let mut groups = vec![Group { members: Vec::new(), quals: p.quals.clone() }];
         p.from.iter().for_each(|item| gather(item, 0, &mut groups));
-        if let Some(found) = pair_of(st, sel, &p.from, groups)? {
+        if let Some(found) = pair_of(st, sel, &p.from, groups, locking)? {
             return Ok(Some(found));
         }
         waiting.extend(&p.below);
@@ -502,7 +602,7 @@ fn with_derived(quals: &[BoundExpr]) -> Vec<BoundExpr> {
 }
 
 /// A pair to make one among the groups of the joins `from`.
-fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<Group>) -> Result<Option<(u32, u32)>> {
+fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<Group>, locking: &[LockingClause]) -> Result<Option<(u32, u32)>> {
     for group in groups {
         let mut members = group.members;
         members.sort_unstable();
@@ -510,7 +610,7 @@ fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<
         for (i, a) in members.iter().enumerate() {
             for b in members.iter().skip(i + 1) {
                 pgarbor_common::stack::check()?;
-                if from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals)? {
+                if from.iter().all(|item| same_side(item, *a, *b)) && is_same_row(st, sel, *a, *b, &quals, locking)? {
                     return Ok(Some((*a, *b)));
                 }
             }
@@ -520,7 +620,12 @@ fn pair_of(st: &PlannerState, sel: &BoundSelect, from: &[FromItem], groups: Vec<
 }
 
 /// `sel` without the tables it joins to themselves, `None` if there are none. `pulled` follows.
-pub(crate) fn remove_self_joins(st: &mut PlannerState, sel: &BoundSelect, pulled: &mut Vec<PulledUp>) -> Result<Option<BoundSelect>> {
+pub(crate) fn remove_self_joins(
+    st: &mut PlannerState,
+    sel: &BoundSelect,
+    pulled: &mut Vec<PulledUp>,
+    locking: &[LockingClause],
+) -> Result<Option<BoundSelect>> {
     let mut ranges = Vec::new();
     sel.from.iter().for_each(|item| ranges_of(item, &mut ranges));
     if !st.ctx.options.enable_self_join_elimination || ranges.len() + pulled.len() < 2 {
@@ -531,12 +636,48 @@ pub(crate) fn remove_self_joins(st: &mut PlannerState, sel: &BoundSelect, pulled
     out.from.iter_mut().try_for_each(|item| reduce(item, &above))?;
     let mut changed = false;
     loop {
-        if join_same_row(st, &mut out, pulled)? {
+        if join_same_row(st, &mut out, pulled, locking)? {
             changed = true;
         }
-        let Some((a, b)) = next_pair(st, &out, pulled)? else { break };
+        let Some((a, b)) = next_pair(st, &out, pulled, locking)? else { break };
         replace(st, &mut out, pulled, a, b)?;
         changed = true;
     }
     Ok(changed.then_some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_sql::ir::{LockStrength, LockWait};
+
+    fn lock(rt: u32, strength: LockStrength, wait: LockWait) -> LockingClause {
+        LockingClause { of: vec![rt], strength, wait }
+    }
+
+    #[test]
+    fn same_row_mark_requires_matching_strength_and_wait() {
+        assert!(same_row_mark(&[], 1, 2));
+        assert!(same_row_mark(
+            &[lock(1, LockStrength::Update, LockWait::Block), lock(2, LockStrength::Update, LockWait::Block)],
+            1,
+            2,
+        ));
+        assert!(same_row_mark(
+            &[lock(1, LockStrength::Share, LockWait::NoWait), lock(2, LockStrength::Share, LockWait::NoWait)],
+            1,
+            2,
+        ));
+        assert!(!same_row_mark(
+            &[lock(1, LockStrength::Update, LockWait::Block), lock(2, LockStrength::Share, LockWait::Block)],
+            1,
+            2,
+        ));
+        assert!(!same_row_mark(
+            &[lock(1, LockStrength::Update, LockWait::Block), lock(2, LockStrength::Update, LockWait::NoWait)],
+            1,
+            2,
+        ));
+        assert!(!same_row_mark(&[lock(1, LockStrength::Update, LockWait::Block)], 1, 2));
+    }
 }
