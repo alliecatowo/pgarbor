@@ -106,7 +106,7 @@ export async function serve(folder, port = 0) {
   await mkdir(folder, { recursive: true, mode: 0o700 })
   const dir = await realpath(folder)
   const token = randomBytes(32).toString('hex')
-  let busy = false
+  let busy = false, stopping = false
   let host, origin
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store')
@@ -139,7 +139,10 @@ export async function serve(folder, port = 0) {
     }
     const chunks = []
     try {
+      try {
       for await (const chunk of req) chunks.push(chunk)
+    } catch { return }
+    if (stopping) return fail(503, 'Console is shutting down.')
     } catch {
       if (!res.destroyed) fail(400, 'Incomplete request.')
       return
@@ -159,10 +162,20 @@ export async function serve(folder, port = 0) {
   await new Promise((done, reject) => server.once('error', reject).listen(port, '127.0.0.1', done))
   host = '127.0.0.1:' + server.address().port
   origin = 'http://' + host
-  return { server, origin, token, dir }
+  const shutdown = () => {
+    if (stopping) return
+    stopping = true
+    server.close()
+    // Incomplete requests must not hold the process open forever. The running
+    // execFile keeps Node alive until it completes or reaches its own timeout.
+    const deadline = setTimeout(() => server.closeAllConnections(), 32000)
+    deadline.unref()
+  }
+  return { server, origin, token, dir, shutdown }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const { origin, token, dir } = await serve(process.env.PGARBOR_DIR || join(home, 'data'), Number(process.env.PORT || 0))
+  const { origin, token, dir, shutdown } = await serve(process.env.PGARBOR_DIR || join(home, 'data'), Number(process.env.PORT || 0))
+  for (const signal of ['SIGTERM','SIGINT','SIGHUP']) process.on(signal, shutdown)
   console.log('PGArbor · Local console\nDatabase directory:', dir, '\nOpen this private URL (grants write access):\n' + origin + '/#' + token)
 }

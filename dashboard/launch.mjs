@@ -35,7 +35,8 @@ async function prepare(source) {
 try {
   const dest = await prepare(readFileSync(0, 'utf8'))
   const { serve } = await import(pathToFileURL(join(dest, 'server.mjs')))
-  const { origin, token, dir } = await serve(process.env.PGARBOR_DIR, Number(process.env.PGARBOR_PORT))
+  const { origin, token, dir, shutdown } = await serve(process.env.PGARBOR_DIR, Number(process.env.PGARBOR_PORT))
+  for (const signal of ['SIGTERM','SIGINT','SIGHUP']) process.on(signal, shutdown)
   const url = origin + '/#' + token
   if (output === 'json') console.log(JSON.stringify({ dir, url }))
   else {

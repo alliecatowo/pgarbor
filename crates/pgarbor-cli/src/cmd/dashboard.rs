@@ -43,14 +43,16 @@ pub fn run(ctx: &mut Ctx, args: &DashboardCommand) -> CliResult {
             return Err(CliError::failure(format!("sending dashboard assets: {error}")));
         }
     }
+    let mut stopping = false;
     loop {
         if let Some(status) = child.try_wait().map_err(|e| CliError::io("waiting for dashboard", &e))? {
+            if stopping || signals::shutdown_requested() { return Ok(Exit::OK); }
             return Ok(Exit(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1)));
         }
-        if signals::shutdown_requested() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(Exit::OK);
+        if signals::shutdown_requested() && !stopping {
+            // The console drains the current CLI operation before it exits.
+            stopping = true;
+            signals::send_signal(child.id(), signals::SIGTERM);
         }
         std::thread::sleep(Duration::from_millis(100));
     }
