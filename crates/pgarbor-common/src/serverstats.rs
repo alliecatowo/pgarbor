@@ -37,6 +37,8 @@ pub struct DbStats {
     pub tuples_updated: i64,
     pub tuples_deleted: i64,
     pub deadlocks: i64,
+    pub parallel_workers_to_launch: i64,
+    pub parallel_workers_launched: i64,
     pub sessions: i64,
     pub session_us: i64,
     pub active_us: i64,
@@ -171,6 +173,8 @@ impl ServerStats {
         db.blocks_read += (io.reads + io.local_reads) as i64;
         db.blocks_hit += (io.hits + io.local_hits) as i64;
         db.deadlocks += io.deadlocks as i64;
+        db.parallel_workers_to_launch += io.parallel_workers_to_launch as i64;
+        db.parallel_workers_launched += io.parallel_workers_launched as i64;
         db.session_us += lived.max(0);
         db.active_us += io.active_us as i64;
         db.idle_in_xact_us += io.idle_in_xact_us as i64;

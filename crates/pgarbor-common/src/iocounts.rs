@@ -35,6 +35,9 @@ pub struct IoCounts {
     pub wal_bytes: u64,
     pub wal_syncs: u64,
     pub deadlocks: u64,
+    /// Parallel workers Gather nodes requested and started (PG `pg_stat_database`).
+    pub parallel_workers_to_launch: u64,
+    pub parallel_workers_launched: u64,
     /// Time spent reading pages from the file and writing them to it.
     pub read_ns: u64,
     pub write_ns: u64,
@@ -67,6 +70,8 @@ macro_rules! each_count {
             wal_bytes: $a.wal_bytes.$op($b.wal_bytes),
             wal_syncs: $a.wal_syncs.$op($b.wal_syncs),
             deadlocks: $a.deadlocks.$op($b.deadlocks),
+            parallel_workers_to_launch: $a.parallel_workers_to_launch.$op($b.parallel_workers_to_launch),
+            parallel_workers_launched: $a.parallel_workers_launched.$op($b.parallel_workers_launched),
             read_ns: $a.read_ns.$op($b.read_ns),
             write_ns: $a.write_ns.$op($b.write_ns),
             active_us: $a.active_us.$op($b.active_us),

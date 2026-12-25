@@ -1126,14 +1126,21 @@ fn tells_groups_apart(st: &PlannerState, q: &BoundExpr, keys: &[BoundExpr]) -> R
 
 /// Each path of the input with the conditions of `f` on its rows.
 pub(crate) fn filter_paths(st: &mut PlannerState, f: &LogicalFilter, input: Rel) -> Result<Rel> {
-    let per_row = f.quals.iter().map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
-    let mut share = 1.0;
-    for q in &f.quals {
-        share *= cost::selectivity(q)?;
-    }
-    let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
     // The conditions belong to the block of their input, which is not the current one here.
     let level = f.input.level;
+    let is_gate = |q: &BoundExpr| {
+        let lateral = st.setop_inputs.get(&level) == Some(&true)
+            && q.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
+        !lateral && crate::gating::is_gate(q)
+    };
+    let per_row = f.quals.iter().filter(|q| !is_gate(q)).map(|q| qual_order::per_row(st.ctx.env, &st.subplans, q)).sum::<f64>() * cost::CPU_OPERATOR_COST;
+    let mut share = 1.0;
+    for q in &f.quals {
+        if !is_gate(q) {
+            share *= cost::selectivity(q)?;
+        }
+    }
+    let shown: Rc<Vec<BoundExpr>> = Rc::new(f.quals.clone());
     input.map(|path| {
         let cost = Cost { total: path.cost.total + per_row * path.rows, ..path.cost };
         let quals = Rc::clone(&shown);
@@ -1182,11 +1189,11 @@ fn filter_node(st: &mut PlannerState, child: PlanNode, f_quals: &[BoundExpr], le
     let lateral = st.setop_inputs.get(&level) == Some(&true)
         && predicate.any(&mut |e: &BoundExpr| matches!(&e.kind, ExprKind::Column(c) if c.levels_up > 0));
     let gate = !lateral && crate::gating::is_gate(&predicate);
-    let rows = child.est.rows * cost::selectivity(&predicate)?;
-    // PG `create_gating_plan`: a condition asked once costs no more than the plan below it.
+    // PG `create_gating_plan` / `clausesel.c`: a pseudoconstant condition passes all rows or none,
+    // so it keeps the input's row estimate and costs no more than the plan below it.
     let est = match gate {
-        true => Estimate { rows: rows.round_ties_even().max(1.0), ..child.est },
-        false => cost::cost_node("filter", rows, child.est.width, &[child.est])?,
+        true => child.est,
+        false => cost::cost_node("filter", child.est.rows * cost::selectivity(&predicate)?, child.est.width, &[child.est])?,
     };
     // PG `create_gating_plan` puts no `Result` above a trivial one: the gate becomes its own.
     let mut child = child;

@@ -232,9 +232,12 @@ fn analyze_lines(
     opts: &ExplainOptions,
     session: &ExplainSession,
 ) -> Result<Vec<String>> {
+    let saved_for_cursor = cx.stmt.for_cursor;
+    cx.stmt.for_cursor = false;
     cx.se.options.collect_stats = true;
     let run = run_instrumented(cx, stmt, plan, opts.serialize);
     cx.se.options.collect_stats = false;
+    cx.stmt.for_cursor = saved_for_cursor;
     let (nodes, triggers, execution_ms, serialization) = match run? {
         Some(done) => done,
         None => return Ok(Vec::new()),

@@ -46,7 +46,7 @@ fn memoize_is_volatile(st: &PlannerState, e: &BoundExpr) -> bool {
 /// Which executor nodes can share the rows of the inner side in one hash table: the others keep a table of their own in each
 /// participant.
 fn shares_hash_table(jointype: JoinType) -> bool {
-    matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Semi | JoinType::Anti)
+    matches!(jointype, JoinType::Inner | JoinType::Left | JoinType::Full | JoinType::Semi | JoinType::Anti)
 }
 
 impl PlannerInfo {
