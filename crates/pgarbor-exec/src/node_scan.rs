@@ -56,7 +56,7 @@ use std::rc::Rc;
 use pgarbor_catalog::builtin::relid;
 use pgarbor_catalog::model::common::acl_mode;
 use pgarbor_catalog::row_versions::{RowVersions, FROZEN};
-use pgarbor_catalog::vrel::{scan_limit as vrel_scan_limit, ScanContext, ScanRequest};
+use pgarbor_catalog::vrel::{scan_limit as vrel_scan_limit, scan_stream as vrel_scan_stream, ScanContext, ScanRequest};
 use pgarbor_common::{KvRead, Oid, PgError, Result, RowHeader, SqlState};
 use pgarbor_core::locks::LockMode;
 use pgarbor_core::WaitPolicy;
@@ -757,11 +757,37 @@ struct IndexScanSource {
     cur_done: bool,
     /// Last key read from `cur` (forward `lower` or backward `upper` exclusive re-seek point).
     after: Option<Vec<u8>>,
+    /// Optional row cap passed down via [`RowSource::set_tuple_bound`] (when no filter/recheck/claim).
+    tuple_bound: Option<u64>,
+    /// Live rows emitted so far in this pass (used to size bounded batches).
+    emitted: u64,
+    /// Stale index entries skipped in this pass (ramps batch size back up to `SCAN_BATCH`).
+    stale_seen: u32,
     /// Entries read but not yet consumed, always in emission order (front).
     buf: VecDeque<Entry>,
 }
 
 impl IndexScanSource {
+    /// Entry batch size for the next forward or backward fetch. When a `LIMIT` bound is active
+    /// without post-index filtering, fetch only the remaining needed rows (clamped to `1..=SCAN_BATCH`)
+    /// so `ORDER BY ... DESC LIMIT 1` and `max(id)` probe 1 entry instead of 256.
+    fn batch_cap(&self) -> usize {
+        if self.stale_seen > 0
+            || self.filter.is_some()
+            || !self.tested.is_empty()
+            || self.recheck
+            || self.claim.is_some()
+            || self.trail.is_some()
+        {
+            return SCAN_BATCH;
+        }
+        match self.tuple_bound {
+            Some(bound) => usize::try_from(bound.saturating_sub(self.emitted).max(1))
+                .unwrap_or(SCAN_BATCH)
+                .min(SCAN_BATCH),
+            None => SCAN_BATCH,
+        }
+    }
     /// Evaluate the bounds (module docs) and reset the per-pass cursor.
     fn start(&mut self, ex: &mut Executor) -> Result<()> {
         self.reads = crate::stat_counts::reads(ex, self.index_oid);
@@ -867,7 +893,7 @@ impl IndexScanSource {
     }
 
     /// Next batch of entries of `cur`, starting after `after`. Holds no iterator across calls.
-    fn fetch_batch(&self, ex: &mut Executor) -> Result<Vec<Entry>> {
+    fn fetch_batch(&self, ex: &mut Executor, batch_cap: usize) -> Result<Vec<Entry>> {
         ex.check_interrupts()?;
         let iv = match &self.cur {
             Some(iv) => iv,
@@ -879,16 +905,16 @@ impl IndexScanSource {
         };
         let upper = bound_ref(&iv.end);
         if let Some(view) = ex.cx.stmt.view.as_ref() {
-            return ex.cx.txn.view_scan_vec(view, lower, upper, SCAN_BATCH);
+            return ex.cx.txn.view_scan_vec(view, lower, upper, batch_cap);
         }
         let kv: &dyn KvRead = &*ex.txn();
-        kv_scan_vec(kv, lower, upper, SCAN_BATCH)
+        kv_scan_vec(kv, lower, upper, batch_cap)
     }
 
     /// Next descending batch of entries of `cur`, stopping before `after` (exclusive). Extends past
-    /// `SCAN_BATCH` only to finish a trailing built posting-list run so it can be emitted in
+    /// `batch_cap` only to finish a trailing built posting-list run so it can be emitted in
     /// ascending row order without splitting across batches. Returns `(entries, short)`.
-    fn fetch_batch_rev(&self, ex: &mut Executor) -> Result<(Vec<Entry>, bool)> {
+    fn fetch_batch_rev(&self, ex: &mut Executor, batch_cap: usize) -> Result<(Vec<Entry>, bool)> {
         ex.check_interrupts()?;
         let iv = match &self.cur {
             Some(iv) => iv,
@@ -900,13 +926,13 @@ impl IndexScanSource {
             None => bound_ref(&iv.end),
         };
         let txn = &*ex.txn();
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(batch_cap.min(SCAN_BATCH));
         let mut tail_posting: Option<Vec<u8>> = None;
         let mut checked = 0u32;
         let mut short = true;
         for item in txn.scan_rev(lower, upper)? {
             let entry = item?;
-            if out.len() >= SCAN_BATCH {
+            if out.len() >= batch_cap {
                 match &tail_posting {
                     Some(prefix) if index_key::posting(&entry.0, &entry.1) == Some(prefix.as_slice()) => {
                         checked = checked.wrapping_add(1);
@@ -921,7 +947,7 @@ impl IndexScanSource {
                 }
             }
             out.push(entry);
-            if out.len() == SCAN_BATCH {
+            if out.len() == batch_cap {
                 tail_posting = out
                     .last()
                     .and_then(|e| index_key::posting(&e.0, &e.1).map(<[u8]>::to_vec));
@@ -963,7 +989,7 @@ impl IndexScanSource {
                 // runs in ascending row order, then reverse into emission order.
                 loop {
                     let pages = crate::stat_counts::mark_pages();
-                    let batch = self.fetch_batch(ex)?;
+                    let batch = self.fetch_batch(ex, SCAN_BATCH)?;
                     pages.count(&self.reads, Some(&self.td));
                     let short = batch.len() < SCAN_BATCH;
                     if let Some(last) = batch.last() {
@@ -979,8 +1005,9 @@ impl IndexScanSource {
                 ascending_postings(entries);
                 entries.reverse();
             } else if self.backward {
+                let batch_cap = self.batch_cap();
                 let pages = crate::stat_counts::mark_pages();
-                let (mut batch, short) = self.fetch_batch_rev(ex)?;
+                let (mut batch, short) = self.fetch_batch_rev(ex, batch_cap)?;
                 pages.count(&self.reads, Some(&self.td));
                 self.cur_done = short;
                 if let Some(last) = batch.last() {
@@ -989,10 +1016,11 @@ impl IndexScanSource {
                 ascending_postings(&mut batch);
                 self.buf.extend(batch);
             } else {
+                let batch_cap = self.batch_cap();
                 let pages = crate::stat_counts::mark_pages();
-                let batch = self.fetch_batch(ex)?;
+                let batch = self.fetch_batch(ex, batch_cap)?;
                 pages.count(&self.reads, Some(&self.td));
-                self.cur_done = batch.len() < SCAN_BATCH;
+                self.cur_done = batch.len() < batch_cap;
                 if let Some(last) = batch.last() {
                     self.after = Some(last.0.clone());
                 }
@@ -1071,7 +1099,10 @@ impl IndexScanSource {
                     crate::stat_counts::add(&self.reads, |c| &c.fetched);
                     row
                 }
-                None => return Ok(None), // stale index entry
+                None => {
+                    self.stale_seen = self.stale_seen.saturating_add(1);
+                    return Ok(None); // stale index entry
+                }
             },
         };
         if passes.is_none() && !self.row_passes(ex, &row)? {
@@ -1222,6 +1253,11 @@ impl RowSource for IndexScanSource {
         self.filter.as_ref().map(|_| self.removed)
     }
 
+    fn set_tuple_bound(&mut self, _ex: &mut Executor, bound: Option<u64>) -> Result<()> {
+        self.tuple_bound = bound;
+        Ok(())
+    }
+
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
         self.started = false;
         self.locked = false;
@@ -1233,6 +1269,8 @@ impl RowSource for IndexScanSource {
         self.cur = None;
         self.cur_done = false;
         self.after = None;
+        self.emitted = 0;
+        self.stale_seen = 0;
         self.buf.clear();
         self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
@@ -1388,6 +1426,9 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
         cur: None,
         cur_done: false,
         after: None,
+        tuple_bound: None,
+        emitted: 0,
+        stale_seen: 0,
         buf: VecDeque::new(),
     })
 }
@@ -1395,6 +1436,136 @@ fn index_scan_source(n: &IndexScan, b: &mut BuildCtx) -> Result<IndexScanSource>
 // ---------------------------------------------------------------------------------------------
 // VirtualScan
 // ---------------------------------------------------------------------------------------------
+
+/// Pure predicate subset evaluated inside `vrel_scan_stream` without mutably borrowing
+/// `Executor`, allowing filtered `LIMIT` queries on virtual catalogs to stop early.
+enum PureQual {
+    Const(Option<bool>),
+    BoolCol(usize),
+    IsNull { col: usize, negated: bool },
+    Eq { col: usize, ty: TypeId, val: Datum, collation: Oid, negated: bool },
+    And(Vec<PureQual>),
+    Or(Vec<PureQual>),
+    Not(Box<PureQual>),
+}
+
+impl PureQual {
+    fn eval_three(&self, env: &dyn TypeEnv, row: &[Datum]) -> Result<Option<bool>> {
+        match self {
+            PureQual::Const(b) => Ok(*b),
+            PureQual::BoolCol(col) => match row.get(*col) {
+                Some(Datum::Bool(b)) => Ok(Some(*b)),
+                Some(Datum::Null) => Ok(None),
+                other => Err(PgError::internal(format!("expected bool datum in virtual scan filter, got {other:?}"))),
+            },
+            PureQual::IsNull { col, negated } => {
+                let is_null = row.get(*col).is_some_and(Datum::is_null);
+                Ok(Some(if *negated { !is_null } else { is_null }))
+            }
+            PureQual::Eq { col, ty, val, collation, negated } => {
+                if val.is_null() {
+                    return Ok(None);
+                }
+                let lhs = row
+                    .get(*col)
+                    .ok_or_else(|| PgError::internal(format!("input reference {col} out of range")))?;
+                if lhs.is_null() {
+                    return Ok(None);
+                }
+                let eq = with_collation(env, *collation, |env| cmp_datums(env, *ty, lhs, val))? == Ordering::Equal;
+                Ok(Some(if *negated { !eq } else { eq }))
+            }
+            PureQual::And(args) => {
+                let mut saw_null = false;
+                for arg in args {
+                    match arg.eval_three(env, row)? {
+                        Some(false) => return Ok(Some(false)),
+                        Some(true) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null { None } else { Some(true) })
+            }
+            PureQual::Or(args) => {
+                let mut saw_null = false;
+                for arg in args {
+                    match arg.eval_three(env, row)? {
+                        Some(true) => return Ok(Some(true)),
+                        Some(false) => {}
+                        None => saw_null = true,
+                    }
+                }
+                Ok(if saw_null { None } else { Some(false) })
+            }
+            PureQual::Not(inner) => Ok(inner.eval_three(env, row)?.map(|b| !b)),
+        }
+    }
+
+    fn matches(&self, env: &dyn TypeEnv, row: &[Datum]) -> Result<bool> {
+        Ok(self.eval_three(env, row)? == Some(true))
+    }
+}
+
+fn is_pure_scalar_eq_type(oid: Oid) -> bool {
+    use pgarbor_types::oids;
+    matches!(
+        oid,
+        oids::OID | oids::INT2 | oids::INT4 | oids::INT8 | oids::BOOL | oids::CHAR | oids::TEXT | oids::NAME
+    )
+}
+
+fn compile_pure_qual(ex: &mut Executor, expr: &BoundExpr) -> Option<PureQual> {
+    match &expr.kind {
+        IrKind::Const(Datum::Bool(b)) => Some(PureQual::Const(Some(*b))),
+        IrKind::Const(Datum::Null) => Some(PureQual::Const(None)),
+        IrKind::InputRef(i) if expr.ty == TypeId::BOOL => Some(PureQual::BoolCol(*i as usize)),
+        IrKind::NullTest(nt) if !nt.row_semantics => match &nt.arg.kind {
+            IrKind::InputRef(i) => Some(PureQual::IsNull { col: *i as usize, negated: !nt.is_null }),
+            _ => None,
+        },
+        IrKind::Bool(b) => match b.op {
+            pgarbor_sql::ir::BoolOp::And => {
+                let args = b.args.iter().map(|a| compile_pure_qual(ex, a)).collect::<Option<Vec<_>>>()?;
+                Some(PureQual::And(args))
+            }
+            pgarbor_sql::ir::BoolOp::Or => {
+                let args = b.args.iter().map(|a| compile_pure_qual(ex, a)).collect::<Option<Vec<_>>>()?;
+                Some(PureQual::Or(args))
+            }
+            pgarbor_sql::ir::BoolOp::Not => {
+                let inner = compile_pure_qual(ex, b.args.first()?)?;
+                Some(PureQual::Not(Box::new(inner)))
+            }
+        },
+        IrKind::Op(op) if op.op.op < 16384 && op.op.strict && op.args.len() == 2 => {
+            let negated = match op.op.name.as_str() {
+                "=" => false,
+                "<>" => true,
+                _ => return None,
+            };
+            let (lhs, rhs) = (&op.args[0], &op.args[1]);
+            let (col, col_ty, val_expr) = match (&lhs.kind, &rhs.kind) {
+                (IrKind::InputRef(i), IrKind::Const(_) | IrKind::Param(_)) => (*i as usize, lhs.ty, rhs),
+                (IrKind::Const(_) | IrKind::Param(_), IrKind::InputRef(i)) => (*i as usize, rhs.ty, lhs),
+                _ => return None,
+            };
+            let text_pair = matches!(col_ty.oid, pgarbor_types::oids::TEXT | pgarbor_types::oids::NAME)
+                && matches!(val_expr.ty.oid, pgarbor_types::oids::TEXT | pgarbor_types::oids::NAME);
+            if !is_pure_scalar_eq_type(col_ty.oid) || (col_ty != val_expr.ty && !text_pair) {
+                return None;
+            }
+            let val = eval(ex, val_expr, &[]).ok()?;
+            Some(PureQual::Eq {
+                col,
+                ty: if text_pair { TypeId::TEXT } else { col_ty },
+                val,
+                collation: op.op.collation,
+                negated,
+            })
+        }
+        _ => None,
+    }
+}
 
 struct VirtualScanSource {
     oid: Oid,
@@ -1410,6 +1581,8 @@ struct VirtualScanSource {
     filter: Option<BoundExpr>,
     /// Optional row cap passed down via [`RowSource::set_tuple_bound`] (when no filter/index/bitmap/CTID).
     limit: Option<usize>,
+    /// True when `load()` already evaluated `filter` while streaming up to `limit` matching rows.
+    filter_applied: bool,
     locked: bool,
     loaded: bool,
     /// The rows read so far, when the scan also goes backwards.
@@ -1424,6 +1597,7 @@ impl VirtualScanSource {
             lock_virtual_relation(ex, self.oid)?;
             self.locked = true;
         }
+        self.filter_applied = false;
         let mut eq: Vec<(usize, Datum)> = Vec::with_capacity(self.eq_filters.len());
         // The position of a row is its place among all rows.
         let numbered = self.system.contains(&CTID);
@@ -1449,20 +1623,79 @@ impl VirtualScanSource {
         } else if let Some(rows) = crate::large_object::catalog_rows(&crate::large_object::AsOfStatement::new(&*ex.cx), self.oid)? {
             rows
         } else {
-            let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
-            let env = ex.cx.se.env.as_of_snapshot();
-            let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
-            let cap = if self.index.is_none()
+            if self.index.is_none()
                 && self.bitmap.is_none()
-                && self.filter.is_none()
-                && !numbered
-                && eq.len() == self.eq_filters.len()
+                && self.system.is_empty()
+                && self.filter.is_some()
+                && self.limit.is_some()
             {
-                self.limit
+                let limit = self.limit.unwrap_or(0);
+                if limit == 0 {
+                    self.filter_applied = true;
+                    Vec::new()
+                } else {
+                    let filter_expr = self.filter.clone();
+                    let pure = filter_expr.as_ref().and_then(|f| compile_pure_qual(ex, f));
+                    if let Some(pure) = pure {
+                        let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+                        let env = ex.cx.se.env.as_of_snapshot();
+                        let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
+                        let width = self.width;
+                        let mut matched = Vec::with_capacity(limit.min(64));
+                        let mut stream_err: Option<PgError> = None;
+                        let stream_res = vrel_scan_stream(&ctx, self.oid, &ScanRequest { eq }, &mut |row| {
+                            if row.len() != width {
+                                stream_err = Some(PgError::internal(format!(
+                                    "virtual relation produced a row of {} values, expected {width}",
+                                    row.len(),
+                                )));
+                                return Ok(std::ops::ControlFlow::Break(()));
+                            }
+                            match pure.matches(env.as_ref(), &row) {
+                                Ok(true) => {
+                                    matched.push(row);
+                                    if matched.len() >= limit {
+                                        Ok(std::ops::ControlFlow::Break(()))
+                                    } else {
+                                        Ok(std::ops::ControlFlow::Continue(()))
+                                    }
+                                }
+                                Ok(false) => Ok(std::ops::ControlFlow::Continue(())),
+                                Err(e) => {
+                                    stream_err = Some(e);
+                                    Ok(std::ops::ControlFlow::Break(()))
+                                }
+                            }
+                        });
+                        if let Some(e) = stream_err {
+                            return Err(e);
+                        }
+                        stream_res?;
+                        self.filter_applied = true;
+                        matched
+                    } else {
+                        let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+                        let env = ex.cx.se.env.as_of_snapshot();
+                        let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
+                        vrel_scan_limit(&ctx, self.oid, &ScanRequest { eq }, None)?
+                    }
+                }
             } else {
-                None
-            };
-            vrel_scan_limit(&ctx, self.oid, &ScanRequest { eq }, cap)?
+                let info = ExecSessionInfo::new(&ex.cx.se, &*ex.cx.txn);
+                let env = ex.cx.se.env.as_of_snapshot();
+                let ctx = ScanContext { env: &env, session: &info, io_config: &ex.cx.se.io };
+                let cap = if self.index.is_none()
+                    && self.bitmap.is_none()
+                    && self.filter.is_none()
+                    && !numbered
+                    && eq.len() == self.eq_filters.len()
+                {
+                    self.limit
+                } else {
+                    None
+                };
+                vrel_scan_limit(&ctx, self.oid, &ScanRequest { eq }, cap)?
+            }
         };
         if !self.system.is_empty() {
             self.add_system_columns(ex, &mut rows, is_sequence)?;
@@ -1539,7 +1772,7 @@ impl RowSource for VirtualScanSource {
                     self.width + self.system.len()
                 )));
             }
-            if eval_opt_qual(ex, &self.filter, &row)? {
+            if self.filter_applied || eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
         }
@@ -1552,6 +1785,7 @@ impl RowSource for VirtualScanSource {
 
     fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
         self.loaded = false;
+        self.filter_applied = false;
         self.buf.clear();
         self.trail = self.trail.take().map(|_| Trail::new());
         Ok(())
@@ -1565,7 +1799,7 @@ impl RowSource for VirtualScanSource {
     fn prev(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         while let Some(row) = self.trail.as_mut().and_then(Trail::prev) {
             ex.tick(&mut self.counter)?;
-            if eval_opt_qual(ex, &self.filter, &row)? {
+            if self.filter_applied || eval_opt_qual(ex, &self.filter, &row)? {
                 return Ok(Some(row));
             }
         }
@@ -1633,6 +1867,7 @@ pub(crate) fn build_catalog_bitmap_scan(node: &PlanNode, n: &pgarbor_plan::plan:
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: pgarbor_plan::system_index::all_of(conditions),
         limit: None,
+        filter_applied: false,
         locked: false,
         loaded: false,
         trail: None,
@@ -1654,6 +1889,7 @@ fn build_catalog_index_scan(node: &PlanNode, n: &IndexScan, b: &mut BuildCtx) ->
         eq_filters: pgarbor_plan::system_index::equality_hints(&conditions),
         filter: n.filter.clone(),
         limit: None,
+        filter_applied: false,
         locked: false,
         loaded: false,
         trail: None,
@@ -1684,6 +1920,7 @@ pub fn build_virtual_scan(node: &PlanNode, n: &VirtualScan, b: &mut BuildCtx) ->
         eq_filters: n.eq_filters.clone(),
         filter: n.filter.clone(),
         limit: None,
+        filter_applied: false,
         locked: false,
         loaded: false,
         trail: None,
@@ -1876,6 +2113,36 @@ mod tests {
             assert_eq!(op.next(ex)?, None);
             op.rescan(ex, &[])?;
             assert_eq!(op.next(ex)?, None);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn virtual_scan_streams_filtered_limit_one() -> Result<()> {
+        with_exec(|ex| {
+            let before = pgarbor_catalog::vrel::rows_produced_on_this_thread();
+            let mut op = VirtualScanSource {
+                oid: relid::PG_PROC,
+                index: None,
+                width: pgarbor_catalog::builtin::system_rel(relid::PG_PROC).unwrap().columns.len(),
+                system: Vec::new(),
+                bitmap: None,
+                eq_filters: Vec::new(),
+                filter: Some(BoundExpr { kind: ExprKind::Const(Datum::Bool(true)), ty: TypeId::BOOL, collation: 0 }),
+                limit: None,
+                filter_applied: false,
+                locked: false,
+                loaded: false,
+                trail: None,
+                buf: VecDeque::new(),
+                counter: 0,
+            };
+            op.set_tuple_bound(ex, Some(1))?;
+            let first = op.next(ex)?;
+            assert!(first.is_some());
+            assert_eq!(op.next(ex)?, None);
+            let produced = pgarbor_catalog::vrel::rows_produced_on_this_thread() - before;
+            assert_eq!(produced, 1);
             Ok(())
         })
     }
