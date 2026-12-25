@@ -190,6 +190,9 @@ importers:
       geist:
         specifier: ^1.10.0
         version: 1.10.0(next@16.5.3(@babel/core@7.29.21(supports-color@7.2.0))(@opentelemetry/api@1.9.1)(@playwright/test@1.66.0)(@types/node@24.19.5)(react-dom@19.3.1(react@19.3.1))(react@19.3.1))
+      jose:
+        specifier: 6.3.1
+        version: 6.3.1
       lucide-react:
         specifier: ^1.96.0
         version: 1.96.0(@types/react@19.3.4)(react@19.3.1)

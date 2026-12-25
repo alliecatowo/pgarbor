@@ -31,6 +31,8 @@ Read against the [Neon product tour](https://neon.com/docs/introduction), [plan 
 
 ## One environment for many repositories
 
+The [GitHub fixture action](../.github/actions/fixture/README.md) now gives a trusted main-branch workflow a verified database in runner scratch space. It forks the successful same-repository PR revision locally, accounts for the export and cleans up after the job. Shared hosted previews, multi-repo revision sets and automated close reconciliation remain open.
+
 The Octeto-inspired target is an environment per change set. Example: a web PR consumes an API PR that changes a queue worker and its schema. Model a manifest with repository IDs, immutable commit SHAs, service dependency edges, migration checksums, sanitized seed ID, tenant, owner, expiry and spend cap. The local operator can [resolve GitHub revisions](../cloud/README.md#resolve-github-revisions) for allowlisted repos. It forks a database and retires the tracked preview on manual reconciliation. App builds and webhook automation are pending.
 
 1. **Commit A · reconcile GitHub events.** Authenticate installations by tenant. Verify signed deliveries, reject forks by default, deduplicate event IDs, resolve exact heads and require explicit approval before executing repository code. A PR edited during build must never inherit a stale green result.
