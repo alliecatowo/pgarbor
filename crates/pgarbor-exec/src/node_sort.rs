@@ -548,6 +548,16 @@ impl RowSource for SortOp {
     fn scan_counters(&self) -> ScanCounters {
         ScanCounters { sort: self.report, ..ScanCounters::default() }
     }
+
+    fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+        // Pass partial aggregate states through when Sort sits between Gather Merge and Partial
+        // HashAggregate; AggregateOp::combine orders the combined groups by its merge keys, while
+        // Instrumented::take_partial records loops, rows, buffers, and timing on this Sort node.
+        if self.limit.is_some() {
+            return Ok(None);
+        }
+        self.input.take_partial(ex)
+    }
 }
 
 pub fn build_sort(node: &PlanNode, n: &SortNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
@@ -1096,5 +1106,60 @@ mod tests {
             Ok(())
         })
         .expect("scrollable external sort");
+    }
+
+    struct PartialTestSource {
+        called: std::rc::Rc<Cell<usize>>,
+    }
+
+    impl RowSource for PartialTestSource {
+        fn next(&mut self, _ex: &mut Executor) -> Result<Option<Row>> {
+            Ok(None)
+        }
+        fn rescan(&mut self, _ex: &mut Executor, _params: &[Datum]) -> Result<()> {
+            Ok(())
+        }
+        fn take_partial(&mut self, _ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
+            self.called.set(self.called.get() + 1);
+            Ok(Some(Vec::new()))
+        }
+    }
+
+    #[test]
+    fn sort_take_partial_passes_through_only_without_limit() -> Result<()> {
+        with_work_mem("64kB", |ex| {
+            let called = std::rc::Rc::new(Cell::new(0usize));
+            let mut unlimited = SortOp {
+                locks: Vec::new(),
+                current: None,
+                input: Box::new(PartialTestSource { called: std::rc::Rc::clone(&called) }),
+                keys: Vec::new(),
+                limit: None,
+                rows: Vec::new(),
+                spilled: None,
+                spill_disk: SpillDiskUsage::new(),
+                rewinds: false,
+                scrollable: false,
+                walk: Walk::default(),
+                filled: false,
+                filled_epoch: 0,
+                filled_no_params: true,
+                cur_no_params: true,
+                ticks: 0,
+                measured: None,
+                report: None,
+            };
+            assert!(unlimited.take_partial(ex)?.is_some());
+            assert_eq!(called.get(), 1);
+
+            let mut limited = SortOp {
+                limit: Some(5),
+                input: Box::new(PartialTestSource { called: std::rc::Rc::clone(&called) }),
+                ..unlimited
+            };
+            assert!(limited.take_partial(ex)?.is_none());
+            assert_eq!(called.get(), 1);
+            Ok(())
+        })
     }
 }

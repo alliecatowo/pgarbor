@@ -325,7 +325,13 @@ pub(crate) fn generate_gather_paths_for_rel(st: &PlannerState, rel: &mut Rel, ov
             |best| best.rows,
         )
     };
-    rel.add(make_gather_path(st, &cheapest_partial, rows, false));
+    if !cheapest_partial.order.is_empty() {
+        if let Some(gm) = make_gather_merge_path(st, &cheapest_partial, rows, cheapest_partial.order.clone()) {
+            rel.add(gm);
+        }
+    } else {
+        rel.add(make_gather_path(st, &cheapest_partial, rows, false));
+    }
 }
 
 /// Construct a native unordered `Gather` [`Path`].
@@ -581,6 +587,7 @@ pub(crate) fn create_ordered_paths(
         for path in &input.partial {
             let given = input.equal.presorted(&path.order, &keys);
             if given == keys.len() {
+                out.add_partial(Path::clone(path));
                 let total_rows = clamp_rows(path.rows * get_parallel_divisor(st, path.workers));
                 if let Some(gm) = make_gather_merge_path(st, path, total_rows, keys.clone()) {
                     out.add(gm);
@@ -592,6 +599,7 @@ pub(crate) fn create_ordered_paths(
                 continue;
             }
             let sorted = Rc::new(crate::upper::sort_path(st, lp, path, &keys, presorted, kept)?);
+            out.add_partial(Path::clone(&sorted));
             let total_rows = clamp_rows(sorted.rows * get_parallel_divisor(st, sorted.workers));
             if let Some(gm) = make_gather_merge_path(st, &sorted, total_rows, keys.clone()) {
                 out.add(gm);
@@ -683,8 +691,9 @@ pub(crate) struct PartialAggChoice {
 
 /// PG `gather_grouping_paths` (src/backend/optimizer/plan/planner.c:7930).
 ///
-/// Chooses `Gather` (and `Gather Merge` when `Sort` sits *below* `Partial GroupAggregate`, never
-/// between `Partial` and `Gather Merge`, because `Sort` does not implement `take_partial`).
+/// Chooses `Gather`, `Gather Merge` when `Sort` sits below `Partial GroupAggregate`, and
+/// `Gather Merge -> Sort -> Partial HashAggregate` when a hashed partial path is unsorted
+/// (`SortOp::take_partial` passes partial aggregate states through while keeping stats aligned).
 ///
 /// Each entry in `partials` is `(raw_input_path, partial_strategy, partial_est, disabled, order, has_sort_below)`
 /// so `raw_input_path` retains its true scan/join estimate when built below `Partial`.
@@ -726,6 +735,34 @@ pub(crate) fn gather_grouping_paths(
         if has_sort_below && !order.is_empty() {
             let p_cost = Cost { startup: partial_est.startup_cost, total: partial_est.total_cost };
             let (disabled, gm_cost) = gather_merge_cost(st, workers, total_groups, partial_disabled, p_cost);
+            let gm_est = Estimate {
+                startup_cost: gm_cost.startup,
+                total_cost: gm_cost.total,
+                rows: total_groups,
+                width: partial_est.width,
+            };
+            out.push(PartialAggChoice {
+                input: raw_input,
+                partial_strategy,
+                partial_est,
+                gather_est: gm_est,
+                workers,
+                is_merge: true,
+                merge_order: order,
+                disabled,
+            });
+        } else if partial_strategy == AggStrategy::Hashed && !order.is_empty() {
+            // Gather Merge -> Sort -> Partial HashAggregate (parallel::insert_partial_agg_sort
+            // materializes the Sort node between Gather Merge and Partial HashAggregate).
+            let sort_size = crate::scan_cost::SortSize {
+                rows: partial_est.rows.max(1.0),
+                width: f64::from(partial_est.width),
+                kept: None,
+                memory: st.ctx.options.work_mem,
+            };
+            let sorted_cost = Cost { startup: partial_est.total_cost, total: partial_est.total_cost }.sorted(sort_size);
+            let sort_disabled = partial_disabled + u32::from(!st.ctx.options.enable_sort);
+            let (disabled, gm_cost) = gather_merge_cost(st, workers, total_groups, sort_disabled, sorted_cost);
             let gm_est = Estimate {
                 startup_cost: gm_cost.startup,
                 total_cost: gm_cost.total,
@@ -873,7 +910,7 @@ pub(crate) fn create_partial_grouping_paths(
             rows: partial_groups,
             width: width as u32,
         };
-        partials.push((Path::clone(cheapest_partial), AggStrategy::Hashed, partial_est, est.disabled_nodes, Vec::new(), false));
+        partials.push((Path::clone(cheapest_partial), AggStrategy::Hashed, partial_est, est.disabled_nodes, keys.to_vec(), false));
     }
 
     Ok(gather_grouping_paths(st, partials))
@@ -920,7 +957,7 @@ pub(crate) fn add_partial_grouping_paths(
         if keys.is_empty() {
             strategies.push(AggStrategy::Plain);
         } else {
-            if can_hash {
+            if can_hash && !(choice.is_merge && choice.partial_strategy == AggStrategy::Hashed) {
                 strategies.push(AggStrategy::Hashed);
             }
             if can_sort && choice.is_merge {
@@ -1386,6 +1423,35 @@ mod tests {
         assert!(rel.partial.is_empty());
         assert!(!rel.consider_parallel);
         assert!((rel.cheapest()?.cost.total - 41.0).abs() < 1e-9);
+        Ok(())
+    }
+
+    #[test]
+    fn gather_grouping_paths_emits_gather_merge_sort_for_partial_hashagg() -> Result<()> {
+        let (_kv, env) = testing::bootstrapped()?;
+        let mut opts = PlanOptions::default();
+        opts.parallel.workers_per_gather = 2;
+        opts.parallel.setup_cost = 10.0;
+        opts.parallel.tuple_cost = 0.1;
+        let c = ctx(&env, opts);
+        let st = PlannerState::new(&c);
+
+        let raw_input = Path {
+            safe: true,
+            workers: 2,
+            ..Path::new(&st, Cost { startup: 0.0, total: 100.0 }, 5000.0, 8.0, |_| {
+                Err(pgarbor_common::PgError::internal("unused"))
+            })
+        };
+        let partial_est = Estimate { startup_cost: 120.0, total_cost: 120.5, rows: 15.0, width: 16 };
+        let key = SortKeySpec { expr: col(1), descending: false, nulls_first: false, collation: 0, using_op: None };
+        let choices = gather_grouping_paths(&st, vec![(raw_input, AggStrategy::Hashed, partial_est, 0, vec![key], false)]);
+        assert_eq!(choices.len(), 2);
+        assert!(!choices[0].is_merge);
+        assert!(choices[1].is_merge);
+        assert_eq!(choices[1].partial_strategy, AggStrategy::Hashed);
+        assert_eq!(choices[1].merge_order.len(), 1);
+        assert!(choices[1].gather_est.total_cost > choices[0].gather_est.total_cost);
         Ok(())
     }
 }

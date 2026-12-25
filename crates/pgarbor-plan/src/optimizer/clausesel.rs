@@ -86,7 +86,15 @@ impl Problem {
     pub(super) fn share_of_entry(&self, st: &PlannerState, entry: u32, quals: &[BoundExpr]) -> Result<f64> {
         if let Some(scan) = self.scan_of(entry) {
             if let ScanSource::Table { table, is_virtual: false } = &scan.source {
-                if let Some(rel) = RelEstimate::of(st, table.oid)? {
+                let rel = match RelEstimate::of(st, table.oid)? {
+                    Some(rel) => Some(rel),
+                    None if st.ctx.env.snapshot().is_partitioned(table.oid) => match RelEstimate::of_tree(st, table.oid)? {
+                        Some(rel) => Some(rel),
+                        None => RelEstimate::of_partitioned(st, table.oid, self.rows_of(entry).unwrap_or(1.0)),
+                    },
+                    None => None,
+                };
+                if let Some(rel) = rel {
                     if scan.rt_index == entry {
                         return Ok(rel.conjunction(quals));
                     }
@@ -164,5 +172,166 @@ impl Problem {
             Kind::Semi => outer * found,
             Kind::Anti => outer * (1.0 - found) * left,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use crate::context::{PlanContext, PlanOptions};
+    use crate::logical::{LogicalNode, LogicalPlan, LogicalScan};
+    use crate::optimizer::initsplan::Entry;
+    use crate::plan::TableRef;
+    use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableExtra, CreateTableSpec, PartitionKeyItemSpec, PartitionKeySpec};
+    use pgarbor_catalog::model::relation::{Persistence, RelKind};
+    use pgarbor_catalog::model::stats::{ColumnStats, RelationStats, StatSlot, KIND_HISTOGRAM};
+    use pgarbor_catalog::model::CatalogObject;
+    use pgarbor_catalog::persist;
+    use pgarbor_catalog::snapshot::CatalogSnapshot;
+    use pgarbor_catalog::testing;
+    use pgarbor_sql::ir::{OpExpr, OpRef};
+    use pgarbor_types::catalog_data::Volatility;
+    use pgarbor_types::{Datum, TypeId};
+
+    #[test]
+    fn share_of_entry_falls_back_to_partitioned_tree_stats() -> Result<()> {
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mut parent_oid = 0;
+        let spec = CreateTableSpec {
+            namespace: 2200,
+            name: "pt_sel".to_string(),
+            owner: 10,
+            kind: RelKind::PartitionedTable,
+            persistence: Persistence::Permanent,
+            columns: vec![ColumnSpec::new("x", TypeId::INT4)],
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: CreateTableExtra {
+                partition_key: Some(PartitionKeySpec { strategy: b'r', items: vec![PartitionKeyItemSpec::column("x".to_string())] }),
+                ..Default::default()
+            },
+        };
+        let (_, _) = testing::run(&mut kv, &env, |t| {
+            if let Some(created) = t.create_table(&spec)? {
+                parent_oid = created.table;
+            }
+            Ok(())
+        })?;
+        // Store inherited column histogram spanning [0, 100] so `x > 20` is ~0.8 (not default 1/3).
+        let stats = RelationStats {
+            relation: parent_oid,
+            pages: 0,
+            tuples: 1000.0,
+            columns: vec![ColumnStats {
+                attnum: 1,
+                inherited: true,
+                null_frac: 0.0,
+                width: 4,
+                distinct: 100.0,
+                slots: vec![StatSlot {
+                    kind: KIND_HISTOGRAM,
+                    op: 97, // int4lt
+                    collation: 0,
+                    numbers: Vec::new(),
+                    value_type: 0,
+                    values: vec![Datum::Int4(0), Datum::Int4(50), Datum::Int4(100)],
+                }],
+            }],
+            ..RelationStats::default()
+        };
+        persist::put_object_version(&mut kv, &CatalogObject::Stats(Arc::new(stats)), None)?;
+        let env = env.with_snapshot(CatalogSnapshot::load(&kv)?);
+
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: PlanOptions::default(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let scan = LogicalScan {
+            rt_index: 1,
+            source: ScanSource::Table {
+                table: TableRef {
+                    oid: parent_oid,
+                    schema: "public".into(),
+                    name: "pt_sel".into(),
+                    alias: "pt_sel".into(),
+                    ncols: 1,
+                    col_types: vec![TypeId::INT4],
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                is_virtual: false,
+            },
+            quals: Vec::new(),
+            with_rowid: false,
+            system: Vec::new(),
+            policies: Vec::new(),
+            reads: None,
+        };
+        let plan = LogicalPlan {
+            node: LogicalNode::Scan(Box::new(scan)),
+            vars: vec![BoundExpr::column(0, 1, 1, TypeId::INT4)],
+            out: Vec::new(),
+            rels: vec![1],
+            level: 0,
+        };
+        let entry = Entry {
+            plan,
+            quals: Vec::new(),
+            joins: Vec::new(),
+            nulled_by: Relids::EMPTY,
+            reads: Vec::new(),
+            reads_directly: Relids::EMPTY,
+            reads_all: Relids::EMPTY,
+            read_by: Relids::EMPTY,
+            rows: 1000.0,
+            node: None,
+            others: Vec::new(),
+            partial: Vec::new(),
+            inherits: true,
+        };
+        let problem = Problem {
+            level: 0,
+            entries: vec![None, Some(entry)],
+            nulls: NullSets::new(),
+            base: Relids::EMPTY.with(1),
+            outer: Relids::EMPTY,
+            specials: Vec::new(),
+            fixed: Relids::EMPTY,
+            clauses: Vec::new(),
+            domains: Vec::new(),
+            classes: Default::default(),
+            ops: Default::default(),
+            computed: Vec::new(),
+            join_scopes: Vec::new(),
+            seen: Default::default(),
+            needed: Default::default(),
+            needed_order: Vec::new(),
+            security: 0,
+            last_serial: 0,
+            waiting: [Vec::new(), Vec::new(), Vec::new()],
+            limits: (0, 0),
+            shares: None,
+            view: None,
+        };
+        let qual = BoundExpr::new(
+            ExprKind::Op(Box::new(OpExpr {
+                op: OpRef { op: 521, proc: 147, name: ">".into(), volatility: Volatility::Immutable, strict: true, collation: 0 },
+                args: vec![BoundExpr::column(0, 1, 1, TypeId::INT4), BoundExpr::constant(Datum::Int4(20), TypeId::INT4)],
+            })),
+            TypeId::BOOL,
+        );
+        let sel = problem.share_of_entry(&st, 1, &[qual])?;
+        assert!(sel > 0.7 && sel < 0.9, "expected histogram selectivity ~0.8, got {sel}");
+        Ok(())
     }
 }

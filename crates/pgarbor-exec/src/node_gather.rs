@@ -14,7 +14,7 @@
 //! transaction that cannot be shared, a platform without threads) the leader runs the input as a serial plan does.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -23,7 +23,9 @@ use pgarbor_common::{Oid, PgError, Result};
 use pgarbor_core::overlay::ReadView;
 use pgarbor_core::txn::Txn;
 use pgarbor_plan::explain_fmt::{NodeActual, ScanCounters};
-use pgarbor_plan::plan::{GatherNode, NodeKind, Plan, PlanNode};
+use pgarbor_plan::plan::{AggSplit, GatherNode, NodeKind, Plan, PlanNode};
+use pgarbor_sql::ir::{ExprKind, SubLinkKind};
+use pgarbor_types::catalog_data::Volatility;
 use pgarbor_types::Datum;
 
 use crate::build::BuildCtx;
@@ -33,7 +35,7 @@ use pgarbor_catalog::session::SettingRow;
 use crate::node_agg::PartialGroups;
 use crate::node_hashjoin::SharedHashTable;
 use crate::rowstore::HeapCursor;
-use crate::runtime::{Executor, Row, RowSource, Runtime, SubPlanRt};
+use crate::runtime::{Executor, Row, RowSource, Runtime, SubPlanCache, SubPlanRt};
 use crate::sortutil::{compare_keys, eval_keys, SortKeyRt};
 use crate::txn::Reader;
 
@@ -104,11 +106,46 @@ impl Claim {
     }
 }
 
-/// What a participant knows of the parallel plan it runs: the scans and hash tables it shares, by node, and where it is in them.
+/// Shared cursor for a `Parallel Append` assigning each nonpartial child exclusively to one worker.
+#[derive(Debug)]
+pub(crate) struct ParallelAppendCursor {
+    next: AtomicUsize,
+    nonpartial: Vec<usize>,
+    partial: Vec<usize>,
+}
+
+impl ParallelAppendCursor {
+    #[cfg(test)]
+    pub(crate) fn new(nonpartial: Vec<usize>, partial: Vec<usize>) -> Self {
+        Self { next: AtomicUsize::new(0), nonpartial, partial }
+    }
+
+    /// Claim the next exclusive nonpartial child index, or `None` once all have been claimed.
+    pub(crate) fn next_nonpartial(&self) -> Option<usize> {
+        let slot = self.next.fetch_add(1, Ordering::Relaxed);
+        self.nonpartial.get(slot).copied()
+    }
+
+    /// Child indices that multiple workers may execute concurrently using shared scans.
+    pub(crate) fn partial_children(&self) -> &[usize] {
+        &self.partial
+    }
+}
+
+/// Leader-computed result of an uncorrelated non-volatile `InitPlan` broadcast to workers.
+#[derive(Clone, Debug)]
+enum BroadcastInitPlan {
+    Exists(bool),
+    Value(Datum),
+}
+
+/// What a participant knows of the parallel plan it runs: the scans, hash tables, and append cursors
+/// it shares, by node, and where it is in them.
 #[derive(Default)]
 pub(crate) struct Participant {
     shares: HashMap<usize, Share>,
     hashes: HashMap<usize, Arc<SharedHashTable>>,
+    appends: HashMap<usize, Arc<ParallelAppendCursor>>,
     pub(crate) place: Arc<AtomicU64>,
 }
 
@@ -119,6 +156,10 @@ impl Participant {
 
     pub(crate) fn hash_table(&self, node: &PlanNode) -> Option<Arc<SharedHashTable>> {
         self.hashes.get(&(std::ptr::from_ref(node) as usize)).cloned()
+    }
+
+    pub(crate) fn append_cursor(&self, node: &PlanNode) -> Option<Arc<ParallelAppendCursor>> {
+        self.appends.get(&(std::ptr::from_ref(node) as usize)).cloned()
     }
 }
 
@@ -187,6 +228,10 @@ struct Leader<'a> {
     scans: Vec<(usize, Arc<SharedScan>)>,
     /// Shared hash tables for parallel `HashJoin` nodes below the `Gather`.
     hashes: Vec<(usize, Arc<SharedHashTable>)>,
+    /// Shared cursors for `Parallel Append` nodes with exclusive nonpartial children.
+    appends: Vec<(usize, Arc<ParallelAppendCursor>)>,
+    /// Leader-computed results of uncorrelated non-volatile `InitPlan`s referenced below `Gather`.
+    initplans: Vec<(u32, BroadcastInitPlan)>,
     /// The participants hand on partial aggregation states, not rows.
     partial: bool,
     /// `work_mem`: the rows a participant holds in memory before they go to a temporary file.
@@ -241,6 +286,9 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
     for (node, hash) in &leader.hashes {
         participant.hashes.insert(*node, Arc::clone(hash));
     }
+    for (node, cursor) in &leader.appends {
+        participant.appends.insert(*node, Arc::clone(cursor));
+    }
     let place = Arc::clone(&participant.place);
 
     let mut out = Output::default();
@@ -249,11 +297,16 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
         b.participant = Some(participant);
         let root = b.child(&leader.plan.root)?;
         let mut rt = Runtime { stats: b.stats.clone(), ..Runtime::default() };
-        // A participant computes for itself the sub-plans its expressions call.
+        // A participant computes for itself the sub-plans its expressions call, except those
+        // pre-evaluated and broadcast by the leader.
         for def in &leader.plan.subplans {
             rt.subplan_actuals.push(b.counter);
             b.keeps_rows = def.is_initplan && def.n_params == 0 && matches!(def.plan.kind, pgarbor_plan::plan::NodeKind::Materialize(_));
             let op = b.repeated(!def.is_initplan, |b| b.child(&def.plan))?;
+            let cache = leader.initplans.iter().find(|(id, _)| *id == def.id).map(|(_, cached)| match cached {
+                BroadcastInitPlan::Exists(v) => SubPlanCache::Exists(*v),
+                BroadcastInitPlan::Value(d) => SubPlanCache::Value(d.clone()),
+            });
             rt.subplans.push(SubPlanRt {
                 id: def.id,
                 kind: def.kind,
@@ -262,7 +315,7 @@ fn run_plan(leader: &Leader, stopped: &Cell<bool>, worker: bool) -> Result<Outpu
                 volatility: def.volatility,
                 out: def.plan.out.clone(),
                 op: Some(op),
-                cache: None,
+                cache,
             });
         }
         (root, rt)
@@ -356,9 +409,11 @@ struct GatherOp {
     workers: u32,
     single_copy: bool,
     hidden: bool,
+    append_aware: bool,
+    serial: Vec<usize>,
     merge: Vec<SortKeyRt>,
     /// The leader's own operators for the input, which run it when no worker starts.
-    serial: Box<dyn RowSource>,
+    serial_op: Box<dyn RowSource>,
     /// Index of the input's first node in the actuals.
     first_actual: usize,
     stats: Option<std::rc::Rc<std::cell::RefCell<Vec<NodeActual>>>>,
@@ -372,21 +427,251 @@ struct GatherOp {
 pub(crate) fn build_gather(node: &PlanNode, n: &GatherNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let plan = Arc::new(Plan { root: n.input.clone(), ctes: Vec::new(), ..b.plan.clone() });
     let first_actual = b.counter;
-    let serial = b.child(&n.input)?;
+    let serial_op = b.child(&n.input)?;
     let _ = node;
     Ok(Box::new(GatherOp {
         plan,
         workers: n.workers,
         single_copy: n.single_copy,
         hidden: n.hidden,
+        append_aware: n.append_aware,
+        serial: n.serial.clone(),
         merge: n.merge.iter().map(SortKeyRt::from_spec).collect(),
-        serial,
+        serial_op,
         first_actual,
         stats: b.stats.clone(),
         rows: None,
         alone: false,
         launched: None,
     }))
+}
+
+fn contains_nonpartial_op(node: &PlanNode) -> bool {
+    match &node.kind {
+        NodeKind::Aggregate(a) if a.split != AggSplit::Partial => true,
+        NodeKind::Distinct(_)
+        | NodeKind::Limit(_)
+        | NodeKind::WindowAgg(_)
+        | NodeKind::SetOp(_)
+        | NodeKind::ValuesScan(_)
+        | NodeKind::FunctionScan(_) => true,
+        _ => node.children().into_iter().any(contains_nonpartial_op),
+    }
+}
+
+fn is_nonpartial_append_child(child: &PlanNode, serial_ptrs: &HashSet<usize>) -> bool {
+    if contains_nonpartial_op(child) {
+        return true;
+    }
+    let mut scans = Vec::new();
+    child.driving_scans(&mut scans);
+    !scans.is_empty() && scans.iter().all(|s| serial_ptrs.contains(&(std::ptr::from_ref(*s) as usize)))
+}
+
+/// Find `Parallel Append` nodes whose children include exclusive nonpartial subplans, recording
+/// their cursors and all scans inside those nonpartial subplans so no `SharedScan` is created there.
+fn collect_parallel_appends<'a>(
+    node: &'a PlanNode,
+    serial_ptrs: &HashSet<usize>,
+    appends: &mut Vec<(usize, Arc<ParallelAppendCursor>)>,
+    excluded_scans: &mut HashSet<usize>,
+) {
+    match &node.kind {
+        NodeKind::Append(n) if n.prune.is_none() && n.merge.is_empty() => {
+            let mut nonpartial = Vec::new();
+            let mut partial = Vec::new();
+            for (i, child) in n.children.iter().enumerate() {
+                if is_nonpartial_append_child(child, serial_ptrs) {
+                    let mut child_scans = Vec::new();
+                    child.driving_scans(&mut child_scans);
+                    for s in child_scans {
+                        excluded_scans.insert(std::ptr::from_ref(s) as usize);
+                    }
+                    nonpartial.push(i);
+                } else {
+                    partial.push(i);
+                }
+            }
+            if !nonpartial.is_empty() {
+                appends.push((
+                    std::ptr::from_ref(node) as usize,
+                    Arc::new(ParallelAppendCursor { next: AtomicUsize::new(0), nonpartial, partial }),
+                ));
+            }
+        }
+        NodeKind::HashJoin(n) => collect_parallel_appends(&n.outer, serial_ptrs, appends, excluded_scans),
+        NodeKind::NestedLoop(n) => collect_parallel_appends(&n.outer, serial_ptrs, appends, excluded_scans),
+        NodeKind::MergeJoin(n) => collect_parallel_appends(&n.left, serial_ptrs, appends, excluded_scans),
+        NodeKind::Project(n) => collect_parallel_appends(&n.input, serial_ptrs, appends, excluded_scans),
+        NodeKind::Filter(n) => collect_parallel_appends(&n.input, serial_ptrs, appends, excluded_scans),
+        NodeKind::Sort(n) => collect_parallel_appends(&n.input, serial_ptrs, appends, excluded_scans),
+        NodeKind::Aggregate(n) => collect_parallel_appends(&n.input, serial_ptrs, appends, excluded_scans),
+        _ => {}
+    }
+}
+
+fn node_contains_limit(node: &PlanNode) -> bool {
+    matches!(node.kind, NodeKind::Limit(_)) || node.children().into_iter().any(node_contains_limit)
+}
+
+fn node_contains_gather(node: &PlanNode) -> bool {
+    matches!(node.kind, NodeKind::Gather(_)) || node.children().into_iter().any(node_contains_gather)
+}
+
+/// Walk expressions in `kind` (for read-only nodes that may run under `Gather`) to collect
+/// referenced `SubPlan` IDs.
+fn collect_exprs_subplans(kind: &NodeKind, out: &mut Vec<u32>) {
+    fn visit(e: &pgarbor_sql::ir::BoundExpr, out: &mut Vec<u32>) {
+        e.walk(&mut |x| {
+            if let ExprKind::SubPlan(sp) = &x.kind {
+                out.push(sp.plan_id);
+            }
+            true
+        });
+    }
+    fn visit_opt(e: &Option<pgarbor_sql::ir::BoundExpr>, out: &mut Vec<u32>) {
+        if let Some(e) = e {
+            visit(e, out);
+        }
+    }
+    match kind {
+        NodeKind::Gather(n) => n.merge.iter().for_each(|k| visit(&k.expr, out)),
+        NodeKind::Result(n) => {
+            n.exprs.iter().for_each(|e| visit(e, out));
+            visit_opt(&n.one_time_filter, out);
+        }
+        NodeKind::SeqScan(n) => {
+            n.sample.iter().flat_map(|s| s.exprs()).for_each(|e| visit(e, out));
+            n.tid.iter().flat_map(|t| t.values().chain(&t.conds)).for_each(|e| visit(e, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::IndexScan(n) => {
+            for k in &n.bounds.eq {
+                if let pgarbor_plan::plan::KeyEq::Value(e) | pgarbor_plan::plan::KeyEq::AnyOf(e) = k {
+                    visit(e, out);
+                }
+            }
+            if let Some(r) = &n.bounds.lower {
+                visit(&r.value, out);
+            }
+            if let Some(r) = &n.bounds.upper {
+                visit(&r.value, out);
+            }
+            n.method.iter().flat_map(|m| m.values().chain(&m.order_by)).for_each(|e| visit(e, out));
+            n.index_cond.iter().for_each(|e| visit(e, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::BitmapHeapScan(n) => {
+            n.recheck.iter().for_each(|e| visit(e, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::BitmapIndexScan(n) => {
+            n.probes.iter().filter_map(|p| p.test.value()).for_each(|e| visit(e, out));
+            n.bounds.iter().flat_map(|b| b.values()).for_each(|e| visit(e, out));
+            n.index_cond.iter().for_each(|e| visit(e, out));
+        }
+        NodeKind::ForeignScan(n) => visit_opt(&n.filter, out),
+        NodeKind::VirtualScan(n) => {
+            n.eq_filters.iter().for_each(|(_, e)| visit(e, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::ValuesScan(n) => {
+            n.rows.iter().flat_map(|r| r.iter()).for_each(|e| visit(e, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::FunctionScan(n) => {
+            n.funcs.iter().for_each(|item| visit(&item.expr, out));
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::CteScan(n) => visit_opt(&n.filter, out),
+        NodeKind::WorkTableScan(n) => visit_opt(&n.filter, out),
+        NodeKind::TransitionScan(n) => visit_opt(&n.filter, out),
+        NodeKind::Filter(n) => visit(&n.predicate, out),
+        NodeKind::Project(n) => n.exprs.iter().for_each(|e| visit(e, out)),
+        NodeKind::ProjectSet(n) => n.exprs.iter().for_each(|e| visit(e, out)),
+        NodeKind::BindCtes(n) => n.binds.iter().flat_map(|b| &b.params).for_each(|e| visit(e, out)),
+        NodeKind::NestedLoop(n) => {
+            visit_opt(&n.qual, out);
+            n.inner_params.iter().for_each(|e| visit(e, out));
+        }
+        NodeKind::HashJoin(n) => {
+            n.outer_keys.iter().for_each(|e| visit(e, out));
+            n.inner_keys.iter().for_each(|e| visit(e, out));
+            visit_opt(&n.qual, out);
+        }
+        NodeKind::MergeJoin(n) => {
+            n.left_keys.iter().for_each(|k| visit(&k.expr, out));
+            n.right_keys.iter().for_each(|k| visit(&k.expr, out));
+            visit_opt(&n.qual, out);
+        }
+        NodeKind::Aggregate(n) => {
+            n.group_keys.iter().for_each(|e| visit(e, out));
+            for a in &n.aggs {
+                a.args.iter().for_each(|e| visit(e, out));
+                a.direct_args.iter().for_each(|e| visit(e, out));
+                visit_opt(&a.filter, out);
+                a.order_by.iter().for_each(|k| visit(&k.expr, out));
+            }
+            visit_opt(&n.having, out);
+        }
+        NodeKind::WindowAgg(n) => {
+            n.partition_by.iter().for_each(|e| visit(e, out));
+            n.order_by.iter().for_each(|k| visit(&k.expr, out));
+            for b in [&n.frame.start, &n.frame.end] {
+                if let pgarbor_sql::ir::FrameBound::Preceding(e) | pgarbor_sql::ir::FrameBound::Following(e) = b {
+                    visit(e, out);
+                }
+            }
+            for w in &n.funcs {
+                w.args.iter().for_each(|e| visit(e, out));
+                visit_opt(&w.filter, out);
+            }
+            visit_opt(&n.run_condition, out);
+            visit_opt(&n.filter, out);
+        }
+        NodeKind::Sort(n) => n.keys.iter().for_each(|k| visit(&k.expr, out)),
+        NodeKind::Limit(n) => {
+            visit_opt(&n.count, out);
+            visit_opt(&n.offset, out);
+            n.ties_keys.iter().for_each(|k| visit(&k.expr, out));
+        }
+        NodeKind::Memoize(n) => n.keys.iter().for_each(|e| visit(e, out)),
+        NodeKind::Append(n) => {
+            n.merge.iter().for_each(|k| visit(&k.expr, out));
+            if let Some(prune) = &n.prune {
+                let mut exprs = Vec::new();
+                prune.exprs(&mut exprs);
+                exprs.into_iter().for_each(|e| visit(e, out));
+            }
+        }
+        NodeKind::BitmapAnd(_)
+        | NodeKind::BitmapOr(_)
+        | NodeKind::Distinct(_)
+        | NodeKind::SetOp(_)
+        | NodeKind::Materialize(_)
+        | NodeKind::LockRows(_)
+        | NodeKind::ModifyTable(_) => {}
+    }
+}
+
+/// Collect IDs of subplans transitively referenced by expressions inside `node`.
+fn collect_referenced_subplans(plan: &Plan, root: &PlanNode) -> HashSet<u32> {
+    let mut found = HashSet::new();
+    let mut stack = vec![root];
+    let mut ids = Vec::new();
+    while let Some(node) = stack.pop() {
+        ids.clear();
+        collect_exprs_subplans(&node.kind, &mut ids);
+        for &id in &ids {
+            if found.insert(id) {
+                if let Some(def) = plan.subplans.iter().find(|d| d.id == id) {
+                    stack.push(&def.plan);
+                }
+            }
+        }
+        stack.extend(node.children());
+    }
+    found
 }
 
 /// Parallel `HashJoin` nodes whose participants cooperatively fill one shared hash table.
@@ -469,10 +754,23 @@ impl GatherOp {
         settings.insert("debug_parallel_query".into(), "off".into());
         let mut scans = Vec::new();
         let mut hashes = Vec::new();
+        let mut appends = Vec::new();
         if !self.single_copy {
             let mut driving = Vec::new();
             self.plan.root.driving_scans(&mut driving);
+            let serial_ptrs: HashSet<usize> = self
+                .serial
+                .iter()
+                .filter_map(|&idx| driving.get(idx).map(|n| std::ptr::from_ref(*n) as usize))
+                .collect();
+            let mut excluded_scans = HashSet::new();
+            if self.append_aware {
+                collect_parallel_appends(&self.plan.root, &serial_ptrs, &mut appends, &mut excluded_scans);
+            }
             for (ordinal, node) in driving.into_iter().enumerate() {
+                if excluded_scans.contains(&(std::ptr::from_ref(node) as usize)) {
+                    continue;
+                }
                 let table = match &node.kind {
                     NodeKind::SeqScan(s) => s.table.oid,
                     NodeKind::IndexScan(s) => s.table.oid,
@@ -487,6 +785,46 @@ impl GatherOp {
             parallel_hash_joins(&self.plan.root, &mut parallel_hashes);
             for node in parallel_hashes {
                 hashes.push((std::ptr::from_ref(node) as usize, Arc::new(SharedHashTable::new(participants))));
+            }
+        }
+        // Pre-evaluate deterministic, uncorrelated InitPlans containing Limit or Gather on the
+        // leader and broadcast their cached result to all participants so every worker sees the
+        // exact same value.
+        let mut initplans = Vec::new();
+        if !self.single_copy && !self.plan.subplans.is_empty() {
+            let referenced = collect_referenced_subplans(&self.plan, &self.plan.root);
+            let to_eval: Vec<(u32, SubLinkKind)> = self
+                .plan
+                .subplans
+                .iter()
+                .filter(|def| {
+                    referenced.contains(&def.id)
+                        && def.is_initplan
+                        && def.n_params == 0
+                        && def.volatility != Volatility::Volatile
+                        && matches!(def.kind, SubLinkKind::Exists | SubLinkKind::Scalar | SubLinkKind::Row | SubLinkKind::Array)
+                        && (node_contains_limit(&def.plan) || node_contains_gather(&def.plan))
+                })
+                .map(|def| (def.id, def.kind))
+                .collect();
+            for (id, kind) in to_eval {
+                let sp = pgarbor_sql::ir::SubPlanRef {
+                    plan_id: id,
+                    kind,
+                    test: None,
+                    ops: Vec::new(),
+                    eq_ops: Vec::new(),
+                    args: Vec::new(),
+                    use_hash: false,
+                };
+                let _ = crate::subplan::eval_subplan(ex, &sp, &[])?;
+                if let Some(cache) = ex.rt.subplans.iter().find(|s| s.id == id).and_then(|s| s.cache.as_ref()) {
+                    match cache {
+                        SubPlanCache::Exists(b) => initplans.push((id, BroadcastInitPlan::Exists(*b))),
+                        SubPlanCache::Value(d) => initplans.push((id, BroadcastInitPlan::Value(d.clone()))),
+                        SubPlanCache::Rows(_) | SubPlanCache::Hashed(_) => {}
+                    }
+                }
             }
         }
         let se = &ex.cx.se;
@@ -506,6 +844,8 @@ impl GatherOp {
             security: (ex.cx.stmt.security_definer_depth, ex.cx.stmt.security_restricted),
             scans,
             hashes,
+            appends,
+            initplans,
             partial,
             memory: crate::memory_model::work_mem(ex.cx),
             stop: AtomicBool::new(false),
@@ -619,12 +959,12 @@ fn add_actual(total: &mut NodeActual, one: &NodeActual) {
 impl RowSource for GatherOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if self.alone {
-            return self.serial.next(ex);
+            return self.serial_op.next(ex);
         }
         if self.rows.is_none() {
             let Some(outputs) = self.run(ex, false)? else {
                 self.alone = true;
-                return self.serial.next(ex);
+                return self.serial_op.next(ex);
             };
             let mut sources = Vec::with_capacity(outputs.len());
             for spool in outputs.into_iter().filter_map(|o| o.rows) {
@@ -643,17 +983,108 @@ impl RowSource for GatherOp {
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<PartialGroups>>> {
         match self.run(ex, true)? {
             Some(outputs) => Ok(Some(outputs.into_iter().flat_map(|o| o.groups).collect())),
-            None => self.serial.take_partial(ex),
+            None => self.serial_op.take_partial(ex),
         }
     }
 
     fn rescan(&mut self, ex: &mut Executor, params: &[Datum]) -> Result<()> {
         self.rows = None;
         self.alone = false;
-        self.serial.rescan(ex, params)
+        self.serial_op.rescan(ex, params)
     }
 
     fn scan_counters(&self) -> ScanCounters {
         ScanCounters { workers_launched: self.launched, ..ScanCounters::default() }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pgarbor_plan::plan::{AggStrategy, AggregateNode, AppendNode, SeqScan, TableRef};
+
+    fn seq_scan_node(oid: Oid, name: &str) -> PlanNode {
+        PlanNode::new(
+            NodeKind::SeqScan(SeqScan {
+                table: TableRef {
+                    oid,
+                    schema: "public".into(),
+                    name: name.into(),
+                    alias: name.into(),
+                    ncols: 0,
+                    col_types: Vec::new(),
+                    check_as: None,
+                    select_cols: Vec::new(),
+                    select_acl: None,
+                },
+                filter: None,
+                with_rowid: false,
+                needed: Vec::new(),
+                sample: None,
+                tid: None,
+                system: Vec::new(),
+            }),
+            Vec::new(),
+        )
+    }
+
+    #[test]
+    fn collect_parallel_appends_excludes_nonpartial_and_serial_scans() {
+        let s_whole = seq_scan_node(1, "p1");
+        let whole_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Simple,
+                strategy: AggStrategy::Sorted,
+                input: s_whole,
+                group_keys: Vec::new(),
+                aggs: Vec::new(),
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                having: None,
+            })),
+            Vec::new(),
+        );
+        let s_serial = seq_scan_node(2, "p2");
+        let s_partial = seq_scan_node(3, "p3");
+        let partial_agg = PlanNode::new(
+            NodeKind::Aggregate(Box::new(AggregateNode {
+                split: AggSplit::Partial,
+                strategy: AggStrategy::Hashed,
+                input: s_partial,
+                group_keys: Vec::new(),
+                aggs: Vec::new(),
+                grouping_sets: None,
+                expected_groups: Vec::new(),
+                rollups: Vec::new(),
+                dependent: Vec::new(),
+                key_order: Vec::new(),
+                having: None,
+            })),
+            Vec::new(),
+        );
+        let append = PlanNode::new(
+            NodeKind::Append(AppendNode {
+                children: vec![whole_agg, s_serial, partial_agg],
+                ..AppendNode::default()
+            }),
+            Vec::new(),
+        );
+        let mut driving = Vec::new();
+        append.driving_scans(&mut driving);
+        assert_eq!(driving.len(), 3);
+        let mut serial_ptrs = HashSet::new();
+        serial_ptrs.insert(std::ptr::from_ref(driving[1]) as usize);
+        let mut appends = Vec::new();
+        let mut excluded = HashSet::new();
+        collect_parallel_appends(&append, &serial_ptrs, &mut appends, &mut excluded);
+        assert_eq!(appends.len(), 1);
+        assert_eq!(appends[0].1.nonpartial, vec![0, 1]);
+        assert_eq!(appends[0].1.partial, vec![2]);
+        assert!(excluded.contains(&(std::ptr::from_ref(driving[0]) as usize)));
+        assert!(excluded.contains(&(std::ptr::from_ref(driving[1]) as usize)));
+        assert!(!excluded.contains(&(std::ptr::from_ref(driving[2]) as usize)));
     }
 }
