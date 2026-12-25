@@ -794,7 +794,13 @@ fn expand_virtual_columns(se: &SessionEnv, snap: &CatalogSnapshot, table: Oid, e
             continue;
         }
         if let Some(d) = c.default.as_ref() {
-            gens.push((c.attnum, bind_column_default_text(se, &d.expr, table, &c.name, c.type_id)?));
+            let mut g = bind_column_default_text(se, &d.expr, table, &c.name, c.type_id)?;
+            // The column's collation, not that of its expression (PG `expand_generated_columns_in_expr`).
+            if c.collation != 0 && g.collation != c.collation {
+                let kind = ExprKind::Collate(Box::new(pgarbor_sql::ir::CollateExpr { arg: g, collation: c.collation }));
+                g = BoundExpr::new(kind, c.type_id).collated(c.collation);
+            }
+            gens.push((c.attnum, g));
         }
     }
     if gens.is_empty() {
