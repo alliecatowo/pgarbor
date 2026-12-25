@@ -25,7 +25,11 @@
 //! 6. Session activity: `xact_start_us = None`, `txn = None`, `backend_xid = None`.
 //! 7. `Ok(Committed{seq: Some(seq)})`.
 //!
-//! Group commit / fsync batching is out of scope for v1 (2 fsyncs per writing commit).
+//! Group commit (amendment `core-group-commit`): concurrent writing commits are coalesced by
+//! `crate::group_commit::GroupCommit` into a single `WriteTxn`, freezing pages between members so
+//! later CoW writes cannot overwrite earlier members' pages and isolating member-level errors by
+//! rolling back only the failing member's checkpoint. Rare/special commits (sequence merges,
+//! database template copies, `COMMIT PREPARED`, and read-only error paths) use `commit_direct`.
 use crate::shared_keys::{is_shared_key, SHARED_DATABASE_OID};
 use std::collections::BTreeMap;
 use crate::error;
@@ -40,12 +44,12 @@ use pgarbor_storage::{WriteBatch, WriteTxn};
 use std::sync::Arc;
 use pgarbor_common::time::{SystemTime, UNIX_EPOCH};
 
-fn now_unix_ms() -> u64 {
+pub(crate) fn now_unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
 
 /// Relation ids of the sequence-state keys (space 2, 8-byte keys) present in the overlay.
-fn sequence_relids<'a>(keys: impl Iterator<Item = &'a Vec<u8>>) -> Vec<RelId> {
+pub(crate) fn sequence_relids<'a>(keys: impl Iterator<Item = &'a Vec<u8>>) -> Vec<RelId> {
     let prefix = SpaceId::SEQUENCES.prefix();
     let mut out = Vec::new();
     for k in keys {
@@ -60,7 +64,7 @@ fn sequence_relids<'a>(keys: impl Iterator<Item = &'a Vec<u8>>) -> Vec<RelId> {
 
 impl Txn {
     /// Clear the session activity fields owned by the transaction.
-    fn clear_activity(&self) {
+    pub(crate) fn clear_activity(&self) {
         self.session.update_activity(|a| {
             a.xact_start_us = None;
             a.txn = None;
@@ -70,7 +74,7 @@ impl Txn {
     }
 
     /// Roll back after a failed commit attempt: release everything, clear activity.
-    fn abandon_commit(&mut self) {
+    pub(crate) fn abandon_commit(&mut self) {
         // A prepared transaction stays prepared, with its locks, until a `COMMIT PREPARED` succeeds.
         if self.prepared_gid.is_some() {
             self.finished = true;
@@ -79,6 +83,40 @@ impl Txn {
         crate::ssi::finish_txn(&*self, false);
         let _ = self.release_all();
         self.clear_activity();
+    }
+
+    /// Run post-durability cleanup after sequence pending ceilings and invalidated keys have
+    /// already been updated in `SequenceStore`.
+    pub(crate) fn finish_committed(mut self, seq: Option<CommitSeq>, slot_counters: &[(RelId, u64)]) -> Result<CommitOutcome> {
+        let engine = Arc::clone(&self.engine);
+        crate::ssi::finish_txn(&self, true);
+        engine.sequences().clear_session_pending(&self);
+        match seq {
+            None => {
+                self.stop_needing_rows();
+                self.stats.finish(true);
+                let r = self.release_all();
+                self.clear_activity();
+                r?;
+                Ok(CommitOutcome::Committed { seq: None })
+            }
+            Some(seq) => {
+                self.slot_counters_saved(slot_counters);
+                self.finish_versions(Some(seq));
+                // The changed relations are still locked, so the newest head has them as this commit left them.
+                engine.storage_changes.publish(self.branch, self.database, seq, &self.storage_changes, || {
+                    engine.branch_head(&self.branch, self.database).ok().map(|head| (head.tree, head.shared))
+                });
+                // The commit is durable; a lock-release failure cannot undo it.
+                self.stop_needing_rows();
+                self.stats.finish(true);
+                let _ = self.release_all();
+                // 6. Session activity.
+                self.clear_activity();
+                // 7.
+                Ok(CommitOutcome::Committed { seq: Some(seq) })
+            }
+        }
     }
 
     /// COMMIT (module docs). Consumes the transaction.
@@ -105,6 +143,35 @@ impl Txn {
                 self.abandon_commit();
                 return Err(e);
             }
+        let copies = self.database_ops.iter().any(|op| matches!(op, DatabaseOp::Create { source: DatabaseSource::Copy(_), .. }));
+        if !merges.is_empty() || self.prepared_gid.is_some() || copies || engine.is_read_only() {
+            return self.commit_direct(merges);
+        }
+        let seq_relids = sequence_relids(self.overlay.as_map().keys());
+        let nothing_staged = self.overlay.is_empty() && self.guarded.is_empty() && self.database_ops.is_empty();
+        // 3. Nothing to write: no storage access at all, unless this transaction observed a
+        //    pending sequence ceiling that still needs to become durable.
+        if nothing_staged {
+            if !engine.sequences().session_has_pending(&self) {
+                return self.finish_committed(None, &[]).map(|o| (o, 0));
+            }
+            let has_pending = {
+                let guard = engine.sequences().lock_entries();
+                !SequenceStore::pending_for(&guard, &self.branch, self.database, &seq_relids).is_empty()
+            };
+            if !has_pending {
+                return self.finish_committed(None, &[]).map(|o| (o, 0));
+            }
+        }
+        // 4-7. Normal commits (and pending-ceiling-only commits) flow through group commit.
+        engine.group_commit.commit(self, seq_relids, nothing_staged).map(|outcome| (outcome, 0))
+    }
+
+    /// Direct single-transaction commit path (steps 1-2 already executed by the caller).
+    /// Used for branch-apply sequence merges, template database copies, `COMMIT PREPARED`, and
+    /// read-only write errors.
+    fn commit_direct(mut self, merges: &[SequenceMerge]) -> Result<(CommitOutcome, u64)> {
+        let engine = Arc::clone(&self.engine);
         // Lock sequence keys before the cache mutex, so a transactional sequence change cannot
         // race with these staged writes. Regular nextval/setval use the same cache mutex.
         if !merges.is_empty() {
@@ -135,10 +202,8 @@ impl Txn {
         // 3. Nothing to write: no storage access at all, unless this transaction observed a
         //    pending sequence ceiling that still needs to become durable.
         let mut pending = Vec::new();
-        let mut session_had_pending = false;
         if nothing_staged {
             if !engine.is_read_only() && engine.sequences().session_has_pending(&self) {
-                session_had_pending = true;
                 let guard = entries.get_or_insert_with(|| engine.sequences().lock_entries());
                 pending = SequenceStore::pending_for(guard, &self.branch, self.database, &seq_relids);
                 if pending.is_empty() && merges.is_empty() {
@@ -147,16 +212,7 @@ impl Txn {
             }
             if pending.is_empty() {
                 drop(entries);
-                if session_had_pending {
-                    engine.sequences().clear_session_pending(&self);
-                }
-                crate::ssi::finish_txn(&self, true);
-                self.stop_needing_rows();
-                self.stats.finish(true);
-                let r = self.release_all();
-                self.clear_activity();
-                r?;
-                return Ok((CommitOutcome::Committed { seq: None }, merged));
+                return self.finish_committed(None, &[]).map(|o| (o, merged));
             }
         } else if copies {
             // A database copy needs the template's visible sequence state in its tree.
@@ -205,9 +261,8 @@ impl Txn {
             }
         };
 
-        // 5. Durable: SSI commit record, clear flushed pending ceilings, invalidate cached
-        //    sequence state, then release locks.
-        crate::ssi::finish_txn(&self, true);
+        // 5. Durable: clear flushed pending ceilings and invalidate cached sequence state before
+        //    releasing locks.
         if let Some(mut guard) = entries.take() {
             if !pending.is_empty() {
                 SequenceStore::clear_pending(&mut guard, &self.branch, self.database, &pending);
@@ -221,21 +276,7 @@ impl Txn {
         } else if !seq_relids.is_empty() {
             engine.sequences().invalidate_keys(&self.branch, self.database, &seq_relids);
         }
-        engine.sequences().clear_session_pending(&self);
-        self.slot_counters_saved(&slot_counters);
-        self.finish_versions(Some(seq));
-        // The changed relations are still locked, so the newest head has them as this commit left them.
-        engine.storage_changes.publish(self.branch, self.database, seq, &self.storage_changes, || {
-            engine.branch_head(&self.branch, self.database).ok().map(|head| (head.tree, head.shared))
-        });
-        // The commit is durable; a lock-release failure cannot undo it.
-        self.stop_needing_rows();
-        self.stats.finish(true);
-        let _ = self.release_all();
-        // 6. Session activity.
-        self.clear_activity();
-        // 7.
-        Ok((CommitOutcome::Committed { seq: Some(seq) }, merged))
+        self.finish_committed(Some(seq), &slot_counters).map(|outcome| (outcome, merged))
     }
 }
 
@@ -259,7 +300,7 @@ pub(crate) fn apply_commit(txn: &Txn, w: &mut WriteTxn<'_>) -> Result<pgarbor_co
     apply_commit_with_pending(txn, &[], w)
 }
 
-fn apply_commit_with_pending(
+pub(crate) fn apply_commit_with_pending(
     txn: &Txn,
     pending: &[(RelId, sequence::SequenceState)],
     w: &mut WriteTxn<'_>,

@@ -222,6 +222,10 @@ impl Container {
     pub fn is_read_only(&self) -> bool {
         self.inner.read_only
     }
+    /// Whether commits run `sync_data` (`SyncMode::Full`).
+    pub fn is_syncing(&self) -> bool {
+        self.inner.syncing()
+    }
     pub fn superblock(&self) -> Superblock {
         self.inner.current().sb
     }
