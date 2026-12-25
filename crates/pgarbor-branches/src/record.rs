@@ -330,6 +330,21 @@ impl BranchRecord {
         }
     }
 
+    /// All non-NONE database tree roots currently owned by this branch (`data_root` +
+    /// `extra_databases`), for pinning active readers under reclaim.
+    pub fn database_root_ids(&self) -> Vec<PageId> {
+        let mut out = Vec::with_capacity(1 + self.extra_databases.len());
+        if !self.data_root.is_none() {
+            out.push(self.data_root);
+        }
+        for d in &self.extra_databases {
+            if !d.root.is_none() {
+                out.push(d.root);
+            }
+        }
+        out
+    }
+
     pub fn snapshot(&self, label: &str) -> Option<&NamedSnapshot> {
         self.snapshots.iter().find(|s| s.label == label)
     }

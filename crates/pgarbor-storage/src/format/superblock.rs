@@ -595,4 +595,29 @@ mod tests {
         let e = choose_slot(p, &[valid(sample()), valid(differ)]).unwrap_err();
         assert!(e.message.contains("same commit sequence 4 but different contents"));
     }
+
+    #[test]
+    fn history_reclaim_feature_bit_keeps_crc_rule_and_fails_closed() {
+        let fresh = Superblock::new_empty(8192, DatabaseUuid([3; 16]), 1_700_000_000_000);
+        assert_eq!(fresh.feature_flags & FEATURE_HISTORY_RECLAIM, 0);
+        assert_eq!(fresh.feature_flags, FEATURE_ROW_PLACEMENT);
+
+        let mut sb = fresh;
+        sb.feature_flags |= FEATURE_HISTORY_RECLAIM;
+        let img = sb.encode().unwrap();
+        assert_eq!(u32::from_le_bytes(img[88..92].try_into().unwrap()), crc32c::crc32c(&img[0..88]));
+        assert!(img[92..].iter().all(|&b| b == 0));
+        assert_eq!(Superblock::decode(&img).unwrap(), SlotStatus::Valid(sb));
+
+        // Simulate an older binary whose KNOWN_FEATURES omits a required bit: choose_slot rule 1
+        // must fail closed even if the other slot is valid.
+        let mut future = img.clone();
+        patch(&mut future, 16, &(FEATURE_ROW_PLACEMENT | (1u64 << 63)).to_le_bytes());
+        reseal(&mut future);
+        let st = Superblock::decode(&future).unwrap();
+        assert_eq!(st, SlotStatus::UnsupportedFeatures(1u64 << 63));
+        let err = choose_slot(Path::new("hist.pga"), &[SlotStatus::Valid(fresh), st]).unwrap_err();
+        assert_eq!(err.sqlstate, SqlState::DATA_CORRUPTED);
+        assert!(err.message.contains("requires unsupported features"));
+    }
 }

@@ -83,6 +83,8 @@ pub struct TxnSnapshot {
     pub commit_seq: CommitSeq,
     /// What is read as of a later commit (amendment pgarbor-core-later-catalog).
     pub later: Option<Arc<LaterCatalog>>,
+    /// Atomic root-carrying pin keeping this snapshot's `PageId` roots alive under reclaim (C1).
+    pub pin: Option<Arc<pgarbor_storage::gc::RootPinGuard>>,
 }
 
 /// The snapshot of a statement that waits for one it called ([`Txn::push_statement_snapshot`]).
@@ -896,7 +898,10 @@ impl Txn {
             between();
             let xids = self.current_xids(commit_seq);
             if self.engine.container().snapshot().commit_seq() == commit_seq {
-                return Ok((TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None }, xids));
+                return Ok((
+                    TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq, later: None, pin: head.pin },
+                    xids,
+                ));
             }
         }
     }
@@ -1141,7 +1146,13 @@ impl Txn {
         }
         self.check_not_failed()?;
         let head = fresh_head(self)?;
-        self.snapshot = Some(TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None });
+        self.snapshot = Some(TxnSnapshot {
+            tree: head.tree,
+            shared: head.shared,
+            commit_seq: head.snapshot.commit_seq(),
+            later: None,
+            pin: head.pin,
+        });
         self.passing = true;
         self.versions.end_command()?;
         self.statements += 1;
@@ -1344,7 +1355,13 @@ impl Txn {
             return Ok(None);
         }
         let head = fresh_head(self)?;
-        let latest = TxnSnapshot { tree: head.tree, shared: head.shared, commit_seq: head.snapshot.commit_seq(), later: None };
+        let latest = TxnSnapshot {
+            tree: head.tree,
+            shared: head.shared,
+            commit_seq: head.snapshot.commit_seq(),
+            later: None,
+            pin: head.pin,
+        };
         Ok(self.snapshot.replace(latest))
     }
 

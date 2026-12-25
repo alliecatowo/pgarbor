@@ -77,6 +77,8 @@ pub struct BranchHead {
     pub tree: TreeSnapshot,
     /// Tree of the shared rows ([`crate::shared_keys`]); None when `tree` itself holds them.
     pub shared: Option<TreeSnapshot>,
+    /// Atomic root-carrying pin keeping this head's `PageId` roots alive under reclaim (C1).
+    pub pin: Option<Arc<pgarbor_storage::gc::RootPinGuard>>,
 }
 
 /// The committed rows of the database as of the head, the cluster-wide ones included.
@@ -134,6 +136,7 @@ pub struct Engine {
     oldest_xid: u64,
     pub(crate) aborted: crate::aborted::AbortedXids,
     pub(crate) group_commit: crate::group_commit::GroupCommit,
+    pub(crate) reclaim: pgarbor_storage::gc::ReclaimCoordinator,
     pub(crate) closed: AtomicBool,
 }
 
@@ -173,6 +176,7 @@ impl Engine {
             aborted: crate::aborted::AbortedXids::new(),
             prepared: Default::default(),
             group_commit: crate::group_commit::GroupCommit::new(),
+            reclaim: pgarbor_storage::gc::ReclaimCoordinator::new(),
             closed: AtomicBool::new(false),
         }
     }
@@ -231,6 +235,24 @@ impl Engine {
         };
         let container = Container::open_with(vfs, path, &oopts)?;
         let branches = BranchManager::open(container.clone())?;
+        // C6: if a recorded file identity differs on a writable open (e.g. after a live `cp`),
+        // run a full verification before serving writes.
+        if !options.read_only {
+            let snap = container.snapshot();
+            let recorded = directory::file_identity(&snap.directory())?.map(|r| r.identity());
+            let current = snap.pager().file().identity().ok();
+            drop(snap);
+            if pgarbor_storage::gc::check_file_identity_change(recorded, current) {
+                let doc = branches.verify(pgarbor_storage::VerifyLevel::Full)?;
+                if let Some(first) = doc.errors().next() {
+                    return Err(PgError::corruption(format!(
+                        "database file \"{}\" failed verification after identity change: {}",
+                        path.display(),
+                        first.message
+                    )));
+                }
+            }
+        }
         let next_xid = directory::next_xid(&container.snapshot().directory())?;
         let mut engine = Engine::from_parts(container, branches, options.clone());
         engine.next_txn = AtomicU64::new(next_xid.unwrap_or(FIRST_TXN_ID).max(FIRST_TXN_ID));
@@ -333,26 +355,30 @@ impl Engine {
     }
 
     /// Latest committed head of one database of a branch (module docs).
+    /// Atomically reads the snapshot and pins its `PageId` roots under
+    /// [`pgarbor_storage::gc::ReclaimCoordinator`] (C1).
     pub fn branch_head(&self, branch: &BranchId, database: Oid) -> Result<BranchHead> {
-        // ONE snapshot for the directory record and the data tree (pairing rule).
-        let snapshot = self.container.snapshot();
-        let dir = snapshot.directory();
-        let record = match directory::load_record(&dir, branch)? {
-            Some(r) => r,
-            None => return Err(pgarbor_branches::error::branch_id_not_found(branch)),
-        };
-        if !record.is_active() {
-            return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
-        }
-        let root = record
-            .database_root(database)
-            .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
-        let tree = snapshot.tree(root)?;
-        let shared = match record.database_root(SHARED_DATABASE_OID) {
-            Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
-            _ => None,
-        };
-        Ok(BranchHead { snapshot, record, tree, shared })
+        let (snapshot, pin, (record, tree, shared)) = self.reclaim.read_and_pin(&self.container, |snapshot| {
+            let dir = snapshot.directory();
+            let record = match directory::load_record(&dir, branch)? {
+                Some(r) => r,
+                None => return Err(pgarbor_branches::error::branch_id_not_found(branch)),
+            };
+            if !record.is_active() {
+                return Err(pgarbor_branches::error::branch_deleted(&record.name, &record.id));
+            }
+            let root = record
+                .database_root(database)
+                .ok_or_else(|| error::database_not_in_branch(database, &record.name))?;
+            let tree = snapshot.tree(root)?;
+            let shared = match record.database_root(SHARED_DATABASE_OID) {
+                Some(shared_root) if database != SHARED_DATABASE_OID => Some(snapshot.tree(shared_root)?),
+                _ => None,
+            };
+            let roots = record.database_root_ids();
+            Ok((roots, (record, tree, shared)))
+        })?;
+        Ok(BranchHead { snapshot, record, tree, shared, pin: Some(Arc::new(pin)) })
     }
 
     /// Bind a new session: closed engine → FATAL 57P01 `terminating connection due to
@@ -575,9 +601,198 @@ impl Engine {
         self.branches.purge_deleted(filter)
     }
 
-    /// Compact the file (module docs).
+    /// Compact the file (module docs). Excludes concurrent reclaim passes and invalidates any
+    /// staged reclaim candidate set.
     pub fn compact(&self, opts: &CompactOptions) -> Result<CompactReport> {
-        self.branches.compact(opts)
+        let _maint = self.reclaim.lock_maintenance();
+        self.reclaim.clear_candidates();
+        let report = self.branches.compact(opts)?;
+        // Bump page generation and update recorded identity only when identity tracking is active.
+        let existing = directory::file_identity(&self.container.snapshot().directory())?;
+        if let Some(mut ident) = existing {
+            ident.page_generation = ident.page_generation.saturating_add(1);
+            if let Ok((dev, ino)) = self.container.snapshot().pager().file().identity() {
+                ident.dev = dev;
+                ident.ino = ino;
+            }
+            let _ = self.branches.write(|dir, _| directory::store_file_identity(dir, &ident));
+        }
+        Ok(report)
+    }
+
+    /// Coordinator for atomic root-carrying pins and online mark-and-sweep reclaim (C1/C5/C6).
+    pub fn reclaim_coordinator(&self) -> &pgarbor_storage::gc::ReclaimCoordinator {
+        &self.reclaim
+    }
+
+    /// Probe whether the underlying filesystem supports hole punching without touching live data.
+    pub fn supports_punch_hole(&self) -> bool {
+        pgarbor_storage::gc::probe_punch_hole(&self.container)
+    }
+
+    /// Record the current file's `(dev, ino)` identity and page generation in directory metadata.
+    pub fn record_file_identity(&self) -> Result<history::FileIdentityRecord> {
+        let snap = self.container.snapshot();
+        let (dev, ino) = snap
+            .pager()
+            .file()
+            .identity()
+            .map_err(|e| pgarbor_storage::error::read_failed(self.container.path(), &e))?;
+        let existing = directory::file_identity(&snap.directory())?;
+        drop(snap);
+        let rec = history::FileIdentityRecord {
+            dev,
+            ino,
+            page_generation: existing.map_or(1, |r| r.page_generation.max(1)),
+        };
+        self.branches.write(|dir, _| directory::store_file_identity(dir, &rec))?;
+        Ok(rec)
+    }
+
+    /// Atomically snapshot a branch's current head into the `(branch, commit_seq)` history index,
+    /// marking the file with `FEATURE_HISTORY_RECLAIM`.
+    pub fn record_history_entry(&self, branch: &BranchId, clock_us: u64) -> Result<history::HistoryEntry> {
+        let mut w = self.container.begin_write()?;
+        let commit_seq = w.commit_seq();
+        let dir = w.directory_root();
+        let (entry, new_dir) = {
+            let mut t = w.tree(dir);
+            let rec = directory::load_record(&t, branch)?
+                .ok_or_else(|| pgarbor_branches::error::branch_id_not_found(branch))?;
+            if !rec.is_active() {
+                return Err(pgarbor_branches::error::branch_deleted(&rec.name, &rec.id));
+            }
+            let entry = history::record_history_commit(
+                &mut t,
+                &rec.id,
+                commit_seq,
+                clock_us,
+                rec.data_root,
+                &rec.extra_databases,
+            )?;
+            (entry, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        Ok(entry)
+    }
+
+    /// Create a branch at a historical timestamp or LSN under the writer lock (so concurrent
+    /// history trimming cannot race between lookup and branch creation).
+    pub fn create_branch_at(
+        &self,
+        name: &str,
+        source_branch: &BranchRef,
+        target: &history::HistoryTarget,
+        opts: &CreateOptions,
+    ) -> Result<(BranchRecord, history::HistoryEntry)> {
+        let mut w = self.container.begin_write()?;
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        let dir = w.directory_root();
+        let (res, new_dir) = {
+            let mut t = w.tree(dir);
+            let res = history::create_branch_at(&mut t, &ctx, name, source_branch, target, opts)?;
+            (res, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        Ok(res)
+    }
+
+    /// Reset a branch to a historical timestamp or LSN under the writer lock, keeping the old
+    /// head when `opts.recovery_snapshot` is set.
+    pub fn reset_branch_at(
+        &self,
+        branch: &BranchRef,
+        target: &history::HistoryTarget,
+        opts: &ResetOptions,
+        admin: &BranchAdminOptions,
+        clock_us: u64,
+    ) -> Result<(ResetReport, history::HistoryEntry)> {
+        let rec = self.branches.get(branch)?;
+        let others = self.check_branch_idle(&rec, admin)?;
+        let by_id = BranchRef::Id(rec.id);
+        let mut seqs = self.sequences.lock_entries();
+        let mut w = self.container.begin_write()?;
+        let ctx = OpCtx { commit_seq: w.commit_seq(), now_unix_ms: now_unix_ms() };
+        let dir = w.directory_root();
+        let (res, new_dir) = {
+            let mut t = w.tree(dir);
+            let res = history::reset_at(&mut t, &ctx, &by_id, target, opts, clock_us)?;
+            (res, t.root())
+        };
+        w.require_feature(pgarbor_storage::format::FEATURE_HISTORY_RECLAIM);
+        w.set_directory_root(new_dir);
+        w.commit()?;
+        self.terminate_sessions(&others);
+        self.forget_branch_caches(&mut seqs, &rec.id);
+        Ok(res)
+    }
+
+    /// Apply retention policy (`history_window` 24h, `history_size` 1 GiB, strict 10-min floor).
+    pub fn trim_history(
+        &self,
+        policy: &history::HistoryPolicy,
+        now_us: u64,
+        estimated_history_bytes: u64,
+        disk_pressure: bool,
+    ) -> Result<history::TrimHistoryReport> {
+        let (rep, _) = self.branches.write(|dir, _| {
+            history::trim_history(dir, policy, now_us, estimated_history_bytes, disk_pressure)
+        })?;
+        Ok(rep)
+    }
+
+    /// Emergency `history purge --before T` (bypasses the 10-minute floor with a warning).
+    pub fn purge_history_before(
+        &self,
+        branch: Option<&BranchId>,
+        before_time_us: u64,
+        now_us: u64,
+    ) -> Result<history::PurgeHistoryReport> {
+        let (rep, _) = self.branches.write(|dir, _| {
+            history::purge_history_before(dir, branch, before_time_us, now_us)
+        })?;
+        Ok(rep)
+    }
+
+    /// Run mark-and-sweep reclaim in report-only mode and verify candidates against `doctor`.
+    pub fn reclaim_report(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        let page_generation = directory::file_identity(&self.container.snapshot().directory())?
+            .map_or(0, |r| r.page_generation);
+        let cfg = pgarbor_storage::gc::ReclaimConfig {
+            mode: pgarbor_storage::gc::ReclaimMode::ReportOnly,
+            page_generation,
+            ..Default::default()
+        };
+        pgarbor_storage::gc::reclaim_run(
+            &self.container,
+            &pgarbor_branches::BranchRootResolver,
+            &self.reclaim,
+            &cfg,
+            now_us,
+        )
+    }
+
+    /// Run mark-and-sweep reclaim in punch mode (enforces 10-min grace, file identity, page
+    /// generation, `FEATURE_HISTORY_RECLAIM`, and mutual exclusion with `compact`).
+    pub fn reclaim_punch(&self, now_us: u64) -> Result<pgarbor_storage::gc::ReclaimReport> {
+        let page_generation = directory::file_identity(&self.container.snapshot().directory())?
+            .map_or(0, |r| r.page_generation);
+        let cfg = pgarbor_storage::gc::ReclaimConfig {
+            mode: pgarbor_storage::gc::ReclaimMode::Punch,
+            page_generation,
+            ..Default::default()
+        };
+        pgarbor_storage::gc::reclaim_run(
+            &self.container,
+            &pgarbor_branches::BranchRootResolver,
+            &self.reclaim,
+            &cfg,
+            now_us,
+        )
     }
 
     /// `pg_cancel_backend(pid)`: request cancel + wake; false when no such session.
