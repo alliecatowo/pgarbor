@@ -9,6 +9,7 @@ weight = 20
 |---|---|
 | `init FILE` (alias `create`) | Create a database file |
 | `exec FILE -c SQL` | Run SQL from `-c`, `-f FILE` or stdin; `--format table\|csv\|json` |
+| `dashboard start` | [Start the local console](@/docs/dashboard.md) with `--dir DIR` and optional `--port PORT` |
 | `shell FILE` | Interactive SQL shell |
 | `serve FILE` | Serve a branch over the PostgreSQL wire protocol |
 | `status`, `inspect`, `doctor` | Summarise, report structure and space, diagnose problems |

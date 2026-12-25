@@ -11,6 +11,7 @@
 //! shell [FILE] [target flags] [--user U] [--database D] [-c SQL] [-f FILE]
 //! exec  [FILE] [target flags] (-c SQL | -f FILE | stdin) [--continue-on-error] [--single-transaction]
 //! status|inspect|verify|compact|doctor [FILE]
+//! dashboard start [--dir DIR] [--port PORT]
 //! version
 //! dump [FILE] [target flags] [-o OUT] [--schema-only | --data-only] [--copy]
 //! import <INPUT|-> [target flags] [--create] [--continue-on-error] [--single-transaction]
@@ -196,6 +197,9 @@ pub enum Command {
     /// Find and explain problems with a database file or its environment.
     #[command(after_help = "Examples:\n  pgarbor doctor app.pga")]
     Doctor(FileArgs),
+    /// Manage the local web console.
+    #[command(subcommand, after_help = "Examples:\n  pgarbor dashboard start")]
+    Dashboard(DashboardCommand),
     /// Print version and build information.
     #[command(after_help = "Examples:\n  pgarbor version\n  pgarbor --json version")]
     Version,
@@ -218,6 +222,20 @@ pub enum Command {
     /// Candidates for shell completion scripts: branch names or `.pga` files (internal).
     #[command(name = "complete-values", hide = true, after_help = "Examples:\n  pgarbor complete-values branches --db app.pga\n  pgarbor complete-values files")]
     Complete(CompleteArgs),
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DashboardCommand {
+    /// Start the loopback console. First launch uses npm to build the embedded UI.
+    #[command(after_help = "Examples:\n  pgarbor dashboard start --dir ./data --port 8080")]
+    Start {
+        /// Trusted directory containing .pga files (default: PGARBOR_DIR or current directory).
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Loopback port (0 selects a free port).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+    },
 }
 
 // Internal: called by the completion scripts. Prints one candidate per line and never fails.

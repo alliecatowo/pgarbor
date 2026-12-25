@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import assert from 'node:assert';
 
 const dir = join(dirname(fileURLToPath(import.meta.url)), 'web', 'pkg');
-const { default: init, exec, version } = await import(join(dir, 'pgarbor_wasm.js'));
+const { default: init, exec, version, fork_branch, switch_branch } = await import(join(dir, 'pgarbor_wasm.js'));
 await init({ module_or_path: readFileSync(join(dir, 'pgarbor_wasm_bg.wasm')) });
 
 const run = (sql) => JSON.parse(exec(sql));
@@ -41,3 +41,14 @@ assert.strictEqual(r.ok, true);
 assert.strictEqual(r.results[0].rows[0][0], '2');
 
 console.log('wasm node smoke OK');
+
+assert.ok(JSON.parse(fork_branch('preview', 'main')).ok);
+assert.ok(JSON.parse(switch_branch('preview')).ok);
+assert.ok(run('DELETE FROM t').ok);
+assert.ok(run('BEGIN').ok);
+assert.equal(JSON.parse(switch_branch('main')).error.sqlstate, '25001');
+assert.ok(run('ROLLBACK').ok);
+assert.deepStrictEqual(run('SELECT count(*) FROM t').results[0].rows, [['0']]);
+assert.ok(JSON.parse(switch_branch('main')).ok);
+assert.deepStrictEqual(run('SELECT count(*) FROM t').results[0].rows, [['2']]);
+console.log('branch isolation OK');
