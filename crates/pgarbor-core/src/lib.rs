@@ -60,7 +60,7 @@ pub use pgarbor_storage::{FEATURE_BUILTIN_FAMILY_MEMBERS, FEATURE_COMPOSITE_VERS
 pub use diag::{ActivityRow, LockRow};
 pub use engine::{BranchAdminOptions, BranchHead, Engine};
 pub use locks::{AdvisoryKey, AdvisoryMode, AdvisoryScope, LockManager, LockMode, LockTag, UnlockResult};
-pub use options::{EngineOptions, SessionRequest};
+pub use options::{EngineOptions, SessionRequest, SslSessionInfo};
 pub use overlay::Overlay;
 pub use pending_list::PendingList;
 pub use rowmarks::{Replaced, RowMark, RowMarks, StorageKey};

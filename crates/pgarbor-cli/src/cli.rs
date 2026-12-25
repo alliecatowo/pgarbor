@@ -104,9 +104,18 @@ pub struct ServeOpts {
     /// limit, `listen_addresses` one bind host; these override their dedicated options.
     #[arg(short = 'c', long = "set", value_name = "NAME=VALUE")]
     pub settings: Vec<String>,
-    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256; there is no TLS yet).
+    /// Allow non-loopback `--host` (requires --auth password|md5|scram-sha-256).
     #[arg(long)]
     pub allow_nonloopback: bool,
+    /// PEM server TLS certificate chain file (enables TLS with --ssl-key).
+    #[arg(long, value_name = "FILE")]
+    pub ssl_cert: Option<PathBuf>,
+    /// PEM server TLS private key file (enables TLS with --ssl-cert).
+    #[arg(long, value_name = "FILE")]
+    pub ssl_key: Option<PathBuf>,
+    /// PEM CA certificate bundle for optional client-certificate verification.
+    #[arg(long, value_name = "FILE")]
+    pub ssl_ca: Option<PathBuf>,
     /// Append every wire message of every connection to this JSONL file (diagnostics).
     #[arg(long, value_name = "FILE")]
     pub transcript: Option<PathBuf>,

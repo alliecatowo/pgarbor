@@ -490,7 +490,7 @@ fn prepared_record(p: PreparedStatementRow) -> Datum {
 
 /// One `pg_stat_get_activity` value, chosen by the proc's OUT column name, so each record follows
 /// the generated proc signature. Columns PGArbor has no source for are NULL (`client_addr`: no inet
-/// Datum yet; SSL and GSSAPI details, since connections are plain).
+/// Datum yet; GSSAPI details, since GSSAPI is not implemented).
 fn activity_column(row: &ActivityRow, name: &str) -> Datum {
     match name {
         "pid" => Datum::Int4(row.pid),
@@ -510,7 +510,19 @@ fn activity_column(row: &ActivityRow, name: &str) -> Datum {
         "backend_xid" => opt_xid(row.backend_xid),
         "backend_xmin" => opt_xid(row.backend_xmin),
         "backend_type" => Datum::Text(row.backend_type.clone()),
-        "ssl" | "gss_auth" | "gss_enc" | "gss_delegation" => Datum::Bool(false),
+        "ssl" => Datum::Bool(row.ssl.is_some()),
+        "sslversion" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Text(s.version.clone())),
+        "sslcipher" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Text(s.cipher.clone())),
+        "sslbits" => row.ssl.as_ref().map_or(Datum::Null, |s| Datum::Int4(s.bits)),
+        "ssl_client_dn" => opt_text(row.ssl.as_ref().and_then(|s| s.client_dn.clone())),
+        "ssl_client_serial" => row
+            .ssl
+            .as_ref()
+            .and_then(|s| s.client_serial.as_deref())
+            .and_then(|text| pgarbor_types::numeric::io::parse_numeric(text).ok())
+            .map_or(Datum::Null, Datum::Numeric),
+        "ssl_issuer_dn" => opt_text(row.ssl.as_ref().and_then(|s| s.issuer_dn.clone())),
+        "gss_auth" | "gss_enc" | "gss_delegation" => Datum::Bool(false),
         "leader_pid" => opt_i32(row.leader_pid),
         "query_id" => opt_i64(row.query_id),
         _ => Datum::Null,

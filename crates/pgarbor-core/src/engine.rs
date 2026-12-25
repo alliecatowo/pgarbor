@@ -1061,6 +1061,7 @@ mod tests {
             cancel_key_len: 4,
             internal: false,
             autovacuum: false,
+            ssl: None,
         };
         let session = e.attach_session(&req).unwrap();
         let params = SequenceParams {

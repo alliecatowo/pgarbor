@@ -292,6 +292,14 @@ fn activity_from_diag(r: pgarbor_core::diag::ActivityRow) -> ActivityRow {
         query_id: r.query_id,
         query: r.query,
         backend_type: r.backend_type,
+        ssl: r.ssl.map(|s| pgarbor_catalog::session::SslInfo {
+            version: s.version,
+            cipher: s.cipher,
+            bits: s.bits,
+            client_dn: s.client_dn,
+            client_serial: s.client_serial,
+            issuer_dn: s.issuer_dn,
+        }),
     }
 }
 
