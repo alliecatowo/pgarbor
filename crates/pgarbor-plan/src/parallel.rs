@@ -556,6 +556,10 @@ pub(crate) fn parallelize(st: &PlannerState<'_>, plan: &mut Plan) -> Result<()> 
         }
     }
     mark_serial(cx, &mut plan.root);
+    insert_partial_agg_sort(st, &mut plan.root);
+    for def in &mut plan.subplans {
+        insert_partial_agg_sort(st, &mut def.plan);
+    }
     ensure_gather_props(&mut plan.root);
     if !gathered && p.debug != DebugParallel::Off && plan.subplans.is_empty() && runs_in_worker(cx, &plan.root) {
         let hidden = p.debug == DebugParallel::Regress;
@@ -669,8 +673,7 @@ pub(crate) fn table_in_worker(st: &PlannerState<'_>, table: Oid) -> (bool, Optio
     (stored, workers_option(Cx { st, subplans: &[] }, table))
 }
 
-/// Whether `node` or any descendant is a `Limit` (whose result under a `Gather` could differ
-/// across participants if each worker evaluates an uncorrelated `InitPlan` independently).
+/// Whether `node` or any descendant is a `Limit`.
 fn contains_limit(node: &PlanNode) -> bool {
     matches!(node.kind, NodeKind::Limit(_)) || node.children().into_iter().any(contains_limit)
 }
@@ -688,10 +691,17 @@ fn safe_expr(cx: Cx<'_, '_>, e: &BoundExpr) -> bool {
                         if def.volatility == Volatility::Volatile || def.n_params > 0 {
                             return false;
                         }
-                        // PG allows workers to reference deterministic, parallel-safe uncorrelated InitPlans
-                        // even when the InitPlan itself contains a Gather (e.g. `max()` via parallel agg).
-                        // Limit-bearing InitPlans stay restricted until workers receive leader-computed values.
-                        let allow_gather = def.is_initplan && def.n_params == 0 && !contains_limit(&def.plan);
+                        // Deterministic, parallel-safe uncorrelated InitPlans may contain a Gather
+                        // (and a Limit when the leader evaluates and broadcasts the value via
+                        // `node_gather.rs` `Leader::initplans`).
+                        let broadcastable = matches!(
+                            def.kind,
+                            pgarbor_sql::ir::SubLinkKind::Exists
+                                | pgarbor_sql::ir::SubLinkKind::Scalar
+                                | pgarbor_sql::ir::SubLinkKind::Row
+                                | pgarbor_sql::ir::SubLinkKind::Array
+                        );
+                        let allow_gather = def.is_initplan && def.n_params == 0 && (!contains_limit(&def.plan) || broadcastable);
                         runs_in_worker_mode(cx, &def.plan, allow_gather)
                     })
             }
@@ -865,7 +875,8 @@ fn workers_option(cx: Cx<'_, '_>, table: Oid) -> Option<u32> {
     relation.options.iter().find_map(|o| o.strip_prefix("parallel_workers=")?.parse::<u32>().ok())
 }
 
-/// Note for each `Gather` which members of its parallel Append have no partial path, and put those first
+/// Note for each `Gather` which members of its parallel Append have no partial path (including
+/// exclusive nonpartial whole-aggregate children), and put `parallel_workers = 0` members first
 /// (PG `create_append_path`).
 fn mark_serial(cx: Cx<'_, '_>, node: &mut PlanNode) {
     if let NodeKind::Gather(g) = &mut node.kind {
@@ -877,11 +888,44 @@ fn mark_serial(cx: Cx<'_, '_>, node: &mut PlanNode) {
         if g.append_aware && !g.single_copy {
             serial_first(&mut g.input, &serial);
         }
+        let mut nonpartial_ptrs = std::collections::HashSet::new();
+        if g.append_aware && !g.single_copy {
+            collect_nonpartial_append_scans(cx.st, &g.input, &mut nonpartial_ptrs);
+        }
         let mut scans = Vec::new();
         g.input.driving_scans(&mut scans);
-        g.serial = scans.iter().enumerate().filter(|(_, scan)| serial(scan)).map(|(at, _)| at).collect();
+        g.serial = scans
+            .iter()
+            .enumerate()
+            .filter(|(_, scan)| serial(scan) || nonpartial_ptrs.contains(&(std::ptr::from_ref(**scan) as usize)))
+            .map(|(at, _)| at)
+            .collect();
     }
     node.children_mut().into_iter().for_each(|child| mark_serial(cx, child));
+}
+
+fn collect_nonpartial_append_scans(st: &PlannerState<'_>, node: &PlanNode, out: &mut std::collections::HashSet<usize>) {
+    match &node.kind {
+        NodeKind::Append(n) if n.prune.is_none() && n.merge.is_empty() => {
+            for child in &n.children {
+                if whole_aggregate(st, child) {
+                    let mut scans = Vec::new();
+                    child.driving_scans(&mut scans);
+                    for s in scans {
+                        out.insert(std::ptr::from_ref(s) as usize);
+                    }
+                }
+            }
+        }
+        NodeKind::HashJoin(n) => collect_nonpartial_append_scans(st, &n.outer, out),
+        NodeKind::NestedLoop(n) => collect_nonpartial_append_scans(st, &n.outer, out),
+        NodeKind::MergeJoin(n) => collect_nonpartial_append_scans(st, &n.left, out),
+        NodeKind::Project(n) => collect_nonpartial_append_scans(st, &n.input, out),
+        NodeKind::Filter(n) => collect_nonpartial_append_scans(st, &n.input, out),
+        NodeKind::Sort(n) => collect_nonpartial_append_scans(st, &n.input, out),
+        NodeKind::Aggregate(n) => collect_nonpartial_append_scans(st, &n.input, out),
+        _ => {}
+    }
 }
 
 fn serial_first(node: &mut PlanNode, serial: &dyn Fn(&PlanNode) -> bool) {
@@ -1011,10 +1055,104 @@ fn has_order(node: &PlanNode) -> bool {
     !node.ordering.is_empty() || scans.iter().any(|scan| matches!(scan.kind, NodeKind::IndexScan(_)))
 }
 
+/// Insert a `Sort` node between `Gather Merge` and `Partial HashAggregate` so the plan matches
+/// PostgreSQL's `Finalize GroupAggregate -> Gather Merge -> Sort -> Partial HashAggregate` shape.
+fn insert_partial_agg_sort(st: &PlannerState<'_>, node: &mut PlanNode) {
+    for child in node.children_mut() {
+        insert_partial_agg_sort(st, child);
+    }
+    let NodeKind::Gather(g) = &mut node.kind else { return };
+    if g.merge.is_empty() {
+        return;
+    }
+    let is_partial_hash = matches!(
+        &g.input.kind,
+        NodeKind::Aggregate(a) if a.split == AggSplit::Partial && a.strategy == AggStrategy::Hashed
+    );
+    if !is_partial_hash {
+        return;
+    }
+    let merge_keys = g.merge.clone();
+    let mut sort_props = Vec::new();
+    if let Some(out_prop) = g.input.props.iter().find(|p| p.key == "Output") {
+        sort_props.push(out_prop.clone());
+    }
+    if let Some(group_key) = g.input.props.iter().find(|p| p.key == "Group Key") {
+        let mut value = group_key.value.clone();
+        if let PropValue::List(items) = &mut value {
+            for item in items.iter_mut().filter(|i| i.contains('(') && !i.starts_with('(')) {
+                *item = format!("({item})");
+            }
+        }
+        sort_props.push(Prop { key: "Sort Key".to_string(), value });
+    }
+    let partial = take(&mut g.input);
+    let partial_est = partial.est;
+    let sort_size = crate::scan_cost::SortSize {
+        rows: partial_est.rows.max(1.0),
+        width: f64::from(partial_est.width),
+        kept: None,
+        memory: st.ctx.options.work_mem,
+    };
+    let sort_cost = crate::scan_cost::Cost { startup: partial_est.total_cost, total: partial_est.total_cost }.sorted(sort_size);
+    let mut sort_node = partial.clone_without_children(NodeKind::ValuesScan(crate::plan::ValuesScan::new(Vec::new(), None)));
+    sort_node.props = sort_props;
+    sort_node.ordering = merge_keys.clone();
+    sort_node.est = Estimate {
+        startup_cost: sort_cost.startup,
+        total_cost: sort_cost.total,
+        rows: partial_est.rows,
+        width: partial_est.width,
+    };
+    sort_node.kind = NodeKind::Sort(Box::new(crate::plan::SortNode {
+        input: partial,
+        keys: merge_keys,
+        limit: None,
+        presorted: 0,
+    }));
+    g.input = sort_node;
+}
+
+/// Whether `node` is a partitionwise `Append` whose children are all non-splittable whole
+/// aggregates that can run exclusively one-per-worker under `Gather -> Parallel Append`.
+fn partitionwise_whole_agg(st: &PlannerState<'_>, node: &PlanNode) -> Option<(u32, f64)> {
+    let NodeKind::Append(n) = &node.kind else { return None };
+    if !n.partitionwise || n.prune.is_some() || !n.merge.is_empty() || n.children.len() < 2 {
+        return None;
+    }
+    if !n.children.iter().all(|c| whole_aggregate(st, c)) {
+        return None;
+    }
+    let max_child = n.children.iter().map(|c| c.est.total_cost).fold(0.0, f64::max);
+    let workers = (n.children.len() as u32).max(1).ilog2() + 1;
+    Some((workers, max_child))
+}
+
 /// Look for the highest node from which work can be shared out. True if a `Gather` went in. `ordered`: a step above may
 /// read the order of these rows.
 fn descend(cx: Cx<'_, '_>, node: &mut PlanNode, ordered: bool) -> Result<bool> {
     let p = cx.st.ctx.options.parallel.clone();
+    if !ordered
+        && p.append
+        && p.workers_per_gather > 0
+        && runs_in_worker(cx, node)
+        && let Some((wanted, max_child)) = partitionwise_whole_agg(cx.st, node)
+    {
+        let workers = wanted.min(p.workers_per_gather);
+        let mut divisor = f64::from(workers);
+        if p.leader_participation {
+            divisor += (1.0 - 0.3 * f64::from(workers)).max(0.0);
+        }
+        let est = node.est;
+        let parallel_total = max_child.max(est.total_cost / divisor.max(1.0));
+        let total = parallel_total + p.setup_cost + p.tuple_cost * est.rows;
+        if total < est.total_cost {
+            let child = take(node);
+            *node = gather(child, workers, false, Vec::new(), false, true);
+            node.est = Estimate { startup_cost: p.setup_cost, total_cost: total, ..est };
+            return Ok(true);
+        }
+    }
     // What cannot run in a worker may still have an input that can.
     if let Some(shared) = if splits(node) && !(ordered && has_order(node)) { partial(cx, node)? } else { None } {
         let est = node.est;
@@ -1293,7 +1431,7 @@ mod tests {
     }
 
     #[test]
-    fn initplan_with_gather_is_parallel_safe_only_without_limit() -> Result<()> {
+    fn initplan_with_gather_and_limit_is_parallel_safe_when_broadcastable() -> Result<()> {
         let (_kv, env) = testing::bootstrapped()?;
         let ctx = PlanContext {
             env: &env,
@@ -1314,7 +1452,7 @@ mod tests {
             is_initplan: true,
             volatility: Volatility::Immutable,
         };
-        let limited_def = SubPlanDef {
+        let limited_scalar = SubPlanDef {
             id: 1,
             plan_num: 1,
             kind: SubLinkKind::Scalar,
@@ -1332,9 +1470,19 @@ mod tests {
             is_initplan: true,
             volatility: Volatility::Immutable,
         };
-        st.subplans = vec![safe_def, limited_def];
+        let limited_any = SubPlanDef {
+            id: 2,
+            plan_num: 2,
+            kind: SubLinkKind::Any,
+            plan: limited_scalar.plan.clone(),
+            n_params: 0,
+            is_initplan: true,
+            volatility: Volatility::Immutable,
+        };
+        st.subplans = vec![safe_def, limited_scalar, limited_any];
         assert!(is_parallel_safe(&st, &subplan_expr(0)));
-        assert!(!is_parallel_safe(&st, &subplan_expr(1)));
+        assert!(is_parallel_safe(&st, &subplan_expr(1)));
+        assert!(!is_parallel_safe(&st, &subplan_expr(2)));
         Ok(())
     }
 

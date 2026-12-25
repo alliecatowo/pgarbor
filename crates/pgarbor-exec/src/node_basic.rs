@@ -20,6 +20,8 @@
 //! PG reference (read only, not copied): `src/backend/executor/nodeResult.c` (qual handling),
 //! `nodeAppend.c` (child switching and rescan), `nodeMaterial.c` (tuplestore replay and rescan).
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use pgarbor_plan::partprune::PruneTree;
 use pgarbor_common::{PgError, Result};
 use pgarbor_plan::plan::{AppendNode, FilterNode, MaterializeNode, PlanNode, ProjectNode};
@@ -159,6 +161,12 @@ struct AppendOp {
     prune: Option<Box<PruneTree>>,
     /// The children to read in this pass, once the steps have run.
     live: Option<BTreeSet<usize>>,
+    /// Shared cursor when running as a worker's `Parallel Append` with exclusive nonpartial children.
+    cursor: Option<Arc<crate::node_gather::ParallelAppendCursor>>,
+    /// Participant's scan-order slot (set when claiming an exclusive nonpartial child).
+    place: Option<Arc<AtomicU64>>,
+    /// Next entry in `cursor.partial_children()` for this worker to drain.
+    partial_pos: usize,
 }
 
 impl RowSource for AppendOp {
@@ -169,6 +177,30 @@ impl RowSource for AppendOp {
     fn next(&mut self, ex: &mut Executor) -> Result<Option<Row>> {
         if let (Some(tree), None) = (&self.prune, &self.live) {
             self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
+        if let Some(cursor) = &self.cursor {
+            loop {
+                if self.idx < self.children.len() {
+                    if self.live.as_ref().is_some_and(|live| !live.contains(&self.idx)) {
+                        self.idx = usize::MAX;
+                        continue;
+                    }
+                    match self.children[self.idx].next(ex)? {
+                        Some(row) => return Ok(Some(row)),
+                        None => self.idx = usize::MAX,
+                    }
+                } else if let Some(next) = cursor.next_nonpartial() {
+                    self.idx = next;
+                    if let Some(place) = &self.place {
+                        place.store((next as u64) << 48, Ordering::Relaxed);
+                    }
+                } else if let Some(&next) = cursor.partial_children().get(self.partial_pos) {
+                    self.partial_pos += 1;
+                    self.idx = next;
+                } else {
+                    return Ok(None);
+                }
+            }
         }
         while self.idx < self.children.len() {
             if self.live.as_ref().is_some_and(|live| !live.contains(&self.idx)) {
@@ -187,6 +219,27 @@ impl RowSource for AppendOp {
     fn take_partial(&mut self, ex: &mut Executor) -> Result<Option<Vec<crate::node_agg::PartialGroups>>> {
         if let (Some(tree), None) = (&self.prune, &self.live) {
             self.live = Some(crate::part_prune::live_children(ex, tree)?);
+        }
+        if let Some(cursor) = &self.cursor {
+            let mut parts = Vec::new();
+            while let Some(i) = cursor.next_nonpartial() {
+                if self.live.as_ref().is_some_and(|live| !live.contains(&i)) {
+                    continue;
+                }
+                if let Some(place) = &self.place {
+                    place.store((i as u64) << 48, Ordering::Relaxed);
+                }
+                let Some(of_child) = self.children[i].take_partial(ex)? else { return Ok(None) };
+                parts.extend(of_child);
+            }
+            for &i in cursor.partial_children() {
+                if self.live.as_ref().is_some_and(|live| !live.contains(&i)) {
+                    continue;
+                }
+                let Some(of_child) = self.children[i].take_partial(ex)? else { return Ok(None) };
+                parts.extend(of_child);
+            }
+            return Ok(Some(parts));
         }
         let mut parts = Vec::with_capacity(self.children.len());
         for (i, child) in self.children.iter_mut().enumerate() {
@@ -222,7 +275,8 @@ impl RowSource for AppendOp {
         for child in self.children.iter_mut() {
             child.rescan(ex, params)?;
         }
-        self.idx = 0;
+        self.idx = if self.cursor.is_some() { usize::MAX } else { 0 };
+        self.partial_pos = 0;
         self.live = None;
         Ok(())
     }
@@ -338,13 +392,18 @@ pub fn build_project(_node: &PlanNode, n: &ProjectNode, b: &mut BuildCtx) -> Res
 }
 
 /// Builds an Append operator (module docs).
-pub fn build_append(_node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
+pub fn build_append(node: &PlanNode, n: &AppendNode, b: &mut BuildCtx) -> Result<Box<dyn RowSource>> {
     let mut children: Vec<Box<dyn RowSource>> = Vec::with_capacity(n.children.len());
     for c in &n.children {
         children.push(b.child(c)?);
     }
     let prune = n.prune.as_ref().filter(|p| p.any_steps(false)).cloned();
-    Ok(Box::new(AppendOp { children, idx: 0, prune, live: None }))
+    let (cursor, place) = match b.participant.as_ref().and_then(|p| p.append_cursor(node).map(|c| (c, Arc::clone(&p.place)))) {
+        Some((c, p)) => (Some(c), Some(p)),
+        None => (None, None),
+    };
+    let idx = if cursor.is_some() { usize::MAX } else { 0 };
+    Ok(Box::new(AppendOp { children, idx, prune, live: None, cursor, place, partial_pos: 0 }))
 }
 
 /// Builds a Materialize operator (module docs).
@@ -444,6 +503,9 @@ mod tests {
                 idx: 0,
                 prune: None,
                 live: None,
+                cursor: None,
+                place: None,
+                partial_pos: 0,
             };
             let first = drain(&mut op, ex)?;
             assert_eq!(first, vec![int_row(1), int_row(2), int_row(3)]);
@@ -460,7 +522,7 @@ mod tests {
     #[test]
     fn append_with_no_children_is_empty() -> Result<()> {
         with_ex(|ex| {
-            let mut op = AppendOp { children: Vec::new(), idx: 0, prune: None, live: None };
+            let mut op = AppendOp { children: Vec::new(), idx: 0, prune: None, live: None, cursor: None, place: None, partial_pos: 0 };
             assert_eq!(op.next(ex)?, None);
             op.rescan(ex, &[])?;
             assert_eq!(op.next(ex)?, None);
@@ -594,6 +656,53 @@ mod tests {
             let mut op = ProjectOp { input: VecSource::boxed(rows, &pulls, &rescans), picks: picked_slots(&exprs), exprs };
             let out = drain(&mut op, ex)?;
             assert_eq!(out, vec![int_row(4), int_row(5)]);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn parallel_append_cursor_claims_nonpartial_children_exclusively() -> Result<()> {
+        with_ex(|ex| {
+            let cursor = Arc::new(crate::node_gather::ParallelAppendCursor::new(vec![0, 1, 2], vec![3]));
+            let make_worker = |place: &Arc<AtomicU64>| {
+                let p = Rc::new(Cell::new(0usize));
+                let r = Rc::new(Cell::new(0usize));
+                AppendOp {
+                    children: vec![
+                        VecSource::boxed(vec![int_row(10)], &p, &r),
+                        VecSource::boxed(vec![int_row(20)], &p, &r),
+                        VecSource::boxed(vec![int_row(30)], &p, &r),
+                        VecSource::boxed(vec![int_row(99)], &p, &r),
+                    ],
+                    idx: usize::MAX,
+                    prune: None,
+                    live: None,
+                    cursor: Some(Arc::clone(&cursor)),
+                    place: Some(Arc::clone(place)),
+                    partial_pos: 0,
+                }
+            };
+            let place0 = Arc::new(AtomicU64::new(0));
+            let place1 = Arc::new(AtomicU64::new(0));
+            let mut w0 = make_worker(&place0);
+            let mut w1 = make_worker(&place1);
+            let mut seen_nonpartial = Vec::new();
+            // Worker 0 claims child 0, worker 1 claims child 1, worker 0 claims child 2.
+            assert_eq!(w0.next(ex)?, Some(int_row(10)));
+            seen_nonpartial.push(10);
+            assert_eq!(place0.load(Ordering::Relaxed), 0);
+            assert_eq!(w1.next(ex)?, Some(int_row(20)));
+            seen_nonpartial.push(20);
+            assert_eq!(place1.load(Ordering::Relaxed), 1u64 << 48);
+            assert_eq!(w0.next(ex)?, Some(int_row(30)));
+            seen_nonpartial.push(30);
+            assert_eq!(place0.load(Ordering::Relaxed), 2u64 << 48);
+            // Both workers see the partial child once all nonpartial children are claimed.
+            assert_eq!(w1.next(ex)?, Some(int_row(99)));
+            assert_eq!(w0.next(ex)?, Some(int_row(99)));
+            assert_eq!(w0.next(ex)?, None);
+            assert_eq!(w1.next(ex)?, None);
+            assert_eq!(seen_nonpartial, vec![10, 20, 30]);
             Ok(())
         })
     }
