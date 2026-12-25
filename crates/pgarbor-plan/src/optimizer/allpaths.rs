@@ -257,6 +257,7 @@ impl PlannerInfo {
 
     /// PG `set_base_rel_pathlists`.
     pub(crate) fn set_base_rel_pathlists(&mut self, st: &mut PlannerState) -> Result<()> {
+        self.warm_pre_pathlist_ec_clauses(st);
         for id in self.p.base.iter() {
             let relids = Relids::one(id);
             let Some(rel) = self.find_join_rel(relids) else { continue };
@@ -267,6 +268,56 @@ impl PlannerInfo {
             set_cheapest(&mut self.rels[rel]);
         }
         Ok(())
+    }
+
+    /// Match PG 18.7 `ec_derives` creation order before `set_rel_pathlist`:
+    /// 1. `analyzejoins.c:1912` (`remove_self_joins_one_group`) derives `(rrel, krel)` equalities for same-table pairs
+    ///    on the same side of every outer join.
+    /// 2. `allpaths.c:582` -> `indxpath.c:4009` (`check_index_predicates`) derives `(otherrels, rel)` equalities for
+    ///    base relations carrying partial indexes.
+    fn warm_pre_pathlist_ec_clauses(&mut self, st: &PlannerState) {
+        let plain: Vec<(u32, pgarbor_common::Oid, Relids, bool)> = self
+            .p
+            .base
+            .iter()
+            .filter_map(|id| {
+                let entry = self.p.entry(id)?;
+                if entry.inherits {
+                    return None;
+                }
+                let Some(ScanSource::Table { table, is_virtual: false }) = entry.scan().map(|s| &s.source) else {
+                    return None;
+                };
+                let has_partial = crate::system_index::indexes_of(st.ctx.env, table.oid).into_iter().any(|idx| idx.valid && idx.predicate.is_some());
+                Some((id, table.oid, entry.nulled_by, has_partial))
+            })
+            .collect();
+        if st.ctx.options.enable_self_join_elimination {
+            for (i, &(r, r_oid, _, _)) in plain.iter().enumerate() {
+                for &(k, k_oid, _, _) in &plain[i + 1..] {
+                    if r_oid != k_oid {
+                        continue;
+                    }
+                    let same_oj_side = self.p.specials.iter().all(|s| {
+                        (s.left.has(r) == s.left.has(k)) && (s.right.has(r) == s.right.has(k))
+                    });
+                    if same_oj_side {
+                        let (r_set, k_set) = (Relids::one(r), Relids::one(k));
+                        self.p.join_equalities(st, r_set.or(k_set), r_set, k_set, false);
+                    }
+                }
+            }
+        }
+        for &(id, _, nulled_by, has_partial) in &plain {
+            if !has_partial {
+                continue;
+            }
+            let otherrels = self.p.base.without(id).minus(nulled_by);
+            if !otherrels.is_empty() {
+                let own = Relids::one(id);
+                self.p.join_equalities(st, otherrels.or(own), otherrels, own, false);
+            }
+        }
     }
 
     /// PG `set_rel_pathlist`.
@@ -1124,6 +1175,178 @@ mod tests {
         root.set_planned_pathlist(&mut st, lat_id, 1)?;
         assert_eq!(root.rels[lat_id].pathlist.len(), 1);
         assert!(!root.rels[lat_id].pathlist[0].parallel_safe);
+        Ok(())
+    }
+
+    #[test]
+    fn warm_pre_pathlist_ec_clauses_orders_self_join_and_partial_index() -> Result<()> {
+        use crate::logical::LogicalScan;
+        use pgarbor_catalog::ddl::spec::{ColumnSpec, CreateTableSpec, IndexKeySpec, IndexSpec};
+        use pgarbor_catalog::model::index::IndexMethod;
+        use pgarbor_catalog::model::relation::{Persistence, RelKind};
+        use pgarbor_catalog::model::StoredExpr;
+        use pgarbor_catalog::testing;
+        use pgarbor_common::Oid;
+        use pgarbor_types::TypeId;
+
+        let (mut kv, env) = testing::bootstrapped()?;
+        let mk_tbl = |name: &str, cols: &[&str]| CreateTableSpec {
+            namespace: 2200,
+            name: name.to_string(),
+            owner: 10,
+            kind: RelKind::Table,
+            persistence: Persistence::Permanent,
+            columns: cols.iter().map(|c| ColumnSpec::new(*c, TypeId::INT4)).collect(),
+            constraints: Vec::new(),
+            options: Vec::new(),
+            if_not_exists: false,
+            inherits: Vec::new(),
+            extra: Default::default(),
+        };
+        let (mut sj_oid, mut pj_oid, mut pj_other_oid) = (0, 0, 0);
+        let (_, env) = testing::run(&mut kv, &env, |t| {
+            sj_oid = t.create_table(&mk_tbl("sj_warm", &["a", "b"]))?.expect("sj").table;
+            pj_oid = t.create_table(&mk_tbl("pj_warm", &["id"]))?.expect("pj").table;
+            pj_other_oid = t.create_table(&mk_tbl("pj_other", &["id"]))?.expect("pj_other").table;
+            t.create_index(&IndexSpec {
+                table: pj_oid,
+                name: Some("pj_warm_id_idx".to_string()),
+                method: IndexMethod::Btree,
+                user_am: 0,
+                unique: true,
+                keys: vec![IndexKeySpec {
+                    column: Some("id".to_string()),
+                    expr: None,
+                    expr_func_name: None,
+                    expr_type: None,
+                    opclass: None,
+                    opclass_options: Vec::new(),
+                    collation: None,
+                    expr_collation: 0,
+                    descending: false,
+                    sort_written: false,
+                    nulls_first: None,
+                }],
+                include: Vec::new(),
+                predicate: Some(StoredExpr::new("(id IS NOT NULL)")),
+                options: Vec::new(),
+                nulls_not_distinct: false,
+                if_not_exists: false,
+                concurrently: false,
+                only: false,
+                tablespace: None,
+            })?;
+            Ok(())
+        })?;
+        let mk_entry = |rt: u32, oid: Oid, name: &str, ncols: u32| {
+            let table = crate::plan::TableRef {
+                oid,
+                schema: "public".to_string(),
+                name: name.to_string(),
+                alias: name.to_string(),
+                ncols,
+                col_types: vec![TypeId::INT4; ncols as usize],
+                check_as: None,
+                select_cols: Vec::new(),
+                select_acl: None,
+            };
+            let plan = LogicalPlan {
+                node: LogicalNode::Scan(Box::new(LogicalScan {
+                    rt_index: rt,
+                    source: ScanSource::Table { table, is_virtual: false },
+                    quals: Vec::new(),
+                    policies: Vec::new(),
+                    with_rowid: false,
+                    system: Vec::new(),
+                    reads: None,
+                })),
+                vars: Vec::new(),
+                out: Vec::new(),
+                rels: vec![rt],
+                level: 0,
+            };
+            Some(super::super::initsplan::Entry {
+                plan,
+                quals: Vec::new(),
+                joins: Vec::new(),
+                nulled_by: Relids::EMPTY,
+                reads: Vec::new(),
+                reads_directly: Relids::EMPTY,
+                reads_all: Relids::EMPTY,
+                read_by: Relids::EMPTY,
+                rows: 1.0,
+                node: None,
+                others: Vec::new(),
+                partial: Vec::new(),
+                inherits: false,
+            })
+        };
+        let mut opts = PlanOptions::default();
+        opts.enable_self_join_elimination = true;
+        let ctx = PlanContext {
+            env: &env,
+            param_types: Vec::new(),
+            param_values: None,
+            options: opts.clone(),
+            rows_written: None,
+            notices: Default::default(),
+            functions: Default::default(),
+        };
+        let st = PlannerState::new(&ctx);
+        let (mut root, _) = test_root(&env, opts);
+        let base = Relids::one(1).with(2).with(3).with(4);
+        root.p.base = base;
+        root.p.domains = vec![base];
+        root.p.entries = vec![
+            None,
+            mk_entry(1, sj_oid, "sj_warm", 2),
+            mk_entry(2, sj_oid, "sj_warm", 2),
+            mk_entry(3, pj_oid, "pj_warm", 1),
+            mk_entry(4, pj_other_oid, "pj_other", 1),
+        ];
+        let col = |rt: u32, att: i16| BoundExpr::column(0, rt, att, TypeId::INT4);
+        let eq = |l: BoundExpr, r: BoundExpr| -> Result<BoundExpr> {
+            super::super::equivclass::operation(&env, 96, 0, l, r)
+                .ok_or_else(|| pgarbor_common::PgError::internal("missing int4 ="))
+        };
+        // Seed reversed source equalities: (a2.a = b1.b) and (pj.id = pj_other.id).
+        let c_sj = root.p.condition(&st, eq(col(2, 1), col(1, 2))?, Relids::one(1).with(2));
+        let c_pj = root.p.condition(&st, eq(col(3, 1), col(4, 1))?, Relids::one(3).with(4));
+        assert!(root.p.equate(&st, c_sj, 0)?.is_none());
+        assert!(root.p.equate(&st, c_pj, 0)?.is_none());
+        let initial_len = root.p.clauses.len();
+
+        root.warm_pre_pathlist_ec_clauses(&st);
+        let derived: Vec<_> = root.p.clauses[initial_len..].iter().filter_map(|c| c.operands()).collect();
+        assert_eq!(derived.len(), 2, "derived={derived:?}");
+        assert!(derived.contains(&(&col(1, 2), &col(2, 1))), "expected (b1.b = a2.a), got {derived:?}");
+        assert!(derived.contains(&(&col(4, 1), &col(3, 1))), "expected (pj_other.id = pj.id), got {derived:?}");
+
+        // When the same-table pair sits on opposite sides of an outer join, it is skipped.
+        let (mut oj_root, _) = test_root(&env, PlanOptions { enable_self_join_elimination: true, ..PlanOptions::default() });
+        oj_root.p.base = Relids::one(1).with(2);
+        oj_root.p.domains = vec![Relids::one(1).with(2)];
+        oj_root.p.entries = vec![None, mk_entry(1, sj_oid, "sj_warm", 2), mk_entry(2, sj_oid, "sj_warm", 2)];
+        oj_root.p.specials.push(super::super::initsplan::Special {
+            kind: super::super::initsplan::Kind::Left,
+            id: 5,
+            min_left: Relids::one(1),
+            read_left: Relids::one(1),
+            min_right: Relids::one(2),
+            left: Relids::one(1),
+            right: Relids::one(2),
+            above_left: Relids::EMPTY,
+            above_right: Relids::EMPTY,
+            below_left: Relids::EMPTY,
+            below_right: Relids::EMPTY,
+            strict: true,
+            unique: None,
+        });
+        let c_oj = oj_root.p.condition(&st, eq(col(2, 1), col(1, 2))?, Relids::one(1).with(2));
+        assert!(oj_root.p.equate(&st, c_oj, 0)?.is_none());
+        let oj_initial = oj_root.p.clauses.len();
+        oj_root.warm_pre_pathlist_ec_clauses(&st);
+        assert_eq!(oj_root.p.clauses.len(), oj_initial);
         Ok(())
     }
 }
