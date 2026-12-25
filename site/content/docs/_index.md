@@ -1,5 +1,5 @@
 +++
-title = "What PGArbor is"
+title = "Overview"
 sort_by = "weight"
 template = "docs.html"
 page_template = "docs.html"
@@ -12,6 +12,8 @@ written in Rust and aims for behavioral compatibility with PostgreSQL 18.
 **It is pre-alpha.** Compatibility is incomplete, nothing is published to crates.io, npm or PyPI, and
 releases are source snapshots. Use disposable data, keep the server off untrusted networks and avoid
 production workloads.
+
+[Try SQL in the browser](@/demo.md) · [Install the CLI](@/docs/quickstart.md) · [Start the local dashboard](@/docs/dashboard.md)
 
 ## What it has today
 

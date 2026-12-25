@@ -1,54 +1,71 @@
+<div align="center">
+
+<a href="https://pgarbor.vercel.app/"><img src="site/static/arbor.png" width="390" alt="An oak and its offshoots on three linked islands"></a>
+
 # PGArbor
 
+**Branch your database like you branch your code.**
+
+One file · Copy-on-write branches · Written in Rust · PostgreSQL 18.7 compatibility in progress
+
+[**Try live SQL**](https://pgarbor.vercel.app/demo/) &nbsp; · &nbsp; [Quickstart](https://pgarbor.vercel.app/docs/quickstart/) &nbsp; · &nbsp; [Docs](https://pgarbor.vercel.app/docs/) &nbsp; · &nbsp; [Local console](dashboard/) &nbsp; · &nbsp; [Roadmap](docs/ROADMAP.md)
+
 [![Tests](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alliecatowo/pgarbor/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver)](https://github.com/alliecatowo/pgarbor/releases)
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
-![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-orange)
-![Packages: not yet published](https://img.shields.io/badge/packages-not%20yet%20published-lightgrey)
+[![Release](https://img.shields.io/github/v/release/alliecatowo/pgarbor?include_prereleases&sort=semver&color=197346)](https://github.com/alliecatowo/pgarbor/releases)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-197346)](#license)
+[![Pre-alpha](https://img.shields.io/badge/status-pre--alpha-d89d3d)](docs/PARITY.md)
 
-**PostgreSQL without the server.** PGArbor is a work-in-progress, single-file, branch-native
-relational database written in Rust. It aims for behavioral compatibility with PostgreSQL 18, and
-it checks that compatibility by running the same tests against a pinned, real PostgreSQL 18.7.
+</div>
 
-> **Pre-alpha.** The embedded SQL engine, PostgreSQL wire server and CLI are experimental.
-> PostgreSQL compatibility is incomplete. Use disposable data and keep the server off untrusted
-> networks. Avoid production workloads. Packages are not yet published to crates.io, npm or PyPI.
->
-> Branch export and detach without overwrite require a filesystem that supports atomic exclusive
-> rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
+PGArbor is an embedded relational database. Put your app's data in a `.pga` file, fork a branch for a migration or a coding agent, then inspect exactly what changed. Branches share unchanged storage pages. You can run the whole workflow offline.
 
-**Documentation and browser demo:** <https://alliecatowo.github.io/pgarbor/>
+> [!IMPORTANT]
+> **Pre-alpha.** Use disposable data. SQL behavior can differ from PostgreSQL and the wire server has no TLS. Keep it on loopback. Build from source while packages are unpublished.
 
-**What comes next:** [roadmap](docs/ROADMAP.md) and [PostgreSQL parity tracker](docs/PARITY.md)
+## Try it in one minute
 
-![PGArbor CLI creating a single-file database, running SQL, and isolating writes on a branch](docs/media/hero.webp)
+[Open the browser playground](https://pgarbor.vercel.app/demo/), choose **Raise ticket prices** on `preview`, press **Run SQL**, then compare `shows` with `main`. The real engine runs in WebAssembly and resets when you reload.
 
-## Key features
-
-- **Single `.pga` file storage**: Copy-on-write B+tree with dual superblocks, crash recovery, and deterministic fault-injection testing (torn writes, lost `fsync`, `ENOSPC`).
-- **Branch-native workflows**: Create, rename, reset, compare, snapshot, detach, or export copy-on-write branches—plus `.pgabranch` handles for binding workspaces to a branch.
-- **Transactional isolation**: MVCC snapshots, savepoints, row locks, deadlock detection, and experimental `SERIALIZABLE` conflict detection.
-- **PostgreSQL 18 surface**: Built-in `pg_catalog` and `information_schema`, SQL parser/binder/planner/executor, PostgreSQL wire protocol server (`pgarbor serve`), and interactive/scripted CLI (`pgarbor`).
-- **Multi-language & browser bindings**: Embedded Rust crate, C ABI (`libpgarbor_ffi`), Python (`ctypes`), Node (`koffi`), and in-memory WebAssembly (`MemVfs`).
-- **Differential oracle verification**: ~5,800 test cases verified against recorded outputs from a pinned PostgreSQL 18.7 container.
-
-## Quickstart
-
-Build the CLI from the workspace and create a single-file database with isolated branches:
+For a persistent database, clone this repo and build the CLI with [mise](https://mise.jdx.dev/) and the pinned Rust toolchain. Run the example in a fresh checkout.
 
 ```sh
-cargo build -p pgarbor-cli
+mise exec -- cargo build --locked -p pgarbor-cli
+export PATH="$PWD/target/debug:$PATH"
 
-./target/debug/pgarbor init dev.pga
-./target/debug/pgarbor exec dev.pga -c "CREATE TABLE notes(id int PRIMARY KEY, body text); INSERT INTO notes VALUES (1,'hello'),(2,'world'); SELECT * FROM notes;"
+pgarbor init orchard.pga
+pgarbor exec orchard.pga -c "CREATE TABLE trees (id int PRIMARY KEY, stock int); INSERT INTO trees VALUES (1, 8)"
+pgarbor branch create preview --from main --db orchard.pga
+pgarbor exec orchard.pga -b preview -c "UPDATE trees SET stock = stock + 10"
 
-# Branch from main and insert on the branch without affecting main
-./target/debug/pgarbor branch create feature --from main --db dev.pga
-./target/debug/pgarbor exec dev.pga -b feature -c "INSERT INTO notes VALUES (3,'draft'); SELECT count(*) FROM notes"
-./target/debug/pgarbor exec dev.pga -c "SELECT count(*) FROM notes"
+pgarbor exec orchard.pga -b preview -c "SELECT stock FROM trees"  # 18
+pgarbor exec orchard.pga -b main    -c "SELECT stock FROM trees"  # 8
 ```
 
-You can also open an interactive SQL shell (`./target/debug/pgarbor shell dev.pga`) or start a PostgreSQL wire server (`./target/debug/pgarbor serve dev.pga --port 5432`).
+Ready to bring the row change back? Run `pgarbor branch apply preview --dry-run --db orchard.pga` to check for conflicts. [Read the rules for applying changes](https://pgarbor.vercel.app/docs/branching/#apply-a-branch-to-its-parent) before removing `--dry-run`. Schema changes need a separate migration.
+
+## Manage files from your browser
+
+Run `pgarbor dashboard start` in a trusted directory of disposable databases. [See the dashboard and setup guide](https://pgarbor.vercel.app/docs/dashboard/) for Node.js requirements, screenshots and branch workflows.
+
+## Pick your workflow
+
+| I want to… | Start here |
+|---|---|
+| Embed SQL in an application | [Rust, Python, Node and C](#language-bindings-and-webassembly) |
+| Connect a local PostgreSQL client | [Serve a branch](https://pgarbor.vercel.app/docs/cli/#serving) |
+| Give each worktree its own data | [Branch handles](https://pgarbor.vercel.app/docs/branching/#handles) |
+| Move a branch to a standalone file | [Export and detach](https://pgarbor.vercel.app/docs/branching/#export-or-detach) |
+| See what still differs from PostgreSQL | [Parity tracker](docs/PARITY.md) |
+| Help build PGArbor | [Contributing](CONTRIBUTING.md) · [Design documents](#design-documents) · [Hosted service proposal](docs/HOSTED.md) |
+
+Branch export and detach without overwrite require a filesystem with atomic exclusive rename. Linux, Android and macOS use their native operations and fail safely if unsupported.
+
+<details>
+<summary>Watch the CLI create a file and isolate a write</summary>
+
+![CLI branch walkthrough](docs/media/hero.webp)
+
+</details>
 
 ## What exists today
 
@@ -66,8 +83,7 @@ You can also open an interactive SQL shell (`./target/debug/pgarbor shell dev.pg
 
 ## Language bindings and WebAssembly
 
-Everything below was run on this branch (Linux x86_64); the engine is still pre-release, so only the SQL the
-engine supports today works.
+Use the bindings from this checkout. Each example assumes a fresh database.
 
 **C ABI** (`crates/pgarbor-ffi`, header `include/pgarbor.h`). Handles are bound to the creating thread.
 
@@ -108,12 +124,14 @@ console.log(c.exec('SELECT 1 AS one').rows);        // [ [ '1' ] ]
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.129 --locked
-demo/build.sh                                      # builds demo/web/pkg (about 15 MiB wasm, unoptimised)
+demo/build.sh                                      # builds demo/web/pkg (about 34 MiB wasm, unoptimised)
 node demo/test-node.mjs                            # SELECT / CREATE / INSERT / duplicate key under Node
 python3 -m http.server -d demo/web 8000            # then open http://localhost:8000
 ```
 
 ## How compatibility is verified
+
+The [December 24 run](docs/PARITY.md) at `1ab57f7d6` passed **5,828 of 5,837** recorded cases. Nine quarantined cases remain open. PostgreSQL’s own regression and isolation suites measure additional behavior. See the tracker for those results.
 
 Container commands used by the parity harness and `scripts/cloud-setup.sh` select the same
 provider policy: `PGARBOR_CONTAINER_RUNTIME` explicitly selects `docker`, `podman`, or a

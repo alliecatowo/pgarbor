@@ -36,7 +36,7 @@ pub fn run(ctx: &mut Ctx, args: &ExecArgs) -> CliResult<Exit> {
 
     // psql -c sends a query string as one query: its statements run in one implicit transaction.
     // --continue-on-error asks for the statements one by one, so the string is split as before.
-    let items = if args.command.is_some() && !args.continue_on_error && !sql.trim_start().starts_with('\\') {
+    let items = if (args.command.is_some() || args.command_stdin) && !args.continue_on_error && !sql.trim_start().starts_with('\\') {
         vec![crate::sql_script::ScriptItem { kind: crate::sql_script::ItemKind::Statement, text: sql.clone(), line: 1, index: 1 }]
     } else {
         split_script(&sql)?
@@ -204,13 +204,13 @@ mod tests {
 
     #[test]
     fn exec_command_prints_table() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
+        let args = ExecArgs { command_stdin: false, file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: None, continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
         let _ = args;
     }
 
     #[test]
     fn rejects_command_and_script_together() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: Some("input.sql".into()), continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
+        let args = ExecArgs { command_stdin: false, file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1".into()), script: Some("input.sql".into()), continue_on_error: false, single_transaction: false, format: FormatArg::Table, read_only: false, watch: None };
         let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
         let error = run(&mut ctx, &args).err();
         assert!(error.map(|e| e.exit == Exit::USAGE).unwrap_or(false));
@@ -218,7 +218,7 @@ mod tests {
 
     #[test]
     fn rejects_single_transaction_with_continue_on_error() {
-        let args = ExecArgs { file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1/0; select 2".into()), script: None, continue_on_error: true, single_transaction: true, format: FormatArg::Table, read_only: false, watch: None };
+        let args = ExecArgs { command_stdin: false, file: None, target: TargetFlags::default(), user: "postgres".into(), database: "postgres".into(), command: Some("select 1/0; select 2".into()), script: None, continue_on_error: true, single_transaction: true, format: FormatArg::Table, read_only: false, watch: None };
         let mut ctx = Ctx::with_sinks(false, Box::new(Cursor::new(Vec::<u8>::new())), Box::new(Cursor::new(Vec::<u8>::new())));
         let error = run(&mut ctx, &args).err();
         assert_eq!(error.as_ref().map(|e| e.exit), Some(Exit::USAGE));

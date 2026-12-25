@@ -1,52 +1,31 @@
 +++
-title = "Compatibility and known gaps"
+title = "Compatibility"
 weight = 50
 +++
 
-PGArbor is **not** PostgreSQL-compatible yet. It is aiming at PostgreSQL 18 and measuring the distance.
+PGArbor targets PostgreSQL 18.7. It is pre-alpha. Queries that execute successfully can still return different results. Use disposable data and test the statements your application relies on.
 
-## Measured status
+## Recorded cases
 
-The embedded differential corpus at commit
-[`e2677ee8`](https://github.com/alliecatowo/pgarbor/commit/e2677ee8), from this
-[CI run](https://github.com/alliecatowo/pgarbor/actions/runs/50522188394) on 2026-12-19:
+On December 24, 2026, revision `1ab57f7d6` passed **5,828 of 5,837** cases through the embedded API or the wire server. Nine were quarantined because the reference setup could not run them as recorded. They remain open.
 
-| Outcome | Cases |
-|---|---:|
-| Pass | 3,465 (59.36%) |
-| Mismatch | 1,077 |
-| Unsupported | 1,103 |
-| Blocked | 152 |
-| Quarantined (invalid case) | 40 |
-| Total | 5,837 |
+The harness compares results with outputs recorded from PostgreSQL 18.7, including row values, column names, type identifiers, command tags and error codes. Each case must pass as a whole. The ratio measures this corpus alone.
 
-Read this carefully:
+## PostgreSQL's own suites
 
-- It compares with outputs previously recorded from a pinned PostgreSQL 18.7, not with a live server.
-- It exercises the embedded SQL API, **not** the wire protocol, client libraries or ORMs.
-- A case passes only as a whole. The percentage is not a share of PostgreSQL features.
+The upstream suites exercise a different surface. Some tests require platform features or PostgreSQL's own C test library.
 
-## Some things that do not work
+| Server | Regression files | Isolation files |
+|---|---:|---:|
+| PGArbor main at `45f85f6c3` | 163 / 235 | 120 / 130 |
+| PGArbor at `90511f270` | 176 / 235 | 123 / 130 |
+| PostgreSQL 18.7 in this setup | 203 / 235 | 128 / 130 |
 
-Unsupported operations usually fail with SQLSTATE `0A000` and a `pgarbor-unimplemented:` detail.
-Tried on the same commit, these are rejected:
+Read the [parity tracker](https://github.com/alliecatowo/pgarbor/blob/main/docs/PARITY.md) for revisions and [issue #188](https://github.com/alliecatowo/pgarbor/issues/188) for remaining differences.
 
-- `CREATE DATABASE`
-- `CREATE TRIGGER`
-- `CREATE EXTENSION pgcrypto`
-- Range types via `CREATE TYPE ... AS RANGE`
-- `inet`, `point` and full-text functions such as `to_tsvector`
-- Named time zones such as `America/New_York`
-- Deferred constraints (`DEFERRABLE INITIALLY DEFERRED`)
-- Statistics views such as `pg_stat_user_tables`
+## Practical limits
 
-This list is a sample, not an inventory. Also:
-
-- **Wrong results are possible.** Some statements that run still differ from PostgreSQL.
-- **`SERIALIZABLE`** conflict detection is experimental. Retry the whole transaction on `40001`.
-- **No TLS** on the wire server.
-- **WebAssembly** is in-memory only, and the corpus has not been run against it.
-
-Test the statements your application uses before relying on them.
-[`docs/compatibility/KNOWN_GAPS.md`](https://github.com/alliecatowo/pgarbor/blob/main/docs/compatibility/KNOWN_GAPS.md)
-has deeper notes, but it was last reviewed on 2026-10-15 and parts of it are out of date.
+- Unsupported operations typically return SQLSTATE `0A000`. Look for `pgarbor-unimplemented:` in the detail.
+- Serializable conflict detection is experimental. On `40001`, retry the entire transaction and recheck business rules.
+- Keep the wire listener on loopback. It has no TLS.
+- The WebAssembly database is memory-only. These suite counts do not measure the browser build.

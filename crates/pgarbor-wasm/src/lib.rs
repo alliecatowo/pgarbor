@@ -21,6 +21,7 @@ pub fn start() {
 }
 
 thread_local! {
+    static DATABASE: Cell<Handle> = const { Cell::new(0) };
     static SESSION: Cell<Handle> = const { Cell::new(0) };
 }
 
@@ -66,9 +67,35 @@ fn session() -> Result<Handle, FfiError> {
         return Ok(h);
     }
     let db = ffi::db_open("memory.pga", FLAG_IN_MEMORY)?;
+    DATABASE.set(db);
     let s = ffi::session_open(db, "main", "postgres", "postgres")?;
     SESSION.with(|c| c.set(s));
     Ok(s)
+}
+
+/// Fork committed data. The caller chooses when to switch sessions.
+#[wasm_bindgen]
+pub fn fork_branch(name: &str, from: &str) -> String {
+    match session().and_then(|_| ffi::branch_create(DATABASE.get(), name, from)) {
+        Ok(()) => r#"{"ok":true}"#.into(),
+        Err(e) => error_json(&e),
+    }
+}
+
+/// A fresh connection discards session settings, so require an idle transaction.
+#[wasm_bindgen]
+pub fn switch_branch(name: &str) -> String {
+    if transaction_status() != "I" {
+        return r#"{"ok":false,"error":{"sqlstate":"25001","message":"Commit or roll back before switching branches"}}"#.into();
+    }
+    match ffi::session_open(DATABASE.get(), name, "postgres", "postgres") {
+        Ok(next) => {
+            let old = SESSION.replace(next);
+            let _ = ffi::session_close(old);
+            r#"{"ok":true}"#.into()
+        }
+        Err(e) => error_json(&e),
+    }
 }
 
 /// Run one or more SQL statements and return the JSON document described in the module docs.

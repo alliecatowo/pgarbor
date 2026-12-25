@@ -53,7 +53,7 @@ jobs:
             echo "$1=$needed" | tee -a "$GITHUB_OUTPUT"
           }
           # contracts/reference: pgarbor-catalog include_str!s from there.
-          common='^(crates|include|\.cargo|contracts/reference)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'
+          common='^(dashboard|crates|include|\.cargo|contracts/reference)/|^(Cargo\.(toml|lock)|rust-toolchain\.toml|\.github/workflows/ci\.yml)$'
           select_jobs engine "$common"
           select_jobs corpus "$common|^(bindings|demo|harness|tests|contracts)/"
 
@@ -162,6 +162,17 @@ jobs:
           cargo build --locked -p pgarbor-ffi -p pgarbor-cli --lib --example embedded_case --bin pgarbor
           cd bindings/python
           PGARBOR_LIB="${GITHUB_WORKSPACE}/target/debug/libpgarbor_ffi.so" uv run --no-project --with pytest python -m pytest tests -v
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Check dashboard launch and database workflows
+        run: |
+          node --test dashboard/launch.test.mjs
+          cd dashboard
+          npm ci --ignore-scripts --include=dev
+          npm test
 
       - name: Sync harness environment (frozen)
         working-directory: harness

@@ -4,6 +4,7 @@ pub mod branch;
 pub mod compact;
 pub mod complete;
 pub mod completions;
+pub mod dashboard;
 pub mod doctor;
 pub mod dump;
 pub mod dump_data;

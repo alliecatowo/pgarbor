@@ -17,6 +17,7 @@ pub fn dispatch(ctx: &mut Ctx, cli: &Cli) -> CliResult<Exit> {
         Command::Verify(a) => cmd::verify::run(ctx, a),
         Command::Compact(a) => cmd::compact::run(ctx, a),
         Command::Doctor(a) => cmd::doctor::run(ctx, a),
+        Command::Dashboard(a) => cmd::dashboard::run(ctx, a),
         Command::Version => cmd::version::run(ctx),
         Command::Dump(a) => cmd::dump::run(ctx, a),
         Command::Import(a) => cmd::import::run(ctx, a),

@@ -1,6 +1,6 @@
 base_url = "https://alliecatowo.github.io/pgarbor"
 title = "PGArbor"
-description = "PostgreSQL without the server: a pre-alpha, single-file, branch-native database written in Rust."
+description = "Branch a single-file SQL database like code. Explore PGArbor, an embedded Rust engine targeting PostgreSQL 18.7. Pre-alpha."
 default_language = "en"
 compile_sass = true
 minify_html = false
