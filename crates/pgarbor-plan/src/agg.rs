@@ -231,7 +231,6 @@ pub(crate) fn read_fixed_keys(st: &mut PlannerState, sel: &BoundSelect) -> Resul
                 star: false,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             };
             let value = BoundExpr { kind: ExprKind::Aggref(Box::new(aggref)), ty: e.ty, collation: e.collation };
             found = true;
@@ -933,7 +932,6 @@ mod tests {
                 star,
                 variadic: false,
                 levels_up: 0,
-                json: None,
             })),
             TypeId::INT8,
         )

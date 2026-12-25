@@ -129,6 +129,8 @@ fn sort_keys_over_an_index_answered_max_name_the_initplan() {
 fn a_rollup_sorts_by_a_repeated_grouping_expression_once() {
     let db = Database::in_memory().unwrap();
     let mut s = session(&db, "main");
+    // PostgreSQL 18.7 hashes these sets; without hashing it sorts them.
+    execute(&mut s, "SET enable_hashagg = off");
     let sql = "EXPLAIN (COSTS OFF) SELECT g AS a, g AS b FROM generate_series(1,3) g GROUP BY a, ROLLUP (b)";
     let plan = text(rows(&mut s, sql));
     assert!(plan.iter().any(|line| line.trim() == "Sort Key: g"), "{plan:?}");
