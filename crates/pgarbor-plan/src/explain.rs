@@ -920,9 +920,13 @@ fn sort_key_text(st: &PlannerState<'_>, k: &SortKeySpec, sc: Scope<'_>, wrap_con
         }
     };
     let reverse = op_name == ">";
+    let show_using_lt = op_name == "<"
+        && k.using_op.is_some()
+        && k.expr.ty.oid >= pgarbor_common::FIRST_NORMAL_OID
+        && pgarbor_catalog::index_am::default_opclass(st.ctx.env, k.expr.ty.oid, pgarbor_catalog::model::IndexMethod::Btree).is_none();
     if reverse {
         text.push_str(" DESC");
-    } else if op_name != "<" {
+    } else if op_name != "<" || show_using_lt {
         text.push_str(" USING ");
         text.push_str(op_name);
     }
@@ -988,10 +992,24 @@ fn window_text(st: &PlannerState<'_>, w: &WindowAggNode, sc: Scope<'_>) -> Resul
 }
 
 /// `(l op r)` for each key pair; one pair stays bare, several are AND-ed (PG `Hash Cond`).
+fn strip_binary_alias_cast<'a>(st: &PlannerState<'_>, e: &'a BoundExpr) -> &'a BoundExpr {
+    if let ExprKind::Cast(c) = &e.kind
+        && c.form == pgarbor_sql::ir::CoercionForm::Implicit
+        && c.arg.ty.oid >= pgarbor_common::FIRST_NORMAL_OID
+        && pgarbor_types::TypeEnv::user_cast(st.ctx.env, c.arg.ty.oid, e.ty.oid)
+            .is_some_and(|r| r.method == pgarbor_types::catalog_data::CastMethod::Binary)
+    {
+        return &c.arg;
+    }
+    e
+}
+
 fn hash_cond_text(st: &PlannerState<'_>, h: &HashJoinNode, sc: Scope<'_>) -> Result<Option<String>> {
     let mut conds: Vec<BoundExpr> = Vec::new();
     for ((l, r), op) in h.outer_keys.iter().zip(h.inner_keys.iter()).zip(h.eq_ops.iter()) {
-        let args = vec![l.clone(), r.clone()];
+        // Strip implicit binary-coercible user-alias casts inserted for executor key matching
+        // (`createplan.rs::get_switched_clauses`) so EXPLAIN prints `t2.a = t1.b` without `OPERATOR(...)`.
+        let args = vec![strip_binary_alias_cast(st, l).clone(), strip_binary_alias_cast(st, r).clone()];
         conds.push(BoundExpr::new(ExprKind::Op(Box::new(OpExpr { op: op.clone(), args })), TypeId::BOOL));
     }
     if conds.is_empty() {
@@ -1445,6 +1463,10 @@ struct Pending {
     dml_cols: Option<Vec<BoundExpr>>,
     /// Directly beneath a `GroupAggregate` with `GROUPING SETS`: PG wraps constant `Sort Key`s in parens.
     wrap_const_sort: bool,
+    /// Computed resjunk sort expressions pushed down from a `Merge Append` to its children for `Output:`.
+    merge_sort_exprs: Vec<BoundExpr>,
+    /// Computed `ORDER BY` expressions pushed from `Sort` onto an inheritance `Result` (`inherit.out:1667`).
+    sort_result_exprs: Vec<BoundExpr>,
 }
 
 /// A sub-select's scan that is not shown: its columns `vars` have the values `exprs`, terms of the level `within`.
@@ -1832,12 +1854,12 @@ fn dml_scan_output(
     }
     // The dummy relation in place of the scan has PostgreSQL's target list too.
     let dummy = matches!(&child.kind, NodeKind::Result(r) if r.one_time_filter.as_ref().is_some_and(BoundExpr::is_false_const));
-    // The `Result` that `show_inherited_projection` puts above the scan has the target list the scan would have.
+    // The `Result` that `show_inherited_projection` puts above the scan or `Append` has the target list the scan would have.
     let child = match &child.kind {
         NodeKind::Project(p) if matches!(p.shown, Some(ShownProject::Result)) => &p.input,
         _ => child,
     };
-    if !is_plain_scan(child) && !dummy {
+    if !is_plain_scan(child) && !dummy && !matches!(&child.kind, NodeKind::Append(_)) {
         return None;
     }
     let rowid = child.vars.get(slot? as usize)?.clone();
@@ -2136,6 +2158,118 @@ fn whole_row_scan_output(child: &PlanNode, used: &[&BoundExpr]) -> Option<(Vec<B
     Some((vec![BoundExpr::column(0, rt, 0, ty)], terms_level(scan)))
 }
 
+/// Map the parent-level columns requested of an inherited `Append` under `ModifyTable` (`wanted`)
+/// into the member's own columns via its wrapper `Project` node. Any `ROW(member_oid, member_ctid)`
+/// is displayed as `member.tableoid, member.ctid` without modifying the executable plan node.
+fn member_dml_output(child: &PlanNode, wanted: &[BoundExpr]) -> Option<(Vec<BoundExpr>, u32)> {
+    let mut cur = child;
+    let mut proj_exprs: Option<&[BoundExpr]> = None;
+    let mut proj_vars: Option<&[BoundExpr]> = None;
+    while let NodeKind::Project(p) = &cur.kind
+        && p.shown.is_none()
+    {
+        if proj_exprs.is_none() {
+            proj_exprs = Some(&p.exprs);
+            proj_vars = Some(&cur.vars);
+        }
+        cur = &p.input;
+    }
+    let vars = proj_vars.unwrap_or(&child.vars);
+    let exprs = proj_exprs.unwrap_or(&child.vars);
+    let find_rowid = |list: &[BoundExpr]| -> Option<BoundExpr> {
+        for e in list {
+            match &e.kind {
+                ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM => return Some(e.clone()),
+                ExprKind::Row(r) => {
+                    if let Some(id) = r.args.iter().find(|a| matches!(&a.kind, ExprKind::Column(c) if c.attnum == crate::planner::ROWID_ATTNUM)) {
+                        return Some(id.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let member_rowid = find_rowid(exprs).or_else(|| find_rowid(&cur.vars))?;
+    let member_rt = match &member_rowid.kind {
+        ExprKind::Column(c) => c.rt_index,
+        _ => return None,
+    };
+    let mut out = Vec::new();
+    let push_unique = |dst: &mut Vec<BoundExpr>, e: BoundExpr| {
+        if !dst.contains(&e) {
+            dst.push(e);
+        }
+    };
+    let expanded = columns_of(wanted);
+    let wanted: &[BoundExpr] = if wanted.iter().all(|w| matches!(w.kind, ExprKind::Column(_))) {
+        wanted
+    } else {
+        &expanded
+    };
+    for w in wanted {
+        if let ExprKind::Column(c) = &w.kind {
+            if c.attnum == crate::build_dml::TABLEOID_ATTNUM {
+                push_unique(&mut out, BoundExpr::column(0, member_rt, crate::build_dml::TABLEOID_ATTNUM, TypeId::OID));
+                continue;
+            }
+            if c.attnum == crate::planner::ROWID_ATTNUM {
+                push_unique(&mut out, member_rowid.clone());
+                continue;
+            }
+            if let Some(pos) = vars.iter().position(|v| v == w)
+                && let Some(mapped) = exprs.get(pos)
+            {
+                let resolved = match &mapped.kind {
+                    ExprKind::InputRef(i) => cur.vars.get(*i as usize).unwrap_or(mapped),
+                    _ => mapped,
+                };
+                if !matches!(&resolved.kind, ExprKind::Const(pgarbor_types::Datum::Null)) {
+                    push_unique(&mut out, resolved.clone());
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some((out, terms_level(cur)))
+}
+
+/// Rewrite a parent-level expression `e` (e.g. a `Merge Append` sort key `(1 - matest0.id)`)
+/// into a member child's column terms via its wrapper `Project`.
+fn map_expr_to_member(child: &PlanNode, e: &BoundExpr) -> Option<BoundExpr> {
+    let mut cur = child;
+    let mut proj_exprs: Option<&[BoundExpr]> = None;
+    let mut proj_vars: Option<&[BoundExpr]> = None;
+    while let NodeKind::Project(p) = &cur.kind
+        && p.shown.is_none()
+    {
+        if proj_exprs.is_none() {
+            proj_exprs = Some(&p.exprs);
+            proj_vars = Some(&cur.vars);
+        }
+        cur = &p.input;
+    }
+    let vars = proj_vars?;
+    let exprs = proj_exprs?;
+    e.clone()
+        .transform(&mut |x: BoundExpr| -> Result<BoundExpr> {
+            if let ExprKind::Column(_) = &x.kind
+                && let Some(pos) = vars.iter().position(|v| v == &x)
+                && let Some(mapped) = exprs.get(pos)
+            {
+                let resolved = match &mapped.kind {
+                    ExprKind::InputRef(i) => cur.vars.get(*i as usize).unwrap_or(mapped),
+                    _ => mapped,
+                };
+                return Ok(resolved.clone());
+            }
+            Ok(x)
+        })
+        .ok()
+}
+
 /// Pruned `Output:` and propagated column set for an `UPDATE` or `DELETE` whose input is a join
 /// (`Nested Loop`, `Hash Join`, `Merge Join`), returning `(top_output, needed_cols)`.
 fn dml_join_output(
@@ -2144,11 +2278,6 @@ fn dml_join_output(
     level: u32,
     inherited: bool,
 ) -> Option<(Vec<BoundExpr>, Vec<BoundExpr>)> {
-    if !matches!(m.op, ModifyOp::Update | ModifyOp::Delete)
-        || m.target.meta.kind == pgarbor_catalog::model::RelKind::View
-    {
-        return None;
-    }
     let mut child = &m.input;
     while let NodeKind::Project(p) = &child.kind
         && p.shown.is_none()
@@ -2160,6 +2289,44 @@ fn dml_join_output(
     }
     if !matches!(&child.kind, NodeKind::NestedLoop(_) | NodeKind::HashJoin(_) | NodeKind::MergeJoin(_)) {
         return None;
+    }
+    if m.target.meta.kind == pgarbor_catalog::model::RelKind::View {
+        if m.op != ModifyOp::Update {
+            return None;
+        }
+        let upd = m.update.as_ref()?;
+        let mut output: Vec<BoundExpr> = Vec::new();
+        let push_unique = |list: &mut Vec<BoundExpr>, e: BoundExpr| {
+            if !list.contains(&e) {
+                list.push(e);
+            }
+        };
+        let mut sorted: Vec<&(i16, BoundExpr)> = upd.assignments.iter().collect();
+        sorted.sort_by_key(|(attnum, _)| *attnum);
+        for (_, value) in sorted {
+            push_unique(&mut output, over_input(value, &m.input));
+        }
+        // PG's INSTEAD OF trigger join carries the view's whole-row tuple as `ROW(col1, col2, ...)`.
+        let ncols = m.target.meta.columns.len();
+        let row_args: Vec<BoundExpr> = m.input.vars.iter().take(ncols).cloned().collect();
+        if !row_args.is_empty() && row_args.len() == ncols {
+            let row_names: Vec<String> = m.target.meta.columns.iter().map(|c| c.name.clone()).collect();
+            push_unique(
+                &mut output,
+                BoundExpr::new(
+                    ExprKind::Row(Box::new(pgarbor_sql::ir::RowExpr {
+                        args: row_args,
+                        names: row_names,
+                        explicit_cast: false,
+                        join_alias: None,
+                        version: None,
+                    })),
+                    TypeId::of(pgarbor_types::oids::RECORD),
+                ),
+            );
+        }
+        let needed = columns_of(&output);
+        return Some((output, needed));
     }
     let rowid = m.input.vars.get(m.rowid_slot? as usize)?.clone();
     let ExprKind::Column(rowid_col) = &rowid.kind else {
@@ -2530,6 +2697,47 @@ fn ann_shown(
             .collect(),
         _ => Vec::new(),
     };
+    let is_sort = matches!(&node.kind, NodeKind::Sort(_));
+    let is_dml_append = matches!(&node.kind, NodeKind::Append(_)) && pend.row_change;
+    let sort_append_extra: Option<Vec<BoundExpr>> = match &node.kind {
+        NodeKind::Sort(s) if st.ctx.options.verbose => {
+            let mut cur = &s.input;
+            let is_result = matches!(&cur.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result));
+            if is_result {
+                if let NodeKind::Project(p) = &cur.kind {
+                    cur = &p.input;
+                }
+                while let NodeKind::Project(p) = &cur.kind
+                    && p.shown.is_none()
+                {
+                    cur = &p.input;
+                }
+                if matches!(&cur.kind, NodeKind::Append(a) if a.merge.is_empty() && !a.rels.is_empty()) {
+                    let extra: Vec<BoundExpr> = s
+                        .keys
+                        .iter()
+                        .filter(|k| !matches!(pgarbor_sql::predicate::strip_relabel(&k.expr).kind, ExprKind::Column(_) | ExprKind::Const(_)))
+                        .map(|k| k.expr.clone())
+                        .collect();
+                    (!extra.is_empty()).then_some(extra)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let merge_append_exprs: Vec<BoundExpr> = match &node.kind {
+        NodeKind::Append(a) if st.ctx.options.verbose && !a.merge.is_empty() => a
+            .merge
+            .iter()
+            .filter(|k| !matches!(pgarbor_sql::predicate::strip_relabel(&k.expr).kind, ExprKind::Column(_) | ExprKind::Const(_)))
+            .map(|k| k.expr.clone())
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut under: Vec<Known> = Vec::new();
     let mut input = Given::default();
     for (i, child) in node.children_mut().into_iter().enumerate() {
@@ -2568,12 +2776,15 @@ fn ann_shown(
                 let refs: Vec<&BoundExpr> = used.iter().collect();
                 child_pend.output = whole_row_scan_output(child, &refs);
             }
-            // PG's gating `Result` computes that target list, and the scan below it returns the columns it reads.
-            if (gate || computes_row) && pend.row_change && is_plain_scan(child) {
+            // PG's gating `Result` computes that target list, and the scan (or `Append`) below it returns the columns it reads.
+            if (gate || computes_row) && pend.row_change && (is_plain_scan(child) || matches!(&child.kind, NodeKind::Append(_))) {
                 child_pend.output = pend.output.as_ref().map(|(exprs, _)| {
                     let read = if gate { read_by(exprs, child) } else { columns_of(exprs) };
                     (read, terms_level(child))
                 });
+                if matches!(&child.kind, NodeKind::Append(_)) {
+                    child_pend.row_change = true;
+                }
             }
             if own_grouping_sets {
                 child_pend.wrap_const_sort = true;
@@ -2583,6 +2794,62 @@ fn ann_shown(
                 child_out.extend(child.vars.iter().cloned());
                 child_pend.output = Some((child_out, terms_level(child)));
             }
+            if let Some(ref extra) = sort_append_extra
+                && matches!(&child.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result))
+            {
+                let mut child_out = child.vars.clone();
+                for e in extra {
+                    if !child_out.contains(e) {
+                        child_out.push(e.clone());
+                    }
+                }
+                child_pend.output = Some((child_out, terms_level(child)));
+                child_pend.sort_result_exprs = extra.clone();
+            }
+        }
+        if is_dml_append
+            && let Some((wanted, _)) = &pend.output
+            && let Some(mapped) = member_dml_output(child, wanted)
+        {
+            child_pend.output = Some(mapped);
+        }
+        if !merge_append_exprs.is_empty() {
+            let mut extra = Vec::new();
+            for expr in &merge_append_exprs {
+                if let Some(mapped) = map_expr_to_member(child, expr)
+                    && !child.vars.contains(&mapped)
+                {
+                    extra.push(mapped);
+                }
+            }
+            if !extra.is_empty() {
+                let mut child_out: Vec<BoundExpr> = child
+                    .vars
+                    .iter()
+                    .map(|v| map_expr_to_member(child, v).unwrap_or_else(|| v.clone()))
+                    .collect();
+                for e in &extra {
+                    if !child_out.contains(e) {
+                        child_out.push(e.clone());
+                    }
+                }
+                child_pend.output = Some((child_out, terms_level(child)));
+                child_pend.merge_sort_exprs = extra;
+            }
+        }
+        if !pend.merge_sort_exprs.is_empty() && is_sort {
+            let mut child_out: Vec<BoundExpr> = child
+                .vars
+                .iter()
+                .map(|v| map_expr_to_member(child, v).unwrap_or_else(|| v.clone()))
+                .collect();
+            for e in &pend.merge_sort_exprs {
+                if !child_out.contains(e) {
+                    child_out.push(e.clone());
+                }
+            }
+            child_pend.output = Some((child_out, terms_level(child)));
+            child_pend.merge_sort_exprs = pend.merge_sort_exprs.clone();
         }
         if propagates_merge
             && let Some((merge_out, join_cols, partitioned)) = &pend.merge_cols
@@ -2999,14 +3266,36 @@ fn node_props(
             let mut items = Vec::with_capacity(exprs.len());
             // The mask column of grouping sets is no expression of the query.
             let mask = crate::agg::grouping_mask();
+            let view_target = match &node.kind {
+                NodeKind::ModifyTable(m) if !m.returning.is_empty() && m.target.meta.kind == pgarbor_catalog::model::RelKind::View => {
+                    Some((m.target.rt, m.target.table.alias.as_str(), &m.target.meta.columns))
+                }
+                _ => None,
+            };
             for e in exprs.iter().filter(|e| !crate::index::is_unread(e) && **e != mask) {
-                let mut text = render_with_windows(st, e, scope, windows.to_vec())?;
+                let mut text = if let (Some((rt, alias, cols)), ExprKind::Column(c)) = (view_target, &e.kind)
+                    && c.levels_up == 0
+                    && c.rt_index == rt
+                    && c.attnum > 0
+                    && let Some(col) = cols.iter().find(|col| col.attnum == c.attnum)
+                {
+                    if scope.qualify && !alias.is_empty() {
+                        format!("{alias}.{}", col.name)
+                    } else {
+                        col.name.clone()
+                    }
+                } else if pend.sort_result_exprs.contains(e) {
+                    render_with_windows(st, e, Scope { below: &[], ..scope }, windows.to_vec())?
+                } else {
+                    render_with_windows(st, e, scope, windows.to_vec())?
+                };
                 if is_partial_agg && matches!(e.kind, ExprKind::Aggref(_)) {
                     text = format!("PARTIAL {text}");
                 }
                 items.push(text);
             }
             if !items.is_empty() {
+                let wrap_merge_on_self = matches!(&node.kind, NodeKind::Sort(_)) && !pend.merge_sort_exprs.is_empty();
                 let from_setop_result = matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result) && under_setop_append(&p.input));
                 let gs_sort_consts: Vec<BoundExpr> = if pend.wrap_const_sort {
                     if let NodeKind::Sort(s) = &node.kind {
@@ -3031,7 +3320,10 @@ fn node_props(
                     let from_const_or_cast = matches!(target.kind, ExprKind::Const(_) | ExprKind::Cast(_));
                     let from_gs_sort_const = matches!(target.kind, ExprKind::Const(_))
                         && gs_sort_consts.iter().any(|k| pgarbor_sql::predicate::strip_relabel(key_expr(st, k)) == target);
-                    if !encloses_whole(item)
+                    let from_merge_sort = wrap_merge_on_self && pend.merge_sort_exprs.contains(expr);
+                    if from_merge_sort {
+                        *item = format!("({item})");
+                    } else if !encloses_whole(item)
                         && ((from_setop_result && (from_const_or_cast || from_term))
                             || from_gs_sort_const
                             || (from_term && matches!(&node.kind, NodeKind::Project(p) if p.shown == Some(ShownProject::Result)))
@@ -3345,6 +3637,7 @@ pub fn annotate_plan(st: &mut PlannerState<'_>, root: &mut PlanNode) -> Result<(
     });
     marked?;
     each_tree(st, root, &mut |tree| show_inherited_projection(tree));
+    each_tree(st, root, &mut |tree| show_sort_append_result(tree));
     crate::explain_names::name_ranges(st, root);
     let mut result = Ok(());
     each_tree(st, root, &mut |tree| {
@@ -3386,6 +3679,40 @@ fn show_inherited_projection(node: &mut PlanNode) {
     m.input = PlanNode::new(NodeKind::Project(Box::new(project)), out);
     m.input.vars = vars;
     m.input.est = est;
+}
+
+/// PostgreSQL computes non-column `ORDER BY` expressions above an unmerged inheritance `Append` in a
+/// `Result` node (`inherit.out:1667`), because an `Append` cannot project expressions.
+fn show_sort_append_result(node: &mut PlanNode) {
+    for child in node.children_mut() {
+        show_sort_append_result(child);
+    }
+    let NodeKind::Sort(s) = &mut node.kind else { return };
+    let mut cur = &s.input;
+    while let NodeKind::Project(p) = &cur.kind
+        && p.shown.is_none()
+    {
+        cur = &p.input;
+    }
+    let NodeKind::Append(a) = &cur.kind else { return };
+    if !a.merge.is_empty() || a.rels.is_empty() {
+        return;
+    }
+    let computed = s
+        .keys
+        .iter()
+        .any(|k| !matches!(pgarbor_sql::predicate::strip_relabel(&k.expr).kind, ExprKind::Column(_) | ExprKind::Const(_)) && !cur.vars.contains(&k.expr));
+    if !computed {
+        return;
+    }
+    let (vars, out, est) = (s.input.vars.clone(), s.input.out.clone(), s.input.est);
+    let exprs = (0u32..).zip(&out).map(|(i, col)| BoundExpr::new(ExprKind::InputRef(i), col.ty)).collect();
+    let input = std::mem::replace(&mut s.input, PlanNode::new(NodeKind::Append(AppendNode::default()), Vec::new()));
+    let mut project = ProjectNode::new(input, exprs);
+    project.shown = Some(ShownProject::Result);
+    s.input = PlanNode::new(NodeKind::Project(Box::new(project)), out);
+    s.input.vars = vars;
+    s.input.est = est;
 }
 
 /// A node finds what a lower node computed by the expression as it was written. Where that holds a
@@ -4097,6 +4424,60 @@ mod tests {
         assert!(w1.contains("ROW(int8inc((sg.seq).\"*DEPTH*\"), g_1.f, g_1.t)"), "w1:\n{w1}");
         assert!(w2.contains("ROW(int8inc((test_1.y).\"*DEPTH*\"), (test_1.x + 1))"), "w2:\n{w2}");
         assert!(ss.contains("Output: i4.f1, ((i4.f1 > 1)), (1)"), "ss:\n{ss}");
+    }
+
+    #[test]
+    fn wave10_10f_explain_shapes() {
+        let (mut kv, mut env) = pgarbor_catalog::testing::bootstrapped().expect("bootstrap");
+        for ddl in [
+            "create table base_tbl (id int primary key, data text, deleted boolean)",
+            "create table matest0 (id int primary key, name text)",
+            "create table matest1 (id int primary key) inherits (matest0)",
+            "create table matest2 (id int primary key) inherits (matest0)",
+            "create index matest0i on matest0 ((1 - id))",
+            "create index matest1i on matest1 ((1 - id))",
+        ] {
+            let raw = pgarbor_sql::parse_one(ddl).expect("parse ddl");
+            let bctx = pgarbor_sql::BindContext {
+                env: &env,
+                session: pgarbor_sql::BindSession { database: "postgres".to_string() },
+                io_config: pgarbor_types::IoConfig::default(),
+                statement_timestamp: 0,
+                declared_params: Vec::new(),
+                transform_null_equals: false,
+            };
+            let bound = pgarbor_sql::bind(&raw, &bctx).expect("bind ddl");
+            let (_, next) = pgarbor_catalog::testing::run(&mut kv, &env, |t| match &bound.statement {
+                pgarbor_sql::ir::BoundStatement::CreateTable(s) => t.create_table(s).map(|_| ()),
+                pgarbor_sql::ir::BoundStatement::CreateIndex(s) => t.create_index(s).map(|_| ()),
+                _ => Ok(()),
+            })
+            .expect("ddl");
+            env = next;
+        }
+        // inherit:1667 (Sort -> Result -> Append with single parens on Result)
+        let sort_app = render_explain(&env, "select * from matest0 order by 1 - id", true, |o| {
+            o.enable_indexscan = false;
+        });
+        assert!(sort_app.contains("Output: matest0.id, matest0.name, ((1 - matest0.id))"), "sort_app:\n{sort_app}");
+        assert!(sort_app.contains("->  Result\n        Output: matest0.id, matest0.name, (1 - matest0.id)"), "sort_app:\n{sort_app}");
+
+        // inherit:1722 (Merge Append resjunk sort expr on child scans and Sort)
+        let merge_app = render_explain(&env, "select * from matest0 order by 1 - id", true, |o| {
+            o.enable_seqscan = false;
+            o.parallel.append = false;
+        });
+        assert!(merge_app.contains("Output: matest0_1.id, matest0_1.name, (1 - matest0_1.id)"), "merge_app:\n{merge_app}");
+        assert!(merge_app.contains("Output: matest0_2.id, matest0_2.name, (1 - matest0_2.id)"), "merge_app:\n{merge_app}");
+        assert!(merge_app.contains("Output: matest0_3.id, matest0_3.name, ((1 - matest0_3.id))"), "merge_app:\n{merge_app}");
+        assert!(merge_app.contains("Output: matest0_3.id, matest0_3.name, (1 - matest0_3.id)"), "merge_app:\n{merge_app}");
+
+        // updatable_views:3280/3327 style inherited UPDATE output
+        let upd_const = render_explain(&env, "update matest0 set name = 'x' where id = 1", true, |_| {});
+        assert!(upd_const.contains("Output: 'x'::text, matest0.tableoid, matest0.ctid"), "upd_const:\n{upd_const}");
+        assert!(upd_const.contains("Output: matest0_1.tableoid, matest0_1.ctid"), "upd_const:\n{upd_const}");
+        assert!(upd_const.contains("Output: matest0_2.tableoid, matest0_2.ctid"), "upd_const:\n{upd_const}");
+        assert!(!upd_const.contains("ROW("), "upd_const:\n{upd_const}");
     }
 }
 
